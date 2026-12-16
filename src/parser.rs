@@ -190,8 +190,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Word(w) if w.eq_ignore_ascii_case("SHOW") => self.parse_show(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("USE") => self.parse_use(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("BEGIN") => self.parse_begin(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("START") => self.parse_start_transaction(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("COMMIT") => self.parse_commit(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("ROLLBACK") => self.parse_rollback(),
             _ => Err(self.unexpected_token(
-                "SQL statement (SELECT, CREATE, INSERT, UPDATE, DELETE, SET, SHOW, USE)",
+                "SQL statement (SELECT, CREATE, INSERT, UPDATE, DELETE, SET, SHOW, USE, BEGIN, START TRANSACTION, COMMIT, ROLLBACK)",
             )),
         }
     }
@@ -648,6 +652,30 @@ impl<'a> Parser<'a> {
         self.expect_kw("USE")?;
         let db = self.parse_ident()?;
         Ok(Statement::Use(db))
+    }
+
+    fn parse_begin(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("BEGIN")?;
+        let _ = self.consume_kw("WORK")?;
+        Ok(Statement::Begin)
+    }
+
+    fn parse_start_transaction(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("START")?;
+        self.expect_kw("TRANSACTION")?;
+        Ok(Statement::Begin)
+    }
+
+    fn parse_commit(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("COMMIT")?;
+        let _ = self.consume_kw("WORK")?;
+        Ok(Statement::Commit)
+    }
+
+    fn parse_rollback(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("ROLLBACK")?;
+        let _ = self.consume_kw("WORK")?;
+        Ok(Statement::Rollback)
     }
 
     fn enter_nesting(&mut self, span: Span) -> Result<(), SqlError> {

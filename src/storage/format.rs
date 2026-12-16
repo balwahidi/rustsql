@@ -3,7 +3,7 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::catalog::ColumnDef;
-use crate::error::SqlError;
+use crate::error::{ErrorCategory, SqlError};
 use crate::types::{ColumnType, Value};
 
 /// Fixed 8 KiB on-disk page size selected in Gate B (E04/E05).
@@ -70,6 +70,14 @@ pub enum StorageError {
         len: usize,
         max: usize,
     },
+    UnsupportedWalVersion(u32),
+    CorruptWal(String),
+    TransactionTooLarge {
+        dirty_pages: usize,
+        max_pages: usize,
+    },
+    WalHalted(String),
+    DiskFull(String),
 }
 
 impl fmt::Display for StorageError {
@@ -126,6 +134,24 @@ impl fmt::Display for StorageError {
                     "primary key length {len} bytes exceeds maximum {max} bytes"
                 )
             }
+            Self::UnsupportedWalVersion(ver) => {
+                write!(f, "unsupported WAL format version {ver} (supported: 1)")
+            }
+            Self::CorruptWal(reason) => write!(f, "corrupt WAL: {reason}"),
+            Self::TransactionTooLarge {
+                dirty_pages,
+                max_pages,
+            } => write!(
+                f,
+                "transaction dirty page count {dirty_pages} exceeds maximum limit of {max_pages} pages"
+            ),
+            Self::WalHalted(reason) => {
+                write!(
+                    f,
+                    "WAL halted after uncertain sync failure (recovery required): {reason}"
+                )
+            }
+            Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
         }
     }
 }
@@ -147,7 +173,12 @@ impl From<io::Error> for StorageError {
 
 impl From<StorageError> for SqlError {
     fn from(err: StorageError) -> Self {
-        SqlError::storage(err.to_string())
+        match err {
+            StorageError::TransactionTooLarge { .. } => {
+                SqlError::new(ErrorCategory::Storage, 1197, "HY000", err.to_string(), None)
+            }
+            other => SqlError::storage(other.to_string()),
+        }
     }
 }
 
@@ -273,6 +304,12 @@ pub fn stamp_page_checksum(page: &mut [u8; PAGE_SIZE]) {
     page[8..12].copy_from_slice(&crc.to_le_bytes());
 }
 
+/// Stamps `lsn` into `PageHeader::lsn` (`bytes[12..20]`) and recomputes the page CRC32 checksum.
+pub fn stamp_page_lsn_and_checksum(page: &mut [u8; PAGE_SIZE], lsn: u64) {
+    page[12..20].copy_from_slice(&lsn.to_le_bytes());
+    stamp_page_checksum(page);
+}
+
 /// Verifies the CRC32 checksum, header decoding, and `page_id` match of an 8 KiB page.
 pub fn verify_page(
     page: &[u8; PAGE_SIZE],
@@ -332,11 +369,16 @@ impl Superblock {
         }
     }
 
-    /// Serializes this Superblock into a checksummed 8 KiB Page 0 image.
+    /// Serializes this Superblock into a checksummed 8 KiB Page 0 image with `header.lsn = checkpoint_lsn`.
     pub fn encode_page(&self) -> [u8; PAGE_SIZE] {
+        self.encode_page_with_lsn(self.checkpoint_lsn)
+    }
+
+    /// Serializes this Superblock into a checksummed 8 KiB Page 0 image with an explicit `PageHeader::lsn`.
+    pub fn encode_page_with_lsn(&self, page_lsn: u64) -> [u8; PAGE_SIZE] {
         let mut page = [0u8; PAGE_SIZE];
         let mut header = PageHeader::new(PageType::Superblock, 0);
-        header.lsn = self.checkpoint_lsn;
+        header.lsn = page_lsn;
         header.encode(&mut page);
 
         page[32..40].copy_from_slice(&self.magic);
@@ -354,11 +396,11 @@ impl Superblock {
         page
     }
 
-    /// Validates magic, version, page size, CRC32 checksum, and structural bounds of Page 0.
-    pub fn decode_and_verify(
+    /// Validates magic, version, page size, CRC32 checksum, and internal Superblock bounds
+    /// without comparing `total_pages` against the backing file size (used during WAL recovery).
+    pub fn decode_without_size_check(
         page: &[u8; PAGE_SIZE],
-        actual_page_count: u32,
-    ) -> Result<Self, StorageError> {
+    ) -> Result<(Self, PageHeader), StorageError> {
         let mut magic = [0u8; 8];
         magic.copy_from_slice(&page[32..40]);
         if magic != FILE_MAGIC {
@@ -401,20 +443,6 @@ impl Superblock {
                 reason: "superblock total_pages is 0".to_owned(),
             });
         }
-        if actual_page_count < total_pages {
-            return Err(StorageError::TruncatedFile {
-                actual_bytes: u64::from(actual_page_count) * PAGE_SIZE as u64,
-                expected_min_bytes: u64::from(total_pages) * PAGE_SIZE as u64,
-            });
-        }
-        if actual_page_count != total_pages {
-            return Err(StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!(
-                    "superblock total_pages ({total_pages}) does not match backing store pages ({actual_page_count})"
-                ),
-            });
-        }
         if catalog_root_page >= total_pages {
             return Err(StorageError::CorruptPage {
                 page_id: 0,
@@ -454,18 +482,45 @@ impl Superblock {
             });
         }
 
-        Ok(Self {
-            magic,
-            format_version,
-            page_size,
-            total_pages,
-            catalog_root_page,
-            free_list_head,
-            free_page_count,
-            next_table_id,
-            generation,
-            checkpoint_lsn,
-        })
+        Ok((
+            Self {
+                magic,
+                format_version,
+                page_size,
+                total_pages,
+                catalog_root_page,
+                free_list_head,
+                free_page_count,
+                next_table_id,
+                generation,
+                checkpoint_lsn,
+            },
+            header,
+        ))
+    }
+
+    /// Validates magic, version, page size, CRC32 checksum, and structural bounds of Page 0.
+    pub fn decode_and_verify(
+        page: &[u8; PAGE_SIZE],
+        actual_page_count: u32,
+    ) -> Result<Self, StorageError> {
+        let (sb, _header) = Self::decode_without_size_check(page)?;
+        if actual_page_count < sb.total_pages {
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: u64::from(actual_page_count) * PAGE_SIZE as u64,
+                expected_min_bytes: u64::from(sb.total_pages) * PAGE_SIZE as u64,
+            });
+        }
+        if actual_page_count != sb.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!(
+                    "superblock total_pages ({}) does not match backing store pages ({actual_page_count})",
+                    sb.total_pages
+                ),
+            });
+        }
+        Ok(sb)
     }
 }
 

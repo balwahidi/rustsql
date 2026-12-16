@@ -1,0 +1,1078 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::storage::CatalogEntry;
+use crate::storage::format::{
+    INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
+    stamp_page_checksum, stamp_page_lsn_and_checksum,
+};
+use crate::storage::pager::{PageAccess, Pager};
+use crate::storage::wal::{
+    WAL_HEADER_SIZE, WalHeader, WalStore, encode_checkpoint_frame, encode_commit_frame,
+    encode_fpi_frame,
+};
+
+/// Default per-transaction dirty page limit (`1024 * 8 KiB = 8 MiB`).
+pub const DEFAULT_MAX_TX_DIRTY_PAGES: usize = 1024;
+
+/// Default WAL byte threshold triggering automatic checkpoint + WAL recycle (`64 MiB`).
+pub const DEFAULT_CHECKPOINT_WAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum adaptive group-commit wait window (`250 µs` QPC-backed yield, avoiding Windows 64 Hz
+/// `Condvar::wait_timeout` 15.625 ms timer quantization).
+pub const GROUP_COMMIT_WAIT_CAP: Duration = Duration::from_micros(250);
+
+/// Maximum number of transactions coalesced into a single WAL group-commit batch.
+pub const MAX_GROUP_BATCH_TXS: usize = 64;
+
+/// Maximum serialized WAL byte size of a single group-commit batch (`4 MiB`).
+pub const MAX_GROUP_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+// ============================================================================
+// Level 1 Lock: Fair FIFO WriteGate (serialized writers, released BEFORE WAL sync!)
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct WriteGateState {
+    locked: bool,
+    next_ticket: u64,
+    serving_ticket: u64,
+}
+
+/// Fair FIFO writer serialization gate shared across concurrent sessions on a `SharedCatalog`.
+///
+/// Acquired lazily on the first mutating statement of a transaction and released IMMEDIATELY
+/// after staging the commit into `WalCoordinator` (BEFORE waiting on `wal.sync_data()`), allowing
+/// 8-32 concurrent writers to pipeline cleanly into a single `0.25 ms` group-commit sync!
+#[derive(Debug, Default)]
+pub struct WriteGate {
+    state: Mutex<WriteGateState>,
+    cvar: Condvar,
+    queued_or_active: AtomicUsize,
+}
+
+impl WriteGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires exclusive logical-writer access in strict FIFO order.
+    pub fn acquire(self: &Arc<Self>) -> WriteLockGuard {
+        self.queued_or_active.fetch_add(1, Ordering::AcqRel);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let my_ticket = st.next_ticket;
+        st.next_ticket = st.next_ticket.wrapping_add(1);
+        while st.locked || st.serving_ticket != my_ticket {
+            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        st.locked = true;
+        WriteLockGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    /// Returns the number of writers currently holding or queued on the gate.
+    pub fn queued_or_active(&self) -> usize {
+        self.queued_or_active.load(Ordering::Acquire)
+    }
+}
+
+/// Owned RAII guard holding `WriteGate`. Automatically releases the gate on commit, rollback,
+/// or abrupt connection disconnect (`Drop`).
+#[derive(Debug)]
+pub struct WriteLockGuard {
+    gate: Arc<WriteGate>,
+}
+
+impl Drop for WriteLockGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        st.locked = false;
+        st.serving_ticket = st.serving_ticket.wrapping_add(1);
+        self.gate.queued_or_active.fetch_sub(1, Ordering::AcqRel);
+        self.gate.cvar.notify_all();
+    }
+}
+
+// ============================================================================
+// Private Per-Transaction Dirty Page Buffer (`TxOverlay`) & Statement Savepoints
+// ============================================================================
+
+#[derive(Debug)]
+struct StatementSavepoint {
+    prev_superblock: Superblock,
+    prev_superblock_dirty: bool,
+    prev_entries: BTreeMap<String, CatalogEntry>,
+    prev_catalog_dirty: bool,
+    prev_has_writes: bool,
+    /// Previous value in `TxOverlay::dirty_pages` for each `page_id` first touched by this stmt.
+    prev_pages: HashMap<u32, Option<Box<[u8; PAGE_SIZE]>>>,
+}
+
+/// Private per-transaction dirty page buffer and staged catalog metadata.
+///
+/// Uncommitted pages live EXCLUSIVELY here and NEVER enter `Pager::cache` or touch `rustsql.db`.
+#[derive(Debug)]
+pub struct TxOverlay {
+    pub dirty_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    pub staged_superblock: Superblock,
+    pub superblock_dirty: bool,
+    pub staged_entries: BTreeMap<String, CatalogEntry>,
+    pub catalog_dirty: bool,
+    pub max_dirty_pages: usize,
+    pub base_epoch: u64,
+    pub has_writes: bool,
+    active_savepoint: Option<StatementSavepoint>,
+}
+
+impl TxOverlay {
+    pub fn new(
+        base_superblock: Superblock,
+        base_entries: BTreeMap<String, CatalogEntry>,
+        base_epoch: u64,
+        max_dirty_pages: usize,
+    ) -> Self {
+        Self {
+            dirty_pages: HashMap::new(),
+            staged_superblock: base_superblock,
+            superblock_dirty: false,
+            staged_entries: base_entries,
+            catalog_dirty: false,
+            max_dirty_pages: max_dirty_pages.max(1),
+            base_epoch,
+            has_writes: false,
+            active_savepoint: None,
+        }
+    }
+
+    pub fn is_clean(&self) -> bool {
+        !self.has_writes
+            && self.dirty_pages.is_empty()
+            && !self.superblock_dirty
+            && !self.catalog_dirty
+    }
+
+    /// Captures a lightweight O(touched-pages) savepoint before executing a mutating statement.
+    pub fn begin_statement(&mut self) {
+        self.active_savepoint = Some(StatementSavepoint {
+            prev_superblock: self.staged_superblock,
+            prev_superblock_dirty: self.superblock_dirty,
+            prev_entries: self.staged_entries.clone(),
+            prev_catalog_dirty: self.catalog_dirty,
+            prev_has_writes: self.has_writes,
+            prev_pages: HashMap::new(),
+        });
+    }
+
+    /// Discards the active statement savepoint after a statement succeeds.
+    pub fn commit_statement(&mut self) {
+        self.active_savepoint = None;
+    }
+
+    /// Rolls back ONLY the changes made by the current failing statement, keeping earlier
+    /// statements in the same transaction completely intact.
+    pub fn rollback_statement(&mut self) {
+        let Some(sp) = self.active_savepoint.take() else {
+            return;
+        };
+        for (pid, prev) in sp.prev_pages {
+            match prev {
+                Some(old_page) => {
+                    self.dirty_pages.insert(pid, old_page);
+                }
+                None => {
+                    self.dirty_pages.remove(&pid);
+                }
+            }
+        }
+        self.staged_superblock = sp.prev_superblock;
+        self.superblock_dirty = sp.prev_superblock_dirty;
+        self.staged_entries = sp.prev_entries;
+        self.catalog_dirty = sp.prev_catalog_dirty;
+        self.has_writes = sp.prev_has_writes;
+    }
+
+    fn record_savepoint_before_page_write(&mut self, page_id: u32) {
+        if let Some(sp) = &mut self.active_savepoint
+            && !sp.prev_pages.contains_key(&page_id)
+        {
+            let prev = self.dirty_pages.get(&page_id).cloned();
+            sp.prev_pages.insert(page_id, prev);
+        }
+    }
+}
+
+/// Mutable `PageAccess` adapter routing all reads through `TxOverlay -> Staged -> Pager` and
+/// all writes/allocs/frees EXCLUSIVELY into `TxOverlay::dirty_pages`.
+pub struct OverlayPager<'a> {
+    pager: &'a mut Pager,
+    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    overlay: &'a mut TxOverlay,
+}
+
+impl<'a> OverlayPager<'a> {
+    pub fn new(
+        pager: &'a mut Pager,
+        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        overlay: &'a mut TxOverlay,
+    ) -> Self {
+        Self {
+            pager,
+            staged_pages,
+            overlay,
+        }
+    }
+}
+
+impl PageAccess for OverlayPager<'_> {
+    fn superblock(&self) -> &Superblock {
+        &self.overlay.staged_superblock
+    }
+
+    fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError> {
+        if page_id == INVALID_PAGE_ID || page_id >= self.overlay.staged_superblock.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "page_id {page_id} out of valid range 1..{}",
+                    self.overlay.staged_superblock.total_pages
+                ),
+            });
+        }
+        if let Some(p) = self.overlay.dirty_pages.get(&page_id) {
+            return Ok(p.as_ref());
+        }
+        if let Some(p) = self.staged_pages.get(&page_id) {
+            return Ok(p.as_ref());
+        }
+        self.pager.read_page(page_id)
+    }
+
+    fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+        let slice = self.read_page(page_id)?;
+        let mut boxed = Box::new([0u8; PAGE_SIZE]);
+        boxed.copy_from_slice(slice);
+        Ok(boxed)
+    }
+
+    fn write_page(
+        &mut self,
+        page_id: u32,
+        mut data: Box<[u8; PAGE_SIZE]>,
+    ) -> Result<(), StorageError> {
+        if page_id == INVALID_PAGE_ID || page_id >= self.overlay.staged_superblock.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "write page_id {page_id} out of valid range 1..{}",
+                    self.overlay.staged_superblock.total_pages
+                ),
+            });
+        }
+        let header = PageHeader::decode(data.as_ref(), page_id)?;
+        if header.page_id != page_id {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "write page header page_id {} does not match target {page_id}",
+                    header.page_id
+                ),
+            });
+        }
+        if !self.overlay.dirty_pages.contains_key(&page_id)
+            && self.overlay.dirty_pages.len() >= self.overlay.max_dirty_pages
+        {
+            return Err(StorageError::TransactionTooLarge {
+                dirty_pages: self.overlay.dirty_pages.len() + 1,
+                max_pages: self.overlay.max_dirty_pages,
+            });
+        }
+
+        stamp_page_checksum(&mut data);
+        self.overlay.record_savepoint_before_page_write(page_id);
+        self.overlay.dirty_pages.insert(page_id, data);
+        self.overlay.has_writes = true;
+        Ok(())
+    }
+
+    fn alloc_page(&mut self) -> Result<u32, StorageError> {
+        if self.overlay.staged_superblock.free_list_head != INVALID_PAGE_ID {
+            let head = self.overlay.staged_superblock.free_list_head;
+            if self.overlay.staged_superblock.free_page_count == 0 {
+                return Err(StorageError::CorruptPage {
+                    page_id: head,
+                    reason: "free_list_head is non-zero while free_page_count is 0".to_owned(),
+                });
+            }
+            let page_copy = self.read_page_box(head)?;
+            let header = PageHeader::decode(page_copy.as_ref(), head)?;
+            if header.page_type != PageType::FreeList {
+                return Err(StorageError::CorruptPage {
+                    page_id: head,
+                    reason: format!(
+                        "expected FreeList page at head {head}, found {:?}",
+                        header.page_type
+                    ),
+                });
+            }
+            let next = header.aux0;
+            if next >= self.overlay.staged_superblock.total_pages {
+                return Err(StorageError::CorruptPage {
+                    page_id: head,
+                    reason: format!(
+                        "free-list next pointer {next} out of bounds (total_pages={})",
+                        self.overlay.staged_superblock.total_pages
+                    ),
+                });
+            }
+            if next == head {
+                return Err(StorageError::CorruptPage {
+                    page_id: head,
+                    reason: "self-referential cycle in free-list".to_owned(),
+                });
+            }
+            self.overlay.staged_superblock.free_list_head = next;
+            self.overlay.staged_superblock.free_page_count -= 1;
+            self.overlay.superblock_dirty = true;
+            self.overlay.has_writes = true;
+            return Ok(head);
+        }
+
+        let new_id = self.overlay.staged_superblock.total_pages;
+        if !self.overlay.dirty_pages.contains_key(&new_id)
+            && self.overlay.dirty_pages.len() >= self.overlay.max_dirty_pages
+        {
+            return Err(StorageError::TransactionTooLarge {
+                dirty_pages: self.overlay.dirty_pages.len() + 1,
+                max_pages: self.overlay.max_dirty_pages,
+            });
+        }
+        let next_total = new_id
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: new_id,
+                reason: "database exceeded maximum page count (u32::MAX)".to_owned(),
+            })?;
+        self.overlay.staged_superblock.total_pages = next_total;
+        self.overlay.superblock_dirty = true;
+
+        let mut init = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::FreeList, new_id).encode(init.as_mut());
+        self.write_page(new_id, init)?;
+        Ok(new_id)
+    }
+
+    fn free_page(&mut self, page_id: u32) -> Result<(), StorageError> {
+        if page_id == INVALID_PAGE_ID || page_id >= self.overlay.staged_superblock.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "cannot free invalid page_id {page_id} (total_pages={})",
+                    self.overlay.staged_superblock.total_pages
+                ),
+            });
+        }
+        let mut page = Box::new([0u8; PAGE_SIZE]);
+        let mut header = PageHeader::new(PageType::FreeList, page_id);
+        header.aux0 = self.overlay.staged_superblock.free_list_head;
+        header.encode(page.as_mut());
+        self.write_page(page_id, page)?;
+
+        self.overlay.staged_superblock.free_list_head = page_id;
+        self.overlay.staged_superblock.free_page_count = self
+            .overlay
+            .staged_superblock
+            .free_page_count
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id,
+                reason: "free_page_count overflow".to_owned(),
+            })?;
+        self.overlay.superblock_dirty = true;
+        Ok(())
+    }
+}
+
+/// Read-only `PageAccess` view overlaying an active transaction's `TxOverlay` + in-flight `staged`
+/// pages on top of `Pager` (used by `SELECT` inside an open transaction).
+pub struct ReadOverlayPager<'a> {
+    pager: &'a mut Pager,
+    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    overlay: &'a TxOverlay,
+}
+
+impl<'a> ReadOverlayPager<'a> {
+    pub fn new(
+        pager: &'a mut Pager,
+        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        overlay: &'a TxOverlay,
+    ) -> Self {
+        Self {
+            pager,
+            staged_pages,
+            overlay,
+        }
+    }
+}
+
+impl PageAccess for ReadOverlayPager<'_> {
+    fn superblock(&self) -> &Superblock {
+        &self.overlay.staged_superblock
+    }
+
+    fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError> {
+        if page_id == INVALID_PAGE_ID || page_id >= self.overlay.staged_superblock.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "page_id {page_id} out of valid range 1..{}",
+                    self.overlay.staged_superblock.total_pages
+                ),
+            });
+        }
+        if let Some(p) = self.overlay.dirty_pages.get(&page_id) {
+            return Ok(p.as_ref());
+        }
+        if let Some(p) = self.staged_pages.get(&page_id) {
+            return Ok(p.as_ref());
+        }
+        self.pager.read_page(page_id)
+    }
+
+    fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+        let slice = self.read_page(page_id)?;
+        let mut boxed = Box::new([0u8; PAGE_SIZE]);
+        boxed.copy_from_slice(slice);
+        Ok(boxed)
+    }
+
+    fn write_page(
+        &mut self,
+        page_id: u32,
+        _data: Box<[u8; PAGE_SIZE]>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::CorruptPage {
+            page_id,
+            reason: "attempted write on read-only overlay pager".to_owned(),
+        })
+    }
+
+    fn alloc_page(&mut self) -> Result<u32, StorageError> {
+        Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: "attempted alloc on read-only overlay pager".to_owned(),
+        })
+    }
+
+    fn free_page(&mut self, page_id: u32) -> Result<(), StorageError> {
+        Err(StorageError::CorruptPage {
+            page_id,
+            reason: "attempted free on read-only overlay pager".to_owned(),
+        })
+    }
+}
+
+// ============================================================================
+// Adaptive Bounded Group Commit Coordinator (`WalCoordinator`)
+// ============================================================================
+
+/// Live WAL durability and group-commit telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WalMetrics {
+    pub commits: u64,
+    pub sync_calls: u64,
+    pub group_batches: u64,
+    pub wal_bytes_written: u64,
+    pub checkpoints: u64,
+    pub wal_generation: u64,
+    pub wal_len: u64,
+    pub synced_lsn: u64,
+}
+
+impl WalMetrics {
+    /// Average `wal.sync_data()` calls per committed transaction (`< 1.0` when group commit batches).
+    pub fn syncs_per_commit(&self) -> f64 {
+        if self.commits == 0 {
+            0.0
+        } else {
+            self.sync_calls as f64 / self.commits as f64
+        }
+    }
+}
+
+/// Outcome returned when a staged commit finishes `WalCoordinator::wait_or_lead`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitResult {
+    pub commit_lsn: u64,
+    pub needs_checkpoint: bool,
+}
+
+/// State transition emitted by `WalCoordinator` to `PersistentStore` after WAL I/O finishes.
+pub enum WalPublishAction {
+    /// WAL `sync_data()` succeeded for `commit_lsns`: publish their staged pages into `Pager`.
+    Publish { commit_lsns: Vec<u64> },
+    /// WAL `append()` failed cleanly before `sync_data()` (e.g. `ENOSPC`): clear staged overlay
+    /// and atomically abort batch + dependent pending commits inside `WalCoordinator`.
+    AbortDiskFull {
+        ticket_ids: Vec<u64>,
+        reason: String,
+    },
+    /// WAL `sync_data()` had uncertain outcome: halt store permanently until reopen + recovery.
+    Halt {
+        ticket_ids: Vec<u64>,
+        reason: String,
+    },
+}
+
+struct PendingCommit {
+    ticket_id: u64,
+    commit_lsn: u64,
+    wal_bytes: Vec<u8>,
+}
+
+struct GroupState {
+    wal_generation: u64,
+    next_lsn: u64,
+    next_tx_id: u64,
+    next_ticket_id: u64,
+    synced_lsn: u64,
+    wal_len: u64,
+    flushing: bool,
+    halted_error: Option<String>,
+    pending: Vec<PendingCommit>,
+    pending_bytes: usize,
+    last_multi_at: Option<Instant>,
+    completed_tickets: HashMap<u64, Result<CommitResult, StorageError>>,
+    metrics: WalMetrics,
+}
+
+/// Handle returned by `PersistentStore::stage_commit`, carrying the RAII active-committer guard
+/// so `WalCoordinator` knows exact concurrency even after `WriteGate` is released.
+pub struct StagedCommitTicket {
+    pub ticket_id: u64,
+    pub commit_lsn: u64,
+    pub wal: Arc<WalCoordinator>,
+}
+
+impl Drop for StagedCommitTicket {
+    fn drop(&mut self) {
+        self.wal.in_flight_committers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Result of encoding and enqueueing a transaction's WAL frames under `GroupState`.
+pub struct EnqueuedCommit {
+    pub ticket: StagedCommitTicket,
+    pub tx_id: u64,
+    pub commit_lsn: u64,
+    pub stamped_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+}
+
+/// RAII guard preventing overlapping concurrent auto-checkpoints.
+pub struct CheckpointInProgressGuard {
+    wal: Arc<WalCoordinator>,
+}
+
+impl Drop for CheckpointInProgressGuard {
+    fn drop(&mut self) {
+        self.wal
+            .checkpoint_in_progress
+            .store(false, Ordering::Release);
+    }
+}
+
+enum WalIoOutcome {
+    Synced {
+        new_wal_len: u64,
+        written_bytes: u64,
+    },
+    CleanAppendFailure(String),
+    Uncertain(String),
+}
+
+/// Coordinates binary Redo WAL appends, `0.25 ms` adaptive bounded group commit (`0 µs` solo
+/// fast path), checkpoint frame emission, and WAL recycling.
+pub struct WalCoordinator {
+    state: Mutex<GroupState>,
+    cvar: Condvar,
+    io: Mutex<Box<dyn WalStore>>,
+    write_gate: Arc<WriteGate>,
+    in_flight_committers: AtomicUsize,
+    pending_len: AtomicUsize,
+    pending_bytes_atomic: AtomicUsize,
+    checkpoint_wal_bytes: AtomicU64,
+    checkpoint_in_progress: AtomicBool,
+}
+
+impl fmt::Debug for WalCoordinator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = self.metrics();
+        f.debug_struct("WalCoordinator")
+            .field("metrics", &m)
+            .field(
+                "in_flight_committers",
+                &self.in_flight_committers.load(Ordering::Acquire),
+            )
+            .finish()
+    }
+}
+
+impl WalCoordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        wal_store: Box<dyn WalStore>,
+        write_gate: Arc<WriteGate>,
+        wal_generation: u64,
+        next_lsn: u64,
+        next_tx_id: u64,
+        synced_lsn: u64,
+        wal_len: u64,
+        checkpoint_wal_bytes: u64,
+    ) -> Self {
+        let metrics = WalMetrics {
+            wal_generation,
+            wal_len,
+            synced_lsn,
+            ..WalMetrics::default()
+        };
+        Self {
+            state: Mutex::new(GroupState {
+                wal_generation,
+                next_lsn,
+                next_tx_id,
+                next_ticket_id: 1,
+                synced_lsn,
+                wal_len,
+                flushing: false,
+                halted_error: None,
+                pending: Vec::new(),
+                pending_bytes: 0,
+                last_multi_at: None,
+                completed_tickets: HashMap::new(),
+                metrics,
+            }),
+            cvar: Condvar::new(),
+            io: Mutex::new(wal_store),
+            write_gate,
+            in_flight_committers: AtomicUsize::new(0),
+            pending_len: AtomicUsize::new(0),
+            pending_bytes_atomic: AtomicUsize::new(0),
+            checkpoint_wal_bytes: AtomicU64::new(checkpoint_wal_bytes.max(1)),
+            checkpoint_in_progress: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_checkpoint_wal_bytes(&self, bytes: u64) {
+        self.checkpoint_wal_bytes
+            .store(bytes.max(1), Ordering::Release);
+    }
+
+    pub fn checkpoint_wal_bytes(&self) -> u64 {
+        self.checkpoint_wal_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn synced_lsn(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .synced_lsn
+    }
+
+    pub fn wal_len(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wal_len
+    }
+
+    pub fn is_halted(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .halted_error
+            .is_some()
+    }
+
+    pub fn metrics(&self) -> WalMetrics {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        WalMetrics {
+            wal_generation: st.wal_generation,
+            wal_len: st.wal_len,
+            synced_lsn: st.synced_lsn,
+            ..st.metrics
+        }
+    }
+
+    pub fn try_begin_checkpoint(self: &Arc<Self>) -> Option<CheckpointInProgressGuard> {
+        if self
+            .checkpoint_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(CheckpointInProgressGuard {
+                wal: Arc::clone(self),
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn total_active_writers(&self) -> usize {
+        self.in_flight_committers.load(Ordering::Acquire) + self.write_gate.queued_or_active()
+    }
+
+    /// Assigns monotonic `tx_id` and LSNs, stamps every dirty page with `commit_lsn` + CRC32,
+    /// encodes WAL `FpiPage* + Commit` frames salted with `wal_generation`, and enqueues the
+    /// commit into the group-commit queue.
+    ///
+    /// Called under `StoreState` lock (L2 -> L3). Does NO disk I/O!
+    pub fn enqueue_commit(
+        self: &Arc<Self>,
+        mut dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+        superblock_to_log: Option<Superblock>,
+    ) -> Result<EnqueuedCommit, StorageError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref halted) = st.halted_error {
+            return Err(StorageError::WalHalted(halted.clone()));
+        }
+
+        dirty_pages.sort_unstable_by_key(|(pid, _)| *pid);
+
+        let ticket_id = st.next_ticket_id;
+        st.next_ticket_id = st.next_ticket_id.wrapping_add(1);
+        let tx_id = st.next_tx_id;
+        st.next_tx_id += 1;
+
+        let fpi_count = dirty_pages.len() + usize::from(superblock_to_log.is_some());
+        let first_lsn = st.next_lsn;
+        let commit_lsn = first_lsn + fpi_count as u64;
+        st.next_lsn = commit_lsn + 1;
+        let wal_gen = st.wal_generation;
+
+        let approx_bytes = fpi_count * (PAGE_SIZE + 36) + 36;
+        let mut wal_bytes = Vec::with_capacity(approx_bytes);
+        let mut cur_lsn = first_lsn;
+
+        // Emit Page 0 first if superblock changed (or first commit of fresh WAL generation).
+        if let Some(sb) = superblock_to_log {
+            let page0 = sb.encode_page_with_lsn(commit_lsn);
+            encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, &page0);
+            cur_lsn += 1;
+        }
+
+        // Stamp commit_lsn + CRC32 on every dirty data/catalog/free page and emit FpiPage frame.
+        for (pid, page) in &mut dirty_pages {
+            stamp_page_lsn_and_checksum(page.as_mut(), commit_lsn);
+            encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
+            cur_lsn += 1;
+        }
+
+        debug_assert_eq!(cur_lsn, commit_lsn);
+        encode_commit_frame(&mut wal_bytes, wal_gen, commit_lsn, tx_id);
+
+        let wal_len_added = wal_bytes.len();
+        st.pending_bytes += wal_len_added;
+        st.pending.push(PendingCommit {
+            ticket_id,
+            commit_lsn,
+            wal_bytes,
+        });
+        self.pending_len.store(st.pending.len(), Ordering::Release);
+        self.pending_bytes_atomic
+            .store(st.pending_bytes, Ordering::Release);
+        self.in_flight_committers.fetch_add(1, Ordering::AcqRel);
+
+        Ok(EnqueuedCommit {
+            ticket: StagedCommitTicket {
+                ticket_id,
+                commit_lsn,
+                wal: Arc::clone(self),
+            },
+            tx_id,
+            commit_lsn,
+            stamped_pages: dirty_pages,
+        })
+    }
+
+    /// Atomically finishes a clean `ENOSPC` append failure while the caller holds `StoreState` (L2).
+    /// Strict lock order: L2 -> L3.
+    pub fn complete_disk_full_abort(&self, ticket_ids: Vec<u64>, reason: String) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.next_lsn = st.synced_lsn + 1;
+        for tid in ticket_ids {
+            st.completed_tickets
+                .insert(tid, Err(StorageError::DiskFull(reason.clone())));
+        }
+        for dep in std::mem::take(&mut st.pending) {
+            st.completed_tickets
+                .insert(dep.ticket_id, Err(StorageError::DiskFull(reason.clone())));
+        }
+        st.pending_bytes = 0;
+        self.pending_len.store(0, Ordering::Release);
+        self.pending_bytes_atomic.store(0, Ordering::Release);
+        st.flushing = false;
+        self.cvar.notify_all();
+    }
+
+    /// Atomically halts the WAL after an uncertain sync/publish failure while caller holds L2.
+    /// Strict lock order: L2 -> L3.
+    pub fn complete_halt(&self, ticket_ids: Vec<u64>, reason: String) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.halted_error = Some(reason.clone());
+        for tid in ticket_ids {
+            st.completed_tickets
+                .insert(tid, Err(StorageError::WalHalted(reason.clone())));
+        }
+        for rem in std::mem::take(&mut st.pending) {
+            st.completed_tickets
+                .insert(rem.ticket_id, Err(StorageError::WalHalted(reason.clone())));
+        }
+        st.pending_bytes = 0;
+        self.pending_len.store(0, Ordering::Release);
+        self.pending_bytes_atomic.store(0, Ordering::Release);
+        st.flushing = false;
+        self.cvar.notify_all();
+    }
+
+    /// Waits for `ticket` to become durably synced in `rustsql.wal` and published to `Pager`,
+    /// electing self as the Group Leader whenever no leader is currently flushing.
+    ///
+    /// MUST be called with ZERO locks (`WriteGate`, `StoreState`, `GroupState`, `WalIo`) held!
+    pub fn wait_or_lead<F>(
+        &self,
+        ticket: StagedCommitTicket,
+        mut apply_action: F,
+    ) -> Result<CommitResult, StorageError>
+    where
+        F: FnMut(WalPublishAction) -> Result<bool, StorageError>,
+    {
+        let my_ticket_id = ticket.ticket_id;
+        let my_commit_lsn = ticket.commit_lsn;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+
+        loop {
+            if let Some(outcome) = st.completed_tickets.remove(&my_ticket_id) {
+                return outcome;
+            }
+            if let Some(ref halted) = st.halted_error {
+                return Err(StorageError::WalHalted(halted.clone()));
+            }
+
+            if !st.flushing && !st.pending.is_empty() {
+                // Promote self to Group Leader!
+                st.flushing = true;
+
+                // Solo-writer fast path (0 µs wait when no other writers are active/recently active).
+                let active_now = self.total_active_writers();
+                let now = Instant::now();
+                if active_now > 1 {
+                    st.last_multi_at = Some(now);
+                }
+                let should_coalesce = active_now > 1
+                    || st.last_multi_at.is_some_and(|t| {
+                        now.saturating_duration_since(t) < Duration::from_millis(5)
+                    });
+                if should_coalesce {
+                    let deadline = now + GROUP_COMMIT_WAIT_CAP;
+                    // Release GroupState lock ONCE during the sub-ms coalesce window so incoming
+                    // writers can call `enqueue_commit` with zero lock contention against leader!
+                    drop(st);
+                    while self.pending_len.load(Ordering::Acquire) < MAX_GROUP_BATCH_TXS
+                        && self.pending_bytes_atomic.load(Ordering::Acquire) < MAX_GROUP_BATCH_BYTES
+                        && Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                    st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                }
+
+                let batch = std::mem::take(&mut st.pending);
+                st.pending_bytes = 0;
+                self.pending_len.store(0, Ordering::Release);
+                self.pending_bytes_atomic.store(0, Ordering::Release);
+                let batch_len = batch.len();
+                let batch_max_lsn = batch[batch_len - 1].commit_lsn;
+                let ticket_ids: Vec<u64> = batch.iter().map(|c| c.ticket_id).collect();
+                let commit_lsns: Vec<u64> = batch.iter().map(|c| c.commit_lsn).collect();
+                let total_wal_bytes: usize = batch.iter().map(|c| c.wal_bytes.len()).sum();
+                drop(st); // Release L3 BEFORE WAL I/O (L4).
+
+                let mut combined = Vec::with_capacity(total_wal_bytes);
+                for item in batch {
+                    combined.extend_from_slice(&item.wal_bytes);
+                }
+
+                // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
+                let io_outcome = {
+                    let mut wal = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+                    match wal.len() {
+                        Err(e) => WalIoOutcome::Uncertain(e.to_string()),
+                        Ok(pre_len) => match wal.append(&combined) {
+                            Err(append_err) => {
+                                let rollback_ok =
+                                    wal.truncate(pre_len).is_ok() && wal.sync_data().is_ok();
+                                if rollback_ok {
+                                    WalIoOutcome::CleanAppendFailure(append_err.to_string())
+                                } else {
+                                    WalIoOutcome::Uncertain(format!(
+                                        "WAL append failed ({append_err}) and truncate rollback failed"
+                                    ))
+                                }
+                            }
+                            Ok(new_len) => match wal.sync_data() {
+                                Ok(()) => WalIoOutcome::Synced {
+                                    new_wal_len: new_len,
+                                    written_bytes: combined.len() as u64,
+                                },
+                                Err(sync_err) => WalIoOutcome::Uncertain(sync_err.to_string()),
+                            },
+                        },
+                    }
+                }; // Release L4 BEFORE acquiring L2 or L3!
+
+                match io_outcome {
+                    WalIoOutcome::Synced {
+                        new_wal_len,
+                        written_bytes,
+                    } => match apply_action(WalPublishAction::Publish { commit_lsns }) {
+                        Ok(dirty_pressure) => {
+                            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            st.synced_lsn = batch_max_lsn;
+                            st.wal_len = new_wal_len;
+                            st.metrics.commits += batch_len as u64;
+                            st.metrics.sync_calls += 1;
+                            st.metrics.group_batches += 1;
+                            st.metrics.wal_bytes_written += written_bytes;
+                            let needs_cp = new_wal_len
+                                >= self.checkpoint_wal_bytes.load(Ordering::Acquire)
+                                || dirty_pressure;
+                            for (idx, tid) in ticket_ids.into_iter().enumerate() {
+                                let trigger_cp = needs_cp && idx == 0;
+                                let lsn = if tid == my_ticket_id {
+                                    my_commit_lsn
+                                } else {
+                                    batch_max_lsn
+                                };
+                                st.completed_tickets.insert(
+                                    tid,
+                                    Ok(CommitResult {
+                                        commit_lsn: lsn,
+                                        needs_checkpoint: trigger_cp,
+                                    }),
+                                );
+                            }
+                            st.flushing = false;
+                            self.cvar.notify_all();
+                            return st
+                                .completed_tickets
+                                .remove(&my_ticket_id)
+                                .expect("leader ticket was drained in batch");
+                        }
+                        Err(pub_err) => {
+                            let msg = format!("post-sync publish failure: {pub_err}");
+                            let _ = apply_action(WalPublishAction::Halt {
+                                ticket_ids,
+                                reason: msg.clone(),
+                            });
+                            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            return st
+                                .completed_tickets
+                                .remove(&my_ticket_id)
+                                .unwrap_or(Err(StorageError::WalHalted(msg)));
+                        }
+                    },
+                    WalIoOutcome::CleanAppendFailure(reason) => {
+                        // Atomically clears StoreState::staged AND resets GroupState (L2 -> L3).
+                        let _ = apply_action(WalPublishAction::AbortDiskFull {
+                            ticket_ids,
+                            reason: reason.clone(),
+                        });
+                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        return st
+                            .completed_tickets
+                            .remove(&my_ticket_id)
+                            .unwrap_or(Err(StorageError::DiskFull(reason)));
+                    }
+                    WalIoOutcome::Uncertain(reason) => {
+                        // Atomically halts StoreState AND GroupState (L2 -> L3).
+                        let _ = apply_action(WalPublishAction::Halt {
+                            ticket_ids,
+                            reason: reason.clone(),
+                        });
+                        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        return st
+                            .completed_tickets
+                            .remove(&my_ticket_id)
+                            .unwrap_or(Err(StorageError::WalHalted(reason)));
+                    }
+                }
+            }
+
+            // Follower: sleep until leader publishes our batch or promotes a new leader.
+            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Waits until all previously staged commits have been synced and published (caller MUST hold
+    /// `WriteGate` L1 so no new commits can stage concurrently).
+    pub fn wait_until_quiescent(&self) -> Result<(), StorageError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while st.flushing || !st.pending.is_empty() {
+            if let Some(ref halted) = st.halted_error {
+                return Err(StorageError::WalHalted(halted.clone()));
+            }
+            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        if let Some(ref halted) = st.halted_error {
+            return Err(StorageError::WalHalted(halted.clone()));
+        }
+        Ok(())
+    }
+
+    /// Writes a `Checkpoint(checkpoint_lsn)` frame + `wal.sync_data()` (Sync #2), then recycles
+    /// `rustsql.wal` to a fresh 32-byte header with `wal_generation + 1` + `wal.sync_all()`.
+    ///
+    /// Caller MUST hold `WriteGate` (L1) and have already completed `Pager::checkpoint_flush()`
+    /// (Sync #1) and verified quiescence (`!flushing && pending.is_empty()`).
+    pub fn record_checkpoint_and_recycle(&self, checkpoint_lsn: u64) -> Result<(), StorageError> {
+        let (wal_gen, cp_frame_lsn) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(ref halted) = st.halted_error {
+                return Err(StorageError::WalHalted(halted.clone()));
+            }
+            debug_assert!(!st.flushing && st.pending.is_empty());
+            let lsn = st.next_lsn;
+            st.next_lsn += 1;
+            (st.wal_generation, lsn)
+        };
+
+        let mut cp_bytes = Vec::with_capacity(44);
+        encode_checkpoint_frame(&mut cp_bytes, wal_gen, cp_frame_lsn, checkpoint_lsn);
+        let new_gen = wal_gen.saturating_add(1);
+        let new_header = WalHeader::new(new_gen).encode();
+
+        {
+            let mut wal = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            wal.append(&cp_bytes)?;
+            wal.sync_data()?; // Checkpoint Sync #2
+            wal.reset(&new_header)?; // Truncate + fresh RSQLWAL1 header + sync_all()
+        }
+
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.wal_generation = new_gen;
+        st.synced_lsn = cp_frame_lsn;
+        st.wal_len = WAL_HEADER_SIZE as u64;
+        st.metrics.sync_calls += 1;
+        st.metrics.wal_bytes_written += cp_bytes.len() as u64;
+        st.metrics.checkpoints += 1;
+        Ok(())
+    }
+}

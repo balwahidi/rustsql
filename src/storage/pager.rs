@@ -28,6 +28,11 @@ pub trait PageStore: Send {
     /// Fails with `StorageError::TruncatedFile` if the byte size is not aligned to `PAGE_SIZE`.
     fn page_count(&self) -> Result<u32, StorageError>;
 
+    /// Returns the raw byte length of the backing data file (even if currently unaligned).
+    fn raw_len(&self) -> Result<u64, StorageError> {
+        Ok(u64::from(self.page_count()?) * PAGE_SIZE as u64)
+    }
+
     /// Reads the raw 8 KiB page at `page_id` into `buf`.
     fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError>;
 
@@ -39,6 +44,18 @@ pub trait PageStore: Send {
 
     /// Truncates the backing store to exactly `page_count` pages.
     fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError>;
+}
+
+/// Page-level read/write/alloc/free interface shared by committed `Pager` and transaction
+/// `OverlayPager` so `BTree` and catalog codecs operate identically inside and outside transactions
+/// without ever leaking uncommitted dirty pages into `Pager::cache` or `rustsql.db`.
+pub trait PageAccess {
+    fn superblock(&self) -> &Superblock;
+    fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError>;
+    fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError>;
+    fn write_page(&mut self, page_id: u32, data: Box<[u8; PAGE_SIZE]>) -> Result<(), StorageError>;
+    fn alloc_page(&mut self) -> Result<u32, StorageError>;
+    fn free_page(&mut self, page_id: u32) -> Result<(), StorageError>;
 }
 
 /// Real file-backed `PageStore` owning `<data_dir>/rustsql.db` and an OS-enforced exclusive lock
@@ -125,6 +142,10 @@ impl PageStore for FilePageStore {
             page_id: 0,
             reason: format!("database file page count {pages} exceeds u32::MAX"),
         })
+    }
+
+    fn raw_len(&self) -> Result<u64, StorageError> {
+        Ok(self.db_file.metadata()?.len())
     }
 
     fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
@@ -242,6 +263,7 @@ pub struct Pager {
     clock_ring: Vec<u32>,
     clock_hand: usize,
     max_cached_pages: usize,
+    flush_on_drop: bool,
 }
 
 impl fmt::Debug for Pager {
@@ -284,7 +306,27 @@ impl Pager {
             clock_ring: Vec::with_capacity(capacity.min(64)),
             clock_hand: 0,
             max_cached_pages: capacity,
+            flush_on_drop: true,
         })
+    }
+
+    /// Controls whether `Drop` automatically flushes dirty pages to `PageStore`.
+    /// Disabled by Stage 4's WAL-managed `PersistentStore` so explicit `checkpoint()` / `flush()`
+    /// controls checkpointing and simulated crash drops leave uncheckpointed state in WAL only.
+    pub fn set_flush_on_drop(&mut self, enabled: bool) {
+        self.flush_on_drop = enabled;
+    }
+
+    pub fn max_cached_pages(&self) -> usize {
+        self.max_cached_pages
+    }
+
+    pub fn dirty_page_count(&self) -> usize {
+        self.cache.values().filter(|e| e.dirty).count()
+    }
+
+    pub fn has_dirty_pages(&self) -> bool {
+        self.superblock_dirty || self.cache.values().any(|e| e.dirty)
     }
 
     pub fn superblock(&self) -> &Superblock {
@@ -582,6 +624,93 @@ impl Pager {
         Ok(())
     }
 
+    /// Publishes an already WAL-synced transaction's dirty pages and updated Superblock into
+    /// `Pager::cache`. Every page image must already be stamped with `commit_lsn` and CRC32.
+    pub fn apply_committed_batch(
+        &mut self,
+        dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+        superblock: Option<Superblock>,
+    ) -> Result<(), StorageError> {
+        if let Some(sb) = superblock {
+            self.superblock = sb;
+            self.superblock_dirty = true;
+        }
+
+        for (page_id, data) in dirty_pages {
+            if page_id == INVALID_PAGE_ID {
+                continue;
+            }
+            if page_id >= self.superblock.total_pages {
+                return Err(StorageError::CorruptPage {
+                    page_id,
+                    reason: format!(
+                        "committed page_id {page_id} exceeds superblock total_pages {}",
+                        self.superblock.total_pages
+                    ),
+                });
+            }
+            if let Some(entry) = self.cache.get_mut(&page_id) {
+                entry.data = data;
+                entry.dirty = true;
+                entry.ref_bit = true;
+            } else {
+                self.evict_one_if_full()?;
+                self.cache.insert(
+                    page_id,
+                    CachedPage {
+                        data,
+                        dirty: true,
+                        ref_bit: true,
+                    },
+                );
+                self.clock_ring.push(page_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes all committed dirty pages and updates Page 0 (`checkpoint_lsn`, `generation += 1`),
+    /// then issues `PageStore::sync_all()` (Checkpoint Sync #1).
+    pub fn checkpoint_flush(&mut self, checkpoint_lsn: u64) -> Result<(), StorageError> {
+        let mut dirty_ids: Vec<u32> = self
+            .cache
+            .iter()
+            .filter_map(|(&pid, entry)| entry.dirty.then_some(pid))
+            .collect();
+        dirty_ids.sort_unstable();
+
+        let had_dirty_pages = !dirty_ids.is_empty();
+        for pid in dirty_ids {
+            if let Some(entry) = self.cache.get_mut(&pid) {
+                self.store.write_page(pid, &entry.data)?;
+                entry.dirty = false;
+            }
+        }
+
+        let cp_advanced = checkpoint_lsn > self.superblock.checkpoint_lsn;
+        if cp_advanced {
+            self.superblock.checkpoint_lsn = checkpoint_lsn;
+        }
+        if self.superblock_dirty || had_dirty_pages || cp_advanced {
+            self.superblock.generation = self.superblock.generation.saturating_add(1);
+            let page0 = self.superblock.encode_page();
+            self.store.write_page(0, &page0)?;
+            self.superblock_dirty = false;
+        }
+
+        self.store.sync_all()?;
+        Ok(())
+    }
+
+    /// Verifies CRC32 checksums on every allocated page `1..total_pages` in the store.
+    pub fn verify_all_pages(&mut self) -> Result<(), StorageError> {
+        let total = self.superblock.total_pages;
+        for pid in 1..total {
+            let _ = self.read_page(pid)?;
+        }
+        Ok(())
+    }
+
     /// Flushes all dirty pages and issues `sync_all()` on the underlying `PageStore`.
     pub fn flush_and_sync(&mut self) -> Result<(), StorageError> {
         self.flush_dirty_pages()?;
@@ -633,9 +762,35 @@ impl Pager {
     }
 }
 
+impl PageAccess for Pager {
+    fn superblock(&self) -> &Superblock {
+        self.superblock()
+    }
+
+    fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError> {
+        self.read_page(page_id)
+    }
+
+    fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+        self.read_page_box(page_id)
+    }
+
+    fn write_page(&mut self, page_id: u32, data: Box<[u8; PAGE_SIZE]>) -> Result<(), StorageError> {
+        self.write_page(page_id, data)
+    }
+
+    fn alloc_page(&mut self) -> Result<u32, StorageError> {
+        self.alloc_page()
+    }
+
+    fn free_page(&mut self, page_id: u32) -> Result<(), StorageError> {
+        self.free_page(page_id)
+    }
+}
+
 impl Drop for Pager {
     fn drop(&mut self) {
-        if self.superblock_dirty || self.cache.values().any(|e| e.dirty) {
+        if self.flush_on_drop && (self.superblock_dirty || self.cache.values().any(|e| e.dirty)) {
             let _ = self.flush_and_sync();
         }
     }

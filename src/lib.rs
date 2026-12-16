@@ -16,8 +16,8 @@ pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;
 pub use parser::parse_statement;
 pub use protocol::{
-    ConnectionTelemetry, SERVER_CAPABILITIES, ServerTelemetry, TelemetrySnapshot, capability_names,
-    compute_caching_sha2_scramble,
+    ConnectionTelemetry, SERVER_CAPABILITIES, SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS,
+    ServerTelemetry, TelemetrySnapshot, capability_names, compute_caching_sha2_scramble,
 };
 pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
 pub use session::{
@@ -25,7 +25,11 @@ pub use session::{
 };
 pub use storage::btree::BTreeStats;
 pub use storage::format::StorageError;
-pub use storage::{CatalogEntry, PersistentStore, StoreStats, TableLayoutMode};
+pub use storage::tx::WalMetrics;
+pub use storage::wal::{FaultDiskBackend, FaultPageStore, FaultWalStore, RecoveryReport};
+pub use storage::{
+    CatalogEntry, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
+};
 pub use types::{
     ColumnMeta, ColumnType, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING,
     QueryOutput, Value,

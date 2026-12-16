@@ -1084,8 +1084,8 @@ fn wire_startup_session_queries_and_strict_mode_rejections() {
         "SET NAMES latin1",
         "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci",
         "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
-        "SET SESSION autocommit = 0",
-        "SET SESSION autocommit = OFF",
+        "SET SESSION autocommit = 2",
+        "SET SESSION autocommit = 'bogus'",
     ] {
         assert!(
             matches!(

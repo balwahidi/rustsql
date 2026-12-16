@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::SqlError;
 use crate::storage::format::StorageError;
+use crate::storage::tx::{StagedCommitTicket, WalCoordinator, WalMetrics, WriteGate};
 use crate::storage::{CatalogEntry, PersistentStore, StoreStats};
 use crate::types::{ColumnMeta, ColumnType, Value};
 
@@ -173,7 +174,7 @@ impl Table {
 #[derive(Debug)]
 enum CatalogInner {
     InMemory { tables: BTreeMap<String, Table> },
-    Persistent(PersistentStore),
+    Persistent(Box<PersistentStore>),
 }
 
 enum TableNamesIter<'a> {
@@ -230,14 +231,14 @@ impl Catalog {
     pub fn open_storage(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let store = PersistentStore::open(data_dir)?;
         Ok(Self {
-            inner: CatalogInner::Persistent(store),
+            inner: CatalogInner::Persistent(Box::new(store)),
         })
     }
 
     /// Wraps an already-opened `PersistentStore` inside a `Catalog`.
     pub fn from_persistent_store(store: PersistentStore) -> Self {
         Self {
-            inner: CatalogInner::Persistent(store),
+            inner: CatalogInner::Persistent(Box::new(store)),
         }
     }
 
@@ -256,6 +257,20 @@ impl Catalog {
         match &mut self.inner {
             CatalogInner::Persistent(store) => Some(store),
             CatalogInner::InMemory { .. } => None,
+        }
+    }
+
+    pub fn in_memory_tables(&self) -> Option<&BTreeMap<String, Table>> {
+        match &self.inner {
+            CatalogInner::InMemory { tables } => Some(tables),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    pub fn in_memory_tables_mut(&mut self) -> Option<&mut BTreeMap<String, Table>> {
+        match &mut self.inner {
+            CatalogInner::InMemory { tables } => Some(tables),
+            CatalogInner::Persistent(_) => None,
         }
     }
 
@@ -379,9 +394,17 @@ impl Catalog {
 }
 
 /// Thread-safe handle to a shared `Catalog` (in-memory or persistent) across concurrent sessions.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,
+    write_gate: Arc<WriteGate>,
+    wal: Option<Arc<WalCoordinator>>,
+}
+
+impl Default for SharedCatalog {
+    fn default() -> Self {
+        Self::from_catalog(Catalog::new())
+    }
 }
 
 impl SharedCatalog {
@@ -395,8 +418,14 @@ impl SharedCatalog {
     }
 
     pub fn from_catalog(catalog: Catalog) -> Self {
+        let (write_gate, wal) = match catalog.persistent_store() {
+            Some(store) => (store.write_gate(), Some(store.wal_coordinator())),
+            None => (Arc::new(WriteGate::new()), None),
+        };
         Self {
             inner: Arc::new(Mutex::new(catalog)),
+            write_gate,
+            wal,
         }
     }
 
@@ -406,11 +435,92 @@ impl SharedCatalog {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub fn write_gate(&self) -> &Arc<WriteGate> {
+        &self.write_gate
+    }
+
+    pub fn wal_coordinator(&self) -> Option<&Arc<WalCoordinator>> {
+        self.wal.as_ref()
+    }
+
+    pub fn wal_metrics(&self) -> Option<WalMetrics> {
+        self.wal.as_ref().map(|w| w.metrics())
+    }
+
+    /// Completes a staged commit through `WalCoordinator` WITHOUT holding `SharedCatalog::lock()`
+    /// or `WriteGate` during `wal.sync_data()`, enabling full multi-writer group-commit batching.
+    pub fn commit_staged_ticket(&self, ticket: StagedCommitTicket) -> Result<(), StorageError> {
+        let wal = Arc::clone(&ticket.wal);
+        let res = wal.wait_or_lead(ticket, |action| {
+            let mut cat = self.lock();
+            cat.persistent_store_mut()
+                .expect("staged ticket implies persistent catalog")
+                .apply_wal_action(action)
+        })?;
+        if res.needs_checkpoint {
+            self.try_checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Best-effort non-overlapping auto-checkpoint triggered when WAL crosses threshold or cache
+    /// dirty pressure exceeds 75%.
+    pub fn try_checkpoint(&self) -> Result<(), StorageError> {
+        let Some(wal) = self.wal.as_ref() else {
+            return Ok(());
+        };
+        let Some(_cp_guard) = wal.try_begin_checkpoint() else {
+            return Ok(());
+        };
+        self.run_checkpoint_inner(wal)
+    }
+
+    /// Runs a synchronized 2-sync checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint` +
+    /// recycle) obeying the strict global lock order `L1 (WriteGate) -> L2 (Catalog) -> L3 -> L4`.
+    pub fn checkpoint(&self) -> Result<(), StorageError> {
+        let Some(wal) = self.wal.as_ref() else {
+            return Ok(());
+        };
+        let _cp_guard = wal.try_begin_checkpoint();
+        self.run_checkpoint_inner(wal)
+    }
+
+    fn run_checkpoint_inner(&self, wal: &Arc<WalCoordinator>) -> Result<(), StorageError> {
+        let _write_guard = self.write_gate.acquire();
+        wal.wait_until_quiescent()?;
+
+        let synced_lsn = wal.synced_lsn();
+        let did_flush = {
+            let mut cat = self.lock();
+            match cat.persistent_store_mut() {
+                Some(store) => store.checkpoint_flush_only(synced_lsn)?,
+                None => false,
+            }
+        };
+        if !did_flush {
+            return Ok(());
+        }
+
+        wal.record_checkpoint_and_recycle(synced_lsn)?;
+        {
+            let mut cat = self.lock();
+            if let Some(store) = cat.persistent_store_mut() {
+                store.mark_wal_recycled();
+            }
+        }
+        Ok(())
+    }
+
     pub fn flush(&self) -> Result<(), SqlError> {
-        self.lock().flush()
+        if self.wal.is_some() {
+            self.checkpoint().map_err(SqlError::from)
+        } else {
+            self.lock().flush()
+        }
     }
 
     pub fn clear(&self) {
+        let _guard = self.write_gate.acquire();
         self.lock().clear();
     }
 

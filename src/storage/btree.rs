@@ -5,7 +5,7 @@ use crate::storage::format::{
     INVALID_PAGE_ID, MAX_INLINE_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
     OVERFLOW_INLINE_PREFIX, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError,
 };
-use crate::storage::pager::Pager;
+use crate::storage::pager::PageAccess;
 
 const USABLE_PAGE_BYTES: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const SLOT_SIZE: usize = 4;
@@ -605,7 +605,10 @@ fn remove_slot_at(
 }
 
 /// Writes an overflow chain for `tail` bytes and returns the head overflow `page_id`.
-fn write_overflow_chain(pager: &mut Pager, tail: &[u8]) -> Result<u32, StorageError> {
+fn write_overflow_chain<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    tail: &[u8],
+) -> Result<u32, StorageError> {
     debug_assert!(!tail.is_empty());
     let num_pages = tail.len().div_ceil(OVERFLOW_PAYLOAD_CAPACITY);
     let mut page_ids = Vec::with_capacity(num_pages);
@@ -629,8 +632,8 @@ fn write_overflow_chain(pager: &mut Pager, tail: &[u8]) -> Result<u32, StorageEr
 }
 
 /// Reads an overflow value by concatenating `inline_prefix` with the overflow page chain.
-fn read_overflow_value(
-    pager: &mut Pager,
+fn read_overflow_value<P: PageAccess + ?Sized>(
+    pager: &mut P,
     inline_prefix: &[u8],
     total_val_len: u32,
     overflow_head: u32,
@@ -704,7 +707,10 @@ fn read_overflow_value(
 }
 
 /// Frees every page in an overflow chain back to the pager's free-list.
-fn free_overflow_chain(pager: &mut Pager, overflow_head: u32) -> Result<(), StorageError> {
+fn free_overflow_chain<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    overflow_head: u32,
+) -> Result<(), StorageError> {
     let max_hops = pager.superblock().total_pages;
     let mut cur = overflow_head;
     let mut hops = 0u32;
@@ -739,7 +745,11 @@ fn free_overflow_chain(pager: &mut Pager, overflow_head: u32) -> Result<(), Stor
 }
 
 /// Encodes a leaf cell, spilling values larger than `MAX_INLINE_VALUE_BYTES` into overflow pages.
-fn build_leaf_cell(pager: &mut Pager, key: &[u8], value: &[u8]) -> Result<Vec<u8>, StorageError> {
+fn build_leaf_cell<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    key: &[u8],
+    value: &[u8],
+) -> Result<Vec<u8>, StorageError> {
     if key.len() > MAX_KEY_BYTES {
         return Err(StorageError::KeyTooLarge {
             len: key.len(),
@@ -869,12 +879,12 @@ fn choose_internal_split_index(cells: &[Vec<u8>], page_id: u32) -> Result<usize,
         })
 }
 
-/// Mutable 8 KiB slotted-page B+ tree namespace operating over `Pager`.
+/// Mutable 8 KiB slotted-page B+ tree namespace operating over `PageAccess` (`Pager` or `OverlayPager`).
 pub struct BTree;
 
 impl BTree {
     /// Allocates and initializes a brand-new empty B+ tree root leaf page.
-    pub fn create(pager: &mut Pager) -> Result<u32, StorageError> {
+    pub fn create<P: PageAccess + ?Sized>(pager: &mut P) -> Result<u32, StorageError> {
         let root_id = pager.alloc_page()?;
         let leaf = init_leaf_page(root_id, INVALID_PAGE_ID, INVALID_PAGE_ID);
         pager.write_page(root_id, leaf)?;
@@ -883,8 +893,8 @@ impl BTree {
 
     /// Descends from `root_page_id` to the leaf containing `key`, returning `(leaf_id, path)`.
     /// Each path entry is `(internal_page_id, branch_idx)` where `0` = `leftmost_child`, `i+1` = `cell[i].right_child`.
-    fn find_leaf_path(
-        pager: &mut Pager,
+    fn find_leaf_path<P: PageAccess + ?Sized>(
+        pager: &mut P,
         root_page_id: u32,
         key: &[u8],
     ) -> Result<(u32, Vec<(u32, usize)>), StorageError> {
@@ -917,8 +927,8 @@ impl BTree {
     }
 
     /// Looks up `key` in the B+ tree, materializing inline or overflowed value bytes.
-    pub fn get(
-        pager: &mut Pager,
+    pub fn get<P: PageAccess + ?Sized>(
+        pager: &mut P,
         root_page_id: u32,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StorageError> {
@@ -950,8 +960,8 @@ impl BTree {
     }
 
     /// Checks whether `key` exists without reading any overflow pages.
-    pub fn contains_key(
-        pager: &mut Pager,
+    pub fn contains_key<P: PageAccess + ?Sized>(
+        pager: &mut P,
         root_page_id: u32,
         key: &[u8],
     ) -> Result<bool, StorageError> {
@@ -964,8 +974,8 @@ impl BTree {
     ///
     /// Returns `(new_root_page_id, existed)`. When `overwrite` is `false` and `key` already
     /// exists, leaves the tree unmodified and returns `(root_page_id, true)`.
-    pub fn insert(
-        pager: &mut Pager,
+    pub fn insert<P: PageAccess + ?Sized>(
+        pager: &mut P,
         root_page_id: u32,
         key: &[u8],
         value: &[u8],
@@ -1050,8 +1060,8 @@ impl BTree {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn split_leaf_and_propagate(
-        pager: &mut Pager,
+    fn split_leaf_and_propagate<P: PageAccess + ?Sized>(
+        pager: &mut P,
         root_page_id: u32,
         left_leaf_id: u32,
         prev_leaf: u32,
@@ -1154,8 +1164,8 @@ impl BTree {
     /// internal/root pages back to the pager's free-list.
     ///
     /// Returns `(new_root_page_id, deleted)`.
-    pub fn delete(
-        pager: &mut Pager,
+    pub fn delete<P: PageAccess + ?Sized>(
+        pager: &mut P,
         root_page_id: u32,
         key: &[u8],
     ) -> Result<(u32, bool), StorageError> {
@@ -1289,8 +1299,8 @@ impl BTree {
     }
 
     /// Scans every `(key, value)` entry in ascending key order by following the leaf sibling chain.
-    pub fn scan_all(
-        pager: &mut Pager,
+    pub fn scan_all<P: PageAccess + ?Sized>(
+        pager: &mut P,
         root_page_id: u32,
     ) -> Result<Vec<KeyValuePair>, StorageError> {
         let mut cur = root_page_id;
@@ -1367,7 +1377,10 @@ impl BTree {
     }
 
     /// Reclaims every page belonging to the B+ tree (internal, leaf, and overflow pages) iteratively.
-    pub fn drop_tree(pager: &mut Pager, root_page_id: u32) -> Result<(), StorageError> {
+    pub fn drop_tree<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+    ) -> Result<(), StorageError> {
         let mut stack = vec![root_page_id];
         let mut seen = HashSet::new();
 
@@ -1422,8 +1435,8 @@ impl BTree {
 
     /// Performs a full structural, ordering, sibling-chain, overflow-chain, and checksum
     /// verification of the B+ tree, returning stats and every owned page ID.
-    pub fn verify_integrity(
-        pager: &mut Pager,
+    pub fn verify_integrity<P: PageAccess + ?Sized>(
+        pager: &mut P,
         root_page_id: u32,
     ) -> Result<(BTreeStats, Vec<u32>), StorageError> {
         struct Frame {
@@ -1696,7 +1709,10 @@ impl BTree {
         Ok((stats, owned_pages))
     }
 
-    pub fn stats(pager: &mut Pager, root_page_id: u32) -> Result<BTreeStats, StorageError> {
+    pub fn stats<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+    ) -> Result<BTreeStats, StorageError> {
         let (stats, _) = Self::verify_integrity(pager, root_page_id)?;
         Ok(stats)
     }
@@ -1708,7 +1724,7 @@ mod tests {
 
     use super::*;
     use crate::storage::format::encode_i32_key;
-    use crate::storage::pager::MemPageStore;
+    use crate::storage::pager::{MemPageStore, Pager};
 
     #[test]
     fn btree_sequential_append_achieves_high_fill_and_low_saf() {

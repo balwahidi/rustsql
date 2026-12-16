@@ -212,6 +212,7 @@ impl LoopbackServer {
                         continue;
                     }
 
+                    let _ = stream.set_nodelay(true);
                     let _ = stream.set_read_timeout(read_timeout);
                     let _ = stream.set_write_timeout(write_timeout);
 

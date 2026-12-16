@@ -70,6 +70,7 @@ pub const REJECTED_CLIENT_CAPABILITIES: u32 =
     CLIENT_SSL | CLIENT_COMPRESS | CLIENT_ZSTD_COMPRESSION_ALGORITHM;
 
 // Server status flags.
+pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
 pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
 
 // MySQL command phase bytes.
@@ -818,6 +819,17 @@ fn encode_text_row(row: &[Value]) -> Vec<u8> {
     buf
 }
 
+fn session_status_flags(session: &Session) -> u16 {
+    let mut flags = 0u16;
+    if session.in_transaction() {
+        flags |= SERVER_STATUS_IN_TRANS;
+    }
+    if session.autocommit() {
+        flags |= SERVER_STATUS_AUTOCOMMIT;
+    }
+    flags
+}
+
 fn write_text_resultset<W: Write>(
     writer: &mut W,
     mut seq: u8,
@@ -825,6 +837,7 @@ fn write_text_resultset<W: Write>(
     rows: &[Vec<Value>],
     schema: &str,
     deprecate_eof: bool,
+    status_flags: u16,
 ) -> io::Result<()> {
     let mut count_payload = Vec::with_capacity(9);
     write_lenenc_int(&mut count_payload, columns.len() as u64);
@@ -836,7 +849,7 @@ fn write_text_resultset<W: Write>(
     }
 
     if !deprecate_eof {
-        let eof = encode_eof_packet(0, SERVER_STATUS_AUTOCOMMIT);
+        let eof = encode_eof_packet(0, status_flags);
         seq = write_packet(writer, seq, &eof)?;
     }
 
@@ -846,10 +859,10 @@ fn write_text_resultset<W: Write>(
     }
 
     if deprecate_eof {
-        let term = encode_resultset_ok_terminator(SERVER_STATUS_AUTOCOMMIT, 0);
+        let term = encode_resultset_ok_terminator(status_flags, 0);
         write_packet(writer, seq, &term)?;
     } else {
-        let eof = encode_eof_packet(0, SERVER_STATUS_AUTOCOMMIT);
+        let eof = encode_eof_packet(0, status_flags);
         write_packet(writer, seq, &eof)?;
     }
     Ok(())
@@ -1175,7 +1188,8 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         let write_res = match cmd {
             COM_QUIT => break,
             COM_PING => {
-                let ok = encode_ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0, None, lenenc_ok_info);
+                let status = session_status_flags(&session);
+                let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
                 write_packet(&mut writer, reply_seq, &ok).map(|_| ())
             }
             COM_INIT_DB => {
@@ -1188,14 +1202,8 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         );
                         match session.use_database(db_name, None) {
                             Ok(_) => {
-                                let ok = encode_ok_packet(
-                                    0,
-                                    0,
-                                    SERVER_STATUS_AUTOCOMMIT,
-                                    0,
-                                    None,
-                                    lenenc_ok_info,
-                                );
+                                let status = session_status_flags(&session);
+                                let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
                                 write_packet(&mut writer, reply_seq, &ok).map(|_| ())
                             }
                             Err(err) => {
@@ -1218,24 +1226,29 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     }
                     match session.execute_one(sql) {
                         Ok(QueryOutput::Exec { affected_rows, .. }) => {
+                            let status = session_status_flags(&session);
                             let ok = encode_ok_packet(
                                 affected_rows,
                                 0,
-                                SERVER_STATUS_AUTOCOMMIT,
+                                status,
                                 0,
                                 session.last_info(),
                                 lenenc_ok_info,
                             );
                             write_packet(&mut writer, reply_seq, &ok).map(|_| ())
                         }
-                        Ok(QueryOutput::Rows { columns, rows }) => write_text_resultset(
-                            &mut writer,
-                            reply_seq,
-                            &columns,
-                            &rows,
-                            &ctx.database,
-                            deprecate_eof,
-                        ),
+                        Ok(QueryOutput::Rows { columns, rows }) => {
+                            let status = session_status_flags(&session);
+                            write_text_resultset(
+                                &mut writer,
+                                reply_seq,
+                                &columns,
+                                &rows,
+                                &ctx.database,
+                                deprecate_eof,
+                                status,
+                            )
+                        }
                         Err(err) => {
                             let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
                             write_packet(&mut writer, reply_seq, &pkt).map(|_| ())

@@ -11,7 +11,7 @@ pub struct Ident<'a> {
     pub span: Span,
 }
 
-/// Parsed SQL statement (Stage 1 DML/DDL + Stage 2 startup/session statements).
+/// Parsed SQL statement (Stage 1 DML/DDL + Stage 2 startup/session + Stage 4 transactions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement<'a> {
     Select(SelectStmt<'a>),
@@ -23,6 +23,9 @@ pub enum Statement<'a> {
     ShowWarnings,
     ShowCreateTable(Ident<'a>),
     Use(Ident<'a>),
+    Begin,
+    Commit,
+    Rollback,
 }
 
 /// Optional scope qualifier for a system variable reference (`@@SESSION.x` / `@@GLOBAL.x`).
