@@ -1,0 +1,15 @@
+# Local planning and working notes
+/.planning/
+/ROADMAP.md
+/PLAN.md
+/NOTES.md
+
+# Rust builds
+/target/
+
+# Local runtime files
+/data/
+/backups/
+/.env
+/.env.*
+!/.env.example

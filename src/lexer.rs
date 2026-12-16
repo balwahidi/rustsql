@@ -1,0 +1,805 @@
+use std::borrow::Cow;
+
+use crate::error::{Span, SqlError};
+
+/// Token kinds emitted by the streaming SQL lexer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind<'a> {
+    Word(&'a str),
+    QuotedIdent(Cow<'a, str>),
+    IntLit(u128),
+    StrLit(Cow<'a, str>),
+    LParen,
+    RParen,
+    Comma,
+    Semicolon,
+    Eq,
+    Plus,
+    Minus,
+    Question,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token<'a> {
+    pub kind: TokenKind<'a>,
+    pub span: Span,
+}
+
+/// Sorted list of MySQL 8.4 reserved keywords rejected as unquoted identifiers.
+const RESERVED_KEYWORDS: &[&str] = &[
+    "ADD",
+    "ALL",
+    "ALTER",
+    "AND",
+    "AS",
+    "ASC",
+    "BETWEEN",
+    "BIGINT",
+    "BINARY",
+    "BLOB",
+    "BOTH",
+    "BY",
+    "CASE",
+    "CHANGE",
+    "CHAR",
+    "CHECK",
+    "COLLATE",
+    "COLUMN",
+    "CONSTRAINT",
+    "CONVERT",
+    "CREATE",
+    "CROSS",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "DATABASE",
+    "DATABASES",
+    "DECIMAL",
+    "DEFAULT",
+    "DELETE",
+    "DESC",
+    "DISTINCT",
+    "DIV",
+    "DOUBLE",
+    "DROP",
+    "ELSE",
+    "ESCAPED",
+    "EXISTS",
+    "EXPLAIN",
+    "FALSE",
+    "FLOAT",
+    "FOR",
+    "FORCE",
+    "FOREIGN",
+    "FROM",
+    "FULLTEXT",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "IF",
+    "IGNORE",
+    "IN",
+    "INDEX",
+    "INNER",
+    "INSERT",
+    "INT",
+    "INTEGER",
+    "INTO",
+    "IS",
+    "JOIN",
+    "KEY",
+    "KEYS",
+    "KILL",
+    "LEADING",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "LINES",
+    "LOAD",
+    "LOCK",
+    "LONG",
+    "LONGBLOB",
+    "LONGTEXT",
+    "MATCH",
+    "MEDIUMINT",
+    "MOD",
+    "NATURAL",
+    "NOT",
+    "NULL",
+    "NUMERIC",
+    "ON",
+    "OPTION",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "PRECISION",
+    "PRIMARY",
+    "PROCEDURE",
+    "PURGE",
+    "RANGE",
+    "READ",
+    "REAL",
+    "REFERENCES",
+    "REGEXP",
+    "RELEASE",
+    "RENAME",
+    "REPLACE",
+    "REQUIRE",
+    "RESTRICT",
+    "RETURN",
+    "REVOKE",
+    "RIGHT",
+    "RLIKE",
+    "SCHEMA",
+    "SCHEMAS",
+    "SELECT",
+    "SEPARATOR",
+    "SET",
+    "SHOW",
+    "SMALLINT",
+    "SPATIAL",
+    "SQL",
+    "STARTING",
+    "STRAIGHT_JOIN",
+    "TABLE",
+    "TERMINATED",
+    "THEN",
+    "TINYINT",
+    "TO",
+    "TRAILING",
+    "TRIGGER",
+    "TRUE",
+    "UNION",
+    "UNIQUE",
+    "UNLOCK",
+    "UNSIGNED",
+    "UPDATE",
+    "USAGE",
+    "USE",
+    "USING",
+    "UTC_DATE",
+    "UTC_TIME",
+    "UTC_TIMESTAMP",
+    "VALUES",
+    "VARBINARY",
+    "VARCHAR",
+    "VARYING",
+    "WHEN",
+    "WHERE",
+    "WITH",
+    "WRITE",
+    "XOR",
+    "ZEROFILL",
+];
+
+const MAX_RESERVED_KEYWORD_LEN: usize = 17;
+
+/// Returns `true` if `word` (case-insensitively) is a reserved SQL keyword.
+pub fn is_reserved_keyword(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if bytes.len() < 2 || bytes.len() > MAX_RESERVED_KEYWORD_LEN || !word.is_ascii() {
+        return false;
+    }
+    let mut upper = [0u8; MAX_RESERVED_KEYWORD_LEN];
+    for (dst, &src) in upper.iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    // Valid UTF-8 because input was verified ASCII and uppercasing ASCII preserves ASCII.
+    let Ok(upper_str) = std::str::from_utf8(&upper[..bytes.len()]) else {
+        return false;
+    };
+    RESERVED_KEYWORDS.binary_search(&upper_str).is_ok()
+}
+
+/// Streaming zero-copy SQL lexer with exact byte/line/column tracking.
+pub struct Lexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    col: usize,
+    no_backslash_escapes: bool,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(src: &'a str, no_backslash_escapes: bool) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            col: 1,
+            no_backslash_escapes,
+        }
+    }
+
+    pub fn source(&self) -> &'a str {
+        self.src
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    #[inline]
+    fn bump(&mut self) -> Option<u8> {
+        let b = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        if b == b'\n' {
+            self.line += 1;
+            self.col = 1;
+        } else if (b & 0xC0) != 0x80 {
+            // Count every ASCII byte and UTF-8 leading byte (skip continuation bytes).
+            self.col += 1;
+        }
+        Some(b)
+    }
+
+    fn skip_whitespace_and_comments(&mut self) -> Result<(), SqlError> {
+        let len = self.bytes.len();
+        loop {
+            while self.pos < len {
+                let b = self.bytes[self.pos];
+                if b == b' ' || b == b'\t' || b == b'\r' {
+                    self.pos += 1;
+                    self.col += 1;
+                } else if b == b'\n' {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
+                } else if b.is_ascii_whitespace() {
+                    self.pos += 1;
+                    self.col += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let Some(b) = self.peek() else {
+                return Ok(());
+            };
+
+            match b {
+                b'#' => {
+                    while let Some(ch) = self.bump() {
+                        if ch == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                b'-' if self.peek_at(1) == Some(b'-') => {
+                    // MySQL requires whitespace, a control char (<= 0x20), or EOF after `--`.
+                    let is_comment = match self.peek_at(2) {
+                        None => true,
+                        Some(next) => next <= 0x20,
+                    };
+                    if !is_comment {
+                        return Ok(());
+                    }
+                    self.bump();
+                    self.bump();
+                    while let Some(ch) = self.bump() {
+                        if ch == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                b'/' if self.peek_at(1) == Some(b'*') => {
+                    let start = self.pos;
+                    let start_line = self.line;
+                    let start_col = self.col;
+                    if self.peek_at(2) == Some(b'!') {
+                        let end = (start + 3).min(self.bytes.len());
+                        return Err(SqlError::unsupported(
+                            "Executable comments (/*!...*/) are not supported",
+                            Some(Span::new(start, end, start_line, start_col)),
+                        ));
+                    }
+                    if matches!(self.peek_at(2), Some(b'M' | b'm')) && self.peek_at(3) == Some(b'!')
+                    {
+                        let end = (start + 4).min(self.bytes.len());
+                        return Err(SqlError::unsupported(
+                            "MariaDB executable comments (/*M!...*/) are not supported",
+                            Some(Span::new(start, end, start_line, start_col)),
+                        ));
+                    }
+                    self.bump();
+                    self.bump();
+                    let mut closed = false;
+                    while let Some(ch) = self.bump() {
+                        if ch == b'*' && self.peek() == Some(b'/') {
+                            self.bump();
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return Err(SqlError::syntax(
+                            "Unterminated block comment",
+                            Some(Span::new(start, self.pos, start_line, start_col)),
+                        ));
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// Reads the next token from the stream.
+    pub fn next_token(&mut self) -> Result<Token<'a>, SqlError> {
+        self.skip_whitespace_and_comments()?;
+
+        let start = self.pos;
+        let line = self.line;
+        let col = self.col;
+
+        let Some(b) = self.peek() else {
+            return Ok(Token {
+                kind: TokenKind::Eof,
+                span: Span::new(start, start, line, col),
+            });
+        };
+
+        let kind = match b {
+            b'(' => {
+                self.bump();
+                TokenKind::LParen
+            }
+            b')' => {
+                self.bump();
+                TokenKind::RParen
+            }
+            b',' => {
+                self.bump();
+                TokenKind::Comma
+            }
+            b';' => {
+                self.bump();
+                TokenKind::Semicolon
+            }
+            b'=' => {
+                self.bump();
+                TokenKind::Eq
+            }
+            b'+' => {
+                self.bump();
+                TokenKind::Plus
+            }
+            b'-' => {
+                self.bump();
+                TokenKind::Minus
+            }
+            b'?' => {
+                self.bump();
+                TokenKind::Question
+            }
+            b'\'' => self.lex_string(start, line, col)?,
+            b'`' => self.lex_quoted_ident(start, line, col)?,
+            b'0'..=b'9' => self.lex_integer(start, line, col)?,
+            _ if is_ident_start_byte(b, &self.src[self.pos..]) => self.lex_word(),
+            _ => {
+                let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+                let end = start + ch.len_utf8();
+                return Err(SqlError::syntax(
+                    format!("Unexpected character '{ch}' at line {line} column {col}"),
+                    Some(Span::new(start, end, line, col)),
+                ));
+            }
+        };
+
+        Ok(Token {
+            kind,
+            span: Span::new(start, self.pos, line, col),
+        })
+    }
+
+    fn lex_string(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        self.bump(); // opening '\''
+        let content_start = self.pos;
+        let mut owned: Option<String> = None;
+
+        while let Some(b) = self.peek() {
+            if b == b'\'' {
+                if self.peek_at(1) == Some(b'\'') {
+                    let buf = owned.get_or_insert_with(|| self.src[content_start..self.pos].into());
+                    buf.push('\'');
+                    self.bump();
+                    self.bump();
+                } else {
+                    let content_end = self.pos;
+                    self.bump(); // closing '\''
+                    let value = match owned {
+                        Some(s) => Cow::Owned(s),
+                        None => Cow::Borrowed(&self.src[content_start..content_end]),
+                    };
+                    return Ok(TokenKind::StrLit(value));
+                }
+            } else if b == b'\\' && !self.no_backslash_escapes {
+                let buf = owned.get_or_insert_with(|| self.src[content_start..self.pos].into());
+                self.bump(); // '\\'
+                let Some(next_ch) = self.src[self.pos..].chars().next() else {
+                    return Err(SqlError::syntax(
+                        "Unterminated string literal",
+                        Some(Span::new(start, self.pos, line, col)),
+                    ));
+                };
+                for _ in 0..next_ch.len_utf8() {
+                    self.bump();
+                }
+                match next_ch {
+                    '\'' => buf.push('\''),
+                    '"' => buf.push('"'),
+                    '\\' => buf.push('\\'),
+                    'n' => buf.push('\n'),
+                    'r' => buf.push('\r'),
+                    't' => buf.push('\t'),
+                    '0' => buf.push('\0'),
+                    'b' => buf.push('\x08'),
+                    'Z' => buf.push('\x1A'),
+                    '%' | '_' => {
+                        buf.push('\\');
+                        buf.push(next_ch);
+                    }
+                    other => buf.push(other),
+                }
+            } else if let Some(buf) = owned.as_mut() {
+                if b < 0x80 {
+                    self.bump();
+                    buf.push(b as char);
+                } else {
+                    let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+                    for _ in 0..ch.len_utf8() {
+                        self.bump();
+                    }
+                    buf.push(ch);
+                }
+            } else {
+                self.bump();
+            }
+        }
+
+        Err(SqlError::syntax(
+            "Unterminated string literal",
+            Some(Span::new(start, self.pos, line, col)),
+        ))
+    }
+
+    fn lex_quoted_ident(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        self.bump(); // opening '`'
+        let content_start = self.pos;
+        let mut owned: Option<String> = None;
+
+        while let Some(b) = self.peek() {
+            if b == b'`' {
+                if self.peek_at(1) == Some(b'`') {
+                    let buf = owned.get_or_insert_with(|| self.src[content_start..self.pos].into());
+                    buf.push('`');
+                    self.bump();
+                    self.bump();
+                } else {
+                    let content_end = self.pos;
+                    self.bump(); // closing '`'
+                    let value = match owned {
+                        Some(s) => Cow::Owned(s),
+                        None => Cow::Borrowed(&self.src[content_start..content_end]),
+                    };
+                    if value.is_empty() {
+                        return Err(SqlError::syntax(
+                            "Incorrect identifier name ''",
+                            Some(Span::new(start, self.pos, line, col)),
+                        ));
+                    }
+                    return Ok(TokenKind::QuotedIdent(value));
+                }
+            } else if let Some(buf) = owned.as_mut() {
+                if b < 0x80 {
+                    self.bump();
+                    buf.push(b as char);
+                } else {
+                    let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+                    for _ in 0..ch.len_utf8() {
+                        self.bump();
+                    }
+                    buf.push(ch);
+                }
+            } else {
+                self.bump();
+            }
+        }
+
+        Err(SqlError::syntax(
+            "Unterminated quoted identifier",
+            Some(Span::new(start, self.pos, line, col)),
+        ))
+    }
+
+    fn lex_integer(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        let mut value: u128 = 0;
+        let mut overflow = false;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut p = self.pos;
+
+        while p < len {
+            let b = bytes[p];
+            if b.is_ascii_digit() {
+                p += 1;
+                let digit = u128::from(b - b'0');
+                match value.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+                    Some(v) => value = v,
+                    None => overflow = true,
+                }
+            } else {
+                break;
+            }
+        }
+        self.col += p - self.pos;
+        self.pos = p;
+
+        if overflow {
+            return Err(SqlError::scalar_out_of_range(
+                format!(
+                    "Integer literal out of range: {}",
+                    &self.src[start..self.pos]
+                ),
+                Some(Span::new(start, self.pos, line, col)),
+            ));
+        }
+
+        Ok(TokenKind::IntLit(value))
+    }
+
+    fn lex_word(&mut self) -> TokenKind<'a> {
+        let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut p = self.pos;
+
+        while p < len {
+            let b = bytes[p];
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                p += 1;
+            } else if b >= 0x80 {
+                self.col += p - self.pos;
+                self.pos = p;
+                let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+                if ch.is_alphanumeric() || ch == '_' {
+                    self.pos += ch.len_utf8();
+                    self.col += 1;
+                    p = self.pos;
+                } else {
+                    return TokenKind::Word(&self.src[start..self.pos]);
+                }
+            } else {
+                break;
+            }
+        }
+        self.col += p - self.pos;
+        self.pos = p;
+        TokenKind::Word(&self.src[start..self.pos])
+    }
+}
+
+#[inline]
+fn is_ident_start_byte(b: u8, rest: &str) -> bool {
+    if b < 0x80 {
+        b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+    } else {
+        rest.chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+    }
+}
+
+/// Splits a multi-statement SQL script into individual statement slices.
+///
+/// Semicolons inside single-quoted strings, backtick-quoted identifiers, `--` line comments,
+/// `#` line comments, and `/* ... */` block comments never split a statement.
+/// Empty statements containing only whitespace and regular comments are omitted; malformed
+/// slices (such as unclosed strings/comments or executable comments) are preserved so the
+/// parser can report structured diagnostics.
+pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
+    let bytes = script.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut stmt_start = 0;
+    let mut has_content = false;
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b if b.is_ascii_whitespace() => {
+                i += 1;
+            }
+            b';' => {
+                if has_content {
+                    out.push(script[stmt_start..i].trim());
+                }
+                i += 1;
+                stmt_start = i;
+                has_content = false;
+            }
+            b'\'' => {
+                has_content = true;
+                i += 1;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else if c == b'\\' && !no_backslash_escapes {
+                        i += 1;
+                        if i < len {
+                            // Advance past one full UTF-8 character.
+                            let ch_len = script[i..].chars().next().map_or(1, char::len_utf8);
+                            i += ch_len;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'`' => {
+                has_content = true;
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'`' {
+                        if i + 1 < len && bytes[i + 1] == b'`' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'#' => {
+                i += 1;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                let is_comment = match bytes.get(i + 2) {
+                    None => true,
+                    Some(&next) => next <= 0x20,
+                };
+                if is_comment {
+                    i += 2;
+                    while i < len && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                } else {
+                    has_content = true;
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                let is_exec = bytes.get(i + 2) == Some(&b'!')
+                    || (matches!(bytes.get(i + 2), Some(b'M' | b'm'))
+                        && bytes.get(i + 3) == Some(&b'!'));
+                if is_exec {
+                    has_content = true;
+                }
+                i += 2;
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    // Preserve unclosed block comment so parser emits Syntax error.
+                    has_content = true;
+                }
+            }
+            _ => {
+                has_content = true;
+                i += 1;
+            }
+        }
+    }
+
+    if has_content {
+        let tail = script[stmt_start..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_keywords_table_is_strictly_sorted_and_bounded() {
+        for pair in RESERVED_KEYWORDS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "RESERVED_KEYWORDS not strictly sorted at {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for kw in RESERVED_KEYWORDS {
+            assert!(
+                kw.len() <= MAX_RESERVED_KEYWORD_LEN,
+                "keyword {kw} exceeds MAX_RESERVED_KEYWORD_LEN"
+            );
+            assert!(is_reserved_keyword(kw));
+            assert!(is_reserved_keyword(&kw.to_ascii_lowercase()));
+        }
+        assert!(!is_reserved_keyword("stock"));
+        assert!(!is_reserved_keyword("item"));
+        assert!(!is_reserved_keyword("qty"));
+        assert!(!is_reserved_keyword("id"));
+    }
+
+    #[test]
+    fn multiline_utf8_spans_are_exact() {
+        let sql = "SELECT 'café',\n  qty FROM stock;";
+        let mut lex = Lexer::new(sql, false);
+        let t1 = lex.next_token().unwrap();
+        assert_eq!(t1.span, Span::new(0, 6, 1, 1));
+        let t2 = lex.next_token().unwrap();
+        assert_eq!(t2.kind, TokenKind::StrLit(Cow::Borrowed("café")));
+        assert_eq!(t2.span.line, 1);
+        assert_eq!(t2.span.column, 8);
+        let _comma = lex.next_token().unwrap();
+        let t_qty = lex.next_token().unwrap();
+        assert_eq!(t_qty.kind, TokenKind::Word("qty"));
+        assert_eq!(t_qty.span.line, 2);
+        assert_eq!(t_qty.span.column, 3);
+    }
+
+    #[test]
+    fn split_statements_respects_quotes_backticks_and_comments() {
+        let script = "\
+            SELECT 'a;b';\n\
+            -- line;comment\n\
+            #\tcomment;2\n\
+            /* block;comment */ SELECT `col;name` FROM t;\n\
+            SELECT 1; --\n";
+        let stmts = split_statements(script, false);
+        assert_eq!(stmts.len(), 3);
+        assert_eq!(stmts[0], "SELECT 'a;b'");
+        assert!(stmts[1].ends_with("/* block;comment */ SELECT `col;name` FROM t"));
+        assert_eq!(stmts[2], "SELECT 1");
+    }
+}
