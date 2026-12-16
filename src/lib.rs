@@ -8,6 +8,7 @@ pub mod parser;
 pub mod protocol;
 pub mod server;
 pub mod session;
+pub mod storage;
 pub mod types;
 
 pub use catalog::{Catalog, ColumnDef, SharedCatalog, Table, TableSchema};
@@ -22,6 +23,9 @@ pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
 pub use session::{
     CatalogGuard, SERVER_VERSION, SERVER_VERSION_COMMENT, Session, SessionConfig, WarningEntry,
 };
+pub use storage::btree::BTreeStats;
+pub use storage::format::StorageError;
+pub use storage::{CatalogEntry, PersistentStore, StoreStats, TableLayoutMode};
 pub use types::{
     ColumnMeta, ColumnType, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING,
     QueryOutput, Value,

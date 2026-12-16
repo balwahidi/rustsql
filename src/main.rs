@@ -2,6 +2,7 @@
 
 use std::env;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
@@ -15,6 +16,7 @@ enum CliCommand {
     Script {
         continue_on_error: bool,
         config: SessionConfig,
+        data_dir: Option<PathBuf>,
     },
     Serve(ServerConfig),
 }
@@ -23,8 +25,9 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--max-connections <N>]\n\n\
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--max-connections <N>]\n\n\
          Script Options:\n  \
+           --data-dir <PATH>        Persist tables and catalog in <PATH> across runs\n  \
            --continue-on-error      Continue executing statements after errors\n  \
            --found-rows             Report matched rows instead of changed rows on UPDATE\n  \
            --no-backslash-escapes   Treat backslash literally inside string literals\n  \
@@ -33,6 +36,7 @@ fn print_root_help() {
            --port <PORT>            Loopback TCP port on 127.0.0.1 (0 for ephemeral)\n  \
            --user <USER>            Authenticated username\n  \
            --database <DB>          Database name\n  \
+           --data-dir <PATH>        Persist tables and catalog in <PATH> across restarts\n  \
            --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})"
     );
 }
@@ -41,6 +45,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut port: Option<u16> = None;
     let mut user: Option<String> = None;
     let mut database: Option<String> = None;
+    let mut data_dir: Option<PathBuf> = None;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
 
@@ -81,6 +86,23 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                     .get(i)
                     .ok_or_else(|| "Missing value for --database".to_owned())?;
                 database = Some(raw.clone());
+            }
+            "--data-dir" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --data-dir".to_owned())?;
+                if raw.is_empty() {
+                    return Err("--data-dir must not be empty".to_owned());
+                }
+                data_dir = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with("--data-dir=") => {
+                let raw = &other["--data-dir=".len()..];
+                if raw.is_empty() {
+                    return Err("--data-dir must not be empty".to_owned());
+                }
+                data_dir = Some(PathBuf::from(raw));
             }
             "--max-connections" => {
                 i += 1;
@@ -139,6 +161,9 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     if let Some(max_pkt) = max_packet_bytes {
         config = config.with_max_packet_bytes(max_pkt);
     }
+    if let Some(dir) = data_dir {
+        config = config.with_data_dir(dir);
+    }
     Ok(CliCommand::Serve(config))
 }
 
@@ -150,23 +175,44 @@ fn parse_args() -> Result<CliCommand, String> {
 
     let mut continue_on_error = false;
     let mut config = SessionConfig::default();
+    let mut data_dir: Option<PathBuf> = None;
 
-    for arg in &args {
-        match arg.as_str() {
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
             "--continue-on-error" => continue_on_error = true,
             "--found-rows" => config.found_rows = true,
             "--no-backslash-escapes" => config.no_backslash_escapes = true,
+            "--data-dir" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --data-dir".to_owned())?;
+                if raw.is_empty() {
+                    return Err("--data-dir must not be empty".to_owned());
+                }
+                data_dir = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with("--data-dir=") => {
+                let raw = &other["--data-dir=".len()..];
+                if raw.is_empty() {
+                    return Err("--data-dir must not be empty".to_owned());
+                }
+                data_dir = Some(PathBuf::from(raw));
+            }
             "-h" | "--help" => {
                 print_root_help();
                 return Ok(CliCommand::Help);
             }
             other => return Err(format!("Unknown option: {other}")),
         }
+        i += 1;
     }
 
     Ok(CliCommand::Script {
         continue_on_error,
         config,
+        data_dir,
     })
 }
 
@@ -266,6 +312,7 @@ fn main() -> ExitCode {
         CliCommand::Script {
             continue_on_error,
             config,
+            data_dir,
         } => {
             let mut script = String::new();
             if let Err(err) = io::stdin().read_to_string(&mut script) {
@@ -274,7 +321,16 @@ fn main() -> ExitCode {
             }
 
             let statements = split_statements(&script, config.no_backslash_escapes);
-            let mut session = Session::with_config(config);
+            let mut session = match data_dir {
+                Some(dir) => match Session::open_with_config(config, dir) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => Session::with_config(config),
+            };
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
             let mut had_error = false;
@@ -292,10 +348,16 @@ fn main() -> ExitCode {
                         let _ = out.flush();
                         eprintln!("{err}");
                         if !continue_on_error {
+                            let _ = session.flush();
                             return ExitCode::FAILURE;
                         }
                     }
                 }
+            }
+
+            if let Err(err) = session.flush() {
+                eprintln!("{err}");
+                return ExitCode::from(2);
             }
 
             if let Err(err) = out.flush() {

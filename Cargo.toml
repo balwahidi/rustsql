@@ -5,6 +5,7 @@ edition = "2024"
 description = "Single-node relational SQL engine in pure Rust"
 
 [dependencies]
+crc32fast = "=1.5.5"
 getrandom = "=0.2.17"
 sha2 = "=0.10.9"
 subtle = "=2.6.1"

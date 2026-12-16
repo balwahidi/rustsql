@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Keys;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::SqlError;
+use crate::storage::format::StorageError;
+use crate::storage::{CatalogEntry, PersistentStore, StoreStats};
 use crate::types::{ColumnMeta, ColumnType, Value};
 
 /// Definition of one column in a table schema.
@@ -166,59 +170,215 @@ impl Table {
     }
 }
 
-/// In-memory catalog owned by a `Session`.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug)]
+enum CatalogInner {
+    InMemory { tables: BTreeMap<String, Table> },
+    Persistent(PersistentStore),
+}
+
+enum TableNamesIter<'a> {
+    InMemory(Keys<'a, String, Table>),
+    Persistent(Vec<&'a str>, usize),
+}
+
+impl<'a> Iterator for TableNamesIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::InMemory(it) => it.next().map(String::as_str),
+            Self::Persistent(names, idx) => {
+                let item = names.get(*idx).copied();
+                if item.is_some() {
+                    *idx += 1;
+                }
+                item
+            }
+        }
+    }
+}
+
+/// Session catalog backed either by in-memory tables (Stage 1/2) or a persistent 8 KiB B+ tree
+/// `PersistentStore` (Stage 3+).
+#[derive(Debug)]
 pub struct Catalog {
-    tables: BTreeMap<String, Table>,
+    inner: CatalogInner,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Catalog {
+    /// Creates an empty in-memory catalog.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: CatalogInner::InMemory {
+                tables: BTreeMap::new(),
+            },
+        }
+    }
+
+    /// Opens or initializes a persistent catalog stored inside `data_dir`.
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, SqlError> {
+        Self::open_storage(data_dir).map_err(SqlError::from)
+    }
+
+    /// Opens or initializes a persistent catalog, preserving structured `StorageError` details.
+    pub fn open_storage(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let store = PersistentStore::open(data_dir)?;
+        Ok(Self {
+            inner: CatalogInner::Persistent(store),
+        })
+    }
+
+    /// Wraps an already-opened `PersistentStore` inside a `Catalog`.
+    pub fn from_persistent_store(store: PersistentStore) -> Self {
+        Self {
+            inner: CatalogInner::Persistent(store),
+        }
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        matches!(self.inner, CatalogInner::Persistent(_))
+    }
+
+    pub fn persistent_store(&self) -> Option<&PersistentStore> {
+        match &self.inner {
+            CatalogInner::Persistent(store) => Some(store),
+            CatalogInner::InMemory { .. } => None,
+        }
+    }
+
+    pub fn persistent_store_mut(&mut self) -> Option<&mut PersistentStore> {
+        match &mut self.inner {
+            CatalogInner::Persistent(store) => Some(store),
+            CatalogInner::InMemory { .. } => None,
+        }
+    }
+
+    /// Flushes and durably syncs all dirty pages if this catalog is persistent.
+    pub fn flush(&mut self) -> Result<(), SqlError> {
+        match &mut self.inner {
+            CatalogInner::InMemory { .. } => Ok(()),
+            CatalogInner::Persistent(store) => store.flush_and_sync().map_err(SqlError::from),
+        }
+    }
+
+    /// Runs full storage integrity verification if this catalog is persistent.
+    pub fn verify_integrity(&mut self) -> Result<Option<StoreStats>, StorageError> {
+        match &mut self.inner {
+            CatalogInner::InMemory { .. } => Ok(None),
+            CatalogInner::Persistent(store) => store.verify_integrity().map(Some),
+        }
     }
 
     pub fn clear(&mut self) {
-        self.tables.clear();
+        match &mut self.inner {
+            CatalogInner::InMemory { tables } => tables.clear(),
+            CatalogInner::Persistent(store) => {
+                let _ = store.clear_all_tables();
+            }
+        }
     }
 
     pub fn table_count(&self) -> usize {
-        self.tables.len()
+        match &self.inner {
+            CatalogInner::InMemory { tables } => tables.len(),
+            CatalogInner::Persistent(store) => store.table_count(),
+        }
     }
 
     pub fn table_names(&self) -> impl Iterator<Item = &str> {
-        self.tables.keys().map(String::as_str)
+        match &self.inner {
+            CatalogInner::InMemory { tables } => TableNamesIter::InMemory(tables.keys()),
+            CatalogInner::Persistent(store) => {
+                TableNamesIter::Persistent(store.table_names().collect(), 0)
+            }
+        }
+    }
+
+    pub fn has_table(&self, name: &str) -> bool {
+        match &self.inner {
+            CatalogInner::InMemory { tables } => tables.contains_key(name),
+            CatalogInner::Persistent(store) => store.get_entry(name).is_some(),
+        }
+    }
+
+    pub fn get_schema(&self, name: &str) -> Result<&TableSchema, SqlError> {
+        match &self.inner {
+            CatalogInner::InMemory { tables } => tables
+                .get(name)
+                .map(|t| &t.schema)
+                .ok_or_else(|| SqlError::unknown_table(name, None)),
+            CatalogInner::Persistent(store) => store
+                .get_entry(name)
+                .map(|e| &e.schema)
+                .ok_or_else(|| SqlError::unknown_table(name, None)),
+        }
+    }
+
+    pub fn get_catalog_entry(&self, name: &str) -> Option<&CatalogEntry> {
+        match &self.inner {
+            CatalogInner::InMemory { .. } => None,
+            CatalogInner::Persistent(store) => store.get_entry(name),
+        }
     }
 
     pub fn create_table(&mut self, schema: TableSchema) -> Result<(), SqlError> {
-        if self.tables.contains_key(&schema.name) {
+        if self.has_table(&schema.name) {
             return Err(SqlError::duplicate_table(&schema.name, None));
         }
-        let name = schema.name.clone();
-        self.tables.insert(name, Table::new(schema));
-        Ok(())
+        match &mut self.inner {
+            CatalogInner::InMemory { tables } => {
+                let name = schema.name.clone();
+                tables.insert(name, Table::new(schema));
+                Ok(())
+            }
+            CatalogInner::Persistent(store) => {
+                store.create_table(schema).map_err(SqlError::from)?;
+                Ok(())
+            }
+        }
     }
 
     pub fn get_table(&self, name: &str) -> Result<&Table, SqlError> {
-        self.tables
-            .get(name)
-            .ok_or_else(|| SqlError::unknown_table(name, None))
+        match &self.inner {
+            CatalogInner::InMemory { tables } => tables
+                .get(name)
+                .ok_or_else(|| SqlError::unknown_table(name, None)),
+            CatalogInner::Persistent(_) => Err(SqlError::unsupported(
+                "Direct in-memory Table reference is not available for persistent catalogs",
+                None,
+            )),
+        }
     }
 
     pub fn get_table_mut(&mut self, name: &str) -> Result<&mut Table, SqlError> {
-        self.tables
-            .get_mut(name)
-            .ok_or_else(|| SqlError::unknown_table(name, None))
+        match &mut self.inner {
+            CatalogInner::InMemory { tables } => tables
+                .get_mut(name)
+                .ok_or_else(|| SqlError::unknown_table(name, None)),
+            CatalogInner::Persistent(_) => Err(SqlError::unsupported(
+                "Direct in-memory Table reference is not available for persistent catalogs",
+                None,
+            )),
+        }
     }
 
     pub fn estimated_memory_bytes(&self) -> usize {
-        self.tables
-            .values()
-            .map(Table::estimated_memory_bytes)
-            .sum()
+        match &self.inner {
+            CatalogInner::InMemory { tables } => {
+                tables.values().map(Table::estimated_memory_bytes).sum()
+            }
+            CatalogInner::Persistent(store) => store.estimated_memory_bytes(),
+        }
     }
 }
 
-/// Thread-safe handle to a shared in-memory `Catalog` across concurrent sessions.
+/// Thread-safe handle to a shared `Catalog` (in-memory or persistent) across concurrent sessions.
 #[derive(Debug, Default, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,
@@ -227,6 +387,11 @@ pub struct SharedCatalog {
 impl SharedCatalog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Opens or initializes a persistent `SharedCatalog` stored inside `data_dir`.
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, SqlError> {
+        Ok(Self::from_catalog(Catalog::open(data_dir)?))
     }
 
     pub fn from_catalog(catalog: Catalog) -> Self {
@@ -239,6 +404,10 @@ impl SharedCatalog {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn flush(&self) -> Result<(), SqlError> {
+        self.lock().flush()
     }
 
     pub fn clear(&self) {

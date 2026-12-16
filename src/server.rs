@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -30,6 +31,7 @@ pub struct ServerConfig {
     pub max_packet_bytes: usize,
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
+    pub data_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -44,6 +46,7 @@ impl fmt::Debug for ServerConfig {
             .field("max_packet_bytes", &self.max_packet_bytes)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
+            .field("data_dir", &self.data_dir)
             .finish()
     }
 }
@@ -64,6 +67,7 @@ impl ServerConfig {
             max_packet_bytes: DEFAULT_MAX_PACKET_BYTES,
             read_timeout: None,
             write_timeout: Some(Duration::from_secs(30)),
+            data_dir: None,
         }
     }
 
@@ -79,6 +83,11 @@ impl ServerConfig {
 
     pub fn with_read_timeout(mut self, read_timeout: Option<Duration>) -> Self {
         self.read_timeout = read_timeout;
+        self
+    }
+
+    pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(data_dir.into());
         self
     }
 }
@@ -113,9 +122,16 @@ pub struct LoopbackServer {
 }
 
 impl LoopbackServer {
-    /// Binds a fresh `LoopbackServer` with an empty `SharedCatalog`.
+    /// Binds a `LoopbackServer`, opening a persistent `SharedCatalog` when `config.data_dir` is
+    /// set or an empty in-memory `SharedCatalog` otherwise.
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
-        Self::bind_with_catalog(config, SharedCatalog::new())
+        let catalog = match &config.data_dir {
+            Some(dir) => {
+                SharedCatalog::open(dir).map_err(|err| io::Error::other(err.to_string()))?
+            }
+            None => SharedCatalog::new(),
+        };
+        Self::bind_with_catalog(config, catalog)
     }
 
     /// Binds a `LoopbackServer` sharing `catalog` across all connections.
@@ -263,7 +279,8 @@ impl LoopbackServer {
         self.active_connections.load(Ordering::Acquire)
     }
 
-    /// Signals the listener to stop accepting new connections and joins the accept thread.
+    /// Signals the listener to stop accepting new connections, joins the accept thread, and
+    /// flushes/syncs the catalog cleanly.
     pub fn shutdown(&mut self) {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
             // Wake the blocking `TcpListener::accept()` call cleanly.
@@ -272,6 +289,7 @@ impl LoopbackServer {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        let _ = self.catalog.flush();
     }
 }
 

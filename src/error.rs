@@ -37,6 +37,7 @@ pub enum ErrorCategory {
     Protocol,
     Unsupported,
     LimitExceeded,
+    Storage,
 }
 
 /// Structured SQL error carrying MySQL-compatible `errno` and `SQLSTATE`.
@@ -264,6 +265,10 @@ impl SqlError {
             "Too many connections",
             None,
         )
+    }
+
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Storage, 1030, "HY000", message, None)
     }
 }
 

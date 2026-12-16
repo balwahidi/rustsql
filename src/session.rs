@@ -1,15 +1,18 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Deref;
+use std::path::Path;
 use std::sync::MutexGuard;
 
 use crate::ast::{
-    AutocommitValue, BinaryOp, CreateTableStmt, DeleteStmt, Expr, ExprKind, InsertStmt, SelectItem,
-    SelectStmt, SetStmt, SortDirection, Statement, UpdateStmt, WhereEq,
+    AutocommitValue, BinaryOp, CreateTableStmt, DeleteStmt, Expr, ExprKind, Ident, InsertStmt,
+    SelectItem, SelectStmt, SetStmt, SortDirection, Statement, UpdateStmt, WhereEq,
 };
 use crate::catalog::{Catalog, ColumnDef, SharedCatalog, Table, TableSchema, TableStorage};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::parser::parse_statement;
+use crate::storage::format::{MAX_KEY_BYTES, StorageError, encode_i32_key, encode_i64_key};
+use crate::storage::{KeyedRow, PersistentStore};
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value};
 
 /// Server version string advertised in `HandshakeV10` and `SELECT @@version`.
@@ -78,7 +81,7 @@ impl Default for SessionConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum CatalogBackend {
     Owned(Catalog),
     Shared(SharedCatalog),
@@ -102,10 +105,10 @@ impl Deref for CatalogGuard<'_> {
     }
 }
 
-/// Stateful in-memory SQL execution session.
+/// Stateful SQL execution session backed by either an in-memory or persistent `Catalog`.
 ///
 /// CLI, native Rust callers, and protocol adapters all execute statements through this API.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Session {
     config: SessionConfig,
     catalog: CatalogBackend,
@@ -131,6 +134,30 @@ impl Session {
             last_warnings: Vec::new(),
             last_info: None,
         }
+    }
+
+    /// Creates a session owning an existing `Catalog` (in-memory or persistent).
+    pub fn with_owned_catalog(config: SessionConfig, catalog: Catalog) -> Self {
+        Self {
+            config,
+            catalog: CatalogBackend::Owned(catalog),
+            last_warnings: Vec::new(),
+            last_info: None,
+        }
+    }
+
+    /// Opens or initializes a persistent session backed by `data_dir` with default config.
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, SqlError> {
+        Self::open_with_config(SessionConfig::default(), data_dir)
+    }
+
+    /// Opens or initializes a persistent session backed by `data_dir` with `config`.
+    pub fn open_with_config(
+        config: SessionConfig,
+        data_dir: impl AsRef<Path>,
+    ) -> Result<Self, SqlError> {
+        let catalog = Catalog::open(data_dir)?;
+        Ok(Self::with_owned_catalog(config, catalog))
     }
 
     /// Creates a session backed by a thread-safe `SharedCatalog` so multiple connections
@@ -163,7 +190,8 @@ impl Session {
         }
     }
 
-    fn with_catalog_mut<R>(&mut self, f: impl FnOnce(&mut Catalog) -> R) -> R {
+    /// Runs a mutable closure against the underlying catalog (locking if shared).
+    pub fn with_catalog_mut<R>(&mut self, f: impl FnOnce(&mut Catalog) -> R) -> R {
         match &mut self.catalog {
             CatalogBackend::Owned(c) => f(c),
             CatalogBackend::Shared(sc) => {
@@ -171,6 +199,11 @@ impl Session {
                 f(&mut guard)
             }
         }
+    }
+
+    /// Flushes and durably syncs any dirty pages if this session is backed by a persistent catalog.
+    pub fn flush(&mut self) -> Result<(), SqlError> {
+        self.with_catalog_mut(Catalog::flush)
     }
 
     /// Returns a guard dereferencing to the session's `Catalog` (locking if shared).
@@ -267,14 +300,8 @@ impl Session {
 
         let result = match stmt {
             Statement::Select(s) => {
-                let config = &self.config;
-                match &self.catalog {
-                    CatalogBackend::Owned(c) => exec_select(c, config, s, params),
-                    CatalogBackend::Shared(sc) => {
-                        let guard = sc.lock();
-                        exec_select(&guard, config, s, params)
-                    }
-                }
+                let config = self.config.clone();
+                self.with_catalog_mut(|cat| exec_select(cat, &config, s, params))
             }
             Statement::CreateTable(c) => self.with_catalog_mut(|cat| exec_create_table(cat, c)),
             Statement::Insert(i) => {
@@ -304,19 +331,16 @@ impl Session {
             Statement::Set(s) => self.exec_set(s),
             Statement::ShowWarnings => unreachable!(),
             Statement::ShowCreateTable(ident) => self.with_catalog(|cat| {
-                let table = cat
-                    .get_table(ident.name.as_ref())
+                let schema = cat
+                    .get_schema(ident.name.as_ref())
                     .map_err(|_| SqlError::unknown_table(ident.name.as_ref(), Some(ident.span)))?;
-                let ddl = table.schema.render_create_table_ddl();
+                let ddl = schema.render_create_table_ddl();
                 Ok(QueryOutput::Rows {
                     columns: vec![
                         ColumnMeta::new("Table", "", ColumnType::Varchar(64), true, false),
                         ColumnMeta::new("Create Table", "", ColumnType::Varchar(1024), true, false),
                     ],
-                    rows: vec![vec![
-                        Value::Text(table.schema.name.clone()),
-                        Value::Text(ddl),
-                    ]],
+                    rows: vec![vec![Value::Text(schema.name.clone()), Value::Text(ddl)]],
                 })
             }),
             Statement::Use(ident) => {
@@ -489,7 +513,7 @@ fn exec_create_table(
     catalog: &mut Catalog,
     stmt: &CreateTableStmt<'_>,
 ) -> Result<QueryOutput, SqlError> {
-    if catalog.get_table(stmt.table.name.as_ref()).is_ok() {
+    if catalog.has_table(stmt.table.name.as_ref()) {
         return Err(SqlError::duplicate_table(
             stmt.table.name.as_ref(),
             Some(stmt.table.span),
@@ -534,7 +558,7 @@ fn exec_create_table(
 }
 
 fn exec_select(
-    catalog: &Catalog,
+    catalog: &mut Catalog,
     config: &SessionConfig,
     stmt: &SelectStmt<'_>,
     params: &[Value],
@@ -555,6 +579,10 @@ fn exec_select(
         }
         return Ok(QueryOutput::Rows { columns, rows });
     };
+
+    if catalog.is_persistent() {
+        return exec_select_persistent(catalog, config, stmt, from_ident, params);
+    }
 
     let table = catalog
         .get_table(from_ident.name.as_ref())
@@ -640,6 +668,9 @@ fn exec_insert(
     stmt: &InsertStmt<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
+    if catalog.is_persistent() {
+        return exec_insert_persistent(catalog, config, strict_mode, stmt, params);
+    }
     let table = catalog
         .get_table(stmt.table.name.as_ref())
         .map_err(|_| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
@@ -772,6 +803,9 @@ fn exec_update(
     stmt: &UpdateStmt<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
+    if catalog.is_persistent() {
+        return exec_update_persistent(catalog, config, stmt, params);
+    }
     let table = catalog
         .get_table(stmt.table.name.as_ref())
         .map_err(|_| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
@@ -1038,6 +1072,9 @@ fn exec_delete(
     stmt: &DeleteStmt<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
+    if catalog.is_persistent() {
+        return exec_delete_persistent(catalog, config, stmt, params);
+    }
     let table = catalog
         .get_table(stmt.table.name.as_ref())
         .map_err(|_| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
@@ -1122,6 +1159,425 @@ fn exec_delete(
         matched_rows: deleted,
         changed_rows: deleted,
         affected_rows: deleted,
+    })
+}
+
+fn encode_pk_value(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u8>>, SqlError> {
+    let Some(pk_col) = schema.pk_index else {
+        return Ok(None);
+    };
+    let key = match (schema.columns[pk_col].col_type, &row[pk_col]) {
+        (ColumnType::Int, Value::Int(k)) => encode_i32_key(*k).to_vec(),
+        (ColumnType::BigInt, Value::BigInt(k)) => encode_i64_key(*k).to_vec(),
+        (ColumnType::Varchar(_), Value::Text(s)) => {
+            if s.len() > MAX_KEY_BYTES {
+                return Err(StorageError::KeyTooLarge {
+                    len: s.len(),
+                    max: MAX_KEY_BYTES,
+                }
+                .into());
+            }
+            s.as_bytes().to_vec()
+        }
+        _ => unreachable!("validated primary key value"),
+    };
+    Ok(Some(key))
+}
+
+/// If `bound_where` is a constant equality predicate on the table's primary key:
+/// - returns `Some(Some(encoded_key))` when a single B+ tree point lookup suffices,
+/// - returns `Some(None)` when the predicate can match zero rows (e.g. out-of-range integer or NULL),
+/// - returns `None` when a full B+ tree leaf-chain scan is required.
+fn try_extract_point_pk(
+    schema: &TableSchema,
+    bound_where: Option<&BoundWhere<'_>>,
+) -> Option<Option<Vec<u8>>> {
+    let pk_col = schema.pk_index?;
+    let BoundWhere::Const { col_idx, rhs } = bound_where? else {
+        return None;
+    };
+    if *col_idx != pk_col {
+        return None;
+    }
+    match (schema.columns[pk_col].col_type, rhs) {
+        (ColumnType::Int, EvalValue::Int(n)) => {
+            Some(i32::try_from(*n).ok().map(|k| encode_i32_key(k).to_vec()))
+        }
+        (ColumnType::BigInt, EvalValue::Int(n)) => {
+            Some(i64::try_from(*n).ok().map(|k| encode_i64_key(k).to_vec()))
+        }
+        (ColumnType::Varchar(_), EvalValue::Text(s)) => {
+            if s.len() <= MAX_KEY_BYTES {
+                Some(Some(s.as_bytes().to_vec()))
+            } else {
+                Some(None)
+            }
+        }
+        (_, EvalValue::Null) => Some(None),
+        _ => Some(None),
+    }
+}
+
+struct StagedPersistentUpdate {
+    old_key: Vec<u8>,
+    new_key: Vec<u8>,
+    new_row: Vec<Value>,
+    changed: bool,
+}
+
+fn collect_persistent_matches(
+    store: &mut PersistentStore,
+    schema: &TableSchema,
+    bound_where: Option<&BoundWhere<'_>>,
+    config: &SessionConfig,
+    params: &[Value],
+) -> Result<Vec<KeyedRow>, SqlError> {
+    if let Some(opt_key) = try_extract_point_pk(schema, bound_where) {
+        let mut out = Vec::new();
+        if let Some(key) = opt_key
+            && let Some(row) = store.get_row(&schema.name, &key).map_err(SqlError::from)?
+        {
+            out.push((key, row));
+        }
+        return Ok(out);
+    }
+
+    let all = store.scan_rows(&schema.name).map_err(SqlError::from)?;
+    let mut matched = Vec::new();
+    for (key, row) in all {
+        if row_matches(schema, &row, bound_where, config, params)? {
+            matched.push((key, row));
+        }
+    }
+    Ok(matched)
+}
+
+fn exec_select_persistent(
+    catalog: &mut Catalog,
+    config: &SessionConfig,
+    stmt: &SelectStmt<'_>,
+    from_ident: &Ident<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let schema = catalog
+        .get_schema(from_ident.name.as_ref())
+        .map_err(|_| SqlError::unknown_table(from_ident.name.as_ref(), Some(from_ident.span)))?
+        .clone();
+
+    let mut columns = Vec::with_capacity(stmt.projection.len());
+    for item in &stmt.projection {
+        columns.push(resolve_select_meta(item, Some(&schema), config, params)?);
+    }
+
+    let order_col_idx = match &stmt.order_by {
+        Some(ob) => {
+            let (idx, _) = schema.find_column(ob.column.name.as_ref()).ok_or_else(|| {
+                SqlError::unknown_column(
+                    ob.column.name.as_ref(),
+                    "order clause",
+                    Some(ob.column.span),
+                )
+            })?;
+            Some((idx, ob.direction))
+        }
+        None => None,
+    };
+
+    let bound_where = match &stmt.where_clause {
+        Some(w) => Some(bind_where(w, &schema, config, params)?),
+        None => None,
+    };
+
+    let store = catalog
+        .persistent_store_mut()
+        .expect("checked persistent catalog");
+    let mut matched: Vec<Vec<Value>> =
+        collect_persistent_matches(store, &schema, bound_where.as_ref(), config, params)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
+
+    if let Some((sort_idx, direction)) = order_col_idx
+        && matched.len() > 1
+    {
+        let already_pk_asc = direction == SortDirection::Asc && schema.pk_index == Some(sort_idx);
+        if !already_pk_asc {
+            matched.sort_by(|a, b| match direction {
+                SortDirection::Asc => a[sort_idx].cmp(&b[sort_idx]),
+                SortDirection::Desc => b[sort_idx].cmp(&a[sort_idx]),
+            });
+        }
+    }
+
+    if let Some(lim) = stmt.limit {
+        matched.truncate(lim);
+    }
+
+    let mut rows = Vec::with_capacity(matched.len());
+    for row_vec in &matched {
+        let mut out_row = Vec::with_capacity(stmt.projection.len());
+        for item in &stmt.projection {
+            out_row.push(eval_projected_value(
+                &item.expr,
+                Some((&schema, row_vec.as_slice())),
+                config,
+                params,
+                "field list",
+            )?);
+        }
+        rows.push(out_row);
+    }
+
+    Ok(QueryOutput::Rows { columns, rows })
+}
+
+fn exec_insert_persistent(
+    catalog: &mut Catalog,
+    config: &SessionConfig,
+    strict_mode: bool,
+    stmt: &InsertStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let schema = catalog
+        .get_schema(stmt.table.name.as_ref())
+        .map_err(|_| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?
+        .clone();
+
+    let mut target_indices = Vec::with_capacity(stmt.columns.len());
+    let mut col_present = vec![false; schema.columns.len()];
+    for ident in &stmt.columns {
+        let (idx, _) = schema.find_column(ident.name.as_ref()).ok_or_else(|| {
+            SqlError::unknown_column(ident.name.as_ref(), "field list", Some(ident.span))
+        })?;
+        if col_present[idx] {
+            return Err(SqlError::duplicate_insert_column(
+                ident.name.as_ref(),
+                Some(ident.span),
+            ));
+        }
+        col_present[idx] = true;
+        target_indices.push(idx);
+    }
+
+    for (idx, col) in schema.columns.iter().enumerate() {
+        if col.not_null && !col_present[idx] {
+            return Err(SqlError::missing_required_field(&col.name));
+        }
+    }
+
+    let store = catalog
+        .persistent_store_mut()
+        .expect("checked persistent catalog");
+
+    let mut staged_rows: Vec<(Option<Vec<u8>>, Vec<Value>)> = Vec::with_capacity(stmt.rows.len());
+    let check_batch_dups = stmt.rows.len() > 1;
+    let mut batch_pks: Option<HashSet<Vec<u8>>> = None;
+
+    for (row_offset, exprs) in stmt.rows.iter().enumerate() {
+        let row_num = row_offset + 1;
+        if exprs.len() != target_indices.len() {
+            return Err(SqlError::column_count_mismatch(row_num));
+        }
+
+        let mut row = vec![Value::Null; schema.columns.len()];
+        for (&col_idx, expr) in target_indices.iter().zip(exprs.iter()) {
+            let eval_val = eval_expr(expr, None, config, params, "field list")?;
+            row[col_idx] =
+                coerce_for_column(eval_val, &schema.columns[col_idx], row_num, strict_mode)?;
+        }
+
+        let maybe_key = encode_pk_value(&schema, &row)?;
+        if let (Some(pk_col), Some(key)) = (schema.pk_index, maybe_key.as_ref()) {
+            if store
+                .contains_key(&schema.name, key)
+                .map_err(SqlError::from)?
+            {
+                return Err(SqlError::duplicate_primary_key(
+                    &schema.name,
+                    &row[pk_col].to_string(),
+                ));
+            }
+            if check_batch_dups {
+                let set = batch_pks.get_or_insert_with(|| HashSet::with_capacity(stmt.rows.len()));
+                if !set.insert(key.clone()) {
+                    return Err(SqlError::duplicate_primary_key(
+                        &schema.name,
+                        &row[pk_col].to_string(),
+                    ));
+                }
+            }
+        }
+
+        staged_rows.push((maybe_key, row));
+    }
+
+    let inserted = staged_rows.len() as u64;
+    store
+        .insert_rows(&schema.name, staged_rows)
+        .map_err(SqlError::from)?;
+
+    Ok(QueryOutput::Exec {
+        matched_rows: inserted,
+        changed_rows: inserted,
+        affected_rows: inserted,
+    })
+}
+
+fn exec_update_persistent(
+    catalog: &mut Catalog,
+    config: &SessionConfig,
+    stmt: &UpdateStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let schema = catalog
+        .get_schema(stmt.table.name.as_ref())
+        .map_err(|_| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?
+        .clone();
+
+    let mut target_cols = Vec::with_capacity(stmt.assignments.len());
+    for assign in &stmt.assignments {
+        let (idx, _) = schema
+            .find_column(assign.column.name.as_ref())
+            .ok_or_else(|| {
+                SqlError::unknown_column(
+                    assign.column.name.as_ref(),
+                    "field list",
+                    Some(assign.column.span),
+                )
+            })?;
+        validate_expr_columns(&assign.value, Some(&schema), params, "field list")?;
+        target_cols.push(idx);
+    }
+
+    let bound_where = match &stmt.where_clause {
+        Some(w) => Some(bind_where(w, &schema, config, params)?),
+        None => None,
+    };
+
+    let strict_mode = config.strict_mode;
+    let store = catalog
+        .persistent_store_mut()
+        .expect("checked persistent catalog");
+    let matched = collect_persistent_matches(store, &schema, bound_where.as_ref(), config, params)?;
+
+    let mut updates: Vec<StagedPersistentUpdate> = Vec::with_capacity(matched.len());
+    let mut pk_changed_any = false;
+
+    for (i, (old_key, old_row)) in matched.into_iter().enumerate() {
+        let mut new_row = old_row.clone();
+        for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
+            let eval_val = eval_expr(
+                &assign.value,
+                Some((&schema, old_row.as_slice())),
+                config,
+                params,
+                "field list",
+            )?;
+            new_row[col_idx] =
+                coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?;
+        }
+        let new_key = match encode_pk_value(&schema, &new_row)? {
+            Some(k) => k,
+            None => old_key.clone(),
+        };
+        if new_key != old_key {
+            pk_changed_any = true;
+        }
+        let changed = new_row != old_row;
+        updates.push(StagedPersistentUpdate {
+            old_key,
+            new_key,
+            new_row,
+            changed,
+        });
+    }
+
+    if pk_changed_any {
+        let pk_col = schema.pk_index.expect("pk_changed_any implies pk_index");
+        let removed: HashSet<&[u8]> = updates.iter().map(|u| u.old_key.as_slice()).collect();
+        let mut new_set: HashSet<&[u8]> = HashSet::with_capacity(updates.len());
+        for u in &updates {
+            if !new_set.insert(u.new_key.as_slice())
+                || (!removed.contains(u.new_key.as_slice())
+                    && store
+                        .contains_key(&schema.name, &u.new_key)
+                        .map_err(SqlError::from)?)
+            {
+                return Err(SqlError::duplicate_primary_key(
+                    &schema.name,
+                    &u.new_row[pk_col].to_string(),
+                ));
+            }
+        }
+    }
+
+    let matched_rows = updates.len() as u64;
+    let changed_rows = updates.iter().filter(|u| u.changed).count() as u64;
+    let affected_rows = if config.found_rows {
+        matched_rows
+    } else {
+        changed_rows
+    };
+
+    if pk_changed_any {
+        let delete_keys: Vec<Vec<u8>> = updates.iter().map(|u| u.old_key.clone()).collect();
+        let upserts: Vec<KeyedRow> = updates
+            .into_iter()
+            .map(|u| (u.new_key, u.new_row))
+            .collect();
+        store
+            .apply_updates(&schema.name, &delete_keys, &upserts)
+            .map_err(SqlError::from)?;
+    } else if changed_rows > 0 {
+        let upserts: Vec<KeyedRow> = updates
+            .into_iter()
+            .filter(|u| u.changed)
+            .map(|u| (u.old_key, u.new_row))
+            .collect();
+        store
+            .apply_updates(&schema.name, &[], &upserts)
+            .map_err(SqlError::from)?;
+    }
+
+    Ok(QueryOutput::Exec {
+        matched_rows,
+        changed_rows,
+        affected_rows,
+    })
+}
+
+fn exec_delete_persistent(
+    catalog: &mut Catalog,
+    config: &SessionConfig,
+    stmt: &DeleteStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let schema = catalog
+        .get_schema(stmt.table.name.as_ref())
+        .map_err(|_| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?
+        .clone();
+
+    let bound_where = match &stmt.where_clause {
+        Some(w) => Some(bind_where(w, &schema, config, params)?),
+        None => None,
+    };
+
+    let store = catalog
+        .persistent_store_mut()
+        .expect("checked persistent catalog");
+    let matched = collect_persistent_matches(store, &schema, bound_where.as_ref(), config, params)?;
+    let keys: Vec<Vec<u8>> = matched.into_iter().map(|(k, _)| k).collect();
+    let count = keys.len() as u64;
+    if count > 0 {
+        store
+            .delete_keys(&schema.name, &keys)
+            .map_err(SqlError::from)?;
+    }
+
+    Ok(QueryOutput::Exec {
+        matched_rows: count,
+        changed_rows: count,
+        affected_rows: count,
     })
 }
 

@@ -1,0 +1,682 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::storage::format::{
+    INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
+    stamp_page_checksum, verify_page,
+};
+
+/// Default bounded page cache size (`512 * 8 KiB = 4 MiB`).
+pub const DEFAULT_MAX_CACHED_PAGES: usize = 512;
+
+/// Minimum allowed page cache capacity so multi-level B+ tree splits never thrash.
+pub const MIN_CACHED_PAGES: usize = 8;
+
+/// Database data file name inside a RustSQL data directory.
+pub const DB_FILE_NAME: &str = "rustsql.db";
+
+/// Exclusive directory lock file name inside a RustSQL data directory.
+pub const LOCK_FILE_NAME: &str = "rustsql.lock";
+
+/// Clean page-level I/O abstraction so Stage 4's Redo WAL and deterministic `FaultDisk`
+/// slot cleanly underneath `Pager` without changing storage engine logic.
+pub trait PageStore: Send {
+    /// Returns the total number of full 8 KiB pages currently stored.
+    /// Fails with `StorageError::TruncatedFile` if the byte size is not aligned to `PAGE_SIZE`.
+    fn page_count(&self) -> Result<u32, StorageError>;
+
+    /// Reads the raw 8 KiB page at `page_id` into `buf`.
+    fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError>;
+
+    /// Writes the raw 8 KiB page at `page_id` from `buf`, extending the store if needed.
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError>;
+
+    /// Flushes all written data and metadata durably to stable storage.
+    fn sync_all(&mut self) -> Result<(), StorageError>;
+
+    /// Truncates the backing store to exactly `page_count` pages.
+    fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError>;
+}
+
+/// Real file-backed `PageStore` owning `<data_dir>/rustsql.db` and an OS-enforced exclusive lock
+/// on `<data_dir>/rustsql.lock`.
+pub struct FilePageStore {
+    data_dir: PathBuf,
+    db_file: File,
+    _lock_file: File,
+}
+
+impl fmt::Debug for FilePageStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FilePageStore")
+            .field("data_dir", &self.data_dir)
+            .finish()
+    }
+}
+
+impl FilePageStore {
+    /// Opens or creates `<data_dir>/rustsql.db` after acquiring an exclusive OS lock on
+    /// `<data_dir>/rustsql.lock`. Fails with `StorageError::DirectoryLocked` if another handle
+    /// already holds the lock.
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let dir = data_dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let mut lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(StorageError::DirectoryLocked(dir));
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(StorageError::Io(err));
+            }
+        }
+
+        // Write diagnostic PID into the lock file (best-effort; OS lock enforces exclusivity).
+        let _ = lock_file.set_len(0);
+        let _ = lock_file.seek(SeekFrom::Start(0));
+        let _ = writeln!(lock_file, "{}", std::process::id());
+        let _ = lock_file.flush();
+
+        let db_path = dir.join(DB_FILE_NAME);
+        let db_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&db_path)?;
+
+        Ok(Self {
+            data_dir: dir,
+            db_file,
+            _lock_file: lock_file,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+}
+
+impl PageStore for FilePageStore {
+    fn page_count(&self) -> Result<u32, StorageError> {
+        let len = self.db_file.metadata()?.len();
+        let page_size_u64 = PAGE_SIZE as u64;
+        if len % page_size_u64 != 0 {
+            let expected_min_bytes = ((len / page_size_u64) + 1) * page_size_u64;
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: len,
+                expected_min_bytes,
+            });
+        }
+        let pages = len / page_size_u64;
+        u32::try_from(pages).map_err(|_| StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("database file page count {pages} exceeds u32::MAX"),
+        })
+    }
+
+    fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let offset = u64::from(page_id) * PAGE_SIZE as u64;
+        let end = offset + PAGE_SIZE as u64;
+        let file_len = self.db_file.metadata()?.len();
+        if end > file_len {
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: file_len,
+                expected_min_bytes: end,
+            });
+        }
+        self.db_file.seek(SeekFrom::Start(offset))?;
+        self.db_file.read_exact(buf)?;
+        Ok(())
+    }
+
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let offset = u64::from(page_id) * PAGE_SIZE as u64;
+        self.db_file.seek(SeekFrom::Start(offset))?;
+        self.db_file.write_all(buf)?;
+        Ok(())
+    }
+
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        self.db_file.sync_all()?;
+        Ok(())
+    }
+
+    fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError> {
+        let target = u64::from(page_count) * PAGE_SIZE as u64;
+        self.db_file.set_len(target)?;
+        Ok(())
+    }
+}
+
+/// Deterministic in-memory `PageStore` for unit tests and Stage 4 `FaultDisk` wrappers.
+#[derive(Debug, Default, Clone)]
+pub struct MemPageStore {
+    pages: Vec<[u8; PAGE_SIZE]>,
+    sync_count: u64,
+}
+
+impl MemPageStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sync_count(&self) -> u64 {
+        self.sync_count
+    }
+
+    pub fn raw_pages(&self) -> &[[u8; PAGE_SIZE]] {
+        &self.pages
+    }
+
+    pub fn raw_pages_mut(&mut self) -> &mut Vec<[u8; PAGE_SIZE]> {
+        &mut self.pages
+    }
+}
+
+impl PageStore for MemPageStore {
+    fn page_count(&self) -> Result<u32, StorageError> {
+        u32::try_from(self.pages.len()).map_err(|_| StorageError::CorruptPage {
+            page_id: 0,
+            reason: "in-memory page count exceeds u32::MAX".to_owned(),
+        })
+    }
+
+    fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let idx = page_id as usize;
+        let page = self
+            .pages
+            .get(idx)
+            .ok_or_else(|| StorageError::TruncatedFile {
+                actual_bytes: (self.pages.len() as u64) * PAGE_SIZE as u64,
+                expected_min_bytes: (u64::from(page_id) + 1) * PAGE_SIZE as u64,
+            })?;
+        buf.copy_from_slice(page);
+        Ok(())
+    }
+
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let idx = page_id as usize;
+        if idx >= self.pages.len() {
+            self.pages.resize(idx + 1, [0u8; PAGE_SIZE]);
+        }
+        self.pages[idx].copy_from_slice(buf);
+        Ok(())
+    }
+
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        self.sync_count = self.sync_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError> {
+        self.pages.truncate(page_count as usize);
+        Ok(())
+    }
+}
+
+struct CachedPage {
+    data: Box<[u8; PAGE_SIZE]>,
+    dirty: bool,
+    ref_bit: bool,
+}
+
+/// Checksummed 8 KiB page manager with bounded CLOCK cache, free-list recycling, and WAL dirty-page hooks.
+pub struct Pager {
+    store: Box<dyn PageStore>,
+    superblock: Superblock,
+    superblock_dirty: bool,
+    cache: HashMap<u32, CachedPage>,
+    clock_ring: Vec<u32>,
+    clock_hand: usize,
+    max_cached_pages: usize,
+}
+
+impl fmt::Debug for Pager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pager")
+            .field("superblock", &self.superblock)
+            .field("superblock_dirty", &self.superblock_dirty)
+            .field("cached_pages", &self.cache.len())
+            .field("max_cached_pages", &self.max_cached_pages)
+            .finish()
+    }
+}
+
+impl Pager {
+    /// Opens an existing database or initializes a fresh Superblock on Page 0 if empty.
+    pub fn open(
+        mut store: Box<dyn PageStore>,
+        max_cached_pages: usize,
+    ) -> Result<Self, StorageError> {
+        let capacity = max_cached_pages.max(MIN_CACHED_PAGES);
+        let page_count = store.page_count()?;
+
+        let superblock = if page_count == 0 {
+            let sb = Superblock::new_empty();
+            let page0 = sb.encode_page();
+            store.write_page(0, &page0)?;
+            store.sync_all()?;
+            sb
+        } else {
+            let mut page0 = [0u8; PAGE_SIZE];
+            store.read_page(0, &mut page0)?;
+            Superblock::decode_and_verify(&page0, page_count)?
+        };
+
+        Ok(Self {
+            store,
+            superblock,
+            superblock_dirty: false,
+            cache: HashMap::with_capacity(capacity.min(64)),
+            clock_ring: Vec::with_capacity(capacity.min(64)),
+            clock_hand: 0,
+            max_cached_pages: capacity,
+        })
+    }
+
+    pub fn superblock(&self) -> &Superblock {
+        &self.superblock
+    }
+
+    pub fn superblock_mut(&mut self) -> &mut Superblock {
+        self.superblock_dirty = true;
+        &mut self.superblock
+    }
+
+    pub fn cached_page_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.cache.len() * (PAGE_SIZE + std::mem::size_of::<CachedPage>() + 16)
+    }
+
+    fn evict_one_if_full(&mut self) -> Result<(), StorageError> {
+        if self.cache.len() < self.max_cached_pages {
+            return Ok(());
+        }
+        debug_assert!(!self.clock_ring.is_empty());
+
+        loop {
+            if self.clock_hand >= self.clock_ring.len() {
+                self.clock_hand = 0;
+            }
+            let pid = self.clock_ring[self.clock_hand];
+            let should_evict = match self.cache.get_mut(&pid) {
+                Some(entry) if entry.ref_bit => {
+                    entry.ref_bit = false;
+                    false
+                }
+                Some(_) => true,
+                None => true,
+            };
+
+            if should_evict {
+                self.clock_ring.swap_remove(self.clock_hand);
+                if self.clock_hand >= self.clock_ring.len() {
+                    self.clock_hand = 0;
+                }
+                if let Some(entry) = self.cache.remove(&pid)
+                    && entry.dirty
+                {
+                    self.store.write_page(pid, &entry.data)?;
+                }
+                return Ok(());
+            } else {
+                self.clock_hand = (self.clock_hand + 1) % self.clock_ring.len();
+            }
+        }
+    }
+
+    /// Reads and verifies an 8 KiB data page (`page_id >= 1`), populating the bounded cache.
+    pub fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError> {
+        if page_id == INVALID_PAGE_ID || page_id >= self.superblock.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "page_id {page_id} out of valid range 1..{}",
+                    self.superblock.total_pages
+                ),
+            });
+        }
+
+        if self.cache.contains_key(&page_id) {
+            let entry = self.cache.get_mut(&page_id).expect("checked present");
+            entry.ref_bit = true;
+            return Ok(&entry.data);
+        }
+
+        self.evict_one_if_full()?;
+
+        let mut buf = Box::new([0u8; PAGE_SIZE]);
+        self.store.read_page(page_id, &mut buf)?;
+        verify_page(&buf, page_id)?;
+
+        self.cache.insert(
+            page_id,
+            CachedPage {
+                data: buf,
+                dirty: false,
+                ref_bit: true,
+            },
+        );
+        self.clock_ring.push(page_id);
+        Ok(&self.cache.get(&page_id).expect("just inserted").data)
+    }
+
+    /// Reads a verified heap-allocated copy of an 8 KiB data page (avoids 8 KiB stack frames).
+    pub fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+        let slice = self.read_page(page_id)?;
+        let mut boxed = Box::new([0u8; PAGE_SIZE]);
+        boxed.copy_from_slice(slice);
+        Ok(boxed)
+    }
+
+    /// Stamps the CRC32 checksum on `data` and writes it into the dirty cache for `page_id`.
+    pub fn write_page(
+        &mut self,
+        page_id: u32,
+        mut data: Box<[u8; PAGE_SIZE]>,
+    ) -> Result<(), StorageError> {
+        if page_id == INVALID_PAGE_ID || page_id >= self.superblock.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "write page_id {page_id} out of valid range 1..{}",
+                    self.superblock.total_pages
+                ),
+            });
+        }
+        let header = PageHeader::decode(data.as_ref(), page_id)?;
+        if header.page_id != page_id {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "write page header page_id {} does not match target {page_id}",
+                    header.page_id
+                ),
+            });
+        }
+        stamp_page_checksum(&mut data);
+
+        if let Some(entry) = self.cache.get_mut(&page_id) {
+            entry.data = data;
+            entry.dirty = true;
+            entry.ref_bit = true;
+            return Ok(());
+        }
+
+        self.evict_one_if_full()?;
+        self.cache.insert(
+            page_id,
+            CachedPage {
+                data,
+                dirty: true,
+                ref_bit: true,
+            },
+        );
+        self.clock_ring.push(page_id);
+        Ok(())
+    }
+
+    /// Allocates a page ID, popping from the on-disk free-list chain before extending the file.
+    pub fn alloc_page(&mut self) -> Result<u32, StorageError> {
+        if self.superblock.free_list_head != INVALID_PAGE_ID {
+            let head = self.superblock.free_list_head;
+            if self.superblock.free_page_count == 0 {
+                return Err(StorageError::CorruptPage {
+                    page_id: head,
+                    reason: "free_list_head is non-zero while free_page_count is 0".to_owned(),
+                });
+            }
+            let page_copy = self.read_page_box(head)?;
+            let header = PageHeader::decode(page_copy.as_ref(), head)?;
+            if header.page_type != PageType::FreeList {
+                return Err(StorageError::CorruptPage {
+                    page_id: head,
+                    reason: format!(
+                        "expected FreeList page at head {head}, found {:?}",
+                        header.page_type
+                    ),
+                });
+            }
+            let next = header.aux0;
+            if next >= self.superblock.total_pages {
+                return Err(StorageError::CorruptPage {
+                    page_id: head,
+                    reason: format!(
+                        "free-list next pointer {next} out of bounds (total_pages={})",
+                        self.superblock.total_pages
+                    ),
+                });
+            }
+            if next == head {
+                return Err(StorageError::CorruptPage {
+                    page_id: head,
+                    reason: "self-referential cycle in free-list".to_owned(),
+                });
+            }
+            self.superblock.free_list_head = next;
+            self.superblock.free_page_count -= 1;
+            self.superblock_dirty = true;
+            return Ok(head);
+        }
+
+        let new_id = self.superblock.total_pages;
+        self.superblock.total_pages =
+            new_id
+                .checked_add(1)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: new_id,
+                    reason: "database exceeded maximum page count (u32::MAX)".to_owned(),
+                })?;
+        self.superblock_dirty = true;
+
+        // Seed cache with a valid checksummed placeholder page until caller writes actual content.
+        let mut init = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::FreeList, new_id).encode(init.as_mut());
+        self.write_page(new_id, init)?;
+        Ok(new_id)
+    }
+
+    /// Reclaims `page_id` by formatting it as a checksummed `FreeList` page and pushing it onto
+    /// the superblock free-list chain.
+    pub fn free_page(&mut self, page_id: u32) -> Result<(), StorageError> {
+        if page_id == INVALID_PAGE_ID || page_id >= self.superblock.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "cannot free invalid page_id {page_id} (total_pages={})",
+                    self.superblock.total_pages
+                ),
+            });
+        }
+        let mut page = Box::new([0u8; PAGE_SIZE]);
+        let mut header = PageHeader::new(PageType::FreeList, page_id);
+        header.aux0 = self.superblock.free_list_head;
+        header.encode(page.as_mut());
+        self.write_page(page_id, page)?;
+
+        self.superblock.free_list_head = page_id;
+        self.superblock.free_page_count = self
+            .superblock
+            .free_page_count
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id,
+                reason: "free_page_count overflow".to_owned(),
+            })?;
+        self.superblock_dirty = true;
+        Ok(())
+    }
+
+    /// Snapshots all currently dirty page images (including Page 0 if dirty) without clearing
+    /// dirty flags. Designed as the Stage 4 Redo WAL full-page-image hook.
+    pub fn dirty_pages(&self) -> Vec<(u32, [u8; PAGE_SIZE])> {
+        let mut out = Vec::new();
+        for (&pid, entry) in &self.cache {
+            if entry.dirty {
+                out.push((pid, *entry.data));
+            }
+        }
+        if self.superblock_dirty {
+            out.push((0, self.superblock.encode_page()));
+        }
+        out.sort_unstable_by_key(|(pid, _)| *pid);
+        out
+    }
+
+    /// Snapshots all dirty page images and clears dirty flags (for Stage 4 WAL capture).
+    pub fn take_dirty_pages(&mut self) -> Vec<(u32, [u8; PAGE_SIZE])> {
+        let mut out = Vec::new();
+        for (&pid, entry) in &mut self.cache {
+            if entry.dirty {
+                out.push((pid, *entry.data));
+                entry.dirty = false;
+            }
+        }
+        if self.superblock_dirty {
+            self.superblock.generation = self.superblock.generation.saturating_add(1);
+            out.push((0, self.superblock.encode_page()));
+            self.superblock_dirty = false;
+        }
+        out.sort_unstable_by_key(|(pid, _)| *pid);
+        out
+    }
+
+    /// Writes all dirty data pages (in ascending page-ID order) and the Superblock to the store.
+    pub fn flush_dirty_pages(&mut self) -> Result<(), StorageError> {
+        let mut dirty_ids: Vec<u32> = self
+            .cache
+            .iter()
+            .filter_map(|(&pid, entry)| entry.dirty.then_some(pid))
+            .collect();
+        dirty_ids.sort_unstable();
+
+        for pid in dirty_ids {
+            if let Some(entry) = self.cache.get_mut(&pid) {
+                self.store.write_page(pid, &entry.data)?;
+                entry.dirty = false;
+            }
+        }
+
+        if self.superblock_dirty {
+            self.superblock.generation = self.superblock.generation.saturating_add(1);
+            let page0 = self.superblock.encode_page();
+            self.store.write_page(0, &page0)?;
+            self.superblock_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Flushes all dirty pages and issues `sync_all()` on the underlying `PageStore`.
+    pub fn flush_and_sync(&mut self) -> Result<(), StorageError> {
+        self.flush_dirty_pages()?;
+        self.store.sync_all()?;
+        Ok(())
+    }
+
+    /// Walks and validates the entire on-disk free-list chain, returning all free page IDs.
+    pub fn verify_free_list(&mut self) -> Result<Vec<u32>, StorageError> {
+        let mut free_ids = Vec::with_capacity(self.superblock.free_page_count as usize);
+        let mut seen = HashSet::with_capacity(self.superblock.free_page_count as usize);
+        let mut cur = self.superblock.free_list_head;
+        let max_steps = self.superblock.total_pages;
+
+        while cur != INVALID_PAGE_ID {
+            if free_ids.len() as u32 >= max_steps || !seen.insert(cur) {
+                return Err(StorageError::CorruptPage {
+                    page_id: cur,
+                    reason: "cycle detected in free-list chain".to_owned(),
+                });
+            }
+            let page = self.read_page_box(cur)?;
+            let header = PageHeader::decode(page.as_ref(), cur)?;
+            if header.page_type != PageType::FreeList {
+                return Err(StorageError::CorruptPage {
+                    page_id: cur,
+                    reason: format!(
+                        "non-FreeList page {:?} found inside free-list chain",
+                        header.page_type
+                    ),
+                });
+            }
+            free_ids.push(cur);
+            cur = header.aux0;
+        }
+
+        if free_ids.len() as u32 != self.superblock.free_page_count {
+            return Err(StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!(
+                    "free-list length {} does not match superblock free_page_count {}",
+                    free_ids.len(),
+                    self.superblock.free_page_count
+                ),
+            });
+        }
+
+        Ok(free_ids)
+    }
+}
+
+impl Drop for Pager {
+    fn drop(&mut self) {
+        if self.superblock_dirty || self.cache.values().any(|e| e.dirty) {
+            let _ = self.flush_and_sync();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mem_pager_alloc_free_reuse_and_eviction() {
+        let store = MemPageStore::new();
+        let mut pager = Pager::open(Box::new(store), 8).unwrap();
+        assert_eq!(pager.superblock().total_pages, 1);
+
+        let mut allocated = Vec::new();
+        for _ in 0..20 {
+            let pid = pager.alloc_page().unwrap();
+            let mut page = Box::new([0u8; PAGE_SIZE]);
+            PageHeader::new(PageType::BTreeLeaf, pid).encode(page.as_mut());
+            pager.write_page(pid, page).unwrap();
+            allocated.push(pid);
+        }
+        assert_eq!(pager.superblock().total_pages, 21);
+        assert!(pager.cached_page_count() <= 8);
+
+        // Free 10 pages and verify free-list integrity.
+        for &pid in &allocated[5..15] {
+            pager.free_page(pid).unwrap();
+        }
+        assert_eq!(pager.superblock().free_page_count, 10);
+        assert_eq!(pager.verify_free_list().unwrap().len(), 10);
+
+        // Next 10 allocations reuse freed pages without growing total_pages!
+        for _ in 0..10 {
+            let reused = pager.alloc_page().unwrap();
+            assert!(allocated[5..15].contains(&reused));
+        }
+        assert_eq!(pager.superblock().total_pages, 21);
+        assert_eq!(pager.superblock().free_page_count, 0);
+
+        pager.flush_and_sync().unwrap();
+    }
+}

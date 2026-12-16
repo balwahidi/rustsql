@@ -1,0 +1,1822 @@
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
+use crate::storage::format::{
+    INVALID_PAGE_ID, MAX_INLINE_VALUE_BYTES, MAX_KEY_BYTES, MAX_VALUE_BYTES,
+    OVERFLOW_INLINE_PREFIX, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError,
+};
+use crate::storage::pager::Pager;
+
+const USABLE_PAGE_BYTES: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
+const SLOT_SIZE: usize = 4;
+const OVERFLOW_PAYLOAD_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
+const MAX_TREE_DEPTH: usize = 64;
+
+const CELL_FLAG_INLINE: u8 = 0;
+const CELL_FLAG_OVERFLOW: u8 = 1;
+
+/// Target left-leaf fill ratio during rightmost sequential appends (90% of usable bytes).
+/// Directly applies Gate B E04/E05 findings to avoid symmetric 50/50 sequential split bloat.
+const RIGHTMOST_SPLIT_TARGET_BYTES: usize = (USABLE_PAGE_BYTES * 90) / 100;
+
+/// Raw `(key_bytes, value_bytes)` entry returned by B+ tree scans.
+pub type KeyValuePair = (Vec<u8>, Vec<u8>);
+
+/// Diagnostic and occupancy metrics collected for a B+ tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BTreeStats {
+    pub leaf_pages: u32,
+    pub internal_pages: u32,
+    pub overflow_pages: u32,
+    pub height: u32,
+    pub entry_count: u64,
+    pub logical_bytes: u64,
+    pub leaf_live_bytes: u64,
+    pub leaf_capacity_bytes: u64,
+}
+
+impl BTreeStats {
+    pub fn total_pages(&self) -> u32 {
+        self.leaf_pages + self.internal_pages + self.overflow_pages
+    }
+
+    /// Fraction of allocated leaf-page bytes occupied by header, slot directory, and live cells.
+    pub fn leaf_fill_factor(&self) -> f64 {
+        if self.leaf_capacity_bytes == 0 {
+            0.0
+        } else {
+            self.leaf_live_bytes as f64 / self.leaf_capacity_bytes as f64
+        }
+    }
+
+    /// Space amplification factor (`total_tree_bytes / logical_key_value_bytes`).
+    pub fn space_amplification(&self) -> f64 {
+        if self.logical_bytes == 0 {
+            0.0
+        } else {
+            (u64::from(self.total_pages()) * PAGE_SIZE as u64) as f64 / self.logical_bytes as f64
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LeafCellRef<'a> {
+    key: &'a [u8],
+    inline_val: &'a [u8],
+    overflow: Option<(u32, u32)>, // (total_val_len, overflow_head)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InternalCellRef<'a> {
+    key: &'a [u8],
+    right_child: u32,
+}
+
+#[inline]
+const fn pack_aux0(cell_count: u16, free_end: u16) -> u32 {
+    (cell_count as u32) | ((free_end as u32) << 16)
+}
+
+#[inline]
+const fn unpack_aux0(aux0: u32) -> (u16, u16) {
+    ((aux0 & 0xFFFF) as u16, ((aux0 >> 16) & 0xFFFF) as u16)
+}
+
+fn validate_slotted_layout(
+    page_id: u32,
+    cell_count: u16,
+    free_end: u16,
+) -> Result<(usize, usize), StorageError> {
+    let count = cell_count as usize;
+    let fe = free_end as usize;
+    let slot_end = PAGE_HEADER_SIZE + count * SLOT_SIZE;
+    if fe > PAGE_SIZE || slot_end > fe {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!(
+                "invalid slotted page bounds: cell_count={count}, slot_end={slot_end}, free_end={fe}"
+            ),
+        });
+    }
+    Ok((count, fe))
+}
+
+fn read_slot(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+    cell_count: usize,
+    free_end: usize,
+    idx: usize,
+) -> Result<(usize, usize), StorageError> {
+    if idx >= cell_count {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!("slot index {idx} out of bounds (cell_count={cell_count})"),
+        });
+    }
+    let pos = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+    let offset = u16::from_le_bytes([page[pos], page[pos + 1]]) as usize;
+    let len = u16::from_le_bytes([page[pos + 2], page[pos + 3]]) as usize;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| StorageError::CorruptPage {
+            page_id,
+            reason: "slot offset+len overflow".to_owned(),
+        })?;
+    if offset < free_end || end > PAGE_SIZE {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!(
+                "slot {idx} range [{offset}..{end}) outside valid payload region [{free_end}..{PAGE_SIZE})"
+            ),
+        });
+    }
+    Ok((offset, len))
+}
+
+fn write_slot(page: &mut [u8; PAGE_SIZE], idx: usize, offset: u16, len: u16) {
+    let pos = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+    page[pos..pos + 2].copy_from_slice(&offset.to_le_bytes());
+    page[pos + 2..pos + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+fn parse_leaf_cell(cell: &[u8], page_id: u32) -> Result<LeafCellRef<'_>, StorageError> {
+    if cell.len() < 6 {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!("leaf cell too short ({} bytes)", cell.len()),
+        });
+    }
+    let key_len = u16::from_le_bytes([cell[0], cell[1]]) as usize;
+    let flags = cell[2];
+    let inline_len = u16::from_le_bytes([cell[4], cell[5]]) as usize;
+
+    match flags {
+        CELL_FLAG_INLINE => {
+            let expected = 6usize
+                .checked_add(key_len)
+                .and_then(|v| v.checked_add(inline_len))
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id,
+                    reason: "leaf inline cell length overflow".to_owned(),
+                })?;
+            if expected != cell.len() {
+                return Err(StorageError::CorruptPage {
+                    page_id,
+                    reason: format!(
+                        "leaf inline cell length mismatch: header implies {expected}, slot has {}",
+                        cell.len()
+                    ),
+                });
+            }
+            let key = &cell[6..6 + key_len];
+            let inline_val = &cell[6 + key_len..6 + key_len + inline_len];
+            Ok(LeafCellRef {
+                key,
+                inline_val,
+                overflow: None,
+            })
+        }
+        CELL_FLAG_OVERFLOW => {
+            if cell.len() < 14 {
+                return Err(StorageError::CorruptPage {
+                    page_id,
+                    reason: format!("leaf overflow cell too short ({} bytes)", cell.len()),
+                });
+            }
+            let total_val_len = u32::from_le_bytes([cell[6], cell[7], cell[8], cell[9]]);
+            let overflow_head = u32::from_le_bytes([cell[10], cell[11], cell[12], cell[13]]);
+            let expected = 14usize
+                .checked_add(key_len)
+                .and_then(|v| v.checked_add(inline_len))
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id,
+                    reason: "leaf overflow cell length overflow".to_owned(),
+                })?;
+            if expected != cell.len() {
+                return Err(StorageError::CorruptPage {
+                    page_id,
+                    reason: format!(
+                        "leaf overflow cell length mismatch: header implies {expected}, slot has {}",
+                        cell.len()
+                    ),
+                });
+            }
+            if overflow_head == INVALID_PAGE_ID {
+                return Err(StorageError::CorruptPage {
+                    page_id,
+                    reason: "overflow leaf cell has invalid head page 0".to_owned(),
+                });
+            }
+            if (total_val_len as usize) <= inline_len || (total_val_len as usize) > MAX_VALUE_BYTES
+            {
+                return Err(StorageError::CorruptPage {
+                    page_id,
+                    reason: format!(
+                        "invalid overflow total_val_len {total_val_len} (inline={inline_len})"
+                    ),
+                });
+            }
+            let key = &cell[14..14 + key_len];
+            let inline_val = &cell[14 + key_len..14 + key_len + inline_len];
+            Ok(LeafCellRef {
+                key,
+                inline_val,
+                overflow: Some((total_val_len, overflow_head)),
+            })
+        }
+        other => Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!("unknown leaf cell flags 0x{other:02x}"),
+        }),
+    }
+}
+
+fn parse_internal_cell(cell: &[u8], page_id: u32) -> Result<InternalCellRef<'_>, StorageError> {
+    if cell.len() < 6 {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!("internal cell too short ({} bytes)", cell.len()),
+        });
+    }
+    let key_len = u16::from_le_bytes([cell[0], cell[1]]) as usize;
+    let right_child = u32::from_le_bytes([cell[2], cell[3], cell[4], cell[5]]);
+    let expected = 6usize
+        .checked_add(key_len)
+        .ok_or_else(|| StorageError::CorruptPage {
+            page_id,
+            reason: "internal cell length overflow".to_owned(),
+        })?;
+    if expected != cell.len() {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!(
+                "internal cell length mismatch: header implies {expected}, slot has {}",
+                cell.len()
+            ),
+        });
+    }
+    if right_child == INVALID_PAGE_ID {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: "internal cell has invalid right_child 0".to_owned(),
+        });
+    }
+    Ok(InternalCellRef {
+        key: &cell[6..6 + key_len],
+        right_child,
+    })
+}
+
+fn encode_inline_leaf_cell(key: &[u8], val: &[u8]) -> Vec<u8> {
+    let mut cell = Vec::with_capacity(6 + key.len() + val.len());
+    cell.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    cell.push(CELL_FLAG_INLINE);
+    cell.push(0);
+    cell.extend_from_slice(&(val.len() as u16).to_le_bytes());
+    cell.extend_from_slice(key);
+    cell.extend_from_slice(val);
+    cell
+}
+
+fn encode_overflow_leaf_cell(
+    key: &[u8],
+    inline_prefix: &[u8],
+    total_val_len: u32,
+    overflow_head: u32,
+) -> Vec<u8> {
+    let mut cell = Vec::with_capacity(14 + key.len() + inline_prefix.len());
+    cell.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    cell.push(CELL_FLAG_OVERFLOW);
+    cell.push(0);
+    cell.extend_from_slice(&(inline_prefix.len() as u16).to_le_bytes());
+    cell.extend_from_slice(&total_val_len.to_le_bytes());
+    cell.extend_from_slice(&overflow_head.to_le_bytes());
+    cell.extend_from_slice(key);
+    cell.extend_from_slice(inline_prefix);
+    cell
+}
+
+fn encode_internal_cell(key: &[u8], right_child: u32) -> Vec<u8> {
+    let mut cell = Vec::with_capacity(6 + key.len());
+    cell.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    cell.extend_from_slice(&right_child.to_le_bytes());
+    cell.extend_from_slice(key);
+    cell
+}
+
+fn init_leaf_page(page_id: u32, prev_leaf: u32, next_leaf: u32) -> Box<[u8; PAGE_SIZE]> {
+    let mut page = Box::new([0u8; PAGE_SIZE]);
+    let mut header = PageHeader::new(PageType::BTreeLeaf, page_id);
+    header.aux0 = pack_aux0(0, PAGE_SIZE as u16);
+    header.aux1 = prev_leaf;
+    header.aux2 = next_leaf;
+    header.encode(page.as_mut());
+    page
+}
+
+fn init_internal_page(page_id: u32, leftmost_child: u32, height: u32) -> Box<[u8; PAGE_SIZE]> {
+    let mut page = Box::new([0u8; PAGE_SIZE]);
+    let mut header = PageHeader::new(PageType::BTreeInternal, page_id);
+    header.aux0 = pack_aux0(0, PAGE_SIZE as u16);
+    header.aux1 = leftmost_child;
+    header.aux2 = height;
+    header.encode(page.as_mut());
+    page
+}
+
+fn rebuild_leaf_page(
+    page_id: u32,
+    prev_leaf: u32,
+    next_leaf: u32,
+    cells: &[Vec<u8>],
+) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+    let mut page = init_leaf_page(page_id, prev_leaf, next_leaf);
+    let mut free_end = PAGE_SIZE;
+    let slot_end = PAGE_HEADER_SIZE + cells.len() * SLOT_SIZE;
+    for (idx, cell) in cells.iter().enumerate() {
+        if free_end < slot_end + cell.len() {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: "cells overflow leaf page during rebuild".to_owned(),
+            });
+        }
+        free_end -= cell.len();
+        page[free_end..free_end + cell.len()].copy_from_slice(cell);
+        write_slot(page.as_mut(), idx, free_end as u16, cell.len() as u16);
+    }
+    let aux0 = pack_aux0(cells.len() as u16, free_end as u16);
+    page[20..24].copy_from_slice(&aux0.to_le_bytes());
+    Ok(page)
+}
+
+fn rebuild_internal_page(
+    page_id: u32,
+    leftmost_child: u32,
+    height: u32,
+    cells: &[Vec<u8>],
+) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+    let mut page = init_internal_page(page_id, leftmost_child, height);
+    let mut free_end = PAGE_SIZE;
+    let slot_end = PAGE_HEADER_SIZE + cells.len() * SLOT_SIZE;
+    for (idx, cell) in cells.iter().enumerate() {
+        if free_end < slot_end + cell.len() {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: "cells overflow internal page during rebuild".to_owned(),
+            });
+        }
+        free_end -= cell.len();
+        page[free_end..free_end + cell.len()].copy_from_slice(cell);
+        write_slot(page.as_mut(), idx, free_end as u16, cell.len() as u16);
+    }
+    let aux0 = pack_aux0(cells.len() as u16, free_end as u16);
+    page[20..24].copy_from_slice(&aux0.to_le_bytes());
+    Ok(page)
+}
+
+fn extract_all_cells(page: &[u8; PAGE_SIZE], page_id: u32) -> Result<Vec<Vec<u8>>, StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    let (cell_count, free_end) = unpack_aux0(header.aux0);
+    let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let (off, len) = read_slot(page, page_id, count, fe, idx)?;
+        out.push(page[off..off + len].to_vec());
+    }
+    Ok(out)
+}
+
+fn compact_slotted_page(page: &mut [u8; PAGE_SIZE], page_id: u32) -> Result<(), StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    let cells = extract_all_cells(page, page_id)?;
+    let rebuilt = match header.page_type {
+        PageType::BTreeLeaf => rebuild_leaf_page(page_id, header.aux1, header.aux2, &cells)?,
+        PageType::BTreeInternal => {
+            rebuild_internal_page(page_id, header.aux1, header.aux2, &cells)?
+        }
+        other => {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!("cannot compact non-btree page {other:?}"),
+            });
+        }
+    };
+    page.copy_from_slice(rebuilt.as_ref());
+    Ok(())
+}
+
+/// Binary searches a leaf page for `target_key`.
+/// Returns `Ok(Ok(idx))` if exact match found, or `Ok(Err(insert_idx))` if absent.
+fn search_leaf(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+    target_key: &[u8],
+) -> Result<Result<usize, usize>, StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    let (cell_count, free_end) = unpack_aux0(header.aux0);
+    let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
+
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (off, len) = read_slot(page, page_id, count, fe, mid)?;
+        let cell = parse_leaf_cell(&page[off..off + len], page_id)?;
+        match cell.key.cmp(target_key) {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
+/// Finds the child branch index in an internal page (`0` = `leftmost_child`, `i + 1` = `cell[i].right_child`).
+fn search_internal_branch(
+    page: &[u8; PAGE_SIZE],
+    page_id: u32,
+    target_key: &[u8],
+) -> Result<(usize, u32), StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    let (cell_count, free_end) = unpack_aux0(header.aux0);
+    let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
+
+    // First index `idx` where `cell[idx].key > target_key`.
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (off, len) = read_slot(page, page_id, count, fe, mid)?;
+        let cell = parse_internal_cell(&page[off..off + len], page_id)?;
+        if cell.key <= target_key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if lo == 0 {
+        let leftmost = header.aux1;
+        if leftmost == INVALID_PAGE_ID {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: "internal node has invalid leftmost_child 0".to_owned(),
+            });
+        }
+        Ok((0, leftmost))
+    } else {
+        let (off, len) = read_slot(page, page_id, count, fe, lo - 1)?;
+        let cell = parse_internal_cell(&page[off..off + len], page_id)?;
+        Ok((lo, cell.right_child))
+    }
+}
+
+/// Tries inserting a pre-encoded cell into a slotted page at `insert_idx`, compacting first if needed.
+/// Returns `Ok(true)` if inserted, `Ok(false)` if the page does not have enough space and must split.
+fn try_insert_cell_at(
+    page: &mut [u8; PAGE_SIZE],
+    page_id: u32,
+    insert_idx: usize,
+    cell: &[u8],
+) -> Result<bool, StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    let (cell_count, free_end) = unpack_aux0(header.aux0);
+    let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
+    if insert_idx > count {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!("insert_idx {insert_idx} > cell_count {count}"),
+        });
+    }
+
+    let slot_end = PAGE_HEADER_SIZE + count * SLOT_SIZE;
+    let contiguous_free = fe - slot_end;
+    let needed = SLOT_SIZE + cell.len();
+
+    if contiguous_free < needed {
+        // Compute live payload bytes to check whether in-page compaction suffices.
+        let mut live_bytes = 0usize;
+        for idx in 0..count {
+            let (_, len) = read_slot(page, page_id, count, fe, idx)?;
+            live_bytes += len;
+        }
+        let total_after = (count + 1) * SLOT_SIZE + live_bytes + cell.len();
+        if total_after > USABLE_PAGE_BYTES {
+            return Ok(false);
+        }
+        compact_slotted_page(page, page_id)?;
+    }
+
+    // Re-read free_end after possible compaction.
+    let header2 = PageHeader::decode(page, page_id)?;
+    let (cc2, fe2) = unpack_aux0(header2.aux0);
+    let (count2, free_end2) = validate_slotted_layout(page_id, cc2, fe2)?;
+    let new_off = free_end2 - cell.len();
+    page[new_off..new_off + cell.len()].copy_from_slice(cell);
+
+    // Shift slots [insert_idx..count2] right by 1 slot.
+    let src_start = PAGE_HEADER_SIZE + insert_idx * SLOT_SIZE;
+    let src_end = PAGE_HEADER_SIZE + count2 * SLOT_SIZE;
+    page.copy_within(src_start..src_end, src_start + SLOT_SIZE);
+    write_slot(page, insert_idx, new_off as u16, cell.len() as u16);
+
+    let new_aux0 = pack_aux0((count2 + 1) as u16, new_off as u16);
+    page[20..24].copy_from_slice(&new_aux0.to_le_bytes());
+    Ok(true)
+}
+
+/// Tries replacing slot `slot_idx` in a leaf page with `new_cell`, compacting if needed.
+/// Returns `Ok(true)` if replaced in place, `Ok(false)` if the page must split.
+fn try_replace_slot_cell(
+    page: &mut [u8; PAGE_SIZE],
+    page_id: u32,
+    slot_idx: usize,
+    new_cell: &[u8],
+) -> Result<bool, StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    let (cell_count, free_end) = unpack_aux0(header.aux0);
+    let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
+    let (old_off, old_len) = read_slot(page, page_id, count, fe, slot_idx)?;
+
+    if new_cell.len() <= old_len {
+        // Direct in-place overwrite (zero allocation, zero compaction!).
+        page[old_off..old_off + new_cell.len()].copy_from_slice(new_cell);
+        write_slot(page, slot_idx, old_off as u16, new_cell.len() as u16);
+        return Ok(true);
+    }
+
+    let slot_end = PAGE_HEADER_SIZE + count * SLOT_SIZE;
+    let contiguous_free = fe - slot_end;
+    if contiguous_free >= new_cell.len() {
+        let new_off = fe - new_cell.len();
+        page[new_off..new_off + new_cell.len()].copy_from_slice(new_cell);
+        write_slot(page, slot_idx, new_off as u16, new_cell.len() as u16);
+        let new_aux0 = pack_aux0(count as u16, new_off as u16);
+        page[20..24].copy_from_slice(&new_aux0.to_le_bytes());
+        return Ok(true);
+    }
+
+    // Check if total live bytes after replacing slot_idx fit within the page.
+    let mut live_bytes = 0usize;
+    for idx in 0..count {
+        let (_, len) = read_slot(page, page_id, count, fe, idx)?;
+        live_bytes += len;
+    }
+    let total_after = count * SLOT_SIZE + (live_bytes - old_len) + new_cell.len();
+    if total_after > USABLE_PAGE_BYTES {
+        return Ok(false);
+    }
+
+    let mut cells = extract_all_cells(page, page_id)?;
+    cells[slot_idx] = new_cell.to_vec();
+    let rebuilt = rebuild_leaf_page(page_id, header.aux1, header.aux2, &cells)?;
+    page.copy_from_slice(rebuilt.as_ref());
+    Ok(true)
+}
+
+fn remove_slot_at(
+    page: &mut [u8; PAGE_SIZE],
+    page_id: u32,
+    slot_idx: usize,
+) -> Result<(), StorageError> {
+    let header = PageHeader::decode(page, page_id)?;
+    let (cell_count, free_end) = unpack_aux0(header.aux0);
+    let (count, fe) = validate_slotted_layout(page_id, cell_count, free_end)?;
+    if slot_idx >= count {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!("remove_slot_at index {slot_idx} out of bounds ({count})"),
+        });
+    }
+    let dst_start = PAGE_HEADER_SIZE + slot_idx * SLOT_SIZE;
+    let src_start = dst_start + SLOT_SIZE;
+    let src_end = PAGE_HEADER_SIZE + count * SLOT_SIZE;
+    page.copy_within(src_start..src_end, dst_start);
+    let new_count = count - 1;
+    let new_free_end = if new_count == 0 {
+        PAGE_SIZE as u16
+    } else {
+        fe as u16
+    };
+    let new_aux0 = pack_aux0(new_count as u16, new_free_end);
+    page[20..24].copy_from_slice(&new_aux0.to_le_bytes());
+    Ok(())
+}
+
+/// Writes an overflow chain for `tail` bytes and returns the head overflow `page_id`.
+fn write_overflow_chain(pager: &mut Pager, tail: &[u8]) -> Result<u32, StorageError> {
+    debug_assert!(!tail.is_empty());
+    let num_pages = tail.len().div_ceil(OVERFLOW_PAYLOAD_CAPACITY);
+    let mut page_ids = Vec::with_capacity(num_pages);
+    for _ in 0..num_pages {
+        page_ids.push(pager.alloc_page()?);
+    }
+
+    for (i, chunk) in tail.chunks(OVERFLOW_PAYLOAD_CAPACITY).enumerate() {
+        let pid = page_ids[i];
+        let next_pid = page_ids.get(i + 1).copied().unwrap_or(INVALID_PAGE_ID);
+        let mut page = Box::new([0u8; PAGE_SIZE]);
+        let mut header = PageHeader::new(PageType::Overflow, pid);
+        header.aux0 = chunk.len() as u32;
+        header.aux1 = next_pid;
+        header.encode(page.as_mut());
+        page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+        pager.write_page(pid, page)?;
+    }
+
+    Ok(page_ids[0])
+}
+
+/// Reads an overflow value by concatenating `inline_prefix` with the overflow page chain.
+fn read_overflow_value(
+    pager: &mut Pager,
+    inline_prefix: &[u8],
+    total_val_len: u32,
+    overflow_head: u32,
+) -> Result<Vec<u8>, StorageError> {
+    let total = total_val_len as usize;
+    if total > MAX_VALUE_BYTES || total <= inline_prefix.len() {
+        return Err(StorageError::CorruptPage {
+            page_id: overflow_head,
+            reason: format!(
+                "invalid overflow value length {total} (inline={})",
+                inline_prefix.len()
+            ),
+        });
+    }
+
+    let mut out = Vec::with_capacity(total.min(65_536));
+    out.extend_from_slice(inline_prefix);
+
+    let max_hops = pager.superblock().total_pages;
+    let mut cur = overflow_head;
+    let mut hops = 0u32;
+
+    while cur != INVALID_PAGE_ID {
+        if hops >= max_hops {
+            return Err(StorageError::CorruptPage {
+                page_id: cur,
+                reason: "cycle detected in overflow page chain".to_owned(),
+            });
+        }
+        hops += 1;
+
+        let page = pager.read_page(cur)?;
+        let header = PageHeader::decode(page, cur)?;
+        if header.page_type != PageType::Overflow {
+            return Err(StorageError::CorruptPage {
+                page_id: cur,
+                reason: format!("expected Overflow page, got {:?}", header.page_type),
+            });
+        }
+        let chunk_len = header.aux0 as usize;
+        if chunk_len == 0 || chunk_len > OVERFLOW_PAYLOAD_CAPACITY {
+            return Err(StorageError::CorruptPage {
+                page_id: cur,
+                reason: format!("invalid overflow chunk_len {chunk_len}"),
+            });
+        }
+        if out.len() + chunk_len > total {
+            return Err(StorageError::CorruptPage {
+                page_id: cur,
+                reason: format!(
+                    "overflow chain exceeds declared total_val_len {total} (have {} + {chunk_len})",
+                    out.len()
+                ),
+            });
+        }
+        out.extend_from_slice(&page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk_len]);
+        cur = header.aux1;
+    }
+
+    if out.len() != total {
+        return Err(StorageError::CorruptPage {
+            page_id: overflow_head,
+            reason: format!(
+                "overflow chain truncated: read {} bytes, expected {total}",
+                out.len()
+            ),
+        });
+    }
+
+    Ok(out)
+}
+
+/// Frees every page in an overflow chain back to the pager's free-list.
+fn free_overflow_chain(pager: &mut Pager, overflow_head: u32) -> Result<(), StorageError> {
+    let max_hops = pager.superblock().total_pages;
+    let mut cur = overflow_head;
+    let mut hops = 0u32;
+
+    while cur != INVALID_PAGE_ID {
+        if hops >= max_hops {
+            return Err(StorageError::CorruptPage {
+                page_id: cur,
+                reason: "cycle detected while freeing overflow chain".to_owned(),
+            });
+        }
+        hops += 1;
+
+        let next = {
+            let page = pager.read_page(cur)?;
+            let header = PageHeader::decode(page, cur)?;
+            if header.page_type != PageType::Overflow {
+                return Err(StorageError::CorruptPage {
+                    page_id: cur,
+                    reason: format!(
+                        "expected Overflow page while freeing chain, got {:?}",
+                        header.page_type
+                    ),
+                });
+            }
+            header.aux1
+        };
+        pager.free_page(cur)?;
+        cur = next;
+    }
+    Ok(())
+}
+
+/// Encodes a leaf cell, spilling values larger than `MAX_INLINE_VALUE_BYTES` into overflow pages.
+fn build_leaf_cell(pager: &mut Pager, key: &[u8], value: &[u8]) -> Result<Vec<u8>, StorageError> {
+    if key.len() > MAX_KEY_BYTES {
+        return Err(StorageError::KeyTooLarge {
+            len: key.len(),
+            max: MAX_KEY_BYTES,
+        });
+    }
+    if value.len() > MAX_VALUE_BYTES {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!(
+                "value length {} exceeds maximum {MAX_VALUE_BYTES}",
+                value.len()
+            ),
+        });
+    }
+
+    if value.len() <= MAX_INLINE_VALUE_BYTES {
+        Ok(encode_inline_leaf_cell(key, value))
+    } else {
+        let prefix = &value[..OVERFLOW_INLINE_PREFIX];
+        let tail = &value[OVERFLOW_INLINE_PREFIX..];
+        let head = write_overflow_chain(pager, tail)?;
+        Ok(encode_overflow_leaf_cell(
+            key,
+            prefix,
+            value.len() as u32,
+            head,
+        ))
+    }
+}
+
+/// Chooses the split index `k` in `1..cells.len()` for splitting a leaf cell list.
+fn choose_leaf_split_index(
+    cells: &[Vec<u8>],
+    rightmost_append: bool,
+    page_id: u32,
+) -> Result<usize, StorageError> {
+    let n = cells.len();
+    if n < 2 {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!("cannot split leaf with {n} cells"),
+        });
+    }
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0usize);
+    for c in cells {
+        let next = prefix.last().copied().unwrap_or(0) + SLOT_SIZE + c.len();
+        prefix.push(next);
+    }
+    let total = prefix[n];
+
+    if rightmost_append {
+        // Prefer the largest split point <= 90% usable bytes where the right half also fits.
+        let mut best: Option<usize> = None;
+        for (k, &left_b) in prefix.iter().enumerate().take(n).skip(1) {
+            let right_b = total - left_b;
+            if left_b <= RIGHTMOST_SPLIT_TARGET_BYTES && right_b <= USABLE_PAGE_BYTES {
+                best = Some(k);
+            }
+        }
+        if let Some(k) = best {
+            return Ok(k);
+        }
+        // Fallback when trailing cell(s) are very large: pick smallest valid k where both halves fit.
+        for (k, &left_b) in prefix.iter().enumerate().take(n).skip(1) {
+            let right_b = total - left_b;
+            if left_b <= USABLE_PAGE_BYTES && right_b <= USABLE_PAGE_BYTES {
+                return Ok(k);
+            }
+        }
+    } else {
+        // Balanced ~50/50 byte split.
+        let mut best: Option<(usize, usize)> = None;
+        for (k, &left_b) in prefix.iter().enumerate().take(n).skip(1) {
+            let right_b = total - left_b;
+            if left_b <= USABLE_PAGE_BYTES && right_b <= USABLE_PAGE_BYTES {
+                let diff = left_b.abs_diff(right_b);
+                if best.is_none_or(|(_, best_diff)| diff < best_diff) {
+                    best = Some((k, diff));
+                }
+            }
+        }
+        if let Some((k, _)) = best {
+            return Ok(k);
+        }
+    }
+
+    Err(StorageError::CorruptPage {
+        page_id,
+        reason: format!("no valid leaf split point found (n={n}, total_bytes={total})"),
+    })
+}
+
+/// Chooses the promoted separator index `mid` in `1..(cells.len() - 1)` for splitting an internal node.
+fn choose_internal_split_index(cells: &[Vec<u8>], page_id: u32) -> Result<usize, StorageError> {
+    let m = cells.len();
+    if m < 3 {
+        return Err(StorageError::CorruptPage {
+            page_id,
+            reason: format!("cannot split internal node with {m} cells"),
+        });
+    }
+    let mut prefix = Vec::with_capacity(m + 1);
+    prefix.push(0usize);
+    for c in cells {
+        let next = prefix.last().copied().unwrap_or(0) + SLOT_SIZE + c.len();
+        prefix.push(next);
+    }
+    let total = prefix[m];
+
+    let mut best: Option<(usize, usize)> = None;
+    for mid in 1..(m - 1) {
+        let left_b = prefix[mid];
+        let right_b = total - prefix[mid + 1];
+        if left_b <= USABLE_PAGE_BYTES && right_b <= USABLE_PAGE_BYTES {
+            let diff = left_b.abs_diff(right_b);
+            if best.is_none_or(|(_, best_diff)| diff < best_diff) {
+                best = Some((mid, diff));
+            }
+        }
+    }
+    best.map(|(mid, _)| mid)
+        .ok_or_else(|| StorageError::CorruptPage {
+            page_id,
+            reason: format!("no valid internal split point found (m={m}, total_bytes={total})"),
+        })
+}
+
+/// Mutable 8 KiB slotted-page B+ tree namespace operating over `Pager`.
+pub struct BTree;
+
+impl BTree {
+    /// Allocates and initializes a brand-new empty B+ tree root leaf page.
+    pub fn create(pager: &mut Pager) -> Result<u32, StorageError> {
+        let root_id = pager.alloc_page()?;
+        let leaf = init_leaf_page(root_id, INVALID_PAGE_ID, INVALID_PAGE_ID);
+        pager.write_page(root_id, leaf)?;
+        Ok(root_id)
+    }
+
+    /// Descends from `root_page_id` to the leaf containing `key`, returning `(leaf_id, path)`.
+    /// Each path entry is `(internal_page_id, branch_idx)` where `0` = `leftmost_child`, `i+1` = `cell[i].right_child`.
+    fn find_leaf_path(
+        pager: &mut Pager,
+        root_page_id: u32,
+        key: &[u8],
+    ) -> Result<(u32, Vec<(u32, usize)>), StorageError> {
+        let mut path = Vec::with_capacity(4);
+        let mut cur = root_page_id;
+
+        for _ in 0..MAX_TREE_DEPTH {
+            let page = pager.read_page(cur)?;
+            let header = PageHeader::decode(page, cur)?;
+            match header.page_type {
+                PageType::BTreeLeaf => return Ok((cur, path)),
+                PageType::BTreeInternal => {
+                    let (branch_idx, child) = search_internal_branch(page, cur, key)?;
+                    path.push((cur, branch_idx));
+                    cur = child;
+                }
+                other => {
+                    return Err(StorageError::CorruptPage {
+                        page_id: cur,
+                        reason: format!("unexpected page type {other:?} during B+ tree traversal"),
+                    });
+                }
+            }
+        }
+
+        Err(StorageError::CorruptPage {
+            page_id: root_page_id,
+            reason: format!("B+ tree depth exceeded maximum {MAX_TREE_DEPTH} (possible cycle)"),
+        })
+    }
+
+    /// Looks up `key` in the B+ tree, materializing inline or overflowed value bytes.
+    pub fn get(
+        pager: &mut Pager,
+        root_page_id: u32,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let (leaf_id, _) = Self::find_leaf_path(pager, root_page_id, key)?;
+        let (inline_copy, overflow) = {
+            let page = pager.read_page(leaf_id)?;
+            match search_leaf(page, leaf_id, key)? {
+                Ok(idx) => {
+                    let header = PageHeader::decode(page, leaf_id)?;
+                    let (cc, fe) = unpack_aux0(header.aux0);
+                    let (count, free_end) = validate_slotted_layout(leaf_id, cc, fe)?;
+                    let (off, len) = read_slot(page, leaf_id, count, free_end, idx)?;
+                    let cell = parse_leaf_cell(&page[off..off + len], leaf_id)?;
+                    (cell.inline_val.to_vec(), cell.overflow)
+                }
+                Err(_) => return Ok(None),
+            }
+        };
+
+        match overflow {
+            None => Ok(Some(inline_copy)),
+            Some((total_len, head)) => Ok(Some(read_overflow_value(
+                pager,
+                &inline_copy,
+                total_len,
+                head,
+            )?)),
+        }
+    }
+
+    /// Checks whether `key` exists without reading any overflow pages.
+    pub fn contains_key(
+        pager: &mut Pager,
+        root_page_id: u32,
+        key: &[u8],
+    ) -> Result<bool, StorageError> {
+        let (leaf_id, _) = Self::find_leaf_path(pager, root_page_id, key)?;
+        let page = pager.read_page(leaf_id)?;
+        Ok(search_leaf(page, leaf_id, key)?.is_ok())
+    }
+
+    /// Inserts or upserts `(key, value)` into the B+ tree.
+    ///
+    /// Returns `(new_root_page_id, existed)`. When `overwrite` is `false` and `key` already
+    /// exists, leaves the tree unmodified and returns `(root_page_id, true)`.
+    pub fn insert(
+        pager: &mut Pager,
+        root_page_id: u32,
+        key: &[u8],
+        value: &[u8],
+        overwrite: bool,
+    ) -> Result<(u32, bool), StorageError> {
+        if key.len() > MAX_KEY_BYTES {
+            return Err(StorageError::KeyTooLarge {
+                len: key.len(),
+                max: MAX_KEY_BYTES,
+            });
+        }
+
+        let (leaf_id, path) = Self::find_leaf_path(pager, root_page_id, key)?;
+        let mut leaf = pager.read_page_box(leaf_id)?;
+        let leaf_header = PageHeader::decode(leaf.as_ref(), leaf_id)?;
+        let (cc, fe) = unpack_aux0(leaf_header.aux0);
+        let (count, free_end) = validate_slotted_layout(leaf_id, cc, fe)?;
+        let prev_leaf = leaf_header.aux1;
+        let next_leaf = leaf_header.aux2;
+
+        match search_leaf(leaf.as_ref(), leaf_id, key)? {
+            Ok(existing_idx) => {
+                if !overwrite {
+                    return Ok((root_page_id, true));
+                }
+                let old_overflow = {
+                    let (off, len) =
+                        read_slot(leaf.as_ref(), leaf_id, count, free_end, existing_idx)?;
+                    let old_cell = parse_leaf_cell(&leaf[off..off + len], leaf_id)?;
+                    old_cell.overflow.map(|(_, head)| head)
+                };
+
+                let new_cell = build_leaf_cell(pager, key, value)?;
+                let new_root =
+                    if try_replace_slot_cell(leaf.as_mut(), leaf_id, existing_idx, &new_cell)? {
+                        pager.write_page(leaf_id, leaf)?;
+                        root_page_id
+                    } else {
+                        let mut cells = extract_all_cells(leaf.as_ref(), leaf_id)?;
+                        cells[existing_idx] = new_cell;
+                        Self::split_leaf_and_propagate(
+                            pager,
+                            root_page_id,
+                            leaf_id,
+                            prev_leaf,
+                            next_leaf,
+                            cells,
+                            false,
+                            path,
+                        )?
+                    };
+
+                if let Some(old_head) = old_overflow {
+                    free_overflow_chain(pager, old_head)?;
+                }
+                Ok((new_root, true))
+            }
+            Err(insert_idx) => {
+                let new_cell = build_leaf_cell(pager, key, value)?;
+                if try_insert_cell_at(leaf.as_mut(), leaf_id, insert_idx, &new_cell)? {
+                    pager.write_page(leaf_id, leaf)?;
+                    return Ok((root_page_id, false));
+                }
+
+                // Leaf full -> split! Detect sequential rightmost append for 90% fill optimization.
+                let rightmost_append = next_leaf == INVALID_PAGE_ID && insert_idx == count;
+                let mut cells = extract_all_cells(leaf.as_ref(), leaf_id)?;
+                cells.insert(insert_idx, new_cell);
+                let new_root = Self::split_leaf_and_propagate(
+                    pager,
+                    root_page_id,
+                    leaf_id,
+                    prev_leaf,
+                    next_leaf,
+                    cells,
+                    rightmost_append,
+                    path,
+                )?;
+                Ok((new_root, false))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_leaf_and_propagate(
+        pager: &mut Pager,
+        root_page_id: u32,
+        left_leaf_id: u32,
+        prev_leaf: u32,
+        old_next_leaf: u32,
+        mut cells: Vec<Vec<u8>>,
+        rightmost_append: bool,
+        mut path: Vec<(u32, usize)>,
+    ) -> Result<u32, StorageError> {
+        let split_idx = choose_leaf_split_index(&cells, rightmost_append, left_leaf_id)?;
+        let right_cells = cells.split_off(split_idx);
+        let left_cells = cells;
+
+        let promoted_key = parse_leaf_cell(&right_cells[0], left_leaf_id)?.key.to_vec();
+
+        let right_leaf_id = pager.alloc_page()?;
+        let left_page = rebuild_leaf_page(left_leaf_id, prev_leaf, right_leaf_id, &left_cells)?;
+        let right_page =
+            rebuild_leaf_page(right_leaf_id, left_leaf_id, old_next_leaf, &right_cells)?;
+        pager.write_page(left_leaf_id, left_page)?;
+        pager.write_page(right_leaf_id, right_page)?;
+
+        if old_next_leaf != INVALID_PAGE_ID {
+            let mut next_page = pager.read_page_box(old_next_leaf)?;
+            let next_hdr = PageHeader::decode(next_page.as_ref(), old_next_leaf)?;
+            if next_hdr.page_type != PageType::BTreeLeaf {
+                return Err(StorageError::CorruptPage {
+                    page_id: old_next_leaf,
+                    reason: format!(
+                        "expected BTreeLeaf sibling at {old_next_leaf}, got {:?}",
+                        next_hdr.page_type
+                    ),
+                });
+            }
+            // Update aux1 (`prev_leaf`) to point to the newly created right leaf.
+            next_page[24..28].copy_from_slice(&right_leaf_id.to_le_bytes());
+            pager.write_page(old_next_leaf, next_page)?;
+        }
+
+        // Propagate `(promoted_key, right_child)` upward through parent internal nodes.
+        let mut sep_key = promoted_key;
+        let mut right_child = right_leaf_id;
+        let mut child_height = 0u32;
+
+        while let Some((parent_id, _)) = path.pop() {
+            let mut parent = pager.read_page_box(parent_id)?;
+            let parent_hdr = PageHeader::decode(parent.as_ref(), parent_id)?;
+            if parent_hdr.page_type != PageType::BTreeInternal {
+                return Err(StorageError::CorruptPage {
+                    page_id: parent_id,
+                    reason: format!(
+                        "expected BTreeInternal parent at {parent_id}, got {:?}",
+                        parent_hdr.page_type
+                    ),
+                });
+            }
+            let leftmost_child = parent_hdr.aux1;
+            let parent_height = parent_hdr.aux2;
+            let (insert_idx, _) = search_internal_branch(parent.as_ref(), parent_id, &sep_key)?;
+            let new_cell = encode_internal_cell(&sep_key, right_child);
+
+            if try_insert_cell_at(parent.as_mut(), parent_id, insert_idx, &new_cell)? {
+                pager.write_page(parent_id, parent)?;
+                return Ok(root_page_id);
+            }
+
+            // Internal node full -> split and promote middle separator key!
+            let mut p_cells = extract_all_cells(parent.as_ref(), parent_id)?;
+            p_cells.insert(insert_idx, new_cell);
+            let mid = choose_internal_split_index(&p_cells, parent_id)?;
+
+            let mut tail = p_cells.split_off(mid);
+            let mid_cell = tail.remove(0);
+            let mid_parsed = parse_internal_cell(&mid_cell, parent_id)?;
+            let next_sep_key = mid_parsed.key.to_vec();
+            let right_leftmost = mid_parsed.right_child;
+
+            let right_internal_id = pager.alloc_page()?;
+            let left_internal =
+                rebuild_internal_page(parent_id, leftmost_child, parent_height, &p_cells)?;
+            let right_internal =
+                rebuild_internal_page(right_internal_id, right_leftmost, parent_height, &tail)?;
+            pager.write_page(parent_id, left_internal)?;
+            pager.write_page(right_internal_id, right_internal)?;
+
+            sep_key = next_sep_key;
+            right_child = right_internal_id;
+            child_height = parent_height;
+        }
+
+        // Root itself split -> allocate a new root internal node one level higher.
+        let new_root_id = pager.alloc_page()?;
+        let root_cell = encode_internal_cell(&sep_key, right_child);
+        let new_root =
+            rebuild_internal_page(new_root_id, root_page_id, child_height + 1, &[root_cell])?;
+        pager.write_page(new_root_id, new_root)?;
+        Ok(new_root_id)
+    }
+
+    /// Deletes `key` from the B+ tree, reclaiming overflow pages, empty leaves, and collapsed
+    /// internal/root pages back to the pager's free-list.
+    ///
+    /// Returns `(new_root_page_id, deleted)`.
+    pub fn delete(
+        pager: &mut Pager,
+        root_page_id: u32,
+        key: &[u8],
+    ) -> Result<(u32, bool), StorageError> {
+        let (leaf_id, mut path) = Self::find_leaf_path(pager, root_page_id, key)?;
+        let mut leaf = pager.read_page_box(leaf_id)?;
+        let leaf_hdr = PageHeader::decode(leaf.as_ref(), leaf_id)?;
+        let (cc, fe) = unpack_aux0(leaf_hdr.aux0);
+        let (count, free_end) = validate_slotted_layout(leaf_id, cc, fe)?;
+
+        let Ok(slot_idx) = search_leaf(leaf.as_ref(), leaf_id, key)? else {
+            return Ok((root_page_id, false));
+        };
+
+        let overflow_head = {
+            let (off, len) = read_slot(leaf.as_ref(), leaf_id, count, free_end, slot_idx)?;
+            parse_leaf_cell(&leaf[off..off + len], leaf_id)?
+                .overflow
+                .map(|(_, head)| head)
+        };
+
+        remove_slot_at(leaf.as_mut(), leaf_id, slot_idx)?;
+        if let Some(head) = overflow_head {
+            free_overflow_chain(pager, head)?;
+        }
+
+        let remaining = count - 1;
+        if remaining > 0 || path.is_empty() {
+            pager.write_page(leaf_id, leaf)?;
+            return Ok((root_page_id, true));
+        }
+
+        // Non-root leaf became empty: unlink from sibling chain and reclaim the page!
+        let prev_leaf = leaf_hdr.aux1;
+        let next_leaf = leaf_hdr.aux2;
+        if prev_leaf != INVALID_PAGE_ID {
+            let mut prev_page = pager.read_page_box(prev_leaf)?;
+            let phdr = PageHeader::decode(prev_page.as_ref(), prev_leaf)?;
+            if phdr.page_type != PageType::BTreeLeaf {
+                return Err(StorageError::CorruptPage {
+                    page_id: prev_leaf,
+                    reason: format!("expected BTreeLeaf prev sibling, got {:?}", phdr.page_type),
+                });
+            }
+            prev_page[28..32].copy_from_slice(&next_leaf.to_le_bytes());
+            pager.write_page(prev_leaf, prev_page)?;
+        }
+        if next_leaf != INVALID_PAGE_ID {
+            let mut next_page = pager.read_page_box(next_leaf)?;
+            let nhdr = PageHeader::decode(next_page.as_ref(), next_leaf)?;
+            if nhdr.page_type != PageType::BTreeLeaf {
+                return Err(StorageError::CorruptPage {
+                    page_id: next_leaf,
+                    reason: format!("expected BTreeLeaf next sibling, got {:?}", nhdr.page_type),
+                });
+            }
+            next_page[24..28].copy_from_slice(&prev_leaf.to_le_bytes());
+            pager.write_page(next_leaf, next_page)?;
+        }
+        pager.free_page(leaf_id)?;
+
+        // Remove the dead child pointer from ancestors, collapsing single-child root(s).
+        while let Some((parent_id, branch_idx)) = path.pop() {
+            let mut parent = pager.read_page_box(parent_id)?;
+            let phdr = PageHeader::decode(parent.as_ref(), parent_id)?;
+            if phdr.page_type != PageType::BTreeInternal {
+                return Err(StorageError::CorruptPage {
+                    page_id: parent_id,
+                    reason: format!(
+                        "expected BTreeInternal parent during delete, got {:?}",
+                        phdr.page_type
+                    ),
+                });
+            }
+            let (p_cc, p_fe) = unpack_aux0(phdr.aux0);
+            let (p_count, p_free_end) = validate_slotted_layout(parent_id, p_cc, p_fe)?;
+
+            if p_count == 0 {
+                // Non-root internal node lost its sole remaining child -> reclaim it too!
+                if branch_idx != 0 {
+                    return Err(StorageError::CorruptPage {
+                        page_id: parent_id,
+                        reason: format!("invalid branch_idx {branch_idx} for 0-key internal node"),
+                    });
+                }
+                pager.free_page(parent_id)?;
+                continue;
+            }
+
+            if branch_idx == 0 {
+                let (off, len) = read_slot(parent.as_ref(), parent_id, p_count, p_free_end, 0)?;
+                let new_leftmost =
+                    parse_internal_cell(&parent[off..off + len], parent_id)?.right_child;
+                parent[24..28].copy_from_slice(&new_leftmost.to_le_bytes());
+                remove_slot_at(parent.as_mut(), parent_id, 0)?;
+            } else {
+                remove_slot_at(parent.as_mut(), parent_id, branch_idx - 1)?;
+            }
+
+            let new_p_count = p_count - 1;
+            if path.is_empty() && new_p_count == 0 {
+                let mut new_root = PageHeader::decode(parent.as_ref(), parent_id)?.aux1;
+                pager.free_page(parent_id)?;
+
+                // Collapse any top-level 0-key internal nodes until reaching a leaf or >=1-key internal.
+                for _ in 0..MAX_TREE_DEPTH {
+                    let cand = pager.read_page_box(new_root)?;
+                    let chdr = PageHeader::decode(cand.as_ref(), new_root)?;
+                    if chdr.page_type == PageType::BTreeInternal {
+                        let (cand_cc, _) = unpack_aux0(chdr.aux0);
+                        if cand_cc == 0 {
+                            let child = chdr.aux1;
+                            pager.free_page(new_root)?;
+                            new_root = child;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                return Ok((new_root, true));
+            }
+
+            pager.write_page(parent_id, parent)?;
+            return Ok((root_page_id, true));
+        }
+
+        // Unreachable for valid trees (root internal always has >= 1 key), but fail closed.
+        Err(StorageError::CorruptPage {
+            page_id: root_page_id,
+            reason: "root internal node unexpectedly became empty with no children".to_owned(),
+        })
+    }
+
+    /// Scans every `(key, value)` entry in ascending key order by following the leaf sibling chain.
+    pub fn scan_all(
+        pager: &mut Pager,
+        root_page_id: u32,
+    ) -> Result<Vec<KeyValuePair>, StorageError> {
+        let mut cur = root_page_id;
+        for _ in 0..MAX_TREE_DEPTH {
+            let page = pager.read_page(cur)?;
+            let header = PageHeader::decode(page, cur)?;
+            match header.page_type {
+                PageType::BTreeLeaf => break,
+                PageType::BTreeInternal => {
+                    let left = header.aux1;
+                    if left == INVALID_PAGE_ID {
+                        return Err(StorageError::CorruptPage {
+                            page_id: cur,
+                            reason: "internal node has invalid leftmost_child 0".to_owned(),
+                        });
+                    }
+                    cur = left;
+                }
+                other => {
+                    return Err(StorageError::CorruptPage {
+                        page_id: cur,
+                        reason: format!(
+                            "unexpected page type {other:?} descending to leftmost leaf"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let mut results = Vec::new();
+        let max_leaves = pager.superblock().total_pages;
+        let mut visited_leaves = 0u32;
+
+        while cur != INVALID_PAGE_ID {
+            if visited_leaves >= max_leaves {
+                return Err(StorageError::CorruptPage {
+                    page_id: cur,
+                    reason: "cycle detected in leaf sibling chain".to_owned(),
+                });
+            }
+            visited_leaves += 1;
+
+            let leaf = pager.read_page_box(cur)?;
+            let header = PageHeader::decode(leaf.as_ref(), cur)?;
+            if header.page_type != PageType::BTreeLeaf {
+                return Err(StorageError::CorruptPage {
+                    page_id: cur,
+                    reason: format!(
+                        "expected BTreeLeaf in sibling scan, got {:?}",
+                        header.page_type
+                    ),
+                });
+            }
+            let (cc, fe) = unpack_aux0(header.aux0);
+            let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
+            let next_leaf = header.aux2;
+
+            for idx in 0..count {
+                let (off, len) = read_slot(leaf.as_ref(), cur, count, free_end, idx)?;
+                let cell = parse_leaf_cell(&leaf[off..off + len], cur)?;
+                let key = cell.key.to_vec();
+                let value = match cell.overflow {
+                    None => cell.inline_val.to_vec(),
+                    Some((total_len, head)) => {
+                        read_overflow_value(pager, cell.inline_val, total_len, head)?
+                    }
+                };
+                results.push((key, value));
+            }
+            cur = next_leaf;
+        }
+
+        Ok(results)
+    }
+
+    /// Reclaims every page belonging to the B+ tree (internal, leaf, and overflow pages) iteratively.
+    pub fn drop_tree(pager: &mut Pager, root_page_id: u32) -> Result<(), StorageError> {
+        let mut stack = vec![root_page_id];
+        let mut seen = HashSet::new();
+
+        while let Some(pid) = stack.pop() {
+            if !seen.insert(pid) {
+                return Err(StorageError::CorruptPage {
+                    page_id: pid,
+                    reason: "cycle detected while dropping B+ tree".to_owned(),
+                });
+            }
+            let page = pager.read_page_box(pid)?;
+            let header = PageHeader::decode(page.as_ref(), pid)?;
+            match header.page_type {
+                PageType::BTreeInternal => {
+                    let (cc, fe) = unpack_aux0(header.aux0);
+                    let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
+                    stack.push(header.aux1);
+                    for idx in 0..count {
+                        let (off, len) = read_slot(page.as_ref(), pid, count, free_end, idx)?;
+                        let cell = parse_internal_cell(&page[off..off + len], pid)?;
+                        stack.push(cell.right_child);
+                    }
+                    pager.free_page(pid)?;
+                }
+                PageType::BTreeLeaf => {
+                    let (cc, fe) = unpack_aux0(header.aux0);
+                    let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
+                    let mut overflow_heads = Vec::new();
+                    for idx in 0..count {
+                        let (off, len) = read_slot(page.as_ref(), pid, count, free_end, idx)?;
+                        let cell = parse_leaf_cell(&page[off..off + len], pid)?;
+                        if let Some((_, head)) = cell.overflow {
+                            overflow_heads.push(head);
+                        }
+                    }
+                    for head in overflow_heads {
+                        free_overflow_chain(pager, head)?;
+                    }
+                    pager.free_page(pid)?;
+                }
+                other => {
+                    return Err(StorageError::CorruptPage {
+                        page_id: pid,
+                        reason: format!("unexpected page type {other:?} while dropping tree"),
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Performs a full structural, ordering, sibling-chain, overflow-chain, and checksum
+    /// verification of the B+ tree, returning stats and every owned page ID.
+    pub fn verify_integrity(
+        pager: &mut Pager,
+        root_page_id: u32,
+    ) -> Result<(BTreeStats, Vec<u32>), StorageError> {
+        struct Frame {
+            page_id: u32,
+            depth: u32,
+            min_bound: Option<Vec<u8>>,
+            max_bound: Option<Vec<u8>>,
+        }
+
+        let mut stats = BTreeStats::default();
+        let mut owned_pages: Vec<u32> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut dfs_leaves: Vec<(u32, u32, u32)> = Vec::new(); // (leaf_id, prev_leaf, next_leaf)
+        let mut expected_leaf_depth: Option<u32> = None;
+
+        // Iterative left-to-right DFS (push children in reverse order onto stack).
+        let mut stack = vec![Frame {
+            page_id: root_page_id,
+            depth: 0,
+            min_bound: None,
+            max_bound: None,
+        }];
+
+        while let Some(frame) = stack.pop() {
+            let pid = frame.page_id;
+            if frame.depth as usize >= MAX_TREE_DEPTH {
+                return Err(StorageError::CorruptPage {
+                    page_id: pid,
+                    reason: "tree depth exceeds MAX_TREE_DEPTH".to_owned(),
+                });
+            }
+            if !seen.insert(pid) {
+                return Err(StorageError::CorruptPage {
+                    page_id: pid,
+                    reason: format!("duplicate/shared page {pid} in B+ tree"),
+                });
+            }
+            owned_pages.push(pid);
+
+            let page = pager.read_page_box(pid)?;
+            let header = PageHeader::decode(page.as_ref(), pid)?;
+
+            match header.page_type {
+                PageType::BTreeInternal => {
+                    stats.internal_pages += 1;
+                    let (cc, fe) = unpack_aux0(header.aux0);
+                    let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
+                    if pid == root_page_id && count == 0 {
+                        return Err(StorageError::CorruptPage {
+                            page_id: pid,
+                            reason: "root internal node must have at least 1 key".to_owned(),
+                        });
+                    }
+                    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(count);
+                    let mut children: Vec<u32> = Vec::with_capacity(count + 1);
+                    children.push(header.aux1);
+                    if header.aux1 == INVALID_PAGE_ID {
+                        return Err(StorageError::CorruptPage {
+                            page_id: pid,
+                            reason: "internal node has invalid leftmost_child 0".to_owned(),
+                        });
+                    }
+
+                    for idx in 0..count {
+                        let (off, len) = read_slot(page.as_ref(), pid, count, free_end, idx)?;
+                        let cell = parse_internal_cell(&page[off..off + len], pid)?;
+                        if let Some(prev) = keys.last()
+                            && prev.as_slice() >= cell.key
+                        {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: "unsorted or duplicate separator keys in internal node"
+                                    .to_owned(),
+                            });
+                        }
+                        if let Some(ref lo) = frame.min_bound
+                            && cell.key < lo.as_slice()
+                        {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: "internal separator key below parent min bound".to_owned(),
+                            });
+                        }
+                        if let Some(ref hi) = frame.max_bound
+                            && cell.key >= hi.as_slice()
+                        {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: "internal separator key >= parent max bound".to_owned(),
+                            });
+                        }
+                        keys.push(cell.key.to_vec());
+                        children.push(cell.right_child);
+                    }
+
+                    // Push children in reverse order so leftmost is visited first.
+                    for i in (0..children.len()).rev() {
+                        let child_min = if i == 0 {
+                            frame.min_bound.clone()
+                        } else {
+                            Some(keys[i - 1].clone())
+                        };
+                        let child_max = if i < keys.len() {
+                            Some(keys[i].clone())
+                        } else {
+                            frame.max_bound.clone()
+                        };
+                        stack.push(Frame {
+                            page_id: children[i],
+                            depth: frame.depth + 1,
+                            min_bound: child_min,
+                            max_bound: child_max,
+                        });
+                    }
+                }
+                PageType::BTreeLeaf => {
+                    match expected_leaf_depth {
+                        None => {
+                            expected_leaf_depth = Some(frame.depth);
+                            stats.height = frame.depth;
+                        }
+                        Some(d) if d != frame.depth => {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: format!(
+                                    "non-uniform B+ tree leaf depth: expected {d}, got {}",
+                                    frame.depth
+                                ),
+                            });
+                        }
+                        _ => {}
+                    }
+                    stats.leaf_pages += 1;
+                    stats.leaf_capacity_bytes += PAGE_SIZE as u64;
+
+                    let (cc, fe) = unpack_aux0(header.aux0);
+                    let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
+                    if pid != root_page_id && count == 0 {
+                        return Err(StorageError::CorruptPage {
+                            page_id: pid,
+                            reason: "non-root leaf node must not be empty".to_owned(),
+                        });
+                    }
+
+                    dfs_leaves.push((pid, header.aux1, header.aux2));
+
+                    let mut live_cell_bytes = 0u64;
+                    let mut prev_key: Option<Vec<u8>> = None;
+
+                    for idx in 0..count {
+                        let (off, len) = read_slot(page.as_ref(), pid, count, free_end, idx)?;
+                        live_cell_bytes += len as u64;
+                        let cell = parse_leaf_cell(&page[off..off + len], pid)?;
+                        if let Some(ref pk) = prev_key
+                            && pk.as_slice() >= cell.key
+                        {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: "unsorted or duplicate keys in leaf node".to_owned(),
+                            });
+                        }
+                        if let Some(ref lo) = frame.min_bound
+                            && cell.key < lo.as_slice()
+                        {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: "leaf key below parent separator min bound".to_owned(),
+                            });
+                        }
+                        if let Some(ref hi) = frame.max_bound
+                            && cell.key >= hi.as_slice()
+                        {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: "leaf key >= parent separator max bound".to_owned(),
+                            });
+                        }
+
+                        stats.entry_count += 1;
+                        let val_len = match cell.overflow {
+                            None => cell.inline_val.len() as u64,
+                            Some((total_val_len, ov_head)) => {
+                                // Validate overflow chain and account for all overflow pages.
+                                let mut cur_ov = ov_head;
+                                let mut ov_bytes = cell.inline_val.len();
+                                let max_hops = pager.superblock().total_pages;
+                                let mut hops = 0u32;
+                                while cur_ov != INVALID_PAGE_ID {
+                                    if hops >= max_hops || !seen.insert(cur_ov) {
+                                        return Err(StorageError::CorruptPage {
+                                            page_id: cur_ov,
+                                            reason: "cycle or shared page in overflow chain"
+                                                .to_owned(),
+                                        });
+                                    }
+                                    hops += 1;
+                                    owned_pages.push(cur_ov);
+                                    stats.overflow_pages += 1;
+
+                                    let ov_page = pager.read_page(cur_ov)?;
+                                    let ov_hdr = PageHeader::decode(ov_page, cur_ov)?;
+                                    if ov_hdr.page_type != PageType::Overflow {
+                                        return Err(StorageError::CorruptPage {
+                                            page_id: cur_ov,
+                                            reason: format!(
+                                                "expected Overflow page, got {:?}",
+                                                ov_hdr.page_type
+                                            ),
+                                        });
+                                    }
+                                    let clen = ov_hdr.aux0 as usize;
+                                    if clen == 0 || clen > OVERFLOW_PAYLOAD_CAPACITY {
+                                        return Err(StorageError::CorruptPage {
+                                            page_id: cur_ov,
+                                            reason: format!("invalid overflow chunk_len {clen}"),
+                                        });
+                                    }
+                                    ov_bytes += clen;
+                                    cur_ov = ov_hdr.aux1;
+                                }
+                                if ov_bytes != total_val_len as usize {
+                                    return Err(StorageError::CorruptPage {
+                                        page_id: ov_head,
+                                        reason: format!(
+                                            "overflow chain byte count {ov_bytes} != declared {total_val_len}"
+                                        ),
+                                    });
+                                }
+                                u64::from(total_val_len)
+                            }
+                        };
+                        stats.logical_bytes += cell.key.len() as u64 + val_len;
+                        prev_key = Some(cell.key.to_vec());
+                    }
+
+                    stats.leaf_live_bytes +=
+                        PAGE_HEADER_SIZE as u64 + (count * SLOT_SIZE) as u64 + live_cell_bytes;
+                }
+                other => {
+                    return Err(StorageError::CorruptPage {
+                        page_id: pid,
+                        reason: format!("unexpected page type {other:?} inside B+ tree"),
+                    });
+                }
+            }
+        }
+
+        // Verify doubly-linked leaf sibling chain matches left-to-right DFS leaf order exactly!
+        for (i, &(leaf_id, prev, next)) in dfs_leaves.iter().enumerate() {
+            let expected_prev = if i == 0 {
+                INVALID_PAGE_ID
+            } else {
+                dfs_leaves[i - 1].0
+            };
+            let expected_next = if i + 1 == dfs_leaves.len() {
+                INVALID_PAGE_ID
+            } else {
+                dfs_leaves[i + 1].0
+            };
+            if prev != expected_prev || next != expected_next {
+                return Err(StorageError::CorruptPage {
+                    page_id: leaf_id,
+                    reason: format!(
+                        "leaf sibling pointer mismatch: got (prev={prev}, next={next}), expected (prev={expected_prev}, next={expected_next})"
+                    ),
+                });
+            }
+        }
+
+        Ok((stats, owned_pages))
+    }
+
+    pub fn stats(pager: &mut Pager, root_page_id: u32) -> Result<BTreeStats, StorageError> {
+        let (stats, _) = Self::verify_integrity(pager, root_page_id)?;
+        Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::storage::format::encode_i32_key;
+    use crate::storage::pager::MemPageStore;
+
+    #[test]
+    fn btree_sequential_append_achieves_high_fill_and_low_saf() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 64).unwrap();
+        let mut root = BTree::create(&mut pager).unwrap();
+
+        for i in 0..2000i32 {
+            let key = encode_i32_key(i);
+            let val = format!("row-payload-{i:06}-{}", "x".repeat(80));
+            let (new_root, existed) =
+                BTree::insert(&mut pager, root, &key, val.as_bytes(), false).unwrap();
+            assert!(!existed);
+            root = new_root;
+        }
+
+        let (stats, _) = BTree::verify_integrity(&mut pager, root).unwrap();
+        assert_eq!(stats.entry_count, 2000);
+        assert!(stats.height >= 1, "expected multi-level tree");
+        assert!(
+            stats.leaf_fill_factor() >= 0.80,
+            "expected >= 80% leaf fill, got {:.2}%",
+            stats.leaf_fill_factor() * 100.0
+        );
+        assert!(
+            stats.space_amplification() <= 1.35,
+            "expected SAF <= 1.35x, got {:.3}x",
+            stats.space_amplification()
+        );
+    }
+
+    #[test]
+    fn btree_overflow_upsert_delete_and_full_reclamation() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 32).unwrap();
+        let mut root = BTree::create(&mut pager).unwrap();
+
+        let big1 = vec![0xABu8; 20_000];
+        let big2 = vec![0xCDu8; 30_000];
+        let small = b"tiny-value".to_vec();
+
+        let k1 = encode_i32_key(1);
+        let (r, _) = BTree::insert(&mut pager, root, &k1, &big1, false).unwrap();
+        root = r;
+        assert_eq!(BTree::get(&mut pager, root, &k1).unwrap(), Some(big1));
+
+        let pages_after_big1 = pager.superblock().total_pages;
+        assert!(pages_after_big1 >= 4, "expected overflow pages allocated");
+
+        // Overwrite with bigger overflow value -> old overflow pages reclaimed & reused.
+        let (r, existed) = BTree::insert(&mut pager, root, &k1, &big2, true).unwrap();
+        assert!(existed);
+        root = r;
+        assert_eq!(BTree::get(&mut pager, root, &k1).unwrap(), Some(big2));
+
+        // Overwrite with tiny inline value -> all overflow pages freed!
+        let (r, existed) = BTree::insert(&mut pager, root, &k1, &small, true).unwrap();
+        assert!(existed);
+        root = r;
+        assert_eq!(BTree::get(&mut pager, root, &k1).unwrap(), Some(small));
+        assert!(pager.superblock().free_page_count >= 3);
+
+        // Delete key -> tree intact and empty, free list verified.
+        let (r, deleted) = BTree::delete(&mut pager, root, &k1).unwrap();
+        assert!(deleted);
+        root = r;
+        assert_eq!(BTree::get(&mut pager, root, &k1).unwrap(), None);
+        let (stats, owned) = BTree::verify_integrity(&mut pager, root).unwrap();
+        assert_eq!(stats.entry_count, 0);
+        assert_eq!(stats.overflow_pages, 0);
+        let free = pager.verify_free_list().unwrap();
+        assert_eq!(
+            owned.len() + free.len(),
+            (pager.superblock().total_pages - 1) as usize
+        );
+    }
+
+    #[test]
+    fn btree_delete_all_collapses_height_and_reclaims_every_page() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 32).unwrap();
+        let mut root = BTree::create(&mut pager).unwrap();
+        let mut oracle = BTreeMap::new();
+
+        for i in 0..800i32 {
+            let k = encode_i32_key(i).to_vec();
+            let v = format!("value-{i:04}-{}", "z".repeat(120)).into_bytes();
+            let (r, _) = BTree::insert(&mut pager, root, &k, &v, false).unwrap();
+            root = r;
+            oracle.insert(k, v);
+        }
+
+        let (stats_full, _) = BTree::verify_integrity(&mut pager, root).unwrap();
+        assert!(stats_full.height >= 1);
+        assert!(stats_full.leaf_pages >= 10);
+
+        for k in oracle.keys() {
+            let (r, deleted) = BTree::delete(&mut pager, root, k).unwrap();
+            assert!(deleted);
+            root = r;
+        }
+
+        let (stats_empty, owned) = BTree::verify_integrity(&mut pager, root).unwrap();
+        assert_eq!(stats_empty.entry_count, 0);
+        assert_eq!(stats_empty.height, 0);
+        assert_eq!(stats_empty.leaf_pages, 1);
+        assert_eq!(stats_empty.internal_pages, 0);
+        let free = pager.verify_free_list().unwrap();
+        assert_eq!(
+            owned.len() + free.len(),
+            (pager.superblock().total_pages - 1) as usize
+        );
+    }
+}
