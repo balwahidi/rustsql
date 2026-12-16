@@ -5,14 +5,23 @@ pub mod catalog;
 pub mod error;
 pub mod lexer;
 pub mod parser;
+pub mod protocol;
+pub mod server;
 pub mod session;
 pub mod types;
 
-pub use catalog::{Catalog, ColumnDef, Table, TableSchema};
+pub use catalog::{Catalog, ColumnDef, SharedCatalog, Table, TableSchema};
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;
 pub use parser::parse_statement;
-pub use session::{Session, SessionConfig};
+pub use protocol::{
+    ConnectionTelemetry, SERVER_CAPABILITIES, ServerTelemetry, TelemetrySnapshot, capability_names,
+    compute_caching_sha2_scramble,
+};
+pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
+pub use session::{
+    CatalogGuard, SERVER_VERSION, SERVER_VERSION_COMMENT, Session, SessionConfig, WarningEntry,
+};
 pub use types::{
     ColumnMeta, ColumnType, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING,
     QueryOutput, Value,

@@ -11,7 +11,7 @@ pub struct Ident<'a> {
     pub span: Span,
 }
 
-/// Parsed Stage 1 SQL statement.
+/// Parsed SQL statement (Stage 1 DML/DDL + Stage 2 startup/session statements).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement<'a> {
     Select(SelectStmt<'a>),
@@ -19,6 +19,51 @@ pub enum Statement<'a> {
     Insert(InsertStmt<'a>),
     Update(UpdateStmt<'a>),
     Delete(DeleteStmt<'a>),
+    Set(SetStmt<'a>),
+    ShowWarnings,
+    ShowCreateTable(Ident<'a>),
+    Use(Ident<'a>),
+}
+
+/// Optional scope qualifier for a system variable reference (`@@SESSION.x` / `@@GLOBAL.x`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysVarScope {
+    Session,
+    Global,
+}
+
+/// Supported `SET` statements in Stage 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetStmt<'a> {
+    SqlMode {
+        value: Cow<'a, str>,
+        span: Span,
+    },
+    TimeZone {
+        value: Cow<'a, str>,
+        span: Span,
+    },
+    Names {
+        charset: Cow<'a, str>,
+        collation: Option<Cow<'a, str>>,
+        span: Span,
+    },
+    TransactionIsolation {
+        level: String,
+        span: Span,
+    },
+    Autocommit {
+        value: AutocommitValue<'a>,
+        span: Span,
+    },
+}
+
+/// Value provided to `SET [SESSION] autocommit = ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutocommitValue<'a> {
+    Int(i128),
+    Ident(&'a str),
+    Str(Cow<'a, str>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +96,7 @@ pub struct SelectStmt<'a> {
     pub from: Option<Ident<'a>>,
     pub where_clause: Option<WhereEq<'a>>,
     pub order_by: Option<OrderBy<'a>>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +157,10 @@ pub enum ExprKind<'a> {
     StrLit(Cow<'a, str>),
     Placeholder(usize),
     Column(Ident<'a>),
+    SysVar {
+        scope: Option<SysVarScope>,
+        name: &'a str,
+    },
     UnaryPos(Box<Expr<'a>>),
     UnaryNeg(Box<Expr<'a>>),
     Binary {

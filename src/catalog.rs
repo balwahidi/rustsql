@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::SqlError;
 use crate::types::{ColumnMeta, ColumnType, Value};
@@ -38,6 +39,35 @@ impl TableSchema {
             col.col_type,
             col.not_null,
             col.primary_key,
+        )
+    }
+
+    /// Renders a valid MySQL `CREATE TABLE` DDL statement for `SHOW CREATE TABLE`.
+    pub fn render_create_table_ddl(&self) -> String {
+        fn quote_ident(name: &str) -> String {
+            format!("`{}`", name.replace('`', "``"))
+        }
+
+        let mut lines: Vec<String> = Vec::with_capacity(self.columns.len() + 1);
+        for col in &self.columns {
+            let type_sql = match col.col_type {
+                ColumnType::Int => "int".to_owned(),
+                ColumnType::BigInt => "bigint".to_owned(),
+                ColumnType::Varchar(n) => format!("varchar({n})"),
+            };
+            let null_sql = if col.not_null { " NOT NULL" } else { "" };
+            lines.push(format!("  {} {type_sql}{null_sql}", quote_ident(&col.name)));
+        }
+        if let Some(pk_idx) = self.pk_index {
+            lines.push(format!(
+                "  PRIMARY KEY ({})",
+                quote_ident(&self.columns[pk_idx].name)
+            ));
+        }
+        format!(
+            "CREATE TABLE {} (\n{}\n)",
+            quote_ident(&self.name),
+            lines.join(",\n")
         )
     }
 }
@@ -185,5 +215,41 @@ impl Catalog {
             .values()
             .map(Table::estimated_memory_bytes)
             .sum()
+    }
+}
+
+/// Thread-safe handle to a shared in-memory `Catalog` across concurrent sessions.
+#[derive(Debug, Default, Clone)]
+pub struct SharedCatalog {
+    inner: Arc<Mutex<Catalog>>,
+}
+
+impl SharedCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_catalog(catalog: Catalog) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(catalog)),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Catalog> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
+    pub fn table_count(&self) -> usize {
+        self.lock().table_count()
+    }
+
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.lock().estimated_memory_bytes()
     }
 }

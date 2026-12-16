@@ -17,6 +17,8 @@ pub enum TokenKind<'a> {
     Plus,
     Minus,
     Question,
+    AtAt,
+    Dot,
     Eof,
 }
 
@@ -380,6 +382,15 @@ impl<'a> Lexer<'a> {
             b'?' => {
                 self.bump();
                 TokenKind::Question
+            }
+            b'.' => {
+                self.bump();
+                TokenKind::Dot
+            }
+            b'@' if self.peek_at(1) == Some(b'@') => {
+                self.bump();
+                self.bump();
+                TokenKind::AtAt
             }
             b'\'' => self.lex_string(start, line, col)?,
             b'`' => self.lex_quoted_ident(start, line, col)?,

@@ -1,0 +1,1310 @@
+use std::fmt;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::catalog::SharedCatalog;
+use crate::error::SqlError;
+use crate::session::{SERVER_VERSION, Session, SessionConfig};
+use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value};
+
+// MySQL 8.4 classic client/server capability flags.
+pub const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
+pub const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
+pub const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
+pub const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
+pub const CLIENT_NO_SCHEMA: u32 = 0x0000_0010;
+pub const CLIENT_COMPRESS: u32 = 0x0000_0020;
+pub const CLIENT_ODBC: u32 = 0x0000_0040;
+pub const CLIENT_LOCAL_FILES: u32 = 0x0000_0080;
+pub const CLIENT_IGNORE_SPACE: u32 = 0x0000_0100;
+pub const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+pub const CLIENT_INTERACTIVE: u32 = 0x0000_0400;
+pub const CLIENT_SSL: u32 = 0x0000_0800;
+pub const CLIENT_IGNORE_SIGPIPE: u32 = 0x0000_1000;
+pub const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
+pub const CLIENT_RESERVED: u32 = 0x0000_4000;
+pub const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
+pub const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
+pub const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+pub const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+pub const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
+pub const CLIENT_CONNECT_ATTRS: u32 = 0x0010_0000;
+pub const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
+pub const CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS: u32 = 0x0040_0000;
+pub const CLIENT_SESSION_TRACK: u32 = 0x0080_0000;
+pub const CLIENT_DEPRECATE_EOF: u32 = 0x0100_0000;
+pub const CLIENT_OPTIONAL_RESULTSET_METADATA: u32 = 0x0200_0000;
+pub const CLIENT_ZSTD_COMPRESSION_ALGORITHM: u32 = 0x0400_0000;
+pub const CLIENT_QUERY_ATTRIBUTES: u32 = 0x0800_0000;
+pub const CLIENT_MULTI_FACTOR_AUTHENTICATION: u32 = 0x1000_0000;
+pub const CLIENT_CAPABILITY_EXTENSION: u32 = 0x2000_0000;
+pub const CLIENT_SSL_VERIFY_SERVER_CERT: u32 = 0x4000_0000;
+pub const CLIENT_REMEMBER_OPTIONS: u32 = 0x8000_0000;
+
+/// Server capability mask advertised in `HandshakeV10`.
+pub const SERVER_CAPABILITIES: u32 = CLIENT_LONG_PASSWORD
+    | CLIENT_FOUND_ROWS
+    | CLIENT_LONG_FLAG
+    | CLIENT_CONNECT_WITH_DB
+    | CLIENT_PROTOCOL_41
+    | CLIENT_TRANSACTIONS
+    | CLIENT_SECURE_CONNECTION
+    | CLIENT_PLUGIN_AUTH
+    | CLIENT_CONNECT_ATTRS
+    | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+    | CLIENT_DEPRECATE_EOF;
+
+/// Client capability flags that change wire transport framing and must be rejected explicitly
+/// at handshake in Stage 2.
+///
+/// Note: Oracle `mysql.exe` 8.4.9 unconditionally sets `CLIENT_MULTI_STATEMENTS` (`0x0001_0000`)
+/// in `HandshakeResponse41` (`0x19bfa28d`) even when the server does not advertise it. Because
+/// `SERVER_CAPABILITIES` omits `CLIENT_MULTI_STATEMENTS`, `negotiated_capabilities` clears the
+/// bit and `parse_statement` strictly rejects any multi-statement `COM_QUERY` with `1064/42000`.
+pub const REJECTED_CLIENT_CAPABILITIES: u32 =
+    CLIENT_SSL | CLIENT_COMPRESS | CLIENT_ZSTD_COMPRESSION_ALGORITHM;
+
+// Server status flags.
+pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
+
+// MySQL command phase bytes.
+pub const COM_QUIT: u8 = 0x01;
+pub const COM_INIT_DB: u8 = 0x02;
+pub const COM_QUERY: u8 = 0x03;
+pub const COM_PING: u8 = 0x0E;
+
+// MySQL character sets / collations.
+pub const CHARSET_UTF8MB4_BIN: u16 = 46;
+pub const CHARSET_BINARY: u16 = 63;
+pub const CHARSET_UTF8MB4_DEFAULT: u8 = 255;
+
+// MySQL column definition flags.
+pub const FIELD_FLAG_NOT_NULL: u16 = 0x0001;
+pub const FIELD_FLAG_PRI_KEY: u16 = 0x0002;
+pub const FIELD_FLAG_BINARY: u16 = 0x0080;
+pub const FIELD_FLAG_NUM: u16 = 0x8000;
+
+/// Default MySQL authentication plugin advertised in Stage 2.
+pub const AUTH_PLUGIN_CACHING_SHA2_PASSWORD: &str = "caching_sha2_password";
+
+/// Default maximum MySQL packet payload size (1 MiB).
+pub const DEFAULT_MAX_PACKET_BYTES: usize = 1024 * 1024;
+
+const MAX_MYSQL_PACKET_CHUNK: usize = 0x00FF_FFFF;
+const MAX_TELEMETRY_CONNECTIONS: usize = 1024;
+const MAX_TELEMETRY_STARTUP_QUERIES: usize = 64;
+
+/// Returns human-readable MySQL capability names for every set bit in `mask`.
+pub fn capability_names(mask: u32) -> Vec<&'static str> {
+    const TABLE: &[(u32, &str)] = &[
+        (CLIENT_LONG_PASSWORD, "LONG_PASSWORD"),
+        (CLIENT_FOUND_ROWS, "FOUND_ROWS"),
+        (CLIENT_LONG_FLAG, "LONG_FLAG"),
+        (CLIENT_CONNECT_WITH_DB, "CONNECT_WITH_DB"),
+        (CLIENT_NO_SCHEMA, "NO_SCHEMA"),
+        (CLIENT_COMPRESS, "COMPRESS"),
+        (CLIENT_ODBC, "ODBC"),
+        (CLIENT_LOCAL_FILES, "LOCAL_FILES"),
+        (CLIENT_IGNORE_SPACE, "IGNORE_SPACE"),
+        (CLIENT_PROTOCOL_41, "PROTOCOL_41"),
+        (CLIENT_INTERACTIVE, "INTERACTIVE"),
+        (CLIENT_SSL, "SSL"),
+        (CLIENT_IGNORE_SIGPIPE, "IGNORE_SIGPIPE"),
+        (CLIENT_TRANSACTIONS, "TRANSACTIONS"),
+        (CLIENT_RESERVED, "RESERVED"),
+        (CLIENT_SECURE_CONNECTION, "SECURE_CONNECTION"),
+        (CLIENT_MULTI_STATEMENTS, "MULTI_STATEMENTS"),
+        (CLIENT_MULTI_RESULTS, "MULTI_RESULTS"),
+        (CLIENT_PS_MULTI_RESULTS, "PS_MULTI_RESULTS"),
+        (CLIENT_PLUGIN_AUTH, "PLUGIN_AUTH"),
+        (CLIENT_CONNECT_ATTRS, "CONNECT_ATTRS"),
+        (
+            CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA,
+            "PLUGIN_AUTH_LENENC_CLIENT_DATA",
+        ),
+        (
+            CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS,
+            "CAN_HANDLE_EXPIRED_PASSWORDS",
+        ),
+        (CLIENT_SESSION_TRACK, "SESSION_TRACK"),
+        (CLIENT_DEPRECATE_EOF, "DEPRECATE_EOF"),
+        (
+            CLIENT_OPTIONAL_RESULTSET_METADATA,
+            "OPTIONAL_RESULTSET_METADATA",
+        ),
+        (
+            CLIENT_ZSTD_COMPRESSION_ALGORITHM,
+            "ZSTD_COMPRESSION_ALGORITHM",
+        ),
+        (CLIENT_QUERY_ATTRIBUTES, "CLIENT_QUERY_ATTRIBUTES"),
+        (
+            CLIENT_MULTI_FACTOR_AUTHENTICATION,
+            "MULTI_FACTOR_AUTHENTICATION",
+        ),
+        (CLIENT_CAPABILITY_EXTENSION, "CAPABILITY_EXTENSION"),
+        (CLIENT_SSL_VERIFY_SERVER_CERT, "SSL_VERIFY_SERVER_CERT"),
+        (CLIENT_REMEMBER_OPTIONS, "REMEMBER_OPTIONS"),
+    ];
+    TABLE
+        .iter()
+        .filter_map(|&(bit, name)| ((mask & bit) != 0).then_some(name))
+        .collect()
+}
+
+/// Hashed credentials for the single disposable Stage 2 account (plaintext is never stored).
+#[derive(Clone)]
+pub struct AuthCredentials {
+    username: String,
+    stage1: [u8; 32],
+    stage2: [u8; 32],
+}
+
+impl fmt::Debug for AuthCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCredentials")
+            .field("username", &self.username)
+            .field("password_hash", &"<redacted>")
+            .finish()
+    }
+}
+
+impl AuthCredentials {
+    pub fn new(username: impl Into<String>, password: &str) -> Result<Self, String> {
+        let username = username.into();
+        if username.is_empty() {
+            return Err("Username must not be empty".to_owned());
+        }
+        if password.is_empty() {
+            return Err("Password must not be empty (no default password is permitted)".to_owned());
+        }
+        let stage1: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+        let stage2: [u8; 32] = Sha256::digest(stage1).into();
+        Ok(Self {
+            username,
+            stage1,
+            stage2,
+        })
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// Computes the expected `caching_sha2_password` fast-auth scramble for `nonce`.
+    pub fn expected_scramble(&self, nonce: &[u8; 20]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.stage2);
+        hasher.update(nonce);
+        let stage3: [u8; 32] = hasher.finalize().into();
+
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = self.stage1[i] ^ stage3[i];
+        }
+        out
+    }
+
+    /// Constant-time verification of username and 32-byte `caching_sha2_password` token.
+    pub fn verify_scramble(&self, username: &str, nonce: &[u8; 20], response: &[u8]) -> bool {
+        let expected = self.expected_scramble(nonce);
+        let user_ok = username.as_bytes().ct_eq(self.username.as_bytes());
+        let token_ok = if response.len() == 32 {
+            response.ct_eq(&expected[..])
+        } else {
+            let _ = [0u8; 32].ct_eq(&expected[..]);
+            subtle::Choice::from(0u8)
+        };
+        bool::from(user_ok & token_ok)
+    }
+}
+
+/// Computes `XOR(SHA256(pw), SHA256(SHA256(SHA256(pw)) || nonce))` for `caching_sha2_password`.
+pub fn compute_caching_sha2_scramble(password: &str, nonce: &[u8; 20]) -> [u8; 32] {
+    let stage1: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+    let stage2: [u8; 32] = Sha256::digest(stage1).into();
+    let mut hasher = Sha256::new();
+    hasher.update(stage2);
+    hasher.update(nonce);
+    let stage3: [u8; 32] = hasher.finalize().into();
+
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = stage1[i] ^ stage3[i];
+    }
+    out
+}
+
+/// Generates a 20-byte CSPRNG handshake nonce mapped uniformly to printable non-zero ASCII
+/// (`0x21..=0x7E`) so NUL never truncates C-string parsers.
+pub fn generate_nonce() -> io::Result<[u8; 20]> {
+    const RANGE: u8 = 0x7E - 0x21 + 1; // 94 printable ASCII chars
+    const LIMIT: u8 = (u8::MAX / RANGE) * RANGE; // 188 (exact multiple of 94)
+
+    let mut nonce = [0u8; 20];
+    let mut filled = 0usize;
+    let mut raw = [0u8; 32];
+    while filled < nonce.len() {
+        getrandom::getrandom(&mut raw)
+            .map_err(|err| io::Error::other(format!("OS CSPRNG failure: {err}")))?;
+        for &b in &raw {
+            if b < LIMIT {
+                nonce[filled] = 0x21 + (b % RANGE);
+                filled += 1;
+                if filled == nonce.len() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(nonce)
+}
+
+/// Per-connection handshake and startup-query telemetry (passwords/tokens are NEVER recorded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTelemetry {
+    pub connection_id: u32,
+    pub username: String,
+    pub auth_plugin_sent: Option<String>,
+    pub database_requested: Option<String>,
+    pub offered_capabilities: u32,
+    pub client_capabilities: u32,
+    pub negotiated_capabilities: u32,
+    pub authenticated: bool,
+    pub rejection_reason: Option<String>,
+    pub startup_queries: Vec<String>,
+}
+
+/// Point-in-time snapshot of `ServerTelemetry`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetrySnapshot {
+    pub total_connections: u64,
+    pub rejected_connections: u64,
+    pub connections: Vec<ConnectionTelemetry>,
+}
+
+#[derive(Debug, Default)]
+struct TelemetryInner {
+    total_connections: u64,
+    rejected_connections: u64,
+    connections: Vec<ConnectionTelemetry>,
+}
+
+/// Thread-safe server telemetry collecting capability masks and startup queries without secrets.
+#[derive(Debug, Default, Clone)]
+pub struct ServerTelemetry {
+    inner: Arc<Mutex<TelemetryInner>>,
+}
+
+impl ServerTelemetry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_rejected_limit(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.total_connections += 1;
+        guard.rejected_connections += 1;
+    }
+
+    pub fn record_connection(&self, entry: ConnectionTelemetry) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.total_connections += 1;
+        if !entry.authenticated {
+            guard.rejected_connections += 1;
+        }
+        if guard.connections.len() >= MAX_TELEMETRY_CONNECTIONS {
+            guard.connections.remove(0);
+        }
+        guard.connections.push(entry);
+    }
+
+    pub fn record_startup_query(&self, connection_id: u32, query: String) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard
+            .connections
+            .iter_mut()
+            .rev()
+            .find(|c| c.connection_id == connection_id)
+            && entry.startup_queries.len() < MAX_TELEMETRY_STARTUP_QUERIES
+        {
+            entry.startup_queries.push(query);
+        }
+    }
+
+    pub fn snapshot(&self) -> TelemetrySnapshot {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        TelemetrySnapshot {
+            total_connections: guard.total_connections,
+            rejected_connections: guard.rejected_connections,
+            connections: guard.connections.clone(),
+        }
+    }
+}
+
+/// Errors encountered while reading a MySQL framed packet.
+#[derive(Debug)]
+pub enum PacketReadError {
+    TooLarge { len: usize, max: usize, seq: u8 },
+    Io(io::Error),
+}
+
+impl From<io::Error> for PacketReadError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Reads one MySQL classic packet, returning `Ok(None)` on clean EOF before the header.
+pub fn read_packet<R: Read>(
+    reader: &mut R,
+    max_packet_bytes: usize,
+) -> Result<Option<(u8, Vec<u8>)>, PacketReadError> {
+    let mut header = [0u8; 4];
+    let mut read_so_far = 0usize;
+    while read_so_far < 4 {
+        match reader.read(&mut header[read_so_far..]) {
+            Ok(0) if read_so_far == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(PacketReadError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated MySQL packet header",
+                )));
+            }
+            Ok(n) => read_so_far += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(PacketReadError::Io(err)),
+        }
+    }
+
+    let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+    let seq = header[3];
+    if len > max_packet_bytes {
+        return Err(PacketReadError::TooLarge {
+            len,
+            max: max_packet_bytes,
+            seq,
+        });
+    }
+
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    Ok(Some((seq, payload)))
+}
+
+/// Writes one logical MySQL packet (splitting at `0xFFFFFF` if needed) and returns the next seq.
+pub fn write_packet<W: Write>(writer: &mut W, mut seq: u8, payload: &[u8]) -> io::Result<u8> {
+    if payload.is_empty() {
+        writer.write_all(&[0, 0, 0, seq])?;
+        return Ok(seq.wrapping_add(1));
+    }
+
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let chunk_len = (payload.len() - offset).min(MAX_MYSQL_PACKET_CHUNK);
+        let len_bytes = (chunk_len as u32).to_le_bytes();
+        writer.write_all(&[len_bytes[0], len_bytes[1], len_bytes[2], seq])?;
+        writer.write_all(&payload[offset..offset + chunk_len])?;
+        seq = seq.wrapping_add(1);
+        offset += chunk_len;
+        if chunk_len == MAX_MYSQL_PACKET_CHUNK && offset == payload.len() {
+            writer.write_all(&[0, 0, 0, seq])?;
+            seq = seq.wrapping_add(1);
+        }
+    }
+    Ok(seq)
+}
+
+pub fn write_lenenc_int(buf: &mut Vec<u8>, n: u64) {
+    if n < 251 {
+        buf.push(n as u8);
+    } else if n < 65_536 {
+        buf.push(0xFC);
+        buf.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n < 16_777_216 {
+        buf.push(0xFD);
+        let bytes = (n as u32).to_le_bytes();
+        buf.extend_from_slice(&bytes[..3]);
+    } else {
+        buf.push(0xFE);
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+pub fn write_lenenc_str(buf: &mut Vec<u8>, s: &[u8]) {
+    write_lenenc_int(buf, s.len() as u64);
+    buf.extend_from_slice(s);
+}
+
+pub fn read_lenenc_int(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let first = *data
+        .get(*pos)
+        .ok_or_else(|| "unexpected EOF reading length-encoded integer".to_owned())?;
+    *pos += 1;
+    match first {
+        0..=250 => Ok(u64::from(first)),
+        0xFC => {
+            if *pos + 2 > data.len() {
+                return Err("truncated 2-byte length-encoded integer".to_owned());
+            }
+            let val = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
+            *pos += 2;
+            Ok(u64::from(val))
+        }
+        0xFD => {
+            if *pos + 3 > data.len() {
+                return Err("truncated 3-byte length-encoded integer".to_owned());
+            }
+            let val = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], 0]);
+            *pos += 3;
+            Ok(u64::from(val))
+        }
+        0xFE => {
+            if *pos + 8 > data.len() {
+                return Err("truncated 8-byte length-encoded integer".to_owned());
+            }
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&data[*pos..*pos + 8]);
+            *pos += 8;
+            Ok(u64::from_le_bytes(bytes))
+        }
+        other => Err(format!(
+            "invalid length-encoded integer prefix 0x{other:02X}"
+        )),
+    }
+}
+
+fn read_nul_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
+    let rest = data
+        .get(*pos..)
+        .ok_or_else(|| "unexpected EOF reading NUL-terminated field".to_owned())?;
+    let nul_offset = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| "unterminated NUL string in handshake".to_owned())?;
+    let slice = &rest[..nul_offset];
+    *pos += nul_offset + 1;
+    Ok(slice)
+}
+
+fn read_nul_string(data: &[u8], pos: &mut usize) -> Result<String, String> {
+    let bytes = read_nul_bytes(data, pos)?;
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| "invalid UTF-8 in handshake field".to_owned())
+}
+
+/// Encodes the initial MySQL `HandshakeV10` packet payload.
+pub fn encode_handshake_v10(connection_id: u32, nonce: &[u8; 20]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(96);
+    buf.push(10); // protocol_version = 10
+    buf.extend_from_slice(SERVER_VERSION.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&connection_id.to_le_bytes());
+    buf.extend_from_slice(&nonce[..8]); // auth_plugin_data_part_1 (8 bytes)
+    buf.push(0); // filler
+    let cap_lo = (SERVER_CAPABILITIES & 0xFFFF) as u16;
+    let cap_hi = ((SERVER_CAPABILITIES >> 16) & 0xFFFF) as u16;
+    buf.extend_from_slice(&cap_lo.to_le_bytes());
+    buf.push(CHARSET_UTF8MB4_DEFAULT); // 255 (utf8mb4)
+    buf.extend_from_slice(&SERVER_STATUS_AUTOCOMMIT.to_le_bytes());
+    buf.extend_from_slice(&cap_hi.to_le_bytes());
+    buf.push(21); // auth_plugin_data_len (8 + 12 + NUL)
+    buf.extend_from_slice(&[0u8; 10]); // reserved
+    buf.extend_from_slice(&nonce[8..20]); // auth_plugin_data_part_2 (12 bytes)
+    buf.push(0); // NUL terminator for part 2 (total 13 bytes)
+    buf.extend_from_slice(AUTH_PLUGIN_CACHING_SHA2_PASSWORD.as_bytes());
+    buf.push(0);
+    buf
+}
+
+/// Parsed `HandshakeResponse41` payload (auth token bytes are redacted from `Debug`).
+#[derive(Clone)]
+pub struct HandshakeResponse41 {
+    pub client_capabilities: u32,
+    pub max_packet_size: u32,
+    pub charset: u8,
+    pub username: String,
+    pub auth_response: Vec<u8>,
+    pub database: Option<String>,
+    pub auth_plugin_name: Option<String>,
+    pub connect_attrs: Vec<(String, String)>,
+}
+
+impl fmt::Debug for HandshakeResponse41 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandshakeResponse41")
+            .field(
+                "client_capabilities",
+                &format_args!("0x{:08x}", self.client_capabilities),
+            )
+            .field("max_packet_size", &self.max_packet_size)
+            .field("charset", &self.charset)
+            .field("username", &self.username)
+            .field(
+                "auth_response",
+                &format_args!("<redacted {} bytes>", self.auth_response.len()),
+            )
+            .field("database", &self.database)
+            .field("auth_plugin_name", &self.auth_plugin_name)
+            .field("connect_attrs_count", &self.connect_attrs.len())
+            .finish()
+    }
+}
+
+/// Reason a client `HandshakeResponse41` was rejected before authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeReject {
+    UnsupportedCapabilities {
+        client_capabilities: u32,
+        reason: String,
+    },
+    Malformed {
+        client_capabilities: u32,
+        reason: String,
+    },
+}
+
+/// Parses and capability-validates a client `HandshakeResponse41` payload.
+pub fn parse_handshake_response(payload: &[u8]) -> Result<HandshakeResponse41, HandshakeReject> {
+    if payload.len() < 32 {
+        return Err(HandshakeReject::Malformed {
+            client_capabilities: 0,
+            reason: format!(
+                "HandshakeResponse41 packet too short ({} bytes, need at least 32)",
+                payload.len()
+            ),
+        });
+    }
+
+    let client_capabilities = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let max_packet_size = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let charset = payload[8];
+
+    // Check required / unsupported capability flags BEFORE reading username/auth so a 32-byte
+    // SSLRequest packet receives an explicit capability error instead of a framing error.
+    if (client_capabilities & CLIENT_PROTOCOL_41) == 0 {
+        return Err(HandshakeReject::UnsupportedCapabilities {
+            client_capabilities,
+            reason: "Client did not negotiate CLIENT_PROTOCOL_41".to_owned(),
+        });
+    }
+    let bad_flags = client_capabilities & REJECTED_CLIENT_CAPABILITIES;
+    if bad_flags != 0 {
+        let names = capability_names(bad_flags).join(", ");
+        return Err(HandshakeReject::UnsupportedCapabilities {
+            client_capabilities,
+            reason: format!("Unsupported client capability flag(s): {names}"),
+        });
+    }
+
+    let mut pos = 32usize;
+    let map_malformed = |reason: String| HandshakeReject::Malformed {
+        client_capabilities,
+        reason,
+    };
+
+    let username = read_nul_string(payload, &mut pos).map_err(map_malformed)?;
+
+    let auth_response = if (client_capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 {
+        let len = read_lenenc_int(payload, &mut pos).map_err(map_malformed)? as usize;
+        if pos + len > payload.len() {
+            return Err(map_malformed(
+                "truncated length-encoded auth response".to_owned(),
+            ));
+        }
+        let bytes = payload[pos..pos + len].to_vec();
+        pos += len;
+        bytes
+    } else if (client_capabilities & CLIENT_SECURE_CONNECTION) != 0 {
+        let len = *payload
+            .get(pos)
+            .ok_or_else(|| map_malformed("missing auth response length byte".to_owned()))?
+            as usize;
+        pos += 1;
+        if pos + len > payload.len() {
+            return Err(map_malformed("truncated auth response".to_owned()));
+        }
+        let bytes = payload[pos..pos + len].to_vec();
+        pos += len;
+        bytes
+    } else {
+        read_nul_bytes(payload, &mut pos)
+            .map_err(map_malformed)?
+            .to_vec()
+    };
+
+    let database = if (client_capabilities & CLIENT_CONNECT_WITH_DB) != 0 && pos < payload.len() {
+        let db = read_nul_string(payload, &mut pos).map_err(map_malformed)?;
+        if db.is_empty() { None } else { Some(db) }
+    } else {
+        None
+    };
+
+    let auth_plugin_name = if (client_capabilities & CLIENT_PLUGIN_AUTH) != 0 && pos < payload.len()
+    {
+        let plugin = read_nul_string(payload, &mut pos).map_err(map_malformed)?;
+        if plugin.is_empty() {
+            None
+        } else {
+            Some(plugin)
+        }
+    } else {
+        None
+    };
+
+    let mut connect_attrs = Vec::new();
+    if (client_capabilities & CLIENT_CONNECT_ATTRS) != 0 && pos < payload.len() {
+        let total_len = read_lenenc_int(payload, &mut pos).map_err(map_malformed)? as usize;
+        if pos + total_len > payload.len() {
+            return Err(map_malformed("truncated connect_attrs section".to_owned()));
+        }
+        let end = pos + total_len;
+        while pos < end {
+            let k_len = read_lenenc_int(payload, &mut pos).map_err(map_malformed)? as usize;
+            if pos + k_len > end {
+                return Err(map_malformed("truncated connect_attrs key".to_owned()));
+            }
+            let key = String::from_utf8_lossy(&payload[pos..pos + k_len]).into_owned();
+            pos += k_len;
+
+            let v_len = read_lenenc_int(payload, &mut pos).map_err(map_malformed)? as usize;
+            if pos + v_len > end {
+                return Err(map_malformed("truncated connect_attrs value".to_owned()));
+            }
+            let val = String::from_utf8_lossy(&payload[pos..pos + v_len]).into_owned();
+            pos += v_len;
+            connect_attrs.push((key, val));
+        }
+    }
+
+    Ok(HandshakeResponse41 {
+        client_capabilities,
+        max_packet_size,
+        charset,
+        username,
+        auth_response,
+        database,
+        auth_plugin_name,
+        connect_attrs,
+    })
+}
+
+pub fn encode_auth_switch_request(nonce: &[u8; 20]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(48);
+    buf.push(0xFE);
+    buf.extend_from_slice(AUTH_PLUGIN_CACHING_SHA2_PASSWORD.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(nonce);
+    buf.push(0);
+    buf
+}
+
+pub fn encode_ok_packet(
+    affected_rows: u64,
+    last_insert_id: u64,
+    status_flags: u16,
+    warnings: u16,
+    info: Option<&str>,
+    lenenc_info: bool,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16 + info.map_or(0, str::len));
+    buf.push(0x00);
+    write_lenenc_int(&mut buf, affected_rows);
+    write_lenenc_int(&mut buf, last_insert_id);
+    buf.extend_from_slice(&status_flags.to_le_bytes());
+    buf.extend_from_slice(&warnings.to_le_bytes());
+    if let Some(info_str) = info
+        && !info_str.is_empty()
+    {
+        if lenenc_info {
+            write_lenenc_str(&mut buf, info_str.as_bytes());
+        } else {
+            buf.extend_from_slice(info_str.as_bytes());
+        }
+    }
+    buf
+}
+
+pub fn encode_eof_packet(warnings: u16, status_flags: u16) -> [u8; 5] {
+    let w = warnings.to_le_bytes();
+    let s = status_flags.to_le_bytes();
+    [0xFE, w[0], w[1], s[0], s[1]]
+}
+
+pub fn encode_resultset_ok_terminator(status_flags: u16, warnings: u16) -> [u8; 7] {
+    let s = status_flags.to_le_bytes();
+    let w = warnings.to_le_bytes();
+    [0xFE, 0x00, 0x00, s[0], s[1], w[0], w[1]]
+}
+
+pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(9 + message.len());
+    buf.push(0xFF);
+    buf.extend_from_slice(&errno.to_le_bytes());
+    buf.push(b'#');
+    let state_bytes = sqlstate.as_bytes();
+    if state_bytes.len() == 5 {
+        buf.extend_from_slice(state_bytes);
+    } else {
+        buf.extend_from_slice(b"HY000");
+    }
+    buf.extend_from_slice(message.as_bytes());
+    buf
+}
+
+pub fn encode_column_definition(col: &ColumnMeta, schema: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    write_lenenc_str(&mut buf, b"def");
+    let db = if col.table.is_empty() { "" } else { schema };
+    write_lenenc_str(&mut buf, db.as_bytes());
+    write_lenenc_str(&mut buf, col.table.as_bytes());
+    write_lenenc_str(&mut buf, col.table.as_bytes());
+    write_lenenc_str(&mut buf, col.name.as_bytes());
+    write_lenenc_str(&mut buf, col.name.as_bytes());
+    buf.push(0x0C);
+
+    let (charset, column_length, mut flags): (u16, u32, u16) = match col.col_type {
+        ColumnType::BigInt => (CHARSET_BINARY, 2, FIELD_FLAG_NUM),
+        ColumnType::Int => (CHARSET_BINARY, 11, FIELD_FLAG_NUM),
+        ColumnType::Varchar(len) => (
+            CHARSET_UTF8MB4_BIN,
+            len.saturating_mul(4),
+            FIELD_FLAG_BINARY,
+        ),
+    };
+    if col.not_null {
+        flags |= FIELD_FLAG_NOT_NULL;
+    }
+    if col.primary_key {
+        flags |= FIELD_FLAG_PRI_KEY;
+    }
+
+    buf.extend_from_slice(&charset.to_le_bytes());
+    buf.extend_from_slice(&column_length.to_le_bytes());
+    buf.push(col.mysql_type);
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.push(0); // decimals
+    buf.extend_from_slice(&[0, 0]); // filler
+    buf
+}
+
+fn encode_text_row(row: &[Value]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(row.len() * 16);
+    for val in row {
+        match val {
+            Value::Null => buf.push(0xFB),
+            Value::Int(v) => write_lenenc_str(&mut buf, v.to_string().as_bytes()),
+            Value::BigInt(v) => write_lenenc_str(&mut buf, v.to_string().as_bytes()),
+            Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+        }
+    }
+    buf
+}
+
+fn write_text_resultset<W: Write>(
+    writer: &mut W,
+    mut seq: u8,
+    columns: &[ColumnMeta],
+    rows: &[Vec<Value>],
+    schema: &str,
+    deprecate_eof: bool,
+) -> io::Result<()> {
+    let mut count_payload = Vec::with_capacity(9);
+    write_lenenc_int(&mut count_payload, columns.len() as u64);
+    seq = write_packet(writer, seq, &count_payload)?;
+
+    for col in columns {
+        let def_payload = encode_column_definition(col, schema);
+        seq = write_packet(writer, seq, &def_payload)?;
+    }
+
+    if !deprecate_eof {
+        let eof = encode_eof_packet(0, SERVER_STATUS_AUTOCOMMIT);
+        seq = write_packet(writer, seq, &eof)?;
+    }
+
+    for row in rows {
+        let row_payload = encode_text_row(row);
+        seq = write_packet(writer, seq, &row_payload)?;
+    }
+
+    if deprecate_eof {
+        let term = encode_resultset_ok_terminator(SERVER_STATUS_AUTOCOMMIT, 0);
+        write_packet(writer, seq, &term)?;
+    } else {
+        let eof = encode_eof_packet(0, SERVER_STATUS_AUTOCOMMIT);
+        write_packet(writer, seq, &eof)?;
+    }
+    Ok(())
+}
+
+/// Identifies startup/session statements safe to record verbatim in telemetry without user data.
+fn is_telemetry_startup_query(sql: &str) -> bool {
+    let trimmed = sql.trim_start();
+    let first_word = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    if first_word.eq_ignore_ascii_case("SET")
+        || first_word.eq_ignore_ascii_case("SHOW")
+        || first_word.eq_ignore_ascii_case("USE")
+    {
+        return true;
+    }
+    if first_word.eq_ignore_ascii_case("SELECT") {
+        let rest = trimmed[first_word.len()..].trim_start();
+        return rest.starts_with("@@");
+    }
+    false
+}
+
+/// Sends a terminal `ERR` packet and performs a graceful half-close + bounded drain so Windows
+/// and Linux peers reliably receive the `ERR` frame rather than a racing TCP RST when unread bytes
+/// remain in the kernel receive buffer (e.g. after rejecting an oversized packet).
+fn send_terminal_err(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut BufWriter<TcpStream>,
+    seq: u8,
+    errno: u16,
+    sqlstate: &str,
+    message: &str,
+) {
+    let pkt = encode_err_packet(errno, sqlstate, message);
+    let _ = write_packet(writer, seq, &pkt);
+    let _ = writer.flush();
+    let _ = writer.get_ref().shutdown(Shutdown::Write);
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)));
+    let mut scratch = [0u8; 1024];
+    let mut drained = 0usize;
+    while drained < 64 * 1024 {
+        match reader.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
+}
+
+/// Context passed into `serve_connection` for one accepted TCP client.
+pub struct ConnectionContext {
+    pub connection_id: u32,
+    pub server_port: u16,
+    pub database: String,
+    pub max_packet_bytes: usize,
+    pub credentials: Arc<AuthCredentials>,
+    pub catalog: SharedCatalog,
+    pub telemetry: ServerTelemetry,
+}
+
+/// Handles one MySQL 8.4 classic wire protocol connection from `HandshakeV10` to `COM_QUIT`.
+pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
+    let _ = stream.set_nodelay(true);
+    let Ok(write_clone) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::with_capacity(4096, stream);
+    let mut writer = BufWriter::with_capacity(4096, write_clone);
+
+    let Ok(nonce) = generate_nonce() else {
+        return;
+    };
+
+    // 1. Send initial HandshakeV10 (seq 0).
+    let greeting = encode_handshake_v10(ctx.connection_id, &nonce);
+    if write_packet(&mut writer, 0, &greeting).is_err() || writer.flush().is_err() {
+        return;
+    }
+
+    // 2. Read client HandshakeResponse41 (seq 1).
+    let (mut last_seq, payload) = match read_packet(&mut reader, ctx.max_packet_bytes) {
+        Ok(Some(pkt)) => pkt,
+        Ok(None) => return,
+        Err(PacketReadError::TooLarge { seq, .. }) => {
+            let err = SqlError::packet_too_large(ctx.max_packet_bytes);
+            send_terminal_err(
+                &mut reader,
+                &mut writer,
+                seq.wrapping_add(1),
+                err.errno,
+                err.sqlstate,
+                &err.message,
+            );
+            return;
+        }
+        Err(PacketReadError::Io(_)) => return,
+    };
+
+    // 3. Parse and validate capabilities.
+    let resp = match parse_handshake_response(&payload) {
+        Ok(r) => r,
+        Err(HandshakeReject::UnsupportedCapabilities {
+            client_capabilities,
+            reason,
+        }) => {
+            ctx.telemetry.record_connection(ConnectionTelemetry {
+                connection_id: ctx.connection_id,
+                username: String::new(),
+                auth_plugin_sent: None,
+                database_requested: None,
+                offered_capabilities: SERVER_CAPABILITIES,
+                client_capabilities,
+                negotiated_capabilities: SERVER_CAPABILITIES & client_capabilities,
+                authenticated: false,
+                rejection_reason: Some(reason.clone()),
+                startup_queries: Vec::new(),
+            });
+            send_terminal_err(
+                &mut reader,
+                &mut writer,
+                last_seq.wrapping_add(1),
+                1235,
+                "42000",
+                &reason,
+            );
+            return;
+        }
+        Err(HandshakeReject::Malformed {
+            client_capabilities,
+            reason,
+        }) => {
+            ctx.telemetry.record_connection(ConnectionTelemetry {
+                connection_id: ctx.connection_id,
+                username: String::new(),
+                auth_plugin_sent: None,
+                database_requested: None,
+                offered_capabilities: SERVER_CAPABILITIES,
+                client_capabilities,
+                negotiated_capabilities: SERVER_CAPABILITIES & client_capabilities,
+                authenticated: false,
+                rejection_reason: Some(reason.clone()),
+                startup_queries: Vec::new(),
+            });
+            send_terminal_err(
+                &mut reader,
+                &mut writer,
+                last_seq.wrapping_add(1),
+                1043,
+                "08S01",
+                &format!("Bad handshake: {reason}"),
+            );
+            return;
+        }
+    };
+
+    let negotiated = SERVER_CAPABILITIES & resp.client_capabilities;
+    let found_rows = (negotiated & CLIENT_FOUND_ROWS) != 0;
+    let deprecate_eof = (negotiated & CLIENT_DEPRECATE_EOF) != 0;
+    // Oracle libmysqlclient (mysql.exe 8.4.9) parses OK.info as a length-encoded string whenever
+    // its own CLIENT_SESSION_TRACK bit is set in client_capabilities, even when unoffered by the
+    // server; mysql2 drops CLIENT_SESSION_TRACK when unoffered and reads OK.info to EOF.
+    let lenenc_ok_info = (resp.client_capabilities & CLIENT_SESSION_TRACK) != 0;
+
+    // 4. Optional AuthSwitchRequest if client used a plugin other than caching_sha2_password.
+    let auth_response = match resp.auth_plugin_name.as_deref() {
+        Some(plugin) if plugin != AUTH_PLUGIN_CACHING_SHA2_PASSWORD => {
+            let switch_pkt = encode_auth_switch_request(&nonce);
+            let Ok(next_seq) = write_packet(&mut writer, last_seq.wrapping_add(1), &switch_pkt)
+            else {
+                return;
+            };
+            if writer.flush().is_err() {
+                return;
+            }
+            let _ = next_seq;
+            match read_packet(&mut reader, ctx.max_packet_bytes) {
+                Ok(Some((seq, switch_reply))) => {
+                    last_seq = seq;
+                    switch_reply
+                }
+                Ok(None) | Err(PacketReadError::Io(_)) => return,
+                Err(PacketReadError::TooLarge { seq, .. }) => {
+                    let err = SqlError::packet_too_large(ctx.max_packet_bytes);
+                    send_terminal_err(
+                        &mut reader,
+                        &mut writer,
+                        seq.wrapping_add(1),
+                        err.errno,
+                        err.sqlstate,
+                        &err.message,
+                    );
+                    return;
+                }
+            }
+        }
+        _ => resp.auth_response.clone(),
+    };
+
+    // 5. Constant-time caching_sha2_password fast-auth verification.
+    if !ctx
+        .credentials
+        .verify_scramble(&resp.username, &nonce, &auth_response)
+    {
+        let err = SqlError::access_denied(&resp.username, !auth_response.is_empty());
+        ctx.telemetry.record_connection(ConnectionTelemetry {
+            connection_id: ctx.connection_id,
+            username: resp.username.clone(),
+            auth_plugin_sent: resp.auth_plugin_name.clone(),
+            database_requested: resp.database.clone(),
+            offered_capabilities: SERVER_CAPABILITIES,
+            client_capabilities: resp.client_capabilities,
+            negotiated_capabilities: negotiated,
+            authenticated: false,
+            rejection_reason: Some("access denied".to_owned()),
+            startup_queries: Vec::new(),
+        });
+        send_terminal_err(
+            &mut reader,
+            &mut writer,
+            last_seq.wrapping_add(1),
+            err.errno,
+            err.sqlstate,
+            &err.message,
+        );
+        return;
+    }
+
+    // Fast-auth success marker (AuthMoreData [0x01, 0x03]).
+    let Ok(next_seq) = write_packet(&mut writer, last_seq.wrapping_add(1), &[0x01, 0x03]) else {
+        return;
+    };
+
+    // Validate requested initial database (if non-empty).
+    if let Some(ref db) = resp.database
+        && db != &ctx.database
+    {
+        let err = SqlError::unknown_database(db, None);
+        ctx.telemetry.record_connection(ConnectionTelemetry {
+            connection_id: ctx.connection_id,
+            username: resp.username.clone(),
+            auth_plugin_sent: resp.auth_plugin_name.clone(),
+            database_requested: resp.database.clone(),
+            offered_capabilities: SERVER_CAPABILITIES,
+            client_capabilities: resp.client_capabilities,
+            negotiated_capabilities: negotiated,
+            authenticated: false,
+            rejection_reason: Some(err.message.clone()),
+            startup_queries: Vec::new(),
+        });
+        send_terminal_err(
+            &mut reader,
+            &mut writer,
+            next_seq,
+            err.errno,
+            err.sqlstate,
+            &err.message,
+        );
+        return;
+    }
+
+    ctx.telemetry.record_connection(ConnectionTelemetry {
+        connection_id: ctx.connection_id,
+        username: resp.username.clone(),
+        auth_plugin_sent: resp.auth_plugin_name.clone(),
+        database_requested: resp.database.clone(),
+        offered_capabilities: SERVER_CAPABILITIES,
+        client_capabilities: resp.client_capabilities,
+        negotiated_capabilities: negotiated,
+        authenticated: true,
+        rejection_reason: None,
+        startup_queries: Vec::new(),
+    });
+
+    // Final handshake OK packet.
+    let ok = encode_ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0, None, lenenc_ok_info);
+    if write_packet(&mut writer, next_seq, &ok).is_err() || writer.flush().is_err() {
+        return;
+    }
+
+    // 6. Initialize per-connection typed Session backed by SharedCatalog.
+    let session_cfg = SessionConfig {
+        found_rows,
+        database: Some(ctx.database.clone()),
+        connection_id: ctx.connection_id,
+        port: ctx.server_port,
+        ..SessionConfig::default()
+    };
+    let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog);
+
+    // 7. Command phase loop.
+    loop {
+        let (seq, cmd_pkt) = match read_packet(&mut reader, ctx.max_packet_bytes) {
+            Ok(Some(pkt)) => pkt,
+            Ok(None) => break,
+            Err(PacketReadError::TooLarge { seq, .. }) => {
+                let err = SqlError::packet_too_large(ctx.max_packet_bytes);
+                send_terminal_err(
+                    &mut reader,
+                    &mut writer,
+                    seq.wrapping_add(1),
+                    err.errno,
+                    err.sqlstate,
+                    &err.message,
+                );
+                break;
+            }
+            Err(PacketReadError::Io(_)) => break,
+        };
+
+        let reply_seq = seq.wrapping_add(1);
+        let Some((&cmd, body)) = cmd_pkt.split_first() else {
+            let pkt = encode_err_packet(1235, "42000", "Empty command packet");
+            if write_packet(&mut writer, reply_seq, &pkt).is_err() || writer.flush().is_err() {
+                break;
+            }
+            continue;
+        };
+
+        let write_res = match cmd {
+            COM_QUIT => break,
+            COM_PING => {
+                let ok = encode_ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0, None, lenenc_ok_info);
+                write_packet(&mut writer, reply_seq, &ok).map(|_| ())
+            }
+            COM_INIT_DB => {
+                let trimmed = body.strip_suffix(&[0]).unwrap_or(body);
+                match std::str::from_utf8(trimmed) {
+                    Ok(db_name) => {
+                        ctx.telemetry.record_startup_query(
+                            ctx.connection_id,
+                            format!("COM_INIT_DB {db_name}"),
+                        );
+                        match session.use_database(db_name, None) {
+                            Ok(_) => {
+                                let ok = encode_ok_packet(
+                                    0,
+                                    0,
+                                    SERVER_STATUS_AUTOCOMMIT,
+                                    0,
+                                    None,
+                                    lenenc_ok_info,
+                                );
+                                write_packet(&mut writer, reply_seq, &ok).map(|_| ())
+                            }
+                            Err(err) => {
+                                let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                                write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let pkt = encode_err_packet(1049, "42000", "Invalid UTF-8 database name");
+                        write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                    }
+                }
+            }
+            COM_QUERY => match std::str::from_utf8(body) {
+                Ok(sql) => {
+                    if is_telemetry_startup_query(sql) {
+                        ctx.telemetry
+                            .record_startup_query(ctx.connection_id, sql.trim().to_owned());
+                    }
+                    match session.execute_one(sql) {
+                        Ok(QueryOutput::Exec { affected_rows, .. }) => {
+                            let ok = encode_ok_packet(
+                                affected_rows,
+                                0,
+                                SERVER_STATUS_AUTOCOMMIT,
+                                0,
+                                session.last_info(),
+                                lenenc_ok_info,
+                            );
+                            write_packet(&mut writer, reply_seq, &ok).map(|_| ())
+                        }
+                        Ok(QueryOutput::Rows { columns, rows }) => write_text_resultset(
+                            &mut writer,
+                            reply_seq,
+                            &columns,
+                            &rows,
+                            &ctx.database,
+                            deprecate_eof,
+                        ),
+                        Err(err) => {
+                            let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                            write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                        }
+                    }
+                }
+                Err(_) => {
+                    let pkt = encode_err_packet(1064, "42000", "Query payload is not valid UTF-8");
+                    write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                }
+            },
+            other => {
+                let pkt =
+                    encode_err_packet(1235, "42000", &format!("Unsupported command 0x{other:02X}"));
+                write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+            }
+        };
+
+        if write_res.is_err() || writer.flush().is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caching_sha2_password_scramble_verifies_in_constant_time() {
+        let creds = AuthCredentials::new("lab", "secret-pw-123").unwrap();
+        let nonce = generate_nonce().unwrap();
+        assert!(nonce.iter().all(|&b| (0x21..=0x7E).contains(&b)));
+
+        let token = compute_caching_sha2_scramble("secret-pw-123", &nonce);
+        assert!(creds.verify_scramble("lab", &nonce, &token));
+        assert!(!creds.verify_scramble("other", &nonce, &token));
+        assert!(!creds.verify_scramble("lab", &nonce, &[0u8; 32]));
+        assert!(!creds.verify_scramble("lab", &nonce, &[]));
+    }
+
+    #[test]
+    fn credentials_reject_empty_password_and_redact_debug() {
+        assert!(AuthCredentials::new("lab", "").is_err());
+        assert!(AuthCredentials::new("", "pw").is_err());
+        let creds = AuthCredentials::new("lab", "super-secret-value").unwrap();
+        let dbg = format!("{creds:?}");
+        assert!(!dbg.contains("super-secret-value"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn lenenc_int_roundtrip() {
+        for &n in &[
+            0u64,
+            1,
+            250,
+            251,
+            65_535,
+            65_536,
+            16_777_215,
+            16_777_216,
+            1u64 << 40,
+        ] {
+            let mut buf = Vec::new();
+            write_lenenc_int(&mut buf, n);
+            let mut pos = 0;
+            assert_eq!(read_lenenc_int(&buf, &mut pos).unwrap(), n);
+            assert_eq!(pos, buf.len());
+        }
+    }
+}

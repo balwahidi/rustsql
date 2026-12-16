@@ -3,42 +3,190 @@
 use std::env;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+use std::thread;
 
-use rustsql::{QueryOutput, Session, SessionConfig, split_statements};
+use rustsql::{
+    DEFAULT_MAX_CONNECTIONS, LoopbackServer, QueryOutput, ServerConfig, Session, SessionConfig,
+    split_statements,
+};
 
-struct CliOptions {
-    continue_on_error: bool,
-    config: SessionConfig,
+enum CliCommand {
+    Help,
+    Script {
+        continue_on_error: bool,
+        config: SessionConfig,
+    },
+    Serve(ServerConfig),
 }
 
-fn parse_args() -> Result<Option<CliOptions>, String> {
+fn print_root_help() {
+    println!(
+        "Usage:\n  \
+           rustsql [OPTIONS] < script.sql\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--max-connections <N>]\n\n\
+         Script Options:\n  \
+           --continue-on-error      Continue executing statements after errors\n  \
+           --found-rows             Report matched rows instead of changed rows on UPDATE\n  \
+           --no-backslash-escapes   Treat backslash literally inside string literals\n  \
+           -h, --help               Show this help message\n\n\
+         Serve Options (reads password ONLY from RUSTSQL_PASSWORD env var):\n  \
+           --port <PORT>            Loopback TCP port on 127.0.0.1 (0 for ephemeral)\n  \
+           --user <USER>            Authenticated username\n  \
+           --database <DB>          Database name\n  \
+           --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})"
+    );
+}
+
+fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut port: Option<u16> = None;
+    let mut user: Option<String> = None;
+    let mut database: Option<String> = None;
+    let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
+    let mut max_packet_bytes: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                print_root_help();
+                return Ok(CliCommand::Help);
+            }
+            "--password" | "-p" => {
+                return Err(
+                    "Password must be supplied via the RUSTSQL_PASSWORD environment variable, not command-line arguments"
+                        .to_owned(),
+                );
+            }
+            "--port" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --port".to_owned())?;
+                let parsed = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --port value: '{raw}'"))?;
+                port = Some(parsed);
+            }
+            "--user" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --user".to_owned())?;
+                user = Some(raw.clone());
+            }
+            "--database" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --database".to_owned())?;
+                database = Some(raw.clone());
+            }
+            "--max-connections" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --max-connections".to_owned())?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --max-connections value: '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--max-connections must be at least 1".to_owned());
+                }
+                max_connections = parsed;
+            }
+            "--max-packet-bytes" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --max-packet-bytes".to_owned())?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --max-packet-bytes value: '{raw}'"))?;
+                if parsed < 64 {
+                    return Err("--max-packet-bytes must be at least 64".to_owned());
+                }
+                max_packet_bytes = Some(parsed);
+            }
+            other if other.starts_with("--password=") || other.starts_with("-p=") => {
+                return Err(
+                    "Password must be supplied via the RUSTSQL_PASSWORD environment variable, not command-line arguments"
+                        .to_owned(),
+                );
+            }
+            other => return Err(format!("Unknown serve option: {other}")),
+        }
+        i += 1;
+    }
+
+    let port = port.ok_or_else(|| "Missing required option --port <PORT>".to_owned())?;
+    let user = user.ok_or_else(|| "Missing required option --user <USER>".to_owned())?;
+    let database = database.ok_or_else(|| "Missing required option --database <DB>".to_owned())?;
+
+    let password = env::var("RUSTSQL_PASSWORD").map_err(|_| {
+        "RUSTSQL_PASSWORD environment variable is not set (no default password is permitted)"
+            .to_owned()
+    })?;
+    if password.is_empty() {
+        return Err(
+            "RUSTSQL_PASSWORD environment variable must not be empty (no default password is permitted)"
+                .to_owned(),
+        );
+    }
+
+    let mut config =
+        ServerConfig::new(port, user, password, database).with_max_connections(max_connections);
+    if let Some(max_pkt) = max_packet_bytes {
+        config = config.with_max_packet_bytes(max_pkt);
+    }
+    Ok(CliCommand::Serve(config))
+}
+
+fn parse_args() -> Result<CliCommand, String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("serve") {
+        return parse_serve_args(&args[1..]);
+    }
+
     let mut continue_on_error = false;
     let mut config = SessionConfig::default();
 
-    for arg in env::args().skip(1) {
+    for arg in &args {
         match arg.as_str() {
             "--continue-on-error" => continue_on_error = true,
             "--found-rows" => config.found_rows = true,
             "--no-backslash-escapes" => config.no_backslash_escapes = true,
             "-h" | "--help" => {
-                println!(
-                    "Usage: rustsql [OPTIONS] < script.sql\n\n\
-                     Options:\n\
-                       --continue-on-error      Continue executing statements after errors\n\
-                       --found-rows             Report matched rows instead of changed rows on UPDATE\n\
-                       --no-backslash-escapes   Treat backslash literally inside string literals\n\
-                       -h, --help               Show this help message"
-                );
-                return Ok(None);
+                print_root_help();
+                return Ok(CliCommand::Help);
             }
             other => return Err(format!("Unknown option: {other}")),
         }
     }
 
-    Ok(Some(CliOptions {
+    Ok(CliCommand::Script {
         continue_on_error,
         config,
-    }))
+    })
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn write_output(out: &mut impl Write, result: &QueryOutput) -> io::Result<()> {
@@ -77,55 +225,89 @@ fn write_output(out: &mut impl Write, result: &QueryOutput) -> io::Result<()> {
     Ok(())
 }
 
+fn run_serve(config: ServerConfig) -> ExitCode {
+    let server = match LoopbackServer::bind(config) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: failed to start loopback server: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let ready_line = format!(
+        "{{\"ready\":true,\"host\":\"127.0.0.1\",\"port\":{},\"database\":\"{}\"}}",
+        server.port(),
+        json_escape(server.database())
+    );
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if writeln!(handle, "{ready_line}").is_err() || handle.flush().is_err() {
+        return ExitCode::from(2);
+    }
+    drop(handle);
+
+    loop {
+        thread::park();
+    }
+}
+
 fn main() -> ExitCode {
-    let opts = match parse_args() {
-        Ok(Some(opts)) => opts,
-        Ok(None) => return ExitCode::SUCCESS,
+    let cmd = match parse_args() {
+        Ok(cmd) => cmd,
         Err(msg) => {
             eprintln!("error: {msg}");
             return ExitCode::from(2);
         }
     };
 
-    let mut script = String::new();
-    if let Err(err) = io::stdin().read_to_string(&mut script) {
-        eprintln!("error: failed to read stdin: {err}");
-        return ExitCode::from(2);
-    }
+    match cmd {
+        CliCommand::Help => ExitCode::SUCCESS,
+        CliCommand::Serve(config) => run_serve(config),
+        CliCommand::Script {
+            continue_on_error,
+            config,
+        } => {
+            let mut script = String::new();
+            if let Err(err) = io::stdin().read_to_string(&mut script) {
+                eprintln!("error: failed to read stdin: {err}");
+                return ExitCode::from(2);
+            }
 
-    let statements = split_statements(&script, opts.config.no_backslash_escapes);
-    let mut session = Session::with_config(opts.config);
-    let stdout = io::stdout();
-    let mut out = io::BufWriter::new(stdout.lock());
-    let mut had_error = false;
+            let statements = split_statements(&script, config.no_backslash_escapes);
+            let mut session = Session::with_config(config);
+            let stdout = io::stdout();
+            let mut out = io::BufWriter::new(stdout.lock());
+            let mut had_error = false;
 
-    for sql in statements {
-        match session.execute_one(sql) {
-            Ok(result) => {
-                if let Err(err) = write_output(&mut out, &result) {
-                    eprintln!("error: failed to write stdout: {err}");
-                    return ExitCode::from(2);
+            for sql in statements {
+                match session.execute_one(sql) {
+                    Ok(result) => {
+                        if let Err(err) = write_output(&mut out, &result) {
+                            eprintln!("error: failed to write stdout: {err}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    Err(err) => {
+                        had_error = true;
+                        let _ = out.flush();
+                        eprintln!("{err}");
+                        if !continue_on_error {
+                            return ExitCode::FAILURE;
+                        }
+                    }
                 }
             }
-            Err(err) => {
-                had_error = true;
-                let _ = out.flush();
-                eprintln!("{err}");
-                if !opts.continue_on_error {
-                    return ExitCode::FAILURE;
-                }
+
+            if let Err(err) = out.flush() {
+                eprintln!("error: failed to flush stdout: {err}");
+                return ExitCode::from(2);
+            }
+
+            if had_error {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
             }
         }
-    }
-
-    if let Err(err) = out.flush() {
-        eprintln!("error: failed to flush stdout: {err}");
-        return ExitCode::from(2);
-    }
-
-    if had_error {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
     }
 }

@@ -28,9 +28,13 @@ pub enum ErrorCategory {
     RangeOverflow,
     UnknownColumn,
     UnknownTable,
+    UnknownDatabase,
     DuplicateTable,
     DuplicateColumn,
     TypeError,
+    InvalidSetting,
+    Auth,
+    Protocol,
     Unsupported,
     LimitExceeded,
 }
@@ -200,6 +204,66 @@ impl SqlError {
 
     pub fn type_error(message: impl Into<String>, span: Option<Span>) -> Self {
         Self::new(ErrorCategory::TypeError, 1366, "HY000", message, span)
+    }
+
+    pub fn access_denied(user: &str, using_password: bool) -> Self {
+        let pw_flag = if using_password { "YES" } else { "NO" };
+        Self::new(
+            ErrorCategory::Auth,
+            1045,
+            "28000",
+            format!("Access denied for user '{user}'@'127.0.0.1' (using password: {pw_flag})"),
+            None,
+        )
+    }
+
+    pub fn unknown_database(db: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownDatabase,
+            1049,
+            "42000",
+            format!("Unknown database '{db}'"),
+            span,
+        )
+    }
+
+    pub fn unknown_system_variable(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1193,
+            "HY000",
+            format!("Unknown system variable '{name}'"),
+            span,
+        )
+    }
+
+    pub fn invalid_setting(var: &str, val: &str, detail: &str, span: Option<Span>) -> Self {
+        let msg = if detail.is_empty() {
+            format!("Variable '{var}' can't be set to the value of '{val}'")
+        } else {
+            format!("Variable '{var}' can't be set to the value of '{val}': {detail}")
+        };
+        Self::new(ErrorCategory::InvalidSetting, 1231, "42000", msg, span)
+    }
+
+    pub fn packet_too_large(max_bytes: usize) -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1153,
+            "08S01",
+            format!("Got a packet bigger than 'max_allowed_packet' bytes ({max_bytes})"),
+            None,
+        )
+    }
+
+    pub fn too_many_connections() -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1040,
+            "08004",
+            "Too many connections",
+            None,
+        )
     }
 }
 

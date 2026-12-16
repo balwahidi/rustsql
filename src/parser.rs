@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 
 use crate::ast::{
-    Assignment, BinaryOp, ColumnDefAst, CreateTableStmt, DeleteStmt, Expr, ExprKind, Ident,
-    InsertStmt, OrderBy, SelectItem, SelectStmt, SortDirection, Statement, UpdateStmt, WhereEq,
+    Assignment, AutocommitValue, BinaryOp, ColumnDefAst, CreateTableStmt, DeleteStmt, Expr,
+    ExprKind, Ident, InsertStmt, OrderBy, SelectItem, SelectStmt, SetStmt, SortDirection,
+    Statement, SysVarScope, UpdateStmt, WhereEq,
 };
 use crate::error::{Span, SqlError};
 use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
@@ -118,6 +119,8 @@ impl<'a> Parser<'a> {
             TokenKind::Plus => "'+'".to_string(),
             TokenKind::Minus => "'-'".to_string(),
             TokenKind::Question => "'?'".to_string(),
+            TokenKind::AtAt => "'@@'".to_string(),
+            TokenKind::Dot => "'.'".to_string(),
         };
         SqlError::syntax(
             format!(
@@ -182,9 +185,14 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("DELETE") => {
                 self.parse_delete().map(Statement::Delete)
             }
-            _ => {
-                Err(self.unexpected_token("SQL statement (SELECT, CREATE, INSERT, UPDATE, DELETE)"))
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("SET") => {
+                self.parse_set().map(Statement::Set)
             }
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("SHOW") => self.parse_show(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("USE") => self.parse_use(),
+            _ => Err(self.unexpected_token(
+                "SQL statement (SELECT, CREATE, INSERT, UPDATE, DELETE, SET, SHOW, USE)",
+            )),
         }
     }
 
@@ -233,11 +241,30 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let limit = if self.consume_kw("LIMIT")? {
+            let tok = self.expect_kind("non-negative integer", |k| {
+                matches!(k, TokenKind::IntLit(_))
+            })?;
+            let TokenKind::IntLit(raw) = tok.kind else {
+                unreachable!();
+            };
+            let limit = usize::try_from(raw).map_err(|_| {
+                SqlError::scalar_out_of_range(
+                    format!("LIMIT value out of range: {raw}"),
+                    Some(tok.span),
+                )
+            })?;
+            Some(limit)
+        } else {
+            None
+        };
+
         Ok(SelectStmt {
             projection,
             from,
             where_clause,
             order_by,
+            limit,
         })
     }
 
@@ -437,6 +464,192 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_word_or_str(&mut self, expected: &str) -> Result<(Cow<'a, str>, Span), SqlError> {
+        match &self.current.kind {
+            TokenKind::Word(_) => {
+                let tok = self.advance()?;
+                let TokenKind::Word(w) = tok.kind else {
+                    unreachable!();
+                };
+                Ok((Cow::Borrowed(w), tok.span))
+            }
+            TokenKind::StrLit(_) => {
+                let tok = self.advance()?;
+                let TokenKind::StrLit(s) = tok.kind else {
+                    unreachable!();
+                };
+                Ok((s, tok.span))
+            }
+            _ => Err(self.unexpected_token(expected)),
+        }
+    }
+
+    fn parse_set(&mut self) -> Result<SetStmt<'a>, SqlError> {
+        let set_span = self.expect_kw("SET")?;
+
+        if self.consume_kw("NAMES")? {
+            let (charset, cs_span) = self.parse_word_or_str("character set name")?;
+            let collation = if self.consume_kw("COLLATE")? {
+                let (coll, _) = self.parse_word_or_str("collation name")?;
+                Some(coll)
+            } else {
+                None
+            };
+            return Ok(SetStmt::Names {
+                charset,
+                collation,
+                span: cs_span,
+            });
+        }
+
+        if self.is_kw("GLOBAL") {
+            let span = self.current.span;
+            return Err(SqlError::unsupported(
+                "SET GLOBAL is not supported",
+                Some(span),
+            ));
+        }
+        let _had_session = self.consume_kw("SESSION")?;
+
+        if self.consume_kw("TRANSACTION")? {
+            self.expect_kw("ISOLATION")?;
+            self.expect_kw("LEVEL")?;
+            let level_span = self.current.span;
+            let level = if self.consume_kw("REPEATABLE")? {
+                self.expect_kw("READ")?;
+                "REPEATABLE READ".to_owned()
+            } else if self.consume_kw("READ")? {
+                if self.consume_kw("COMMITTED")? {
+                    "READ COMMITTED".to_owned()
+                } else if self.consume_kw("UNCOMMITTED")? {
+                    "READ UNCOMMITTED".to_owned()
+                } else {
+                    return Err(self.unexpected_token("COMMITTED or UNCOMMITTED"));
+                }
+            } else if self.consume_kw("SERIALIZABLE")? {
+                "SERIALIZABLE".to_owned()
+            } else {
+                return Err(self.unexpected_token(
+                    "isolation level (REPEATABLE READ, READ COMMITTED, READ UNCOMMITTED, SERIALIZABLE)",
+                ));
+            };
+            return Ok(SetStmt::TransactionIsolation {
+                level,
+                span: level_span,
+            });
+        }
+
+        if matches!(self.current.kind, TokenKind::AtAt) {
+            self.advance()?;
+            if self.is_kw("GLOBAL") {
+                let span = self.current.span;
+                return Err(SqlError::unsupported(
+                    "SET @@GLOBAL is not supported",
+                    Some(span),
+                ));
+            }
+            if self.is_kw("SESSION") {
+                self.advance()?;
+                self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
+            }
+        }
+
+        let var_tok =
+            self.expect_kind("system variable name", |k| matches!(k, TokenKind::Word(_)))?;
+        let TokenKind::Word(var_name) = var_tok.kind else {
+            unreachable!();
+        };
+        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+
+        if var_name.eq_ignore_ascii_case("sql_mode") {
+            let tok = self.expect_kind("string literal", |k| matches!(k, TokenKind::StrLit(_)))?;
+            let TokenKind::StrLit(value) = tok.kind else {
+                unreachable!();
+            };
+            Ok(SetStmt::SqlMode {
+                value,
+                span: tok.span,
+            })
+        } else if var_name.eq_ignore_ascii_case("time_zone") {
+            let tok = self.expect_kind("string literal", |k| matches!(k, TokenKind::StrLit(_)))?;
+            let TokenKind::StrLit(value) = tok.kind else {
+                unreachable!();
+            };
+            Ok(SetStmt::TimeZone {
+                value,
+                span: tok.span,
+            })
+        } else if var_name.eq_ignore_ascii_case("autocommit") {
+            let val_span = self.current.span;
+            let value = match &self.current.kind {
+                TokenKind::IntLit(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::IntLit(n) = tok.kind else {
+                        unreachable!();
+                    };
+                    let n = i128::try_from(n).unwrap_or(i128::MAX);
+                    AutocommitValue::Int(n)
+                }
+                TokenKind::Minus => {
+                    self.advance()?;
+                    let tok = self.expect_kind("integer", |k| matches!(k, TokenKind::IntLit(_)))?;
+                    let TokenKind::IntLit(n) = tok.kind else {
+                        unreachable!();
+                    };
+                    let n = i128::try_from(n).unwrap_or(i128::MAX).saturating_neg();
+                    AutocommitValue::Int(n)
+                }
+                TokenKind::Word(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::Word(w) = tok.kind else {
+                        unreachable!();
+                    };
+                    AutocommitValue::Ident(w)
+                }
+                TokenKind::StrLit(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    AutocommitValue::Str(s)
+                }
+                _ => return Err(self.unexpected_token("autocommit value (1, 0, ON, OFF)")),
+            };
+            Ok(SetStmt::Autocommit {
+                value,
+                span: val_span,
+            })
+        } else {
+            let _ = set_span;
+            Err(SqlError::unsupported(
+                format!("Setting system variable '{var_name}' is not supported"),
+                Some(var_tok.span),
+            ))
+        }
+    }
+
+    fn parse_show(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("SHOW")?;
+        if self.consume_kw("WARNINGS")? {
+            Ok(Statement::ShowWarnings)
+        } else if self.consume_kw("CREATE")? {
+            self.expect_kw("TABLE")?;
+            let table = self.parse_ident()?;
+            Ok(Statement::ShowCreateTable(table))
+        } else {
+            Err(SqlError::unsupported(
+                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE",
+                Some(self.current.span),
+            ))
+        }
+    }
+
+    fn parse_use(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("USE")?;
+        let db = self.parse_ident()?;
+        Ok(Statement::Use(db))
+    }
+
     fn enter_nesting(&mut self, span: Span) -> Result<(), SqlError> {
         self.depth += 1;
         if self.depth > self.max_nesting {
@@ -556,6 +769,61 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Placeholder(idx),
                     span: tok.span,
                 })
+            }
+            TokenKind::AtAt => {
+                let at_tok = self.advance()?;
+                let first_tok =
+                    self.expect_kind("system variable name", |k| matches!(k, TokenKind::Word(_)))?;
+                let TokenKind::Word(first) = first_tok.kind else {
+                    unreachable!();
+                };
+                if matches!(self.current.kind, TokenKind::Dot) {
+                    let scope = if first.eq_ignore_ascii_case("SESSION") {
+                        SysVarScope::Session
+                    } else if first.eq_ignore_ascii_case("GLOBAL") {
+                        SysVarScope::Global
+                    } else {
+                        return Err(SqlError::syntax(
+                            format!(
+                                "Unknown system variable scope '{first}'; expected SESSION or GLOBAL"
+                            ),
+                            Some(first_tok.span),
+                        ));
+                    };
+                    self.advance()?;
+                    let name_tok = self
+                        .expect_kind("system variable name", |k| matches!(k, TokenKind::Word(_)))?;
+                    let TokenKind::Word(name) = name_tok.kind else {
+                        unreachable!();
+                    };
+                    let span = Span::new(
+                        at_tok.span.start,
+                        name_tok.span.end,
+                        at_tok.span.line,
+                        at_tok.span.column,
+                    );
+                    Ok(Expr {
+                        kind: ExprKind::SysVar {
+                            scope: Some(scope),
+                            name,
+                        },
+                        span,
+                    })
+                } else {
+                    let span = Span::new(
+                        at_tok.span.start,
+                        first_tok.span.end,
+                        at_tok.span.line,
+                        at_tok.span.column,
+                    );
+                    Ok(Expr {
+                        kind: ExprKind::SysVar {
+                            scope: None,
+                            name: first,
+                        },
+                        span,
+                    })
+                }
             }
             TokenKind::Word(_) | TokenKind::QuotedIdent(_) => {
                 let ident = self.parse_ident()?;
