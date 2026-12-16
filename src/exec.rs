@@ -1,0 +1,4339 @@
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+
+use crate::ast::{
+    AggFunc, BinaryOp, Expr, ExprKind, Ident, JoinType, SelectProjectionItem, SelectStmt,
+    SortDirection,
+};
+use crate::catalog::{ColumnDef, IndexDef, Table, TableSchema};
+use crate::error::{Span, SqlError};
+use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
+use crate::storage::format::{
+    INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, encode_index_col, next_prefix_key,
+};
+use crate::storage::tx::TxOverlay;
+use crate::storage::{PersistentStore, TableLayoutMode, encode_raw_pk_val};
+use crate::types::{
+    ColumnMeta, ColumnType, QueryOutput, TriBool, Value, normalize_f64, sql_cmp_values,
+};
+
+/// Read-only execution context carrying session flags.
+#[derive(Debug, Clone, Copy)]
+pub struct EvalCtx<'a> {
+    pub config: &'a SessionConfig,
+    pub autocommit: bool,
+}
+
+/// Unified table access facade across persistent (committed or in-tx) and in-memory catalogs.
+pub enum QueryStore<'a> {
+    Persistent {
+        store: &'a mut PersistentStore,
+        overlay: Option<&'a TxOverlay>,
+    },
+    InMemory {
+        tables: &'a BTreeMap<String, Table>,
+    },
+}
+
+/// Table metadata snapshot retrieved during query binding/planning.
+#[derive(Debug, Clone)]
+pub struct TablePlanInfo {
+    pub schema: TableSchema,
+    pub layout_mode: TableLayoutMode,
+    pub has_pk_map: bool,
+}
+
+impl QueryStore<'_> {
+    pub fn get_table_info(&self, name: &str) -> Option<TablePlanInfo> {
+        match self {
+            Self::Persistent { store, overlay } => {
+                let entry = store.get_entry_in_tx(*overlay, name)?;
+                Some(TablePlanInfo {
+                    schema: entry.schema.clone(),
+                    layout_mode: entry.layout_mode,
+                    has_pk_map: entry.pk_index_root_page != crate::storage::format::INVALID_PAGE_ID,
+                })
+            }
+            Self::InMemory { tables } => {
+                let tbl = tables.get(name)?;
+                Some(TablePlanInfo {
+                    schema: tbl.schema.clone(),
+                    layout_mode: tbl.layout_mode,
+                    has_pk_map: tbl.pk_map.is_some(),
+                })
+            }
+        }
+    }
+
+    pub fn table_row_count(&mut self, name: &str) -> Result<u64, SqlError> {
+        match self {
+            Self::Persistent { store, overlay } => store
+                .table_entry_count_in_tx(*overlay, name)
+                .map_err(SqlError::from),
+            Self::InMemory { tables } => Ok(tables.get(name).map_or(0, |t| t.row_count() as u64)),
+        }
+    }
+
+    pub fn pk_get(&mut self, name: &str, raw_pk: &[u8]) -> Result<Option<Vec<Value>>, SqlError> {
+        match self {
+            Self::Persistent { store, overlay } => store
+                .get_row_in_tx(*overlay, name, raw_pk)
+                .map_err(SqlError::from),
+            Self::InMemory { tables } => {
+                Ok(tables.get(name).and_then(|t| t.get_by_pk(raw_pk)).cloned())
+            }
+        }
+    }
+
+    pub fn pk_range(
+        &mut self,
+        name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        self.pk_range_limit(name, start, start_inc, end, end_inc, covering_only, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pk_range_limit(
+        &mut self,
+        name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        match self {
+            Self::Persistent { store, overlay } => store
+                .scan_pk_range_limit_in_tx(
+                    *overlay,
+                    name,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    covering_only,
+                    limit,
+                )
+                .map_err(SqlError::from),
+            Self::InMemory { tables } => {
+                let tbl = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                let mut rows = tbl
+                    .scan_pk_range(start, start_inc, end, end_inc, covering_only)
+                    .map_err(SqlError::from)?;
+                if let Some(lim) = limit {
+                    rows.truncate(lim);
+                }
+                Ok(rows)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sec_range(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        self.sec_range_limit(
+            name,
+            idx_pos,
+            start,
+            start_inc,
+            end,
+            end_inc,
+            covering_only,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sec_range_limit(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        match self {
+            Self::Persistent { store, overlay } => store
+                .scan_secondary_index_limit_in_tx(
+                    *overlay,
+                    name,
+                    idx_pos,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    covering_only,
+                    limit,
+                )
+                .map_err(SqlError::from),
+            Self::InMemory { tables } => {
+                let tbl = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                let mut rows = tbl
+                    .scan_secondary_index(idx_pos, start, start_inc, end, end_inc, covering_only)
+                    .map_err(SqlError::from)?;
+                if let Some(lim) = limit {
+                    rows.truncate(lim);
+                }
+                Ok(rows)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sec_count(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<u64, SqlError> {
+        match self {
+            Self::Persistent { store, overlay } => store
+                .count_secondary_index_in_tx(
+                    *overlay, name, idx_pos, start, start_inc, end, end_inc,
+                )
+                .map_err(SqlError::from),
+            Self::InMemory { tables } => {
+                let tbl = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                let rows = tbl
+                    .scan_secondary_index(idx_pos, start, start_inc, end, end_inc, true)
+                    .map_err(SqlError::from)?;
+                Ok(rows.len() as u64)
+            }
+        }
+    }
+
+    pub fn pk_count(
+        &mut self,
+        name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<u64, SqlError> {
+        match self {
+            Self::Persistent { store, overlay } => store
+                .count_pk_range_in_tx(*overlay, name, start, start_inc, end, end_inc)
+                .map_err(SqlError::from),
+            Self::InMemory { tables } => {
+                let tbl = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                let rows = tbl
+                    .scan_pk_range(start, start_inc, end, end_inc, true)
+                    .map_err(SqlError::from)?;
+                Ok(rows.len() as u64)
+            }
+        }
+    }
+
+    pub fn full_scan(&mut self, name: &str) -> Result<Vec<Vec<Value>>, SqlError> {
+        match self {
+            Self::Persistent { store, overlay } => Ok(store
+                .scan_rows_in_tx(*overlay, name)
+                .map_err(SqlError::from)?
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect()),
+            Self::InMemory { tables } => {
+                let tbl = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                Ok(tbl
+                    .scan_all_keyed()
+                    .into_iter()
+                    .map(|(_, row)| row)
+                    .collect())
+            }
+        }
+    }
+}
+
+/// Intermediate typed value produced during expression evaluation.
+#[derive(Debug, Clone)]
+pub enum EvalValue<'a> {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Float(f64),
+    Text(Cow<'a, str>),
+}
+
+impl EvalValue<'_> {
+    pub fn into_owned(self) -> EvalValue<'static> {
+        match self {
+            Self::Null => EvalValue::Null,
+            Self::Bool(b) => EvalValue::Bool(b),
+            Self::Int(n) => EvalValue::Int(n),
+            Self::Float(f) => EvalValue::Float(f),
+            Self::Text(s) => EvalValue::Text(Cow::Owned(s.into_owned())),
+        }
+    }
+
+    pub fn to_sql_value(&self, span: Span) -> Result<Value, SqlError> {
+        match self {
+            Self::Null => Ok(Value::Null),
+            Self::Bool(b) => Ok(Value::BigInt(i64::from(*b))),
+            Self::Int(n) => {
+                let v = i64::try_from(*n).map_err(|_| {
+                    SqlError::scalar_out_of_range(
+                        format!("BIGINT value is out of range: {n}"),
+                        Some(span),
+                    )
+                })?;
+                Ok(Value::BigInt(v))
+            }
+            Self::Float(f) => Ok(Value::float(*f)),
+            Self::Text(s) => Ok(Value::Text(s.as_ref().to_owned())),
+        }
+    }
+}
+
+/// Bound table instance inside a `SELECT` / `UPDATE` / `DELETE` scope.
+#[derive(Debug, Clone)]
+pub struct BoundTable {
+    pub table_name: String,
+    pub alias: String,
+    pub schema: TableSchema,
+    pub layout_mode: TableLayoutMode,
+    pub has_pk_map: bool,
+    pub col_offset: usize,
+    pub nullable_from_join: bool,
+}
+
+/// Combined column scope across `FROM` and all `JOIN` tables.
+#[derive(Debug, Clone)]
+pub struct QueryScope {
+    pub tables: Vec<BoundTable>,
+    pub total_cols: usize,
+}
+
+impl QueryScope {
+    pub fn single_table(
+        schema: TableSchema,
+        layout_mode: TableLayoutMode,
+        has_pk_map: bool,
+    ) -> Self {
+        let total_cols = schema.columns.len();
+        let table_name = schema.name.clone();
+        Self {
+            tables: vec![BoundTable {
+                alias: table_name.clone(),
+                table_name,
+                schema,
+                layout_mode,
+                has_pk_map,
+                col_offset: 0,
+                nullable_from_join: false,
+            }],
+            total_cols,
+        }
+    }
+
+    pub fn find_table_by_alias(&self, alias: &str) -> Option<(usize, &BoundTable)> {
+        self.tables
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.alias.eq_ignore_ascii_case(alias))
+    }
+
+    /// Resolves `(table?, column)` into `(table_idx, local_col_idx, global_col_idx)`.
+    pub fn resolve_column(
+        &self,
+        table: Option<&Ident<'_>>,
+        column: &Ident<'_>,
+        context: &str,
+    ) -> Result<(usize, usize, usize), SqlError> {
+        if let Some(t_ident) = table {
+            let Some((t_idx, bt)) = self.find_table_by_alias(t_ident.name.as_ref()) else {
+                return Err(SqlError::unknown_column(
+                    &format!("{}.{}", t_ident.name, column.name),
+                    context,
+                    Some(column.span),
+                ));
+            };
+            let Some((local_idx, _)) = bt.schema.find_column(column.name.as_ref()) else {
+                return Err(SqlError::unknown_column(
+                    &format!("{}.{}", t_ident.name, column.name),
+                    context,
+                    Some(column.span),
+                ));
+            };
+            Ok((t_idx, local_idx, bt.col_offset + local_idx))
+        } else {
+            let mut found: Option<(usize, usize, usize)> = None;
+            for (t_idx, bt) in self.tables.iter().enumerate() {
+                if let Some((local_idx, _)) = bt.schema.find_column(column.name.as_ref()) {
+                    if found.is_some() {
+                        return Err(SqlError::ambiguous_column(
+                            column.name.as_ref(),
+                            context,
+                            Some(column.span),
+                        ));
+                    }
+                    found = Some((t_idx, local_idx, bt.col_offset + local_idx));
+                }
+            }
+            found.ok_or_else(|| {
+                SqlError::unknown_column(column.name.as_ref(), context, Some(column.span))
+            })
+        }
+    }
+}
+
+/// Wrapper for `Value` that implements SQL grouping/DISTINCT equality (`Int(5) == BigInt(5)`,
+/// `Null == Null`) and total ordering for deterministic `BTreeMap` keys.
+#[derive(Debug, Clone)]
+struct GroupKey(Value);
+
+impl PartialEq for GroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        sql_cmp_values(&self.0, &other.0) == Ordering::Equal
+    }
+}
+
+impl Eq for GroupKey {}
+
+impl PartialOrd for GroupKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GroupKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        sql_cmp_values(&self.0, &other.0)
+    }
+}
+
+/// Evaluation target: either a single row or a group of rows for aggregate evaluation.
+#[derive(Clone, Copy)]
+enum EvalSource<'a> {
+    None,
+    Row(&'a [Value]),
+    Group(&'a [Vec<Value>]),
+}
+
+/// Optional map from `SELECT` output aliases to their expressions (used in `HAVING` and `ORDER BY`).
+struct AliasMap<'a> {
+    items: &'a [ExpandedSelectItem<'a>],
+}
+
+impl<'a> AliasMap<'a> {
+    fn find(&self, name: &str) -> Option<&'a ExpandedSelectItem<'a>> {
+        self.items
+            .iter()
+            .find(|it| it.alias_name.eq_ignore_ascii_case(name))
+    }
+}
+
+struct ExpandedSelectItem<'a> {
+    meta: ColumnMeta,
+    alias_name: String,
+    kind: ExpandedSelectKind<'a>,
+}
+
+enum ExpandedSelectKind<'a> {
+    ColumnGlobal(usize),
+    Expr(&'a Expr<'a>),
+}
+
+// ============================================================================
+// Public Helpers Used by Session (System Vars, Coercion, Validation, DML)
+// ============================================================================
+
+pub fn resolve_sysvar(
+    name: &str,
+    ctx: EvalCtx<'_>,
+    span: Span,
+) -> Result<(ColumnType, EvalValue<'static>), SqlError> {
+    if name.eq_ignore_ascii_case("version_comment") {
+        Ok((
+            ColumnType::Varchar(SERVER_VERSION_COMMENT.chars().count() as u32),
+            EvalValue::Text(Cow::Borrowed(SERVER_VERSION_COMMENT)),
+        ))
+    } else if name.eq_ignore_ascii_case("version") {
+        Ok((
+            ColumnType::Varchar(SERVER_VERSION.chars().count() as u32),
+            EvalValue::Text(Cow::Borrowed(SERVER_VERSION)),
+        ))
+    } else if name.eq_ignore_ascii_case("port") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(ctx.config.port)),
+        ))
+    } else if name.eq_ignore_ascii_case("sql_mode") {
+        let mode = ctx.config.effective_sql_mode();
+        Ok((
+            ColumnType::Varchar(mode.chars().count().max(64) as u32),
+            EvalValue::Text(Cow::Owned(mode)),
+        ))
+    } else if name.eq_ignore_ascii_case("time_zone") {
+        Ok((
+            ColumnType::Varchar(16),
+            EvalValue::Text(Cow::Borrowed("+00:00")),
+        ))
+    } else if name.eq_ignore_ascii_case("character_set_connection")
+        || name.eq_ignore_ascii_case("character_set_client")
+        || name.eq_ignore_ascii_case("character_set_results")
+    {
+        Ok((
+            ColumnType::Varchar(16),
+            EvalValue::Text(Cow::Borrowed("utf8mb4")),
+        ))
+    } else if name.eq_ignore_ascii_case("collation_connection") {
+        let coll = ctx.config.collation_connection.clone();
+        Ok((ColumnType::Varchar(32), EvalValue::Text(Cow::Owned(coll))))
+    } else if name.eq_ignore_ascii_case("transaction_isolation") {
+        Ok((
+            ColumnType::Varchar(32),
+            EvalValue::Text(Cow::Borrowed("REPEATABLE-READ")),
+        ))
+    } else if name.eq_ignore_ascii_case("autocommit") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.autocommit))),
+        ))
+    } else if name.eq_ignore_ascii_case("default_storage_engine") {
+        Ok((
+            ColumnType::Varchar(32),
+            EvalValue::Text(Cow::Borrowed("RustSQL")),
+        ))
+    } else {
+        Err(SqlError::unknown_system_variable(name, Some(span)))
+    }
+}
+
+pub fn coerce_for_column(
+    val: EvalValue<'_>,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    match col.col_type {
+        ColumnType::Int => match val {
+            EvalValue::Int(n) => match i32::try_from(n) {
+                Ok(v) => Ok(Value::Int(v)),
+                Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+                Err(_) => {
+                    let clamped = if n < i128::from(i32::MIN) {
+                        i32::MIN
+                    } else {
+                        i32::MAX
+                    };
+                    Ok(Value::Int(clamped))
+                }
+            },
+            EvalValue::Bool(b) => Ok(Value::Int(i32::from(b))),
+            EvalValue::Null => {
+                if col.not_null {
+                    Err(SqlError::cannot_be_null(&col.name))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            EvalValue::Text(_) | EvalValue::Float(_) => Err(SqlError::type_error(
+                format!(
+                    "Incorrect integer value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )),
+        },
+        ColumnType::BigInt => match val {
+            EvalValue::Int(n) => match i64::try_from(n) {
+                Ok(v) => Ok(Value::BigInt(v)),
+                Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+                Err(_) => {
+                    let clamped = if n < i128::from(i64::MIN) {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    };
+                    Ok(Value::BigInt(clamped))
+                }
+            },
+            EvalValue::Bool(b) => Ok(Value::BigInt(i64::from(b))),
+            EvalValue::Null => {
+                if col.not_null {
+                    Err(SqlError::cannot_be_null(&col.name))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            EvalValue::Text(_) | EvalValue::Float(_) => Err(SqlError::type_error(
+                format!(
+                    "Incorrect integer value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )),
+        },
+        ColumnType::Double => match val {
+            EvalValue::Float(f) => Ok(Value::float(f)),
+            EvalValue::Int(n) => Ok(Value::float(n as f64)),
+            EvalValue::Bool(b) => Ok(Value::float(f64::from(u8::from(b)))),
+            EvalValue::Null => {
+                if col.not_null {
+                    Err(SqlError::cannot_be_null(&col.name))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            EvalValue::Text(_) => Err(SqlError::type_error(
+                format!(
+                    "Incorrect double value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )),
+        },
+        ColumnType::Varchar(max_chars) => match val {
+            EvalValue::Text(s) => {
+                let max = max_chars as usize;
+                let char_len = s.chars().count();
+                if char_len <= max {
+                    Ok(Value::Text(s.into_owned()))
+                } else if strict_mode {
+                    Err(SqlError::data_too_long(&col.name, row_num))
+                } else {
+                    let truncated: String = s.chars().take(max).collect();
+                    Ok(Value::Text(truncated))
+                }
+            }
+            EvalValue::Null => {
+                if col.not_null {
+                    Err(SqlError::cannot_be_null(&col.name))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_) => {
+                Err(SqlError::type_error(
+                    format!(
+                        "Incorrect string value for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                ))
+            }
+        },
+    }
+}
+
+pub fn validate_single_table_expr(
+    expr: &Expr<'_>,
+    schema: Option<&TableSchema>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    context: &str,
+) -> Result<(), SqlError> {
+    let scope =
+        schema.map(|s| QueryScope::single_table(s.clone(), TableLayoutMode::Clustered, false));
+    validate_expr(expr, scope.as_ref(), None, ctx, params, context, false)
+}
+
+pub fn eval_single_table_expr<'a>(
+    expr: &'a Expr<'a>,
+    schema: Option<&TableSchema>,
+    row: Option<&'a [Value]>,
+    ctx: EvalCtx<'_>,
+    params: &'a [Value],
+    context: &str,
+) -> Result<EvalValue<'a>, SqlError> {
+    let scope =
+        schema.map(|s| QueryScope::single_table(s.clone(), TableLayoutMode::Clustered, false));
+    let src = match row {
+        Some(r) => EvalSource::Row(r),
+        None => EvalSource::None,
+    };
+    eval_expr_inner(expr, scope.as_ref(), src, None, ctx, params, context)
+}
+
+pub fn eval_single_table_where(
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<bool, SqlError> {
+    let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
+    Ok(eval_bool_inner(
+        expr,
+        Some(&scope),
+        EvalSource::Row(row),
+        None,
+        ctx,
+        params,
+        "where clause",
+    )?
+    .is_true())
+}
+
+/// Attempts to recognize a simple constant equality predicate `pk = <const>` for fast O(log N)
+/// point lookup in `UPDATE` / `DELETE`:
+/// - `Some(Some(raw_pk))` -> single PK point lookup suffices
+/// - `Some(None)` -> constant impossible predicate (e.g. `pk = NULL` or out-of-range int)
+/// - `None` -> general scan needed
+pub fn try_extract_dml_point_pk(
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Option<Option<Vec<u8>>>, SqlError> {
+    let Some(pk_col) = schema.pk_index else {
+        return Ok(None);
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+    } = &expr.kind
+    else {
+        return Ok(None);
+    };
+
+    let (col_expr, val_expr) =
+        if is_pk_col_expr(left, schema, pk_col) && !expr_has_any_column(right) {
+            (left.as_ref(), right.as_ref())
+        } else if is_pk_col_expr(right, schema, pk_col) && !expr_has_any_column(left) {
+            (right.as_ref(), left.as_ref())
+        } else {
+            return Ok(None);
+        };
+    let _ = col_expr;
+
+    let rhs = eval_expr_inner(
+        val_expr,
+        None,
+        EvalSource::None,
+        None,
+        ctx,
+        params,
+        "where clause",
+    )?;
+    let pk_type = schema.columns[pk_col].col_type;
+    check_col_const_type_compat(pk_type, &rhs, val_expr.span)?;
+    match (pk_type, rhs) {
+        (_, EvalValue::Null) => Ok(Some(None)),
+        (ColumnType::Int, EvalValue::Int(n)) => {
+            Ok(Some(i32::try_from(n).ok().and_then(|k| {
+                encode_raw_pk_val(ColumnType::Int, &Value::Int(k)).ok()
+            })))
+        }
+        (ColumnType::BigInt, EvalValue::Int(n)) => {
+            Ok(Some(i64::try_from(n).ok().and_then(|k| {
+                encode_raw_pk_val(ColumnType::BigInt, &Value::BigInt(k)).ok()
+            })))
+        }
+        (ColumnType::Varchar(_), EvalValue::Text(s)) => {
+            if s.len() <= MAX_KEY_BYTES {
+                Ok(Some(Some(s.as_bytes().to_vec())))
+            } else {
+                Ok(Some(None))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn is_pk_col_expr(expr: &Expr<'_>, schema: &TableSchema, pk_col: usize) -> bool {
+    let ExprKind::Column { table, column } = &expr.kind else {
+        return false;
+    };
+    if let Some(t) = table
+        && !t.name.eq_ignore_ascii_case(&schema.name)
+    {
+        return false;
+    }
+    schema.columns[pk_col]
+        .name
+        .eq_ignore_ascii_case(column.name.as_ref())
+}
+
+// ============================================================================
+// Core Expression Inspection, Validation & 3-Valued Evaluation
+// ============================================================================
+
+fn expr_has_any_column(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::Column { .. } => true,
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::Placeholder(_)
+        | ExprKind::SysVar { .. } => false,
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. } => expr_has_any_column(e),
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_any_column(left) || expr_has_any_column(right)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => expr_has_any_column(expr) || expr_has_any_column(low) || expr_has_any_column(high),
+        ExprKind::InList { expr, list, .. } => {
+            expr_has_any_column(expr) || list.iter().any(expr_has_any_column)
+        }
+        ExprKind::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_has_any_column),
+    }
+}
+
+fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::Aggregate { .. } => true,
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::Placeholder(_)
+        | ExprKind::Column { .. }
+        | ExprKind::SysVar { .. } => false,
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. } => expr_has_aggregate(e),
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_aggregate(left) || expr_has_aggregate(right)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => expr_has_aggregate(expr) || expr_has_aggregate(low) || expr_has_aggregate(high),
+        ExprKind::InList { expr, list, .. } => {
+            expr_has_aggregate(expr) || list.iter().any(expr_has_aggregate)
+        }
+    }
+}
+
+fn collect_expr_table_refs(
+    expr: &Expr<'_>,
+    scope: &QueryScope,
+    out_tables: &mut HashSet<usize>,
+    out_cols: &mut Vec<(usize, usize)>,
+) -> Result<(), SqlError> {
+    match &expr.kind {
+        ExprKind::Column { table, column } => {
+            let (t_idx, local_idx, _) =
+                scope.resolve_column(table.as_ref(), column, "where clause")?;
+            out_tables.insert(t_idx);
+            out_cols.push((t_idx, local_idx));
+            Ok(())
+        }
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::Placeholder(_)
+        | ExprKind::SysVar { .. } => Ok(()),
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. } => {
+            collect_expr_table_refs(e, scope, out_tables, out_cols)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_table_refs(left, scope, out_tables, out_cols)?;
+            collect_expr_table_refs(right, scope, out_tables, out_cols)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_table_refs(expr, scope, out_tables, out_cols)?;
+            collect_expr_table_refs(low, scope, out_tables, out_cols)?;
+            collect_expr_table_refs(high, scope, out_tables, out_cols)
+        }
+        ExprKind::InList { expr, list, .. } => {
+            collect_expr_table_refs(expr, scope, out_tables, out_cols)?;
+            for item in list {
+                collect_expr_table_refs(item, scope, out_tables, out_cols)?;
+            }
+            Ok(())
+        }
+        ExprKind::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                collect_expr_table_refs(a, scope, out_tables, out_cols)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_expr(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    context: &str,
+    allow_aggregates: bool,
+) -> Result<(), SqlError> {
+    match &expr.kind {
+        ExprKind::NullLit | ExprKind::BoolLit(_) | ExprKind::IntLit(_) | ExprKind::StrLit(_) => {
+            Ok(())
+        }
+        ExprKind::SysVar { name, .. } => {
+            let _ = resolve_sysvar(name, ctx, expr.span)?;
+            Ok(())
+        }
+        ExprKind::Placeholder(idx) => {
+            if *idx >= params.len() {
+                Err(SqlError::unbound_placeholder(Some(expr.span)))
+            } else {
+                Ok(())
+            }
+        }
+        ExprKind::Column { table, column } => {
+            if table.is_none()
+                && let Some(am) = aliases
+                && am.find(column.name.as_ref()).is_some()
+            {
+                return Ok(());
+            }
+            let Some(sc) = scope else {
+                return Err(SqlError::unknown_column(
+                    column.name.as_ref(),
+                    context,
+                    Some(column.span),
+                ));
+            };
+            let _ = sc.resolve_column(table.as_ref(), column, context)?;
+            Ok(())
+        }
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. } => {
+            validate_expr(e, scope, aliases, ctx, params, context, allow_aggregates)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            validate_expr(left, scope, aliases, ctx, params, context, allow_aggregates)?;
+            validate_expr(
+                right,
+                scope,
+                aliases,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+            )
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            validate_expr(expr, scope, aliases, ctx, params, context, allow_aggregates)?;
+            validate_expr(low, scope, aliases, ctx, params, context, allow_aggregates)?;
+            validate_expr(high, scope, aliases, ctx, params, context, allow_aggregates)
+        }
+        ExprKind::InList { expr, list, .. } => {
+            validate_expr(expr, scope, aliases, ctx, params, context, allow_aggregates)?;
+            for item in list {
+                validate_expr(item, scope, aliases, ctx, params, context, allow_aggregates)?;
+            }
+            Ok(())
+        }
+        ExprKind::Aggregate { arg, .. } => {
+            if !allow_aggregates {
+                return Err(SqlError::syntax(
+                    format!("Invalid use of group function in {context}"),
+                    Some(expr.span),
+                ));
+            }
+            if let Some(a) = arg {
+                if expr_has_aggregate(a) {
+                    return Err(SqlError::syntax(
+                        "Nested aggregate functions are not allowed",
+                        Some(a.span),
+                    ));
+                }
+                validate_expr(a, scope, None, ctx, params, context, false)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn infer_expr_type(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(ColumnType, bool /* not_null */), SqlError> {
+    match &expr.kind {
+        ExprKind::NullLit => Ok((ColumnType::BigInt, false)),
+        ExprKind::BoolLit(_) | ExprKind::IntLit(_) => Ok((ColumnType::BigInt, true)),
+        ExprKind::StrLit(s) => Ok((ColumnType::Varchar(s.chars().count() as u32), true)),
+        ExprKind::SysVar { name, .. } => {
+            let (ct, _) = resolve_sysvar(name, ctx, expr.span)?;
+            Ok((ct, true))
+        }
+        ExprKind::Placeholder(idx) => {
+            let val = params
+                .get(*idx)
+                .ok_or_else(|| SqlError::unbound_placeholder(Some(expr.span)))?;
+            let ct = match val {
+                Value::Int(_) | Value::BigInt(_) | Value::Null => ColumnType::BigInt,
+                Value::Float(_) => ColumnType::Double,
+                Value::Text(s) => ColumnType::Varchar(s.chars().count() as u32),
+            };
+            Ok((ct, !matches!(val, Value::Null)))
+        }
+        ExprKind::Column { table, column } => {
+            let sc = scope.ok_or_else(|| {
+                SqlError::unknown_column(column.name.as_ref(), "field list", Some(column.span))
+            })?;
+            let (t_idx, local_idx, _) = sc.resolve_column(table.as_ref(), column, "field list")?;
+            let bt = &sc.tables[t_idx];
+            let col = &bt.schema.columns[local_idx];
+            Ok((col.col_type, col.not_null && !bt.nullable_from_join))
+        }
+        ExprKind::UnaryPos(e) | ExprKind::UnaryNeg(e) => {
+            let (ct, nn) = infer_expr_type(e, scope, ctx, params)?;
+            let out_ct = if ct == ColumnType::Double {
+                ColumnType::Double
+            } else {
+                ColumnType::BigInt
+            };
+            Ok((out_ct, nn))
+        }
+        ExprKind::Not(_) | ExprKind::Between { .. } | ExprKind::InList { .. } => {
+            Ok((ColumnType::BigInt, false))
+        }
+        ExprKind::IsNull { .. } => Ok((ColumnType::BigInt, true)),
+        ExprKind::Binary { op, left, right } => match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                let (lt, lnn) = infer_expr_type(left, scope, ctx, params)?;
+                let (rt, rnn) = infer_expr_type(right, scope, ctx, params)?;
+                let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
+                    ColumnType::Double
+                } else {
+                    ColumnType::BigInt
+                };
+                Ok((out_ct, lnn && rnn))
+            }
+            _ => Ok((ColumnType::BigInt, false)),
+        },
+        ExprKind::Aggregate { func, arg } => match func {
+            AggFunc::CountStar | AggFunc::Count => Ok((ColumnType::BigInt, true)),
+            AggFunc::Sum => {
+                let is_dbl = if let Some(a) = arg {
+                    infer_expr_type(a, scope, ctx, params)?.0 == ColumnType::Double
+                } else {
+                    false
+                };
+                Ok((
+                    if is_dbl {
+                        ColumnType::Double
+                    } else {
+                        ColumnType::BigInt
+                    },
+                    false,
+                ))
+            }
+            AggFunc::Avg => Ok((ColumnType::Double, false)),
+            AggFunc::Min | AggFunc::Max => {
+                let (ct, _) = if let Some(a) = arg {
+                    infer_expr_type(a, scope, ctx, params)?
+                } else {
+                    (ColumnType::BigInt, false)
+                };
+                Ok((ct, false))
+            }
+        },
+    }
+}
+
+fn check_col_const_type_compat(
+    col_type: ColumnType,
+    rhs: &EvalValue<'_>,
+    span: Span,
+) -> Result<(), SqlError> {
+    match (col_type, rhs) {
+        (_, EvalValue::Null) => Ok(()),
+        (
+            ColumnType::Int | ColumnType::BigInt | ColumnType::Double,
+            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_),
+        ) => Ok(()),
+        (ColumnType::Varchar(_), EvalValue::Text(_)) => Ok(()),
+        (ColumnType::Int | ColumnType::BigInt | ColumnType::Double, EvalValue::Text(_)) => {
+            Err(SqlError::type_error(
+                "Cannot compare numeric column against string literal",
+                Some(span),
+            ))
+        }
+        (ColumnType::Varchar(_), EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_)) => {
+            Err(SqlError::type_error(
+                "Cannot compare VARCHAR column against numeric literal",
+                Some(span),
+            ))
+        }
+    }
+}
+
+fn compare_eval_values(
+    l: &EvalValue<'_>,
+    r: &EvalValue<'_>,
+    op: BinaryOp,
+    span: Span,
+) -> Result<TriBool, SqlError> {
+    if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
+        return Ok(TriBool::Unknown);
+    }
+    let ord = match (l, r) {
+        (EvalValue::Int(a), EvalValue::Int(b)) => a.cmp(b),
+        (EvalValue::Bool(a), EvalValue::Bool(b)) => a.cmp(b),
+        (EvalValue::Bool(a), EvalValue::Int(b)) => i128::from(*a).cmp(b),
+        (EvalValue::Int(a), EvalValue::Bool(b)) => a.cmp(&i128::from(*b)),
+        (EvalValue::Float(a), EvalValue::Float(b)) => {
+            normalize_f64(*a).total_cmp(&normalize_f64(*b))
+        }
+        (EvalValue::Int(a), EvalValue::Float(b)) => {
+            normalize_f64(*a as f64).total_cmp(&normalize_f64(*b))
+        }
+        (EvalValue::Float(a), EvalValue::Int(b)) => {
+            normalize_f64(*a).total_cmp(&normalize_f64(*b as f64))
+        }
+        (EvalValue::Bool(a), EvalValue::Float(b)) => {
+            normalize_f64(f64::from(u8::from(*a))).total_cmp(&normalize_f64(*b))
+        }
+        (EvalValue::Float(a), EvalValue::Bool(b)) => {
+            normalize_f64(*a).total_cmp(&normalize_f64(f64::from(u8::from(*b))))
+        }
+        (EvalValue::Text(a), EvalValue::Text(b)) => a.as_ref().cmp(b.as_ref()),
+        _ => {
+            return Err(SqlError::type_error(
+                "Cannot compare incompatible types (string vs numeric)",
+                Some(span),
+            ));
+        }
+    };
+    let b = match op {
+        BinaryOp::Eq => ord == Ordering::Equal,
+        BinaryOp::Neq => ord != Ordering::Equal,
+        BinaryOp::Lt => ord == Ordering::Less,
+        BinaryOp::LtEq => ord != Ordering::Greater,
+        BinaryOp::Gt => ord == Ordering::Greater,
+        BinaryOp::GtEq => ord != Ordering::Less,
+        _ => unreachable!(),
+    };
+    Ok(TriBool::from_bool(b))
+}
+
+fn eval_bool_inner(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    src: EvalSource<'_>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    context: &str,
+) -> Result<TriBool, SqlError> {
+    match &expr.kind {
+        ExprKind::NullLit => Ok(TriBool::Unknown),
+        ExprKind::BoolLit(b) => Ok(TriBool::from_bool(*b)),
+        ExprKind::Not(inner) => {
+            Ok(eval_bool_inner(inner, scope, src, aliases, ctx, params, context)?.not())
+        }
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            let l = eval_bool_inner(left, scope, src, aliases, ctx, params, context)?;
+            let r = eval_bool_inner(right, scope, src, aliases, ctx, params, context)?;
+            Ok(l.and(r))
+        }
+        ExprKind::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } => {
+            let l = eval_bool_inner(left, scope, src, aliases, ctx, params, context)?;
+            let r = eval_bool_inner(right, scope, src, aliases, ctx, params, context)?;
+            Ok(l.or(r))
+        }
+        ExprKind::IsNull {
+            expr: inner,
+            negated,
+        } => {
+            let v = eval_expr_inner(inner, scope, src, aliases, ctx, params, context)?;
+            let is_null = matches!(v, EvalValue::Null);
+            Ok(TriBool::from_bool(if *negated {
+                !is_null
+            } else {
+                is_null
+            }))
+        }
+        ExprKind::Between {
+            expr: target,
+            low,
+            high,
+            negated,
+        } => {
+            let v = eval_expr_inner(target, scope, src, aliases, ctx, params, context)?;
+            let lo = eval_expr_inner(low, scope, src, aliases, ctx, params, context)?;
+            let hi = eval_expr_inner(high, scope, src, aliases, ctx, params, context)?;
+            let ge = compare_eval_values(&v, &lo, BinaryOp::GtEq, expr.span)?;
+            let le = compare_eval_values(&v, &hi, BinaryOp::LtEq, expr.span)?;
+            let res = ge.and(le);
+            Ok(if *negated { res.not() } else { res })
+        }
+        ExprKind::InList {
+            expr: target,
+            list,
+            negated,
+        } => {
+            let v = eval_expr_inner(target, scope, src, aliases, ctx, params, context)?;
+            let mut acc = TriBool::False;
+            for item in list {
+                let iv = eval_expr_inner(item, scope, src, aliases, ctx, params, context)?;
+                let eq = compare_eval_values(&v, &iv, BinaryOp::Eq, expr.span)?;
+                acc = acc.or(eq);
+            }
+            Ok(if *negated { acc.not() } else { acc })
+        }
+        ExprKind::Binary {
+            op:
+                op @ (BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq),
+            left,
+            right,
+        } => {
+            let l = eval_expr_inner(left, scope, src, aliases, ctx, params, context)?;
+            let r = eval_expr_inner(right, scope, src, aliases, ctx, params, context)?;
+            compare_eval_values(&l, &r, *op, expr.span)
+        }
+        _ => match eval_expr_inner(expr, scope, src, aliases, ctx, params, context)? {
+            EvalValue::Null => Ok(TriBool::Unknown),
+            EvalValue::Bool(b) => Ok(TriBool::from_bool(b)),
+            EvalValue::Int(n) => Ok(TriBool::from_bool(n != 0)),
+            EvalValue::Float(f) => Ok(TriBool::from_bool(f != 0.0)),
+            EvalValue::Text(_) => Err(SqlError::type_error(
+                "Boolean expression expected",
+                Some(expr.span),
+            )),
+        },
+    }
+}
+
+fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
+    match val {
+        Value::Null => EvalValue::Null,
+        Value::Int(v) => EvalValue::Int(i128::from(*v)),
+        Value::BigInt(v) => EvalValue::Int(i128::from(*v)),
+        Value::Float(v) => EvalValue::Float(*v),
+        Value::Text(s) => EvalValue::Text(Cow::Borrowed(s.as_str())),
+    }
+}
+
+fn eval_expr_inner<'a>(
+    expr: &'a Expr<'a>,
+    scope: Option<&QueryScope>,
+    src: EvalSource<'a>,
+    aliases: Option<&AliasMap<'a>>,
+    ctx: EvalCtx<'_>,
+    params: &'a [Value],
+    context: &str,
+) -> Result<EvalValue<'a>, SqlError> {
+    match &expr.kind {
+        ExprKind::NullLit => Ok(EvalValue::Null),
+        ExprKind::BoolLit(b) => Ok(EvalValue::Bool(*b)),
+        ExprKind::IntLit(n) => Ok(EvalValue::Int(*n)),
+        ExprKind::StrLit(s) => Ok(EvalValue::Text(Cow::Borrowed(s.as_ref()))),
+        ExprKind::SysVar { name, .. } => {
+            let (_, val) = resolve_sysvar(name, ctx, expr.span)?;
+            Ok(val)
+        }
+        ExprKind::Placeholder(idx) => {
+            let val = params
+                .get(*idx)
+                .ok_or_else(|| SqlError::unbound_placeholder(Some(expr.span)))?;
+            Ok(value_to_eval(val))
+        }
+        ExprKind::Column { table, column } => {
+            if table.is_none()
+                && let Some(am) = aliases
+                && let Some(item) = am.find(column.name.as_ref())
+            {
+                return match item.kind {
+                    ExpandedSelectKind::ColumnGlobal(g_idx) => match src {
+                        EvalSource::Row(r) => Ok(value_to_eval(&r[g_idx])),
+                        EvalSource::Group(rows) => match rows.first() {
+                            Some(r) => Ok(value_to_eval(&r[g_idx])),
+                            None => Ok(EvalValue::Null),
+                        },
+                        EvalSource::None => Ok(EvalValue::Null),
+                    },
+                    ExpandedSelectKind::Expr(e) => {
+                        eval_expr_inner(e, scope, src, None, ctx, params, context)
+                    }
+                };
+            }
+            let Some(sc) = scope else {
+                return Err(SqlError::unknown_column(
+                    column.name.as_ref(),
+                    context,
+                    Some(column.span),
+                ));
+            };
+            let (_, _, g_idx) = sc.resolve_column(table.as_ref(), column, context)?;
+            match src {
+                EvalSource::Row(r) => Ok(value_to_eval(&r[g_idx])),
+                EvalSource::Group(rows) => match rows.first() {
+                    Some(r) => Ok(value_to_eval(&r[g_idx])),
+                    None => Ok(EvalValue::Null),
+                },
+                EvalSource::None => Err(SqlError::unknown_column(
+                    column.name.as_ref(),
+                    context,
+                    Some(column.span),
+                )),
+            }
+        }
+        ExprKind::UnaryPos(inner) => {
+            match eval_expr_inner(inner, scope, src, aliases, ctx, params, context)? {
+                EvalValue::Int(n) => Ok(EvalValue::Int(n)),
+                EvalValue::Float(f) => Ok(EvalValue::Float(f)),
+                EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
+                EvalValue::Null => Ok(EvalValue::Null),
+                EvalValue::Text(_) => Err(SqlError::type_error(
+                    "Unary '+' requires a numeric operand",
+                    Some(expr.span),
+                )),
+            }
+        }
+        ExprKind::UnaryNeg(inner) => {
+            match eval_expr_inner(inner, scope, src, aliases, ctx, params, context)? {
+                EvalValue::Int(n) => n.checked_neg().map(EvalValue::Int).ok_or_else(|| {
+                    SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
+                }),
+                EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(-f))),
+                EvalValue::Bool(b) => Ok(EvalValue::Int(-i128::from(b))),
+                EvalValue::Null => Ok(EvalValue::Null),
+                EvalValue::Text(_) => Err(SqlError::type_error(
+                    "Unary '-' requires a numeric operand",
+                    Some(expr.span),
+                )),
+            }
+        }
+        ExprKind::Not(_)
+        | ExprKind::IsNull { .. }
+        | ExprKind::Between { .. }
+        | ExprKind::InList { .. } => {
+            match eval_bool_inner(expr, scope, src, aliases, ctx, params, context)? {
+                TriBool::True => Ok(EvalValue::Bool(true)),
+                TriBool::False => Ok(EvalValue::Bool(false)),
+                TriBool::Unknown => Ok(EvalValue::Null),
+            }
+        }
+        ExprKind::Binary { op, left, right } => match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                let l = eval_expr_inner(left, scope, src, aliases, ctx, params, context)?;
+                let r = eval_expr_inner(right, scope, src, aliases, ctx, params, context)?;
+                match (l, r) {
+                    (EvalValue::Null, _) | (_, EvalValue::Null) => Ok(EvalValue::Null),
+                    (EvalValue::Int(a), EvalValue::Int(b)) => {
+                        let res = match op {
+                            BinaryOp::Add => a.checked_add(b),
+                            BinaryOp::Sub => a.checked_sub(b),
+                            BinaryOp::Mul => a.checked_mul(b),
+                            _ => unreachable!(),
+                        };
+                        res.map(EvalValue::Int).ok_or_else(|| {
+                            SqlError::scalar_out_of_range(
+                                "Integer arithmetic overflow",
+                                Some(expr.span),
+                            )
+                        })
+                    }
+                    (EvalValue::Float(a), EvalValue::Float(b)) => {
+                        Ok(EvalValue::Float(eval_f64_arith(*op, a, b)))
+                    }
+                    (EvalValue::Int(a), EvalValue::Float(b)) => {
+                        Ok(EvalValue::Float(eval_f64_arith(*op, a as f64, b)))
+                    }
+                    (EvalValue::Float(a), EvalValue::Int(b)) => {
+                        Ok(EvalValue::Float(eval_f64_arith(*op, a, b as f64)))
+                    }
+                    (EvalValue::Bool(a), EvalValue::Int(b)) => {
+                        let res = match op {
+                            BinaryOp::Add => i128::from(a).checked_add(b),
+                            BinaryOp::Sub => i128::from(a).checked_sub(b),
+                            BinaryOp::Mul => i128::from(a).checked_mul(b),
+                            _ => unreachable!(),
+                        };
+                        res.map(EvalValue::Int).ok_or_else(|| {
+                            SqlError::scalar_out_of_range(
+                                "Integer arithmetic overflow",
+                                Some(expr.span),
+                            )
+                        })
+                    }
+                    (EvalValue::Int(a), EvalValue::Bool(b)) => {
+                        let res = match op {
+                            BinaryOp::Add => a.checked_add(i128::from(b)),
+                            BinaryOp::Sub => a.checked_sub(i128::from(b)),
+                            BinaryOp::Mul => a.checked_mul(i128::from(b)),
+                            _ => unreachable!(),
+                        };
+                        res.map(EvalValue::Int).ok_or_else(|| {
+                            SqlError::scalar_out_of_range(
+                                "Integer arithmetic overflow",
+                                Some(expr.span),
+                            )
+                        })
+                    }
+                    _ => Err(SqlError::type_error(
+                        "Arithmetic operators require numeric operands",
+                        Some(expr.span),
+                    )),
+                }
+            }
+            BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::And
+            | BinaryOp::Or => {
+                match eval_bool_inner(expr, scope, src, aliases, ctx, params, context)? {
+                    TriBool::True => Ok(EvalValue::Bool(true)),
+                    TriBool::False => Ok(EvalValue::Bool(false)),
+                    TriBool::Unknown => Ok(EvalValue::Null),
+                }
+            }
+        },
+        ExprKind::Aggregate { func, arg } => {
+            let EvalSource::Group(group_rows) = src else {
+                return Err(SqlError::syntax(
+                    "Invalid use of group function",
+                    Some(expr.span),
+                ));
+            };
+            eval_aggregate(
+                *func,
+                arg.as_deref(),
+                group_rows,
+                scope,
+                ctx,
+                params,
+                expr.span,
+            )
+        }
+    }
+}
+
+fn eval_f64_arith(op: BinaryOp, a: f64, b: f64) -> f64 {
+    normalize_f64(match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        _ => unreachable!(),
+    })
+}
+
+fn eval_aggregate(
+    func: AggFunc,
+    arg: Option<&Expr<'_>>,
+    group_rows: &[Vec<Value>],
+    scope: Option<&QueryScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    span: Span,
+) -> Result<EvalValue<'static>, SqlError> {
+    match func {
+        AggFunc::CountStar => Ok(EvalValue::Int(group_rows.len() as i128)),
+        AggFunc::Count => {
+            let arg_expr = arg.expect("COUNT(expr) has argument");
+            let mut count = 0i128;
+            for r in group_rows {
+                let v = eval_expr_inner(
+                    arg_expr,
+                    scope,
+                    EvalSource::Row(r),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                )?;
+                if !matches!(v, EvalValue::Null) {
+                    count += 1;
+                }
+            }
+            Ok(EvalValue::Int(count))
+        }
+        AggFunc::Sum => {
+            let arg_expr = arg.expect("SUM(expr) has argument");
+            let mut int_sum = 0i128;
+            let mut float_sum = 0.0f64;
+            let mut is_float = false;
+            let mut seen = false;
+            for r in group_rows {
+                let v = eval_expr_inner(
+                    arg_expr,
+                    scope,
+                    EvalSource::Row(r),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                )?;
+                match v {
+                    EvalValue::Null => {}
+                    EvalValue::Int(n) => {
+                        seen = true;
+                        if is_float {
+                            float_sum += n as f64;
+                        } else {
+                            int_sum = int_sum.checked_add(n).ok_or_else(|| {
+                                SqlError::scalar_out_of_range("SUM overflow", Some(span))
+                            })?;
+                        }
+                    }
+                    EvalValue::Bool(b) => {
+                        seen = true;
+                        if is_float {
+                            float_sum += f64::from(u8::from(b));
+                        } else {
+                            int_sum += i128::from(b);
+                        }
+                    }
+                    EvalValue::Float(f) => {
+                        if !is_float {
+                            float_sum = int_sum as f64;
+                            is_float = true;
+                        }
+                        seen = true;
+                        float_sum += f;
+                    }
+                    EvalValue::Text(_) => {
+                        return Err(SqlError::type_error(
+                            "SUM requires numeric argument",
+                            Some(span),
+                        ));
+                    }
+                }
+            }
+            if !seen {
+                Ok(EvalValue::Null)
+            } else if is_float {
+                Ok(EvalValue::Float(normalize_f64(float_sum)))
+            } else {
+                Ok(EvalValue::Int(int_sum))
+            }
+        }
+        AggFunc::Avg => {
+            let arg_expr = arg.expect("AVG(expr) has argument");
+            let mut sum = 0.0f64;
+            let mut count = 0u64;
+            for r in group_rows {
+                let v = eval_expr_inner(
+                    arg_expr,
+                    scope,
+                    EvalSource::Row(r),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                )?;
+                match v {
+                    EvalValue::Null => {}
+                    EvalValue::Int(n) => {
+                        sum += n as f64;
+                        count += 1;
+                    }
+                    EvalValue::Bool(b) => {
+                        sum += f64::from(u8::from(b));
+                        count += 1;
+                    }
+                    EvalValue::Float(f) => {
+                        sum += f;
+                        count += 1;
+                    }
+                    EvalValue::Text(_) => {
+                        return Err(SqlError::type_error(
+                            "AVG requires numeric argument",
+                            Some(span),
+                        ));
+                    }
+                }
+            }
+            if count == 0 {
+                Ok(EvalValue::Null)
+            } else {
+                Ok(EvalValue::Float(normalize_f64(sum / (count as f64))))
+            }
+        }
+        AggFunc::Min | AggFunc::Max => {
+            let arg_expr = arg.expect("MIN/MAX has argument");
+            let mut best: Option<Value> = None;
+            for r in group_rows {
+                let v = eval_projected_inner(
+                    arg_expr,
+                    scope,
+                    EvalSource::Row(r),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                )?;
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                match &best {
+                    None => best = Some(v),
+                    Some(cur) => {
+                        let ord = sql_cmp_values(&v, cur);
+                        let better = match func {
+                            AggFunc::Min => ord == Ordering::Less,
+                            AggFunc::Max => ord == Ordering::Greater,
+                            _ => unreachable!(),
+                        };
+                        if better {
+                            best = Some(v);
+                        }
+                    }
+                }
+            }
+            Ok(match best {
+                None => EvalValue::Null,
+                Some(Value::Null) => EvalValue::Null,
+                Some(Value::Int(v)) => EvalValue::Int(i128::from(v)),
+                Some(Value::BigInt(v)) => EvalValue::Int(i128::from(v)),
+                Some(Value::Float(v)) => EvalValue::Float(v),
+                Some(Value::Text(s)) => EvalValue::Text(Cow::Owned(s)),
+            })
+        }
+    }
+}
+
+fn eval_projected_inner<'a>(
+    expr: &'a Expr<'a>,
+    scope: Option<&QueryScope>,
+    src: EvalSource<'a>,
+    aliases: Option<&AliasMap<'a>>,
+    ctx: EvalCtx<'_>,
+    params: &'a [Value],
+    context: &str,
+) -> Result<Value, SqlError> {
+    // Preserve exact column Value variant (e.g. Value::Int vs Value::BigInt) on direct column refs.
+    if let ExprKind::Column { table, column } = &expr.kind {
+        if table.is_none()
+            && let Some(am) = aliases
+            && let Some(item) = am.find(column.name.as_ref())
+        {
+            return match item.kind {
+                ExpandedSelectKind::ColumnGlobal(g_idx) => match src {
+                    EvalSource::Row(r) => Ok(r[g_idx].clone()),
+                    EvalSource::Group(rows) => {
+                        Ok(rows.first().map_or(Value::Null, |r| r[g_idx].clone()))
+                    }
+                    EvalSource::None => Ok(Value::Null),
+                },
+                ExpandedSelectKind::Expr(e) => {
+                    eval_projected_inner(e, scope, src, None, ctx, params, context)
+                }
+            };
+        }
+        if let Some(sc) = scope {
+            let (_, _, g_idx) = sc.resolve_column(table.as_ref(), column, context)?;
+            return match src {
+                EvalSource::Row(r) => Ok(r[g_idx].clone()),
+                EvalSource::Group(rows) => {
+                    Ok(rows.first().map_or(Value::Null, |r| r[g_idx].clone()))
+                }
+                EvalSource::None => Err(SqlError::unknown_column(
+                    column.name.as_ref(),
+                    context,
+                    Some(column.span),
+                )),
+            };
+        }
+    }
+    // Preserve original column Value variant for MIN/MAX on a direct column.
+    if let ExprKind::Aggregate {
+        func: func @ (AggFunc::Min | AggFunc::Max),
+        arg: Some(inner),
+    } = &expr.kind
+        && let EvalSource::Group(group_rows) = src
+    {
+        let mut best: Option<Value> = None;
+        for r in group_rows {
+            let v =
+                eval_projected_inner(inner, scope, EvalSource::Row(r), None, ctx, params, context)?;
+            if matches!(v, Value::Null) {
+                continue;
+            }
+            match &best {
+                None => best = Some(v),
+                Some(cur) => {
+                    let ord = sql_cmp_values(&v, cur);
+                    let better = match func {
+                        AggFunc::Min => ord == Ordering::Less,
+                        AggFunc::Max => ord == Ordering::Greater,
+                        _ => unreachable!(),
+                    };
+                    if better {
+                        best = Some(v);
+                    }
+                }
+            }
+        }
+        return Ok(best.unwrap_or(Value::Null));
+    }
+
+    eval_expr_inner(expr, scope, src, aliases, ctx, params, context)?.to_sql_value(expr.span)
+}
+
+// ============================================================================
+// Query Planner (Index Selection, Covering Index Detection, Join Probes, EXPLAIN)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct KeyRange {
+    start: Option<Vec<u8>>,
+    start_inc: bool,
+    end: Option<Vec<u8>>,
+    end_inc: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ColPred {
+    Eq(Value),
+    IsNull,
+    IsNotNull,
+    Lt(Value),
+    LtEq(Value),
+    Gt(Value),
+    GtEq(Value),
+    In(Vec<Value>),
+    Impossible,
+}
+
+#[derive(Debug, Clone)]
+enum AccessMethod {
+    Impossible,
+    PrimaryConst {
+        raw_pk: Vec<u8>,
+        covering: bool,
+    },
+    UniqueIndexConst {
+        idx_pos: usize,
+        prefix: Vec<u8>,
+        matched_cols: usize,
+        covering: bool,
+    },
+    SecondaryRef {
+        idx_pos: usize,
+        prefix: Vec<u8>,
+        matched_cols: usize,
+        covering: bool,
+    },
+    PrimaryRange {
+        ranges: Vec<KeyRange>,
+        covering: bool,
+    },
+    SecondaryRange {
+        idx_pos: usize,
+        ranges: Vec<KeyRange>,
+        matched_cols: usize,
+        covering: bool,
+    },
+    CoveringIndexScan {
+        idx_pos: usize,
+    },
+    CoveringPkScan,
+    FullScan,
+}
+
+#[derive(Debug, Clone)]
+enum JoinKeySource<'a> {
+    OuterExpr(&'a Expr<'a>),
+    ConstVal(Value),
+}
+
+#[derive(Debug, Clone)]
+enum JoinAccessMethod<'a> {
+    PrimaryEqRef {
+        outer_expr: &'a Expr<'a>,
+        ref_label: String,
+        covering: bool,
+    },
+    SecondaryRef {
+        idx_pos: usize,
+        key_sources: Vec<JoinKeySource<'a>>,
+        is_eq_ref: bool,
+        ref_labels: Vec<String>,
+        covering: bool,
+    },
+    NestedLoopScan,
+}
+
+#[derive(Debug, Clone)]
+struct BaseTablePlan {
+    method: AccessMethod,
+    possible_keys: Vec<String>,
+    has_where: bool,
+}
+
+#[derive(Debug, Clone)]
+struct JoinStepPlan<'a> {
+    join_idx: usize,
+    method: JoinAccessMethod<'a>,
+    possible_keys: Vec<String>,
+}
+
+struct QueryPlan<'a> {
+    scope: QueryScope,
+    base: BaseTablePlan,
+    joins: Vec<JoinStepPlan<'a>>,
+    has_group_or_agg: bool,
+    has_order_by: bool,
+    has_distinct: bool,
+}
+
+fn flatten_and_terms<'a>(expr: &'a Expr<'a>, out: &mut Vec<&'a Expr<'a>>) {
+    match &expr.kind {
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            flatten_and_terms(left, out);
+            flatten_and_terms(right, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+/// Coerces a constant comparison value against column type `col_type` for index bound construction.
+/// Returns:
+/// - `BoundConst::Exact(v)` when representable in `col_type`'s domain
+/// - `BoundConst::BelowMin` when integer literal < type MIN
+/// - `BoundConst::AboveMax` when integer literal > type MAX
+/// - `BoundConst::Null` when literal is NULL
+enum BoundConst {
+    Null,
+    Exact(Value),
+    BelowMin,
+    AboveMax,
+    NonIndexable,
+}
+
+fn classify_bound_const(
+    col_type: ColumnType,
+    ev: &EvalValue<'_>,
+    span: Span,
+) -> Result<BoundConst, SqlError> {
+    check_col_const_type_compat(col_type, ev, span)?;
+    match (col_type, ev) {
+        (_, EvalValue::Null) => Ok(BoundConst::Null),
+        (ColumnType::Int, EvalValue::Int(n)) => {
+            if let Ok(v) = i32::try_from(*n) {
+                Ok(BoundConst::Exact(Value::Int(v)))
+            } else if *n < i128::from(i32::MIN) {
+                Ok(BoundConst::BelowMin)
+            } else {
+                Ok(BoundConst::AboveMax)
+            }
+        }
+        (ColumnType::BigInt, EvalValue::Int(n)) => {
+            if let Ok(v) = i64::try_from(*n) {
+                Ok(BoundConst::Exact(Value::BigInt(v)))
+            } else if *n < i128::from(i64::MIN) {
+                Ok(BoundConst::BelowMin)
+            } else {
+                Ok(BoundConst::AboveMax)
+            }
+        }
+        (ColumnType::Double, EvalValue::Float(f)) => Ok(BoundConst::Exact(Value::float(*f))),
+        (ColumnType::Double, EvalValue::Int(n)) => Ok(BoundConst::Exact(Value::float(*n as f64))),
+        (ColumnType::Varchar(_), EvalValue::Text(s)) => {
+            if s.len() <= MAX_KEY_BYTES {
+                Ok(BoundConst::Exact(Value::Text(s.as_ref().to_owned())))
+            } else {
+                Ok(BoundConst::NonIndexable)
+            }
+        }
+        _ => Ok(BoundConst::NonIndexable),
+    }
+}
+
+fn flip_cmp(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Eq => BinaryOp::Eq,
+        BinaryOp::Neq => BinaryOp::Neq,
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::LtEq => BinaryOp::GtEq,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::GtEq => BinaryOp::LtEq,
+        other => other,
+    }
+}
+
+fn extract_table_predicates(
+    where_expr: &Expr<'_>,
+    scope: &QueryScope,
+    target_table_idx: usize,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<BTreeMap<usize, Vec<ColPred>>, SqlError> {
+    let mut terms = Vec::new();
+    flatten_and_terms(where_expr, &mut terms);
+    let mut preds: BTreeMap<usize, Vec<ColPred>> = BTreeMap::new();
+    let schema = &scope.tables[target_table_idx].schema;
+
+    for term in terms {
+        match &term.kind {
+            ExprKind::IsNull { expr, negated } => {
+                if let ExprKind::Column { table, column } = &expr.kind
+                    && let Ok((t_idx, local_idx, _)) =
+                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && t_idx == target_table_idx
+                {
+                    preds.entry(local_idx).or_default().push(if *negated {
+                        ColPred::IsNotNull
+                    } else {
+                        ColPred::IsNull
+                    });
+                }
+            }
+            ExprKind::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                if let ExprKind::Column { table, column } = &expr.kind
+                    && !expr_has_any_column(low)
+                    && !expr_has_any_column(high)
+                    && let Ok((t_idx, local_idx, _)) =
+                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && t_idx == target_table_idx
+                {
+                    let col_type = schema.columns[local_idx].col_type;
+                    let lo_ev = eval_expr_inner(
+                        low,
+                        None,
+                        EvalSource::None,
+                        None,
+                        ctx,
+                        params,
+                        "where clause",
+                    )?;
+                    let hi_ev = eval_expr_inner(
+                        high,
+                        None,
+                        EvalSource::None,
+                        None,
+                        ctx,
+                        params,
+                        "where clause",
+                    )?;
+                    push_cmp_pred(
+                        preds.entry(local_idx).or_default(),
+                        BinaryOp::GtEq,
+                        classify_bound_const(col_type, &lo_ev, low.span)?,
+                    );
+                    push_cmp_pred(
+                        preds.entry(local_idx).or_default(),
+                        BinaryOp::LtEq,
+                        classify_bound_const(col_type, &hi_ev, high.span)?,
+                    );
+                }
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated: false,
+            } => {
+                if let ExprKind::Column { table, column } = &expr.kind
+                    && list.iter().all(|e| !expr_has_any_column(e))
+                    && let Ok((t_idx, local_idx, _)) =
+                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && t_idx == target_table_idx
+                {
+                    let col_type = schema.columns[local_idx].col_type;
+                    let mut vals = Vec::new();
+                    let mut all_indexable = true;
+                    for item in list {
+                        let iv = eval_expr_inner(
+                            item,
+                            None,
+                            EvalSource::None,
+                            None,
+                            ctx,
+                            params,
+                            "where clause",
+                        )?;
+                        match classify_bound_const(col_type, &iv, item.span)? {
+                            BoundConst::Exact(v) => vals.push(v),
+                            BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => {}
+                            BoundConst::NonIndexable => {
+                                all_indexable = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_indexable {
+                        vals.sort_by(sql_cmp_values);
+                        vals.dedup_by(|a, b| sql_cmp_values(a, b) == Ordering::Equal);
+                        if vals.is_empty() {
+                            preds
+                                .entry(local_idx)
+                                .or_default()
+                                .push(ColPred::Impossible);
+                        } else if vals.len() == 1 {
+                            preds
+                                .entry(local_idx)
+                                .or_default()
+                                .push(ColPred::Eq(vals.into_iter().next().unwrap()));
+                        } else {
+                            preds.entry(local_idx).or_default().push(ColPred::In(vals));
+                        }
+                    }
+                }
+            }
+            ExprKind::Binary {
+                op:
+                    op @ (BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq),
+                left,
+                right,
+            } => {
+                let matched = if let ExprKind::Column { table, column } = &left.kind
+                    && !expr_has_any_column(right)
+                {
+                    scope
+                        .resolve_column(table.as_ref(), column, "where clause")
+                        .ok()
+                        .filter(|(t, _, _)| *t == target_table_idx)
+                        .map(|(_, local, _)| (local, *op, right.as_ref()))
+                } else if let ExprKind::Column { table, column } = &right.kind
+                    && !expr_has_any_column(left)
+                {
+                    scope
+                        .resolve_column(table.as_ref(), column, "where clause")
+                        .ok()
+                        .filter(|(t, _, _)| *t == target_table_idx)
+                        .map(|(_, local, _)| (local, flip_cmp(*op), left.as_ref()))
+                } else {
+                    None
+                };
+
+                if let Some((local_idx, eff_op, val_expr)) = matched {
+                    let col_type = schema.columns[local_idx].col_type;
+                    let ev = eval_expr_inner(
+                        val_expr,
+                        None,
+                        EvalSource::None,
+                        None,
+                        ctx,
+                        params,
+                        "where clause",
+                    )?;
+                    let bc = classify_bound_const(col_type, &ev, val_expr.span)?;
+                    push_cmp_pred(preds.entry(local_idx).or_default(), eff_op, bc);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(preds)
+}
+
+fn push_cmp_pred(out: &mut Vec<ColPred>, op: BinaryOp, bc: BoundConst) {
+    match (op, bc) {
+        (_, BoundConst::Null) => out.push(ColPred::Impossible),
+        (BinaryOp::Eq, BoundConst::Exact(v)) => out.push(ColPred::Eq(v)),
+        (BinaryOp::Eq, BoundConst::BelowMin | BoundConst::AboveMax) => {
+            out.push(ColPred::Impossible)
+        }
+        (BinaryOp::Lt, BoundConst::Exact(v)) => out.push(ColPred::Lt(v)),
+        (BinaryOp::Lt, BoundConst::BelowMin) => out.push(ColPred::Impossible),
+        (BinaryOp::Lt, BoundConst::AboveMax) => out.push(ColPred::IsNotNull),
+        (BinaryOp::LtEq, BoundConst::Exact(v)) => out.push(ColPred::LtEq(v)),
+        (BinaryOp::LtEq, BoundConst::BelowMin) => out.push(ColPred::Impossible),
+        (BinaryOp::LtEq, BoundConst::AboveMax) => out.push(ColPred::IsNotNull),
+        (BinaryOp::Gt, BoundConst::Exact(v)) => out.push(ColPred::Gt(v)),
+        (BinaryOp::Gt, BoundConst::AboveMax) => out.push(ColPred::Impossible),
+        (BinaryOp::Gt, BoundConst::BelowMin) => out.push(ColPred::IsNotNull),
+        (BinaryOp::GtEq, BoundConst::Exact(v)) => out.push(ColPred::GtEq(v)),
+        (BinaryOp::GtEq, BoundConst::AboveMax) => out.push(ColPred::Impossible),
+        (BinaryOp::GtEq, BoundConst::BelowMin) => out.push(ColPred::IsNotNull),
+        (_, BoundConst::NonIndexable) => {}
+        _ => {}
+    }
+}
+
+/// Summarized single-column constraint derived from a list of `ColPred`s.
+enum ColConstraint {
+    Impossible,
+    IsNull,
+    Eq(Value),
+    In(Vec<Value>),
+    Range {
+        low: Option<(Value, bool /* inclusive */)>,
+        high: Option<(Value, bool /* inclusive */)>,
+        not_null: bool,
+    },
+    None,
+}
+
+fn summarize_col_preds(preds: &[ColPred]) -> ColConstraint {
+    if preds.is_empty() {
+        return ColConstraint::None;
+    }
+    let mut eq_val: Option<Value> = None;
+    let mut is_null = false;
+    let mut not_null = false;
+    let mut low: Option<(Value, bool)> = None;
+    let mut high: Option<(Value, bool)> = None;
+    let mut in_list: Option<Vec<Value>> = None;
+
+    for p in preds {
+        match p {
+            ColPred::Impossible => return ColConstraint::Impossible,
+            ColPred::IsNull => is_null = true,
+            ColPred::IsNotNull => not_null = true,
+            ColPred::Eq(v) => {
+                not_null = true;
+                if let Some(ref prev) = eq_val {
+                    if sql_cmp_values(prev, v) != Ordering::Equal {
+                        return ColConstraint::Impossible;
+                    }
+                } else {
+                    eq_val = Some(v.clone());
+                }
+            }
+            ColPred::Gt(v) => {
+                not_null = true;
+                tighten_low(&mut low, v.clone(), false);
+            }
+            ColPred::GtEq(v) => {
+                not_null = true;
+                tighten_low(&mut low, v.clone(), true);
+            }
+            ColPred::Lt(v) => {
+                not_null = true;
+                tighten_high(&mut high, v.clone(), false);
+            }
+            ColPred::LtEq(v) => {
+                not_null = true;
+                tighten_high(&mut high, v.clone(), true);
+            }
+            ColPred::In(vals) => {
+                not_null = true;
+                if let Some(ref mut existing) = in_list {
+                    existing
+                        .retain(|x| vals.iter().any(|y| sql_cmp_values(x, y) == Ordering::Equal));
+                } else {
+                    in_list = Some(vals.clone());
+                }
+            }
+        }
+    }
+
+    if is_null && not_null {
+        return ColConstraint::Impossible;
+    }
+    if is_null {
+        return ColConstraint::IsNull;
+    }
+
+    if let Some(eq) = eq_val {
+        if !value_satisfies_bounds(&eq, low.as_ref(), high.as_ref()) {
+            return ColConstraint::Impossible;
+        }
+        if let Some(ref list) = in_list
+            && !list
+                .iter()
+                .any(|x| sql_cmp_values(x, &eq) == Ordering::Equal)
+        {
+            return ColConstraint::Impossible;
+        }
+        return ColConstraint::Eq(eq);
+    }
+
+    if let Some(mut list) = in_list {
+        list.retain(|x| value_satisfies_bounds(x, low.as_ref(), high.as_ref()));
+        return if list.is_empty() {
+            ColConstraint::Impossible
+        } else if list.len() == 1 {
+            ColConstraint::Eq(list.into_iter().next().unwrap())
+        } else {
+            ColConstraint::In(list)
+        };
+    }
+
+    if let (Some((lo, lo_inc)), Some((hi, hi_inc))) = (&low, &high) {
+        match sql_cmp_values(lo, hi) {
+            Ordering::Greater => return ColConstraint::Impossible,
+            Ordering::Equal if !*lo_inc || !*hi_inc => return ColConstraint::Impossible,
+            Ordering::Equal => return ColConstraint::Eq(lo.clone()),
+            Ordering::Less => {}
+        }
+    }
+
+    if low.is_some() || high.is_some() || not_null {
+        ColConstraint::Range {
+            low,
+            high,
+            not_null,
+        }
+    } else {
+        ColConstraint::None
+    }
+}
+
+fn tighten_low(cur: &mut Option<(Value, bool)>, val: Value, inc: bool) {
+    match cur {
+        None => *cur = Some((val, inc)),
+        Some((prev, prev_inc)) => match sql_cmp_values(&val, prev) {
+            Ordering::Greater => *cur = Some((val, inc)),
+            Ordering::Equal => *prev_inc = *prev_inc && inc,
+            Ordering::Less => {}
+        },
+    }
+}
+
+fn tighten_high(cur: &mut Option<(Value, bool)>, val: Value, inc: bool) {
+    match cur {
+        None => *cur = Some((val, inc)),
+        Some((prev, prev_inc)) => match sql_cmp_values(&val, prev) {
+            Ordering::Less => *cur = Some((val, inc)),
+            Ordering::Equal => *prev_inc = *prev_inc && inc,
+            Ordering::Greater => {}
+        },
+    }
+}
+
+fn value_satisfies_bounds(
+    v: &Value,
+    low: Option<&(Value, bool)>,
+    high: Option<&(Value, bool)>,
+) -> bool {
+    if let Some((lo, inc)) = low {
+        match sql_cmp_values(v, lo) {
+            Ordering::Less => return false,
+            Ordering::Equal if !*inc => return false,
+            _ => {}
+        }
+    }
+    if let Some((hi, inc)) = high {
+        match sql_cmp_values(v, hi) {
+            Ordering::Greater => return false,
+            Ordering::Equal if !*inc => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn is_secondary_covering(bt: &BoundTable, idx: &IndexDef, needed_cols: &HashSet<usize>) -> bool {
+    needed_cols.iter().all(|c| {
+        idx.columns.contains(c)
+            || (bt.layout_mode == TableLayoutMode::Clustered && bt.schema.pk_index == Some(*c))
+    })
+}
+
+fn is_pk_map_covering(bt: &BoundTable, needed_cols: &HashSet<usize>) -> bool {
+    bt.has_pk_map
+        && bt
+            .schema
+            .pk_index
+            .is_some_and(|pk| needed_cols.iter().all(|&c| c == pk))
+}
+
+fn plan_base_table(
+    bt: &BoundTable,
+    where_expr: Option<&Expr<'_>>,
+    scope: &QueryScope,
+    needed_cols: &HashSet<usize>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<BaseTablePlan, SqlError> {
+    let has_where = where_expr.is_some();
+    if ctx.config.force_full_scan {
+        return Ok(BaseTablePlan {
+            method: AccessMethod::FullScan,
+            possible_keys: Vec::new(),
+            has_where,
+        });
+    }
+
+    let preds = match where_expr {
+        Some(w) => extract_table_predicates(w, scope, 0, ctx, params)?,
+        None => BTreeMap::new(),
+    };
+
+    // Check for any column-level contradiction -> Impossible WHERE (0 rows).
+    let mut col_summaries: BTreeMap<usize, ColConstraint> = BTreeMap::new();
+    for (&col_idx, list) in &preds {
+        let sum = summarize_col_preds(list);
+        if matches!(sum, ColConstraint::Impossible) {
+            return Ok(BaseTablePlan {
+                method: AccessMethod::Impossible,
+                possible_keys: Vec::new(),
+                has_where,
+            });
+        }
+        col_summaries.insert(col_idx, sum);
+    }
+
+    let mut possible_keys: Vec<String> = Vec::new();
+    // Candidate tuple: (priority_rank_lower_is_better, tie_breaker_higher_is_better, AccessMethod)
+    let mut best: Option<(u8, usize, AccessMethod)> = None;
+    let mut consider = |rank: u8, score: usize, method: AccessMethod| {
+        let replace = match &best {
+            None => true,
+            Some((br, bs, _)) => rank < *br || (rank == *br && score > *bs),
+        };
+        if replace {
+            best = Some((rank, score, method));
+        }
+    };
+
+    // 1. Evaluate PRIMARY key access paths.
+    if let Some(pk_col) = bt.schema.pk_index {
+        let pk_type = bt.schema.columns[pk_col].col_type;
+        let pk_cov = is_pk_map_covering(bt, needed_cols);
+        if let Some(c) = col_summaries.get(&pk_col) {
+            match c {
+                ColConstraint::Eq(val) => {
+                    if let Ok(raw_pk) = encode_raw_pk_val(pk_type, val) {
+                        possible_keys.push("PRIMARY".to_owned());
+                        consider(
+                            1,
+                            1000,
+                            AccessMethod::PrimaryConst {
+                                raw_pk,
+                                covering: pk_cov,
+                            },
+                        );
+                    }
+                }
+                ColConstraint::IsNull => {
+                    // PK is NOT NULL -> impossible!
+                    return Ok(BaseTablePlan {
+                        method: AccessMethod::Impossible,
+                        possible_keys: vec!["PRIMARY".to_owned()],
+                        has_where,
+                    });
+                }
+                ColConstraint::In(vals) => {
+                    let mut ranges = Vec::with_capacity(vals.len());
+                    for v in vals {
+                        if let Ok(raw) = encode_raw_pk_val(pk_type, v) {
+                            ranges.push(KeyRange {
+                                start: Some(raw.clone()),
+                                start_inc: true,
+                                end: Some(raw),
+                                end_inc: true,
+                            });
+                        }
+                    }
+                    if !ranges.is_empty() {
+                        possible_keys.push("PRIMARY".to_owned());
+                        consider(
+                            3,
+                            500 + usize::from(pk_cov) * 10,
+                            AccessMethod::PrimaryRange {
+                                ranges,
+                                covering: pk_cov,
+                            },
+                        );
+                    }
+                }
+                ColConstraint::Range { low, high, .. } if low.is_some() || high.is_some() => {
+                    let start = low
+                        .as_ref()
+                        .and_then(|(v, _)| encode_raw_pk_val(pk_type, v).ok());
+                    let start_inc = low.as_ref().is_none_or(|(_, inc)| *inc);
+                    let end = high
+                        .as_ref()
+                        .and_then(|(v, _)| encode_raw_pk_val(pk_type, v).ok());
+                    let end_inc = high.as_ref().is_none_or(|(_, inc)| *inc);
+                    if start.is_some() || end.is_some() {
+                        possible_keys.push("PRIMARY".to_owned());
+                        let tightness = usize::from(start.is_some()) + usize::from(end.is_some());
+                        consider(
+                            3,
+                            400 + tightness * 50 + usize::from(pk_cov) * 10,
+                            AccessMethod::PrimaryRange {
+                                ranges: vec![KeyRange {
+                                    start,
+                                    start_inc,
+                                    end,
+                                    end_inc,
+                                }],
+                                covering: pk_cov,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pk_cov {
+            consider(4, 50, AccessMethod::CoveringPkScan);
+        }
+    }
+
+    // 2. Evaluate all secondary & unique indexes.
+    for (idx_pos, idx) in bt.schema.indexes.iter().enumerate() {
+        let covering = is_secondary_covering(bt, idx, needed_cols);
+        let mut eq_prefix = Vec::new();
+        let mut eq_cols = 0usize;
+        let mut any_eq_is_null = false;
+
+        for &col_idx in &idx.columns {
+            let col_type = bt.schema.columns[col_idx].col_type;
+            match col_summaries.get(&col_idx) {
+                Some(ColConstraint::Eq(val)) => {
+                    if encode_index_col(&mut eq_prefix, col_type, val).is_ok() {
+                        eq_cols += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(ColConstraint::IsNull) => {
+                    eq_prefix.push(INDEX_NULL_PREFIX);
+                    eq_cols += 1;
+                    any_eq_is_null = true;
+                }
+                _ => break,
+            }
+        }
+
+        // Check if the column immediately following the equality prefix has a range/IN predicate!
+        let next_col_range = if eq_cols < idx.columns.len() {
+            let next_col = idx.columns[eq_cols];
+            let next_type = bt.schema.columns[next_col].col_type;
+            match col_summaries.get(&next_col) {
+                Some(ColConstraint::In(vals)) => {
+                    let mut ranges = Vec::with_capacity(vals.len());
+                    for v in vals {
+                        let mut p = eq_prefix.clone();
+                        if encode_index_col(&mut p, next_type, v).is_ok() {
+                            let end = next_prefix_key(&p);
+                            ranges.push(KeyRange {
+                                start: Some(p),
+                                start_inc: true,
+                                end,
+                                end_inc: false,
+                            });
+                        }
+                    }
+                    if ranges.is_empty() {
+                        None
+                    } else {
+                        Some((ranges, eq_cols + 1, 2usize))
+                    }
+                }
+                Some(ColConstraint::Range {
+                    low,
+                    high,
+                    not_null,
+                }) => {
+                    if low.is_none() && high.is_none() && !*not_null {
+                        None
+                    } else if low.is_none() && high.is_none() && *not_null {
+                        // Pure `IS NOT NULL` on leading column: only beneficial if covering or chained after eq prefix!
+                        if eq_cols > 0 || covering {
+                            let mut lo_p = eq_prefix.clone();
+                            lo_p.push(INDEX_NON_NULL_PREFIX);
+                            let hi_p = if eq_cols > 0 {
+                                next_prefix_key(&eq_prefix)
+                            } else {
+                                None
+                            };
+                            Some((
+                                vec![KeyRange {
+                                    start: Some(lo_p),
+                                    start_inc: true,
+                                    end: hi_p,
+                                    end_inc: false,
+                                }],
+                                eq_cols + 1,
+                                1usize,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let start = if let Some((v, inc)) = low {
+                            let mut p = eq_prefix.clone();
+                            if encode_index_col(&mut p, next_type, v).is_ok() {
+                                if *inc { Some(p) } else { next_prefix_key(&p) }
+                            } else {
+                                None
+                            }
+                        } else {
+                            // Exclude NULLs when only an upper bound is specified!
+                            let mut p = eq_prefix.clone();
+                            p.push(INDEX_NON_NULL_PREFIX);
+                            Some(p)
+                        };
+                        let end = if let Some((v, inc)) = high {
+                            let mut p = eq_prefix.clone();
+                            if encode_index_col(&mut p, next_type, v).is_ok() {
+                                if *inc { next_prefix_key(&p) } else { Some(p) }
+                            } else {
+                                None
+                            }
+                        } else if eq_cols > 0 {
+                            next_prefix_key(&eq_prefix)
+                        } else {
+                            None
+                        };
+                        let tightness = usize::from(low.is_some()) + usize::from(high.is_some());
+                        Some((
+                            vec![KeyRange {
+                                start,
+                                start_inc: true,
+                                end,
+                                end_inc: false,
+                            }],
+                            eq_cols + 1,
+                            tightness,
+                        ))
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if eq_cols > 0 || next_col_range.is_some() {
+            possible_keys.push(idx.name.clone());
+        }
+
+        if idx.unique && eq_cols == idx.columns.len() && !any_eq_is_null {
+            // Full non-null unique match -> `const`!
+            consider(
+                1,
+                900 + eq_cols * 20 + usize::from(covering) * 10,
+                AccessMethod::UniqueIndexConst {
+                    idx_pos,
+                    prefix: eq_prefix,
+                    matched_cols: eq_cols,
+                    covering,
+                },
+            );
+        } else if let Some((ranges, matched_cols, tightness)) = next_col_range {
+            let rank = if eq_cols > 0 { 2 } else { 3 };
+            let score = matched_cols * 100
+                + tightness * 30
+                + usize::from(idx.unique) * 15
+                + usize::from(covering) * 10;
+            consider(
+                rank,
+                score,
+                AccessMethod::SecondaryRange {
+                    idx_pos,
+                    ranges,
+                    matched_cols,
+                    covering,
+                },
+            );
+        } else if eq_cols > 0 {
+            let score = eq_cols * 100 + usize::from(idx.unique) * 20 + usize::from(covering) * 10;
+            consider(
+                2,
+                score,
+                AccessMethod::SecondaryRef {
+                    idx_pos,
+                    prefix: eq_prefix,
+                    matched_cols: eq_cols,
+                    covering,
+                },
+            );
+        } else if covering {
+            // Full covering index scan avoids reading wide primary rows!
+            let score = 40usize.saturating_sub(idx.columns.len());
+            consider(4, score, AccessMethod::CoveringIndexScan { idx_pos });
+        }
+    }
+
+    let method = best.map_or(AccessMethod::FullScan, |(_, _, m)| m);
+    Ok(BaseTablePlan {
+        method,
+        possible_keys,
+        has_where,
+    })
+}
+
+fn plan_join_step<'a>(
+    join_idx: usize,
+    target_table_idx: usize,
+    on_expr: &'a Expr<'a>,
+    scope: &QueryScope,
+    needed_cols: &HashSet<usize>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<JoinStepPlan<'a>, SqlError> {
+    if ctx.config.force_full_scan {
+        return Ok(JoinStepPlan {
+            join_idx,
+            method: JoinAccessMethod::NestedLoopScan,
+            possible_keys: Vec::new(),
+        });
+    }
+
+    let bt = &scope.tables[target_table_idx];
+    let mut terms = Vec::new();
+    flatten_and_terms(on_expr, &mut terms);
+
+    // Map `local_col_idx -> (JoinKeySource, ref_label)` from top-level `AND` equalities in `ON`.
+    let mut eq_sources: BTreeMap<usize, (JoinKeySource<'a>, String)> = BTreeMap::new();
+
+    for term in terms {
+        let ExprKind::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = &term.kind
+        else {
+            continue;
+        };
+
+        let pair = if let ExprKind::Column { table, column } = &left.kind
+            && let Ok((t_idx, local_idx, _)) =
+                scope.resolve_column(table.as_ref(), column, "on clause")
+            && t_idx == target_table_idx
+        {
+            Some((local_idx, right.as_ref()))
+        } else if let ExprKind::Column { table, column } = &right.kind
+            && let Ok((t_idx, local_idx, _)) =
+                scope.resolve_column(table.as_ref(), column, "on clause")
+            && t_idx == target_table_idx
+        {
+            Some((local_idx, left.as_ref()))
+        } else {
+            None
+        };
+
+        let Some((local_idx, other_expr)) = pair else {
+            continue;
+        };
+
+        let mut refs = HashSet::new();
+        let mut cols = Vec::new();
+        if collect_expr_table_refs(other_expr, scope, &mut refs, &mut cols).is_err() {
+            continue;
+        }
+        if refs.is_empty() {
+            // Constant equality on inner table column.
+            let col_type = bt.schema.columns[local_idx].col_type;
+            if let Ok(ev) = eval_expr_inner(
+                other_expr,
+                None,
+                EvalSource::None,
+                None,
+                ctx,
+                params,
+                "on clause",
+            ) && let Ok(BoundConst::Exact(v)) =
+                classify_bound_const(col_type, &ev, other_expr.span)
+            {
+                eq_sources
+                    .entry(local_idx)
+                    .or_insert((JoinKeySource::ConstVal(v), "const".to_owned()));
+            }
+        } else if refs.iter().all(|&t| t < target_table_idx) {
+            let label = match &other_expr.kind {
+                ExprKind::Column { table, column } => {
+                    if let Ok((ot, ol, _)) =
+                        scope.resolve_column(table.as_ref(), column, "on clause")
+                    {
+                        format!(
+                            "{}.{}",
+                            scope.tables[ot].alias, scope.tables[ot].schema.columns[ol].name
+                        )
+                    } else {
+                        column.name.as_ref().to_owned()
+                    }
+                }
+                _ => "func".to_owned(),
+            };
+            eq_sources
+                .entry(local_idx)
+                .or_insert((JoinKeySource::OuterExpr(other_expr), label));
+        }
+    }
+
+    let mut possible_keys = Vec::new();
+    let mut best: Option<(u8, usize, JoinAccessMethod<'a>)> = None;
+
+    // 1. Primary key eq_ref probe!
+    if let Some(pk_col) = bt.schema.pk_index
+        && let Some((JoinKeySource::OuterExpr(outer_expr), ref_label)) = eq_sources.get(&pk_col)
+    {
+        possible_keys.push("PRIMARY".to_owned());
+        best = Some((
+            1,
+            1000,
+            JoinAccessMethod::PrimaryEqRef {
+                outer_expr,
+                ref_label: ref_label.clone(),
+                covering: is_pk_map_covering(bt, needed_cols),
+            },
+        ));
+    }
+
+    // 2. Secondary / Unique index eq_ref / ref probes!
+    for (idx_pos, idx) in bt.schema.indexes.iter().enumerate() {
+        let mut key_sources = Vec::new();
+        let mut ref_labels = Vec::new();
+        for &col_idx in &idx.columns {
+            if let Some((src, lbl)) = eq_sources.get(&col_idx) {
+                key_sources.push(src.clone());
+                ref_labels.push(lbl.clone());
+            } else {
+                break;
+            }
+        }
+        if key_sources.is_empty() {
+            continue;
+        }
+        possible_keys.push(idx.name.clone());
+        let is_eq_ref = idx.unique && key_sources.len() == idx.columns.len();
+        let covering = is_secondary_covering(bt, idx, needed_cols);
+        let rank = if is_eq_ref { 1 } else { 2 };
+        let score =
+            key_sources.len() * 100 + usize::from(is_eq_ref) * 500 + usize::from(covering) * 10;
+        let replace = match &best {
+            None => true,
+            Some((br, bs, _)) => rank < *br || (rank == *br && score > *bs),
+        };
+        if replace {
+            best = Some((
+                rank,
+                score,
+                JoinAccessMethod::SecondaryRef {
+                    idx_pos,
+                    key_sources,
+                    is_eq_ref,
+                    ref_labels,
+                    covering,
+                },
+            ));
+        }
+    }
+
+    Ok(JoinStepPlan {
+        join_idx,
+        method: best.map_or(JoinAccessMethod::NestedLoopScan, |(_, _, m)| m),
+        possible_keys,
+    })
+}
+
+fn build_query_scope(
+    store: &QueryStore<'_>,
+    stmt: &SelectStmt<'_>,
+) -> Result<QueryScope, SqlError> {
+    let mut tables = Vec::with_capacity(1 + stmt.joins.len());
+    let mut seen_aliases: Vec<String> = Vec::with_capacity(1 + stmt.joins.len());
+    let mut offset = 0usize;
+
+    let from_ref = stmt.from.as_ref().expect("build_query_scope requires FROM");
+    let base_info = store
+        .get_table_info(from_ref.name.name.as_ref())
+        .ok_or_else(|| {
+            SqlError::unknown_table(from_ref.name.name.as_ref(), Some(from_ref.name.span))
+        })?;
+    let base_alias = from_ref.alias.as_ref().map_or_else(
+        || from_ref.name.name.as_ref().to_owned(),
+        |a| a.name.as_ref().to_owned(),
+    );
+    seen_aliases.push(base_alias.clone());
+    let base_cols = base_info.schema.columns.len();
+    tables.push(BoundTable {
+        table_name: base_info.schema.name.clone(),
+        alias: base_alias,
+        schema: base_info.schema,
+        layout_mode: base_info.layout_mode,
+        has_pk_map: base_info.has_pk_map,
+        col_offset: offset,
+        nullable_from_join: false,
+    });
+    offset += base_cols;
+
+    for join in &stmt.joins {
+        let info = store
+            .get_table_info(join.table.name.name.as_ref())
+            .ok_or_else(|| {
+                SqlError::unknown_table(join.table.name.name.as_ref(), Some(join.table.name.span))
+            })?;
+        let alias = join.table.alias.as_ref().map_or_else(
+            || join.table.name.name.as_ref().to_owned(),
+            |a| a.name.as_ref().to_owned(),
+        );
+        if seen_aliases.iter().any(|s| s.eq_ignore_ascii_case(&alias)) {
+            let span = join
+                .table
+                .alias
+                .as_ref()
+                .map_or(join.table.name.span, |a| a.span);
+            return Err(SqlError::non_unique_table_alias(&alias, Some(span)));
+        }
+        seen_aliases.push(alias.clone());
+        let ncols = info.schema.columns.len();
+        tables.push(BoundTable {
+            table_name: info.schema.name.clone(),
+            alias,
+            schema: info.schema,
+            layout_mode: info.layout_mode,
+            has_pk_map: info.has_pk_map,
+            col_offset: offset,
+            nullable_from_join: join.join_type == JoinType::Left,
+        });
+        offset += ncols;
+    }
+
+    Ok(QueryScope {
+        tables,
+        total_cols: offset,
+    })
+}
+
+fn expand_select_projection<'a>(
+    stmt: &'a SelectStmt<'a>,
+    scope: Option<&QueryScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Vec<ExpandedSelectItem<'a>>, SqlError> {
+    let mut items = Vec::with_capacity(stmt.projection.len());
+    for proj in &stmt.projection {
+        match proj {
+            SelectProjectionItem::Wildcard { table, span } => {
+                let Some(sc) = scope else {
+                    return Err(SqlError::syntax(
+                        "No tables used for '*' projection",
+                        Some(*span),
+                    ));
+                };
+                if let Some(t_ident) = table {
+                    let Some((_, bt)) = sc.find_table_by_alias(t_ident.name.as_ref()) else {
+                        return Err(SqlError::unknown_table(
+                            t_ident.name.as_ref(),
+                            Some(t_ident.span),
+                        ));
+                    };
+                    for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                        let meta = ColumnMeta::new(
+                            col.name.clone(),
+                            bt.alias.clone(),
+                            col.col_type,
+                            col.not_null && !bt.nullable_from_join,
+                            col.primary_key && !bt.nullable_from_join,
+                        );
+                        items.push(ExpandedSelectItem {
+                            alias_name: col.name.clone(),
+                            meta,
+                            kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
+                        });
+                    }
+                } else {
+                    for bt in &sc.tables {
+                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                            let meta = ColumnMeta::new(
+                                col.name.clone(),
+                                bt.alias.clone(),
+                                col.col_type,
+                                col.not_null && !bt.nullable_from_join,
+                                col.primary_key && !bt.nullable_from_join,
+                            );
+                            items.push(ExpandedSelectItem {
+                                alias_name: col.name.clone(),
+                                meta,
+                                kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
+                            });
+                        }
+                    }
+                }
+            }
+            SelectProjectionItem::Expr {
+                expr,
+                alias,
+                raw_text,
+            } => {
+                validate_expr(expr, scope, None, ctx, params, "field list", true)?;
+                let (meta, alias_name) = match &expr.kind {
+                    ExprKind::Column { table, column } => {
+                        let sc = scope.ok_or_else(|| {
+                            SqlError::unknown_column(
+                                column.name.as_ref(),
+                                "field list",
+                                Some(column.span),
+                            )
+                        })?;
+                        let (t_idx, local_idx, _) =
+                            sc.resolve_column(table.as_ref(), column, "field list")?;
+                        let bt = &sc.tables[t_idx];
+                        let col = &bt.schema.columns[local_idx];
+                        let out_name = alias
+                            .as_ref()
+                            .map_or_else(|| col.name.clone(), |a| a.name.as_ref().to_owned());
+                        let meta = ColumnMeta::new(
+                            out_name.clone(),
+                            bt.alias.clone(),
+                            col.col_type,
+                            col.not_null && !bt.nullable_from_join,
+                            col.primary_key && !bt.nullable_from_join,
+                        );
+                        (meta, out_name)
+                    }
+                    ExprKind::StrLit(s) => {
+                        let out_name = alias
+                            .as_ref()
+                            .map_or_else(|| s.as_ref().to_owned(), |a| a.name.as_ref().to_owned());
+                        let meta = ColumnMeta::new(
+                            out_name.clone(),
+                            "",
+                            ColumnType::Varchar(s.chars().count() as u32),
+                            true,
+                            false,
+                        );
+                        (meta, out_name)
+                    }
+                    _ => {
+                        let (col_type, not_null) = infer_expr_type(expr, scope, ctx, params)?;
+                        let out_name = alias
+                            .as_ref()
+                            .map_or_else(|| (*raw_text).to_owned(), |a| a.name.as_ref().to_owned());
+                        let meta = ColumnMeta::new(out_name.clone(), "", col_type, not_null, false);
+                        (meta, out_name)
+                    }
+                };
+                items.push(ExpandedSelectItem {
+                    meta,
+                    alias_name,
+                    kind: ExpandedSelectKind::Expr(expr),
+                });
+            }
+        }
+    }
+    Ok(items)
+}
+
+fn collect_all_needed_cols(
+    stmt: &SelectStmt<'_>,
+    expanded: &[ExpandedSelectItem<'_>],
+    scope: &QueryScope,
+) -> Vec<HashSet<usize>> {
+    let mut needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
+    fn record_expr(expr: &Expr<'_>, scope: &QueryScope, needed: &mut [HashSet<usize>]) {
+        let mut tset = HashSet::new();
+        let mut cols = Vec::new();
+        if collect_expr_table_refs(expr, scope, &mut tset, &mut cols).is_ok() {
+            for (t_idx, local_idx) in cols {
+                needed[t_idx].insert(local_idx);
+            }
+        }
+    }
+
+    for item in expanded {
+        match item.kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => {
+                for (t_idx, bt) in scope.tables.iter().enumerate() {
+                    if g_idx >= bt.col_offset && g_idx < bt.col_offset + bt.schema.columns.len() {
+                        needed[t_idx].insert(g_idx - bt.col_offset);
+                        break;
+                    }
+                }
+            }
+            ExpandedSelectKind::Expr(e) => record_expr(e, scope, &mut needed),
+        }
+    }
+    for j in &stmt.joins {
+        record_expr(&j.on, scope, &mut needed);
+    }
+    if let Some(ref w) = stmt.where_clause {
+        record_expr(w, scope, &mut needed);
+    }
+    for g in &stmt.group_by {
+        record_expr(g, scope, &mut needed);
+    }
+    if let Some(ref h) = stmt.having {
+        record_expr(h, scope, &mut needed);
+    }
+    for ob in &stmt.order_by {
+        record_expr(&ob.expr, scope, &mut needed);
+    }
+    needed
+}
+
+fn build_plan<'a>(
+    store: &QueryStore<'_>,
+    stmt: &'a SelectStmt<'a>,
+    expanded: &[ExpandedSelectItem<'a>],
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<QueryPlan<'a>, SqlError> {
+    let scope = build_query_scope(store, stmt)?;
+    let aliases = AliasMap { items: expanded };
+
+    // Validate all clauses upfront before executing any I/O.
+    for j in &stmt.joins {
+        validate_expr(&j.on, Some(&scope), None, ctx, params, "on clause", false)?;
+    }
+    if let Some(ref w) = stmt.where_clause {
+        validate_expr(w, Some(&scope), None, ctx, params, "where clause", false)?;
+    }
+    for g in &stmt.group_by {
+        validate_expr(
+            g,
+            Some(&scope),
+            Some(&aliases),
+            ctx,
+            params,
+            "group statement",
+            false,
+        )?;
+    }
+    if let Some(ref h) = stmt.having {
+        validate_expr(
+            h,
+            Some(&scope),
+            Some(&aliases),
+            ctx,
+            params,
+            "having clause",
+            true,
+        )?;
+    }
+    for ob in &stmt.order_by {
+        validate_expr(
+            &ob.expr,
+            Some(&scope),
+            Some(&aliases),
+            ctx,
+            params,
+            "order clause",
+            true,
+        )?;
+    }
+
+    let needed = collect_all_needed_cols(stmt, expanded, &scope);
+    let base = plan_base_table(
+        &scope.tables[0],
+        stmt.where_clause.as_ref(),
+        &scope,
+        &needed[0],
+        ctx,
+        params,
+    )?;
+
+    let mut joins = Vec::with_capacity(stmt.joins.len());
+    for (j_idx, join) in stmt.joins.iter().enumerate() {
+        let t_idx = j_idx + 1;
+        joins.push(plan_join_step(
+            j_idx,
+            t_idx,
+            &join.on,
+            &scope,
+            &needed[t_idx],
+            ctx,
+            params,
+        )?);
+    }
+
+    let has_agg_in_select = expanded.iter().any(|it| match it.kind {
+        ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
+        ExpandedSelectKind::ColumnGlobal(_) => false,
+    });
+    let has_agg_in_having = stmt.having.as_ref().is_some_and(expr_has_aggregate);
+    let has_agg_in_order = stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
+    let has_group_or_agg =
+        !stmt.group_by.is_empty() || has_agg_in_select || has_agg_in_having || has_agg_in_order;
+
+    Ok(QueryPlan {
+        scope,
+        base,
+        joins,
+        has_group_or_agg,
+        has_order_by: !stmt.order_by.is_empty(),
+        has_distinct: stmt.distinct,
+    })
+}
+
+// ============================================================================
+// Query Execution & EXPLAIN Output
+// ============================================================================
+
+pub fn execute_select(
+    store: &mut QueryStore<'_>,
+    stmt: &SelectStmt<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    if stmt.from.is_none() {
+        let expanded = expand_select_projection(stmt, None, ctx, params)?;
+        let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
+        let mut row = Vec::with_capacity(expanded.len());
+        for item in &expanded {
+            let val = match item.kind {
+                ExpandedSelectKind::Expr(e) => eval_projected_inner(
+                    e,
+                    None,
+                    EvalSource::None,
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                )?,
+                ExpandedSelectKind::ColumnGlobal(_) => unreachable!(),
+            };
+            row.push(val);
+        }
+        let mut rows = vec![row];
+        if let Some(lim) = stmt.limit {
+            rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
+        }
+        return Ok(QueryOutput::Rows { columns, rows });
+    }
+
+    let scope_preview = build_query_scope(store, stmt)?;
+    let expanded = expand_select_projection(stmt, Some(&scope_preview), ctx, params)?;
+    let plan = build_plan(store, stmt, &expanded, ctx, params)?;
+    let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
+    let aliases = AliasMap { items: &expanded };
+
+    // 0. Fast zero-allocation covering COUNT(*) path for single-table indexed queries.
+    let base_bt = &plan.scope.tables[0];
+    if stmt.joins.is_empty()
+        && stmt.group_by.is_empty()
+        && stmt.having.is_none()
+        && !stmt.distinct
+        && expanded.len() == 1
+        && matches!(
+            expanded[0].kind,
+            ExpandedSelectKind::Expr(Expr {
+                kind: ExprKind::Aggregate {
+                    func: AggFunc::Count,
+                    arg: None,
+                },
+                ..
+            })
+        )
+        && let Some(cnt) = try_fast_covering_count(
+            store,
+            base_bt,
+            &plan.base.method,
+            stmt.where_clause.as_ref(),
+            &plan.scope,
+            ctx,
+            params,
+        )?
+    {
+        let mut rows = vec![vec![Value::BigInt(cnt as i64)]];
+        if let Some(lim) = stmt.limit {
+            rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
+        }
+        return Ok(QueryOutput::Rows { columns, rows });
+    }
+
+    // Check if single-table index-ordered LIMIT pushdown is exact (no residual WHERE,
+    // no GROUP BY/HAVING/DISTINCT, and ORDER BY is empty or matches index leading column ASC).
+    let single_table_exact_order_and_where = stmt.joins.is_empty()
+        && !plan.has_group_or_agg
+        && !stmt.distinct
+        && stmt.having.is_none()
+        && base_scan_satisfies_where_and_order(
+            base_bt,
+            &plan.base.method,
+            stmt.where_clause.as_ref(),
+            &stmt.order_by,
+            &plan.scope,
+            ctx,
+            params,
+        )?;
+    let base_pushdown_limit = if single_table_exact_order_and_where {
+        stmt.limit.map(|l| l.offset.saturating_add(l.count))
+    } else {
+        None
+    };
+
+    // 1. Scan base table using chosen access method!
+    let mut combined_rows: Vec<Vec<Value>> =
+        execute_base_access(store, base_bt, &plan.base.method, base_pushdown_limit)?;
+
+    // Split top-level AND conjuncts of WHERE so base-table-only predicates push down
+    // BEFORE joins (valid for both INNER JOIN and LEFT JOIN!).
+    let mut base_only_terms: Vec<&Expr<'_>> = Vec::new();
+    let mut post_join_terms: Vec<&Expr<'_>> = Vec::new();
+    if let Some(ref w) = stmt.where_clause {
+        if stmt.joins.is_empty() {
+            if !single_table_exact_order_and_where {
+                base_only_terms.push(w);
+            }
+        } else {
+            let mut terms = Vec::new();
+            flatten_and_terms(w, &mut terms);
+            for term in terms {
+                let mut trefs = HashSet::new();
+                let mut cols = Vec::new();
+                if collect_expr_table_refs(term, &plan.scope, &mut trefs, &mut cols).is_ok()
+                    && trefs.iter().all(|&t| t == 0)
+                {
+                    base_only_terms.push(term);
+                } else {
+                    post_join_terms.push(term);
+                }
+            }
+        }
+    }
+
+    if !base_only_terms.is_empty() {
+        let mut filtered = Vec::with_capacity(combined_rows.len());
+        for row in combined_rows {
+            let mut keep = true;
+            for term in &base_only_terms {
+                if !eval_bool_inner(
+                    term,
+                    Some(&plan.scope),
+                    EvalSource::Row(&row),
+                    None,
+                    ctx,
+                    params,
+                    "where clause",
+                )?
+                .is_true()
+                {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                filtered.push(row);
+            }
+        }
+        combined_rows = filtered;
+    }
+
+    // Check if a 1-to-0/1 PK-ordered join can early-stop once LIMIT rows are produced!
+    let join_early_limit: Option<usize> = if stmt.joins.len() == 1
+        && post_join_terms.is_empty()
+        && !plan.has_group_or_agg
+        && !stmt.distinct
+        && stmt.having.is_none()
+        && matches!(plan.joins[0].method, JoinAccessMethod::PrimaryEqRef { .. })
+        && base_scan_is_pk_asc(base_bt, &plan.base.method)
+        && order_by_matches_base_col(&stmt.order_by, base_bt.schema.pk_index, &plan.scope)
+    {
+        stmt.limit.map(|l| l.offset.saturating_add(l.count))
+    } else {
+        None
+    };
+
+    // 2. Execute each JOIN left-to-right (using indexed probes or nested-loop scan).
+    for (step, join_clause) in plan.joins.iter().zip(stmt.joins.iter()) {
+        let target_idx = step.join_idx + 1;
+        let inner_bt = &plan.scope.tables[target_idx];
+        let inner_width = inner_bt.schema.columns.len();
+
+        // For nested-loop full scan, read the inner table ONCE and reuse across all outer rows!
+        let cached_inner: Option<Vec<Vec<Value>>> =
+            if matches!(step.method, JoinAccessMethod::NestedLoopScan) {
+                Some(store.full_scan(&inner_bt.table_name)?)
+            } else {
+                None
+            };
+
+        let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(
+            join_early_limit.map_or(combined_rows.len(), |l| l.min(combined_rows.len())),
+        );
+        for outer in &combined_rows {
+            if let Some(lim) = join_early_limit
+                && next_rows.len() >= lim
+            {
+                break;
+            }
+            let candidates: Cow<'_, [Vec<Value>]> = match &step.method {
+                JoinAccessMethod::NestedLoopScan => {
+                    Cow::Borrowed(cached_inner.as_deref().unwrap_or(&[]))
+                }
+                JoinAccessMethod::PrimaryEqRef {
+                    outer_expr,
+                    covering,
+                    ..
+                } => {
+                    let pk_col = inner_bt.schema.pk_index.expect("PrimaryEqRef has PK");
+                    let pk_type = inner_bt.schema.columns[pk_col].col_type;
+                    let ev = eval_expr_inner(
+                        outer_expr,
+                        Some(&plan.scope),
+                        EvalSource::Row(outer),
+                        None,
+                        ctx,
+                        params,
+                        "on clause",
+                    )?;
+                    let hits = match classify_bound_const(pk_type, &ev, outer_expr.span)? {
+                        BoundConst::Exact(v) => {
+                            if let Ok(raw_pk) = encode_raw_pk_val(pk_type, &v) {
+                                if *covering {
+                                    store.pk_range(
+                                        &inner_bt.table_name,
+                                        Some(&raw_pk),
+                                        true,
+                                        Some(&raw_pk),
+                                        true,
+                                        true,
+                                    )?
+                                } else {
+                                    store
+                                        .pk_get(&inner_bt.table_name, &raw_pk)?
+                                        .into_iter()
+                                        .collect()
+                                }
+                            } else {
+                                Vec::new()
+                            }
+                        }
+                        _ => Vec::new(),
+                    };
+                    Cow::Owned(hits)
+                }
+                JoinAccessMethod::SecondaryRef {
+                    idx_pos,
+                    key_sources,
+                    covering,
+                    ..
+                } => {
+                    let idx_def = &inner_bt.schema.indexes[*idx_pos];
+                    let mut prefix = Vec::new();
+                    let mut valid = true;
+                    for (k_i, src) in key_sources.iter().enumerate() {
+                        let col_idx = idx_def.columns[k_i];
+                        let col_type = inner_bt.schema.columns[col_idx].col_type;
+                        let val_opt = match src {
+                            JoinKeySource::ConstVal(v) => Some(v.clone()),
+                            JoinKeySource::OuterExpr(oe) => {
+                                let ev = eval_expr_inner(
+                                    oe,
+                                    Some(&plan.scope),
+                                    EvalSource::Row(outer),
+                                    None,
+                                    ctx,
+                                    params,
+                                    "on clause",
+                                )?;
+                                match classify_bound_const(col_type, &ev, oe.span)? {
+                                    BoundConst::Exact(v) => Some(v),
+                                    _ => None,
+                                }
+                            }
+                        };
+                        match val_opt {
+                            Some(v) if encode_index_col(&mut prefix, col_type, &v).is_ok() => {}
+                            _ => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    let hits = if valid {
+                        let end = next_prefix_key(&prefix);
+                        store.sec_range(
+                            &inner_bt.table_name,
+                            *idx_pos,
+                            Some(&prefix),
+                            true,
+                            end.as_deref(),
+                            false,
+                            *covering,
+                        )?
+                    } else {
+                        Vec::new()
+                    };
+                    Cow::Owned(hits)
+                }
+            };
+
+            let mut matched_any = false;
+            for cand in candidates.iter() {
+                let mut joined = Vec::with_capacity(outer.len() + inner_width);
+                joined.extend_from_slice(outer);
+                joined.extend_from_slice(cand);
+                if eval_bool_inner(
+                    &join_clause.on,
+                    Some(&plan.scope),
+                    EvalSource::Row(&joined),
+                    None,
+                    ctx,
+                    params,
+                    "on clause",
+                )?
+                .is_true()
+                {
+                    matched_any = true;
+                    next_rows.push(joined);
+                }
+            }
+            if !matched_any && join_clause.join_type == JoinType::Left {
+                let mut padded = Vec::with_capacity(outer.len() + inner_width);
+                padded.extend_from_slice(outer);
+                padded.resize(outer.len() + inner_width, Value::Null);
+                next_rows.push(padded);
+            }
+        }
+        combined_rows = next_rows;
+    }
+
+    // Apply remaining post-join WHERE conjuncts when joins were present.
+    if !post_join_terms.is_empty() {
+        let mut filtered = Vec::with_capacity(combined_rows.len());
+        for row in combined_rows {
+            let mut keep = true;
+            for term in &post_join_terms {
+                if !eval_bool_inner(
+                    term,
+                    Some(&plan.scope),
+                    EvalSource::Row(&row),
+                    None,
+                    ctx,
+                    params,
+                    "where clause",
+                )?
+                .is_true()
+                {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                filtered.push(row);
+            }
+        }
+        combined_rows = filtered;
+    }
+
+    // 3. Grouping / Aggregation / HAVING / Projection / ORDER BY!
+    let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+
+    if plan.has_group_or_agg {
+        let groups: Vec<Vec<Vec<Value>>> = if stmt.group_by.is_empty() {
+            // Ungrouped aggregate ALWAYS yields exactly 1 group (even on 0 input rows!).
+            vec![combined_rows]
+        } else {
+            let mut map: BTreeMap<Vec<GroupKey>, Vec<Vec<Value>>> = BTreeMap::new();
+            for row in combined_rows {
+                let mut gkey = Vec::with_capacity(stmt.group_by.len());
+                for gexpr in &stmt.group_by {
+                    let gv = eval_projected_inner(
+                        gexpr,
+                        Some(&plan.scope),
+                        EvalSource::Row(&row),
+                        Some(&aliases),
+                        ctx,
+                        params,
+                        "group statement",
+                    )?;
+                    gkey.push(GroupKey(gv));
+                }
+                map.entry(gkey).or_default().push(row);
+            }
+            map.into_values().collect()
+        };
+
+        for group_rows in &groups {
+            let src = EvalSource::Group(group_rows);
+            if let Some(ref h) = stmt.having
+                && !eval_bool_inner(
+                    h,
+                    Some(&plan.scope),
+                    src,
+                    Some(&aliases),
+                    ctx,
+                    params,
+                    "having clause",
+                )?
+                .is_true()
+            {
+                continue;
+            }
+
+            let proj = eval_expanded_row(&expanded, &plan.scope, src, ctx, params)?;
+            let sort_keys = eval_order_keys(stmt, &plan.scope, src, &aliases, ctx, params)?;
+            rows_with_keys.push((proj, sort_keys));
+        }
+    } else {
+        for row in &combined_rows {
+            let src = EvalSource::Row(row);
+            if let Some(ref h) = stmt.having
+                && !eval_bool_inner(
+                    h,
+                    Some(&plan.scope),
+                    src,
+                    Some(&aliases),
+                    ctx,
+                    params,
+                    "having clause",
+                )?
+                .is_true()
+            {
+                continue;
+            }
+            let proj = eval_expanded_row(&expanded, &plan.scope, src, ctx, params)?;
+            let sort_keys = eval_order_keys(stmt, &plan.scope, src, &aliases, ctx, params)?;
+            rows_with_keys.push((proj, sort_keys));
+        }
+    }
+
+    // 4. ORDER BY (MySQL NULL ordering: NULL sorts FIRST in ASC, LAST in DESC!).
+    // Skip re-sorting when base scan or PK-ordered join already emitted rows in exact order.
+    let already_ordered = base_pushdown_limit.is_some() || join_early_limit.is_some();
+    if !already_ordered && !stmt.order_by.is_empty() && rows_with_keys.len() > 1 {
+        let dirs: Vec<SortDirection> = stmt.order_by.iter().map(|o| o.direction).collect();
+        rows_with_keys.sort_by(|a, b| {
+            for ((va, vb), &dir) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
+                let ord = sql_cmp_values(va, vb);
+                let directed = match dir {
+                    SortDirection::Asc => ord,
+                    SortDirection::Desc => ord.reverse(),
+                };
+                if directed != Ordering::Equal {
+                    return directed;
+                }
+            }
+            Ordering::Equal
+        });
+    }
+
+    let mut rows: Vec<Vec<Value>> = rows_with_keys.into_iter().map(|(r, _)| r).collect();
+
+    // 5. DISTINCT (preserving sorted order).
+    if stmt.distinct {
+        let mut seen: BTreeMap<Vec<GroupKey>, ()> = BTreeMap::new();
+        let mut unique_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+            if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
+                e.insert(());
+                unique_rows.push(row);
+            }
+        }
+        rows = unique_rows;
+    }
+
+    // 6. LIMIT / OFFSET.
+    if let Some(lim) = stmt.limit {
+        rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
+    }
+
+    Ok(QueryOutput::Rows { columns, rows })
+}
+
+fn eval_expanded_row(
+    expanded: &[ExpandedSelectItem<'_>],
+    scope: &QueryScope,
+    src: EvalSource<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Vec<Value>, SqlError> {
+    let mut out = Vec::with_capacity(expanded.len());
+    for item in expanded {
+        let val = match item.kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => match src {
+                EvalSource::Row(r) => r[g_idx].clone(),
+                EvalSource::Group(rows) => rows.first().map_or(Value::Null, |r| r[g_idx].clone()),
+                EvalSource::None => Value::Null,
+            },
+            ExpandedSelectKind::Expr(e) => {
+                eval_projected_inner(e, Some(scope), src, None, ctx, params, "field list")?
+            }
+        };
+        out.push(val);
+    }
+    Ok(out)
+}
+
+fn eval_order_keys(
+    stmt: &SelectStmt<'_>,
+    scope: &QueryScope,
+    src: EvalSource<'_>,
+    aliases: &AliasMap<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Vec<Value>, SqlError> {
+    if stmt.order_by.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys = Vec::with_capacity(stmt.order_by.len());
+    for ob in &stmt.order_by {
+        keys.push(eval_projected_inner(
+            &ob.expr,
+            Some(scope),
+            src,
+            Some(aliases),
+            ctx,
+            params,
+            "order clause",
+        )?);
+    }
+    Ok(keys)
+}
+
+fn where_fully_covered_by_single_col(
+    where_expr: Option<&Expr<'_>>,
+    scope: &QueryScope,
+    target_col: usize,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<bool, SqlError> {
+    let Some(w) = where_expr else {
+        return Ok(true);
+    };
+    let schema = &scope.tables[0].schema;
+    let col_type = schema.columns[target_col].col_type;
+    let mut terms = Vec::new();
+    flatten_and_terms(w, &mut terms);
+    for term in terms {
+        match &term.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+                left,
+                right,
+            } => {
+                let pair = if let ExprKind::Column { table, column } = &left.kind
+                    && !expr_has_any_column(right)
+                    && let Ok((0, local_idx, _)) =
+                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && local_idx == target_col
+                {
+                    Some(right.as_ref())
+                } else if let ExprKind::Column { table, column } = &right.kind
+                    && !expr_has_any_column(left)
+                    && let Ok((0, local_idx, _)) =
+                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && local_idx == target_col
+                {
+                    Some(left.as_ref())
+                } else {
+                    None
+                };
+                let Some(val_expr) = pair else {
+                    return Ok(false);
+                };
+                let ev = eval_expr_inner(
+                    val_expr,
+                    None,
+                    EvalSource::None,
+                    None,
+                    ctx,
+                    params,
+                    "where clause",
+                )?;
+                if !matches!(
+                    classify_bound_const(col_type, &ev, val_expr.span)?,
+                    BoundConst::Exact(_)
+                ) {
+                    return Ok(false);
+                }
+            }
+            ExprKind::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                let ExprKind::Column { table, column } = &expr.kind else {
+                    return Ok(false);
+                };
+                if expr_has_any_column(low) || expr_has_any_column(high) {
+                    return Ok(false);
+                }
+                let Ok((0, local_idx, _)) =
+                    scope.resolve_column(table.as_ref(), column, "where clause")
+                else {
+                    return Ok(false);
+                };
+                if local_idx != target_col {
+                    return Ok(false);
+                }
+                let lo_ev = eval_expr_inner(
+                    low,
+                    None,
+                    EvalSource::None,
+                    None,
+                    ctx,
+                    params,
+                    "where clause",
+                )?;
+                let hi_ev = eval_expr_inner(
+                    high,
+                    None,
+                    EvalSource::None,
+                    None,
+                    ctx,
+                    params,
+                    "where clause",
+                )?;
+                if !matches!(
+                    classify_bound_const(col_type, &lo_ev, low.span)?,
+                    BoundConst::Exact(_)
+                ) || !matches!(
+                    classify_bound_const(col_type, &hi_ev, high.span)?,
+                    BoundConst::Exact(_)
+                ) {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn order_by_matches_base_col(
+    order_by: &[crate::ast::OrderByItem<'_>],
+    target_col: Option<usize>,
+    scope: &QueryScope,
+) -> bool {
+    if order_by.is_empty() {
+        return true;
+    }
+    if order_by.len() != 1 || order_by[0].direction != SortDirection::Asc {
+        return false;
+    }
+    let Some(expected_col) = target_col else {
+        return false;
+    };
+    let ExprKind::Column { table, column } = &order_by[0].expr.kind else {
+        return false;
+    };
+    matches!(
+        scope.resolve_column(table.as_ref(), column, "order clause"),
+        Ok((0, local_idx, _)) if local_idx == expected_col
+    )
+}
+
+fn base_scan_is_pk_asc(bt: &BoundTable, method: &AccessMethod) -> bool {
+    bt.schema.pk_index.is_some()
+        && matches!(
+            method,
+            AccessMethod::FullScan
+                | AccessMethod::PrimaryConst { .. }
+                | AccessMethod::PrimaryRange { .. }
+                | AccessMethod::CoveringPkScan
+        )
+}
+
+fn base_scan_satisfies_where_and_order(
+    bt: &BoundTable,
+    method: &AccessMethod,
+    where_expr: Option<&Expr<'_>>,
+    order_by: &[crate::ast::OrderByItem<'_>],
+    scope: &QueryScope,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<bool, SqlError> {
+    match method {
+        AccessMethod::SecondaryRange {
+            idx_pos, ranges, ..
+        } if ranges.len() == 1 => {
+            let lead_col = bt.schema.indexes[*idx_pos].columns[0];
+            Ok(order_by_matches_base_col(order_by, Some(lead_col), scope)
+                && where_fully_covered_by_single_col(where_expr, scope, lead_col, ctx, params)?)
+        }
+        AccessMethod::SecondaryRef {
+            idx_pos,
+            matched_cols: 1,
+            ..
+        } => {
+            let lead_col = bt.schema.indexes[*idx_pos].columns[0];
+            Ok(order_by_matches_base_col(order_by, Some(lead_col), scope)
+                && where_fully_covered_by_single_col(where_expr, scope, lead_col, ctx, params)?)
+        }
+        AccessMethod::PrimaryRange { ranges, .. } if ranges.len() == 1 => {
+            let Some(pk_col) = bt.schema.pk_index else {
+                return Ok(false);
+            };
+            Ok(order_by_matches_base_col(order_by, Some(pk_col), scope)
+                && where_fully_covered_by_single_col(where_expr, scope, pk_col, ctx, params)?)
+        }
+        AccessMethod::FullScan | AccessMethod::CoveringPkScan if where_expr.is_none() => {
+            Ok(bt.schema.pk_index.is_some()
+                && order_by_matches_base_col(order_by, bt.schema.pk_index, scope))
+        }
+        _ => Ok(false),
+    }
+}
+
+fn try_fast_covering_count(
+    store: &mut QueryStore<'_>,
+    bt: &BoundTable,
+    method: &AccessMethod,
+    where_expr: Option<&Expr<'_>>,
+    scope: &QueryScope,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Option<u64>, SqlError> {
+    match method {
+        AccessMethod::Impossible => Ok(Some(0)),
+        AccessMethod::SecondaryRef {
+            idx_pos,
+            matched_cols: 1,
+            prefix,
+            ..
+        } => {
+            let lead_col = bt.schema.indexes[*idx_pos].columns[0];
+            if !where_fully_covered_by_single_col(where_expr, scope, lead_col, ctx, params)? {
+                return Ok(None);
+            }
+            let end = next_prefix_key(prefix);
+            let cnt = store.sec_count(
+                &bt.table_name,
+                *idx_pos,
+                Some(prefix),
+                true,
+                end.as_deref(),
+                false,
+            )?;
+            Ok(Some(cnt))
+        }
+        AccessMethod::SecondaryRange {
+            idx_pos, ranges, ..
+        } if ranges.len() == 1 => {
+            let lead_col = bt.schema.indexes[*idx_pos].columns[0];
+            if !where_fully_covered_by_single_col(where_expr, scope, lead_col, ctx, params)? {
+                return Ok(None);
+            }
+            let r = &ranges[0];
+            let cnt = store.sec_count(
+                &bt.table_name,
+                *idx_pos,
+                r.start.as_deref(),
+                r.start_inc,
+                r.end.as_deref(),
+                r.end_inc,
+            )?;
+            Ok(Some(cnt))
+        }
+        AccessMethod::CoveringIndexScan { idx_pos } if where_expr.is_none() => {
+            let cnt = store.sec_count(&bt.table_name, *idx_pos, None, true, None, true)?;
+            Ok(Some(cnt))
+        }
+        AccessMethod::CoveringPkScan if where_expr.is_none() => {
+            let cnt = store.pk_count(&bt.table_name, None, true, None, true)?;
+            Ok(Some(cnt))
+        }
+        AccessMethod::PrimaryRange { ranges, .. } if ranges.len() == 1 => {
+            let Some(pk_col) = bt.schema.pk_index else {
+                return Ok(None);
+            };
+            if !where_fully_covered_by_single_col(where_expr, scope, pk_col, ctx, params)? {
+                return Ok(None);
+            }
+            let r = &ranges[0];
+            let cnt = store.pk_count(
+                &bt.table_name,
+                r.start.as_deref(),
+                r.start_inc,
+                r.end.as_deref(),
+                r.end_inc,
+            )?;
+            Ok(Some(cnt))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn execute_base_access(
+    store: &mut QueryStore<'_>,
+    bt: &BoundTable,
+    method: &AccessMethod,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    match method {
+        AccessMethod::Impossible => Ok(Vec::new()),
+        AccessMethod::PrimaryConst { raw_pk, covering } => {
+            if *covering {
+                store.pk_range_limit(
+                    &bt.table_name,
+                    Some(raw_pk),
+                    true,
+                    Some(raw_pk),
+                    true,
+                    true,
+                    limit,
+                )
+            } else {
+                Ok(store.pk_get(&bt.table_name, raw_pk)?.into_iter().collect())
+            }
+        }
+        AccessMethod::UniqueIndexConst {
+            idx_pos,
+            prefix,
+            covering,
+            ..
+        }
+        | AccessMethod::SecondaryRef {
+            idx_pos,
+            prefix,
+            covering,
+            ..
+        } => {
+            let end = next_prefix_key(prefix);
+            store.sec_range_limit(
+                &bt.table_name,
+                *idx_pos,
+                Some(prefix),
+                true,
+                end.as_deref(),
+                false,
+                *covering,
+                limit,
+            )
+        }
+        AccessMethod::PrimaryRange { ranges, covering } => {
+            let mut out = Vec::new();
+            for r in ranges {
+                let rem = limit.map(|l| l.saturating_sub(out.len()));
+                if rem == Some(0) {
+                    break;
+                }
+                let mut part = store.pk_range_limit(
+                    &bt.table_name,
+                    r.start.as_deref(),
+                    r.start_inc,
+                    r.end.as_deref(),
+                    r.end_inc,
+                    *covering,
+                    rem,
+                )?;
+                out.append(&mut part);
+            }
+            Ok(out)
+        }
+        AccessMethod::SecondaryRange {
+            idx_pos,
+            ranges,
+            covering,
+            ..
+        } => {
+            let mut out = Vec::new();
+            for r in ranges {
+                let rem = limit.map(|l| l.saturating_sub(out.len()));
+                if rem == Some(0) {
+                    break;
+                }
+                let mut part = store.sec_range_limit(
+                    &bt.table_name,
+                    *idx_pos,
+                    r.start.as_deref(),
+                    r.start_inc,
+                    r.end.as_deref(),
+                    r.end_inc,
+                    *covering,
+                    rem,
+                )?;
+                out.append(&mut part);
+            }
+            Ok(out)
+        }
+        AccessMethod::CoveringIndexScan { idx_pos } => store.sec_range_limit(
+            &bt.table_name,
+            *idx_pos,
+            None,
+            true,
+            None,
+            true,
+            true,
+            limit,
+        ),
+        AccessMethod::CoveringPkScan => {
+            store.pk_range_limit(&bt.table_name, None, true, None, true, true, limit)
+        }
+        AccessMethod::FullScan => {
+            if let Some(lim) = limit {
+                store.pk_range_limit(&bt.table_name, None, true, None, true, false, Some(lim))
+            } else {
+                store.full_scan(&bt.table_name)
+            }
+        }
+    }
+}
+
+fn col_type_key_len(col: &ColumnDef) -> usize {
+    let base = match col.col_type {
+        ColumnType::Int => 4,
+        ColumnType::BigInt | ColumnType::Double => 8,
+        ColumnType::Varchar(n) => (n as usize) * 4 + 2,
+    };
+    base + usize::from(!col.not_null)
+}
+
+fn index_prefix_key_len(schema: &TableSchema, idx: &IndexDef, matched_cols: usize) -> usize {
+    idx.columns
+        .iter()
+        .take(matched_cols)
+        .map(|&c| col_type_key_len(&schema.columns[c]))
+        .sum()
+}
+
+/// Executes `EXPLAIN <SELECT ...>` returning standard 10-column MySQL EXPLAIN metadata.
+pub fn execute_explain(
+    store: &mut QueryStore<'_>,
+    stmt: &SelectStmt<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let columns = vec![
+        ColumnMeta::new("id", "", ColumnType::BigInt, true, false),
+        ColumnMeta::new("select_type", "", ColumnType::Varchar(32), true, false),
+        ColumnMeta::new("table", "", ColumnType::Varchar(64), false, false),
+        ColumnMeta::new("type", "", ColumnType::Varchar(16), false, false),
+        ColumnMeta::new("possible_keys", "", ColumnType::Varchar(256), false, false),
+        ColumnMeta::new("key", "", ColumnType::Varchar(64), false, false),
+        ColumnMeta::new("key_len", "", ColumnType::Varchar(32), false, false),
+        ColumnMeta::new("ref", "", ColumnType::Varchar(128), false, false),
+        ColumnMeta::new("rows", "", ColumnType::BigInt, false, false),
+        ColumnMeta::new("Extra", "", ColumnType::Varchar(256), false, false),
+    ];
+
+    if stmt.from.is_none() {
+        let _ = expand_select_projection(stmt, None, ctx, params)?;
+        return Ok(QueryOutput::Rows {
+            columns,
+            rows: vec![vec![
+                Value::BigInt(1),
+                Value::Text("SIMPLE".to_owned()),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Text("No tables used".to_owned()),
+            ]],
+        });
+    }
+
+    let scope_preview = build_query_scope(store, stmt)?;
+    let expanded = expand_select_projection(stmt, Some(&scope_preview), ctx, params)?;
+    let plan = build_plan(store, stmt, &expanded, ctx, params)?;
+
+    let mut out_rows = Vec::with_capacity(plan.scope.tables.len());
+
+    // Base table EXPLAIN row.
+    let base_bt = &plan.scope.tables[0];
+    let total_base = store.table_row_count(&base_bt.table_name)?;
+    let poss = if plan.base.possible_keys.is_empty() {
+        Value::Null
+    } else {
+        Value::Text(plan.base.possible_keys.join(","))
+    };
+
+    let (access_type, key, key_len, ref_col, est_rows, mut extras): (
+        &str,
+        Value,
+        Value,
+        Value,
+        Value,
+        Vec<&str>,
+    ) = match &plan.base.method {
+        AccessMethod::Impossible => (
+            "const",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::BigInt(0),
+            vec!["Impossible WHERE"],
+        ),
+        AccessMethod::PrimaryConst { covering, .. } => {
+            let pk_col = base_bt.schema.pk_index.expect("PK");
+            let klen = col_type_key_len(&base_bt.schema.columns[pk_col]);
+            let mut ex = Vec::new();
+            if *covering {
+                ex.push("Using index");
+            }
+            (
+                "const",
+                Value::Text("PRIMARY".to_owned()),
+                Value::Text(klen.to_string()),
+                Value::Text("const".to_owned()),
+                Value::BigInt(1),
+                ex,
+            )
+        }
+        AccessMethod::UniqueIndexConst {
+            idx_pos,
+            matched_cols,
+            covering,
+            ..
+        } => {
+            let idx = &base_bt.schema.indexes[*idx_pos];
+            let klen = index_prefix_key_len(&base_bt.schema, idx, *matched_cols);
+            let refs = vec!["const"; *matched_cols].join(",");
+            let mut ex = Vec::new();
+            if *covering {
+                ex.push("Using index");
+            }
+            (
+                "const",
+                Value::Text(idx.name.clone()),
+                Value::Text(klen.to_string()),
+                Value::Text(refs),
+                Value::BigInt(1),
+                ex,
+            )
+        }
+        AccessMethod::SecondaryRef {
+            idx_pos,
+            matched_cols,
+            covering,
+            ..
+        } => {
+            let idx = &base_bt.schema.indexes[*idx_pos];
+            let klen = index_prefix_key_len(&base_bt.schema, idx, *matched_cols);
+            let refs = vec!["const"; *matched_cols].join(",");
+            let mut ex = Vec::new();
+            if plan.base.has_where && !*covering {
+                ex.push("Using where");
+            }
+            if *covering {
+                ex.push("Using index");
+            }
+            (
+                "ref",
+                Value::Text(idx.name.clone()),
+                Value::Text(klen.to_string()),
+                Value::Text(refs),
+                Value::BigInt((total_base / 10).max(1) as i64),
+                ex,
+            )
+        }
+        AccessMethod::PrimaryRange { covering, .. } => {
+            let pk_col = base_bt.schema.pk_index.expect("PK");
+            let klen = col_type_key_len(&base_bt.schema.columns[pk_col]);
+            let mut ex = vec!["Using where"];
+            if *covering {
+                ex.push("Using index");
+            }
+            (
+                "range",
+                Value::Text("PRIMARY".to_owned()),
+                Value::Text(klen.to_string()),
+                Value::Null,
+                Value::BigInt((total_base / 4).max(1) as i64),
+                ex,
+            )
+        }
+        AccessMethod::SecondaryRange {
+            idx_pos,
+            matched_cols,
+            covering,
+            ..
+        } => {
+            let idx = &base_bt.schema.indexes[*idx_pos];
+            let klen = index_prefix_key_len(&base_bt.schema, idx, *matched_cols);
+            let mut ex = vec!["Using where"];
+            if *covering {
+                ex.push("Using index");
+            }
+            (
+                "range",
+                Value::Text(idx.name.clone()),
+                Value::Text(klen.to_string()),
+                Value::Null,
+                Value::BigInt((total_base / 4).max(1) as i64),
+                ex,
+            )
+        }
+        AccessMethod::CoveringIndexScan { idx_pos } => {
+            let idx = &base_bt.schema.indexes[*idx_pos];
+            let klen = index_prefix_key_len(&base_bt.schema, idx, idx.columns.len());
+            let mut ex = Vec::new();
+            if plan.base.has_where {
+                ex.push("Using where");
+            }
+            ex.push("Using index");
+            (
+                "index",
+                Value::Text(idx.name.clone()),
+                Value::Text(klen.to_string()),
+                Value::Null,
+                Value::BigInt(total_base as i64),
+                ex,
+            )
+        }
+        AccessMethod::CoveringPkScan => {
+            let pk_col = base_bt.schema.pk_index.expect("PK");
+            let klen = col_type_key_len(&base_bt.schema.columns[pk_col]);
+            let mut ex = Vec::new();
+            if plan.base.has_where {
+                ex.push("Using where");
+            }
+            ex.push("Using index");
+            (
+                "index",
+                Value::Text("PRIMARY".to_owned()),
+                Value::Text(klen.to_string()),
+                Value::Null,
+                Value::BigInt(total_base as i64),
+                ex,
+            )
+        }
+        AccessMethod::FullScan => {
+            let mut ex = Vec::new();
+            if plan.base.has_where {
+                ex.push("Using where");
+            }
+            (
+                "ALL",
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::BigInt(total_base as i64),
+                ex,
+            )
+        }
+    };
+
+    if plan.has_group_or_agg || plan.has_distinct {
+        extras.push("Using temporary");
+    }
+    if plan.has_order_by {
+        extras.push("Using filesort");
+    }
+
+    out_rows.push(vec![
+        Value::BigInt(1),
+        Value::Text("SIMPLE".to_owned()),
+        Value::Text(base_bt.alias.clone()),
+        Value::Text(access_type.to_owned()),
+        poss,
+        key,
+        key_len,
+        ref_col,
+        est_rows,
+        if extras.is_empty() {
+            Value::Null
+        } else {
+            Value::Text(extras.join("; "))
+        },
+    ]);
+
+    // Joined table EXPLAIN rows.
+    for step in &plan.joins {
+        let bt = &plan.scope.tables[step.join_idx + 1];
+        let total_inner = store.table_row_count(&bt.table_name)?;
+        let jposs = if step.possible_keys.is_empty() {
+            Value::Null
+        } else {
+            Value::Text(step.possible_keys.join(","))
+        };
+        let (jtype, jkey, jklen, jref, jrows, jextra) = match &step.method {
+            JoinAccessMethod::PrimaryEqRef {
+                ref_label,
+                covering,
+                ..
+            } => {
+                let pk_col = bt.schema.pk_index.expect("PK");
+                let klen = col_type_key_len(&bt.schema.columns[pk_col]);
+                (
+                    "eq_ref",
+                    Value::Text("PRIMARY".to_owned()),
+                    Value::Text(klen.to_string()),
+                    Value::Text(ref_label.clone()),
+                    Value::BigInt(1),
+                    if *covering {
+                        Value::Text("Using index".to_owned())
+                    } else {
+                        Value::Null
+                    },
+                )
+            }
+            JoinAccessMethod::SecondaryRef {
+                idx_pos,
+                key_sources,
+                is_eq_ref,
+                ref_labels,
+                covering,
+            } => {
+                let idx = &bt.schema.indexes[*idx_pos];
+                let klen = index_prefix_key_len(&bt.schema, idx, key_sources.len());
+                (
+                    if *is_eq_ref { "eq_ref" } else { "ref" },
+                    Value::Text(idx.name.clone()),
+                    Value::Text(klen.to_string()),
+                    Value::Text(ref_labels.join(",")),
+                    Value::BigInt(if *is_eq_ref {
+                        1
+                    } else {
+                        (total_inner / 10).max(1) as i64
+                    }),
+                    if *covering {
+                        Value::Text("Using index".to_owned())
+                    } else {
+                        Value::Null
+                    },
+                )
+            }
+            JoinAccessMethod::NestedLoopScan => (
+                "ALL",
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::BigInt(total_inner as i64),
+                Value::Text("Using where; Using join buffer".to_owned()),
+            ),
+        };
+
+        out_rows.push(vec![
+            Value::BigInt(1),
+            Value::Text("SIMPLE".to_owned()),
+            Value::Text(bt.alias.clone()),
+            Value::Text(jtype.to_owned()),
+            jposs,
+            jkey,
+            jklen,
+            jref,
+            jrows,
+            jextra,
+        ]);
+    }
+
+    Ok(QueryOutput::Rows {
+        columns,
+        rows: out_rows,
+    })
+}

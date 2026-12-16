@@ -784,6 +784,7 @@ pub fn encode_column_definition(col: &ColumnMeta, schema: &str) -> Vec<u8> {
     let (charset, column_length, mut flags): (u16, u32, u16) = match col.col_type {
         ColumnType::BigInt => (CHARSET_BINARY, 2, FIELD_FLAG_NUM),
         ColumnType::Int => (CHARSET_BINARY, 11, FIELD_FLAG_NUM),
+        ColumnType::Double => (CHARSET_BINARY, 22, FIELD_FLAG_NUM),
         ColumnType::Varchar(len) => (
             CHARSET_UTF8MB4_BIN,
             len.saturating_mul(4),
@@ -801,7 +802,11 @@ pub fn encode_column_definition(col: &ColumnMeta, schema: &str) -> Vec<u8> {
     buf.extend_from_slice(&column_length.to_le_bytes());
     buf.push(col.mysql_type);
     buf.extend_from_slice(&flags.to_le_bytes());
-    buf.push(0); // decimals
+    buf.push(if col.col_type == ColumnType::Double {
+        31
+    } else {
+        0
+    }); // decimals
     buf.extend_from_slice(&[0, 0]); // filler
     buf
 }
@@ -813,6 +818,7 @@ fn encode_text_row(row: &[Value]) -> Vec<u8> {
             Value::Null => buf.push(0xFB),
             Value::Int(v) => write_lenenc_str(&mut buf, v.to_string().as_bytes()),
             Value::BigInt(v) => write_lenenc_str(&mut buf, v.to_string().as_bytes()),
+            Value::Float(_) => write_lenenc_str(&mut buf, val.to_string().as_bytes()),
             Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
         }
     }

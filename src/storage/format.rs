@@ -44,6 +44,31 @@ const VALUE_TAG_NULL: u8 = 0;
 const VALUE_TAG_INT: u8 = 1;
 const VALUE_TAG_BIGINT: u8 = 2;
 const VALUE_TAG_TEXT: u8 = 3;
+const VALUE_TAG_FLOAT: u8 = 4;
+
+/// Bit layout for E05 generation-tagged 64-bit RowIDs: `(gen: u24 << 40) | slot: u40`.
+pub const ROWID_SLOT_BITS: u32 = 40;
+pub const ROWID_SLOT_MASK: u64 = (1u64 << ROWID_SLOT_BITS) - 1;
+pub const ROWID_GEN_MASK: u64 = 0x00FF_FFFF;
+
+/// Null-order prefix byte for composite secondary index keys (`NULL` sorts before all non-NULL).
+pub const INDEX_NULL_PREFIX: u8 = 0x00;
+pub const INDEX_NON_NULL_PREFIX: u8 = 0x01;
+
+/// Packs a `(generation: u24, slot: u40)` pair into an E05 generation-tagged 64-bit RowID.
+pub const fn pack_row_id(generation: u32, slot: u64) -> u64 {
+    (((generation as u64) & ROWID_GEN_MASK) << ROWID_SLOT_BITS) | (slot & ROWID_SLOT_MASK)
+}
+
+/// Extracts the 24-bit generation counter from an E05 RowID.
+pub const fn row_id_generation(row_id: u64) -> u32 {
+    ((row_id >> ROWID_SLOT_BITS) & ROWID_GEN_MASK) as u32
+}
+
+/// Extracts the 40-bit monotonic slot identifier from an E05 RowID.
+pub const fn row_id_slot(row_id: u64) -> u64 {
+    row_id & ROWID_SLOT_MASK
+}
 
 /// Structured fail-closed error type for the storage engine.
 #[derive(Debug)]
@@ -578,6 +603,349 @@ pub fn decode_u64_key(bytes: &[u8]) -> Result<u64, StorageError> {
     ]))
 }
 
+/// Encodes an `f64` into 8 bytes whose lexicographic order matches total numeric order.
+pub fn encode_f64_key(v: f64) -> [u8; 8] {
+    let norm = if v == 0.0 { 0.0 } else { v };
+    let bits = norm.to_bits();
+    let ordered = if (bits & 0x8000_0000_0000_0000) != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000_0000_0000
+    };
+    ordered.to_be_bytes()
+}
+
+/// Decodes an 8-byte order-preserving `f64` key.
+pub fn decode_f64_key(bytes: &[u8]) -> Result<f64, StorageError> {
+    if bytes.len() != 8 {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("invalid f64 key length {} (expected 8)", bytes.len()),
+        });
+    }
+    let ordered = u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let bits = if (ordered & 0x8000_0000_0000_0000) != 0 {
+        ordered ^ 0x8000_0000_0000_0000
+    } else {
+        !ordered
+    };
+    Ok(f64::from_bits(bits))
+}
+
+/// Appends an order-preserving escaped UTF-8 string terminated by `0x00 0x00`
+/// (literal `0x00` bytes are escaped as `0x00 0x01`).
+pub fn encode_escaped_str(out: &mut Vec<u8>, s: &str) {
+    for &b in s.as_bytes() {
+        if b == 0x00 {
+            out.push(0x00);
+            out.push(0x01);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(0x00);
+    out.push(0x00);
+}
+
+/// Decodes a `0x00 0x00`-terminated order-preserving escaped UTF-8 string starting at `*pos`.
+pub fn decode_escaped_str(bytes: &[u8], pos: &mut usize) -> Result<String, StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    let mut raw = Vec::new();
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        if b == 0x00 {
+            let next = *bytes
+                .get(*pos)
+                .ok_or_else(|| corrupt("truncated escape sequence in index string".to_owned()))?;
+            *pos += 1;
+            match next {
+                0x00 => {
+                    return String::from_utf8(raw)
+                        .map_err(|err| corrupt(format!("invalid UTF-8 in index key: {err}")));
+                }
+                0x01 => raw.push(0x00),
+                other => {
+                    return Err(corrupt(format!(
+                        "invalid escape byte 0x{other:02x} in index string"
+                    )));
+                }
+            }
+        } else {
+            raw.push(b);
+        }
+    }
+    Err(corrupt(
+        "unterminated escaped string in index key".to_owned(),
+    ))
+}
+
+/// Appends one null-prefixed, lexicographically order-preserving index column value.
+pub fn encode_index_col(
+    out: &mut Vec<u8>,
+    col_type: ColumnType,
+    val: &Value,
+) -> Result<(), StorageError> {
+    match val {
+        Value::Null => {
+            out.push(INDEX_NULL_PREFIX);
+            Ok(())
+        }
+        Value::Int(v) if col_type == ColumnType::Int => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_i32_key(*v));
+            Ok(())
+        }
+        Value::BigInt(v) if col_type == ColumnType::BigInt => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_i64_key(*v));
+            Ok(())
+        }
+        Value::Float(v) if col_type == ColumnType::Double => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_f64_key(*v));
+            Ok(())
+        }
+        Value::Text(s) if matches!(col_type, ColumnType::Varchar(_)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            encode_escaped_str(out, s);
+            Ok(())
+        }
+        other => Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!(
+                "index column value {other:?} does not match expected type {col_type:?}"
+            ),
+        }),
+    }
+}
+
+/// Decodes one null-prefixed index column value starting at `*pos`.
+pub fn decode_index_col(
+    bytes: &[u8],
+    pos: &mut usize,
+    col_type: ColumnType,
+) -> Result<Value, StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    let tag = *bytes
+        .get(*pos)
+        .ok_or_else(|| corrupt("truncated null prefix in index key".to_owned()))?;
+    *pos += 1;
+    match tag {
+        INDEX_NULL_PREFIX => Ok(Value::Null),
+        INDEX_NON_NULL_PREFIX => match col_type {
+            ColumnType::Int => {
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow decoding INT index col".to_owned()))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated INT in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::Int(decode_i32_key(slice)?))
+            }
+            ColumnType::BigInt => {
+                let end = pos.checked_add(8).ok_or_else(|| {
+                    corrupt("offset overflow decoding BIGINT index col".to_owned())
+                })?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated BIGINT in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::BigInt(decode_i64_key(slice)?))
+            }
+            ColumnType::Double => {
+                let end = pos.checked_add(8).ok_or_else(|| {
+                    corrupt("offset overflow decoding DOUBLE index col".to_owned())
+                })?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated DOUBLE in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::float(decode_f64_key(slice)?))
+            }
+            ColumnType::Varchar(_) => Ok(Value::Text(decode_escaped_str(bytes, pos)?)),
+        },
+        other => Err(corrupt(format!(
+            "invalid null-prefix tag 0x{other:02x} in index key"
+        ))),
+    }
+}
+
+/// Encodes a non-null primary key value into a self-delimiting suffix for Clustered secondary indexes.
+pub fn encode_pk_locator(
+    out: &mut Vec<u8>,
+    pk_type: ColumnType,
+    pk_val: &Value,
+) -> Result<(), StorageError> {
+    match (pk_type, pk_val) {
+        (ColumnType::Int, Value::Int(v)) => {
+            out.extend_from_slice(&encode_i32_key(*v));
+            Ok(())
+        }
+        (ColumnType::BigInt, Value::BigInt(v)) => {
+            out.extend_from_slice(&encode_i64_key(*v));
+            Ok(())
+        }
+        (ColumnType::Double, Value::Float(v)) => {
+            out.extend_from_slice(&encode_f64_key(*v));
+            Ok(())
+        }
+        (ColumnType::Varchar(_), Value::Text(s)) => {
+            encode_escaped_str(out, s);
+            Ok(())
+        }
+        _ => Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("invalid clustered PK locator value {pk_val:?} for {pk_type:?}"),
+        }),
+    }
+}
+
+/// Decodes a clustered primary key locator back into `(decoded_pk_value, raw_primary_tree_key)`.
+pub fn decode_pk_locator(
+    bytes: &[u8],
+    pos: &mut usize,
+    pk_type: ColumnType,
+) -> Result<(Value, Vec<u8>), StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    match pk_type {
+        ColumnType::Int => {
+            let end = pos
+                .checked_add(4)
+                .ok_or_else(|| corrupt("offset overflow decoding INT PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated INT PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::Int(decode_i32_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::BigInt => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| corrupt("offset overflow decoding BIGINT PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated BIGINT PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::BigInt(decode_i64_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::Double => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| corrupt("offset overflow decoding DOUBLE PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated DOUBLE PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::float(decode_f64_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::Varchar(_) => {
+            let s = decode_escaped_str(bytes, pos)?;
+            let raw = s.as_bytes().to_vec();
+            Ok((Value::Text(s), raw))
+        }
+    }
+}
+
+/// Encodes the secondary index column prefix `(c1, c2, ...)` and reports whether any column is NULL.
+pub fn encode_index_prefix(
+    row: &[Value],
+    columns: &[ColumnDef],
+    idx_cols: &[usize],
+) -> Result<(Vec<u8>, bool), StorageError> {
+    let mut out = Vec::with_capacity(idx_cols.len() * 10);
+    let mut has_null = false;
+    for &col_idx in idx_cols {
+        let val = &row[col_idx];
+        if matches!(val, Value::Null) {
+            has_null = true;
+        }
+        encode_index_col(&mut out, columns[col_idx].col_type, val)?;
+    }
+    Ok((out, has_null))
+}
+
+/// Returns the smallest byte slice strictly greater than every key that begins with `prefix`,
+/// or `None` if `prefix` consists solely of `0xFF` bytes (or is empty).
+pub fn next_prefix_key(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(&last) = out.last() {
+        if last == 0xFF {
+            out.pop();
+        } else {
+            let len = out.len();
+            out[len - 1] = last + 1;
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Row locator stored at the tail of every secondary index B+ tree key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedLocator {
+    /// Clustered table PK: decoded PK value + raw primary B+ tree key bytes.
+    Clustered { pk_val: Value, raw_pk: Vec<u8> },
+    /// RowID table 8-byte generation-tagged RowID + its big-endian 8-byte primary tree key.
+    RowId { row_id: u64, raw_key: [u8; 8] },
+}
+
+/// Decodes a complete secondary index key back into `(indexed_col_values, locator)`.
+pub fn decode_secondary_index_key(
+    bytes: &[u8],
+    columns: &[ColumnDef],
+    idx_cols: &[usize],
+    clustered_pk_type: Option<ColumnType>,
+) -> Result<(Vec<Value>, DecodedLocator), StorageError> {
+    let mut pos = 0usize;
+    let mut vals = Vec::with_capacity(idx_cols.len());
+    for &col_idx in idx_cols {
+        vals.push(decode_index_col(
+            bytes,
+            &mut pos,
+            columns[col_idx].col_type,
+        )?);
+    }
+    let locator = match clustered_pk_type {
+        Some(pk_type) => {
+            let (pk_val, raw_pk) = decode_pk_locator(bytes, &mut pos, pk_type)?;
+            DecodedLocator::Clustered { pk_val, raw_pk }
+        }
+        None => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: "offset overflow decoding RowID locator".to_owned(),
+                })?;
+            let slice = bytes
+                .get(pos..end)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: "truncated RowID locator in secondary index key".to_owned(),
+                })?;
+            pos = end;
+            let row_id = decode_u64_key(slice)?;
+            let mut raw_key = [0u8; 8];
+            raw_key.copy_from_slice(slice);
+            DecodedLocator::RowId { row_id, raw_key }
+        }
+    };
+    if pos != bytes.len() {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!(
+                "trailing {} bytes in secondary index key",
+                bytes.len() - pos
+            ),
+        });
+    }
+    Ok((vals, locator))
+}
+
 /// Encodes a typed row into an explicit little-endian self-describing byte vector.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
     let mut approx = 3usize;
@@ -585,7 +953,7 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
         approx += match v {
             Value::Null => 1,
             Value::Int(_) => 5,
-            Value::BigInt(_) => 9,
+            Value::BigInt(_) | Value::Float(_) => 9,
             Value::Text(s) => 5 + s.len(),
         };
     }
@@ -604,6 +972,10 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
             Value::BigInt(v) => {
                 out.push(VALUE_TAG_BIGINT);
                 out.extend_from_slice(&v.to_le_bytes());
+            }
+            Value::Float(v) => {
+                out.push(VALUE_TAG_FLOAT);
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
             }
             Value::Text(s) => {
                 out.push(VALUE_TAG_TEXT);
@@ -722,6 +1094,25 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                     corrupt(format!("invalid UTF-8 in column '{}': {err}", col.name))
                 })?;
                 Value::Text(s.to_owned())
+            }
+            VALUE_TAG_FLOAT => {
+                if col.col_type != ColumnType::Double {
+                    return Err(corrupt(format!(
+                        "FLOAT value decoded for non-DOUBLE column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading FLOAT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated FLOAT value at column {idx}")))?;
+                pos = end;
+                let bits = u64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                Value::float(f64::from_bits(bits))
             }
             other => {
                 return Err(corrupt(format!(
@@ -865,5 +1256,68 @@ mod tests {
         let last = bad_utf8.len() - 2;
         bad_utf8[last] = 0xFF;
         assert!(decode_row(&bad_utf8, &cols).is_err());
+    }
+
+    #[test]
+    fn composite_index_key_order_and_round_trip() {
+        let cols = vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                col_type: ColumnType::Varchar(32),
+                not_null: false,
+                primary_key: false,
+            },
+            ColumnDef {
+                name: "n".to_owned(),
+                col_type: ColumnType::Int,
+                not_null: false,
+                primary_key: false,
+            },
+        ];
+        let samples = vec![
+            vec![Value::Null, Value::Null],
+            vec![Value::Null, Value::Int(-10)],
+            vec![Value::Null, Value::Int(0)],
+            vec![Value::Text("".to_owned()), Value::Int(1)],
+            vec![Value::Text("\0".to_owned()), Value::Int(-1)],
+            vec![Value::Text("\0a".to_owned()), Value::Int(0)],
+            vec![Value::Text("a".to_owned()), Value::Null],
+            vec![Value::Text("a".to_owned()), Value::Int(i32::MIN)],
+            vec![Value::Text("a".to_owned()), Value::Int(0)],
+            vec![Value::Text("a".to_owned()), Value::Int(i32::MAX)],
+            vec![Value::Text("a\0".to_owned()), Value::Int(1)],
+            vec![Value::Text("aa".to_owned()), Value::Int(-5)],
+            vec![Value::Text("b".to_owned()), Value::Int(0)],
+        ];
+
+        let mut encoded = Vec::new();
+        for (i, row) in samples.iter().enumerate() {
+            let (mut key, _) = encode_index_prefix(row, &cols, &[0, 1]).unwrap();
+            let rid = pack_row_id(1, (i + 1) as u64);
+            assert_eq!(row_id_generation(rid), 1);
+            assert_eq!(row_id_slot(rid), (i + 1) as u64);
+            key.extend_from_slice(&encode_u64_key(rid));
+            let (decoded, loc) = decode_secondary_index_key(&key, &cols, &[0, 1], None).unwrap();
+            assert_eq!(decoded, *row);
+            assert_eq!(
+                loc,
+                DecodedLocator::RowId {
+                    row_id: rid,
+                    raw_key: encode_u64_key(rid)
+                }
+            );
+            encoded.push(key);
+        }
+
+        for pair in encoded.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} not < {:?}", pair[0], pair[1]);
+        }
+
+        // Prefix upper bound strictly separates matching prefix from successor.
+        let (p_a, _) = encode_index_prefix(&samples[7], &cols, &[0]).unwrap();
+        let hi_a = next_prefix_key(&p_a).unwrap();
+        assert!(encoded[6] >= p_a && encoded[6] < hi_a); // ("a", NULL)
+        assert!(encoded[9] >= p_a && encoded[9] < hi_a); // ("a", MAX)
+        assert!(encoded[10] >= hi_a); // ("a\0", 1)
     }
 }

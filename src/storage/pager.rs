@@ -9,8 +9,8 @@ use crate::storage::format::{
     stamp_page_checksum, verify_page,
 };
 
-/// Default bounded page cache size (`512 * 8 KiB = 4 MiB`).
-pub const DEFAULT_MAX_CACHED_PAGES: usize = 512;
+/// Default bounded page cache size (`4096 * 8 KiB = 32 MiB`, allocated lazily on touch).
+pub const DEFAULT_MAX_CACHED_PAGES: usize = 4096;
 
 /// Minimum allowed page cache capacity so multi-level B+ tree splits never thrash.
 pub const MIN_CACHED_PAGES: usize = 8;

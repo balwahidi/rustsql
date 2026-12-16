@@ -14,8 +14,14 @@ pub enum TokenKind<'a> {
     Comma,
     Semicolon,
     Eq,
+    Neq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
     Plus,
     Minus,
+    Star,
     Question,
     AtAt,
     Dot,
@@ -371,6 +377,34 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::Eq
             }
+            b'!' if self.peek_at(1) == Some(b'=') => {
+                self.bump();
+                self.bump();
+                TokenKind::Neq
+            }
+            b'<' => {
+                self.bump();
+                match self.peek() {
+                    Some(b'=') => {
+                        self.bump();
+                        TokenKind::LtEq
+                    }
+                    Some(b'>') => {
+                        self.bump();
+                        TokenKind::Neq
+                    }
+                    _ => TokenKind::Lt,
+                }
+            }
+            b'>' => {
+                self.bump();
+                if self.peek() == Some(b'=') {
+                    self.bump();
+                    TokenKind::GtEq
+                } else {
+                    TokenKind::Gt
+                }
+            }
             b'+' => {
                 self.bump();
                 TokenKind::Plus
@@ -378,6 +412,10 @@ impl<'a> Lexer<'a> {
             b'-' => {
                 self.bump();
                 TokenKind::Minus
+            }
+            b'*' => {
+                self.bump();
+                TokenKind::Star
             }
             b'?' => {
                 self.bump();

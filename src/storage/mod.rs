@@ -8,11 +8,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::catalog::{ColumnDef, TableSchema};
+use crate::catalog::{ColumnDef, IndexDef, TableSchema};
 use crate::storage::btree::{BTree, BTreeStats};
 use crate::storage::format::{
-    INVALID_PAGE_ID, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
-    decode_row, encode_row, encode_u64_key,
+    DecodedLocator, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader,
+    PageType, StorageError, Superblock, decode_f64_key, decode_i32_key, decode_i64_key, decode_row,
+    decode_secondary_index_key, decode_u64_key, encode_f64_key, encode_i32_key, encode_i64_key,
+    encode_index_prefix, encode_pk_locator, encode_row, encode_u64_key, next_prefix_key,
+    pack_row_id,
 };
 use crate::storage::pager::{
     DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageStore, Pager,
@@ -26,13 +29,124 @@ use crate::storage::wal::{
 };
 use crate::types::{ColumnType, Value};
 
-const CATALOG_FORMAT_VERSION: u32 = 1;
+const CATALOG_FORMAT_VERSION_V1: u32 = 1;
+const CATALOG_FORMAT_VERSION: u32 = 2;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
 const COL_TYPE_VARCHAR: u8 = 3;
+const COL_TYPE_DOUBLE: u8 = 4;
 const COL_FLAG_NOT_NULL: u8 = 0x01;
 const COL_FLAG_PRIMARY_KEY: u8 = 0x02;
+
+/// Selects the Gate B E05 hybrid adaptive table storage layout mode:
+/// - `INT`, `BIGINT`, or compact `VARCHAR(<=8)` PK -> `Clustered` (`0` extra PK mapping index)
+/// - Wide `VARCHAR(>8)` PK (e.g. `VARCHAR(36)` UUID) or heap (no PK) -> `RowId`
+pub fn select_layout_mode(schema: &TableSchema) -> TableLayoutMode {
+    match schema.pk_index {
+        None => TableLayoutMode::RowId,
+        Some(pk_idx) => match schema.columns[pk_idx].col_type {
+            ColumnType::Int | ColumnType::BigInt | ColumnType::Double => TableLayoutMode::Clustered,
+            ColumnType::Varchar(n) if n <= 8 => TableLayoutMode::Clustered,
+            ColumnType::Varchar(_) => TableLayoutMode::RowId,
+        },
+    }
+}
+
+/// Encodes a table's primary key value into raw B+ tree key bytes (enforcing `MAX_KEY_BYTES`).
+pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u8>>, StorageError> {
+    let Some(pk_col) = schema.pk_index else {
+        return Ok(None);
+    };
+    encode_raw_pk_val(schema.columns[pk_col].col_type, &row[pk_col]).map(Some)
+}
+
+/// Encodes a single typed primary key `Value` into raw B+ tree key bytes.
+pub fn encode_raw_pk_val(col_type: ColumnType, val: &Value) -> Result<Vec<u8>, StorageError> {
+    match (col_type, val) {
+        (ColumnType::Int, Value::Int(k)) => Ok(encode_i32_key(*k).to_vec()),
+        (ColumnType::BigInt, Value::BigInt(k)) => Ok(encode_i64_key(*k).to_vec()),
+        (ColumnType::Double, Value::Float(k)) => Ok(encode_f64_key(*k).to_vec()),
+        (ColumnType::Varchar(_), Value::Text(s)) => {
+            if s.len() > MAX_KEY_BYTES {
+                return Err(StorageError::KeyTooLarge {
+                    len: s.len(),
+                    max: MAX_KEY_BYTES,
+                });
+            }
+            Ok(s.as_bytes().to_vec())
+        }
+        _ => Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("invalid primary key value {val:?} for type {col_type:?}"),
+        }),
+    }
+}
+
+/// Decodes raw primary B+ tree key bytes back into a typed `Value`.
+pub fn decode_raw_pk(col_type: ColumnType, bytes: &[u8]) -> Result<Value, StorageError> {
+    match col_type {
+        ColumnType::Int => Ok(Value::Int(decode_i32_key(bytes)?)),
+        ColumnType::BigInt => Ok(Value::BigInt(decode_i64_key(bytes)?)),
+        ColumnType::Double => Ok(Value::float(decode_f64_key(bytes)?)),
+        ColumnType::Varchar(_) => {
+            let s = std::str::from_utf8(bytes).map_err(|err| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("invalid UTF-8 in primary key bytes: {err}"),
+            })?;
+            Ok(Value::Text(s.to_owned()))
+        }
+    }
+}
+
+/// Encodes the trailing row locator appended to every secondary index key.
+pub fn encode_row_locator(
+    layout_mode: TableLayoutMode,
+    schema: &TableSchema,
+    row: &[Value],
+    row_id: Option<u64>,
+) -> Result<Vec<u8>, StorageError> {
+    match layout_mode {
+        TableLayoutMode::Clustered => {
+            let pk_col = schema.pk_index.ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: "clustered table missing pk_index".to_owned(),
+            })?;
+            let mut out = Vec::with_capacity(16);
+            encode_pk_locator(&mut out, schema.columns[pk_col].col_type, &row[pk_col])?;
+            Ok(out)
+        }
+        TableLayoutMode::RowId => {
+            let rid = row_id.ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: "missing RowID for RowId table locator".to_owned(),
+            })?;
+            Ok(encode_u64_key(rid).to_vec())
+        }
+    }
+}
+
+/// Builds `(full_secondary_key, column_prefix, has_null)` for a row and enforces `MAX_KEY_BYTES`.
+pub fn build_secondary_index_key(
+    layout_mode: TableLayoutMode,
+    schema: &TableSchema,
+    idx_cols: &[usize],
+    row: &[Value],
+    row_id: Option<u64>,
+) -> Result<(Vec<u8>, Vec<u8>, bool), StorageError> {
+    let (prefix, has_null) = encode_index_prefix(row, &schema.columns, idx_cols)?;
+    let locator = encode_row_locator(layout_mode, schema, row, row_id)?;
+    let mut full = Vec::with_capacity(prefix.len() + locator.len());
+    full.extend_from_slice(&prefix);
+    full.extend_from_slice(&locator);
+    if full.len() > MAX_KEY_BYTES {
+        return Err(StorageError::KeyTooLarge {
+            len: full.len(),
+            max: MAX_KEY_BYTES,
+        });
+    }
+    Ok((full, prefix, has_null))
+}
 
 /// Encoded primary/RowID key paired with a decoded typed row.
 pub type KeyedRow = (Vec<u8>, Vec<Value>);
@@ -85,6 +199,9 @@ pub struct CatalogEntry {
     pub schema: TableSchema,
     pub layout_mode: TableLayoutMode,
     pub root_page_id: u32,
+    /// Hidden unique PK -> 8-byte RowID mapping B+ tree root page for `TableLayoutMode::RowId`
+    /// tables with a primary key (`INVALID_PAGE_ID` / `0` when absent).
+    pub pk_index_root_page: u32,
     pub next_row_id: u64,
 }
 
@@ -95,6 +212,17 @@ pub struct StoreStats {
     pub catalog_pages: u32,
     pub free_pages: u32,
     pub tables: BTreeMap<String, BTreeStats>,
+    pub pk_map_stats: BTreeMap<String, BTreeStats>,
+    pub index_stats: BTreeMap<String, BTreeMap<String, BTreeStats>>,
+}
+
+/// One pre-validated row update applied atomically across primary, PK-map, and secondary indexes.
+#[derive(Debug, Clone)]
+pub struct RowUpdateOp {
+    pub old_primary_key: Vec<u8>,
+    pub old_row: Vec<Value>,
+    pub new_row: Vec<Value>,
+    pub changed: bool,
 }
 
 #[derive(Debug)]
@@ -302,6 +430,17 @@ impl PersistentStore {
         self.entries.get(name)
     }
 
+    pub fn get_entry_in_tx<'a>(
+        &'a self,
+        overlay: Option<&'a TxOverlay>,
+        name: &str,
+    ) -> Option<&'a CatalogEntry> {
+        match overlay {
+            Some(ov) => ov.staged_entries.get(name),
+            None => self.entries.get(name),
+        }
+    }
+
     pub fn estimated_memory_bytes(&self) -> usize {
         let catalog_bytes: usize = self
             .entries
@@ -351,102 +490,396 @@ impl PersistentStore {
         ))
     }
 
-    /// Looks up one row by its encoded B+ tree key, optionally reading through `overlay`.
+    /// Looks up one row by its encoded primary key (`raw_pk`), returning `(primary_tree_key, row)`
+    /// (where `primary_tree_key` is `raw_pk` for Clustered and 8-byte `row_id` for RowId).
+    pub fn get_keyed_row_by_pk_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        raw_pk: &[u8],
+    ) -> Result<Option<KeyedRow>, StorageError> {
+        let entry = self
+            .get_entry_in_tx(overlay, table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                get_keyed_row_by_pk_with_pager(&mut reader, &entry, raw_pk)
+            }
+            None => get_keyed_row_by_pk_with_pager(&mut self.pager, &entry, raw_pk),
+        }
+    }
+
+    /// Looks up one row by its encoded primary key (`raw_pk`), routing through `pk_index_root_page`
+    /// for `RowId` wide-PK tables or directly into `root_page_id` for `Clustered` tables.
     pub fn get_row_in_tx(
         &mut self,
         overlay: Option<&TxOverlay>,
         table_name: &str,
-        key: &[u8],
+        raw_pk: &[u8],
     ) -> Result<Option<Vec<Value>>, StorageError> {
-        match overlay {
-            Some(ov) => {
-                let (root_page_id, columns) = {
-                    let entry = ov.staged_entries.get(table_name).ok_or_else(|| {
-                        StorageError::CorruptPage {
-                            page_id: 0,
-                            reason: format!("missing catalog entry for table '{table_name}'"),
-                        }
-                    })?;
-                    (entry.root_page_id, entry.schema.columns.clone())
-                };
-                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
-                let Some(raw) = BTree::get(&mut reader, root_page_id, key)? else {
-                    return Ok(None);
-                };
-                Ok(Some(decode_row(&raw, &columns)?))
-            }
-            None => self.get_row(table_name, key),
-        }
+        Ok(self
+            .get_keyed_row_by_pk_in_tx(overlay, table_name, raw_pk)?
+            .map(|(_, row)| row))
     }
 
-    /// Checks whether `key` exists in `table_name`, optionally reading through `overlay`.
+    /// Checks whether `raw_pk` exists in `table_name` (routing via `pk_index_root_page` on RowId
+    /// wide-PK tables or `root_page_id` on Clustered tables).
     pub fn contains_key_in_tx(
         &mut self,
         overlay: Option<&TxOverlay>,
         table_name: &str,
-        key: &[u8],
+        raw_pk: &[u8],
     ) -> Result<bool, StorageError> {
+        let entry =
+            self.get_entry_in_tx(overlay, table_name)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("missing catalog entry for table '{table_name}'"),
+                })?;
+        let lookup_root = if entry.pk_index_root_page != INVALID_PAGE_ID {
+            entry.pk_index_root_page
+        } else {
+            entry.root_page_id
+        };
         match overlay {
             Some(ov) => {
-                let root_page_id = ov
-                    .staged_entries
-                    .get(table_name)
-                    .ok_or_else(|| StorageError::CorruptPage {
-                        page_id: 0,
-                        reason: format!("missing catalog entry for table '{table_name}'"),
-                    })?
-                    .root_page_id;
                 let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
-                BTree::contains_key(&mut reader, root_page_id, key)
+                BTree::contains_key(&mut reader, lookup_root, raw_pk)
             }
-            None => self.contains_key(table_name, key),
+            None => BTree::contains_key(&mut self.pager, lookup_root, raw_pk),
         }
     }
 
-    /// Scans all `(encoded_key, decoded_row)` entries, optionally reading through `overlay`.
+    /// Scans all `(primary_tree_key, decoded_row)` entries. For `RowId` wide-PK tables, walks
+    /// `pk_index_root_page` in ascending PK order and returns `(row_id_bytes, row)`.
     pub fn scan_rows_in_tx(
         &mut self,
         overlay: Option<&TxOverlay>,
         table_name: &str,
     ) -> Result<Vec<KeyedRow>, StorageError> {
+        let entry = self
+            .get_entry_in_tx(overlay, table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
         match overlay {
             Some(ov) => {
-                let (root_page_id, columns) = {
-                    let entry = ov.staged_entries.get(table_name).ok_or_else(|| {
-                        StorageError::CorruptPage {
-                            page_id: 0,
-                            reason: format!("missing catalog entry for table '{table_name}'"),
-                        }
-                    })?;
-                    (entry.root_page_id, entry.schema.columns.clone())
-                };
                 let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
-                let raw_entries = BTree::scan_all(&mut reader, root_page_id)?;
-                let mut out = Vec::with_capacity(raw_entries.len());
-                for (key, val_bytes) in raw_entries {
-                    let row = decode_row(&val_bytes, &columns)?;
-                    out.push((key, row));
-                }
-                Ok(out)
+                scan_rows_with_pager(&mut reader, &entry)
             }
-            None => self.scan_rows(table_name),
+            None => scan_rows_with_pager(&mut self.pager, &entry),
         }
     }
 
-    /// Creates a new table exclusively inside `overlay` (no writes to `Pager::cache` or `rustsql.db`).
+    /// Range-scans the primary key B+ tree (`root_page_id` for Clustered, `pk_index_root_page`
+    /// for RowId wide-PK), optionally skipping primary row fetches when `covering_only` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_pk_range_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+    ) -> Result<Vec<Vec<Value>>, StorageError> {
+        self.scan_pk_range_limit_in_tx(
+            overlay,
+            table_name,
+            start,
+            start_inc,
+            end,
+            end_inc,
+            covering_only,
+            None,
+        )
+    }
+
+    /// Range-scans up to `limit` rows from the primary key B+ tree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_pk_range_limit_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, StorageError> {
+        let entry = self
+            .get_entry_in_tx(overlay, table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                scan_pk_range_with_pager(
+                    &mut reader,
+                    &entry,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    covering_only,
+                    limit,
+                )
+            }
+            None => scan_pk_range_with_pager(
+                &mut self.pager,
+                &entry,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                covering_only,
+                limit,
+            ),
+        }
+    }
+
+    /// Range-scans secondary index `idx_pos`, reconstructing rows directly from keys when
+    /// `covering_only` is true (`Using index`) or fetching full primary rows otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_secondary_index_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+    ) -> Result<Vec<Vec<Value>>, StorageError> {
+        self.scan_secondary_index_limit_in_tx(
+            overlay,
+            table_name,
+            idx_pos,
+            start,
+            start_inc,
+            end,
+            end_inc,
+            covering_only,
+            None,
+        )
+    }
+
+    /// Range-scans up to `limit` entries from secondary index `idx_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_secondary_index_limit_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, StorageError> {
+        let entry = self
+            .get_entry_in_tx(overlay, table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                scan_secondary_with_pager(
+                    &mut reader,
+                    &entry,
+                    idx_pos,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    covering_only,
+                    limit,
+                )
+            }
+            None => scan_secondary_with_pager(
+                &mut self.pager,
+                &entry,
+                idx_pos,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                covering_only,
+                limit,
+            ),
+        }
+    }
+
+    /// Zero-allocation count of matching entries in secondary index `idx_pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn count_secondary_index_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<u64, StorageError> {
+        let root = self
+            .get_entry_in_tx(overlay, table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .schema
+            .indexes[idx_pos]
+            .root_page_id;
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::count_range(&mut reader, root, start, start_inc, end, end_inc)
+            }
+            None => BTree::count_range(&mut self.pager, root, start, start_inc, end, end_inc),
+        }
+    }
+
+    /// Zero-allocation count of matching entries in the primary key B+ tree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn count_pk_range_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<u64, StorageError> {
+        let entry =
+            self.get_entry_in_tx(overlay, table_name)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("missing catalog entry for table '{table_name}'"),
+                })?;
+        let root = if entry.pk_index_root_page != INVALID_PAGE_ID {
+            entry.pk_index_root_page
+        } else {
+            entry.root_page_id
+        };
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::count_range(&mut reader, root, start, start_inc, end, end_inc)
+            }
+            None => BTree::count_range(&mut self.pager, root, start, start_inc, end, end_inc),
+        }
+    }
+
+    /// Probes secondary index `idx_pos` for any key beginning with `prefix` and returns its
+    /// trailing locator bytes (for O(log N) `UNIQUE` constraint pre-validation).
+    pub fn unique_prefix_locator_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        idx_pos: usize,
+        prefix: &[u8],
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let idx_root = self
+            .get_entry_in_tx(overlay, table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .schema
+            .indexes[idx_pos]
+            .root_page_id;
+        let hi = next_prefix_key(prefix);
+        let found = match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::scan_range_limit(
+                    &mut reader,
+                    idx_root,
+                    Some(prefix),
+                    true,
+                    hi.as_deref(),
+                    false,
+                    Some(1),
+                )?
+            }
+            None => BTree::scan_range_limit(
+                &mut self.pager,
+                idx_root,
+                Some(prefix),
+                true,
+                hi.as_deref(),
+                false,
+                Some(1),
+            )?,
+        };
+        Ok(found
+            .into_iter()
+            .next()
+            .map(|(k, _)| k[prefix.len()..].to_vec()))
+    }
+
+    /// Computes exact live row count for a table (used by `EXPLAIN` row estimates).
+    pub fn table_entry_count_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+    ) -> Result<u64, StorageError> {
+        let root_page_id = self
+            .get_entry_in_tx(overlay, table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .root_page_id;
+        let stats = match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::stats(&mut reader, root_page_id)?
+            }
+            None => BTree::stats(&mut self.pager, root_page_id)?,
+        };
+        Ok(stats.entry_count)
+    }
+
+    /// Creates a new table exclusively inside `overlay`, auto-selecting Gate B E05 `Clustered`
+    /// vs `RowId` (+ hidden `pk_index_root_page`) and allocating all inline/table secondary indexes.
     pub fn create_table_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
-        schema: TableSchema,
+        mut schema: TableSchema,
     ) -> Result<(), StorageError> {
-        let layout_mode = if schema.pk_index.is_some() {
-            TableLayoutMode::Clustered
-        } else {
-            TableLayoutMode::RowId
-        };
-        let root_page_id = {
+        let layout_mode = select_layout_mode(&schema);
+        let (root_page_id, pk_index_root_page) = {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            BTree::create(&mut op)?
+            let primary_root = BTree::create(&mut op)?;
+            let pk_map_root = if layout_mode == TableLayoutMode::RowId && schema.pk_index.is_some()
+            {
+                BTree::create(&mut op)?
+            } else {
+                INVALID_PAGE_ID
+            };
+            for idx in &mut schema.indexes {
+                idx.root_page_id = BTree::create(&mut op)?;
+            }
+            (primary_root, pk_map_root)
         };
         let table_id = overlay.staged_superblock.next_table_id;
         overlay.staged_superblock.next_table_id =
@@ -467,6 +900,7 @@ impl PersistentStore {
                 schema,
                 layout_mode,
                 root_page_id,
+                pk_index_root_page,
                 next_row_id: 1,
             },
         );
@@ -475,51 +909,162 @@ impl PersistentStore {
         Ok(())
     }
 
-    /// Inserts rows exclusively inside `overlay`.
+    /// Creates and backfills a new secondary/unique index on `table_name` inside `overlay`.
+    pub fn create_index_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+        mut index: IndexDef,
+    ) -> Result<(), StorageError> {
+        let entry = overlay
+            .staged_entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+
+        // Scan raw primary tree entries (so RowId tables have their exact 8-byte RowID keys).
+        let raw_primary = {
+            let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            BTree::scan_all(&mut reader, entry.root_page_id)?
+        };
+
+        let mut sec_keys = Vec::with_capacity(raw_primary.len());
+        for (primary_key, val_bytes) in raw_primary {
+            let row = decode_row(&val_bytes, &entry.schema.columns)?;
+            let row_id = if entry.layout_mode == TableLayoutMode::RowId {
+                Some(decode_u64_key(&primary_key)?)
+            } else {
+                None
+            };
+            let (sk, _, _) = build_secondary_index_key(
+                entry.layout_mode,
+                &entry.schema,
+                &index.columns,
+                &row,
+                row_id,
+            )?;
+            sec_keys.push(sk);
+        }
+
+        let idx_root = {
+            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            let mut root = BTree::create(&mut op)?;
+            for sk in sec_keys {
+                let (new_root, _) = BTree::insert(&mut op, root, &sk, &[], false)?;
+                root = new_root;
+            }
+            root
+        };
+        index.root_page_id = idx_root;
+
+        if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+            e.schema.indexes.push(index);
+        }
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
+    /// Drops secondary index at `idx_pos` on `table_name` inside `overlay`, reclaiming all pages.
+    pub fn drop_index_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+        idx_pos: usize,
+    ) -> Result<(), StorageError> {
+        let idx_root = {
+            let entry = overlay.staged_entries.get_mut(table_name).ok_or_else(|| {
+                StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("missing catalog entry for table '{table_name}'"),
+                }
+            })?;
+            entry.schema.indexes.remove(idx_pos).root_page_id
+        };
+        {
+            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            BTree::drop_tree(&mut op, idx_root)?;
+        }
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
+    /// Inserts pre-validated rows exclusively inside `overlay`, atomically updating the primary
+    /// B+ tree, optional `pk_index_root_page` (for RowId wide-PK tables), and all secondary indexes.
     pub fn insert_rows_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
         table_name: &str,
         rows: Vec<(Option<Vec<u8>>, Vec<Value>)>,
     ) -> Result<(), StorageError> {
-        let (old_root, old_next_row_id, layout_mode) = {
-            let entry = overlay.staged_entries.get(table_name).ok_or_else(|| {
-                StorageError::CorruptPage {
-                    page_id: 0,
-                    reason: format!("missing catalog entry for table '{table_name}'"),
-                }
-            })?;
-            (entry.root_page_id, entry.next_row_id, entry.layout_mode)
-        };
+        let entry = overlay
+            .staged_entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
 
-        let mut root = old_root;
-        let mut next_row_id = old_next_row_id;
+        let mut root = entry.root_page_id;
+        let mut pk_map_root = entry.pk_index_root_page;
+        let mut next_row_id = entry.next_row_id;
+        let mut idx_roots: Vec<u32> = entry
+            .schema
+            .indexes
+            .iter()
+            .map(|i| i.root_page_id)
+            .collect();
+        let old_idx_roots = idx_roots.clone();
 
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            for (maybe_key, row) in rows {
-                let key = match (layout_mode, maybe_key) {
-                    (TableLayoutMode::Clustered, Some(k)) => k,
-                    (TableLayoutMode::RowId, None) => {
-                        let rid = next_row_id;
+            for (maybe_pk, row) in rows {
+                let (primary_key, allocated_row_id) = match entry.layout_mode {
+                    TableLayoutMode::Clustered => {
+                        let pk = maybe_pk.ok_or_else(|| StorageError::CorruptPage {
+                            page_id: 0,
+                            reason: "missing primary key for clustered table insert".to_owned(),
+                        })?;
+                        (pk, None)
+                    }
+                    TableLayoutMode::RowId => {
+                        let slot = next_row_id;
                         next_row_id = next_row_id.checked_add(1).ok_or_else(|| {
                             StorageError::CorruptPage {
                                 page_id: 0,
                                 reason: "table RowID counter overflow".to_owned(),
                             }
                         })?;
-                        encode_u64_key(rid).to_vec()
-                    }
-                    (TableLayoutMode::RowId, Some(k)) => k,
-                    (TableLayoutMode::Clustered, None) => {
-                        return Err(StorageError::CorruptPage {
-                            page_id: 0,
-                            reason: "missing primary key for clustered table insert".to_owned(),
-                        });
+                        let rid = pack_row_id(1, slot);
+                        let rid_bytes = encode_u64_key(rid).to_vec();
+                        if pk_map_root != INVALID_PAGE_ID {
+                            let raw_pk = maybe_pk.ok_or_else(|| StorageError::CorruptPage {
+                                page_id: 0,
+                                reason: "missing primary key for RowId wide-PK insert".to_owned(),
+                            })?;
+                            let (new_pk_root, existed) =
+                                BTree::insert(&mut op, pk_map_root, &raw_pk, &rid_bytes, false)?;
+                            if existed {
+                                return Err(StorageError::CorruptPage {
+                                    page_id: new_pk_root,
+                                    reason: "unexpected duplicate PK in PK map during insert"
+                                        .to_owned(),
+                                });
+                            }
+                            pk_map_root = new_pk_root;
+                        }
+                        (rid_bytes, Some(rid))
                     }
                 };
+
                 let encoded = encode_row(&row);
-                let (new_root, existed) = BTree::insert(&mut op, root, &key, &encoded, false)?;
+                let (new_root, existed) =
+                    BTree::insert(&mut op, root, &primary_key, &encoded, false)?;
                 if existed {
                     return Err(StorageError::CorruptPage {
                         page_id: new_root,
@@ -527,13 +1072,33 @@ impl PersistentStore {
                     });
                 }
                 root = new_root;
+
+                for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
+                    let (sec_key, _, _) = build_secondary_index_key(
+                        entry.layout_mode,
+                        &entry.schema,
+                        &idx_def.columns,
+                        &row,
+                        allocated_row_id,
+                    )?;
+                    let (new_idx_root, _) =
+                        BTree::insert(&mut op, idx_roots[i], &sec_key, &[], false)?;
+                    idx_roots[i] = new_idx_root;
+                }
             }
         }
 
-        let catalog_changed = root != old_root || next_row_id != old_next_row_id;
-        if let Some(entry) = overlay.staged_entries.get_mut(table_name) {
-            entry.root_page_id = root;
-            entry.next_row_id = next_row_id;
+        let catalog_changed = root != entry.root_page_id
+            || pk_map_root != entry.pk_index_root_page
+            || next_row_id != entry.next_row_id
+            || idx_roots != old_idx_roots;
+        if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+            e.root_page_id = root;
+            e.pk_index_root_page = pk_map_root;
+            e.next_row_id = next_row_id;
+            for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
+                idx.root_page_id = new_r;
+            }
         }
         if catalog_changed {
             overlay.catalog_dirty = true;
@@ -542,40 +1107,141 @@ impl PersistentStore {
         Ok(())
     }
 
-    /// Applies pre-validated updates exclusively inside `overlay`.
-    pub fn apply_updates_in_tx(
+    /// Applies pre-validated updates atomically across primary tree, PK map (E05 stable RowID!),
+    /// and ONLY affected secondary indexes inside `overlay`.
+    pub fn apply_row_updates_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
         table_name: &str,
-        delete_keys: &[Vec<u8>],
-        upserts: &[(Vec<u8>, Vec<Value>)],
+        updates: Vec<RowUpdateOp>,
     ) -> Result<(), StorageError> {
-        let old_root = overlay
+        let entry = overlay
             .staged_entries
             .get(table_name)
             .ok_or_else(|| StorageError::CorruptPage {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?
-            .root_page_id;
+            .clone();
 
-        let mut root = old_root;
-        {
-            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            for old_key in delete_keys {
-                let (new_root, _) = BTree::delete(&mut op, root, old_key)?;
-                root = new_root;
+        let mut root = entry.root_page_id;
+        let mut pk_map_root = entry.pk_index_root_page;
+        let mut idx_roots: Vec<u32> = entry
+            .schema
+            .indexes
+            .iter()
+            .map(|i| i.root_page_id)
+            .collect();
+        let old_idx_roots = idx_roots.clone();
+
+        let mut idx_deletes: Vec<Vec<Vec<u8>>> = vec![Vec::new(); entry.schema.indexes.len()];
+        let mut idx_inserts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); entry.schema.indexes.len()];
+        let mut primary_deletes: Vec<Vec<u8>> = Vec::new();
+        let mut primary_upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut pk_map_deletes: Vec<Vec<u8>> = Vec::new();
+        let mut pk_map_inserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
+        for u in updates {
+            if !u.changed {
+                continue;
             }
-            for (key, new_row) in upserts {
-                let encoded = encode_row(new_row);
-                let (new_root, _) = BTree::insert(&mut op, root, key, &encoded, true)?;
-                root = new_root;
+            let row_id = if entry.layout_mode == TableLayoutMode::RowId {
+                Some(decode_u64_key(&u.old_primary_key)?)
+            } else {
+                None
+            };
+            for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
+                let (old_sk, _, _) = build_secondary_index_key(
+                    entry.layout_mode,
+                    &entry.schema,
+                    &idx_def.columns,
+                    &u.old_row,
+                    row_id,
+                )?;
+                let (new_sk, _, _) = build_secondary_index_key(
+                    entry.layout_mode,
+                    &entry.schema,
+                    &idx_def.columns,
+                    &u.new_row,
+                    row_id,
+                )?;
+                if old_sk != new_sk {
+                    idx_deletes[i].push(old_sk);
+                    idx_inserts[i].push(new_sk);
+                }
+            }
+            let encoded_new = encode_row(&u.new_row);
+            match entry.layout_mode {
+                TableLayoutMode::Clustered => {
+                    let new_pk = encode_raw_pk(&entry.schema, &u.new_row)?.ok_or_else(|| {
+                        StorageError::CorruptPage {
+                            page_id: 0,
+                            reason: "clustered table missing PK during update".to_owned(),
+                        }
+                    })?;
+                    if new_pk != u.old_primary_key {
+                        primary_deletes.push(u.old_primary_key);
+                    }
+                    primary_upserts.push((new_pk, encoded_new));
+                }
+                TableLayoutMode::RowId => {
+                    // E05 stable RowID: update primary row at same RowID; update PK map only if PK changed!
+                    if pk_map_root != INVALID_PAGE_ID {
+                        let old_pk = encode_raw_pk(&entry.schema, &u.old_row)?.expect("wide PK");
+                        let new_pk = encode_raw_pk(&entry.schema, &u.new_row)?.expect("wide PK");
+                        if old_pk != new_pk {
+                            pk_map_deletes.push(old_pk);
+                            pk_map_inserts.push((new_pk, u.old_primary_key.clone()));
+                        }
+                    }
+                    primary_upserts.push((u.old_primary_key, encoded_new));
+                }
             }
         }
 
-        if root != old_root {
-            if let Some(entry) = overlay.staged_entries.get_mut(table_name) {
-                entry.root_page_id = root;
+        {
+            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            for old_k in &primary_deletes {
+                let (new_root, _) = BTree::delete(&mut op, root, old_k)?;
+                root = new_root;
+            }
+            for (k, encoded) in &primary_upserts {
+                let (new_root, _) = BTree::insert(&mut op, root, k, encoded, true)?;
+                root = new_root;
+            }
+            if pk_map_root != INVALID_PAGE_ID {
+                for old_pk in &pk_map_deletes {
+                    let (new_pk_root, _) = BTree::delete(&mut op, pk_map_root, old_pk)?;
+                    pk_map_root = new_pk_root;
+                }
+                for (new_pk, rid_bytes) in &pk_map_inserts {
+                    let (new_pk_root, _) =
+                        BTree::insert(&mut op, pk_map_root, new_pk, rid_bytes, false)?;
+                    pk_map_root = new_pk_root;
+                }
+            }
+            for i in 0..idx_roots.len() {
+                for old_sk in &idx_deletes[i] {
+                    let (new_ir, _) = BTree::delete(&mut op, idx_roots[i], old_sk)?;
+                    idx_roots[i] = new_ir;
+                }
+                for new_sk in &idx_inserts[i] {
+                    let (new_ir, _) = BTree::insert(&mut op, idx_roots[i], new_sk, &[], false)?;
+                    idx_roots[i] = new_ir;
+                }
+            }
+        }
+
+        let catalog_changed = root != entry.root_page_id
+            || pk_map_root != entry.pk_index_root_page
+            || idx_roots != old_idx_roots;
+        if catalog_changed {
+            if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+                e.root_page_id = root;
+                e.pk_index_root_page = pk_map_root;
+                for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
+                    idx.root_page_id = new_r;
+                }
             }
             overlay.catalog_dirty = true;
             self.persist_catalog_in_tx(overlay)?;
@@ -583,37 +1249,76 @@ impl PersistentStore {
         Ok(())
     }
 
-    /// Deletes `keys` from `table_name` exclusively inside `overlay`.
-    pub fn delete_keys_in_tx(
+    /// Deletes matched `(primary_tree_key, old_row)` entries from primary tree, PK map, and all
+    /// secondary indexes inside `overlay`.
+    pub fn delete_rows_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
         table_name: &str,
-        keys: &[Vec<u8>],
+        rows: &[(Vec<u8>, Vec<Value>)],
     ) -> Result<(), StorageError> {
-        if keys.is_empty() {
+        if rows.is_empty() {
             return Ok(());
         }
-        let old_root = overlay
+        let entry = overlay
             .staged_entries
             .get(table_name)
             .ok_or_else(|| StorageError::CorruptPage {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?
-            .root_page_id;
+            .clone();
 
-        let mut root = old_root;
+        let mut root = entry.root_page_id;
+        let mut pk_map_root = entry.pk_index_root_page;
+        let mut idx_roots: Vec<u32> = entry
+            .schema
+            .indexes
+            .iter()
+            .map(|i| i.root_page_id)
+            .collect();
+        let old_idx_roots = idx_roots.clone();
+
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            for key in keys {
-                let (new_root, _) = BTree::delete(&mut op, root, key)?;
+            for (primary_key, old_row) in rows {
+                let row_id = if entry.layout_mode == TableLayoutMode::RowId {
+                    Some(decode_u64_key(primary_key)?)
+                } else {
+                    None
+                };
+                for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
+                    let (old_sk, _, _) = build_secondary_index_key(
+                        entry.layout_mode,
+                        &entry.schema,
+                        &idx_def.columns,
+                        old_row,
+                        row_id,
+                    )?;
+                    let (new_ir, _) = BTree::delete(&mut op, idx_roots[i], &old_sk)?;
+                    idx_roots[i] = new_ir;
+                }
+                if pk_map_root != INVALID_PAGE_ID
+                    && let Some(old_pk) = encode_raw_pk(&entry.schema, old_row)?
+                {
+                    let (new_pk_root, _) = BTree::delete(&mut op, pk_map_root, &old_pk)?;
+                    pk_map_root = new_pk_root;
+                }
+                let (new_root, _) = BTree::delete(&mut op, root, primary_key)?;
                 root = new_root;
             }
         }
 
-        if root != old_root {
-            if let Some(entry) = overlay.staged_entries.get_mut(table_name) {
-                entry.root_page_id = root;
+        let catalog_changed = root != entry.root_page_id
+            || pk_map_root != entry.pk_index_root_page
+            || idx_roots != old_idx_roots;
+        if catalog_changed {
+            if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+                e.root_page_id = root;
+                e.pk_index_root_page = pk_map_root;
+                for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
+                    idx.root_page_id = new_r;
+                }
             }
             overlay.catalog_dirty = true;
             self.persist_catalog_in_tx(overlay)?;
@@ -621,13 +1326,19 @@ impl PersistentStore {
         Ok(())
     }
 
-    /// Drops every table inside `overlay`, reclaiming all B+ tree and catalog pages.
+    /// Drops every table inside `overlay`, reclaiming all primary, PK-map, secondary index, and
+    /// catalog pages.
     pub fn clear_all_tables_in_tx(&mut self, overlay: &mut TxOverlay) -> Result<(), StorageError> {
-        let roots: Vec<u32> = overlay
-            .staged_entries
-            .values()
-            .map(|e| e.root_page_id)
-            .collect();
+        let mut roots: Vec<u32> = Vec::new();
+        for e in overlay.staged_entries.values() {
+            roots.push(e.root_page_id);
+            if e.pk_index_root_page != INVALID_PAGE_ID {
+                roots.push(e.pk_index_root_page);
+            }
+            for idx in &e.schema.indexes {
+                roots.push(idx.root_page_id);
+            }
+        }
         if roots.is_empty() {
             return Ok(());
         }
@@ -843,63 +1554,23 @@ impl PersistentStore {
         Ok(self.entries.get(&name).expect("just committed"))
     }
 
-    /// Looks up one committed row by its encoded B+ tree key.
+    /// Looks up one committed row by its encoded primary key.
     pub fn get_row(
         &mut self,
         table_name: &str,
         key: &[u8],
     ) -> Result<Option<Vec<Value>>, StorageError> {
-        let (root_page_id, columns) = {
-            let entry = self
-                .entries
-                .get(table_name)
-                .ok_or_else(|| StorageError::CorruptPage {
-                    page_id: 0,
-                    reason: format!("missing catalog entry for table '{table_name}'"),
-                })?;
-            (entry.root_page_id, entry.schema.columns.clone())
-        };
-
-        let Some(raw) = BTree::get(&mut self.pager, root_page_id, key)? else {
-            return Ok(None);
-        };
-        let row = decode_row(&raw, &columns)?;
-        Ok(Some(row))
+        self.get_row_in_tx(None, table_name, key)
     }
 
     /// Checks whether `key` exists in committed `table_name` without loading overflow pages.
     pub fn contains_key(&mut self, table_name: &str, key: &[u8]) -> Result<bool, StorageError> {
-        let root_page_id = self
-            .entries
-            .get(table_name)
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: 0,
-                reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .root_page_id;
-        BTree::contains_key(&mut self.pager, root_page_id, key)
+        self.contains_key_in_tx(None, table_name, key)
     }
 
-    /// Scans all committed `(encoded_key, decoded_row)` entries in ascending B+ tree key order.
+    /// Scans all committed `(primary_tree_key, decoded_row)` entries.
     pub fn scan_rows(&mut self, table_name: &str) -> Result<Vec<KeyedRow>, StorageError> {
-        let (root_page_id, columns) = {
-            let entry = self
-                .entries
-                .get(table_name)
-                .ok_or_else(|| StorageError::CorruptPage {
-                    page_id: 0,
-                    reason: format!("missing catalog entry for table '{table_name}'"),
-                })?;
-            (entry.root_page_id, entry.schema.columns.clone())
-        };
-
-        let raw_entries = BTree::scan_all(&mut self.pager, root_page_id)?;
-        let mut out = Vec::with_capacity(raw_entries.len());
-        for (key, val_bytes) in raw_entries {
-            let row = decode_row(&val_bytes, &columns)?;
-            out.push((key, row));
-        }
-        Ok(out)
+        self.scan_rows_in_tx(None, table_name)
     }
 
     /// Inserts pre-validated rows into `table_name` as one atomic WAL-committed transaction.
@@ -910,28 +1581,6 @@ impl PersistentStore {
     ) -> Result<(), StorageError> {
         let mut overlay = self.begin_overlay()?;
         self.insert_rows_in_tx(&mut overlay, table_name, rows)?;
-        self.commit_overlay_owned(overlay)
-    }
-
-    /// Applies pre-validated updates as one atomic WAL-committed transaction.
-    pub fn apply_updates(
-        &mut self,
-        table_name: &str,
-        delete_keys: &[Vec<u8>],
-        upserts: &[(Vec<u8>, Vec<Value>)],
-    ) -> Result<(), StorageError> {
-        let mut overlay = self.begin_overlay()?;
-        self.apply_updates_in_tx(&mut overlay, table_name, delete_keys, upserts)?;
-        self.commit_overlay_owned(overlay)
-    }
-
-    /// Deletes all `keys` from `table_name` as one atomic WAL-committed transaction.
-    pub fn delete_keys(&mut self, table_name: &str, keys: &[Vec<u8>]) -> Result<(), StorageError> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let mut overlay = self.begin_overlay()?;
-        self.delete_keys_in_tx(&mut overlay, table_name, keys)?;
         self.commit_overlay_owned(overlay)
     }
 
@@ -997,15 +1646,16 @@ impl PersistentStore {
             }
         }
 
-        // 3. Verify every table's B+ tree and overflow chains.
-        let table_roots: Vec<(String, u32)> = self
-            .entries
-            .iter()
-            .map(|(name, e)| (name.clone(), e.root_page_id))
-            .collect();
+        // 3. Verify every table's primary B+ tree, optional PK-map, and all secondary indexes,
+        //    asserting exact row count match across primary <-> PK-map <-> every secondary index!
+        let snapshot_entries: Vec<CatalogEntry> = self.entries.values().cloned().collect();
         let mut table_stats = BTreeMap::new();
-        for (name, root_pid) in table_roots {
-            let (stats, owned) = BTree::verify_integrity(&mut self.pager, root_pid)?;
+        let mut pk_map_stats = BTreeMap::new();
+        let mut index_stats = BTreeMap::new();
+
+        for entry in snapshot_entries {
+            let name = entry.schema.name;
+            let (stats, owned) = BTree::verify_integrity(&mut self.pager, entry.root_page_id)?;
             for pid in owned {
                 if !accounted.insert(pid) {
                     return Err(StorageError::CorruptPage {
@@ -1016,6 +1666,62 @@ impl PersistentStore {
                     });
                 }
             }
+            let primary_count = stats.entry_count;
+
+            if entry.pk_index_root_page != INVALID_PAGE_ID {
+                let (pm_stats, pm_owned) =
+                    BTree::verify_integrity(&mut self.pager, entry.pk_index_root_page)?;
+                for pid in pm_owned {
+                    if !accounted.insert(pid) {
+                        return Err(StorageError::CorruptPage {
+                            page_id: pid,
+                            reason: format!(
+                                "page {pid} double-owned (conflict while verifying PK map of '{name}')"
+                            ),
+                        });
+                    }
+                }
+                if pm_stats.entry_count != primary_count {
+                    return Err(StorageError::CorruptPage {
+                        page_id: entry.pk_index_root_page,
+                        reason: format!(
+                            "table '{name}' PK map entry count {} != primary row count {primary_count}",
+                            pm_stats.entry_count
+                        ),
+                    });
+                }
+                pk_map_stats.insert(name.clone(), pm_stats);
+            }
+
+            let mut per_table_idx = BTreeMap::new();
+            for idx in &entry.schema.indexes {
+                let (istats, iowned) = BTree::verify_integrity(&mut self.pager, idx.root_page_id)?;
+                for pid in iowned {
+                    if !accounted.insert(pid) {
+                        return Err(StorageError::CorruptPage {
+                            page_id: pid,
+                            reason: format!(
+                                "page {pid} double-owned (conflict while verifying index '{}.{}')",
+                                name, idx.name
+                            ),
+                        });
+                    }
+                }
+                if istats.entry_count != primary_count {
+                    return Err(StorageError::CorruptPage {
+                        page_id: idx.root_page_id,
+                        reason: format!(
+                            "index '{}.{}' entry count {} != primary row count {primary_count}",
+                            name, idx.name, istats.entry_count
+                        ),
+                    });
+                }
+                per_table_idx.insert(idx.name.clone(), istats);
+            }
+            if !per_table_idx.is_empty() {
+                index_stats.insert(name.clone(), per_table_idx);
+            }
+
             table_stats.insert(name, stats);
         }
 
@@ -1036,8 +1742,200 @@ impl PersistentStore {
             catalog_pages: catalog_page_ids.len() as u32,
             free_pages: free_ids.len() as u32,
             tables: table_stats,
+            pk_map_stats,
+            index_stats,
         })
     }
+}
+
+fn get_keyed_row_by_pk_with_pager<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    raw_pk: &[u8],
+) -> Result<Option<KeyedRow>, StorageError> {
+    let primary_key_bytes: Vec<u8> = if entry.pk_index_root_page != INVALID_PAGE_ID {
+        let Some(rid_bytes) = BTree::get(pager, entry.pk_index_root_page, raw_pk)? else {
+            return Ok(None);
+        };
+        rid_bytes
+    } else {
+        raw_pk.to_vec()
+    };
+    let Some(raw) = BTree::get(pager, entry.root_page_id, &primary_key_bytes)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        primary_key_bytes,
+        decode_row(&raw, &entry.schema.columns)?,
+    )))
+}
+
+fn scan_rows_with_pager<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+) -> Result<Vec<KeyedRow>, StorageError> {
+    if entry.pk_index_root_page != INVALID_PAGE_ID {
+        let pk_entries = BTree::scan_all(pager, entry.pk_index_root_page)?;
+        let mut out = Vec::with_capacity(pk_entries.len());
+        for (_raw_pk, rid_bytes) in pk_entries {
+            let Some(val_bytes) = BTree::get(pager, entry.root_page_id, &rid_bytes)? else {
+                return Err(StorageError::CorruptPage {
+                    page_id: entry.root_page_id,
+                    reason: format!(
+                        "PK map points to missing RowID in table '{}'",
+                        entry.schema.name
+                    ),
+                });
+            };
+            let row = decode_row(&val_bytes, &entry.schema.columns)?;
+            out.push((rid_bytes, row));
+        }
+        Ok(out)
+    } else {
+        let raw_entries = BTree::scan_all(pager, entry.root_page_id)?;
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for (key, val_bytes) in raw_entries {
+            let row = decode_row(&val_bytes, &entry.schema.columns)?;
+            out.push((key, row));
+        }
+        Ok(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_pk_range_with_pager<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    start: Option<&[u8]>,
+    start_inc: bool,
+    end: Option<&[u8]>,
+    end_inc: bool,
+    covering_only: bool,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Value>>, StorageError> {
+    if entry.pk_index_root_page != INVALID_PAGE_ID {
+        let pk_col = entry
+            .schema
+            .pk_index
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: entry.pk_index_root_page,
+                reason: "pk_index_root_page set without pk_index".to_owned(),
+            })?;
+        let pk_type = entry.schema.columns[pk_col].col_type;
+        let pk_entries = BTree::scan_range_limit(
+            pager,
+            entry.pk_index_root_page,
+            start,
+            start_inc,
+            end,
+            end_inc,
+            limit,
+        )?;
+        let mut out = Vec::with_capacity(pk_entries.len());
+        for (raw_pk, rid_bytes) in pk_entries {
+            if covering_only {
+                let mut row = vec![Value::Null; entry.schema.columns.len()];
+                row[pk_col] = decode_raw_pk(pk_type, &raw_pk)?;
+                out.push(row);
+            } else {
+                let Some(val_bytes) = BTree::get(pager, entry.root_page_id, &rid_bytes)? else {
+                    return Err(StorageError::CorruptPage {
+                        page_id: entry.root_page_id,
+                        reason: format!(
+                            "PK map points to missing RowID in table '{}'",
+                            entry.schema.name
+                        ),
+                    });
+                };
+                out.push(decode_row(&val_bytes, &entry.schema.columns)?);
+            }
+        }
+        Ok(out)
+    } else {
+        let raw_entries = BTree::scan_range_limit(
+            pager,
+            entry.root_page_id,
+            start,
+            start_inc,
+            end,
+            end_inc,
+            limit,
+        )?;
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for (_, val_bytes) in raw_entries {
+            out.push(decode_row(&val_bytes, &entry.schema.columns)?);
+        }
+        Ok(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    idx_pos: usize,
+    start: Option<&[u8]>,
+    start_inc: bool,
+    end: Option<&[u8]>,
+    end_inc: bool,
+    covering_only: bool,
+    limit: Option<usize>,
+) -> Result<Vec<Vec<Value>>, StorageError> {
+    let idx_def = &entry.schema.indexes[idx_pos];
+    let clustered_pk_type = if entry.layout_mode == TableLayoutMode::Clustered {
+        entry
+            .schema
+            .pk_index
+            .map(|c| entry.schema.columns[c].col_type)
+    } else {
+        None
+    };
+    let raw_entries = BTree::scan_range_limit(
+        pager,
+        idx_def.root_page_id,
+        start,
+        start_inc,
+        end,
+        end_inc,
+        limit,
+    )?;
+    let mut out = Vec::with_capacity(raw_entries.len());
+    for (sec_key, _) in raw_entries {
+        let (vals, loc) = decode_secondary_index_key(
+            &sec_key,
+            &entry.schema.columns,
+            &idx_def.columns,
+            clustered_pk_type,
+        )?;
+        if covering_only {
+            let mut row = vec![Value::Null; entry.schema.columns.len()];
+            for (&col_idx, val) in idx_def.columns.iter().zip(vals) {
+                row[col_idx] = val;
+            }
+            if let (Some(pk_col), DecodedLocator::Clustered { pk_val, .. }) =
+                (entry.schema.pk_index, loc)
+            {
+                row[pk_col] = pk_val;
+            }
+            out.push(row);
+        } else {
+            let primary_key: &[u8] = match &loc {
+                DecodedLocator::Clustered { raw_pk, .. } => raw_pk.as_slice(),
+                DecodedLocator::RowId { raw_key, .. } => raw_key.as_slice(),
+            };
+            let Some(val_bytes) = BTree::get(pager, entry.root_page_id, primary_key)? else {
+                return Err(StorageError::CorruptPage {
+                    page_id: entry.root_page_id,
+                    reason: format!(
+                        "secondary index '{}.{}' points to missing primary row",
+                        entry.schema.name, idx_def.name
+                    ),
+                });
+            };
+            out.push(decode_row(&val_bytes, &entry.schema.columns)?);
+        }
+    }
+    Ok(out)
 }
 
 fn encode_catalog(entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
@@ -1049,6 +1947,7 @@ fn encode_catalog(entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
         out.extend_from_slice(&entry.table_id.to_le_bytes());
         out.push(entry.layout_mode as u8);
         out.extend_from_slice(&entry.root_page_id.to_le_bytes());
+        out.extend_from_slice(&entry.pk_index_root_page.to_le_bytes());
         out.extend_from_slice(&entry.next_row_id.to_le_bytes());
 
         let name_bytes = entry.schema.name.as_bytes();
@@ -1075,6 +1974,7 @@ fn encode_catalog(entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
             let (type_tag, type_arg) = match col.col_type {
                 ColumnType::Int => (COL_TYPE_INT, 0u32),
                 ColumnType::BigInt => (COL_TYPE_BIGINT, 0u32),
+                ColumnType::Double => (COL_TYPE_DOUBLE, 0u32),
                 ColumnType::Varchar(n) => (COL_TYPE_VARCHAR, n),
             };
             out.push(type_tag);
@@ -1088,6 +1988,19 @@ fn encode_catalog(entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
                 flags |= COL_FLAG_PRIMARY_KEY;
             }
             out.push(flags);
+        }
+
+        out.extend_from_slice(&(entry.schema.indexes.len() as u16).to_le_bytes());
+        for idx in &entry.schema.indexes {
+            let iname = idx.name.as_bytes();
+            out.extend_from_slice(&(iname.len() as u16).to_le_bytes());
+            out.extend_from_slice(iname);
+            out.push(u8::from(idx.unique));
+            out.extend_from_slice(&idx.root_page_id.to_le_bytes());
+            out.extend_from_slice(&(idx.columns.len() as u16).to_le_bytes());
+            for &cidx in &idx.columns {
+                out.extend_from_slice(&(cidx as u16).to_le_bytes());
+            }
         }
     }
 
@@ -1118,7 +2031,7 @@ fn decode_catalog(
     let mut pos = 0usize;
     let ver_bytes = read_exact_slice(&mut pos, 4)?;
     let ver = u32::from_le_bytes([ver_bytes[0], ver_bytes[1], ver_bytes[2], ver_bytes[3]]);
-    if ver != CATALOG_FORMAT_VERSION {
+    if ver != CATALOG_FORMAT_VERSION_V1 && ver != CATALOG_FORMAT_VERSION {
         return Err(corrupt(format!(
             "unsupported catalog payload version {ver}"
         )));
@@ -1143,6 +2056,19 @@ fn decode_catalog(
                 "catalog table root_page_id {root_page_id} out of bounds (total_pages={total_pages})"
             )));
         }
+
+        let pk_index_root_page = if ver >= CATALOG_FORMAT_VERSION {
+            let pkr_b = read_exact_slice(&mut pos, 4)?;
+            let pkr = u32::from_le_bytes([pkr_b[0], pkr_b[1], pkr_b[2], pkr_b[3]]);
+            if pkr >= total_pages {
+                return Err(corrupt(format!(
+                    "catalog pk_index_root_page {pkr} out of bounds (total_pages={total_pages})"
+                )));
+            }
+            pkr
+        } else {
+            INVALID_PAGE_ID
+        };
 
         let nrid_b = read_exact_slice(&mut pos, 8)?;
         let next_row_id = u64::from_le_bytes([
@@ -1182,6 +2108,7 @@ fn decode_catalog(
             let col_type = match type_tag {
                 COL_TYPE_INT => ColumnType::Int,
                 COL_TYPE_BIGINT => ColumnType::BigInt,
+                COL_TYPE_DOUBLE => ColumnType::Double,
                 COL_TYPE_VARCHAR => {
                     if type_arg == 0 || type_arg > 65_535 {
                         return Err(corrupt(format!(
@@ -1223,10 +2150,64 @@ fn decode_catalog(
             }
         };
 
+        let mut indexes = Vec::new();
+        if ver >= CATALOG_FORMAT_VERSION {
+            let idx_count_b = read_exact_slice(&mut pos, 2)?;
+            let idx_count = u16::from_le_bytes([idx_count_b[0], idx_count_b[1]]) as usize;
+            indexes.reserve(idx_count);
+            for _ in 0..idx_count {
+                let iname_len_b = read_exact_slice(&mut pos, 2)?;
+                let iname_len = u16::from_le_bytes([iname_len_b[0], iname_len_b[1]]) as usize;
+                let iname_bytes = read_exact_slice(&mut pos, iname_len)?;
+                let iname = std::str::from_utf8(iname_bytes)
+                    .map_err(|err| corrupt(format!("invalid UTF-8 index name in catalog: {err}")))?
+                    .to_owned();
+
+                let unique_b = read_exact_slice(&mut pos, 1)?[0];
+                if unique_b > 1 {
+                    return Err(corrupt(format!(
+                        "invalid unique flag {unique_b} for index '{name}.{iname}'"
+                    )));
+                }
+                let iroot_b = read_exact_slice(&mut pos, 4)?;
+                let iroot = u32::from_le_bytes([iroot_b[0], iroot_b[1], iroot_b[2], iroot_b[3]]);
+                if iroot == INVALID_PAGE_ID || iroot >= total_pages {
+                    return Err(corrupt(format!(
+                        "catalog index '{name}.{iname}' root_page_id {iroot} out of bounds (total_pages={total_pages})"
+                    )));
+                }
+                let icol_count_b = read_exact_slice(&mut pos, 2)?;
+                let icol_count = u16::from_le_bytes([icol_count_b[0], icol_count_b[1]]) as usize;
+                if icol_count == 0 {
+                    return Err(corrupt(format!(
+                        "catalog index '{name}.{iname}' has 0 columns"
+                    )));
+                }
+                let mut icols = Vec::with_capacity(icol_count);
+                for _ in 0..icol_count {
+                    let cb = read_exact_slice(&mut pos, 2)?;
+                    let cidx = u16::from_le_bytes([cb[0], cb[1]]) as usize;
+                    if cidx >= columns.len() {
+                        return Err(corrupt(format!(
+                            "catalog index '{name}.{iname}' column index {cidx} out of bounds"
+                        )));
+                    }
+                    icols.push(cidx);
+                }
+                indexes.push(IndexDef {
+                    name: iname,
+                    columns: icols,
+                    unique: unique_b == 1,
+                    root_page_id: iroot,
+                });
+            }
+        }
+
         let schema = TableSchema {
             name: name.clone(),
             columns,
             pk_index,
+            indexes,
         };
         if entries
             .insert(
@@ -1236,6 +2217,7 @@ fn decode_catalog(
                     schema,
                     layout_mode,
                     root_page_id,
+                    pk_index_root_page,
                     next_row_id,
                 },
             )

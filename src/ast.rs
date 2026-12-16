@@ -11,11 +11,14 @@ pub struct Ident<'a> {
     pub span: Span,
 }
 
-/// Parsed SQL statement (Stage 1 DML/DDL + Stage 2 startup/session + Stage 4 transactions).
+/// Parsed SQL statement (Stage 1–5 DML/DDL, startup/session, transactions, indexes, EXPLAIN).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement<'a> {
-    Select(SelectStmt<'a>),
+    Select(Box<SelectStmt<'a>>),
+    Explain(Box<SelectStmt<'a>>),
     CreateTable(CreateTableStmt<'a>),
+    CreateIndex(CreateIndexStmt<'a>),
+    DropIndex(DropIndexStmt<'a>),
     Insert(InsertStmt<'a>),
     Update(UpdateStmt<'a>),
     Delete(DeleteStmt<'a>),
@@ -35,7 +38,7 @@ pub enum SysVarScope {
     Global,
 }
 
-/// Supported `SET` statements in Stage 2.
+/// Supported `SET` statements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetStmt<'a> {
     SqlMode {
@@ -69,16 +72,38 @@ pub enum AutocommitValue<'a> {
     Str(Cow<'a, str>),
 }
 
+/// One item in a `SELECT` projection list (`*`, `alias.*`, or `expr [AS alias]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectItem<'a> {
-    pub expr: Expr<'a>,
-    pub raw_text: &'a str,
+pub enum SelectProjectionItem<'a> {
+    Wildcard {
+        table: Option<Ident<'a>>,
+        span: Span,
+    },
+    Expr {
+        expr: Expr<'a>,
+        alias: Option<Ident<'a>>,
+        raw_text: &'a str,
+    },
+}
+
+/// Table reference with optional alias in `FROM` or `JOIN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRef<'a> {
+    pub name: Ident<'a>,
+    pub alias: Option<Ident<'a>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    Inner,
+    Left,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WhereEq<'a> {
-    pub column: Ident<'a>,
-    pub value: Expr<'a>,
+pub struct JoinClause<'a> {
+    pub join_type: JoinType,
+    pub table: TableRef<'a>,
+    pub on: Expr<'a>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,18 +113,28 @@ pub enum SortDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrderBy<'a> {
-    pub column: Ident<'a>,
+pub struct OrderByItem<'a> {
+    pub expr: Expr<'a>,
     pub direction: SortDirection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitClause {
+    pub count: usize,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectStmt<'a> {
-    pub projection: Vec<SelectItem<'a>>,
-    pub from: Option<Ident<'a>>,
-    pub where_clause: Option<WhereEq<'a>>,
-    pub order_by: Option<OrderBy<'a>>,
-    pub limit: Option<usize>,
+    pub distinct: bool,
+    pub projection: Vec<SelectProjectionItem<'a>>,
+    pub from: Option<TableRef<'a>>,
+    pub joins: Vec<JoinClause<'a>>,
+    pub where_clause: Option<Expr<'a>>,
+    pub group_by: Vec<Expr<'a>>,
+    pub having: Option<Expr<'a>>,
+    pub order_by: Vec<OrderByItem<'a>>,
+    pub limit: Option<LimitClause>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,12 +143,37 @@ pub struct ColumnDefAst<'a> {
     pub col_type: ColumnType,
     pub not_null: bool,
     pub primary_key: bool,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableIndexAst<'a> {
+    pub name: Option<Ident<'a>>,
+    pub columns: Vec<Ident<'a>>,
+    pub unique: bool,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableStmt<'a> {
     pub table: Ident<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
+    pub table_pk: Option<Ident<'a>>,
+    pub table_indexes: Vec<TableIndexAst<'a>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateIndexStmt<'a> {
+    pub name: Ident<'a>,
+    pub table: Ident<'a>,
+    pub columns: Vec<Ident<'a>>,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropIndexStmt<'a> {
+    pub name: Ident<'a>,
+    pub table: Ident<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,19 +193,38 @@ pub struct Assignment<'a> {
 pub struct UpdateStmt<'a> {
     pub table: Ident<'a>,
     pub assignments: Vec<Assignment<'a>>,
-    pub where_clause: Option<WhereEq<'a>>,
+    pub where_clause: Option<Expr<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteStmt<'a> {
     pub table: Ident<'a>,
-    pub where_clause: Option<WhereEq<'a>>,
+    pub where_clause: Option<Expr<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
     Add,
     Sub,
+    Mul,
+    Eq,
+    Neq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFunc {
+    CountStar,
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,19 +235,44 @@ pub struct Expr<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprKind<'a> {
+    NullLit,
+    BoolLit(bool),
     IntLit(i128),
     StrLit(Cow<'a, str>),
     Placeholder(usize),
-    Column(Ident<'a>),
+    Column {
+        table: Option<Ident<'a>>,
+        column: Ident<'a>,
+    },
     SysVar {
         scope: Option<SysVarScope>,
         name: &'a str,
     },
     UnaryPos(Box<Expr<'a>>),
     UnaryNeg(Box<Expr<'a>>),
+    Not(Box<Expr<'a>>),
     Binary {
         op: BinaryOp,
         left: Box<Expr<'a>>,
         right: Box<Expr<'a>>,
+    },
+    IsNull {
+        expr: Box<Expr<'a>>,
+        negated: bool,
+    },
+    Between {
+        expr: Box<Expr<'a>>,
+        low: Box<Expr<'a>>,
+        high: Box<Expr<'a>>,
+        negated: bool,
+    },
+    InList {
+        expr: Box<Expr<'a>>,
+        list: Vec<Expr<'a>>,
+        negated: bool,
+    },
+    Aggregate {
+        func: AggFunc,
+        arg: Option<Box<Expr<'a>>>,
     },
 }

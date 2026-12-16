@@ -90,12 +90,66 @@ impl SqlError {
     }
 
     pub fn duplicate_primary_key(table: &str, key_display: &str) -> Self {
+        Self::duplicate_key(table, "PRIMARY", key_display)
+    }
+
+    pub fn duplicate_key(table: &str, key_name: &str, key_display: &str) -> Self {
         Self::new(
             ErrorCategory::Constraint,
             1062,
             "23000",
-            format!("Duplicate entry '{key_display}' for key '{table}.PRIMARY'"),
+            format!("Duplicate entry '{key_display}' for key '{table}.{key_name}'"),
             None,
+        )
+    }
+
+    pub fn cannot_be_null(column: &str) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1048,
+            "23000",
+            format!("Column '{column}' cannot be null"),
+            None,
+        )
+    }
+
+    pub fn duplicate_key_name(index_name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1061,
+            "42000",
+            format!("Duplicate key name '{index_name}'"),
+            span,
+        )
+    }
+
+    pub fn unknown_index(index_name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1091,
+            "42000",
+            format!("Can't DROP '{index_name}'; check that column/key exists"),
+            span,
+        )
+    }
+
+    pub fn ambiguous_column(column: &str, context: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownColumn,
+            1052,
+            "23000",
+            format!("Column '{column}' in {context} is ambiguous"),
+            span,
+        )
+    }
+
+    pub fn non_unique_table_alias(alias: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::DuplicateTable,
+            1066,
+            "42000",
+            format!("Not unique table/alias: '{alias}'"),
+            span,
         )
     }
 

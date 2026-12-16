@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod catalog;
 pub mod error;
+pub mod exec;
 pub mod lexer;
 pub mod parser;
 pub mod protocol;
@@ -11,7 +12,7 @@ pub mod session;
 pub mod storage;
 pub mod types;
 
-pub use catalog::{Catalog, ColumnDef, SharedCatalog, Table, TableSchema};
+pub use catalog::{Catalog, ColumnDef, IndexDef, SharedCatalog, Table, TableSchema};
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;
 pub use parser::parse_statement;
@@ -31,6 +32,6 @@ pub use storage::{
     CatalogEntry, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
 };
 pub use types::{
-    ColumnMeta, ColumnType, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING,
-    QueryOutput, Value,
+    ColumnMeta, ColumnType, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG,
+    MYSQL_TYPE_VAR_STRING, QueryOutput, TriBool, Value,
 };

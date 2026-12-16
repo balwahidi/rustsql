@@ -1,19 +1,25 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::MutexGuard;
 
 use crate::ast::{
-    AutocommitValue, BinaryOp, CreateTableStmt, DeleteStmt, Expr, ExprKind, Ident, InsertStmt,
-    SelectItem, SelectStmt, SetStmt, SortDirection, Statement, UpdateStmt, WhereEq,
+    AutocommitValue, CreateIndexStmt, CreateTableStmt, DeleteStmt, DropIndexStmt, Expr, Ident,
+    InsertStmt, SelectStmt, SetStmt, Statement, UpdateStmt,
 };
-use crate::catalog::{Catalog, ColumnDef, SharedCatalog, Table, TableSchema, TableStorage};
-use crate::error::{ErrorCategory, Span, SqlError};
+use crate::catalog::{Catalog, ColumnDef, IndexDef, SharedCatalog, Table, TableSchema};
+use crate::error::{Span, SqlError};
+use crate::exec::{
+    EvalCtx, QueryStore, coerce_for_column, eval_single_table_expr, eval_single_table_where,
+    execute_explain, execute_select, try_extract_dml_point_pk, validate_single_table_expr,
+};
 use crate::parser::parse_statement;
-use crate::storage::format::{MAX_KEY_BYTES, StorageError, encode_i32_key, encode_i64_key};
+use crate::storage::format::{decode_u64_key, encode_index_prefix};
 use crate::storage::tx::{TxOverlay, WriteLockGuard};
-use crate::storage::{KeyedRow, PersistentStore};
+use crate::storage::{
+    KeyedRow, PersistentStore, RowUpdateOp, TableLayoutMode, build_secondary_index_key,
+    encode_raw_pk, encode_row_locator,
+};
 use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value};
 
 /// Server version string advertised in `HandshakeV10` and `SELECT @@version`.
@@ -30,7 +36,7 @@ pub struct WarningEntry {
     pub message: String,
 }
 
-/// Session configuration controlling SQL mode, row-count mode, and parser bounds.
+/// Session configuration controlling SQL mode, row-count mode, planner oracle, and parser bounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfig {
     /// Enforce strict integer range and VARCHAR length checks (default: `true`).
@@ -53,6 +59,9 @@ pub struct SessionConfig {
     pub port: u16,
     /// Active connection collation (`utf8mb4_bin` or `utf8mb4_0900_ai_ci`).
     pub collation_connection: String,
+    /// Correctness oracle switch: when `true`, disables all index access paths and indexed joins,
+    /// forcing full table scans (`ALL`) for differential comparison against indexed plans.
+    pub force_full_scan: bool,
 }
 
 impl SessionConfig {
@@ -78,6 +87,7 @@ impl Default for SessionConfig {
             connection_id: 0,
             port: 0,
             collation_connection: "utf8mb4_bin".to_owned(),
+            force_full_scan: false,
         }
     }
 }
@@ -108,15 +118,11 @@ impl Deref for CatalogGuard<'_> {
 
 #[derive(Debug)]
 enum ActiveTxState {
-    /// Transaction opened (`BEGIN` / `START TRANSACTION` / `autocommit=0`), no writes yet.
-    /// Does not hold `WriteGate` or allocate a dirty-page overlay until the first mutating stmt.
     ReadOnly,
-    /// Persistent transaction holding optional `WriteLockGuard` (for `SharedCatalog`) + private `TxOverlay`.
     Persistent {
         write_guard: Option<WriteLockGuard>,
         overlay: Box<TxOverlay>,
     },
-    /// In-memory transaction holding optional `WriteLockGuard` (for `SharedCatalog`) + private table snapshot.
     InMemory {
         write_guard: Option<WriteLockGuard>,
         tables: BTreeMap<String, Table>,
@@ -143,12 +149,6 @@ impl ActiveTx {
             | ActiveTxState::InMemory { write_guard, .. } => write_guard.is_some(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct EvalCtx<'a> {
-    config: &'a SessionConfig,
-    autocommit: bool,
 }
 
 /// Stateful SQL execution session backed by either an in-memory or persistent `Catalog`.
@@ -186,7 +186,6 @@ impl Session {
         }
     }
 
-    /// Creates a session owning an existing `Catalog` (in-memory or persistent).
     pub fn with_owned_catalog(config: SessionConfig, catalog: Catalog) -> Self {
         Self {
             config,
@@ -198,12 +197,10 @@ impl Session {
         }
     }
 
-    /// Opens or initializes a persistent session backed by `data_dir` with default config.
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, SqlError> {
         Self::open_with_config(SessionConfig::default(), data_dir)
     }
 
-    /// Opens or initializes a persistent session backed by `data_dir` with `config`.
     pub fn open_with_config(
         config: SessionConfig,
         data_dir: impl AsRef<Path>,
@@ -212,8 +209,6 @@ impl Session {
         Ok(Self::with_owned_catalog(config, catalog))
     }
 
-    /// Creates a session backed by a thread-safe `SharedCatalog` so multiple connections
-    /// share committed tables and rows while retaining independent `SessionConfig` state.
     pub fn with_shared_catalog(config: SessionConfig, catalog: SharedCatalog) -> Self {
         Self {
             config,
@@ -233,12 +228,10 @@ impl Session {
         &mut self.config
     }
 
-    /// Returns whether this session is currently in `autocommit = 1` mode.
     pub fn autocommit(&self) -> bool {
         self.autocommit
     }
 
-    /// Returns whether this session currently has an active (explicit or implicit) transaction.
     pub fn in_transaction(&self) -> bool {
         self.active_tx.is_some()
     }
@@ -250,7 +243,6 @@ impl Session {
         }
     }
 
-    /// Runs a read-only closure against the underlying catalog (locking if shared).
     pub fn with_catalog<R>(&self, f: impl FnOnce(&Catalog) -> R) -> R {
         match &self.catalog {
             CatalogBackend::Owned(c) => f(c),
@@ -261,7 +253,6 @@ impl Session {
         }
     }
 
-    /// Runs a mutable closure against the underlying catalog (locking if shared).
     pub fn with_catalog_mut<R>(&mut self, f: impl FnOnce(&mut Catalog) -> R) -> R {
         match &mut self.catalog {
             CatalogBackend::Owned(c) => f(c),
@@ -272,7 +263,6 @@ impl Session {
         }
     }
 
-    /// Flushes and checkpoints committed pages if this session is backed by a persistent catalog.
     pub fn flush(&mut self) -> Result<(), SqlError> {
         match &mut self.catalog {
             CatalogBackend::Owned(c) => c.flush(),
@@ -289,7 +279,6 @@ impl Session {
         }
     }
 
-    /// Returns a guard dereferencing to the session's `Catalog` (locking if shared).
     pub fn catalog(&self) -> CatalogGuard<'_> {
         match &self.catalog {
             CatalogBackend::Owned(c) => CatalogGuard::Owned(c),
@@ -297,7 +286,6 @@ impl Session {
         }
     }
 
-    /// Returns the shared catalog handle if this session uses one.
     pub fn shared_catalog(&self) -> Option<&SharedCatalog> {
         match &self.catalog {
             CatalogBackend::Owned(_) => None,
@@ -305,17 +293,14 @@ impl Session {
         }
     }
 
-    /// Returns warnings/errors captured from the most recent statement (used by `SHOW WARNINGS`).
     pub fn last_warnings(&self) -> &[WarningEntry] {
         &self.last_warnings
     }
 
-    /// Returns optional MySQL `OK` packet info text for the most recent DML statement (e.g. `UPDATE`).
     pub fn last_info(&self) -> Option<&str> {
         self.last_info.as_deref()
     }
 
-    /// Rolls back any uncommitted transaction and clears all tables while preserving `SessionConfig`.
     pub fn reset(&mut self) {
         self.active_tx = None;
         self.autocommit = true;
@@ -373,7 +358,6 @@ impl Session {
                             .stage_commit(*overlay)
                             .map_err(SqlError::from)?
                     };
-                    // Release WriteGate (L1) BEFORE waiting on WAL sync so other writers batch!
                     drop(write_guard);
                     if let Some(ticket) = ticket {
                         sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
@@ -436,7 +420,6 @@ impl Session {
         Ok(())
     }
 
-    /// Validates and selects the current database (`USE <db>` / `COM_INIT_DB`).
     pub fn use_database(&mut self, db: &str, span: Option<Span>) -> Result<QueryOutput, SqlError> {
         self.last_info = None;
         if self.config.database.as_deref() == Some(db) {
@@ -462,12 +445,10 @@ impl Session {
         });
     }
 
-    /// Parses, binds, validates, and executes a single SQL statement without parameters.
     pub fn execute_one(&mut self, sql: &str) -> Result<QueryOutput, SqlError> {
         self.execute_with_params(sql, &[])
     }
 
-    /// Parses, binds, validates, and executes a single SQL statement with positional `?` parameters.
     pub fn execute_with_params(
         &mut self,
         sql: &str,
@@ -484,7 +465,6 @@ impl Session {
         self.execute_statement(&stmt, params)
     }
 
-    /// Executes an already-parsed statement against the session catalog.
     pub fn execute_statement(
         &mut self,
         stmt: &Statement<'_>,
@@ -496,8 +476,11 @@ impl Session {
         }
 
         let result = match stmt {
-            Statement::Select(s) => self.exec_select_stmt(s, params),
+            Statement::Select(s) => self.exec_query_stmt(s, params, false),
+            Statement::Explain(s) => self.exec_query_stmt(s, params, true),
             Statement::CreateTable(c) => self.exec_create_table_stmt(c),
+            Statement::CreateIndex(ci) => self.exec_create_index_stmt(ci),
+            Statement::DropIndex(di) => self.exec_drop_index_stmt(di),
             Statement::Insert(i) => self.exec_insert_stmt(i, params),
             Statement::Update(u) => {
                 let res = self.exec_update_stmt(u, params);
@@ -741,62 +724,74 @@ impl Session {
         })
     }
 
-    fn exec_select_stmt(
+    fn exec_query_stmt(
         &mut self,
         stmt: &SelectStmt<'_>,
         params: &[Value],
+        is_explain: bool,
     ) -> Result<QueryOutput, SqlError> {
         let ctx = EvalCtx {
             config: &self.config,
             autocommit: self.autocommit,
         };
-        let Some(from_ident) = &stmt.from else {
-            let mut columns = Vec::with_capacity(stmt.projection.len());
-            let mut row = Vec::with_capacity(stmt.projection.len());
-            for item in &stmt.projection {
-                let meta = resolve_select_meta(item, None, ctx, params)?;
-                let val = eval_projected_value(&item.expr, None, ctx, params, "field list")?;
-                columns.push(meta);
-                row.push(val);
+        let run = |qs: &mut QueryStore<'_>| -> Result<QueryOutput, SqlError> {
+            if is_explain {
+                execute_explain(qs, stmt, ctx, params)
+            } else {
+                execute_select(qs, stmt, ctx, params)
             }
-            let mut rows = vec![row];
-            if let Some(lim) = stmt.limit {
-                rows.truncate(lim);
-            }
-            return Ok(QueryOutput::Rows { columns, rows });
         };
 
         match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::InMemory { tables, .. }) => {
-                exec_select_in_memory(tables, ctx, stmt, from_ident, params)
+                let mut qs = QueryStore::InMemory { tables };
+                run(&mut qs)
             }
             Some(ActiveTxState::Persistent { overlay, .. }) => match &mut self.catalog {
                 CatalogBackend::Owned(cat) => {
                     let store = cat.persistent_store_mut().expect("persistent catalog");
-                    exec_select_persistent(store, Some(overlay), ctx, stmt, from_ident, params)
+                    let mut qs = QueryStore::Persistent {
+                        store,
+                        overlay: Some(overlay),
+                    };
+                    run(&mut qs)
                 }
                 CatalogBackend::Shared(sc) => {
                     let mut cat = sc.lock();
                     let store = cat.persistent_store_mut().expect("persistent catalog");
-                    exec_select_persistent(store, Some(overlay), ctx, stmt, from_ident, params)
+                    let mut qs = QueryStore::Persistent {
+                        store,
+                        overlay: Some(overlay),
+                    };
+                    run(&mut qs)
                 }
             },
             _ => match &mut self.catalog {
                 CatalogBackend::Owned(cat) => {
                     if let Some(store) = cat.persistent_store_mut() {
-                        exec_select_persistent(store, None, ctx, stmt, from_ident, params)
+                        let mut qs = QueryStore::Persistent {
+                            store,
+                            overlay: None,
+                        };
+                        run(&mut qs)
                     } else {
                         let tables = cat.in_memory_tables().expect("in-memory catalog");
-                        exec_select_in_memory(tables, ctx, stmt, from_ident, params)
+                        let mut qs = QueryStore::InMemory { tables };
+                        run(&mut qs)
                     }
                 }
                 CatalogBackend::Shared(sc) => {
                     let mut cat = sc.lock();
                     if let Some(store) = cat.persistent_store_mut() {
-                        exec_select_persistent(store, None, ctx, stmt, from_ident, params)
+                        let mut qs = QueryStore::Persistent {
+                            store,
+                            overlay: None,
+                        };
+                        run(&mut qs)
                     } else {
                         let tables = cat.in_memory_tables().expect("in-memory catalog");
-                        exec_select_in_memory(tables, ctx, stmt, from_ident, params)
+                        let mut qs = QueryStore::InMemory { tables };
+                        run(&mut qs)
                     }
                 }
             },
@@ -853,6 +848,149 @@ impl Session {
                             ));
                         }
                         cat.create_table(schema)?;
+                        None
+                    }
+                };
+                drop(write_guard);
+                if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
+                }
+                Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                })
+            }
+        }
+    }
+
+    fn exec_create_index_stmt(
+        &mut self,
+        stmt: &CreateIndexStmt<'_>,
+    ) -> Result<QueryOutput, SqlError> {
+        // Implicitly commit active tx first (MySQL DDL boundary).
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+
+        let write_guard = self.acquire_write_guard();
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                if let Some(store) = cat.persistent_store_mut() {
+                    let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                    let index = validate_and_check_create_index_persistent(store, &overlay, stmt)?;
+                    store
+                        .create_index_in_tx(&mut overlay, stmt.table.name.as_ref(), index)
+                        .map_err(SqlError::from)?;
+                    store
+                        .commit_overlay_owned(overlay)
+                        .map_err(SqlError::from)?;
+                } else {
+                    let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+                    exec_create_index_in_memory(tables, stmt)?;
+                }
+                Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                })
+            }
+            CatalogBackend::Shared(sc) => {
+                let maybe_ticket = {
+                    let mut cat = sc.lock();
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        let index =
+                            validate_and_check_create_index_persistent(store, &overlay, stmt)?;
+                        store
+                            .create_index_in_tx(&mut overlay, stmt.table.name.as_ref(), index)
+                            .map_err(SqlError::from)?;
+                        store.stage_commit(overlay).map_err(SqlError::from)?
+                    } else {
+                        let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+                        exec_create_index_in_memory(tables, stmt)?;
+                        None
+                    }
+                };
+                drop(write_guard);
+                if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
+                }
+                Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                })
+            }
+        }
+    }
+
+    fn exec_drop_index_stmt(&mut self, stmt: &DropIndexStmt<'_>) -> Result<QueryOutput, SqlError> {
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+
+        let write_guard = self.acquire_write_guard();
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                if let Some(store) = cat.persistent_store_mut() {
+                    let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                    let idx_pos = validate_drop_index_pos(
+                        overlay
+                            .staged_entries
+                            .get(stmt.table.name.as_ref())
+                            .map(|e| &e.schema),
+                        stmt,
+                    )?;
+                    store
+                        .drop_index_in_tx(&mut overlay, stmt.table.name.as_ref(), idx_pos)
+                        .map_err(SqlError::from)?;
+                    store
+                        .commit_overlay_owned(overlay)
+                        .map_err(SqlError::from)?;
+                } else {
+                    let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+                    let idx_pos = validate_drop_index_pos(
+                        tables.get(stmt.table.name.as_ref()).map(|t| &t.schema),
+                        stmt,
+                    )?;
+                    tables
+                        .get_mut(stmt.table.name.as_ref())
+                        .expect("validated table")
+                        .drop_index(idx_pos);
+                }
+                Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                })
+            }
+            CatalogBackend::Shared(sc) => {
+                let maybe_ticket = {
+                    let mut cat = sc.lock();
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        let idx_pos = validate_drop_index_pos(
+                            overlay
+                                .staged_entries
+                                .get(stmt.table.name.as_ref())
+                                .map(|e| &e.schema),
+                            stmt,
+                        )?;
+                        store
+                            .drop_index_in_tx(&mut overlay, stmt.table.name.as_ref(), idx_pos)
+                            .map_err(SqlError::from)?;
+                        store.stage_commit(overlay).map_err(SqlError::from)?
+                    } else {
+                        let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+                        let idx_pos = validate_drop_index_pos(
+                            tables.get(stmt.table.name.as_ref()).map(|t| &t.schema),
+                            stmt,
+                        )?;
+                        tables
+                            .get_mut(stmt.table.name.as_ref())
+                            .expect("validated table")
+                            .drop_index(idx_pos);
                         None
                     }
                 };
@@ -975,7 +1113,6 @@ impl Session {
                         (output, None)
                     }
                 };
-                // Release WriteGate (L1) BEFORE waiting on WAL group-commit sync!
                 drop(write_guard);
                 if let Some(ticket) = maybe_ticket {
                     sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
@@ -1064,10 +1201,35 @@ impl Session {
     }
 }
 
+// ============================================================================
+// DDL Validation Helpers (CREATE TABLE, CREATE INDEX, DROP INDEX)
+// ============================================================================
+
+fn allocate_auto_index_name(base: &str, existing: &[IndexDef]) -> String {
+    if !existing
+        .iter()
+        .any(|idx| idx.name.eq_ignore_ascii_case(base))
+    {
+        return base.to_owned();
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base}_{n}");
+        if !existing
+            .iter()
+            .any(|idx| idx.name.eq_ignore_ascii_case(&cand))
+        {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
 fn validate_create_table_schema(stmt: &CreateTableStmt<'_>) -> Result<TableSchema, SqlError> {
     let mut seen_cols: Vec<String> = Vec::with_capacity(stmt.columns.len());
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(stmt.columns.len());
     let mut pk_index: Option<usize> = None;
+    let mut inline_uniques: Vec<usize> = Vec::new();
 
     for (idx, col) in stmt.columns.iter().enumerate() {
         let name = col.name.name.as_ref();
@@ -1080,6 +1242,9 @@ fn validate_create_table_schema(stmt: &CreateTableStmt<'_>) -> Result<TableSchem
             }
             pk_index = Some(idx);
         }
+        if col.unique && !col.primary_key {
+            inline_uniques.push(idx);
+        }
         seen_cols.push(name.to_owned());
         columns.push(ColumnDef {
             name: name.to_owned(),
@@ -1089,110 +1254,209 @@ fn validate_create_table_schema(stmt: &CreateTableStmt<'_>) -> Result<TableSchem
         });
     }
 
+    if let Some(ref pk_ident) = stmt.table_pk {
+        if pk_index.is_some() {
+            return Err(SqlError::multiple_primary_keys(Some(pk_ident.span)));
+        }
+        let found = columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(pk_ident.name.as_ref()))
+            .ok_or_else(|| {
+                SqlError::unknown_column(pk_ident.name.as_ref(), "primary key", Some(pk_ident.span))
+            })?;
+        columns[found].primary_key = true;
+        columns[found].not_null = true;
+        pk_index = Some(found);
+    }
+
+    let mut indexes: Vec<IndexDef> = Vec::new();
+
+    // Inline column `UNIQUE` constraints become unique secondary indexes.
+    for col_idx in inline_uniques {
+        let name = allocate_auto_index_name(&columns[col_idx].name, &indexes);
+        indexes.push(IndexDef {
+            name,
+            columns: vec![col_idx],
+            unique: true,
+            root_page_id: 0,
+        });
+    }
+
+    // Table-level `[UNIQUE] INDEX|KEY [<name>] (<cols...>)` definitions.
+    for tidx in &stmt.table_indexes {
+        let mut col_indices = Vec::with_capacity(tidx.columns.len());
+        for c_ident in &tidx.columns {
+            let pos = columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(c_ident.name.as_ref()))
+                .ok_or_else(|| {
+                    SqlError::unknown_column(c_ident.name.as_ref(), "key list", Some(c_ident.span))
+                })?;
+            if col_indices.contains(&pos) {
+                return Err(SqlError::duplicate_column(
+                    c_ident.name.as_ref(),
+                    Some(c_ident.span),
+                ));
+            }
+            col_indices.push(pos);
+        }
+        let idx_name = match &tidx.name {
+            Some(ident) => {
+                if ident.name.eq_ignore_ascii_case("PRIMARY")
+                    || indexes
+                        .iter()
+                        .any(|i| i.name.eq_ignore_ascii_case(ident.name.as_ref()))
+                {
+                    return Err(SqlError::duplicate_key_name(
+                        ident.name.as_ref(),
+                        Some(ident.span),
+                    ));
+                }
+                ident.name.as_ref().to_owned()
+            }
+            None => allocate_auto_index_name(&columns[col_indices[0]].name, &indexes),
+        };
+        indexes.push(IndexDef {
+            name: idx_name,
+            columns: col_indices,
+            unique: tidx.unique,
+            root_page_id: 0,
+        });
+    }
+
     Ok(TableSchema {
         name: stmt.table.name.as_ref().to_owned(),
         columns,
         pk_index,
+        indexes,
     })
 }
 
-fn exec_select_in_memory(
-    tables: &BTreeMap<String, Table>,
-    ctx: EvalCtx<'_>,
-    stmt: &SelectStmt<'_>,
-    from_ident: &Ident<'_>,
-    params: &[Value],
-) -> Result<QueryOutput, SqlError> {
-    let table = tables
-        .get(from_ident.name.as_ref())
-        .ok_or_else(|| SqlError::unknown_table(from_ident.name.as_ref(), Some(from_ident.span)))?;
-    let schema = &table.schema;
-
-    // Validate projection and build column metadata upfront (preserved even on empty results).
-    let mut columns = Vec::with_capacity(stmt.projection.len());
-    for item in &stmt.projection {
-        columns.push(resolve_select_meta(item, Some(schema), ctx, params)?);
+fn build_validated_index_def(
+    schema: &TableSchema,
+    stmt: &CreateIndexStmt<'_>,
+) -> Result<IndexDef, SqlError> {
+    let idx_name = stmt.name.name.as_ref();
+    if idx_name.eq_ignore_ascii_case("PRIMARY") || schema.find_index(idx_name).is_some() {
+        return Err(SqlError::duplicate_key_name(idx_name, Some(stmt.name.span)));
     }
-
-    // Validate ORDER BY column upfront (even if WHERE matches 0 rows).
-    let order_col_idx = match &stmt.order_by {
-        Some(ob) => {
-            let (idx, _) = schema.find_column(ob.column.name.as_ref()).ok_or_else(|| {
-                SqlError::unknown_column(
-                    ob.column.name.as_ref(),
-                    "order clause",
-                    Some(ob.column.span),
-                )
-            })?;
-            Some((idx, ob.direction))
+    let mut cols = Vec::with_capacity(stmt.columns.len());
+    for c_ident in &stmt.columns {
+        let (pos, _) = schema.find_column(c_ident.name.as_ref()).ok_or_else(|| {
+            SqlError::unknown_column(c_ident.name.as_ref(), "key list", Some(c_ident.span))
+        })?;
+        if cols.contains(&pos) {
+            return Err(SqlError::duplicate_column(
+                c_ident.name.as_ref(),
+                Some(c_ident.span),
+            ));
         }
-        None => None,
-    };
-
-    // Bind WHERE clause upfront (validating column names and expression types).
-    let bound_where = match &stmt.where_clause {
-        Some(w) => Some(bind_where(w, schema, ctx, params)?),
-        None => None,
-    };
-
-    // Collect matching row references.
-    let mut matched: Vec<&[Value]> = Vec::new();
-    collect_matching_rows(table, bound_where.as_ref(), ctx, params, &mut matched)?;
-
-    // Sort if ORDER BY is requested and more than 1 row matched.
-    if let Some((sort_idx, direction)) = order_col_idx
-        && matched.len() > 1
-    {
-        let already_pk_asc = direction == SortDirection::Asc
-            && matches!(
-                &table.storage,
-                TableStorage::IntPk { pk_col, .. } | TableStorage::VarcharPk { pk_col, .. }
-                    if *pk_col == sort_idx
-            );
-        if !already_pk_asc {
-            matched.sort_by(|a, b| match direction {
-                SortDirection::Asc => a[sort_idx].cmp(&b[sort_idx]),
-                SortDirection::Desc => b[sort_idx].cmp(&a[sort_idx]),
-            });
-        }
+        cols.push(pos);
     }
-
-    if let Some(lim) = stmt.limit {
-        matched.truncate(lim);
-    }
-
-    // Evaluate projection for every matched row.
-    let mut rows = Vec::with_capacity(matched.len());
-    for row_slice in matched {
-        let mut out_row = Vec::with_capacity(stmt.projection.len());
-        for item in &stmt.projection {
-            out_row.push(eval_projected_value(
-                &item.expr,
-                Some((schema, row_slice)),
-                ctx,
-                params,
-                "field list",
-            )?);
-        }
-        rows.push(out_row);
-    }
-
-    Ok(QueryOutput::Rows { columns, rows })
+    Ok(IndexDef {
+        name: idx_name.to_owned(),
+        columns: cols,
+        unique: stmt.unique,
+        root_page_id: 0,
+    })
 }
 
-fn exec_insert_in_memory(
+fn format_index_tuple_display(row: &[Value], cols: &[usize]) -> String {
+    cols.iter()
+        .map(|&c| row[c].to_string())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn validate_unique_backfill_rows(
+    schema: &TableSchema,
+    index: &IndexDef,
+    rows: &[Vec<Value>],
+) -> Result<(), SqlError> {
+    if !index.unique {
+        return Ok(());
+    }
+    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
+    for row in rows {
+        let (prefix, has_null) =
+            encode_index_prefix(row, &schema.columns, &index.columns).map_err(SqlError::from)?;
+        // MySQL 8.4: multiple NULLs in any unique-index column are allowed!
+        if !has_null && !seen.insert(prefix) {
+            return Err(SqlError::duplicate_key(
+                &schema.name,
+                &index.name,
+                &format_index_tuple_display(row, &index.columns),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_check_create_index_persistent(
+    store: &mut PersistentStore,
+    overlay: &TxOverlay,
+    stmt: &CreateIndexStmt<'_>,
+) -> Result<IndexDef, SqlError> {
+    let schema = overlay
+        .staged_entries
+        .get(stmt.table.name.as_ref())
+        .map(|e| e.schema.clone())
+        .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
+    let index = build_validated_index_def(&schema, stmt)?;
+    if index.unique {
+        let existing: Vec<Vec<Value>> = store
+            .scan_rows_in_tx(Some(overlay), &schema.name)
+            .map_err(SqlError::from)?
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        validate_unique_backfill_rows(&schema, &index, &existing)?;
+    }
+    Ok(index)
+}
+
+fn exec_create_index_in_memory(
     tables: &mut BTreeMap<String, Table>,
-    ctx: EvalCtx<'_>,
-    strict_mode: bool,
-    stmt: &InsertStmt<'_>,
-    params: &[Value],
-) -> Result<QueryOutput, SqlError> {
+    stmt: &CreateIndexStmt<'_>,
+) -> Result<(), SqlError> {
     let table = tables
         .get(stmt.table.name.as_ref())
         .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
-    let schema = &table.schema;
+    let index = build_validated_index_def(&table.schema, stmt)?;
+    if index.unique {
+        let rows: Vec<Vec<Value>> = table.rows.values().cloned().collect();
+        validate_unique_backfill_rows(&table.schema, &index, &rows)?;
+    }
+    let table_mut = tables
+        .get_mut(stmt.table.name.as_ref())
+        .expect("validated table exists");
+    table_mut.add_index(index).map_err(SqlError::from)?;
+    Ok(())
+}
 
-    // Resolve target columns and reject unknown or duplicate target columns.
+fn validate_drop_index_pos(
+    schema: Option<&TableSchema>,
+    stmt: &DropIndexStmt<'_>,
+) -> Result<usize, SqlError> {
+    let schema = schema
+        .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
+    let (pos, _) = schema
+        .find_index(stmt.name.name.as_ref())
+        .ok_or_else(|| SqlError::unknown_index(stmt.name.name.as_ref(), Some(stmt.name.span)))?;
+    Ok(pos)
+}
+
+// ============================================================================
+// DML Execution (INSERT / UPDATE / DELETE) with Atomic PK + UNIQUE Enforcement
+// ============================================================================
+
+fn resolve_insert_targets(
+    schema: &TableSchema,
+    stmt: &InsertStmt<'_>,
+) -> Result<Vec<usize>, SqlError> {
+    if stmt.columns.is_empty() {
+        return Ok((0..schema.columns.len()).collect());
+    }
     let mut target_indices = Vec::with_capacity(stmt.columns.len());
     let mut col_present = vec![false; schema.columns.len()];
     for ident in &stmt.columns {
@@ -1209,18 +1473,29 @@ fn exec_insert_in_memory(
         target_indices.push(idx);
     }
 
-    // Verify all required (NOT NULL / PRIMARY KEY) columns are supplied.
     for (idx, col) in schema.columns.iter().enumerate() {
         if col.not_null && !col_present[idx] {
             return Err(SqlError::missing_required_field(&col.name));
         }
     }
+    Ok(target_indices)
+}
 
-    // Validate and stage ALL rows before mutating the table (atomic multi-row INSERT).
-    let mut staged_rows: Vec<Vec<Value>> = Vec::with_capacity(stmt.rows.len());
-    let check_batch_dups = stmt.rows.len() > 1;
-    let mut batch_int_pks: Option<HashSet<i32>> = None;
-    let mut batch_str_pks: Option<HashSet<String>> = None;
+type StagedInsertRow = (Option<Vec<u8>>, Vec<Value>);
+
+fn stage_and_validate_insert_rows(
+    schema: &TableSchema,
+    layout_mode: TableLayoutMode,
+    ctx: EvalCtx<'_>,
+    strict_mode: bool,
+    stmt: &InsertStmt<'_>,
+    params: &[Value],
+) -> Result<Vec<StagedInsertRow>, SqlError> {
+    let target_indices = resolve_insert_targets(schema, stmt)?;
+    let mut staged_rows: Vec<StagedInsertRow> = Vec::with_capacity(stmt.rows.len());
+    let mut batch_pks: HashSet<Vec<u8>> = HashSet::new();
+    let mut batch_uniques: Vec<HashSet<Vec<u8>>> =
+        schema.indexes.iter().map(|_| HashSet::new()).collect();
 
     for (row_offset, exprs) in stmt.rows.iter().enumerate() {
         let row_num = row_offset + 1;
@@ -1230,82 +1505,97 @@ fn exec_insert_in_memory(
 
         let mut row = vec![Value::Null; schema.columns.len()];
         for (&col_idx, expr) in target_indices.iter().zip(exprs.iter()) {
-            let eval_val = eval_expr(expr, None, ctx, params, "field list")?;
+            let eval_val = eval_single_table_expr(expr, None, None, ctx, params, "field list")?;
             row[col_idx] =
                 coerce_for_column(eval_val, &schema.columns[col_idx], row_num, strict_mode)?;
         }
 
-        // Check primary key against existing table rows and earlier rows in this batch.
-        match &table.storage {
-            TableStorage::IntPk { pk_col, rows } => {
-                let Value::Int(pk) = row[*pk_col] else {
-                    unreachable!("validated INT primary key");
-                };
-                if rows.contains_key(&pk) {
-                    return Err(SqlError::duplicate_primary_key(
-                        &schema.name,
-                        &pk.to_string(),
-                    ));
-                }
-                if check_batch_dups {
-                    let set = batch_int_pks
-                        .get_or_insert_with(|| HashSet::with_capacity(stmt.rows.len()));
-                    if !set.insert(pk) {
-                        return Err(SqlError::duplicate_primary_key(
-                            &schema.name,
-                            &pk.to_string(),
-                        ));
-                    }
-                }
-            }
-            TableStorage::VarcharPk { pk_col, rows } => {
-                let Value::Text(ref pk) = row[*pk_col] else {
-                    unreachable!("validated VARCHAR primary key");
-                };
-                if rows.contains_key(pk.as_str()) {
-                    return Err(SqlError::duplicate_primary_key(&schema.name, pk));
-                }
-                if check_batch_dups {
-                    let set = batch_str_pks
-                        .get_or_insert_with(|| HashSet::with_capacity(stmt.rows.len()));
-                    if !set.insert(pk.clone()) {
-                        return Err(SqlError::duplicate_primary_key(&schema.name, pk));
-                    }
-                }
-            }
-            TableStorage::Heap { .. } => {}
+        let maybe_pk = encode_raw_pk(schema, &row).map_err(SqlError::from)?;
+        if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, maybe_pk.as_ref())
+            && stmt.rows.len() > 1
+            && !batch_pks.insert(pk_bytes.clone())
+        {
+            return Err(SqlError::duplicate_primary_key(
+                &schema.name,
+                &row[pk_col].to_string(),
+            ));
         }
 
-        staged_rows.push(row);
+        // Validate secondary key sizes and intra-batch unique constraints BEFORE mutating anything!
+        let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
+        for (i, idx) in schema.indexes.iter().enumerate() {
+            let (_, prefix, has_null) =
+                build_secondary_index_key(layout_mode, schema, &idx.columns, &row, dummy_rid)
+                    .map_err(SqlError::from)?;
+            if idx.unique && !has_null && stmt.rows.len() > 1 && !batch_uniques[i].insert(prefix) {
+                return Err(SqlError::duplicate_key(
+                    &schema.name,
+                    &idx.name,
+                    &format_index_tuple_display(&row, &idx.columns),
+                ));
+            }
+        }
+
+        staged_rows.push((maybe_pk, row));
     }
 
-    // All rows validated; commit atomically.
-    let inserted = staged_rows.len() as u64;
+    Ok(staged_rows)
+}
+
+fn exec_insert_in_memory(
+    tables: &mut BTreeMap<String, Table>,
+    ctx: EvalCtx<'_>,
+    strict_mode: bool,
+    stmt: &InsertStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let (schema, layout_mode) = {
+        let table = tables.get(stmt.table.name.as_ref()).ok_or_else(|| {
+            SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span))
+        })?;
+        (table.schema.clone(), table.layout_mode)
+    };
+
+    let staged =
+        stage_and_validate_insert_rows(&schema, layout_mode, ctx, strict_mode, stmt, params)?;
+
+    // Check existing PK and UNIQUE indexes before mutating!
+    {
+        let table = tables
+            .get(stmt.table.name.as_ref())
+            .expect("validated table");
+        for (maybe_pk, row) in &staged {
+            if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, maybe_pk.as_ref())
+                && table.contains_pk(pk_bytes)
+            {
+                return Err(SqlError::duplicate_primary_key(
+                    &schema.name,
+                    &row[pk_col].to_string(),
+                ));
+            }
+            for (i, idx) in schema.indexes.iter().enumerate() {
+                if !idx.unique {
+                    continue;
+                }
+                let (prefix, has_null) = encode_index_prefix(row, &schema.columns, &idx.columns)
+                    .map_err(SqlError::from)?;
+                if !has_null && table.unique_prefix_locator(i, &prefix).is_some() {
+                    return Err(SqlError::duplicate_key(
+                        &schema.name,
+                        &idx.name,
+                        &format_index_tuple_display(row, &idx.columns),
+                    ));
+                }
+            }
+        }
+    }
+
+    let inserted = staged.len() as u64;
     let table_mut = tables
         .get_mut(stmt.table.name.as_ref())
-        .expect("validated table exists");
-    match &mut table_mut.storage {
-        TableStorage::IntPk { pk_col, rows } => {
-            let pk_col = *pk_col;
-            for row in staged_rows {
-                let Value::Int(pk) = row[pk_col] else {
-                    unreachable!();
-                };
-                rows.insert(pk, row);
-            }
-        }
-        TableStorage::VarcharPk { pk_col, rows } => {
-            let pk_col = *pk_col;
-            for row in staged_rows {
-                let Value::Text(pk) = row[pk_col].clone() else {
-                    unreachable!();
-                };
-                rows.insert(pk, row);
-            }
-        }
-        TableStorage::Heap { rows } => {
-            rows.extend(staged_rows);
-        }
+        .expect("validated table");
+    for (_, row) in staged {
+        table_mut.insert_row(row).map_err(SqlError::from)?;
     }
 
     Ok(QueryOutput::Exec {
@@ -1313,549 +1603,6 @@ fn exec_insert_in_memory(
         changed_rows: inserted,
         affected_rows: inserted,
     })
-}
-
-fn exec_update_in_memory(
-    tables: &mut BTreeMap<String, Table>,
-    ctx: EvalCtx<'_>,
-    stmt: &UpdateStmt<'_>,
-    params: &[Value],
-) -> Result<QueryOutput, SqlError> {
-    let table = tables
-        .get(stmt.table.name.as_ref())
-        .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
-    let schema = &table.schema;
-
-    // Resolve assignment targets and validate every RHS expression column reference upfront.
-    let mut target_cols = Vec::with_capacity(stmt.assignments.len());
-    for assign in &stmt.assignments {
-        let (idx, _) = schema
-            .find_column(assign.column.name.as_ref())
-            .ok_or_else(|| {
-                SqlError::unknown_column(
-                    assign.column.name.as_ref(),
-                    "field list",
-                    Some(assign.column.span),
-                )
-            })?;
-        validate_expr_columns(&assign.value, Some(schema), params, "field list")?;
-        target_cols.push(idx);
-    }
-
-    let bound_where = match &stmt.where_clause {
-        Some(w) => Some(bind_where(w, schema, ctx, params)?),
-        None => None,
-    };
-
-    let strict_mode = ctx.config.strict_mode;
-
-    // Validate and stage all updated rows before mutating any row.
-    match &table.storage {
-        TableStorage::IntPk { pk_col, rows } => {
-            let pk_col = *pk_col;
-            let mut matched_keys: Vec<i32> = Vec::new();
-            collect_matching_int_pks(
-                schema,
-                pk_col,
-                rows,
-                bound_where.as_ref(),
-                ctx,
-                params,
-                &mut matched_keys,
-            )?;
-
-            let mut updates: Vec<(i32, i32, Vec<Value>, bool)> =
-                Vec::with_capacity(matched_keys.len());
-            let mut pk_changed_any = false;
-            for (i, &old_pk) in matched_keys.iter().enumerate() {
-                let old_row = &rows[&old_pk];
-                let mut new_row = old_row.clone();
-                for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-                    let eval_val = eval_expr(
-                        &assign.value,
-                        Some((schema, old_row.as_slice())),
-                        ctx,
-                        params,
-                        "field list",
-                    )?;
-                    new_row[col_idx] =
-                        coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?;
-                }
-                let Value::Int(new_pk) = new_row[pk_col] else {
-                    unreachable!();
-                };
-                if new_pk != old_pk {
-                    pk_changed_any = true;
-                }
-                let changed = new_row != *old_row;
-                updates.push((old_pk, new_pk, new_row, changed));
-            }
-
-            if pk_changed_any {
-                let removed: HashSet<i32> = updates.iter().map(|(old, _, _, _)| *old).collect();
-                let mut new_set: HashSet<i32> = HashSet::with_capacity(updates.len());
-                for &(_, new_pk, _, _) in &updates {
-                    if !new_set.insert(new_pk)
-                        || (!removed.contains(&new_pk) && rows.contains_key(&new_pk))
-                    {
-                        return Err(SqlError::duplicate_primary_key(
-                            &schema.name,
-                            &new_pk.to_string(),
-                        ));
-                    }
-                }
-            }
-
-            let matched_rows = updates.len() as u64;
-            let changed_rows = updates.iter().filter(|(_, _, _, ch)| *ch).count() as u64;
-            let affected_rows = if ctx.config.found_rows {
-                matched_rows
-            } else {
-                changed_rows
-            };
-
-            let table_mut = tables
-                .get_mut(stmt.table.name.as_ref())
-                .expect("validated table exists");
-            let TableStorage::IntPk { rows, .. } = &mut table_mut.storage else {
-                unreachable!();
-            };
-            if pk_changed_any {
-                for &(old_pk, _, _, _) in &updates {
-                    rows.remove(&old_pk);
-                }
-                for (_, new_pk, new_row, _) in updates {
-                    rows.insert(new_pk, new_row);
-                }
-            } else {
-                for (old_pk, _, new_row, changed) in updates {
-                    if changed {
-                        rows.insert(old_pk, new_row);
-                    }
-                }
-            }
-
-            Ok(QueryOutput::Exec {
-                matched_rows,
-                changed_rows,
-                affected_rows,
-            })
-        }
-        TableStorage::VarcharPk { pk_col, rows } => {
-            let pk_col = *pk_col;
-            let mut matched_keys: Vec<String> = Vec::new();
-            collect_matching_str_pks(
-                schema,
-                pk_col,
-                rows,
-                bound_where.as_ref(),
-                ctx,
-                params,
-                &mut matched_keys,
-            )?;
-
-            let mut updates: Vec<(String, String, Vec<Value>, bool)> =
-                Vec::with_capacity(matched_keys.len());
-            let mut pk_changed_any = false;
-            for (i, old_pk) in matched_keys.iter().enumerate() {
-                let old_row = &rows[old_pk.as_str()];
-                let mut new_row = old_row.clone();
-                for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-                    let eval_val = eval_expr(
-                        &assign.value,
-                        Some((schema, old_row.as_slice())),
-                        ctx,
-                        params,
-                        "field list",
-                    )?;
-                    new_row[col_idx] =
-                        coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?;
-                }
-                let Value::Text(ref new_pk) = new_row[pk_col] else {
-                    unreachable!();
-                };
-                if new_pk != old_pk {
-                    pk_changed_any = true;
-                }
-                let changed = new_row != *old_row;
-                updates.push((old_pk.clone(), new_pk.clone(), new_row, changed));
-            }
-
-            if pk_changed_any {
-                let removed: HashSet<&str> =
-                    updates.iter().map(|(old, _, _, _)| old.as_str()).collect();
-                let mut new_set: HashSet<&str> = HashSet::with_capacity(updates.len());
-                for (_, new_pk, _, _) in &updates {
-                    if !new_set.insert(new_pk.as_str())
-                        || (!removed.contains(new_pk.as_str())
-                            && rows.contains_key(new_pk.as_str()))
-                    {
-                        return Err(SqlError::duplicate_primary_key(&schema.name, new_pk));
-                    }
-                }
-            }
-
-            let matched_rows = updates.len() as u64;
-            let changed_rows = updates.iter().filter(|(_, _, _, ch)| *ch).count() as u64;
-            let affected_rows = if ctx.config.found_rows {
-                matched_rows
-            } else {
-                changed_rows
-            };
-
-            let table_mut = tables
-                .get_mut(stmt.table.name.as_ref())
-                .expect("validated table exists");
-            let TableStorage::VarcharPk { rows, .. } = &mut table_mut.storage else {
-                unreachable!();
-            };
-            if pk_changed_any {
-                for (old_pk, _, _, _) in &updates {
-                    rows.remove(old_pk.as_str());
-                }
-                for (_, new_pk, new_row, _) in updates {
-                    rows.insert(new_pk, new_row);
-                }
-            } else {
-                for (old_pk, _, new_row, changed) in updates {
-                    if changed {
-                        rows.insert(old_pk, new_row);
-                    }
-                }
-            }
-
-            Ok(QueryOutput::Exec {
-                matched_rows,
-                changed_rows,
-                affected_rows,
-            })
-        }
-        TableStorage::Heap { rows } => {
-            let mut updates: Vec<(usize, Vec<Value>, bool)> = Vec::new();
-            for (row_idx, old_row) in rows.iter().enumerate() {
-                if row_matches(schema, old_row, bound_where.as_ref(), ctx, params)? {
-                    let mut new_row = old_row.clone();
-                    let row_num = updates.len() + 1;
-                    for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-                        let eval_val = eval_expr(
-                            &assign.value,
-                            Some((schema, old_row.as_slice())),
-                            ctx,
-                            params,
-                            "field list",
-                        )?;
-                        new_row[col_idx] = coerce_for_column(
-                            eval_val,
-                            &schema.columns[col_idx],
-                            row_num,
-                            strict_mode,
-                        )?;
-                    }
-                    let changed = new_row != *old_row;
-                    updates.push((row_idx, new_row, changed));
-                }
-            }
-
-            let matched_rows = updates.len() as u64;
-            let changed_rows = updates.iter().filter(|(_, _, ch)| *ch).count() as u64;
-            let affected_rows = if ctx.config.found_rows {
-                matched_rows
-            } else {
-                changed_rows
-            };
-
-            let table_mut = tables
-                .get_mut(stmt.table.name.as_ref())
-                .expect("validated table exists");
-            let TableStorage::Heap { rows } = &mut table_mut.storage else {
-                unreachable!();
-            };
-            for (idx, new_row, changed) in updates {
-                if changed {
-                    rows[idx] = new_row;
-                }
-            }
-
-            Ok(QueryOutput::Exec {
-                matched_rows,
-                changed_rows,
-                affected_rows,
-            })
-        }
-    }
-}
-
-fn exec_delete_in_memory(
-    tables: &mut BTreeMap<String, Table>,
-    ctx: EvalCtx<'_>,
-    stmt: &DeleteStmt<'_>,
-    params: &[Value],
-) -> Result<QueryOutput, SqlError> {
-    let table = tables
-        .get(stmt.table.name.as_ref())
-        .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
-    let schema = &table.schema;
-
-    let bound_where = match &stmt.where_clause {
-        Some(w) => Some(bind_where(w, schema, ctx, params)?),
-        None => None,
-    };
-
-    let deleted: u64 = match &table.storage {
-        TableStorage::IntPk { pk_col, rows } => {
-            let pk_col = *pk_col;
-            let mut keys = Vec::new();
-            collect_matching_int_pks(
-                schema,
-                pk_col,
-                rows,
-                bound_where.as_ref(),
-                ctx,
-                params,
-                &mut keys,
-            )?;
-            let count = keys.len() as u64;
-            if count > 0 {
-                let table_mut = tables
-                    .get_mut(stmt.table.name.as_ref())
-                    .expect("validated table exists");
-                let TableStorage::IntPk { rows, .. } = &mut table_mut.storage else {
-                    unreachable!();
-                };
-                for k in keys {
-                    rows.remove(&k);
-                }
-            }
-            count
-        }
-        TableStorage::VarcharPk { pk_col, rows } => {
-            let pk_col = *pk_col;
-            let mut keys = Vec::new();
-            collect_matching_str_pks(
-                schema,
-                pk_col,
-                rows,
-                bound_where.as_ref(),
-                ctx,
-                params,
-                &mut keys,
-            )?;
-            let count = keys.len() as u64;
-            if count > 0 {
-                let table_mut = tables
-                    .get_mut(stmt.table.name.as_ref())
-                    .expect("validated table exists");
-                let TableStorage::VarcharPk { rows, .. } = &mut table_mut.storage else {
-                    unreachable!();
-                };
-                for k in keys {
-                    rows.remove(&k);
-                }
-            }
-            count
-        }
-        TableStorage::Heap { rows } => {
-            let mut keep = Vec::with_capacity(rows.len());
-            let mut count = 0u64;
-            for row in rows {
-                if row_matches(schema, row, bound_where.as_ref(), ctx, params)? {
-                    count += 1;
-                } else {
-                    keep.push(row.clone());
-                }
-            }
-            if count > 0 {
-                let table_mut = tables
-                    .get_mut(stmt.table.name.as_ref())
-                    .expect("validated table exists");
-                let TableStorage::Heap { rows } = &mut table_mut.storage else {
-                    unreachable!();
-                };
-                *rows = keep;
-            }
-            count
-        }
-    };
-
-    Ok(QueryOutput::Exec {
-        matched_rows: deleted,
-        changed_rows: deleted,
-        affected_rows: deleted,
-    })
-}
-
-fn encode_pk_value(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u8>>, SqlError> {
-    let Some(pk_col) = schema.pk_index else {
-        return Ok(None);
-    };
-    let key = match (schema.columns[pk_col].col_type, &row[pk_col]) {
-        (ColumnType::Int, Value::Int(k)) => encode_i32_key(*k).to_vec(),
-        (ColumnType::BigInt, Value::BigInt(k)) => encode_i64_key(*k).to_vec(),
-        (ColumnType::Varchar(_), Value::Text(s)) => {
-            if s.len() > MAX_KEY_BYTES {
-                return Err(StorageError::KeyTooLarge {
-                    len: s.len(),
-                    max: MAX_KEY_BYTES,
-                }
-                .into());
-            }
-            s.as_bytes().to_vec()
-        }
-        _ => unreachable!("validated primary key value"),
-    };
-    Ok(Some(key))
-}
-
-/// If `bound_where` is a constant equality predicate on the table's primary key:
-/// - returns `Some(Some(encoded_key))` when a single B+ tree point lookup suffices,
-/// - returns `Some(None)` when the predicate can match zero rows (e.g. out-of-range integer or NULL),
-/// - returns `None` when a full B+ tree leaf-chain scan is required.
-fn try_extract_point_pk(
-    schema: &TableSchema,
-    bound_where: Option<&BoundWhere<'_>>,
-) -> Option<Option<Vec<u8>>> {
-    let pk_col = schema.pk_index?;
-    let BoundWhere::Const { col_idx, rhs } = bound_where? else {
-        return None;
-    };
-    if *col_idx != pk_col {
-        return None;
-    }
-    match (schema.columns[pk_col].col_type, rhs) {
-        (ColumnType::Int, EvalValue::Int(n)) => {
-            Some(i32::try_from(*n).ok().map(|k| encode_i32_key(k).to_vec()))
-        }
-        (ColumnType::BigInt, EvalValue::Int(n)) => {
-            Some(i64::try_from(*n).ok().map(|k| encode_i64_key(k).to_vec()))
-        }
-        (ColumnType::Varchar(_), EvalValue::Text(s)) => {
-            if s.len() <= MAX_KEY_BYTES {
-                Some(Some(s.as_bytes().to_vec()))
-            } else {
-                Some(None)
-            }
-        }
-        (_, EvalValue::Null) => Some(None),
-        _ => Some(None),
-    }
-}
-
-struct StagedPersistentUpdate {
-    old_key: Vec<u8>,
-    new_key: Vec<u8>,
-    new_row: Vec<Value>,
-    changed: bool,
-}
-
-fn collect_persistent_matches(
-    store: &mut PersistentStore,
-    overlay: Option<&TxOverlay>,
-    schema: &TableSchema,
-    bound_where: Option<&BoundWhere<'_>>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-) -> Result<Vec<KeyedRow>, SqlError> {
-    if let Some(opt_key) = try_extract_point_pk(schema, bound_where) {
-        let mut out = Vec::new();
-        if let Some(key) = opt_key
-            && let Some(row) = store
-                .get_row_in_tx(overlay, &schema.name, &key)
-                .map_err(SqlError::from)?
-        {
-            out.push((key, row));
-        }
-        return Ok(out);
-    }
-
-    let all = store
-        .scan_rows_in_tx(overlay, &schema.name)
-        .map_err(SqlError::from)?;
-    let mut matched = Vec::new();
-    for (key, row) in all {
-        if row_matches(schema, &row, bound_where, ctx, params)? {
-            matched.push((key, row));
-        }
-    }
-    Ok(matched)
-}
-
-fn exec_select_persistent(
-    store: &mut PersistentStore,
-    overlay: Option<&TxOverlay>,
-    ctx: EvalCtx<'_>,
-    stmt: &SelectStmt<'_>,
-    from_ident: &Ident<'_>,
-    params: &[Value],
-) -> Result<QueryOutput, SqlError> {
-    let schema = match overlay {
-        Some(ov) => ov.staged_entries.get(from_ident.name.as_ref()),
-        None => store.get_entry(from_ident.name.as_ref()),
-    }
-    .map(|e| e.schema.clone())
-    .ok_or_else(|| SqlError::unknown_table(from_ident.name.as_ref(), Some(from_ident.span)))?;
-
-    let mut columns = Vec::with_capacity(stmt.projection.len());
-    for item in &stmt.projection {
-        columns.push(resolve_select_meta(item, Some(&schema), ctx, params)?);
-    }
-
-    let order_col_idx = match &stmt.order_by {
-        Some(ob) => {
-            let (idx, _) = schema.find_column(ob.column.name.as_ref()).ok_or_else(|| {
-                SqlError::unknown_column(
-                    ob.column.name.as_ref(),
-                    "order clause",
-                    Some(ob.column.span),
-                )
-            })?;
-            Some((idx, ob.direction))
-        }
-        None => None,
-    };
-
-    let bound_where = match &stmt.where_clause {
-        Some(w) => Some(bind_where(w, &schema, ctx, params)?),
-        None => None,
-    };
-
-    let mut matched: Vec<Vec<Value>> =
-        collect_persistent_matches(store, overlay, &schema, bound_where.as_ref(), ctx, params)?
-            .into_iter()
-            .map(|(_, row)| row)
-            .collect();
-
-    if let Some((sort_idx, direction)) = order_col_idx
-        && matched.len() > 1
-    {
-        let already_pk_asc = direction == SortDirection::Asc && schema.pk_index == Some(sort_idx);
-        if !already_pk_asc {
-            matched.sort_by(|a, b| match direction {
-                SortDirection::Asc => a[sort_idx].cmp(&b[sort_idx]),
-                SortDirection::Desc => b[sort_idx].cmp(&a[sort_idx]),
-            });
-        }
-    }
-
-    if let Some(lim) = stmt.limit {
-        matched.truncate(lim);
-    }
-
-    let mut rows = Vec::with_capacity(matched.len());
-    for row_vec in &matched {
-        let mut out_row = Vec::with_capacity(stmt.projection.len());
-        for item in &stmt.projection {
-            out_row.push(eval_projected_value(
-                &item.expr,
-                Some((&schema, row_vec.as_slice())),
-                ctx,
-                params,
-                "field list",
-            )?);
-        }
-        rows.push(out_row);
-    }
-
-    Ok(QueryOutput::Rows { columns, rows })
 }
 
 fn exec_insert_persistent(
@@ -1866,79 +1613,51 @@ fn exec_insert_persistent(
     stmt: &InsertStmt<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
-    let schema = overlay
+    let (schema, layout_mode) = overlay
         .staged_entries
         .get(stmt.table.name.as_ref())
-        .map(|e| e.schema.clone())
+        .map(|e| (e.schema.clone(), e.layout_mode))
         .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
 
-    let mut target_indices = Vec::with_capacity(stmt.columns.len());
-    let mut col_present = vec![false; schema.columns.len()];
-    for ident in &stmt.columns {
-        let (idx, _) = schema.find_column(ident.name.as_ref()).ok_or_else(|| {
-            SqlError::unknown_column(ident.name.as_ref(), "field list", Some(ident.span))
-        })?;
-        if col_present[idx] {
-            return Err(SqlError::duplicate_insert_column(
-                ident.name.as_ref(),
-                Some(ident.span),
+    let staged =
+        stage_and_validate_insert_rows(&schema, layout_mode, ctx, strict_mode, stmt, params)?;
+
+    // Check existing PK and UNIQUE secondary indexes BEFORE mutating any B+ tree!
+    for (maybe_pk, row) in &staged {
+        if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, maybe_pk.as_ref())
+            && store
+                .contains_key_in_tx(Some(&*overlay), &schema.name, pk_bytes)
+                .map_err(SqlError::from)?
+        {
+            return Err(SqlError::duplicate_primary_key(
+                &schema.name,
+                &row[pk_col].to_string(),
             ));
         }
-        col_present[idx] = true;
-        target_indices.push(idx);
-    }
-
-    for (idx, col) in schema.columns.iter().enumerate() {
-        if col.not_null && !col_present[idx] {
-            return Err(SqlError::missing_required_field(&col.name));
-        }
-    }
-
-    let mut staged_rows: Vec<(Option<Vec<u8>>, Vec<Value>)> = Vec::with_capacity(stmt.rows.len());
-    let check_batch_dups = stmt.rows.len() > 1;
-    let mut batch_pks: Option<HashSet<Vec<u8>>> = None;
-
-    for (row_offset, exprs) in stmt.rows.iter().enumerate() {
-        let row_num = row_offset + 1;
-        if exprs.len() != target_indices.len() {
-            return Err(SqlError::column_count_mismatch(row_num));
-        }
-
-        let mut row = vec![Value::Null; schema.columns.len()];
-        for (&col_idx, expr) in target_indices.iter().zip(exprs.iter()) {
-            let eval_val = eval_expr(expr, None, ctx, params, "field list")?;
-            row[col_idx] =
-                coerce_for_column(eval_val, &schema.columns[col_idx], row_num, strict_mode)?;
-        }
-
-        let maybe_key = encode_pk_value(&schema, &row)?;
-        if let (Some(pk_col), Some(key)) = (schema.pk_index, maybe_key.as_ref()) {
-            if store
-                .contains_key_in_tx(Some(&*overlay), &schema.name, key)
-                .map_err(SqlError::from)?
+        for (i, idx) in schema.indexes.iter().enumerate() {
+            if !idx.unique {
+                continue;
+            }
+            let (prefix, has_null) =
+                encode_index_prefix(row, &schema.columns, &idx.columns).map_err(SqlError::from)?;
+            if !has_null
+                && store
+                    .unique_prefix_locator_in_tx(Some(&*overlay), &schema.name, i, &prefix)
+                    .map_err(SqlError::from)?
+                    .is_some()
             {
-                return Err(SqlError::duplicate_primary_key(
+                return Err(SqlError::duplicate_key(
                     &schema.name,
-                    &row[pk_col].to_string(),
+                    &idx.name,
+                    &format_index_tuple_display(row, &idx.columns),
                 ));
             }
-            if check_batch_dups {
-                let set = batch_pks.get_or_insert_with(|| HashSet::with_capacity(stmt.rows.len()));
-                if !set.insert(key.clone()) {
-                    return Err(SqlError::duplicate_primary_key(
-                        &schema.name,
-                        &row[pk_col].to_string(),
-                    ));
-                }
-            }
         }
-
-        staged_rows.push((maybe_key, row));
     }
 
-    let inserted = staged_rows.len() as u64;
+    let inserted = staged.len() as u64;
     store
-        .insert_rows_in_tx(overlay, &schema.name, staged_rows)
+        .insert_rows_in_tx(overlay, &schema.name, staged)
         .map_err(SqlError::from)?;
 
     Ok(QueryOutput::Exec {
@@ -1948,19 +1667,89 @@ fn exec_insert_persistent(
     })
 }
 
-fn exec_update_persistent(
-    store: &mut PersistentStore,
-    overlay: &mut TxOverlay,
+fn collect_dml_matches_in_memory(
+    table: &Table,
+    where_clause: Option<&Expr<'_>>,
     ctx: EvalCtx<'_>,
-    stmt: &UpdateStmt<'_>,
     params: &[Value],
-) -> Result<QueryOutput, SqlError> {
-    let schema = overlay
-        .staged_entries
-        .get(stmt.table.name.as_ref())
-        .map(|e| e.schema.clone())
-        .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
+) -> Result<Vec<KeyedRow>, SqlError> {
+    if let Some(w) = where_clause {
+        validate_single_table_expr(w, Some(&table.schema), ctx, params, "where clause")?;
+        if let Some(opt_pk) = try_extract_dml_point_pk(w, &table.schema, ctx, params)? {
+            return Ok(opt_pk
+                .and_then(|pk| table.get_keyed_by_pk(&pk))
+                .into_iter()
+                .collect());
+        }
+    }
+    let all = table.scan_all_keyed();
+    let Some(w) = where_clause else {
+        return Ok(all);
+    };
+    let mut matched = Vec::new();
+    for (k, row) in all {
+        if eval_single_table_where(w, &table.schema, &row, ctx, params)? {
+            matched.push((k, row));
+        }
+    }
+    Ok(matched)
+}
 
+fn collect_dml_matches_persistent(
+    store: &mut PersistentStore,
+    overlay: Option<&TxOverlay>,
+    schema: &TableSchema,
+    where_clause: Option<&Expr<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Vec<KeyedRow>, SqlError> {
+    if let Some(w) = where_clause {
+        validate_single_table_expr(w, Some(schema), ctx, params, "where clause")?;
+        if let Some(opt_pk) = try_extract_dml_point_pk(w, schema, ctx, params)? {
+            let mut out = Vec::new();
+            if let Some(raw_pk) = opt_pk
+                && let Some(kr) = store
+                    .get_keyed_row_by_pk_in_tx(overlay, &schema.name, &raw_pk)
+                    .map_err(SqlError::from)?
+            {
+                out.push(kr);
+            }
+            return Ok(out);
+        }
+    }
+    let all = store
+        .scan_rows_in_tx(overlay, &schema.name)
+        .map_err(SqlError::from)?;
+    let Some(w) = where_clause else {
+        return Ok(all);
+    };
+    let mut matched = Vec::new();
+    for (k, row) in all {
+        if eval_single_table_where(w, schema, &row, ctx, params)? {
+            matched.push((k, row));
+        }
+    }
+    Ok(matched)
+}
+
+struct PreparedUpdate {
+    old_primary_key: Vec<u8>,
+    old_locator: Vec<u8>,
+    old_raw_pk: Option<Vec<u8>>,
+    new_raw_pk: Option<Vec<u8>>,
+    old_row: Vec<Value>,
+    new_row: Vec<Value>,
+    changed: bool,
+}
+
+fn prepare_updates(
+    schema: &TableSchema,
+    layout_mode: TableLayoutMode,
+    stmt: &UpdateStmt<'_>,
+    matched: Vec<KeyedRow>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(Vec<PreparedUpdate>, bool), SqlError> {
     let mut target_cols = Vec::with_capacity(stmt.assignments.len());
     for assign in &stmt.assignments {
         let (idx, _) = schema
@@ -1972,34 +1761,21 @@ fn exec_update_persistent(
                     Some(assign.column.span),
                 )
             })?;
-        validate_expr_columns(&assign.value, Some(&schema), params, "field list")?;
+        validate_single_table_expr(&assign.value, Some(schema), ctx, params, "field list")?;
         target_cols.push(idx);
     }
 
-    let bound_where = match &stmt.where_clause {
-        Some(w) => Some(bind_where(w, &schema, ctx, params)?),
-        None => None,
-    };
-
     let strict_mode = ctx.config.strict_mode;
-    let matched = collect_persistent_matches(
-        store,
-        Some(&*overlay),
-        &schema,
-        bound_where.as_ref(),
-        ctx,
-        params,
-    )?;
-
-    let mut updates: Vec<StagedPersistentUpdate> = Vec::with_capacity(matched.len());
+    let mut prepared = Vec::with_capacity(matched.len());
     let mut pk_changed_any = false;
 
-    for (i, (old_key, old_row)) in matched.into_iter().enumerate() {
+    for (i, (old_primary_key, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
         for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
-            let eval_val = eval_expr(
+            let eval_val = eval_single_table_expr(
                 &assign.value,
-                Some((&schema, old_row.as_slice())),
+                Some(schema),
+                Some(old_row.as_slice()),
                 ctx,
                 params,
                 "field list",
@@ -2007,31 +1783,235 @@ fn exec_update_persistent(
             new_row[col_idx] =
                 coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?;
         }
-        let new_key = match encode_pk_value(&schema, &new_row)? {
-            Some(k) => k,
-            None => old_key.clone(),
-        };
-        if new_key != old_key {
+
+        let old_raw_pk = encode_raw_pk(schema, &old_row).map_err(SqlError::from)?;
+        let new_raw_pk = encode_raw_pk(schema, &new_row).map_err(SqlError::from)?;
+        if old_raw_pk != new_raw_pk {
             pk_changed_any = true;
         }
+        let row_id = if layout_mode == TableLayoutMode::RowId {
+            Some(decode_u64_key(&old_primary_key).map_err(SqlError::from)?)
+        } else {
+            None
+        };
+        let old_locator =
+            encode_row_locator(layout_mode, schema, &old_row, row_id).map_err(SqlError::from)?;
+
+        // Check secondary index key lengths up front before any mutation.
+        for idx in &schema.indexes {
+            let _ = build_secondary_index_key(layout_mode, schema, &idx.columns, &new_row, row_id)
+                .map_err(SqlError::from)?;
+        }
+
         let changed = new_row != old_row;
-        updates.push(StagedPersistentUpdate {
-            old_key,
-            new_key,
+        prepared.push(PreparedUpdate {
+            old_primary_key,
+            old_locator,
+            old_raw_pk,
+            new_raw_pk,
+            old_row,
             new_row,
             changed,
         });
     }
 
+    Ok((prepared, pk_changed_any))
+}
+
+fn validate_update_constraints<FPk, FUniq>(
+    schema: &TableSchema,
+    prepared: &[PreparedUpdate],
+    pk_changed_any: bool,
+    mut pk_exists: FPk,
+    mut unique_locator: FUniq,
+) -> Result<(), SqlError>
+where
+    FPk: FnMut(&[u8]) -> Result<bool, SqlError>,
+    FUniq: FnMut(usize, &[u8]) -> Result<Option<Vec<u8>>, SqlError>,
+{
     if pk_changed_any {
         let pk_col = schema.pk_index.expect("pk_changed_any implies pk_index");
-        let removed: HashSet<&[u8]> = updates.iter().map(|u| u.old_key.as_slice()).collect();
-        let mut new_set: HashSet<&[u8]> = HashSet::with_capacity(updates.len());
-        for u in &updates {
-            if !new_set.insert(u.new_key.as_slice())
-                || (!removed.contains(u.new_key.as_slice())
+        let removed_pks: HashSet<&[u8]> = prepared
+            .iter()
+            .filter_map(|u| u.old_raw_pk.as_deref())
+            .collect();
+        let mut new_pk_set: HashSet<&[u8]> = HashSet::with_capacity(prepared.len());
+        for u in prepared {
+            let new_pk = u.new_raw_pk.as_deref().expect("pk present");
+            if !new_pk_set.insert(new_pk) || (!removed_pks.contains(new_pk) && pk_exists(new_pk)?) {
+                return Err(SqlError::duplicate_primary_key(
+                    &schema.name,
+                    &u.new_row[pk_col].to_string(),
+                ));
+            }
+        }
+    }
+
+    let removed_locators: HashSet<&[u8]> =
+        prepared.iter().map(|u| u.old_locator.as_slice()).collect();
+
+    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+        if !idx.unique {
+            continue;
+        }
+        let mut batch_seen: HashSet<Vec<u8>> = HashSet::with_capacity(prepared.len());
+        for u in prepared {
+            let (new_prefix, has_null) =
+                encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
+                    .map_err(SqlError::from)?;
+            if has_null {
+                continue;
+            }
+            if !batch_seen.insert(new_prefix.clone()) {
+                return Err(SqlError::duplicate_key(
+                    &schema.name,
+                    &idx.name,
+                    &format_index_tuple_display(&u.new_row, &idx.columns),
+                ));
+            }
+            if let Some(existing_loc) = unique_locator(idx_pos, &new_prefix)?
+                && !removed_locators.contains(existing_loc.as_slice())
+            {
+                return Err(SqlError::duplicate_key(
+                    &schema.name,
+                    &idx.name,
+                    &format_index_tuple_display(&u.new_row, &idx.columns),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn exec_update_in_memory(
+    tables: &mut BTreeMap<String, Table>,
+    ctx: EvalCtx<'_>,
+    stmt: &UpdateStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let (schema, layout_mode, matched) = {
+        let table = tables.get(stmt.table.name.as_ref()).ok_or_else(|| {
+            SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span))
+        })?;
+        // Validate assignment targets even if 0 rows match.
+        for assign in &stmt.assignments {
+            if table
+                .schema
+                .find_column(assign.column.name.as_ref())
+                .is_none()
+            {
+                return Err(SqlError::unknown_column(
+                    assign.column.name.as_ref(),
+                    "field list",
+                    Some(assign.column.span),
+                ));
+            }
+            validate_single_table_expr(
+                &assign.value,
+                Some(&table.schema),
+                ctx,
+                params,
+                "field list",
+            )?;
+        }
+        let m = collect_dml_matches_in_memory(table, stmt.where_clause.as_ref(), ctx, params)?;
+        (table.schema.clone(), table.layout_mode, m)
+    };
+
+    let (prepared, pk_changed_any) =
+        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
+
+    {
+        let table = tables
+            .get(stmt.table.name.as_ref())
+            .expect("validated table");
+        validate_update_constraints(
+            &schema,
+            &prepared,
+            pk_changed_any,
+            |pk| Ok(table.contains_pk(pk)),
+            |idx_pos, prefix| Ok(table.unique_prefix_locator(idx_pos, prefix)),
+        )?;
+    }
+
+    let matched_rows = prepared.len() as u64;
+    let changed_rows = prepared.iter().filter(|u| u.changed).count() as u64;
+    let affected_rows = if ctx.config.found_rows {
+        matched_rows
+    } else {
+        changed_rows
+    };
+
+    if changed_rows > 0 {
+        let ops: Vec<crate::catalog::TableUpdateOp> = prepared
+            .into_iter()
+            .map(|u| (u.old_primary_key, u.old_row, u.new_row, u.changed))
+            .collect();
+        tables
+            .get_mut(stmt.table.name.as_ref())
+            .expect("validated table")
+            .apply_updates(ops)
+            .map_err(SqlError::from)?;
+    }
+
+    Ok(QueryOutput::Exec {
+        matched_rows,
+        changed_rows,
+        affected_rows,
+    })
+}
+
+fn exec_update_persistent(
+    store: &mut PersistentStore,
+    overlay: &mut TxOverlay,
+    ctx: EvalCtx<'_>,
+    stmt: &UpdateStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let (schema, layout_mode) = overlay
+        .staged_entries
+        .get(stmt.table.name.as_ref())
+        .map(|e| (e.schema.clone(), e.layout_mode))
+        .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
+
+    for assign in &stmt.assignments {
+        if schema.find_column(assign.column.name.as_ref()).is_none() {
+            return Err(SqlError::unknown_column(
+                assign.column.name.as_ref(),
+                "field list",
+                Some(assign.column.span),
+            ));
+        }
+        validate_single_table_expr(&assign.value, Some(&schema), ctx, params, "field list")?;
+    }
+
+    let matched = collect_dml_matches_persistent(
+        store,
+        Some(&*overlay),
+        &schema,
+        stmt.where_clause.as_ref(),
+        ctx,
+        params,
+    )?;
+
+    let (prepared, pk_changed_any) =
+        prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
+
+    // Pre-validate PK & UNIQUE constraints before mutating any tree!
+    if pk_changed_any {
+        let pk_col = schema.pk_index.expect("pk_changed_any implies pk_index");
+        let removed_pks: HashSet<&[u8]> = prepared
+            .iter()
+            .filter_map(|u| u.old_raw_pk.as_deref())
+            .collect();
+        let mut new_pk_set: HashSet<&[u8]> = HashSet::with_capacity(prepared.len());
+        for u in &prepared {
+            let new_pk = u.new_raw_pk.as_deref().expect("pk present");
+            if !new_pk_set.insert(new_pk)
+                || (!removed_pks.contains(new_pk)
                     && store
-                        .contains_key_in_tx(Some(&*overlay), &schema.name, &u.new_key)
+                        .contains_key_in_tx(Some(&*overlay), &schema.name, new_pk)
                         .map_err(SqlError::from)?)
             {
                 return Err(SqlError::duplicate_primary_key(
@@ -2042,31 +2022,61 @@ fn exec_update_persistent(
         }
     }
 
-    let matched_rows = updates.len() as u64;
-    let changed_rows = updates.iter().filter(|u| u.changed).count() as u64;
+    let removed_locators: HashSet<&[u8]> =
+        prepared.iter().map(|u| u.old_locator.as_slice()).collect();
+    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+        if !idx.unique {
+            continue;
+        }
+        let mut batch_seen: HashSet<Vec<u8>> = HashSet::with_capacity(prepared.len());
+        for u in &prepared {
+            let (new_prefix, has_null) =
+                encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
+                    .map_err(SqlError::from)?;
+            if has_null {
+                continue;
+            }
+            if !batch_seen.insert(new_prefix.clone()) {
+                return Err(SqlError::duplicate_key(
+                    &schema.name,
+                    &idx.name,
+                    &format_index_tuple_display(&u.new_row, &idx.columns),
+                ));
+            }
+            if let Some(existing_loc) = store
+                .unique_prefix_locator_in_tx(Some(&*overlay), &schema.name, idx_pos, &new_prefix)
+                .map_err(SqlError::from)?
+                && !removed_locators.contains(existing_loc.as_slice())
+            {
+                return Err(SqlError::duplicate_key(
+                    &schema.name,
+                    &idx.name,
+                    &format_index_tuple_display(&u.new_row, &idx.columns),
+                ));
+            }
+        }
+    }
+
+    let matched_rows = prepared.len() as u64;
+    let changed_rows = prepared.iter().filter(|u| u.changed).count() as u64;
     let affected_rows = if ctx.config.found_rows {
         matched_rows
     } else {
         changed_rows
     };
 
-    if pk_changed_any {
-        let delete_keys: Vec<Vec<u8>> = updates.iter().map(|u| u.old_key.clone()).collect();
-        let upserts: Vec<KeyedRow> = updates
+    if changed_rows > 0 {
+        let ops: Vec<RowUpdateOp> = prepared
             .into_iter()
-            .map(|u| (u.new_key, u.new_row))
+            .map(|u| RowUpdateOp {
+                old_primary_key: u.old_primary_key,
+                old_row: u.old_row,
+                new_row: u.new_row,
+                changed: u.changed,
+            })
             .collect();
         store
-            .apply_updates_in_tx(overlay, &schema.name, &delete_keys, &upserts)
-            .map_err(SqlError::from)?;
-    } else if changed_rows > 0 {
-        let upserts: Vec<KeyedRow> = updates
-            .into_iter()
-            .filter(|u| u.changed)
-            .map(|u| (u.old_key, u.new_row))
-            .collect();
-        store
-            .apply_updates_in_tx(overlay, &schema.name, &[], &upserts)
+            .apply_row_updates_in_tx(overlay, &schema.name, ops)
             .map_err(SqlError::from)?;
     }
 
@@ -2074,6 +2084,33 @@ fn exec_update_persistent(
         matched_rows,
         changed_rows,
         affected_rows,
+    })
+}
+
+fn exec_delete_in_memory(
+    tables: &mut BTreeMap<String, Table>,
+    ctx: EvalCtx<'_>,
+    stmt: &DeleteStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let matched = {
+        let table = tables.get(stmt.table.name.as_ref()).ok_or_else(|| {
+            SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span))
+        })?;
+        collect_dml_matches_in_memory(table, stmt.where_clause.as_ref(), ctx, params)?
+    };
+    let count = matched.len() as u64;
+    if count > 0 {
+        tables
+            .get_mut(stmt.table.name.as_ref())
+            .expect("validated table")
+            .delete_rows(&matched)
+            .map_err(SqlError::from)?;
+    }
+    Ok(QueryOutput::Exec {
+        matched_rows: count,
+        changed_rows: count,
+        affected_rows: count,
     })
 }
 
@@ -2090,27 +2127,20 @@ fn exec_delete_persistent(
         .map(|e| e.schema.clone())
         .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
 
-    let bound_where = match &stmt.where_clause {
-        Some(w) => Some(bind_where(w, &schema, ctx, params)?),
-        None => None,
-    };
-
-    let matched = collect_persistent_matches(
+    let matched = collect_dml_matches_persistent(
         store,
         Some(&*overlay),
         &schema,
-        bound_where.as_ref(),
+        stmt.where_clause.as_ref(),
         ctx,
         params,
     )?;
-    let keys: Vec<Vec<u8>> = matched.into_iter().map(|(k, _)| k).collect();
-    let count = keys.len() as u64;
+    let count = matched.len() as u64;
     if count > 0 {
         store
-            .delete_keys_in_tx(overlay, &schema.name, &keys)
+            .delete_rows_in_tx(overlay, &schema.name, &matched)
             .map_err(SqlError::from)?;
     }
-
     Ok(QueryOutput::Exec {
         matched_rows: count,
         changed_rows: count,
@@ -2118,614 +2148,10 @@ fn exec_delete_persistent(
     })
 }
 
-#[derive(Debug, Clone)]
-enum EvalValue<'a> {
-    Int(i128),
-    Text(Cow<'a, str>),
-    Null,
-}
-
-enum BoundWhere<'a> {
-    Const {
-        col_idx: usize,
-        rhs: EvalValue<'a>,
-    },
-    PerRow {
-        col_idx: usize,
-        col_type: ColumnType,
-        expr: &'a Expr<'a>,
-    },
-}
-
-fn bind_where<'a>(
-    w: &'a WhereEq<'a>,
-    schema: &TableSchema,
-    ctx: EvalCtx<'_>,
-    params: &'a [Value],
-) -> Result<BoundWhere<'a>, SqlError> {
-    let (col_idx, col_def) = schema.find_column(w.column.name.as_ref()).ok_or_else(|| {
-        SqlError::unknown_column(w.column.name.as_ref(), "where clause", Some(w.column.span))
-    })?;
-
-    if expr_has_column(&w.value) {
-        validate_expr_columns(&w.value, Some(schema), params, "where clause")?;
-        Ok(BoundWhere::PerRow {
-            col_idx,
-            col_type: col_def.col_type,
-            expr: &w.value,
-        })
-    } else {
-        let rhs = eval_expr(&w.value, None, ctx, params, "where clause")?;
-        check_where_type_compat(col_def.col_type, &rhs, &w.value)?;
-        Ok(BoundWhere::Const { col_idx, rhs })
-    }
-}
-
-fn check_where_type_compat(
-    col_type: ColumnType,
-    rhs: &EvalValue<'_>,
-    expr: &Expr<'_>,
-) -> Result<(), SqlError> {
-    match (col_type, rhs) {
-        (_, EvalValue::Null) => Ok(()),
-        (ColumnType::Int | ColumnType::BigInt, EvalValue::Int(_)) => Ok(()),
-        (ColumnType::Varchar(_), EvalValue::Text(_)) => Ok(()),
-        (ColumnType::Int | ColumnType::BigInt, EvalValue::Text(_)) => Err(SqlError::type_error(
-            "Cannot compare integer column against string literal",
-            Some(expr.span),
-        )),
-        (ColumnType::Varchar(_), EvalValue::Int(_)) => Err(SqlError::type_error(
-            "Cannot compare VARCHAR column against integer literal",
-            Some(expr.span),
-        )),
-    }
-}
-
-fn value_equals_eval(cell: &Value, rhs: &EvalValue<'_>) -> bool {
-    match (cell, rhs) {
-        (Value::Int(a), EvalValue::Int(b)) => i128::from(*a) == *b,
-        (Value::BigInt(a), EvalValue::Int(b)) => i128::from(*a) == *b,
-        (Value::Text(a), EvalValue::Text(b)) => a.as_str() == b.as_ref(),
-        _ => false,
-    }
-}
-
-fn row_matches(
-    schema: &TableSchema,
-    row: &[Value],
-    bound_where: Option<&BoundWhere<'_>>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-) -> Result<bool, SqlError> {
-    let Some(bw) = bound_where else {
-        return Ok(true);
-    };
-    match bw {
-        BoundWhere::Const { col_idx, rhs, .. } => Ok(value_equals_eval(&row[*col_idx], rhs)),
-        BoundWhere::PerRow {
-            col_idx,
-            col_type,
-            expr,
-        } => {
-            let rhs = eval_expr(expr, Some((schema, row)), ctx, params, "where clause")?;
-            check_where_type_compat(*col_type, &rhs, expr)?;
-            Ok(value_equals_eval(&row[*col_idx], &rhs))
-        }
-    }
-}
-
-fn collect_matching_rows<'t>(
-    table: &'t Table,
-    bound_where: Option<&BoundWhere<'_>>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    out: &mut Vec<&'t [Value]>,
-) -> Result<(), SqlError> {
-    match &table.storage {
-        TableStorage::IntPk { pk_col, rows } => {
-            if let Some(BoundWhere::Const { col_idx, rhs, .. }) = bound_where
-                && *col_idx == *pk_col
-            {
-                if let EvalValue::Int(n) = rhs
-                    && let Ok(key) = i32::try_from(*n)
-                    && let Some(row) = rows.get(&key)
-                {
-                    out.push(row.as_slice());
-                }
-                return Ok(());
-            }
-            for row in rows.values() {
-                if row_matches(&table.schema, row, bound_where, ctx, params)? {
-                    out.push(row.as_slice());
-                }
-            }
-        }
-        TableStorage::VarcharPk { pk_col, rows } => {
-            if let Some(BoundWhere::Const { col_idx, rhs, .. }) = bound_where
-                && *col_idx == *pk_col
-            {
-                if let EvalValue::Text(s) = rhs
-                    && let Some(row) = rows.get(s.as_ref())
-                {
-                    out.push(row.as_slice());
-                }
-                return Ok(());
-            }
-            for row in rows.values() {
-                if row_matches(&table.schema, row, bound_where, ctx, params)? {
-                    out.push(row.as_slice());
-                }
-            }
-        }
-        TableStorage::Heap { rows } => {
-            for row in rows {
-                if row_matches(&table.schema, row, bound_where, ctx, params)? {
-                    out.push(row.as_slice());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_matching_int_pks(
-    schema: &TableSchema,
-    pk_col: usize,
-    rows: &std::collections::BTreeMap<i32, Vec<Value>>,
-    bound_where: Option<&BoundWhere<'_>>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    out: &mut Vec<i32>,
-) -> Result<(), SqlError> {
-    if let Some(BoundWhere::Const { col_idx, rhs, .. }) = bound_where
-        && *col_idx == pk_col
-    {
-        if let EvalValue::Int(n) = rhs
-            && let Ok(key) = i32::try_from(*n)
-            && rows.contains_key(&key)
-        {
-            out.push(key);
-        }
-        return Ok(());
-    }
-    for (&k, row) in rows {
-        if row_matches(schema, row, bound_where, ctx, params)? {
-            out.push(k);
-        }
-    }
-    Ok(())
-}
-
-fn collect_matching_str_pks(
-    schema: &TableSchema,
-    pk_col: usize,
-    rows: &std::collections::BTreeMap<String, Vec<Value>>,
-    bound_where: Option<&BoundWhere<'_>>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    out: &mut Vec<String>,
-) -> Result<(), SqlError> {
-    if let Some(BoundWhere::Const { col_idx, rhs, .. }) = bound_where
-        && *col_idx == pk_col
-    {
-        if let EvalValue::Text(s) = rhs
-            && rows.contains_key(s.as_ref())
-        {
-            out.push(s.as_ref().to_owned());
-        }
-        return Ok(());
-    }
-    for (k, row) in rows {
-        if row_matches(schema, row, bound_where, ctx, params)? {
-            out.push(k.clone());
-        }
-    }
-    Ok(())
-}
-
-fn expr_has_column(expr: &Expr<'_>) -> bool {
-    match &expr.kind {
-        ExprKind::Column(_) => true,
-        ExprKind::IntLit(_)
-        | ExprKind::StrLit(_)
-        | ExprKind::Placeholder(_)
-        | ExprKind::SysVar { .. } => false,
-        ExprKind::UnaryPos(inner) | ExprKind::UnaryNeg(inner) => expr_has_column(inner),
-        ExprKind::Binary { left, right, .. } => expr_has_column(left) || expr_has_column(right),
-    }
-}
-
-fn validate_expr_columns(
-    expr: &Expr<'_>,
-    schema: Option<&TableSchema>,
-    params: &[Value],
-    context: &str,
-) -> Result<(), SqlError> {
-    match &expr.kind {
-        ExprKind::IntLit(_) | ExprKind::StrLit(_) | ExprKind::SysVar { .. } => Ok(()),
-        ExprKind::Placeholder(idx) => {
-            if *idx >= params.len() {
-                Err(SqlError::unbound_placeholder(Some(expr.span)))
-            } else {
-                Ok(())
-            }
-        }
-        ExprKind::Column(ident) => match schema {
-            Some(s) if s.find_column(ident.name.as_ref()).is_some() => Ok(()),
-            _ => Err(SqlError::unknown_column(
-                ident.name.as_ref(),
-                context,
-                Some(ident.span),
-            )),
-        },
-        ExprKind::UnaryPos(inner) | ExprKind::UnaryNeg(inner) => {
-            validate_expr_columns(inner, schema, params, context)
-        }
-        ExprKind::Binary { left, right, .. } => {
-            validate_expr_columns(left, schema, params, context)?;
-            validate_expr_columns(right, schema, params, context)
-        }
-    }
-}
-
-fn resolve_sysvar(
-    name: &str,
-    ctx: EvalCtx<'_>,
-    span: Span,
-) -> Result<(ColumnType, EvalValue<'static>), SqlError> {
-    if name.eq_ignore_ascii_case("version_comment") {
-        Ok((
-            ColumnType::Varchar(SERVER_VERSION_COMMENT.chars().count() as u32),
-            EvalValue::Text(Cow::Borrowed(SERVER_VERSION_COMMENT)),
-        ))
-    } else if name.eq_ignore_ascii_case("version") {
-        Ok((
-            ColumnType::Varchar(SERVER_VERSION.chars().count() as u32),
-            EvalValue::Text(Cow::Borrowed(SERVER_VERSION)),
-        ))
-    } else if name.eq_ignore_ascii_case("port") {
-        Ok((
-            ColumnType::BigInt,
-            EvalValue::Int(i128::from(ctx.config.port)),
-        ))
-    } else if name.eq_ignore_ascii_case("sql_mode") {
-        let mode = ctx.config.effective_sql_mode();
-        Ok((
-            ColumnType::Varchar(mode.chars().count().max(64) as u32),
-            EvalValue::Text(Cow::Owned(mode)),
-        ))
-    } else if name.eq_ignore_ascii_case("time_zone") {
-        Ok((
-            ColumnType::Varchar(16),
-            EvalValue::Text(Cow::Borrowed("+00:00")),
-        ))
-    } else if name.eq_ignore_ascii_case("character_set_connection")
-        || name.eq_ignore_ascii_case("character_set_client")
-        || name.eq_ignore_ascii_case("character_set_results")
-    {
-        Ok((
-            ColumnType::Varchar(16),
-            EvalValue::Text(Cow::Borrowed("utf8mb4")),
-        ))
-    } else if name.eq_ignore_ascii_case("collation_connection") {
-        let coll = ctx.config.collation_connection.clone();
-        Ok((ColumnType::Varchar(32), EvalValue::Text(Cow::Owned(coll))))
-    } else if name.eq_ignore_ascii_case("transaction_isolation") {
-        Ok((
-            ColumnType::Varchar(32),
-            EvalValue::Text(Cow::Borrowed("REPEATABLE-READ")),
-        ))
-    } else if name.eq_ignore_ascii_case("autocommit") {
-        Ok((
-            ColumnType::BigInt,
-            EvalValue::Int(i128::from(u8::from(ctx.autocommit))),
-        ))
-    } else if name.eq_ignore_ascii_case("default_storage_engine") {
-        Ok((
-            ColumnType::Varchar(32),
-            EvalValue::Text(Cow::Borrowed("RustSQL")),
-        ))
-    } else {
-        Err(SqlError::unknown_system_variable(name, Some(span)))
-    }
-}
-
-fn resolve_select_meta(
-    item: &SelectItem<'_>,
-    schema: Option<&TableSchema>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-) -> Result<ColumnMeta, SqlError> {
-    validate_expr_columns(&item.expr, schema, params, "field list")?;
-
-    match &item.expr.kind {
-        ExprKind::Column(ident) => {
-            let s = schema.ok_or_else(|| {
-                SqlError::unknown_column(ident.name.as_ref(), "field list", Some(ident.span))
-            })?;
-            let (idx, _) = s.find_column(ident.name.as_ref()).ok_or_else(|| {
-                SqlError::unknown_column(ident.name.as_ref(), "field list", Some(ident.span))
-            })?;
-            Ok(s.column_meta(idx))
-        }
-        ExprKind::SysVar { name, .. } => {
-            let (col_type, _) = resolve_sysvar(name, ctx, item.expr.span)?;
-            Ok(ColumnMeta::new(item.raw_text, "", col_type, true, false))
-        }
-        ExprKind::StrLit(s) => Ok(ColumnMeta::new(
-            s.as_ref(),
-            "",
-            ColumnType::Varchar(s.chars().count() as u32),
-            true,
-            false,
-        )),
-        ExprKind::Placeholder(idx) => {
-            let val = params
-                .get(*idx)
-                .ok_or_else(|| SqlError::unbound_placeholder(Some(item.expr.span)))?;
-            let col_type = match val {
-                Value::Int(_) | Value::BigInt(_) | Value::Null => ColumnType::BigInt,
-                Value::Text(s) => ColumnType::Varchar(s.chars().count() as u32),
-            };
-            Ok(ColumnMeta::new(
-                item.raw_text,
-                "",
-                col_type,
-                !matches!(val, Value::Null),
-                false,
-            ))
-        }
-        ExprKind::IntLit(_)
-        | ExprKind::UnaryPos(_)
-        | ExprKind::UnaryNeg(_)
-        | ExprKind::Binary { .. } => Ok(ColumnMeta::new(
-            item.raw_text,
-            "",
-            ColumnType::BigInt,
-            true,
-            false,
-        )),
-    }
-}
-
-fn eval_projected_value(
-    expr: &Expr<'_>,
-    row_ctx: Option<(&TableSchema, &[Value])>,
-    ctx: EvalCtx<'_>,
-    params: &[Value],
-    context: &str,
-) -> Result<Value, SqlError> {
-    if let ExprKind::Column(ident) = &expr.kind {
-        let Some((schema, row)) = row_ctx else {
-            return Err(SqlError::unknown_column(
-                ident.name.as_ref(),
-                context,
-                Some(ident.span),
-            ));
-        };
-        let (idx, _) = schema.find_column(ident.name.as_ref()).ok_or_else(|| {
-            SqlError::unknown_column(ident.name.as_ref(), context, Some(ident.span))
-        })?;
-        return Ok(row[idx].clone());
-    }
-
-    match eval_expr(expr, row_ctx, ctx, params, context)? {
-        EvalValue::Int(n) => {
-            let v = i64::try_from(n).map_err(|_| {
-                SqlError::scalar_out_of_range(
-                    format!("BIGINT value is out of range: {n}"),
-                    Some(expr.span),
-                )
-            })?;
-            Ok(Value::BigInt(v))
-        }
-        EvalValue::Text(s) => Ok(Value::Text(s.into_owned())),
-        EvalValue::Null => Ok(Value::Null),
-    }
-}
-
-fn eval_expr<'a>(
-    expr: &'a Expr<'a>,
-    row_ctx: Option<(&TableSchema, &'a [Value])>,
-    ctx: EvalCtx<'_>,
-    params: &'a [Value],
-    context: &str,
-) -> Result<EvalValue<'a>, SqlError> {
-    match &expr.kind {
-        ExprKind::IntLit(n) => Ok(EvalValue::Int(*n)),
-        ExprKind::StrLit(s) => Ok(EvalValue::Text(Cow::Borrowed(s.as_ref()))),
-        ExprKind::SysVar { name, .. } => {
-            let (_, val) = resolve_sysvar(name, ctx, expr.span)?;
-            Ok(val)
-        }
-        ExprKind::Placeholder(idx) => {
-            let val = params
-                .get(*idx)
-                .ok_or_else(|| SqlError::unbound_placeholder(Some(expr.span)))?;
-            Ok(match val {
-                Value::Int(v) => EvalValue::Int(i128::from(*v)),
-                Value::BigInt(v) => EvalValue::Int(i128::from(*v)),
-                Value::Text(s) => EvalValue::Text(Cow::Borrowed(s.as_str())),
-                Value::Null => EvalValue::Null,
-            })
-        }
-        ExprKind::Column(ident) => {
-            let Some((schema, row)) = row_ctx else {
-                return Err(SqlError::unknown_column(
-                    ident.name.as_ref(),
-                    context,
-                    Some(ident.span),
-                ));
-            };
-            let (idx, _) = schema.find_column(ident.name.as_ref()).ok_or_else(|| {
-                SqlError::unknown_column(ident.name.as_ref(), context, Some(ident.span))
-            })?;
-            Ok(match &row[idx] {
-                Value::Int(v) => EvalValue::Int(i128::from(*v)),
-                Value::BigInt(v) => EvalValue::Int(i128::from(*v)),
-                Value::Text(s) => EvalValue::Text(Cow::Borrowed(s.as_str())),
-                Value::Null => EvalValue::Null,
-            })
-        }
-        ExprKind::UnaryPos(inner) => match eval_expr(inner, row_ctx, ctx, params, context)? {
-            EvalValue::Int(n) => Ok(EvalValue::Int(n)),
-            EvalValue::Null => Ok(EvalValue::Null),
-            EvalValue::Text(_) => Err(SqlError::type_error(
-                "Unary '+' requires an integer operand",
-                Some(expr.span),
-            )),
-        },
-        ExprKind::UnaryNeg(inner) => match eval_expr(inner, row_ctx, ctx, params, context)? {
-            EvalValue::Int(n) => n.checked_neg().map(EvalValue::Int).ok_or_else(|| {
-                SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
-            }),
-            EvalValue::Null => Ok(EvalValue::Null),
-            EvalValue::Text(_) => Err(SqlError::type_error(
-                "Unary '-' requires an integer operand",
-                Some(expr.span),
-            )),
-        },
-        ExprKind::Binary { op, left, right } => {
-            let l = eval_expr(left, row_ctx, ctx, params, context)?;
-            let r = eval_expr(right, row_ctx, ctx, params, context)?;
-            match (l, r) {
-                (EvalValue::Int(a), EvalValue::Int(b)) => {
-                    let res = match op {
-                        BinaryOp::Add => a.checked_add(b),
-                        BinaryOp::Sub => a.checked_sub(b),
-                    };
-                    res.map(EvalValue::Int).ok_or_else(|| {
-                        SqlError::scalar_out_of_range(
-                            "Integer arithmetic overflow",
-                            Some(expr.span),
-                        )
-                    })
-                }
-                (EvalValue::Null, _) | (_, EvalValue::Null) => Ok(EvalValue::Null),
-                _ => Err(SqlError::type_error(
-                    "Arithmetic operators require integer operands",
-                    Some(expr.span),
-                )),
-            }
-        }
-    }
-}
-
-fn coerce_for_column(
-    val: EvalValue<'_>,
-    col: &ColumnDef,
-    row_num: usize,
-    strict_mode: bool,
-) -> Result<Value, SqlError> {
-    match col.col_type {
-        ColumnType::Int => match val {
-            EvalValue::Int(n) => match i32::try_from(n) {
-                Ok(v) => Ok(Value::Int(v)),
-                Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
-                Err(_) => {
-                    let clamped = if n < i128::from(i32::MIN) {
-                        i32::MIN
-                    } else {
-                        i32::MAX
-                    };
-                    Ok(Value::Int(clamped))
-                }
-            },
-            EvalValue::Null => {
-                if col.not_null {
-                    Err(SqlError::new(
-                        ErrorCategory::Constraint,
-                        1048,
-                        "23000",
-                        format!("Column '{}' cannot be null", col.name),
-                        None,
-                    ))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
-            EvalValue::Text(_) => Err(SqlError::type_error(
-                format!(
-                    "Incorrect integer value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
-        },
-        ColumnType::BigInt => match val {
-            EvalValue::Int(n) => match i64::try_from(n) {
-                Ok(v) => Ok(Value::BigInt(v)),
-                Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
-                Err(_) => {
-                    let clamped = if n < i128::from(i64::MIN) {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    };
-                    Ok(Value::BigInt(clamped))
-                }
-            },
-            EvalValue::Null => {
-                if col.not_null {
-                    Err(SqlError::new(
-                        ErrorCategory::Constraint,
-                        1048,
-                        "23000",
-                        format!("Column '{}' cannot be null", col.name),
-                        None,
-                    ))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
-            EvalValue::Text(_) => Err(SqlError::type_error(
-                format!(
-                    "Incorrect integer value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
-        },
-        ColumnType::Varchar(max_chars) => match val {
-            EvalValue::Text(s) => {
-                let max = max_chars as usize;
-                let char_len = s.chars().count();
-                if char_len <= max {
-                    Ok(Value::Text(s.into_owned()))
-                } else if strict_mode {
-                    Err(SqlError::data_too_long(&col.name, row_num))
-                } else {
-                    let truncated: String = s.chars().take(max).collect();
-                    Ok(Value::Text(truncated))
-                }
-            }
-            EvalValue::Null => {
-                if col.not_null {
-                    Err(SqlError::new(
-                        ErrorCategory::Constraint,
-                        1048,
-                        "23000",
-                        format!("Column '{}' cannot be null", col.name),
-                        None,
-                    ))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
-            EvalValue::Int(_) => Err(SqlError::type_error(
-                format!(
-                    "Incorrect string value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorCategory;
 
     #[test]
     fn order_by_desc_and_non_projected_column() {

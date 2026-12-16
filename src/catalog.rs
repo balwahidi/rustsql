@@ -1,12 +1,19 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Keys;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::SqlError;
-use crate::storage::format::StorageError;
+use crate::storage::format::{
+    DecodedLocator, StorageError, decode_secondary_index_key, encode_u64_key, next_prefix_key,
+    pack_row_id,
+};
 use crate::storage::tx::{StagedCommitTicket, WalCoordinator, WalMetrics, WriteGate};
-use crate::storage::{CatalogEntry, PersistentStore, StoreStats};
+use crate::storage::{
+    CatalogEntry, PersistentStore, StoreStats, TableLayoutMode, build_secondary_index_key,
+    encode_raw_pk, select_layout_mode,
+};
 use crate::types::{ColumnMeta, ColumnType, Value};
 
 /// Definition of one column in a table schema.
@@ -18,12 +25,24 @@ pub struct ColumnDef {
     pub primary_key: bool,
 }
 
+/// Definition of a secondary or unique index on a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDef {
+    pub name: String,
+    /// Column indices into `TableSchema::columns` in index key order.
+    pub columns: Vec<usize>,
+    pub unique: bool,
+    /// Persistent B+ tree root page ID (`0` for in-memory tables).
+    pub root_page_id: u32,
+}
+
 /// Immutable schema of a table stored in the session catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
     pub name: String,
     pub columns: Vec<ColumnDef>,
     pub pk_index: Option<usize>,
+    pub indexes: Vec<IndexDef>,
 }
 
 impl TableSchema {
@@ -33,6 +52,14 @@ impl TableSchema {
             .iter()
             .enumerate()
             .find(|(_, c)| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Finds an index position and definition using ASCII case-insensitive matching.
+    pub fn find_index(&self, name: &str) -> Option<(usize, &IndexDef)> {
+        self.indexes
+            .iter()
+            .enumerate()
+            .find(|(_, idx)| idx.name.eq_ignore_ascii_case(name))
     }
 
     /// Builds MySQL-compatible column metadata for column `idx`.
@@ -53,11 +80,13 @@ impl TableSchema {
             format!("`{}`", name.replace('`', "``"))
         }
 
-        let mut lines: Vec<String> = Vec::with_capacity(self.columns.len() + 1);
+        let mut lines: Vec<String> =
+            Vec::with_capacity(self.columns.len() + self.indexes.len() + 1);
         for col in &self.columns {
             let type_sql = match col.col_type {
                 ColumnType::Int => "int".to_owned(),
                 ColumnType::BigInt => "bigint".to_owned(),
+                ColumnType::Double => "double".to_owned(),
                 ColumnType::Varchar(n) => format!("varchar({n})"),
             };
             let null_sql = if col.not_null { " NOT NULL" } else { "" };
@@ -69,6 +98,22 @@ impl TableSchema {
                 quote_ident(&self.columns[pk_idx].name)
             ));
         }
+        for idx in &self.indexes {
+            let col_list = idx
+                .columns
+                .iter()
+                .map(|&c| quote_ident(&self.columns[c].name))
+                .collect::<Vec<_>>()
+                .join(",");
+            if idx.unique {
+                lines.push(format!(
+                    "  UNIQUE KEY {} ({col_list})",
+                    quote_ident(&idx.name)
+                ));
+            } else {
+                lines.push(format!("  KEY {} ({col_list})", quote_ident(&idx.name)));
+            }
+        }
         format!(
             "CREATE TABLE {} (\n{}\n)",
             quote_ident(&self.name),
@@ -77,57 +122,424 @@ impl TableSchema {
     }
 }
 
-/// Primary storage representation for a table's rows.
-#[derive(Debug, Clone)]
-pub enum TableStorage {
-    IntPk {
-        pk_col: usize,
-        rows: BTreeMap<i32, Vec<Value>>,
-    },
-    VarcharPk {
-        pk_col: usize,
-        rows: BTreeMap<String, Vec<Value>>,
-    },
-    Heap {
-        rows: Vec<Vec<Value>>,
-    },
-}
+/// Pre-validated per-row update tuple `(old_primary_key, old_row, new_row, changed)`.
+pub type TableUpdateOp = (Vec<u8>, Vec<Value>, Vec<Value>, bool);
 
-/// In-memory table combining schema and row storage.
+type PkInsertOp = (Vec<u8>, Vec<Value>, Option<[u8; 8]>);
+
+/// Primary storage representation for an in-memory table, mirroring the exact E05 hybrid
+/// Clustered vs RowID + PK-map layout used by `PersistentStore`.
 #[derive(Debug, Clone)]
 pub struct Table {
     pub schema: TableSchema,
-    pub storage: TableStorage,
+    pub layout_mode: TableLayoutMode,
+    /// Primary rows keyed by encoded PK (`Clustered`) or 8-byte generation-tagged RowID (`RowId`).
+    pub rows: BTreeMap<Vec<u8>, Vec<Value>>,
+    /// Hidden unique PK -> 8-byte RowID map for `RowId` tables with a wide primary key.
+    pub pk_map: Option<BTreeMap<Vec<u8>, [u8; 8]>>,
+    /// Monotonic slot counter for `RowId` tables.
+    pub next_row_id: u64,
+    /// Secondary/unique index trees parallel to `schema.indexes`.
+    pub secondary_indexes: Vec<BTreeMap<Vec<u8>, ()>>,
 }
 
 impl Table {
     pub fn new(schema: TableSchema) -> Self {
-        let storage = match schema.pk_index {
-            Some(pk_col) => match schema.columns[pk_col].col_type {
-                ColumnType::Int => TableStorage::IntPk {
-                    pk_col,
-                    rows: BTreeMap::new(),
-                },
-                ColumnType::Varchar(_) => TableStorage::VarcharPk {
-                    pk_col,
-                    rows: BTreeMap::new(),
-                },
-                ColumnType::BigInt => TableStorage::Heap { rows: Vec::new() },
-            },
-            None => TableStorage::Heap { rows: Vec::new() },
+        let layout_mode = select_layout_mode(&schema);
+        let pk_map = if layout_mode == TableLayoutMode::RowId && schema.pk_index.is_some() {
+            Some(BTreeMap::new())
+        } else {
+            None
         };
-        Self { schema, storage }
-    }
-
-    pub fn row_count(&self) -> usize {
-        match &self.storage {
-            TableStorage::IntPk { rows, .. } => rows.len(),
-            TableStorage::VarcharPk { rows, .. } => rows.len(),
-            TableStorage::Heap { rows } => rows.len(),
+        let secondary_indexes = vec![BTreeMap::new(); schema.indexes.len()];
+        Self {
+            schema,
+            layout_mode,
+            rows: BTreeMap::new(),
+            pk_map,
+            next_row_id: 1,
+            secondary_indexes,
         }
     }
 
-    /// Estimates heap bytes owned by this table's schema and rows.
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn contains_pk(&self, raw_pk: &[u8]) -> bool {
+        match &self.pk_map {
+            Some(map) => map.contains_key(raw_pk),
+            None => self.rows.contains_key(raw_pk),
+        }
+    }
+
+    pub fn get_by_pk(&self, raw_pk: &[u8]) -> Option<&Vec<Value>> {
+        match &self.pk_map {
+            Some(map) => {
+                let rid_bytes = map.get(raw_pk)?;
+                self.rows.get(rid_bytes.as_slice())
+            }
+            None => self.rows.get(raw_pk),
+        }
+    }
+
+    pub fn get_keyed_by_pk(&self, raw_pk: &[u8]) -> Option<(Vec<u8>, Vec<Value>)> {
+        match &self.pk_map {
+            Some(map) => {
+                let rid_bytes = map.get(raw_pk)?;
+                let row = self.rows.get(rid_bytes.as_slice())?;
+                Some((rid_bytes.to_vec(), row.clone()))
+            }
+            None => {
+                let row = self.rows.get(raw_pk)?;
+                Some((raw_pk.to_vec(), row.clone()))
+            }
+        }
+    }
+
+    /// Scans all `(primary_tree_key, row)` pairs in PK order (when table has PK) or RowID order.
+    pub fn scan_all_keyed(&self) -> Vec<(Vec<u8>, Vec<Value>)> {
+        if let Some(ref map) = self.pk_map {
+            let mut out = Vec::with_capacity(map.len());
+            for rid in map.values() {
+                if let Some(row) = self.rows.get(rid.as_slice()) {
+                    out.push((rid.to_vec(), row.clone()));
+                }
+            }
+            out
+        } else {
+            self.rows
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }
+    }
+
+    /// Range-scans the primary key index (clustered tree or PK-map), optionally skipping primary
+    /// row fetches when `covering_only` is true on a `RowId` table.
+    pub fn scan_pk_range(
+        &self,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+    ) -> Result<Vec<Vec<Value>>, StorageError> {
+        let lo = match start {
+            None => Bound::Unbounded,
+            Some(k) if start_inc => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+        };
+        let hi = match end {
+            None => Bound::Unbounded,
+            Some(k) if end_inc => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+        };
+        if let (Some(s), Some(e)) = (start, end)
+            && (s > e || (s == e && (!start_inc || !end_inc)))
+        {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        if let Some(ref map) = self.pk_map {
+            let pk_col = self.schema.pk_index.expect("pk_map implies pk_index");
+            for (raw_pk, rid) in map.range::<[u8], _>((lo, hi)) {
+                if covering_only {
+                    let mut row = vec![Value::Null; self.schema.columns.len()];
+                    row[pk_col] = crate::storage::decode_raw_pk(
+                        self.schema.columns[pk_col].col_type,
+                        raw_pk,
+                    )?;
+                    out.push(row);
+                } else if let Some(row) = self.rows.get(rid.as_slice()) {
+                    out.push(row.clone());
+                }
+            }
+        } else {
+            for (_, row) in self.rows.range::<[u8], _>((lo, hi)) {
+                out.push(row.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Range-scans secondary index `idx_pos`, reconstructing rows directly from keys when
+    /// `covering_only` is true (`Using index`) or fetching primary rows otherwise.
+    pub fn scan_secondary_index(
+        &self,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+    ) -> Result<Vec<Vec<Value>>, StorageError> {
+        let lo = match start {
+            None => Bound::Unbounded,
+            Some(k) if start_inc => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+        };
+        let hi = match end {
+            None => Bound::Unbounded,
+            Some(k) if end_inc => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+        };
+        if let (Some(s), Some(e)) = (start, end)
+            && (s > e || (s == e && (!start_inc || !end_inc)))
+        {
+            return Ok(Vec::new());
+        }
+        let idx_def = &self.schema.indexes[idx_pos];
+        let tree = &self.secondary_indexes[idx_pos];
+        let clustered_pk_type = if self.layout_mode == TableLayoutMode::Clustered {
+            self.schema
+                .pk_index
+                .map(|c| self.schema.columns[c].col_type)
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        for (key, ()) in tree.range::<[u8], _>((lo, hi)) {
+            let (vals, loc) = decode_secondary_index_key(
+                key,
+                &self.schema.columns,
+                &idx_def.columns,
+                clustered_pk_type,
+            )?;
+            if covering_only {
+                let mut row = vec![Value::Null; self.schema.columns.len()];
+                for (&col_idx, val) in idx_def.columns.iter().zip(vals) {
+                    row[col_idx] = val;
+                }
+                if let (Some(pk_col), DecodedLocator::Clustered { pk_val, .. }) =
+                    (self.schema.pk_index, loc)
+                {
+                    row[pk_col] = pk_val;
+                }
+                out.push(row);
+            } else {
+                let primary_key: &[u8] = match &loc {
+                    DecodedLocator::Clustered { raw_pk, .. } => raw_pk.as_slice(),
+                    DecodedLocator::RowId { raw_key, .. } => raw_key.as_slice(),
+                };
+                if let Some(row) = self.rows.get(primary_key) {
+                    out.push(row.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Probes secondary index `idx_pos` for any entry beginning with `prefix` and returns its
+    /// trailing locator bytes if present (used for O(log N) `UNIQUE` enforcement).
+    pub fn unique_prefix_locator(&self, idx_pos: usize, prefix: &[u8]) -> Option<Vec<u8>> {
+        let hi_owned = next_prefix_key(prefix);
+        let lo = Bound::Included(prefix);
+        let hi = match hi_owned.as_deref() {
+            Some(k) => Bound::Excluded(k),
+            None => Bound::Unbounded,
+        };
+        let tree = &self.secondary_indexes[idx_pos];
+        tree.range::<[u8], _>((lo, hi))
+            .next()
+            .map(|(k, ())| k[prefix.len()..].to_vec())
+    }
+
+    /// Inserts a pre-validated row into primary storage, optional PK map, and all secondary indexes.
+    pub fn insert_row(&mut self, row: Vec<Value>) -> Result<(), StorageError> {
+        let maybe_pk = encode_raw_pk(&self.schema, &row)?;
+        let row_id = if self.layout_mode == TableLayoutMode::RowId {
+            let slot = self.next_row_id;
+            self.next_row_id += 1;
+            Some(pack_row_id(1, slot))
+        } else {
+            None
+        };
+
+        let mut sec_keys = Vec::with_capacity(self.schema.indexes.len());
+        for idx in &self.schema.indexes {
+            let (sec_key, _, _) = build_secondary_index_key(
+                self.layout_mode,
+                &self.schema,
+                &idx.columns,
+                &row,
+                row_id,
+            )?;
+            sec_keys.push(sec_key);
+        }
+
+        match self.layout_mode {
+            TableLayoutMode::Clustered => {
+                let pk = maybe_pk.expect("clustered table has PK");
+                self.rows.insert(pk, row);
+            }
+            TableLayoutMode::RowId => {
+                let rid_bytes = encode_u64_key(row_id.expect("row_id allocated"));
+                if let (Some(map), Some(pk)) = (&mut self.pk_map, maybe_pk) {
+                    map.insert(pk, rid_bytes);
+                }
+                self.rows.insert(rid_bytes.to_vec(), row);
+            }
+        }
+        for (tree, key) in self.secondary_indexes.iter_mut().zip(sec_keys) {
+            tree.insert(key, ());
+        }
+        Ok(())
+    }
+
+    /// Applies pre-validated updates to primary storage, PK map, and affected secondary indexes.
+    pub fn apply_updates(&mut self, updates: Vec<TableUpdateOp>) -> Result<(), StorageError> {
+        // Compute all old and new secondary index keys first.
+        let mut idx_deletes: Vec<Vec<Vec<u8>>> = vec![Vec::new(); self.schema.indexes.len()];
+        let mut idx_inserts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); self.schema.indexes.len()];
+        let mut pk_deletes: Vec<Vec<u8>> = Vec::new();
+        let mut pk_inserts: Vec<PkInsertOp> = Vec::new();
+
+        for (old_primary_key, old_row, new_row, changed) in updates {
+            if !changed {
+                continue;
+            }
+            let row_id = if self.layout_mode == TableLayoutMode::RowId {
+                Some(crate::storage::format::decode_u64_key(&old_primary_key)?)
+            } else {
+                None
+            };
+            for (i, idx) in self.schema.indexes.iter().enumerate() {
+                let (old_sk, _, _) = build_secondary_index_key(
+                    self.layout_mode,
+                    &self.schema,
+                    &idx.columns,
+                    &old_row,
+                    row_id,
+                )?;
+                let (new_sk, _, _) = build_secondary_index_key(
+                    self.layout_mode,
+                    &self.schema,
+                    &idx.columns,
+                    &new_row,
+                    row_id,
+                )?;
+                if old_sk != new_sk {
+                    idx_deletes[i].push(old_sk);
+                    idx_inserts[i].push(new_sk);
+                }
+            }
+            match self.layout_mode {
+                TableLayoutMode::Clustered => {
+                    let new_pk = encode_raw_pk(&self.schema, &new_row)?.expect("clustered PK");
+                    if new_pk != old_primary_key {
+                        pk_deletes.push(old_primary_key);
+                    }
+                    pk_inserts.push((new_pk, new_row, None));
+                }
+                TableLayoutMode::RowId => {
+                    let mut rid_arr = [0u8; 8];
+                    rid_arr.copy_from_slice(&old_primary_key);
+                    if self.pk_map.is_some() {
+                        let old_pk = encode_raw_pk(&self.schema, &old_row)?.expect("wide PK");
+                        let new_pk = encode_raw_pk(&self.schema, &new_row)?.expect("wide PK");
+                        if old_pk != new_pk {
+                            pk_deletes.push(old_pk);
+                            pk_inserts.push((new_pk, Vec::new(), Some(rid_arr)));
+                        }
+                    }
+                    self.rows.insert(old_primary_key, new_row);
+                }
+            }
+        }
+
+        match self.layout_mode {
+            TableLayoutMode::Clustered => {
+                for old_pk in pk_deletes {
+                    self.rows.remove(&old_pk);
+                }
+                for (new_pk, new_row, _) in pk_inserts {
+                    self.rows.insert(new_pk, new_row);
+                }
+            }
+            TableLayoutMode::RowId => {
+                if let Some(ref mut map) = self.pk_map {
+                    for old_pk in pk_deletes {
+                        map.remove(&old_pk);
+                    }
+                    for (new_pk, _, rid_arr) in pk_inserts {
+                        if let Some(rid) = rid_arr {
+                            map.insert(new_pk, rid);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, tree) in self.secondary_indexes.iter_mut().enumerate() {
+            for old_k in &idx_deletes[i] {
+                tree.remove(old_k);
+            }
+            for new_k in &idx_inserts[i] {
+                tree.insert(new_k.clone(), ());
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes matched `(primary_tree_key, old_row)` entries from primary storage, PK map, and all indexes.
+    pub fn delete_rows(&mut self, rows: &[(Vec<u8>, Vec<Value>)]) -> Result<(), StorageError> {
+        for (primary_key, old_row) in rows {
+            let row_id = if self.layout_mode == TableLayoutMode::RowId {
+                Some(crate::storage::format::decode_u64_key(primary_key)?)
+            } else {
+                None
+            };
+            for (i, idx) in self.schema.indexes.iter().enumerate() {
+                let (sk, _, _) = build_secondary_index_key(
+                    self.layout_mode,
+                    &self.schema,
+                    &idx.columns,
+                    old_row,
+                    row_id,
+                )?;
+                self.secondary_indexes[i].remove(&sk);
+            }
+            if let Some(ref mut map) = self.pk_map
+                && let Some(old_pk) = encode_raw_pk(&self.schema, old_row)?
+            {
+                map.remove(&old_pk);
+            }
+            self.rows.remove(primary_key);
+        }
+        Ok(())
+    }
+
+    /// Builds and attaches a new secondary/unique index on existing rows.
+    pub fn add_index(&mut self, index: IndexDef) -> Result<(), StorageError> {
+        let mut tree = BTreeMap::new();
+        for (primary_key, row) in &self.rows {
+            let row_id = if self.layout_mode == TableLayoutMode::RowId {
+                Some(crate::storage::format::decode_u64_key(primary_key)?)
+            } else {
+                None
+            };
+            let (sk, _, _) = build_secondary_index_key(
+                self.layout_mode,
+                &self.schema,
+                &index.columns,
+                row,
+                row_id,
+            )?;
+            tree.insert(sk, ());
+        }
+        self.schema.indexes.push(index);
+        self.secondary_indexes.push(tree);
+        Ok(())
+    }
+
+    /// Drops secondary index at position `idx_pos`.
+    pub fn drop_index(&mut self, idx_pos: usize) {
+        self.schema.indexes.remove(idx_pos);
+        self.secondary_indexes.remove(idx_pos);
+    }
+
+    /// Estimates heap bytes owned by this table's schema, rows, PK map, and secondary indexes.
     pub fn estimated_memory_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>() + self.schema.name.capacity();
         total += self.schema.columns.capacity() * std::mem::size_of::<ColumnDef>();
@@ -143,28 +555,17 @@ impl Table {
             }
             b
         };
-        match &self.storage {
-            TableStorage::IntPk { rows, .. } => {
-                // Approximate BTreeMap node overhead per entry (~32 bytes) + key + Vec<Value>.
-                for row in rows.values() {
-                    total += 32 + std::mem::size_of::<i32>() + std::mem::size_of::<Vec<Value>>();
-                    total += add_row(row);
-                }
+        for (k, row) in &self.rows {
+            total += 32 + k.capacity() + std::mem::size_of::<Vec<Value>>() + add_row(row);
+        }
+        if let Some(ref map) = self.pk_map {
+            for k in map.keys() {
+                total += 32 + k.capacity() + 8;
             }
-            TableStorage::VarcharPk { rows, .. } => {
-                for (k, row) in rows {
-                    total += 32
-                        + std::mem::size_of::<String>()
-                        + k.capacity()
-                        + std::mem::size_of::<Vec<Value>>();
-                    total += add_row(row);
-                }
-            }
-            TableStorage::Heap { rows } => {
-                total += rows.capacity() * std::mem::size_of::<Vec<Value>>();
-                for row in rows {
-                    total += add_row(row);
-                }
+        }
+        for tree in &self.secondary_indexes {
+            for k in tree.keys() {
+                total += 32 + k.capacity();
             }
         }
         total

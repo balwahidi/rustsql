@@ -17,8 +17,12 @@ use crate::protocol::{
 /// Default hard cap on concurrent authenticated/handshaking connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
-/// Worker thread stack size (128 KiB) to keep idle-connection RSS minimal.
-pub const CONNECTION_THREAD_STACK_BYTES: usize = 128 * 1024;
+/// Worker thread stack size (256 KiB in release, 1 MiB in debug) to keep idle-connection RSS
+/// minimal while providing ample headroom for recursive SQL parsing, planning, and storage calls.
+#[cfg(debug_assertions)]
+pub const CONNECTION_THREAD_STACK_BYTES: usize = 1024 * 1024;
+#[cfg(not(debug_assertions))]
+pub const CONNECTION_THREAD_STACK_BYTES: usize = 256 * 1024;
 
 /// Configuration for the Stage 2 loopback-only MySQL protocol listener.
 #[derive(Clone)]
