@@ -1604,7 +1604,7 @@ fn run_pr8_review_regressions_on_session(s: &mut Session, db_name: &str) {
     assert_err_code(
         s,
         "DELETE typo_db.q_items FROM q_items JOIN q_aux ON q_items.id = q_aux.id",
-        1146,
+        1109,
     );
 
     // Qualified UPDATE / DELETE referencing the active database succeeds cleanly!
@@ -2425,5 +2425,196 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         assert_eq!(n_after, Value::BigInt(0));
     }
 
+    assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+}
+
+fn run_b4_b6_cross_db_suite(s: &mut Session) {
+    exec_ok(s, "CREATE DATABASE db_a");
+    exec_ok(s, "CREATE DATABASE db_b");
+    exec_ok(s, "USE db_a");
+    exec_ok(
+        s,
+        "CREATE TABLE db_a.items (id INT PRIMARY KEY, v INT NOT NULL)",
+    );
+    exec_ok(
+        s,
+        "CREATE TABLE db_b.items (id INT PRIMARY KEY, v INT NOT NULL)",
+    );
+    exec_ok(s, "INSERT INTO db_a.items VALUES (1, 10), (2, 20), (3, 30)");
+    exec_ok(
+        s,
+        "INSERT INTO db_b.items VALUES (1, 100), (2, 200), (3, 300)",
+    );
+
+    // Cross-DB multi-table UPDATE modifying identically-named tables across db_a and db_b!
+    exec_ok(
+        s,
+        "UPDATE db_a.items a JOIN db_b.items b ON a.id = b.id \
+         SET a.v = a.v + b.v, b.v = b.v + 1 WHERE a.id <= 2",
+    );
+    assert_eq!(
+        query_rows(s, "SELECT id, v FROM db_a.items ORDER BY id"),
+        vec![
+            vec![Value::Int(1), Value::Int(110)],
+            vec![Value::Int(2), Value::Int(220)],
+            vec![Value::Int(3), Value::Int(30)],
+        ]
+    );
+    assert_eq!(
+        query_rows(s, "SELECT id, v FROM db_b.items ORDER BY id"),
+        vec![
+            vec![Value::Int(1), Value::Int(101)],
+            vec![Value::Int(2), Value::Int(201)],
+            vec![Value::Int(3), Value::Int(300)],
+        ]
+    );
+
+    // Cross-DB multi-table DELETE targeting unaliased db_b.items while db_a is active!
+    exec_ok(
+        s,
+        "DELETE db_b.items FROM db_a.items a JOIN db_b.items ON a.id = db_b.items.id WHERE a.id = 2",
+    );
+    assert_eq!(
+        query_rows(s, "SELECT id FROM db_b.items ORDER BY id"),
+        vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+    );
+    assert_eq!(
+        query_rows(s, "SELECT id FROM db_a.items ORDER BY id"),
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)]
+        ]
+    );
+
+    // Cross-DB FK enforcement on multi-table UPDATE & DELETE CASCADE.
+    exec_ok(
+        s,
+        "CREATE TABLE db_a.parents (id INT PRIMARY KEY, label VARCHAR(16))",
+    );
+    exec_ok(
+        s,
+        "CREATE TABLE db_b.children (\
+            id INT PRIMARY KEY, \
+            pid INT NOT NULL, \
+            FOREIGN KEY (pid) REFERENCES db_a.parents(id) ON DELETE CASCADE\
+         )",
+    );
+    exec_ok(s, "INSERT INTO db_a.parents VALUES (1, 'p1'), (2, 'p2')");
+    exec_ok(s, "INSERT INTO db_b.children VALUES (10, 1), (20, 2)");
+    // Updating child pid to non-existent parent in db_a fails with 1452 atomically!
+    assert_err_code(
+        s,
+        "UPDATE db_b.children c JOIN db_a.parents p ON c.pid = p.id \
+         SET c.pid = 999, p.label = 'bad' WHERE c.id = 10",
+        1452,
+    );
+    assert_eq!(
+        query_scalar(s, "SELECT label FROM db_a.parents WHERE id = 1"),
+        Value::Text("p1".into())
+    );
+    // Multi-DELETE of db_a.parents cascades to db_b.children!
+    exec_ok(
+        s,
+        "DELETE p FROM db_a.parents p JOIN db_b.children c ON p.id = c.pid WHERE c.id = 10",
+    );
+    assert_eq!(
+        query_rows(s, "SELECT id FROM db_a.parents ORDER BY id"),
+        vec![vec![Value::Int(2)]]
+    );
+    assert_eq!(
+        query_rows(s, "SELECT id FROM db_b.children ORDER BY id"),
+        vec![vec![Value::Int(20)]]
+    );
+
+    // Cross-DB WITH RECURSIVE reading table from db_b while USE db_a is active!
+    exec_ok(s, "CREATE TABLE db_b.edges (src INT PRIMARY KEY, dst INT)");
+    exec_ok(s, "INSERT INTO db_b.edges VALUES (1, 2), (2, 3), (3, NULL)");
+    assert_eq!(
+        query_rows(
+            s,
+            "WITH RECURSIVE walk(n) AS (\
+                SELECT 1 UNION ALL SELECT e.dst FROM walk w JOIN db_b.edges e ON w.n = e.src WHERE e.dst IS NOT NULL\
+             ) SELECT n FROM walk ORDER BY n"
+        ),
+        vec![
+            vec![Value::BigInt(1)],
+            vec![Value::BigInt(2)],
+            vec![Value::BigInt(3)],
+        ]
+    );
+}
+
+#[test]
+fn block_b6_b4_cross_db_integration_all_backends() {
+    // 1. InMemory
+    let mut mem = Session::new();
+    run_b4_b6_cross_db_suite(&mut mem);
+
+    // 2. Persistent + reopen + verify_integrity
+    let dir = TempDirGuard::new("b4_b6_persist");
+    {
+        let mut s = Session::open(dir.path()).expect("open persistent");
+        run_b4_b6_cross_db_suite(&mut s);
+    }
+    let mut reopened = PersistentStore::open(dir.path()).expect("reopen persistent");
+    reopened.verify_integrity().expect("integrity clean");
+
+    // 3. SharedCatalog: cross-DB row-lock isolation & schema metadata on FOR UPDATE / NOWAIT!
+    let shared = SharedCatalog::new();
+    let mut setup = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
+    run_b4_b6_cross_db_suite(&mut setup);
+
+    let mut t1 = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("db_a".into()),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    );
+    let mut t2 = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("db_a".into()),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    );
+
+    exec_ok(&mut t1, "BEGIN");
+    let QueryOutput::Rows { columns, rows } = t1
+        .execute_one("SELECT id, v FROM db_b.items WHERE id = 1 FOR UPDATE")
+        .expect("cross-db FOR UPDATE")
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(columns[0].schema.as_deref(), Some("db_b"));
+    assert_eq!(rows, vec![vec![Value::Int(1), Value::Int(101)]]);
+
+    // Same bare table name & PK in db_a MUST NOT conflict with lock on db_b.items(1)!
+    exec_ok(&mut t2, "BEGIN");
+    assert_eq!(
+        query_rows(
+            &mut t2,
+            "SELECT id, v FROM db_a.items WHERE id = 1 FOR UPDATE NOWAIT"
+        ),
+        vec![vec![Value::Int(1), Value::Int(110)]]
+    );
+    // Same table in db_b MUST conflict with NOWAIT (3572)!
+    assert_err_code(
+        &mut t2,
+        "SELECT id FROM db_b.items WHERE id = 1 FOR UPDATE NOWAIT",
+        3572,
+    );
+    // Cross-DB SKIP LOCKED skips contended db_b.items(1) and locks db_b.items(3)!
+    assert_eq!(
+        query_rows(
+            &mut t2,
+            "SELECT id FROM db_b.items ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
+        ),
+        vec![vec![Value::Int(3)]]
+    );
+
+    exec_ok(&mut t2, "ROLLBACK");
+    exec_ok(&mut t1, "ROLLBACK");
     assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
 }

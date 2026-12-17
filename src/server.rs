@@ -188,6 +188,9 @@ impl LoopbackServer {
                 "Database name must not be empty",
             ));
         }
+        catalog
+            .ensure_startup_database(&config.database, true)
+            .map_err(|err| io::Error::other(err.to_string()))?;
         if config.max_connections == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

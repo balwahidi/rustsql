@@ -5,10 +5,11 @@ use crate::ast::{
     ColumnDefAst, CreateIndexStmt, CreateTableStmt, CteDef, DeleteStmt, DropIndexStmt, Expr,
     ExprKind, ForeignKeyAst, GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource,
     InsertStmt, IntervalUnit, JoinClause, JoinType, LimitClause, MultiDeleteStmt,
-    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QueryBody, SelectLockClause,
-    SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt,
-    SortDirection, Statement, SysVarScope, TableIndexAst, TableRef, TableSource, UnionBranch,
-    UpdateStmt, UserSpec, WindowFrame, WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
+    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
+    SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetOpQuery,
+    SetStmt, SortDirection, Statement, SysVarScope, TableIndexAst, TableRef, TableSource,
+    UnionBranch, UpdateStmt, UserSpec, WindowFrame, WindowFrameBound, WindowFrameUnit, WindowFunc,
+    WindowSpec,
 };
 use crate::catalog::OnDeleteAction;
 use crate::error::{Span, SqlError};
@@ -196,6 +197,12 @@ impl<'a> Parser<'a> {
                 let TokenKind::QuotedIdent(name) = tok.kind else {
                     unreachable!();
                 };
+                if name.contains('\0') {
+                    return Err(SqlError::syntax(
+                        "Identifier must not contain NUL byte",
+                        Some(tok.span),
+                    ));
+                }
                 Ok(Ident {
                     name,
                     quoted: true,
@@ -203,6 +210,33 @@ impl<'a> Parser<'a> {
                 })
             }
             _ => Err(self.unexpected_token("identifier")),
+        }
+    }
+
+    fn parse_qualified_table(&mut self) -> Result<QualifiedTable<'a>, SqlError> {
+        let first = self.parse_ident()?;
+        if matches!(self.current.kind, TokenKind::Dot) {
+            self.advance()?;
+            let table = self.parse_ident()?;
+            Ok(QualifiedTable {
+                schema: Some(first),
+                table,
+            })
+        } else {
+            Ok(QualifiedTable::unqualified(first))
+        }
+    }
+
+    fn parse_optional_like_pattern(&mut self) -> Result<Option<Cow<'a, str>>, SqlError> {
+        if self.consume_kw("LIKE")? {
+            let tok =
+                self.expect_kind("LIKE pattern string", |k| matches!(k, TokenKind::StrLit(_)))?;
+            let TokenKind::StrLit(s) = tok.kind else {
+                unreachable!();
+            };
+            Ok(Some(s))
+        } else {
+            Ok(None)
         }
     }
 
@@ -239,7 +273,7 @@ impl<'a> Parser<'a> {
                 {
                     self.parse_query_body().map(|q| Statement::Explain(Box::new(q)))
                 } else {
-                    let table = self.parse_ident()?;
+                    let table = self.parse_qualified_table()?;
                     Ok(Statement::DescribeTable {
                         table,
                         full: false,
@@ -251,7 +285,7 @@ impl<'a> Parser<'a> {
                 if w.eq_ignore_ascii_case("DESCRIBE") || w.eq_ignore_ascii_case("DESC") =>
             {
                 self.advance()?;
-                let table = self.parse_ident()?;
+                let table = self.parse_qualified_table()?;
                 Ok(Statement::DescribeTable {
                     table,
                     full: false,
@@ -261,18 +295,18 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("TRUNCATE") => {
                 self.advance()?;
                 let _ = self.consume_kw("TABLE")?;
-                let table = self.parse_ident()?;
+                let table = self.parse_qualified_table()?;
                 Ok(Statement::TruncateTable { table })
             }
             TokenKind::Word(w) if w.eq_ignore_ascii_case("CREATE") => self.parse_create(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("ALTER") => self.parse_alter(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("DROP") => self.parse_drop(),
-            TokenKind::Word(w) if w.eq_ignore_ascii_case("INSERT") => {
-                self.parse_insert(InsertMode::Normal).map(Statement::Insert)
-            }
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("INSERT") => self
+                .parse_insert(InsertMode::Normal)
+                .map(|s| Statement::Insert(Box::new(s))),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("REPLACE") => self
                 .parse_insert(InsertMode::Replace)
-                .map(Statement::Insert),
+                .map(|s| Statement::Insert(Box::new(s))),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("UPDATE") => self.parse_update(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("DELETE") => self.parse_delete(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("SET") => {
@@ -300,20 +334,94 @@ impl<'a> Parser<'a> {
 
     fn parse_create(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("CREATE")?;
-        if self.is_kw("TABLE") {
-            self.parse_create_table_body().map(Statement::CreateTable)
+        if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
+            let if_not_exists = if self.consume_kw("IF")? {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_ident()?;
+            // Accept optional `[DEFAULT] CHARACTER SET / CHARSET [=] utf8mb4` and `[DEFAULT] COLLATE [=] ...`
+            loop {
+                let had_default = self.consume_kw("DEFAULT")?;
+                if self.consume_kw("CHARACTER")? {
+                    self.expect_kw("SET")?;
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                    if !cs.eq_ignore_ascii_case("utf8mb4") && !cs.eq_ignore_ascii_case("utf8") {
+                        return Err(SqlError::unsupported(
+                            format!(
+                                "Character set '{cs}' is not supported; only utf8mb4 is supported"
+                            ),
+                            Some(cs_span),
+                        ));
+                    }
+                } else if self.consume_kw("CHARSET")? {
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                    if !cs.eq_ignore_ascii_case("utf8mb4") && !cs.eq_ignore_ascii_case("utf8") {
+                        return Err(SqlError::unsupported(
+                            format!(
+                                "Character set '{cs}' is not supported; only utf8mb4 is supported"
+                            ),
+                            Some(cs_span),
+                        ));
+                    }
+                } else if self.consume_kw("COLLATE")? {
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (coll, coll_span) = self.parse_word_or_str("collation name")?;
+                    if !coll.eq_ignore_ascii_case("utf8mb4_bin")
+                        && !coll.eq_ignore_ascii_case("utf8mb4_0900_ai_ci")
+                        && !coll.eq_ignore_ascii_case("utf8mb4_general_ci")
+                    {
+                        return Err(SqlError::unsupported(
+                            format!("Collation '{coll}' is not supported"),
+                            Some(coll_span),
+                        ));
+                    }
+                } else if had_default {
+                    return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
+                } else {
+                    break;
+                }
+            }
+            Ok(Statement::CreateDatabase {
+                if_not_exists,
+                name,
+            })
+        } else if self.is_kw("TABLE") {
+            self.parse_create_table_body()
+                .map(|s| Statement::CreateTable(Box::new(s)))
         } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") {
             self.parse_create_index_body().map(Statement::CreateIndex)
         } else if self.is_kw("USER") {
             // Stage 7:
             self.parse_create_user_body()
         } else {
-            Err(self.unexpected_token("TABLE, UNIQUE, INDEX, or USER"))
+            Err(self.unexpected_token("DATABASE, SCHEMA, TABLE, UNIQUE, INDEX, or USER"))
         }
     }
 
     fn parse_drop(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("DROP")?;
+        if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
+            let if_exists = if self.consume_kw("IF")? {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_ident()?;
+            return Ok(Statement::DropDatabase { if_exists, name });
+        }
         if self.consume_kw("TABLE")? {
             let if_exists = if self.consume_kw("IF")? {
                 self.expect_kw("EXISTS")?;
@@ -323,7 +431,7 @@ impl<'a> Parser<'a> {
             };
             let mut tables = Vec::with_capacity(2);
             loop {
-                tables.push(self.parse_ident()?);
+                tables.push(self.parse_qualified_table()?);
                 if matches!(self.current.kind, TokenKind::Comma) {
                     self.advance()?;
                 } else {
@@ -339,7 +447,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("INDEX")?;
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_qualified_table()?;
         Ok(Statement::DropIndex(DropIndexStmt { name, table }))
     }
 
@@ -357,7 +465,7 @@ impl<'a> Parser<'a> {
 
     fn parse_alter_table_body(&mut self) -> Result<AlterTableStmt<'a>, SqlError> {
         self.expect_kw("TABLE")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_qualified_table()?;
 
         let action = if self.consume_kw("ADD")? {
             if self.is_kw("CONSTRAINT") || self.is_kw("FOREIGN") {
@@ -416,7 +524,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             let _ = self.consume_kw("TO")? || self.consume_kw("AS")?;
-            let new_name = self.parse_ident()?;
+            let new_name = self.parse_qualified_table()?;
             AlterTableAction::RenameTable(new_name)
         } else if self.is_kw("MODIFY") || self.is_kw("CHANGE") {
             let span = self.current.span;
@@ -485,7 +593,7 @@ impl<'a> Parser<'a> {
             ));
         }
         self.expect_kw("REFERENCES")?;
-        let ref_table = self.parse_ident()?;
+        let ref_table = self.parse_qualified_table()?;
         let ref_cols = self.parse_ident_list_parens()?;
         if ref_cols.len() != 1 {
             return Err(SqlError::unsupported(
@@ -667,7 +775,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("INDEX")?;
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_qualified_table()?;
         let columns = self.parse_ident_list_parens()?;
         Ok(CreateIndexStmt {
             name,
@@ -995,6 +1103,7 @@ impl<'a> Parser<'a> {
             if matches!(self.current.kind, TokenKind::Star) {
                 let star = self.advance()?;
                 projection.push(SelectProjectionItem::Wildcard {
+                    schema: None,
                     table: None,
                     span: star.span,
                 });
@@ -1004,46 +1113,91 @@ impl<'a> Parser<'a> {
                     TokenKind::Word(w) if !is_reserved_keyword(w)
                 ) || matches!(self.current.kind, TokenKind::QuotedIdent(_));
                 if is_table_wildcard && matches!(self.peek()?.kind, TokenKind::Dot) {
-                    // Check if it is `table.*` or `table.col ...`
-                    let table_ident = self.parse_ident()?;
+                    // Check for `table.*`, `db.table.*`, `table.col ...`, or `db.table.col ...`
+                    let first_ident = self.parse_ident()?;
                     self.advance()?; // '.'
                     if matches!(self.current.kind, TokenKind::Star) {
                         let star = self.advance()?;
                         let span = Span::new(
-                            table_ident.span.start,
+                            first_ident.span.start,
                             star.span.end,
-                            table_ident.span.line,
-                            table_ident.span.column,
+                            first_ident.span.line,
+                            first_ident.span.column,
                         );
                         projection.push(SelectProjectionItem::Wildcard {
-                            table: Some(table_ident),
+                            schema: None,
+                            table: Some(first_ident),
                             span,
                         });
                     } else {
-                        let item_start = table_ident.span.start;
-                        let col_ident = self.parse_ident()?;
-                        let span = Span::new(
-                            table_ident.span.start,
-                            col_ident.span.end,
-                            table_ident.span.line,
-                            table_ident.span.column,
-                        );
-                        let lhs = Expr {
-                            kind: ExprKind::Column {
-                                table: Some(table_ident),
-                                column: col_ident,
-                            },
-                            span,
-                        };
-                        let expr = self.parse_expr_with_lhs(lhs)?;
-                        let item_end = expr.span.end;
-                        let raw_text = self.lexer.source()[item_start..item_end].trim();
-                        let alias = self.try_parse_optional_alias()?;
-                        projection.push(SelectProjectionItem::Expr {
-                            expr,
-                            alias,
-                            raw_text,
-                        });
+                        let item_start = first_ident.span.start;
+                        let second_ident = self.parse_ident()?;
+                        if matches!(self.current.kind, TokenKind::Dot) {
+                            self.advance()?; // second '.'
+                            if matches!(self.current.kind, TokenKind::Star) {
+                                let star = self.advance()?;
+                                let span = Span::new(
+                                    first_ident.span.start,
+                                    star.span.end,
+                                    first_ident.span.line,
+                                    first_ident.span.column,
+                                );
+                                projection.push(SelectProjectionItem::Wildcard {
+                                    schema: Some(first_ident),
+                                    table: Some(second_ident),
+                                    span,
+                                });
+                            } else {
+                                let col_ident = self.parse_ident()?;
+                                let span = Span::new(
+                                    first_ident.span.start,
+                                    col_ident.span.end,
+                                    first_ident.span.line,
+                                    first_ident.span.column,
+                                );
+                                let lhs = Expr {
+                                    kind: ExprKind::Column {
+                                        schema: Some(Box::new(first_ident)),
+                                        table: Some(second_ident),
+                                        column: col_ident,
+                                    },
+                                    span,
+                                };
+                                let expr = self.parse_expr_with_lhs(lhs)?;
+                                let item_end = expr.span.end;
+                                let raw_text = self.lexer.source()[item_start..item_end].trim();
+                                let alias = self.try_parse_optional_alias()?;
+                                projection.push(SelectProjectionItem::Expr {
+                                    expr,
+                                    alias,
+                                    raw_text,
+                                });
+                            }
+                        } else {
+                            let span = Span::new(
+                                first_ident.span.start,
+                                second_ident.span.end,
+                                first_ident.span.line,
+                                first_ident.span.column,
+                            );
+                            let lhs = Expr {
+                                kind: ExprKind::Column {
+                                    schema: None,
+                                    table: Some(first_ident),
+                                    column: second_ident,
+                                },
+                                span,
+                            };
+                            let expr = self.parse_expr_with_lhs(lhs)?;
+                            let item_end = expr.span.end;
+                            let raw_text = self.lexer.source()[item_start..item_end].trim();
+                            let alias = self.try_parse_optional_alias()?;
+                            projection.push(SelectProjectionItem::Expr {
+                                expr,
+                                alias,
+                                raw_text,
+                            });
+                        }
                     }
                 } else {
                     let item_start = self.current.span.start;
@@ -1256,7 +1410,7 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let table = self.parse_ident()?;
+        let table = self.parse_qualified_table()?;
         self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
 
         if matches!(self.current.kind, TokenKind::RParen) {
@@ -1286,7 +1440,7 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     self.expect_kw("REFERENCES")?;
-                    let ref_table = self.parse_ident()?;
+                    let ref_table = self.parse_qualified_table()?;
                     let ref_cols = self.parse_ident_list_parens()?;
                     if ref_cols.len() != 1 {
                         return Err(SqlError::unsupported(
@@ -1388,7 +1542,7 @@ impl<'a> Parser<'a> {
         if columns.is_empty() {
             return Err(SqlError::syntax(
                 "Table must define at least one column",
-                Some(table.span),
+                Some(table.span()),
             ));
         }
         Ok(CreateTableStmt {
@@ -1477,7 +1631,7 @@ impl<'a> Parser<'a> {
                         Some(ref_span),
                     ));
                 }
-                let ref_table = self.parse_ident()?;
+                let ref_table = self.parse_qualified_table()?;
                 let ref_cols = self.parse_ident_list_parens()?;
                 if ref_cols.len() != 1 {
                     return Err(SqlError::unsupported(
@@ -1669,7 +1823,7 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-        let table = self.parse_ident()?;
+        let table = self.parse_qualified_table()?;
 
         let is_paren_query = if matches!(self.current.kind, TokenKind::LParen) {
             match self.peek()?.kind {
@@ -1829,8 +1983,10 @@ impl<'a> Parser<'a> {
             unreachable!();
         };
         Ok(Statement::Update(Box::new(UpdateStmt {
-            schema,
-            table: name,
+            table: QualifiedTable {
+                schema,
+                table: name,
+            },
             alias: from.alias,
             assignments,
             where_clause,
@@ -1902,8 +2058,10 @@ impl<'a> Parser<'a> {
                 None
             };
             Ok(Statement::Delete(Box::new(DeleteStmt {
-                schema: first.schema,
-                table: first.name,
+                table: QualifiedTable {
+                    schema: first.schema,
+                    table: first.name,
+                },
                 where_clause,
                 order_by,
                 limit,
@@ -2291,13 +2449,19 @@ impl<'a> Parser<'a> {
             Ok(Statement::ShowWarnings)
         } else if self.consume_kw("CREATE")? {
             self.expect_kw("TABLE")?;
-            let table = self.parse_ident()?;
+            let table = self.parse_qualified_table()?;
             Ok(Statement::ShowCreateTable(table))
         } else if self.consume_kw("TABLES")? {
-            // Stage 7:
-            Ok(Statement::ShowTables)
+            let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            let like = self.parse_optional_like_pattern()?;
+            Ok(Statement::ShowTables { database, like })
         } else if self.consume_kw("DATABASES")? || self.consume_kw("SCHEMAS")? {
-            Ok(Statement::ShowDatabases)
+            let like = self.parse_optional_like_pattern()?;
+            Ok(Statement::ShowDatabases { like })
         } else if self.consume_kw("PROCESSLIST")? {
             Ok(Statement::ShowProcesslist { full: false })
         } else if self.is_kw("FULL") || self.is_kw("COLUMNS") || self.is_kw("FIELDS") {
@@ -2311,20 +2475,12 @@ impl<'a> Parser<'a> {
             if !(self.consume_kw("FROM")? || self.consume_kw("IN")?) {
                 return Err(self.unexpected_token("FROM or IN"));
             }
-            let table = self.parse_ident()?;
+            let mut table = self.parse_qualified_table()?;
             if self.consume_kw("FROM")? || self.consume_kw("IN")? {
-                let _db = self.parse_ident()?;
+                let db = self.parse_ident()?;
+                table.schema = Some(db);
             }
-            let like = if self.consume_kw("LIKE")? {
-                let tok =
-                    self.expect_kind("LIKE pattern string", |k| matches!(k, TokenKind::StrLit(_)))?;
-                let TokenKind::StrLit(s) = tok.kind else {
-                    unreachable!();
-                };
-                Some(s)
-            } else {
-                None
-            };
+            let like = self.parse_optional_like_pattern()?;
             Ok(Statement::DescribeTable { table, full, like })
         } else if self.consume_kw("INDEX")?
             || self.consume_kw("INDEXES")?
@@ -2333,9 +2489,10 @@ impl<'a> Parser<'a> {
             if !(self.consume_kw("FROM")? || self.consume_kw("IN")?) {
                 return Err(self.unexpected_token("FROM or IN"));
             }
-            let table = self.parse_ident()?;
+            let mut table = self.parse_qualified_table()?;
             if self.consume_kw("FROM")? || self.consume_kw("IN")? {
-                let _db = self.parse_ident()?;
+                let db = self.parse_ident()?;
+                table.schema = Some(db);
             }
             Ok(Statement::ShowIndexes { table })
         } else if self.consume_kw("GRANTS")? {
@@ -4025,37 +4182,61 @@ impl<'a> Parser<'a> {
                     })
                 }
             }
-            TokenKind::Word(_) | TokenKind::QuotedIdent(_) => {
-                let first = self.parse_ident()?;
-                if matches!(self.current.kind, TokenKind::Dot) {
-                    self.advance()?;
-                    let col = self.parse_ident()?;
-                    let span = Span::new(
-                        first.span.start,
-                        col.span.end,
-                        first.span.line,
-                        first.span.column,
-                    );
-                    Ok(Expr {
-                        kind: ExprKind::Column {
-                            table: Some(first),
-                            column: col,
-                        },
-                        span,
-                    })
-                } else {
-                    let span = first.span;
-                    Ok(Expr {
-                        kind: ExprKind::Column {
-                            table: None,
-                            column: first,
-                        },
-                        span,
-                    })
-                }
-            }
+            TokenKind::Word(_) | TokenKind::QuotedIdent(_) => self.parse_ident_primary(),
             TokenKind::LParen => unreachable!("handled in parse_primary"),
             _ => Err(self.unexpected_token("expression")),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_ident_primary(&mut self) -> Result<Expr<'a>, SqlError> {
+        let first = self.parse_ident()?;
+        if matches!(self.current.kind, TokenKind::Dot) {
+            self.advance()?;
+            let second = self.parse_ident()?;
+            if matches!(self.current.kind, TokenKind::Dot) {
+                self.advance()?;
+                let col = self.parse_ident()?;
+                let span = Span::new(
+                    first.span.start,
+                    col.span.end,
+                    first.span.line,
+                    first.span.column,
+                );
+                Ok(Expr {
+                    kind: ExprKind::Column {
+                        schema: Some(Box::new(first)),
+                        table: Some(second),
+                        column: col,
+                    },
+                    span,
+                })
+            } else {
+                let span = Span::new(
+                    first.span.start,
+                    second.span.end,
+                    first.span.line,
+                    first.span.column,
+                );
+                Ok(Expr {
+                    kind: ExprKind::Column {
+                        schema: None,
+                        table: Some(first),
+                        column: second,
+                    },
+                    span,
+                })
+            }
+        } else {
+            let span = first.span;
+            Ok(Expr {
+                kind: ExprKind::Column {
+                    schema: None,
+                    table: None,
+                    column: first,
+                },
+                span,
+            })
         }
     }
 

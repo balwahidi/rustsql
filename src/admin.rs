@@ -7,9 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use crate::ast::{AlterTableAction, ForeignKeyAst, Statement};
+use crate::ast::{AlterTableAction, ForeignKeyAst, QualifiedTable, Statement};
 use crate::catalog::{
-    Catalog, ColumnDef, ForeignKeyDef, IndexDef, TableSchema, format_sql_literal,
+    Catalog, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, TABLE_KEY_SEP, TableSchema,
+    encode_storage_table_key, format_sql_literal, format_storage_key_for_stats,
+    split_storage_table_key,
 };
 use crate::error::SqlError;
 use crate::exec::EvalCtx;
@@ -34,8 +36,11 @@ pub const BACKUP_MANIFEST_FILE: &str = "backup-manifest.json";
 /// Legacy pre-Block-A backup manifest format version (2-byte column flags, single-column PK).
 pub const BACKUP_FORMAT_VERSION_V1: u32 = 1;
 
-/// Current backup manifest JSON schema version (Block A+ flags + composite PK digest).
-pub const BACKUP_FORMAT_VERSION: u32 = 2;
+/// Legacy Block A–B3 backup manifest format version (Block A+ flags + composite PK digest).
+pub const BACKUP_FORMAT_VERSION_V2: u32 = 2;
+
+/// Current backup manifest JSON schema version (collision-free multi-DB table digest keys).
+pub const BACKUP_FORMAT_VERSION: u32 = 3;
 
 /// Maximum SQL statement byte budget used during logical dump import (supports wide rows).
 const IMPORT_MAX_SQL_BYTES: usize = 1024 * 1024;
@@ -763,9 +768,13 @@ fn hash_schema_indexes_and_fks(h: &mut Sha256, schema: &TableSchema) {
         let cn = schema.columns[fk.column].name.as_bytes();
         h.update((cn.len() as u32).to_le_bytes());
         h.update(cn);
-        let rt = fk.ref_table.as_bytes();
-        h.update((rt.len() as u32).to_le_bytes());
-        h.update(rt);
+        let rt = match &fk.ref_db {
+            Some(db) => format!("{db}.{}", fk.ref_table),
+            None => fk.ref_table.clone(),
+        };
+        let rt_bytes = rt.as_bytes();
+        h.update((rt_bytes.len() as u32).to_le_bytes());
+        h.update(rt_bytes);
         let rc = fk.ref_column.as_bytes();
         h.update((rc.len() as u32).to_le_bytes());
         h.update(rc);
@@ -821,8 +830,16 @@ fn compute_table_digests_for_version(
         }
         let rows_sha256 = hex_lower(&rh.finalize());
 
+        let digest_key = if format_version <= BACKUP_FORMAT_VERSION_V2 {
+            match name.split_once(TABLE_KEY_SEP) {
+                Some((db, tbl)) => format!("{db}.{tbl}"),
+                None => name.clone(),
+            }
+        } else {
+            format_storage_key_for_stats(&name)
+        };
         digests.insert(
-            name,
+            digest_key,
             TableDigest {
                 schema_sha256,
                 rows_sha256,
@@ -836,6 +853,7 @@ fn compute_table_digests_for_version(
 
 /// Verifies every declared foreign key across all tables in `catalog`.
 pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolation>, SqlError> {
+    let eff_default = catalog.effective_default_db().to_owned();
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
     let mut schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
     for name in &table_names {
@@ -845,43 +863,51 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
     let mut violations = Vec::new();
     let mut parent_val_cache: HashMap<(String, String), BTreeSet<Value>> = HashMap::new();
 
-    for (child_name, child_schema) in &schemas {
+    for (child_key, child_schema) in &schemas {
         if child_schema.foreign_keys.is_empty() {
             continue;
         }
-        let child_rows = scan_catalog_table_rows(catalog, child_name)?;
+        let (child_db, _) = split_storage_table_key(child_key, &eff_default);
+        let child_display = format_storage_key_for_stats(child_key);
+        let child_rows = scan_catalog_table_rows(catalog, child_key)?;
         for fk in &child_schema.foreign_keys {
             let child_col_name = child_schema.columns[fk.column].name.clone();
-            let Some((parent_canonical, parent_schema)) = schemas
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&fk.ref_table))
-            else {
+            let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
+            let parent_found = schemas.iter().find(|(k, s)| {
+                let (k_db, _) = split_storage_table_key(k, &eff_default);
+                k_db.eq_ignore_ascii_case(parent_db) && s.name == fk.ref_table
+            });
+            let Some((parent_key, parent_schema)) = parent_found else {
                 violations.push(ForeignKeyViolation {
-                    child_table: child_name.clone(),
+                    child_table: child_display.clone(),
                     fk_name: fk.name.clone(),
                     child_column: child_col_name,
-                    parent_table: fk.ref_table.clone(),
+                    parent_table: match &fk.ref_db {
+                        Some(db) => format!("{db}.{}", fk.ref_table),
+                        None => fk.ref_table.clone(),
+                    },
                     parent_column: fk.ref_column.clone(),
                     orphan_value: "<missing parent table>".to_owned(),
                 });
                 continue;
             };
+            let parent_display = format_storage_key_for_stats(parent_key);
 
             let Some((pcol_idx, pcol)) = parent_schema.find_column(&fk.ref_column) else {
                 violations.push(ForeignKeyViolation {
-                    child_table: child_name.clone(),
+                    child_table: child_display.clone(),
                     fk_name: fk.name.clone(),
                     child_column: child_col_name,
-                    parent_table: parent_canonical.clone(),
+                    parent_table: parent_display,
                     parent_column: fk.ref_column.clone(),
                     orphan_value: "<missing parent column>".to_owned(),
                 });
                 continue;
             };
 
-            let cache_key = (parent_canonical.clone(), pcol.name.clone());
+            let cache_key = (parent_key.clone(), pcol.name.clone());
             if !parent_val_cache.contains_key(&cache_key) {
-                let parent_rows = scan_catalog_table_rows(catalog, parent_canonical)?;
+                let parent_rows = scan_catalog_table_rows(catalog, parent_key)?;
                 let vals: BTreeSet<Value> = parent_rows
                     .into_iter()
                     .map(|mut r| std::mem::replace(&mut r[pcol_idx], Value::Null))
@@ -898,10 +924,10 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
                 }
                 if !parent_vals.contains(val) {
                     violations.push(ForeignKeyViolation {
-                        child_table: child_name.clone(),
+                        child_table: child_display.clone(),
                         fk_name: fk.name.clone(),
                         child_column: child_col_name.clone(),
-                        parent_table: parent_canonical.clone(),
+                        parent_table: parent_display.clone(),
                         parent_column: pcol.name.clone(),
                         orphan_value: val.to_string(),
                     });
@@ -929,14 +955,22 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         ));
     };
 
-    let table_name = alter.table.name.as_ref().to_owned();
-    let schema = catalog.get_schema(&table_name)?.clone();
+    let eff_default = catalog.effective_default_db().to_owned();
+    let target_db = match alter.table.schema_name() {
+        Some(s) => catalog.resolve_database(s).ok_or_else(|| {
+            SqlError::unknown_table(&format!("{s}.{}", alter.table.table_name()), None)
+        })?,
+        None => eff_default.clone(),
+    };
+    let table_key = encode_storage_table_key(&target_db, alter.table.table_name(), &eff_default);
+    let table_name = alter.table.table_name().to_owned();
+    let schema = catalog.get_schema(&table_key)?.clone();
     let all_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
-    let mut all_schemas: Vec<TableSchema> = Vec::with_capacity(all_names.len());
+    let mut all_tables: Vec<(String, TableSchema)> = Vec::with_capacity(all_names.len());
     for n in &all_names {
-        all_schemas.push(catalog.get_schema(n)?.clone());
+        all_tables.push((n.clone(), catalog.get_schema(n)?.clone()));
     }
-    let existing_rows = scan_catalog_table_rows(catalog, &table_name)?;
+    let existing_rows = scan_catalog_table_rows(catalog, &table_key)?;
     let row_count = existing_rows.len() as u64;
     let layout_mode = select_layout_mode(&schema);
     let eval_ctx = EvalCtx {
@@ -947,6 +981,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         last_insert_id: 0,
         now_utc_us: crate::types::current_utc_datetime_us(),
         user_vars: None,
+        dml_target_db: Some(target_db.as_str()),
+        live_database: None,
     };
 
     let mut warnings = Vec::new();
@@ -1059,7 +1095,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 };
                 preview_check_fk(
                     catalog,
-                    &all_schemas,
+                    &all_tables,
+                    &target_db,
+                    &eff_default,
                     &schema,
                     Some(&col_def),
                     &fk_ast,
@@ -1114,9 +1152,12 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         ));
                     }
                 }
-                for other in &all_schemas {
+                for (other_key, other) in &all_tables {
+                    let (other_db, _) = split_storage_table_key(other_key, &eff_default);
                     for fk in &other.foreign_keys {
-                        if fk.ref_table.eq_ignore_ascii_case(&schema.name)
+                        let fk_parent_db = fk.ref_db.as_deref().unwrap_or(other_db);
+                        if fk_parent_db.eq_ignore_ascii_case(&target_db)
+                            && fk.ref_table == schema.name
                             && fk.ref_column.eq_ignore_ascii_case(&col_def.name)
                         {
                             precheck_errors.push(format!(
@@ -1189,19 +1230,32 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 precheck_errors,
             })
         }
-        AlterTableAction::RenameTable(new_ident) => {
-            let new_name = new_ident.name.as_ref();
+        AlterTableAction::RenameTable(new_target) => {
+            let new_name = new_target.table_name();
             let operation = format!("RENAME TO {new_name}");
-            if new_name != schema.name
-                && all_names.iter().any(|n| {
-                    n.eq_ignore_ascii_case(new_name) && !n.eq_ignore_ascii_case(&schema.name)
-                })
-            {
-                precheck_errors.push(format!("Table '{new_name}' already exists"));
+            let raw_new_db = new_target.schema_name().unwrap_or(&target_db);
+            let canonical_new_db = catalog.resolve_database(raw_new_db);
+            if let Some(ref new_db) = canonical_new_db {
+                let new_key = encode_storage_table_key(new_db, new_name, &eff_default);
+                if new_key != table_key
+                    && all_tables.iter().any(|(k, _)| {
+                        let (k_db, k_tbl) = split_storage_table_key(k, &eff_default);
+                        k != &table_key
+                            && k_db.eq_ignore_ascii_case(new_db)
+                            && k_tbl.eq_ignore_ascii_case(new_name)
+                    })
+                {
+                    precheck_errors.push(format!("Table '{new_name}' already exists"));
+                }
+            } else {
+                precheck_errors.push(format!("Unknown database '{raw_new_db}'"));
             }
-            for other in &all_schemas {
+            for (other_key, other) in &all_tables {
+                let (other_db, _) = split_storage_table_key(other_key, &eff_default);
                 for fk in &other.foreign_keys {
-                    if fk.ref_table.eq_ignore_ascii_case(&schema.name) {
+                    let fk_parent_db = fk.ref_db.as_deref().unwrap_or(other_db);
+                    if fk_parent_db.eq_ignore_ascii_case(&target_db) && fk.ref_table == schema.name
+                    {
                         warnings.push(format!(
                             "Foreign key '{}.{}' will be updated to reference '{new_name}'",
                             other.name, fk.name
@@ -1360,7 +1414,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             let operation = format!("ADD FOREIGN KEY {fk_name}");
             preview_check_fk(
                 catalog,
-                &all_schemas,
+                &all_tables,
+                &target_db,
+                &eff_default,
                 &schema,
                 None,
                 fk_ast,
@@ -1369,12 +1425,15 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             )?;
             if precheck_errors.is_empty()
                 && let Some((c_idx, _)) = schema.find_column(fk_ast.column.name.as_ref())
-                && let Some(parent_schema) = all_schemas
-                    .iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(fk_ast.ref_table.name.as_ref()))
+                && let Some((parent_key, parent_schema)) = find_preview_parent_table(
+                    &all_tables,
+                    &target_db,
+                    &fk_ast.ref_table,
+                    &eff_default,
+                )
                 && let Some((p_idx, _)) = parent_schema.find_column(fk_ast.ref_column.name.as_ref())
             {
-                let parent_rows = scan_catalog_table_rows(catalog, &parent_schema.name)?;
+                let parent_rows = scan_catalog_table_rows(catalog, parent_key)?;
                 let parent_vals: BTreeSet<Value> = parent_rows
                     .into_iter()
                     .map(|mut r| std::mem::replace(&mut r[p_idx], Value::Null))
@@ -1429,9 +1488,35 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
     }
 }
 
+fn find_preview_parent_table<'a>(
+    all_tables: &'a [(String, TableSchema)],
+    target_db: &str,
+    ref_table: &QualifiedTable<'_>,
+    eff_default: &str,
+) -> Option<(&'a str, &'a TableSchema)> {
+    let ref_db = ref_table.schema_name().unwrap_or(target_db);
+    let ref_name = ref_table.table_name();
+    all_tables
+        .iter()
+        .find(|(k, s)| {
+            let (k_db, _) = split_storage_table_key(k, eff_default);
+            k_db.eq_ignore_ascii_case(ref_db) && s.name == ref_name
+        })
+        .or_else(|| {
+            all_tables.iter().find(|(k, s)| {
+                let (k_db, _) = split_storage_table_key(k, eff_default);
+                k_db.eq_ignore_ascii_case(ref_db) && s.name.eq_ignore_ascii_case(ref_name)
+            })
+        })
+        .map(|(k, s)| (k.as_str(), s))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn preview_check_fk(
     catalog: &mut Catalog,
-    all_schemas: &[TableSchema],
+    all_tables: &[(String, TableSchema)],
+    target_db: &str,
+    eff_default: &str,
     schema: &TableSchema,
     new_col: Option<&ColumnDef>,
     fk_ast: &ForeignKeyAst<'_>,
@@ -1460,13 +1545,14 @@ fn preview_check_fk(
         return Ok(());
     };
 
-    let parent = all_schemas
-        .iter()
-        .find(|s| s.name.eq_ignore_ascii_case(fk_ast.ref_table.name.as_ref()));
-    let Some(parent_schema) = parent else {
+    let parent = find_preview_parent_table(all_tables, target_db, &fk_ast.ref_table, eff_default);
+    let Some((parent_key, parent_schema)) = parent else {
+        let missing_disp = match fk_ast.ref_table.schema_name() {
+            Some(db) => format!("{db}.{}", fk_ast.ref_table.table_name()),
+            None => fk_ast.ref_table.table_name().to_owned(),
+        };
         precheck_errors.push(format!(
-            "Referenced parent table '{}' does not exist",
-            fk_ast.ref_table.name
+            "Referenced parent table '{missing_disp}' does not exist"
         ));
         return Ok(());
     };
@@ -1487,7 +1573,7 @@ fn preview_check_fk(
     if let Some(bf) = backfill_check
         && !matches!(bf, Value::Null)
     {
-        let parent_rows = scan_catalog_table_rows(catalog, &parent_schema.name)?;
+        let parent_rows = scan_catalog_table_rows(catalog, parent_key)?;
         if !parent_rows.iter().any(|r| r[pcol_idx] == *bf) {
             precheck_errors.push(format!(
                 "Backfill default value '{bf}' does not exist in parent '{}.{}'",
@@ -1890,7 +1976,10 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
             ));
         }
     };
-    if format_version != BACKUP_FORMAT_VERSION_V1 && format_version != BACKUP_FORMAT_VERSION {
+    if format_version != BACKUP_FORMAT_VERSION_V1
+        && format_version != BACKUP_FORMAT_VERSION_V2
+        && format_version != BACKUP_FORMAT_VERSION
+    {
         return Err(SqlError::storage(format!(
             "unsupported backup manifest format_version {format_version} (supported: {BACKUP_FORMAT_VERSION_V1}..={BACKUP_FORMAT_VERSION})"
         )));
@@ -2235,6 +2324,7 @@ fn quote_ident(name: &str) -> String {
 /// Topologically orders table names so referenced parent tables precede child tables.
 fn topological_table_order(
     schemas: &BTreeMap<String, TableSchema>,
+    eff_default: &str,
 ) -> (Vec<String>, Vec<(String, ForeignKeyDef)>) {
     let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -2244,17 +2334,34 @@ fn topological_table_order(
         dependents.insert(name.clone(), BTreeSet::new());
     }
 
+    let resolve_parent_key = |child_key: &str, fk: &ForeignKeyDef| -> Option<String> {
+        let (child_db, _) = split_storage_table_key(child_key, eff_default);
+        let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
+        schemas
+            .iter()
+            .find(|(k, s)| {
+                let (k_db, _) = split_storage_table_key(k, eff_default);
+                k_db.eq_ignore_ascii_case(parent_db) && s.name == fk.ref_table
+            })
+            .or_else(|| {
+                schemas.iter().find(|(k, s)| {
+                    let (k_db, _) = split_storage_table_key(k, eff_default);
+                    k_db.eq_ignore_ascii_case(parent_db)
+                        && s.name.eq_ignore_ascii_case(&fk.ref_table)
+                })
+            })
+            .map(|(k, _)| k.clone())
+    };
+
     for (child, schema) in schemas {
         let mut parents_seen: BTreeSet<String> = BTreeSet::new();
         for fk in &schema.foreign_keys {
-            if let Some(parent_canonical) = schemas
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case(&fk.ref_table))
-                && parent_canonical != child
+            if let Some(parent_canonical) = resolve_parent_key(child, fk)
+                && parent_canonical != *child
                 && parents_seen.insert(parent_canonical.clone())
             {
                 dependents
-                    .entry(parent_canonical.clone())
+                    .entry(parent_canonical)
                     .or_default()
                     .insert(child.clone());
                 *in_degree.get_mut(child).expect("child present") += 1;
@@ -2295,7 +2402,10 @@ fn topological_table_order(
         for t in remaining {
             let s = &schemas[&t];
             for fk in &s.foreign_keys {
-                if !fk.ref_table.eq_ignore_ascii_case(&t) && !placed.contains(&fk.ref_table) {
+                if let Some(parent_key) = resolve_parent_key(&t, fk)
+                    && parent_key != t
+                    && !placed.contains(&parent_key)
+                {
                     deferred_fks.push((t.clone(), fk.clone()));
                 }
             }
@@ -2306,16 +2416,24 @@ fn topological_table_order(
     (order, deferred_fks)
 }
 
-/// Exports the entire logical database (tables in FK parent-before-child topological order,
-/// secondary/unique indexes, and deterministic `INSERT` rows) as pure SQL text.
+/// Exports the entire logical database (all databases and tables in FK parent-before-child
+/// topological order, secondary/unique indexes, and deterministic `INSERT` rows) as pure SQL text.
 pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
+    let eff_default = catalog.effective_default_db().to_owned();
+    let databases = catalog.databases();
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
+    let is_multi_db = databases.len() > 1
+        || databases
+            .iter()
+            .any(|d| !d.eq_ignore_ascii_case(DEFAULT_DATABASE))
+        || table_names.iter().any(|k| k.contains(TABLE_KEY_SEP));
+
     let mut schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
     for name in &table_names {
         schemas.insert(name.clone(), catalog.get_schema(name)?.clone());
     }
 
-    let (order, deferred_fks) = topological_table_order(&schemas);
+    let (order, deferred_fks) = topological_table_order(&schemas, &eff_default);
     let deferred_set: HashSet<(String, String)> = deferred_fks
         .iter()
         .map(|(t, fk)| (t.clone(), fk.name.clone()))
@@ -2327,13 +2445,27 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO';\n",
     );
 
-    for table_name in &order {
-        let mut schema = schemas[table_name].clone();
+    if is_multi_db {
+        for db in &databases {
+            let _ = writeln!(out, "CREATE DATABASE IF NOT EXISTS {};", quote_ident(db));
+        }
+    }
+
+    let mut active_db: Option<String> = None;
+
+    for table_key in &order {
+        let (table_db, _) = split_storage_table_key(table_key, &eff_default);
+        if is_multi_db && active_db.as_deref() != Some(table_db) {
+            let _ = writeln!(out, "\nUSE {};", quote_ident(table_db));
+            active_db = Some(table_db.to_owned());
+        }
+
+        let mut schema = schemas[table_key].clone();
         schema
             .foreign_keys
-            .retain(|fk| !deferred_set.contains(&(table_name.clone(), fk.name.clone())));
+            .retain(|fk| !deferred_set.contains(&(table_key.clone(), fk.name.clone())));
 
-        let next_ai = catalog.get_table_next_auto_inc(table_name);
+        let next_ai = catalog.get_table_next_auto_inc(table_key);
         out.push('\n');
         out.push_str(&schema.render_create_table_ddl_with_auto_inc(false, next_ai));
         out.push_str(";\n");
@@ -2356,14 +2488,15 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             );
         }
 
-        let mut rows = scan_catalog_table_rows(catalog, table_name)?;
+        let mut rows = scan_catalog_table_rows(catalog, table_key)?;
         rows.sort();
         // If table has a self-referencing FK, place NULL-FK rows before non-NULL-FK rows.
-        if let Some(self_fk) = schema
-            .foreign_keys
-            .iter()
-            .find(|fk| fk.ref_table.eq_ignore_ascii_case(&schema.name))
-        {
+        if let Some(self_fk) = schema.foreign_keys.iter().find(|fk| {
+            fk.ref_db
+                .as_deref()
+                .is_none_or(|d| d.eq_ignore_ascii_case(table_db))
+                && fk.ref_table == schema.name
+        }) {
             let col = self_fk.column;
             rows.sort_by_key(|r| u8::from(!matches!(r[col], Value::Null)));
         }
@@ -2390,15 +2523,23 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         }
     }
 
-    for (tname, fk) in &deferred_fks {
-        let schema = &schemas[tname];
+    for (tkey, fk) in &deferred_fks {
+        let (table_db, _) = split_storage_table_key(tkey, &eff_default);
+        if is_multi_db && active_db.as_deref() != Some(table_db) {
+            let _ = writeln!(out, "\nUSE {};", quote_ident(table_db));
+            active_db = Some(table_db.to_owned());
+        }
+        let schema = &schemas[tkey];
+        let ref_target = match &fk.ref_db {
+            Some(db) => format!("{}.{}", quote_ident(db), quote_ident(&fk.ref_table)),
+            None => quote_ident(&fk.ref_table),
+        };
         let _ = writeln!(
             out,
-            "\nALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {};",
-            quote_ident(tname),
+            "\nALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {ref_target} ({}) ON DELETE {};",
+            quote_ident(&schema.name),
             quote_ident(&fk.name),
             quote_ident(&schema.columns[fk.column].name),
-            quote_ident(&fk.ref_table),
             quote_ident(&fk.ref_column),
             fk.on_delete.as_sql()
         );
@@ -2629,7 +2770,7 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                         });
                         break;
                     }
-                    "TABLE" | "INDEX" => break,
+                    "TABLE" | "INDEX" | "DATABASE" | "SCHEMA" => break,
                     _ => {}
                 }
             }
@@ -2751,6 +2892,7 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     let prev_max_bytes = session.config().max_sql_bytes;
     let prev_no_backslash_escapes = session.config().no_backslash_escapes;
     let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
+    let prev_database = session.config().database.clone();
     if prev_max_bytes < IMPORT_MAX_SQL_BYTES {
         session.config_mut().max_sql_bytes = IMPORT_MAX_SQL_BYTES;
     }
@@ -2785,6 +2927,11 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     session.config_mut().max_sql_bytes = prev_max_bytes;
     session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
     session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
+    if let Some(ref prev_db) = prev_database
+        && session.with_catalog(|c| c.has_database(prev_db))
+    {
+        session.config_mut().database = prev_database;
+    }
     exec_res?;
     Ok(report)
 }
@@ -2895,8 +3042,12 @@ pub fn status_report(data_dir: impl AsRef<Path>) -> Result<StatusReport, SqlErro
 
                     for name in &table_names {
                         if let Ok(schema) = catalog.get_schema(name) {
-                            let row_count =
-                                stats.tables.get(name).map(|s| s.entry_count).unwrap_or(0);
+                            let stats_key = format_storage_key_for_stats(name);
+                            let row_count = stats
+                                .tables
+                                .get(&stats_key)
+                                .map(|s| s.entry_count)
+                                .unwrap_or(0);
                             let layout_mode = match select_layout_mode(schema) {
                                 TableLayoutMode::Clustered => "Clustered".to_owned(),
                                 TableLayoutMode::RowId => "RowId".to_owned(),
@@ -2905,7 +3056,7 @@ pub fn status_report(data_dir: impl AsRef<Path>) -> Result<StatusReport, SqlErro
                             foreign_key_count += schema.foreign_keys.len();
                             total_rows = total_rows.saturating_add(row_count);
                             tables.push(TableStatusSummary {
-                                name: name.clone(),
+                                name: stats_key,
                                 row_count,
                                 index_count: schema.indexes.len(),
                                 fk_count: schema.foreign_keys.len(),

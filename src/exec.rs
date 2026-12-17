@@ -12,7 +12,10 @@ use crate::ast::{
     OrderByItem, QueryBody, SelectProjectionItem, SelectStmt, SetOpQuery, SortDirection, TableRef,
     TableSource, WindowFrame, WindowFrameBound, WindowFrameUnit, WindowFunc,
 };
-use crate::catalog::{ColumnDef, IndexDef, Table, TableSchema};
+use crate::catalog::{
+    ColumnDef, DEFAULT_DATABASE, IndexDef, Table, TableSchema, encode_storage_table_key,
+    resolve_database_in_set,
+};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::regex::{RegexFlags, regex_is_match};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
@@ -45,6 +48,11 @@ pub struct EvalCtx<'a> {
     pub now_utc_us: i64,
     // Block B6: session-scoped `@var` map (keys normalized to lowercase).
     pub user_vars: Option<&'a RefCell<HashMap<String, Value>>>,
+    /// Optional target database of the active single-table DML statement (for `db.table.col`).
+    pub dml_target_db: Option<&'a str>,
+    /// Live session database override for `DATABASE()` / `SCHEMA()` during prepared statement
+    /// execution (when `config.database` is temporarily switched to the prepare-time database).
+    pub live_database: Option<Option<&'a str>>,
 }
 
 impl EvalCtx<'_> {
@@ -87,7 +95,7 @@ pub struct SnapshotReadCtx<'a> {
     pub write_buf: Option<&'a TxWriteBuffer>,
 }
 
-/// Unified table access facade across persistent (committed or in-tx) and in-memory catalogs.
+/// Unified table access facade across persistent (committed or in-memory) catalogs.
 pub enum QueryStore<'a> {
     Persistent {
         store: &'a mut PersistentStore,
@@ -97,6 +105,8 @@ pub enum QueryStore<'a> {
     },
     InMemory {
         tables: &'a BTreeMap<String, Table>,
+        databases: &'a BTreeSet<String>,
+        default_db: Option<&'a str>,
         snapshot: Option<SnapshotReadCtx<'a>>,
         virtual_tables: Option<&'a BTreeMap<String, Table>>,
     },
@@ -235,9 +245,13 @@ fn needed_cols_to_mask(cols: &HashSet<usize>, total_cols: usize) -> Option<u64> 
 fn extract_raw_col_filter(terms: &mut Vec<&Expr<'_>>, scope: &QueryScope) -> Option<RowColFilter> {
     for idx in 0..terms.len() {
         if let ExprKind::IsNull { expr, negated } = &terms[idx].kind
-            && let ExprKind::Column { table, column } = &expr.kind
+            && let ExprKind::Column {
+                schema,
+                table,
+                column,
+            } = &expr.kind
             && let Ok((0, local_idx, _)) =
-                scope.resolve_column(table.as_ref(), column, "where clause")
+                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
         {
             terms.remove(idx);
             return Some(if *negated {
@@ -275,6 +289,36 @@ fn key_in_bounds(
 }
 
 impl<'a> QueryStore<'a> {
+    /// Resolves `req_db` (case-insensitively) to its canonical database name in this store.
+    fn resolve_database_name(&self, req_db: &str) -> Option<String> {
+        match self {
+            Self::Persistent { store, overlay, .. } => {
+                resolve_database_in_set(store.databases_in_tx(*overlay), req_db).map(str::to_owned)
+            }
+            Self::InMemory { databases, .. } => {
+                resolve_database_in_set(databases, req_db).map(str::to_owned)
+            }
+        }
+    }
+
+    /// Resolves `(canonical_db, table)` into its internal storage key if the table exists.
+    fn resolve_table_key(&self, canonical_db: &str, table: &str) -> Option<String> {
+        match self {
+            Self::Persistent { store, overlay, .. } => {
+                let eff_def = store.effective_default_db_in_tx(*overlay);
+                let key = encode_storage_table_key(canonical_db, table, eff_def);
+                store.get_entry_in_tx(*overlay, &key).map(|_| key)
+            }
+            Self::InMemory {
+                tables, default_db, ..
+            } => {
+                let eff_def = default_db.unwrap_or(DEFAULT_DATABASE);
+                let key = encode_storage_table_key(canonical_db, table, eff_def);
+                tables.contains_key(&key).then_some(key)
+            }
+        }
+    }
+
     /// Looks up a synthesized `INFORMATION_SCHEMA` virtual table case-insensitively.
     fn get_virtual_table(&self, name: &str) -> Option<&'a Table> {
         let vt = match self {
@@ -1276,7 +1320,9 @@ impl CteScope {
 #[derive(Debug, Clone)]
 pub struct BoundTable {
     pub table_name: String,
+    pub db_name: Option<String>,
     pub alias: String,
+    pub has_explicit_alias: bool,
     pub schema: TableSchema,
     pub layout_mode: TableLayoutMode,
     pub has_pk_map: bool,
@@ -1324,7 +1370,7 @@ impl QueryScope {
         layout_mode: TableLayoutMode,
         has_pk_map: bool,
     ) -> Self {
-        Self::single_table_with_alias(schema, None, layout_mode, has_pk_map)
+        Self::single_table_in_db_with_alias(None, schema, None, layout_mode, has_pk_map)
     }
 
     pub fn single_table_with_alias(
@@ -1333,12 +1379,34 @@ impl QueryScope {
         layout_mode: TableLayoutMode,
         has_pk_map: bool,
     ) -> Self {
+        Self::single_table_in_db_with_alias(None, schema, alias, layout_mode, has_pk_map)
+    }
+
+    pub fn single_table_in_db(
+        db_name: Option<String>,
+        schema: TableSchema,
+        layout_mode: TableLayoutMode,
+        has_pk_map: bool,
+    ) -> Self {
+        Self::single_table_in_db_with_alias(db_name, schema, None, layout_mode, has_pk_map)
+    }
+
+    pub fn single_table_in_db_with_alias(
+        db_name: Option<String>,
+        schema: TableSchema,
+        alias: Option<&str>,
+        layout_mode: TableLayoutMode,
+        has_pk_map: bool,
+    ) -> Self {
         let total_cols = schema.columns.len();
         let table_name = schema.name.clone();
+        let has_explicit_alias = alias.is_some();
         let resolved_alias = alias.map_or_else(|| table_name.clone(), str::to_owned);
         Self {
             tables: vec![BoundTable {
                 alias: resolved_alias,
+                db_name,
+                has_explicit_alias,
                 table_name,
                 schema,
                 layout_mode,
@@ -1377,29 +1445,85 @@ impl QueryScope {
             .map(|(rel, t)| (start + rel, t))
     }
 
-    /// Resolves `(table?, column)` into `(table_idx, local_col_idx, global_col_idx)`.
+    pub fn find_table_by_schema_and_name(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Option<(usize, &BoundTable)> {
+        let (start, end) = self.visible_bounds();
+        self.tables[start..end]
+            .iter()
+            .enumerate()
+            .find(|(_, t)| {
+                !t.has_explicit_alias
+                    && t.db_name
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(schema))
+                    && t.schema.name.eq_ignore_ascii_case(table)
+            })
+            .map(|(rel, t)| (start + rel, t))
+    }
+
+    /// Resolves `(schema?, table?, column)` into `(table_idx, local_col_idx, global_col_idx)`.
     pub fn resolve_column(
         &self,
+        schema: Option<&Ident<'_>>,
         table: Option<&Ident<'_>>,
         column: &Ident<'_>,
         context: &str,
     ) -> Result<(usize, usize, usize), SqlError> {
-        if let Some(t_ident) = table {
-            let Some((t_idx, bt)) = self.find_table_by_alias(t_ident.name.as_ref()) else {
+        if let (Some(s_ident), Some(t_ident)) = (schema, table) {
+            let Some((t_idx, bt)) =
+                self.find_table_by_schema_and_name(s_ident.name.as_ref(), t_ident.name.as_ref())
+            else {
                 return Err(SqlError::unknown_column(
-                    &format!("{}.{}", t_ident.name, column.name),
+                    &format!("{}.{}.{}", s_ident.name, t_ident.name, column.name),
                     context,
                     Some(column.span),
                 ));
             };
             let Some((local_idx, _)) = bt.schema.find_column(column.name.as_ref()) else {
                 return Err(SqlError::unknown_column(
-                    &format!("{}.{}", t_ident.name, column.name),
+                    &format!("{}.{}.{}", s_ident.name, t_ident.name, column.name),
                     context,
                     Some(column.span),
                 ));
             };
-            Ok((t_idx, local_idx, bt.col_offset + local_idx))
+            return Ok((t_idx, local_idx, bt.col_offset + local_idx));
+        }
+        if let Some(t_ident) = table {
+            let (start, end) = self.visible_bounds();
+            let mut matched_tables = 0usize;
+            let mut found: Option<(usize, usize, usize)> = None;
+            for (rel, bt) in self.tables[start..end].iter().enumerate() {
+                if bt.alias.eq_ignore_ascii_case(t_ident.name.as_ref()) {
+                    matched_tables += 1;
+                    if let Some((local_idx, _)) = bt.schema.find_column(column.name.as_ref()) {
+                        if found.is_some() {
+                            return Err(SqlError::ambiguous_column(
+                                &format!("{}.{}", t_ident.name, column.name),
+                                context,
+                                Some(column.span),
+                            ));
+                        }
+                        found = Some((start + rel, local_idx, bt.col_offset + local_idx));
+                    }
+                }
+            }
+            if matched_tables == 0 {
+                return Err(SqlError::unknown_column(
+                    &format!("{}.{}", t_ident.name, column.name),
+                    context,
+                    Some(column.span),
+                ));
+            }
+            found.ok_or_else(|| {
+                SqlError::unknown_column(
+                    &format!("{}.{}", t_ident.name, column.name),
+                    context,
+                    Some(column.span),
+                )
+            })
         } else {
             let (start, end) = self.visible_bounds();
             let mut found: Option<(usize, usize, usize)> = None;
@@ -1419,6 +1543,18 @@ impl QueryScope {
                 SqlError::unknown_column(column.name.as_ref(), context, Some(column.span))
             })
         }
+    }
+}
+
+fn format_qualified_col(
+    schema: Option<&Ident<'_>>,
+    table: Option<&Ident<'_>>,
+    column: &Ident<'_>,
+) -> String {
+    match (schema, table) {
+        (Some(s), Some(t)) => format!("{}.{}.{}", s.name, t.name, column.name),
+        (_, Some(t)) => format!("{}.{}", t.name, column.name),
+        _ => column.name.as_ref().to_owned(),
     }
 }
 
@@ -1476,11 +1612,12 @@ enum OuterValLookup<'a> {
 impl<'a> OuterCtx<'a> {
     fn resolve_value(
         &self,
+        schema: Option<&Ident<'_>>,
         table: Option<&Ident<'_>>,
         column: &Ident<'_>,
         context: &str,
     ) -> Result<OuterValLookup<'a>, SqlError> {
-        match self.scope.resolve_column(table, column, context) {
+        match self.scope.resolve_column(schema, table, column, context) {
             Ok((_, _, g_idx)) => match self.src.base() {
                 BaseEvalSource::Row(r) => Ok(OuterValLookup::Found(&r[g_idx])),
                 BaseEvalSource::Group(rows) => match rows.first() {
@@ -1491,7 +1628,7 @@ impl<'a> OuterCtx<'a> {
             },
             Err(e) if e.errno == 1052 => Err(e),
             Err(_) => match self.parent {
-                Some(p) => p.resolve_value(table, column, context),
+                Some(p) => p.resolve_value(schema, table, column, context),
                 None => Ok(OuterValLookup::NotFound),
             },
         }
@@ -1511,6 +1648,7 @@ enum OuterScope<'a> {
 impl OuterScope<'_> {
     fn resolve_column_type(
         &self,
+        schema: Option<&Ident<'_>>,
         table: Option<&Ident<'_>>,
         column: &Ident<'_>,
         context: &str,
@@ -1519,7 +1657,7 @@ impl OuterScope<'_> {
             Self::Scope { scope, parent } => (scope, parent.copied()),
             Self::Ctx(c) => (c.scope, c.parent.map(Self::Ctx)),
         };
-        match sc.resolve_column(table, column, context) {
+        match sc.resolve_column(schema, table, column, context) {
             Ok((t_idx, local_idx, _)) => {
                 let bt = &sc.tables[t_idx];
                 let col = &bt.schema.columns[local_idx];
@@ -1527,7 +1665,7 @@ impl OuterScope<'_> {
             }
             Err(e) if e.errno == 1052 => Err(e),
             Err(_) => match next {
-                Some(p) => p.resolve_column_type(table, column, context),
+                Some(p) => p.resolve_column_type(schema, table, column, context),
                 None => Ok(None),
             },
         }
@@ -2258,8 +2396,13 @@ pub fn validate_single_table_expr(
     params: &[Value],
     context: &str,
 ) -> Result<(), SqlError> {
-    let scope =
-        schema.map(|s| QueryScope::single_table(s.clone(), TableLayoutMode::Clustered, false));
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope = schema.map(|s| {
+        QueryScope::single_table_in_db(db_name, s.clone(), TableLayoutMode::Clustered, false)
+    });
     validate_expr(expr, scope.as_ref(), None, ctx, params, context, false)
 }
 
@@ -2271,8 +2414,13 @@ pub fn eval_single_table_expr<'a>(
     params: &'a [Value],
     context: &str,
 ) -> Result<EvalValue<'a>, SqlError> {
-    let scope =
-        schema.map(|s| QueryScope::single_table(s.clone(), TableLayoutMode::Clustered, false));
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope = schema.map(|s| {
+        QueryScope::single_table_in_db(db_name, s.clone(), TableLayoutMode::Clustered, false)
+    });
     let src = match row {
         Some(r) => EvalSource::Row(r),
         None => EvalSource::None,
@@ -2287,7 +2435,12 @@ pub fn validate_upsert_expr(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(), SqlError> {
-    let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope =
+        QueryScope::single_table_in_db(db_name, schema.clone(), TableLayoutMode::Clustered, false);
     validate_expr_with_upsert(
         expr,
         Some(&scope),
@@ -2309,7 +2462,12 @@ pub fn eval_upsert_expr<'a>(
     ctx: EvalCtx<'_>,
     params: &'a [Value],
 ) -> Result<EvalValue<'a>, SqlError> {
-    let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope =
+        QueryScope::single_table_in_db(db_name, schema.clone(), TableLayoutMode::Clustered, false);
     let upsert = UpsertEvalCtx {
         schema,
         inserted_row,
@@ -2335,7 +2493,12 @@ pub fn eval_single_table_where(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<bool, SqlError> {
-    let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope =
+        QueryScope::single_table_in_db(db_name, schema.clone(), TableLayoutMode::Clustered, false);
     Ok(eval_bool_inner(
         expr,
         Some(&scope),
@@ -2380,7 +2543,12 @@ pub fn eval_single_table_where_with_cache(
     ctx.check_cancelled()?;
     if !cache.initialized {
         collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
-        cache.scope = Some(QueryScope::single_table(
+        let db_name = ctx
+            .dml_target_db
+            .or(ctx.config.database.as_deref())
+            .map(str::to_owned);
+        cache.scope = Some(QueryScope::single_table_in_db(
+            db_name,
             schema.clone(),
             TableLayoutMode::Clustered,
             false,
@@ -2444,7 +2612,12 @@ pub fn validate_single_table_where_with_store_and_alias(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(), SqlError> {
-    let scope = QueryScope::single_table_with_alias(
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope = QueryScope::single_table_in_db_with_alias(
+        db_name,
         schema.clone(),
         alias,
         TableLayoutMode::Clustered,
@@ -2475,8 +2648,18 @@ pub fn validate_single_table_expr_with_alias(
     params: &[Value],
     context: &str,
 ) -> Result<(), SqlError> {
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
     let scope = schema.map(|s| {
-        QueryScope::single_table_with_alias(s.clone(), alias, TableLayoutMode::Clustered, false)
+        QueryScope::single_table_in_db_with_alias(
+            db_name,
+            s.clone(),
+            alias,
+            TableLayoutMode::Clustered,
+            false,
+        )
     });
     validate_expr(expr, scope.as_ref(), None, ctx, params, context, false)
 }
@@ -2490,8 +2673,18 @@ pub fn eval_single_table_expr_with_alias<'a>(
     params: &'a [Value],
     context: &str,
 ) -> Result<EvalValue<'a>, SqlError> {
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
     let scope = schema.map(|s| {
-        QueryScope::single_table_with_alias(s.clone(), alias, TableLayoutMode::Clustered, false)
+        QueryScope::single_table_in_db_with_alias(
+            db_name,
+            s.clone(),
+            alias,
+            TableLayoutMode::Clustered,
+            false,
+        )
     });
     let src = match row {
         Some(r) => EvalSource::Row(r),
@@ -2508,7 +2701,12 @@ pub fn eval_single_table_where_with_alias(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<bool, SqlError> {
-    let scope = QueryScope::single_table_with_alias(
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let scope = QueryScope::single_table_in_db_with_alias(
+        db_name,
         schema.clone(),
         alias,
         TableLayoutMode::Clustered,
@@ -2540,7 +2738,12 @@ pub fn eval_single_table_where_with_cache_and_alias(
     ctx.check_cancelled()?;
     if !cache.initialized {
         collect_uncorrelated_in_expr(expr, store, None, ctx, params, 0, &mut cache.uncorrelated);
-        cache.scope = Some(QueryScope::single_table_with_alias(
+        let db_name = ctx
+            .dml_target_db
+            .or(ctx.config.database.as_deref())
+            .map(str::to_owned);
+        cache.scope = Some(QueryScope::single_table_in_db_with_alias(
+            db_name,
             schema.clone(),
             alias,
             TableLayoutMode::Clustered,
@@ -3799,9 +4002,17 @@ pub fn try_extract_dml_point_pk(
 }
 
 fn is_pk_col_expr(expr: &Expr<'_>, schema: &TableSchema, pk_col: usize) -> bool {
-    let ExprKind::Column { table, column } = &expr.kind else {
+    let ExprKind::Column {
+        schema: col_schema,
+        table,
+        column,
+    } = &expr.kind
+    else {
         return false;
     };
+    if col_schema.is_some() {
+        return false;
+    }
     if let Some(t) = table
         && !t.name.eq_ignore_ascii_case(&schema.name)
     {
@@ -4297,8 +4508,13 @@ fn collect_expr_outer_table_refs_best_effort(
     out_cols: &mut Vec<(usize, usize)>,
 ) {
     match &expr.kind {
-        ExprKind::Column { table, column } => {
-            if let Some(t) = table
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
+            if schema.is_none()
+                && let Some(t) = table
                 && local_aliases
                     .iter()
                     .any(|a| a.eq_ignore_ascii_case(t.name.as_ref()))
@@ -4306,7 +4522,7 @@ fn collect_expr_outer_table_refs_best_effort(
                 return;
             }
             if let Ok((t_idx, local_idx, _)) =
-                scope.resolve_column(table.as_ref(), column, "where clause")
+                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
             {
                 out_tables.insert(t_idx);
                 out_cols.push((t_idx, local_idx));
@@ -4593,9 +4809,13 @@ fn collect_expr_table_refs(
     out_cols: &mut Vec<(usize, usize)>,
 ) -> Result<(), SqlError> {
     match &expr.kind {
-        ExprKind::Column { table, column } => {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
             let (t_idx, local_idx, _) =
-                scope.resolve_column(table.as_ref(), column, "where clause")?;
+                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")?;
             out_tables.insert(t_idx);
             out_cols.push((t_idx, local_idx));
             Ok(())
@@ -4761,6 +4981,7 @@ enum ScalarFunc {
     DateDiff,
     LastInsertId,
     RegexpLike,
+    Database,
 }
 
 fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
@@ -4842,6 +5063,8 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
         Some(ScalarFunc::LastInsertId)
     } else if name.eq_ignore_ascii_case("REGEXP_LIKE") {
         Some(ScalarFunc::RegexpLike)
+    } else if name.eq_ignore_ascii_case("DATABASE") || name.eq_ignore_ascii_case("SCHEMA") {
+        Some(ScalarFunc::Database)
     } else {
         None
     }
@@ -4850,7 +5073,7 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
 impl ScalarFunc {
     fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
         let ok = match self {
-            Self::Now | Self::CurrentDate | Self::LastInsertId => argc == 0,
+            Self::Now | Self::CurrentDate | Self::LastInsertId | Self::Database => argc == 0,
             Self::Lower
             | Self::Upper
             | Self::Length
@@ -5015,8 +5238,13 @@ fn validate_expr_full(
                 Ok(())
             }
         }
-        ExprKind::Column { table, column } => {
-            if let Some((schema, Some(row_alias))) = upsert_ctx
+        ExprKind::Column {
+            schema: col_schema,
+            table,
+            column,
+        } => {
+            if col_schema.is_none()
+                && let Some((schema, Some(row_alias))) = upsert_ctx
                 && let Some(t_ident) = table
                 && t_ident.name.eq_ignore_ascii_case(row_alias)
             {
@@ -5029,7 +5257,8 @@ fn validate_expr_full(
                 }
                 return Ok(());
             }
-            if table.is_none()
+            if col_schema.is_none()
+                && table.is_none()
                 && let Some(am) = aliases
                 && let Some(item) = am.find(column.name.as_ref())
             {
@@ -5042,13 +5271,18 @@ fn validate_expr_full(
                 return Ok(());
             }
             if let Some(sc) = scope {
-                match sc.resolve_column(table.as_ref(), column, context) {
+                match sc.resolve_column(col_schema.as_deref(), table.as_ref(), column, context) {
                     Ok(_) => return Ok(()),
                     Err(e) if e.errno == 1052 => return Err(e),
                     Err(inner_err) => {
                         if let Some(out) = outer
                             && out
-                                .resolve_column_type(table.as_ref(), column, context)?
+                                .resolve_column_type(
+                                    col_schema.as_deref(),
+                                    table.as_ref(),
+                                    column,
+                                    context,
+                                )?
                                 .is_some()
                         {
                             return Ok(());
@@ -5059,15 +5293,12 @@ fn validate_expr_full(
             }
             if let Some(out) = outer
                 && out
-                    .resolve_column_type(table.as_ref(), column, context)?
+                    .resolve_column_type(col_schema.as_deref(), table.as_ref(), column, context)?
                     .is_some()
             {
                 return Ok(());
             }
-            let display = match table {
-                Some(t) => format!("{}.{}", t.name, column.name),
-                None => column.name.as_ref().to_owned(),
-            };
+            let display = format_qualified_col(col_schema.as_deref(), table.as_ref(), column);
             Err(SqlError::unknown_column(
                 &display,
                 context,
@@ -5414,7 +5645,12 @@ fn validate_expr_full(
                         Some(expr.span),
                     ));
                 }
-                let ExprKind::Column { table, column } = &args[0].kind else {
+                let ExprKind::Column {
+                    schema: _,
+                    table,
+                    column,
+                } = &args[0].kind
+                else {
                     return Err(SqlError::syntax(
                         "VALUES() requires a column name argument",
                         Some(args[0].span),
@@ -5948,9 +6184,13 @@ fn infer_expr_type(
             };
             Ok((ct, !matches!(val, Value::Null)))
         }
-        ExprKind::Column { table, column } => {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
             if let Some(sc) = scope {
-                match sc.resolve_column(table.as_ref(), column, "field list") {
+                match sc.resolve_column(schema.as_deref(), table.as_ref(), column, "field list") {
                     Ok((t_idx, local_idx, _)) => {
                         let bt = &sc.tables[t_idx];
                         let col = &bt.schema.columns[local_idx];
@@ -5959,8 +6199,12 @@ fn infer_expr_type(
                     Err(e) if e.errno == 1052 => return Err(e),
                     Err(inner_err) => {
                         if let Some(out) = outer
-                            && let Some(found) =
-                                out.resolve_column_type(table.as_ref(), column, "field list")?
+                            && let Some(found) = out.resolve_column_type(
+                                schema.as_deref(),
+                                table.as_ref(),
+                                column,
+                                "field list",
+                            )?
                         {
                             return Ok(found);
                         }
@@ -5969,15 +6213,16 @@ fn infer_expr_type(
                 }
             }
             if let Some(out) = outer
-                && let Some(found) =
-                    out.resolve_column_type(table.as_ref(), column, "field list")?
+                && let Some(found) = out.resolve_column_type(
+                    schema.as_deref(),
+                    table.as_ref(),
+                    column,
+                    "field list",
+                )?
             {
                 return Ok(found);
             }
-            let display = match table {
-                Some(t) => format!("{}.{}", t.name, column.name),
-                None => column.name.as_ref().to_owned(),
-            };
+            let display = format_qualified_col(schema.as_deref(), table.as_ref(), column);
             Err(SqlError::unknown_column(
                 &display,
                 "field list",
@@ -6373,6 +6618,7 @@ fn infer_expr_type(
                 | ScalarFunc::DateDiff
                 | ScalarFunc::RegexpLike => Ok((ColumnType::BigInt, false)),
                 ScalarFunc::LastInsertId => Ok((ColumnType::BigInt, true)),
+                ScalarFunc::Database => Ok((ColumnType::Varchar(64), false)),
             }
         }
         ExprKind::Aggregate {
@@ -9307,6 +9553,13 @@ fn eval_scalar_func<'a>(
             let matched = regex_is_match(&text_str, &pat_str, flags, Some(span))?;
             Ok(EvalValue::Int(i128::from(matched)))
         }
+        ScalarFunc::Database => {
+            let db_opt = ctx.live_database.unwrap_or(ctx.config.database.as_deref());
+            match db_opt {
+                Some(db) => Ok(EvalValue::Text(Cow::Owned(db.to_owned()))),
+                None => Ok(EvalValue::Null),
+            }
+        }
     }
 }
 
@@ -9376,8 +9629,13 @@ fn eval_expr_with_upsert<'a>(
                 .ok_or_else(|| SqlError::unbound_placeholder(Some(expr.span)))?;
             Ok(value_to_eval(val))
         }
-        ExprKind::Column { table, column } => {
-            if let Some(u) = upsert
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
+            if schema.is_none()
+                && let Some(u) = upsert
                 && let Some(t_ident) = table
                 && let Some(alias) = u.row_alias
                 && t_ident.name.eq_ignore_ascii_case(alias)
@@ -9391,7 +9649,8 @@ fn eval_expr_with_upsert<'a>(
                 };
                 return Ok(value_to_eval(&u.inserted_row[local_idx]));
             }
-            if table.is_none()
+            if schema.is_none()
+                && table.is_none()
                 && let Some(am) = aliases
                 && let Some(item) = am.find(column.name.as_ref())
             {
@@ -9410,7 +9669,7 @@ fn eval_expr_with_upsert<'a>(
                 };
             }
             if let Some(sc) = scope {
-                match sc.resolve_column(table.as_ref(), column, context) {
+                match sc.resolve_column(schema.as_deref(), table.as_ref(), column, context) {
                     Ok((_, _, g_idx)) => {
                         return match src.base() {
                             BaseEvalSource::Row(r) => Ok(value_to_eval(&r[g_idx])),
@@ -9428,7 +9687,12 @@ fn eval_expr_with_upsert<'a>(
                     Err(e) if e.errno == 1052 => return Err(e),
                     Err(inner_err) => {
                         if let Some(outer) = subq.as_deref().and_then(|sq| sq.outer) {
-                            match outer.resolve_value(table.as_ref(), column, context)? {
+                            match outer.resolve_value(
+                                schema.as_deref(),
+                                table.as_ref(),
+                                column,
+                                context,
+                            )? {
                                 OuterValLookup::Found(v) => {
                                     return Ok(value_to_eval(v).into_owned());
                                 }
@@ -9441,16 +9705,13 @@ fn eval_expr_with_upsert<'a>(
                 }
             }
             if let Some(outer) = subq.as_deref().and_then(|sq| sq.outer) {
-                match outer.resolve_value(table.as_ref(), column, context)? {
+                match outer.resolve_value(schema.as_deref(), table.as_ref(), column, context)? {
                     OuterValLookup::Found(v) => return Ok(value_to_eval(v).into_owned()),
                     OuterValLookup::FoundNull => return Ok(EvalValue::Null),
                     OuterValLookup::NotFound => {}
                 }
             }
-            let display = match table {
-                Some(t) => format!("{}.{}", t.name, column.name),
-                None => column.name.as_ref().to_owned(),
-            };
+            let display = format_qualified_col(schema.as_deref(), table.as_ref(), column);
             Err(SqlError::unknown_column(
                 &display,
                 context,
@@ -9599,7 +9860,12 @@ fn eval_expr_with_upsert<'a>(
                         Some(expr.span),
                     ));
                 }
-                let ExprKind::Column { table, column } = &args[0].kind else {
+                let ExprKind::Column {
+                    schema: _,
+                    table,
+                    column,
+                } = &args[0].kind
+                else {
                     return Err(SqlError::syntax(
                         "VALUES() requires a column name argument",
                         Some(args[0].span),
@@ -10331,8 +10597,14 @@ fn eval_projected_with_subq<'a>(
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<Value, SqlError> {
     // Preserve exact column Value variant (e.g. Value::Int vs Value::BigInt) on direct column refs.
-    if let ExprKind::Column { table, column } = &expr.kind {
-        if table.is_none()
+    if let ExprKind::Column {
+        schema,
+        table,
+        column,
+    } = &expr.kind
+    {
+        if schema.is_none()
+            && table.is_none()
             && let Some(am) = aliases
             && let Some(item) = am.find(column.name.as_ref())
         {
@@ -10350,7 +10622,7 @@ fn eval_projected_with_subq<'a>(
             };
         }
         if let Some(sc) = scope {
-            match sc.resolve_column(table.as_ref(), column, context) {
+            match sc.resolve_column(schema.as_deref(), table.as_ref(), column, context) {
                 Ok((_, _, g_idx)) => {
                     return match src.base() {
                         BaseEvalSource::Row(r) => Ok(r[g_idx].clone()),
@@ -10367,7 +10639,12 @@ fn eval_projected_with_subq<'a>(
                 Err(e) if e.errno == 1052 => return Err(e),
                 Err(inner_err) => {
                     if let Some(outer) = subq.as_deref().and_then(|sq| sq.outer) {
-                        match outer.resolve_value(table.as_ref(), column, context)? {
+                        match outer.resolve_value(
+                            schema.as_deref(),
+                            table.as_ref(),
+                            column,
+                            context,
+                        )? {
                             OuterValLookup::Found(v) => return Ok(v.clone()),
                             OuterValLookup::FoundNull => return Ok(Value::Null),
                             OuterValLookup::NotFound => {}
@@ -10378,7 +10655,7 @@ fn eval_projected_with_subq<'a>(
             }
         }
         if let Some(outer) = subq.as_deref().and_then(|sq| sq.outer) {
-            match outer.resolve_value(table.as_ref(), column, context)? {
+            match outer.resolve_value(schema.as_deref(), table.as_ref(), column, context)? {
                 OuterValLookup::Found(v) => return Ok(v.clone()),
                 OuterValLookup::FoundNull => return Ok(Value::Null),
                 OuterValLookup::NotFound => {}
@@ -10769,9 +11046,17 @@ fn extract_table_predicates(
     for term in terms {
         match &term.kind {
             ExprKind::IsNull { expr, negated } => {
-                if let ExprKind::Column { table, column } = &expr.kind
-                    && let Ok((t_idx, local_idx, _)) =
-                        scope.resolve_column(table.as_ref(), column, "where clause")
+                if let ExprKind::Column {
+                    schema: col_schema,
+                    table,
+                    column,
+                } = &expr.kind
+                    && let Ok((t_idx, local_idx, _)) = scope.resolve_column(
+                        col_schema.as_deref(),
+                        table.as_ref(),
+                        column,
+                        "where clause",
+                    )
                     && t_idx == target_table_idx
                 {
                     preds.entry(local_idx).or_default().push(if *negated {
@@ -10787,11 +11072,19 @@ fn extract_table_predicates(
                 high,
                 negated: false,
             } => {
-                if let ExprKind::Column { table, column } = &expr.kind
+                if let ExprKind::Column {
+                    schema: col_schema,
+                    table,
+                    column,
+                } = &expr.kind
                     && !expr_has_any_column(low)
                     && !expr_has_any_column(high)
-                    && let Ok((t_idx, local_idx, _)) =
-                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && let Ok((t_idx, local_idx, _)) = scope.resolve_column(
+                        col_schema.as_deref(),
+                        table.as_ref(),
+                        column,
+                        "where clause",
+                    )
                     && t_idx == target_table_idx
                 {
                     let col_type = schema.columns[local_idx].col_type;
@@ -10830,10 +11123,18 @@ fn extract_table_predicates(
                 list,
                 negated: false,
             } => {
-                if let ExprKind::Column { table, column } = &expr.kind
+                if let ExprKind::Column {
+                    schema: col_schema,
+                    table,
+                    column,
+                } = &expr.kind
                     && list.iter().all(|e| !expr_has_any_column(e))
-                    && let Ok((t_idx, local_idx, _)) =
-                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && let Ok((t_idx, local_idx, _)) = scope.resolve_column(
+                        col_schema.as_deref(),
+                        table.as_ref(),
+                        column,
+                        "where clause",
+                    )
                     && t_idx == target_table_idx
                 {
                     let col_type = schema.columns[local_idx].col_type;
@@ -10883,19 +11184,37 @@ fn extract_table_predicates(
                 left,
                 right,
             } => {
-                let matched = if let ExprKind::Column { table, column } = &left.kind
+                let matched = if let ExprKind::Column {
+                    schema: col_schema,
+                    table,
+                    column,
+                } = &left.kind
                     && !expr_has_any_column(right)
                 {
                     scope
-                        .resolve_column(table.as_ref(), column, "where clause")
+                        .resolve_column(
+                            col_schema.as_deref(),
+                            table.as_ref(),
+                            column,
+                            "where clause",
+                        )
                         .ok()
                         .filter(|(t, _, _)| *t == target_table_idx)
                         .map(|(_, local, _)| (local, *op, right.as_ref()))
-                } else if let ExprKind::Column { table, column } = &right.kind
+                } else if let ExprKind::Column {
+                    schema: col_schema,
+                    table,
+                    column,
+                } = &right.kind
                     && !expr_has_any_column(left)
                 {
                     scope
-                        .resolve_column(table.as_ref(), column, "where clause")
+                        .resolve_column(
+                            col_schema.as_deref(),
+                            table.as_ref(),
+                            column,
+                            "where clause",
+                        )
                         .ok()
                         .filter(|(t, _, _)| *t == target_table_idx)
                         .map(|(_, local, _)| (local, flip_cmp(*op), left.as_ref()))
@@ -11687,15 +12006,23 @@ fn plan_join_step<'a>(
             continue;
         };
 
-        let pair = if let ExprKind::Column { table, column } = &left.kind
+        let pair = if let ExprKind::Column {
+            schema,
+            table,
+            column,
+        } = &left.kind
             && let Ok((t_idx, local_idx, _)) =
-                scope.resolve_column(table.as_ref(), column, "on clause")
+                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "on clause")
             && t_idx == target_table_idx
         {
             Some((local_idx, right.as_ref()))
-        } else if let ExprKind::Column { table, column } = &right.kind
+        } else if let ExprKind::Column {
+            schema,
+            table,
+            column,
+        } = &right.kind
             && let Ok((t_idx, local_idx, _)) =
-                scope.resolve_column(table.as_ref(), column, "on clause")
+                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "on clause")
             && t_idx == target_table_idx
         {
             Some((local_idx, left.as_ref()))
@@ -11745,9 +12072,13 @@ fn plan_join_step<'a>(
                 continue;
             }
             let label = match &other_expr.kind {
-                ExprKind::Column { table, column } => {
+                ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                } => {
                     if let Ok((ot, ol, _)) =
-                        scope.resolve_column(table.as_ref(), column, "on clause")
+                        scope.resolve_column(schema.as_deref(), table.as_ref(), column, "on clause")
                     {
                         format!(
                             "{}.{}",
@@ -11774,9 +12105,13 @@ fn plan_join_step<'a>(
     {
         possible_keys.push("PRIMARY".to_owned());
         let pk_type = bt.schema.columns[pk_col].col_type;
-        let (outer_col_global, exact_on) = if let ExprKind::Column { table, column } =
-            &outer_expr.kind
-            && let Ok((ot, ol, og)) = scope.resolve_column(table.as_ref(), column, "on clause")
+        let (outer_col_global, exact_on) = if let ExprKind::Column {
+            schema,
+            table,
+            column,
+        } = &outer_expr.kind
+            && let Ok((ot, ol, og)) =
+                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "on clause")
         {
             let outer_type = scope.tables[ot].schema.columns[ol].col_type;
             (
@@ -11828,8 +12163,13 @@ fn plan_join_step<'a>(
             let (outer_col_global, exact_on) = if single_on_term
                 && key_sources.len() == 1
                 && let JoinKeySource::OuterExpr(outer_expr) = key_sources[0]
-                && let ExprKind::Column { table, column } = &outer_expr.kind
-                && let Ok((ot, ol, og)) = scope.resolve_column(table.as_ref(), column, "on clause")
+                && let ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                } = &outer_expr.kind
+                && let Ok((ot, ol, og)) =
+                    scope.resolve_column(schema.as_deref(), table.as_ref(), column, "on clause")
             {
                 let outer_type = scope.tables[ot].schema.columns[ol].col_type;
                 let inner_type = bt.schema.columns[idx.columns[0]].col_type;
@@ -12976,6 +13316,7 @@ fn resolve_named_table(
     nullable_from_join: bool,
     ctx: EvalCtx<'_>,
 ) -> Result<BoundTable, SqlError> {
+    let has_explicit_alias = alias.is_some();
     if let Some(s) = schema {
         if s.name.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
             let tbl = store.get_virtual_table(name.name.as_ref()).ok_or_else(|| {
@@ -12987,7 +13328,9 @@ fn resolve_named_table(
             );
             return Ok(BoundTable {
                 table_name: tbl.schema.name.clone(),
+                db_name: Some("information_schema".to_owned()),
                 alias: bound_alias,
+                has_explicit_alias,
                 schema: tbl.schema.clone(),
                 layout_mode: tbl.layout_mode,
                 has_pk_map: false,
@@ -12996,34 +13339,37 @@ fn resolve_named_table(
                 source: BoundTableSource::VirtualTable,
             });
         }
-        if ctx
-            .config
-            .database
-            .as_deref()
-            .is_some_and(|db| db.eq_ignore_ascii_case(s.name.as_ref()))
-        {
-            let info = store.get_table_info(name.name.as_ref()).ok_or_else(|| {
-                SqlError::unknown_table(&format!("{}.{}", s.name, name.name), Some(name.span))
-            })?;
-            let bound_alias = alias.map_or_else(
-                || name.name.as_ref().to_owned(),
-                |a| a.name.as_ref().to_owned(),
-            );
-            return Ok(BoundTable {
-                table_name: info.schema.name.clone(),
-                alias: bound_alias,
-                schema: info.schema,
-                layout_mode: info.layout_mode,
-                has_pk_map: info.has_pk_map,
-                col_offset,
-                nullable_from_join,
-                source: BoundTableSource::UserTable,
-            });
-        }
-        return Err(SqlError::unknown_table(
-            &format!("{}.{}", s.name, name.name),
-            Some(name.span),
-        ));
+        let Some(canonical_db) = store.resolve_database_name(s.name.as_ref()) else {
+            return Err(SqlError::unknown_table(
+                &format!("{}.{}", s.name, name.name),
+                Some(name.span),
+            ));
+        };
+        let Some(storage_key) = store.resolve_table_key(&canonical_db, name.name.as_ref()) else {
+            return Err(SqlError::unknown_table(
+                &format!("{}.{}", s.name, name.name),
+                Some(name.span),
+            ));
+        };
+        let info = store.get_table_info(&storage_key).ok_or_else(|| {
+            SqlError::unknown_table(&format!("{}.{}", s.name, name.name), Some(name.span))
+        })?;
+        let bound_alias = alias.map_or_else(
+            || name.name.as_ref().to_owned(),
+            |a| a.name.as_ref().to_owned(),
+        );
+        return Ok(BoundTable {
+            table_name: storage_key,
+            db_name: Some(canonical_db),
+            alias: bound_alias,
+            has_explicit_alias,
+            schema: info.schema,
+            layout_mode: info.layout_mode,
+            has_pk_map: info.has_pk_map,
+            col_offset,
+            nullable_from_join,
+            source: BoundTableSource::UserTable,
+        });
     }
 
     if let Some(cte_scope) = ctes
@@ -13035,7 +13381,9 @@ fn resolve_named_table(
         );
         return Ok(BoundTable {
             table_name: entry.name.clone(),
+            db_name: None,
             alias: bound_alias,
+            has_explicit_alias,
             schema: entry.schema.clone(),
             layout_mode: TableLayoutMode::RowId,
             has_pk_map: false,
@@ -13047,16 +13395,54 @@ fn resolve_named_table(
         });
     }
 
-    let info = store
-        .get_table_info(name.name.as_ref())
-        .ok_or_else(|| SqlError::unknown_table(name.name.as_ref(), Some(name.span)))?;
+    let Some(cur_db) = ctx.config.database.as_deref() else {
+        return Err(SqlError::no_database_selected(Some(name.span)));
+    };
+    if cur_db.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+        let tbl = store.get_virtual_table(name.name.as_ref()).ok_or_else(|| {
+            SqlError::unknown_table(&format!("{cur_db}.{}", name.name), Some(name.span))
+        })?;
+        let bound_alias = alias.map_or_else(
+            || name.name.as_ref().to_owned(),
+            |a| a.name.as_ref().to_owned(),
+        );
+        return Ok(BoundTable {
+            table_name: tbl.schema.name.clone(),
+            db_name: Some("information_schema".to_owned()),
+            alias: bound_alias,
+            has_explicit_alias,
+            schema: tbl.schema.clone(),
+            layout_mode: tbl.layout_mode,
+            has_pk_map: false,
+            col_offset,
+            nullable_from_join,
+            source: BoundTableSource::VirtualTable,
+        });
+    }
+    let Some(canonical_db) = store.resolve_database_name(cur_db) else {
+        return Err(SqlError::unknown_table(
+            &format!("{cur_db}.{}", name.name),
+            Some(name.span),
+        ));
+    };
+    let Some(storage_key) = store.resolve_table_key(&canonical_db, name.name.as_ref()) else {
+        return Err(SqlError::unknown_table(
+            &format!("{cur_db}.{}", name.name),
+            Some(name.span),
+        ));
+    };
+    let info = store.get_table_info(&storage_key).ok_or_else(|| {
+        SqlError::unknown_table(&format!("{cur_db}.{}", name.name), Some(name.span))
+    })?;
     let bound_alias = alias.map_or_else(
         || name.name.as_ref().to_owned(),
         |a| a.name.as_ref().to_owned(),
     );
     Ok(BoundTable {
-        table_name: info.schema.name.clone(),
+        table_name: storage_key,
+        db_name: Some(canonical_db),
         alias: bound_alias,
+        has_explicit_alias,
         schema: info.schema,
         layout_mode: info.layout_mode,
         has_pk_map: info.has_pk_map,
@@ -13109,7 +13495,9 @@ fn bind_table_ref_readonly(
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
+                db_name: None,
                 alias,
+                has_explicit_alias: true,
                 schema,
                 layout_mode: TableLayoutMode::RowId,
                 has_pk_map: false,
@@ -13164,7 +13552,9 @@ fn bind_table_ref_infer(
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
+                db_name: None,
                 alias,
+                has_explicit_alias: true,
                 schema,
                 layout_mode: TableLayoutMode::RowId,
                 has_pk_map: false,
@@ -13230,7 +13620,9 @@ fn bind_table_ref_exec(
             let alias = alias_ident.name.as_ref().to_owned();
             Ok(BoundTable {
                 table_name: alias.clone(),
+                db_name: None,
                 alias,
+                has_explicit_alias: true,
                 schema,
                 layout_mode: TableLayoutMode::RowId,
                 has_pk_map: false,
@@ -13258,7 +13650,9 @@ fn on_clause_scope<'a>(
         .iter()
         .map(|bt| BoundTable {
             table_name: bt.table_name.clone(),
+            db_name: bt.db_name.clone(),
             alias: bt.alias.clone(),
+            has_explicit_alias: bt.has_explicit_alias,
             schema: bt.schema.clone(),
             layout_mode: bt.layout_mode,
             has_pk_map: bt.has_pk_map,
@@ -13295,6 +13689,21 @@ fn table_nullable_from_joins(joins: &[JoinClause<'_>], t_idx: usize) -> bool {
         .any(|j| j.join_type == JoinType::Right)
 }
 
+fn has_duplicate_table_alias(tables: &[BoundTable], candidate: &BoundTable) -> bool {
+    tables.iter().any(|prev| {
+        if !prev.alias.eq_ignore_ascii_case(&candidate.alias) {
+            return false;
+        }
+        // MySQL 8.4 enforces uniqueness on `(db, alias)` across real tables (so `FROM alpha.users
+        // JOIN beta.users` and `FROM alpha.users AS u JOIN beta.users AS u` are permitted, while
+        // same-database collisions and CTE/derived alias collisions fail with 1066).
+        if let (Some(d1), Some(d2)) = (prev.db_name.as_deref(), candidate.db_name.as_deref()) {
+            return d1.eq_ignore_ascii_case(d2);
+        }
+        true
+    })
+}
+
 fn build_query_scope_readonly(
     store: &QueryStore<'_>,
     ctes: Option<&CteScope>,
@@ -13304,7 +13713,6 @@ fn build_query_scope_readonly(
     depth: usize,
 ) -> Result<QueryScope, SqlError> {
     let mut tables = Vec::with_capacity(1 + stmt.joins.len());
-    let mut seen_aliases: Vec<String> = Vec::with_capacity(1 + stmt.joins.len());
     let mut offset = 0usize;
 
     let from_ref = stmt
@@ -13321,7 +13729,6 @@ fn build_query_scope_readonly(
         params,
         depth,
     )?;
-    seen_aliases.push(base_bt.alias.clone());
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
@@ -13338,10 +13745,7 @@ fn build_query_scope_readonly(
             params,
             depth,
         )?;
-        if seen_aliases
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&bt.alias))
-        {
+        if has_duplicate_table_alias(&tables, &bt) {
             let span = join
                 .table
                 .alias
@@ -13349,7 +13753,6 @@ fn build_query_scope_readonly(
                 .map_or(join.table.span, |a| a.span);
             return Err(SqlError::non_unique_table_alias(&bt.alias, Some(span)));
         }
-        seen_aliases.push(bt.alias.clone());
         offset += bt.schema.columns.len();
         tables.push(bt);
     }
@@ -13370,7 +13773,6 @@ fn build_query_scope_infer(
     depth: usize,
 ) -> Result<QueryScope, SqlError> {
     let mut tables = Vec::with_capacity(1 + stmt.joins.len());
-    let mut seen_aliases: Vec<String> = Vec::with_capacity(1 + stmt.joins.len());
     let mut offset = 0usize;
 
     let from_ref = stmt
@@ -13387,7 +13789,6 @@ fn build_query_scope_infer(
         params,
         depth,
     )?;
-    seen_aliases.push(base_bt.alias.clone());
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
@@ -13404,10 +13805,7 @@ fn build_query_scope_infer(
             params,
             depth,
         )?;
-        if seen_aliases
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&bt.alias))
-        {
+        if has_duplicate_table_alias(&tables, &bt) {
             let span = join
                 .table
                 .alias
@@ -13415,7 +13813,6 @@ fn build_query_scope_infer(
                 .map_or(join.table.span, |a| a.span);
             return Err(SqlError::non_unique_table_alias(&bt.alias, Some(span)));
         }
-        seen_aliases.push(bt.alias.clone());
         offset += bt.schema.columns.len();
         tables.push(bt);
     }
@@ -13436,7 +13833,6 @@ fn build_query_scope_exec(
     depth: usize,
 ) -> Result<QueryScope, SqlError> {
     let mut tables = Vec::with_capacity(1 + stmt.joins.len());
-    let mut seen_aliases: Vec<String> = Vec::with_capacity(1 + stmt.joins.len());
     let mut offset = 0usize;
 
     let from_ref = stmt
@@ -13453,7 +13849,6 @@ fn build_query_scope_exec(
         params,
         depth,
     )?;
-    seen_aliases.push(base_bt.alias.clone());
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
@@ -13470,10 +13865,7 @@ fn build_query_scope_exec(
             params,
             depth,
         )?;
-        if seen_aliases
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&bt.alias))
-        {
+        if has_duplicate_table_alias(&tables, &bt) {
             let span = join
                 .table
                 .alias
@@ -13481,7 +13873,6 @@ fn build_query_scope_exec(
                 .map_or(join.table.span, |a| a.span);
             return Err(SqlError::non_unique_table_alias(&bt.alias, Some(span)));
         }
-        seen_aliases.push(bt.alias.clone());
         offset += bt.schema.columns.len();
         tables.push(bt);
     }
@@ -13507,17 +13898,24 @@ fn expand_select_projection<'a>(
     let mut items = Vec::with_capacity(stmt.projection.len());
     for proj in &stmt.projection {
         match proj {
-            SelectProjectionItem::Wildcard { table, span } => {
+            SelectProjectionItem::Wildcard {
+                schema,
+                table,
+                span,
+            } => {
                 let Some(sc) = scope else {
                     return Err(SqlError::syntax(
                         "No tables used for '*' projection",
                         Some(*span),
                     ));
                 };
-                if let Some(t_ident) = table {
-                    let Some((_, bt)) = sc.find_table_by_alias(t_ident.name.as_ref()) else {
+                if let (Some(s_ident), Some(t_ident)) = (schema, table) {
+                    let Some((_, bt)) = sc.find_table_by_schema_and_name(
+                        s_ident.name.as_ref(),
+                        t_ident.name.as_ref(),
+                    ) else {
                         return Err(SqlError::unknown_table(
-                            t_ident.name.as_ref(),
+                            &format!("{}.{}", s_ident.name, t_ident.name),
                             Some(t_ident.span),
                         ));
                     };
@@ -13528,13 +13926,44 @@ fn expand_select_projection<'a>(
                             col.col_type,
                             col.not_null && !bt.nullable_from_join,
                             col.primary_key && !bt.nullable_from_join,
-                        );
+                        )
+                        .with_schema(bt.db_name.as_deref().unwrap_or(""));
                         items.push(ExpandedSelectItem {
                             alias_name: col.name.clone(),
                             meta,
                             kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
                             is_untyped_null: false,
                         });
+                    }
+                } else if let Some(t_ident) = table {
+                    let (start, end) = sc.visible_bounds();
+                    let matching: Vec<&BoundTable> = sc.tables[start..end]
+                        .iter()
+                        .filter(|t| t.alias.eq_ignore_ascii_case(t_ident.name.as_ref()))
+                        .collect();
+                    if matching.is_empty() {
+                        return Err(SqlError::unknown_table(
+                            t_ident.name.as_ref(),
+                            Some(t_ident.span),
+                        ));
+                    }
+                    for bt in matching {
+                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                            let meta = ColumnMeta::new(
+                                col.name.clone(),
+                                bt.alias.clone(),
+                                col.col_type,
+                                col.not_null && !bt.nullable_from_join,
+                                col.primary_key && !bt.nullable_from_join,
+                            )
+                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                            items.push(ExpandedSelectItem {
+                                alias_name: col.name.clone(),
+                                meta,
+                                kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
+                                is_untyped_null: false,
+                            });
+                        }
                     }
                 } else {
                     for bt in &sc.tables {
@@ -13545,7 +13974,8 @@ fn expand_select_projection<'a>(
                                 col.col_type,
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
-                            );
+                            )
+                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             items.push(ExpandedSelectItem {
                                 alias_name: col.name.clone(),
                                 meta,
@@ -13629,10 +14059,18 @@ fn expand_select_projection<'a>(
                             depth,
                         )?;
                         match &expr.kind {
-                            ExprKind::Column { table, column } => {
+                            ExprKind::Column {
+                                schema,
+                                table,
+                                column,
+                            } => {
                                 if let Some(sc) = scope
-                                    && let Ok((t_idx, local_idx, g_idx)) =
-                                        sc.resolve_column(table.as_ref(), column, "field list")
+                                    && let Ok((t_idx, local_idx, g_idx)) = sc.resolve_column(
+                                        schema.as_deref(),
+                                        table.as_ref(),
+                                        column,
+                                        "field list",
+                                    )
                                 {
                                     let bt = &sc.tables[t_idx];
                                     let col = &bt.schema.columns[local_idx];
@@ -13646,7 +14084,8 @@ fn expand_select_projection<'a>(
                                         col.col_type,
                                         col.not_null && !bt.nullable_from_join,
                                         col.primary_key && !bt.nullable_from_join,
-                                    );
+                                    )
+                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
                                     (
                                         meta,
                                         out_name,
@@ -13655,6 +14094,7 @@ fn expand_select_projection<'a>(
                                     )
                                 } else if let Some(out_sc) = outer
                                     && let Some((col_type, not_null)) = out_sc.resolve_column_type(
+                                        schema.as_deref(),
                                         table.as_ref(),
                                         column,
                                         "field list",
@@ -13673,10 +14113,11 @@ fn expand_select_projection<'a>(
                                     );
                                     (meta, out_name, ExpandedSelectKind::Expr(expr), false)
                                 } else {
-                                    let display = match table {
-                                        Some(t) => format!("{}.{}", t.name, column.name),
-                                        None => column.name.as_ref().to_owned(),
-                                    };
+                                    let display = format_qualified_col(
+                                        schema.as_deref(),
+                                        table.as_ref(),
+                                        column,
+                                    );
                                     return Err(SqlError::unknown_column(
                                         &display,
                                         "field list",
@@ -13753,8 +14194,13 @@ fn record_expr_deps_with_aliases(
     needed: &mut [HashSet<usize>],
 ) {
     match &expr.kind {
-        ExprKind::Column { table, column } => {
-            if table.is_none()
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
+            if schema.is_none()
+                && table.is_none()
                 && let Some(am) = aliases
                 && let Some(item) = am.find(column.name.as_ref())
             {
@@ -13769,7 +14215,7 @@ fn record_expr_deps_with_aliases(
                 return;
             }
             if let Ok((t_idx, local_idx, _)) =
-                scope.resolve_column(table.as_ref(), column, "where clause")
+                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
             {
                 needed[t_idx].insert(local_idx);
             }
@@ -14204,17 +14650,24 @@ fn infer_select_columns(
     let mut cols = Vec::with_capacity(stmt.projection.len());
     for proj in &stmt.projection {
         match proj {
-            SelectProjectionItem::Wildcard { table, span } => {
+            SelectProjectionItem::Wildcard {
+                schema,
+                table,
+                span,
+            } => {
                 let Some(sc) = scope_ref else {
                     return Err(SqlError::syntax(
                         "No tables used for '*' projection",
                         Some(*span),
                     ));
                 };
-                if let Some(t_ident) = table {
-                    let Some((_, bt)) = sc.find_table_by_alias(t_ident.name.as_ref()) else {
+                if let (Some(s_ident), Some(t_ident)) = (schema, table) {
+                    let Some((_, bt)) = sc.find_table_by_schema_and_name(
+                        s_ident.name.as_ref(),
+                        t_ident.name.as_ref(),
+                    ) else {
                         return Err(SqlError::unknown_table(
-                            t_ident.name.as_ref(),
+                            &format!("{}.{}", s_ident.name, t_ident.name),
                             Some(t_ident.span),
                         ));
                     };
@@ -14226,9 +14679,37 @@ fn infer_select_columns(
                                 col.col_type,
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
-                            ),
+                            )
+                            .with_schema(bt.db_name.as_deref().unwrap_or("")),
                             is_untyped_null: false,
                         });
+                    }
+                } else if let Some(t_ident) = table {
+                    let (start, end) = sc.visible_bounds();
+                    let matching: Vec<&BoundTable> = sc.tables[start..end]
+                        .iter()
+                        .filter(|t| t.alias.eq_ignore_ascii_case(t_ident.name.as_ref()))
+                        .collect();
+                    if matching.is_empty() {
+                        return Err(SqlError::unknown_table(
+                            t_ident.name.as_ref(),
+                            Some(t_ident.span),
+                        ));
+                    }
+                    for bt in matching {
+                        for col in &bt.schema.columns {
+                            cols.push(TypedCol {
+                                meta: ColumnMeta::new(
+                                    col.name.clone(),
+                                    bt.alias.clone(),
+                                    col.col_type,
+                                    col.not_null && !bt.nullable_from_join,
+                                    col.primary_key && !bt.nullable_from_join,
+                                )
+                                .with_schema(bt.db_name.as_deref().unwrap_or("")),
+                                is_untyped_null: false,
+                            });
+                        }
                     }
                 } else {
                     for bt in &sc.tables {
@@ -14240,7 +14721,8 @@ fn infer_select_columns(
                                     col.col_type,
                                     col.not_null && !bt.nullable_from_join,
                                     col.primary_key && !bt.nullable_from_join,
-                                ),
+                                )
+                                .with_schema(bt.db_name.as_deref().unwrap_or("")),
                                 is_untyped_null: false,
                             });
                         }
@@ -14253,9 +14735,18 @@ fn infer_select_columns(
                 raw_text,
             } => {
                 let (meta, is_untyped_null) = match &expr.kind {
-                    ExprKind::Column { table, column } => {
+                    ExprKind::Column {
+                        schema,
+                        table,
+                        column,
+                    } => {
                         let resolved = if let Some(sc) = scope_ref {
-                            match sc.resolve_column(table.as_ref(), column, "field list") {
+                            match sc.resolve_column(
+                                schema.as_deref(),
+                                table.as_ref(),
+                                column,
+                                "field list",
+                            ) {
                                 Ok((t_idx, local_idx, _)) => {
                                     let bt = &sc.tables[t_idx];
                                     let col = &bt.schema.columns[local_idx];
@@ -14263,13 +14754,16 @@ fn infer_select_columns(
                                         || col.name.clone(),
                                         |a| a.name.as_ref().to_owned(),
                                     );
-                                    Some(ColumnMeta::new(
-                                        out_name,
-                                        bt.alias.clone(),
-                                        col.col_type,
-                                        col.not_null && !bt.nullable_from_join,
-                                        col.primary_key && !bt.nullable_from_join,
-                                    ))
+                                    Some(
+                                        ColumnMeta::new(
+                                            out_name,
+                                            bt.alias.clone(),
+                                            col.col_type,
+                                            col.not_null && !bt.nullable_from_join,
+                                            col.primary_key && !bt.nullable_from_join,
+                                        )
+                                        .with_schema(bt.db_name.as_deref().unwrap_or("")),
+                                    )
                                 }
                                 Err(e) if e.errno == 1052 => return Err(e),
                                 Err(_) => None,
@@ -14280,8 +14774,12 @@ fn infer_select_columns(
                         if let Some(m) = resolved {
                             (m, false)
                         } else if let Some(out_sc) = outer
-                            && let Some((col_type, not_null)) =
-                                out_sc.resolve_column_type(table.as_ref(), column, "field list")?
+                            && let Some((col_type, not_null)) = out_sc.resolve_column_type(
+                                schema.as_deref(),
+                                table.as_ref(),
+                                column,
+                                "field list",
+                            )?
                         {
                             let out_name = alias.as_ref().map_or_else(
                                 || column.name.as_ref().to_owned(),
@@ -14292,10 +14790,8 @@ fn infer_select_columns(
                                 false,
                             )
                         } else {
-                            let display = match table {
-                                Some(t) => format!("{}.{}", t.name, column.name),
-                                None => column.name.as_ref().to_owned(),
-                            };
+                            let display =
+                                format_qualified_col(schema.as_deref(), table.as_ref(), column);
                             return Err(SqlError::unknown_column(
                                 &display,
                                 "field list",
@@ -14844,21 +15340,28 @@ fn resolve_order_by_base_col(
     scope: &QueryScope,
     aliases: &AliasMap<'_>,
 ) -> Option<usize> {
-    let ExprKind::Column { table, column } = &item.expr.kind else {
+    let ExprKind::Column {
+        schema,
+        table,
+        column,
+    } = &item.expr.kind
+    else {
         return None;
     };
-    if table.is_none()
+    if schema.is_none()
+        && table.is_none()
         && let Some(alias_item) = aliases.find(column.name.as_ref())
     {
         return match alias_item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
             ExpandedSelectKind::Expr(e) => {
                 if let ExprKind::Column {
+                    schema: es,
                     table: et,
                     column: ec,
                 } = &e.kind
                 {
-                    match scope.resolve_column(et.as_ref(), ec, "order clause") {
+                    match scope.resolve_column(es.as_deref(), et.as_ref(), ec, "order clause") {
                         Ok((0, local_idx, _)) => Some(local_idx),
                         _ => None,
                     }
@@ -14868,7 +15371,7 @@ fn resolve_order_by_base_col(
             }
         };
     }
-    match scope.resolve_column(table.as_ref(), column, "order clause") {
+    match scope.resolve_column(schema.as_deref(), table.as_ref(), column, "order clause") {
         Ok((0, local_idx, _)) => Some(local_idx),
         _ => None,
     }
@@ -14905,6 +15408,15 @@ pub fn try_execute_select_wire_text(
             TableSource::Named {
                 schema: Some(s), ..
             } if s.name.eq_ignore_ascii_case("INFORMATION_SCHEMA") => return Ok(None),
+            TableSource::Named { schema: None, .. }
+                if ctx
+                    .config
+                    .database
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("INFORMATION_SCHEMA")) =>
+            {
+                return Ok(None);
+            }
             TableSource::Named { .. } => {}
         }
     }
@@ -18688,17 +19200,33 @@ fn where_fully_covered_by_single_col(
                 left,
                 right,
             } => {
-                let pair = if let ExprKind::Column { table, column } = &left.kind
+                let pair = if let ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                } = &left.kind
                     && !expr_has_any_column(right)
-                    && let Ok((0, local_idx, _)) =
-                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && let Ok((0, local_idx, _)) = scope.resolve_column(
+                        schema.as_deref(),
+                        table.as_ref(),
+                        column,
+                        "where clause",
+                    )
                     && local_idx == target_col
                 {
                     Some(right.as_ref())
-                } else if let ExprKind::Column { table, column } = &right.kind
+                } else if let ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                } = &right.kind
                     && !expr_has_any_column(left)
-                    && let Ok((0, local_idx, _)) =
-                        scope.resolve_column(table.as_ref(), column, "where clause")
+                    && let Ok((0, local_idx, _)) = scope.resolve_column(
+                        schema.as_deref(),
+                        table.as_ref(),
+                        column,
+                        "where clause",
+                    )
                     && local_idx == target_col
                 {
                     Some(left.as_ref())
@@ -18730,14 +19258,19 @@ fn where_fully_covered_by_single_col(
                 high,
                 negated: false,
             } => {
-                let ExprKind::Column { table, column } = &expr.kind else {
+                let ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                } = &expr.kind
+                else {
                     return Ok(false);
                 };
                 if expr_has_any_column(low) || expr_has_any_column(high) {
                     return Ok(false);
                 }
                 let Ok((0, local_idx, _)) =
-                    scope.resolve_column(table.as_ref(), column, "where clause")
+                    scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
                 else {
                     return Ok(false);
                 };
@@ -18794,23 +19327,30 @@ fn order_by_item_is_base_col(
     if item.direction != SortDirection::Asc {
         return false;
     }
-    let ExprKind::Column { table, column } = &item.expr.kind else {
+    let ExprKind::Column {
+        schema,
+        table,
+        column,
+    } = &item.expr.kind
+    else {
         return false;
     };
     // Guard against a SELECT output alias shadowing a base table column name!
-    if table.is_none()
+    if schema.is_none()
+        && table.is_none()
         && let Some(alias_item) = aliases.find(column.name.as_ref())
     {
         return match alias_item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => g_idx == expected_col,
             ExpandedSelectKind::Expr(e) => {
                 if let ExprKind::Column {
+                    schema: es,
                     table: et,
                     column: ec,
                 } = &e.kind
                 {
                     matches!(
-                        scope.resolve_column(et.as_ref(), ec, "order clause"),
+                        scope.resolve_column(es.as_deref(), et.as_ref(), ec, "order clause"),
                         Ok((0, local_idx, _)) if local_idx == expected_col
                     )
                 } else {
@@ -18820,7 +19360,7 @@ fn order_by_item_is_base_col(
         };
     }
     matches!(
-        scope.resolve_column(table.as_ref(), column, "order clause"),
+        scope.resolve_column(schema.as_deref(), table.as_ref(), column, "order clause"),
         Ok((0, local_idx, _)) if local_idx == expected_col
     )
 }
@@ -18983,9 +19523,13 @@ fn detect_anti_join_term(
             expr,
             negated: false,
         } = &term.kind
-            && let ExprKind::Column { table, column } = &expr.kind
+            && let ExprKind::Column {
+                schema,
+                table,
+                column,
+            } = &expr.kind
             && let Ok((t_idx, local_idx, _)) =
-                scope.resolve_column(table.as_ref(), column, "where clause")
+                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
             && t_idx == target_idx
             && inner_bt.schema.columns[local_idx].not_null
         {
@@ -19754,22 +20298,29 @@ fn resolve_col_or_alias_global(
     aliases: &AliasMap<'_>,
     context: &str,
 ) -> Option<usize> {
-    let ExprKind::Column { table, column } = &expr.kind else {
+    let ExprKind::Column {
+        schema,
+        table,
+        column,
+    } = &expr.kind
+    else {
         return None;
     };
-    if table.is_none()
+    if schema.is_none()
+        && table.is_none()
         && let Some(item) = aliases.find(column.name.as_ref())
     {
         return match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
             ExpandedSelectKind::Expr(e) => {
                 if let ExprKind::Column {
+                    schema: es,
                     table: et,
                     column: ec,
                 } = &e.kind
                 {
                     scope
-                        .resolve_column(et.as_ref(), ec, context)
+                        .resolve_column(es.as_deref(), et.as_ref(), ec, context)
                         .ok()
                         .map(|(_, _, g)| g)
                 } else {
@@ -19779,7 +20330,7 @@ fn resolve_col_or_alias_global(
         };
     }
     scope
-        .resolve_column(table.as_ref(), column, context)
+        .resolve_column(schema.as_deref(), table.as_ref(), column, context)
         .ok()
         .map(|(_, _, g)| g)
 }
@@ -19835,12 +20386,20 @@ fn try_execute_streaming_group_by(
                     distinct: false,
                     arg: Some(arg_expr),
                 } => {
-                    let ExprKind::Column { table, column } = &arg_expr.kind else {
+                    let ExprKind::Column {
+                        schema,
+                        table,
+                        column,
+                    } = &arg_expr.kind
+                    else {
                         return Ok(None);
                     };
-                    let Ok((_, _, arg_g)) =
-                        scope.resolve_column(table.as_ref(), column, "field list")
-                    else {
+                    let Ok((_, _, arg_g)) = scope.resolve_column(
+                        schema.as_deref(),
+                        table.as_ref(),
+                        column,
+                        "field list",
+                    ) else {
                         return Ok(None);
                     };
                     let spec = match func {

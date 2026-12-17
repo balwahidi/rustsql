@@ -29,6 +29,7 @@ pub enum ErrorCategory {
     UnknownColumn,
     UnknownTable,
     UnknownDatabase,
+    DuplicateDatabase,
     DuplicateTable,
     DuplicateColumn,
     TypeError,
@@ -398,6 +399,56 @@ impl SqlError {
             1049,
             "42000",
             format!("Unknown database '{db}'"),
+            span,
+        )
+    }
+
+    pub fn database_exists(db: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::DuplicateDatabase,
+            1007,
+            "HY000",
+            format!("Can't create database '{db}'; database exists"),
+            span,
+        )
+    }
+
+    pub fn cant_drop_database(db: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownDatabase,
+            1008,
+            "HY000",
+            format!("Can't drop database '{db}'; database doesn't exist"),
+            span,
+        )
+    }
+
+    pub fn no_database_selected(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownDatabase,
+            1046,
+            "3D000",
+            "No database selected",
+            span,
+        )
+    }
+
+    pub fn db_access_denied(user: &str, host: &str, db: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1044,
+            "42000",
+            format!("Access denied for user '{user}'@'{host}' to database '{db}'"),
+            span,
+        )
+    }
+
+    pub fn wrong_db_name(db: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1102,
+            "42000",
+            format!("Incorrect database name '{db}'"),
             span,
         )
     }
