@@ -1,0 +1,149 @@
+# Backup, Crash Recovery & Corruption Runbook
+
+This guide documents how RustSQL persists data on disk, how automatic WAL crash recovery operates after abrupt process termination, how to respond to fail-closed integrity errors without causing further damage, and how to rehearse physical backups (`backup`/`verify`/`restore`) and logical migrations (`dump`/`import`).
+
+---
+
+## 1. Data Directory Layout
+
+Every persistent RustSQL instance owns one directory (`--data-dir <PATH>`) protected by an exclusive OS lock:
+
+| File | Format Magic / Version | Role |
+|---|---|---|
+| `rustsql.db` | `RSQLDB01`, `FORMAT_VERSION = 1` | Fixed `8 KiB` (`8,192 B`) slotted-page B+ tree data file. Page `0` is the `Superblock` (`checkpoint_lsn`, `generation`, `total_pages`, catalog root, free-list head). Every page carries an IEEE CRC32 checksum. |
+| `rustsql.wal` | `RSQLWAL1`, `WAL_VERSION = 1` | Binary Redo WAL (`32 B` checksummed header with monotonic `wal_generation`, followed by generation-salted CRC32 frames: `FpiPage`, `Commit`, `Rollback`, `Checkpoint`, and Stage 9 `PageDelta` redo frames). |
+| `rustsql.auth` | `RSQLAUTH`, version `1` | Optional Stage 7 multi-account & privilege catalog (CRC32-checksummed, atomic temp+rename writes, stores SHA-256 stage-2 hashes only—never plaintext passwords). Included automatically in `rustsql backup` / `verify` / `restore` when present. |
+| `rustsql.lock` | OS file lock | Exclusively locked via `File::try_lock()` on open. A second process attempting to open the same directory fails immediately with `DirectoryLocked`. |
+
+**Never** point RustSQL at an existing MySQL `datadir`, and **never** allow two processes to copy or mutate `rustsql.db` / `rustsql.wal` concurrently without stopping writes or using `rustsql backup`.
+
+---
+
+## 2. Automatic WAL Crash Recovery
+
+When `rustsql` opens a `--data-dir` after an abrupt process crash (`SIGKILL` / `TerminateProcess`), recovery runs automatically on the raw `PageStore` **before** `Pager::open()` accepts any query:
+
+1. **Header Validation:** Verifies the 32-byte `RSQLWAL1` header, format version (`1`), page size (`8,192`), zero flags, `wal_generation >= 1`, and header CRC32.
+2. **Frame Scan & Tail-vs-Interior Classification:**
+   - Validates every frame's magic (`0x5741_4C46`), strict LSN monotonicity (`prev_lsn + 1`), generation-salted CRC32 (`wal_generation || frame`), and internal page CRC32 for `FpiPage` records.
+   - Only transactions terminated by a valid `Commit` frame enter the replay set; uncommitted frames are discarded.
+   - If scanning encounters a bad or short record at offset `pos`, RustSQL performs a **lookahead scan** through the remainder of `rustsql.wal` and cross-checks against Page 0's `Superblock.checkpoint_lsn`:
+     - **Clean tail truncation:** If the trailing bytes are an incomplete final write (short header/payload, trailing zeros, or torn final uncommitted frame) AND **zero** valid subsequent frames exist, recovery truncates cleanly at `last_valid_commit_end`.
+     - **Interior corruption:** If **any** valid frame exists after the damaged region, or if `max_valid_wal_lsn < Superblock.checkpoint_lsn` within the same `wal_generation`, recovery **fails closed** with `CorruptWal`.
+3. **Double-Crash-Safe Replay Order:**
+   1. Replays all committed redo frames to `rustsql.db` in LSN order (always overwriting any torn 4 KiB half-page in `rustsql.db` from the WAL Full-Page Image).
+   2. Aligns `rustsql.db` to `Superblock.total_pages * 8192` if a prior checkpoint file extension was interrupted.
+   3. Calls **`sync_all()` on `rustsql.db`** so replayed pages are durable before modifying the WAL.
+   4. **Only after `rustsql.db` is synced**, truncates any incomplete WAL tail and calls `wal.sync_data()`. A second crash mid-recovery is therefore idempotent.
+4. **Full Startup Checksum Audit:** Verifies Page 0 (`Superblock`) and every allocated page `1..total_pages` CRC32 before opening the server socket.
+
+### Recovery Guarantees & Caveats
+
+- **Verified invariants:** Zero lost acknowledged commits, zero partial/uncommitted transactions, idempotent repeat recovery (verified across a 10-point deterministic `FaultPageStore` crash matrix, a 5,000-op delta-WAL fuzz across 33 crashes, and live `TerminateProcess` drills taking `~11.6 ms` on NVMe).
+- **Hardware caveat:** Software `sync_data()` / `sync_all()` guarantees durability only when the OS and storage controller honor flush barriers (disable volatile drive write caching without battery/UPS backup for critical workloads; physical power-cut testing has not yet been run on this RC).
+
+---
+
+## 3. Fail-Closed Corruption & Fault Response
+
+RustSQL **intentionally refuses destructive automatic repair**. Silently discarding an interior corrupt WAL record or skipping a corrupt B+ tree leaf can silently drop acknowledged commits or desynchronize secondary indexes from primary rows.
+
+### Storage Error Reference
+
+| Error | SQL Errno | Meaning | Immediate Action |
+|---|---:|---|---|
+| `CorruptChecksum` | `1030` | Stored IEEE CRC32 does not match page bytes in `rustsql.db` (or WAL header). Indicates media bitflip, external overwrite, or torn page outside WAL coverage. | **Do not edit files in place.** Preserve the directory and restore from a verified backup. |
+| `CorruptPage` | `1030` | Structural violation (out-of-bounds slot offset, truncated inline record, record CRC mismatch, overflow chain cycle, unknown page type). | Preserve directory, inspect with `rustsql doctor` / `rustsql check`, and restore from verified backup. |
+| `CorruptWal` | `1030` | Interior WAL corruption, non-monotonic LSN, corrupt WAL header, or missing pre-checkpoint LSNs. | Preserve directory; restore from last verified backup. |
+| `TruncatedFile` | `1030` | `rustsql.db` byte length is not a multiple of `8,192` or is smaller than `Superblock.total_pages`. | Preserve directory; check disk/filesystem health and restore from backup. |
+| `WalHalted` | `1030` | `wal.sync_data()` returned an OS error, leaving durability of the in-flight commit batch **uncertain**. RustSQL immediately halts all further writes so unconfirmed commits are never published. | Stop the process, inspect OS/disk logs, preserve a copy of `--data-dir`, restart on the directory to run recovery, and **reconcile uncertain client transactions** before retrying writes. |
+| `DiskFull` | `1030` | `ENOSPC` during WAL append or checkpoint. If pre-sync WAL truncation succeeds, prior commits remain intact and only the failing batch aborts; if truncation fails, RustSQL escalates to `WalHalted`. | Free disk space immediately, verify with `rustsql check` / `rustsql status`, then resume. |
+| `DirectoryLocked` | `1030` | Another `rustsql` process holds `rustsql.lock`. | Confirm whether another instance is running; never delete `rustsql.lock` while another `rustsql` process is alive. |
+| `UnsupportedVersion` / `UnsupportedWalVersion` / `UnsupportedPageSize` | `1030` | On-disk format version or page size does not match this binary (`FORMAT_VERSION = 1`, `WAL_VERSION = 1`, `8,192 B`). | Stop and check binary version; do not downgrade a data directory without a backup. |
+
+### Incident Response Playbook
+
+1. **Freeze and preserve the original directory first:**
+   Stop the `rustsql` process and copy the entire `--data-dir` (including `rustsql.db` and `rustsql.wal`) to a read-only forensic path before running any recovery or restore command.
+2. **Diagnose without mutating:**
+   Run `rustsql doctor --data-dir <copy>` and `rustsql check --data-dir <copy>` to capture the exact page ID, checksum mismatch, or WAL diagnostic.
+3. **Reconcile `WalHalted` (if applicable):**
+   If the failure was `WalHalted` (uncertain sync rather than media corruption), restart against a verified copy (or the preserved directory after fixing storage) so WAL replay determines cleanly whether the final batch committed, then query the application ledger before replaying client retries.
+4. **Restore into a fresh empty directory:**
+   Follow Section 4 below—never restore directly on top of the damaged directory.
+
+---
+
+## 4. Backup, Verification & Restore Runbook (Stage 8 CLI)
+
+RustSQL provides offline / quiescent physical backup tooling. **Golden rule:** Always restore into a **fresh, empty directory**, verify integrity and application queries there, and keep the original directory untouched until verification succeeds.
+
+### Check Health & Telemetry
+
+```sh
+rustsql check  --data-dir ./mydb
+rustsql status --data-dir ./mydb
+rustsql doctor --data-dir ./mydb
+```
+
+- `check`: Audits Page 0 `Superblock`, every allocated page CRC32, B+ tree structural invariants, overflow chains, secondary-index consistency, and foreign-key integrity.
+- `status`: Prints compact database state (pages, tables, checkpoint LSN, WAL size, format version).
+- `doctor`: Runs read-only environment, lock, permissions, disk-space, and format diagnostics.
+
+### Take and Verify a Physical Backup
+
+1. Quiesce or stop writes to `./mydb` (offline snapshot required in `0.1`).
+2. Create the backup snapshot into a new target path:
+   ```sh
+   rustsql backup --data-dir ./mydb --output ./backups/mydb-20261217
+   ```
+3. Immediately verify the backup checksums and structural integrity:
+   ```sh
+   rustsql verify --backup-dir ./backups/mydb-20261217
+   ```
+   A backup that has not passed `rustsql verify` is not a valid recovery point.
+
+### Restore to a Fresh Directory
+
+```sh
+rustsql restore --backup-dir ./backups/mydb-20261217 --target-dir ./mydb-restored
+rustsql check   --data-dir ./mydb-restored
+```
+
+Verify row counts and key application invariants against `./mydb-restored` before pointing `rustsql serve --data-dir ./mydb-restored` at it and archiving the previous directory.
+
+---
+
+## 5. Logical Export / Import & Migration Safety (`dump` / `import`)
+
+Logical SQL export/import is the **only supported path** for migrating data from MySQL 8.4 or rebuilding a database across format boundaries:
+
+```sh
+# Export deterministic schema + rows from an existing RustSQL directory
+rustsql dump --data-dir ./mydb --output ./mydb-export.sql
+
+# Dry-run unsupported-clause precheck before importing
+rustsql import --data-dir ./mydb-rebuilt --input ./mydb-export.sql --check-only
+
+# Import into a fresh empty directory
+rustsql import --data-dir ./mydb-rebuilt --input ./mydb-export.sql
+
+# Verify physical and relational integrity on the rebuilt directory
+rustsql check --data-dir ./mydb-rebuilt
+```
+
+- **Fail-before-import validation:** `rustsql import` inspects and reports unsupported SQL clauses (such as triggers, views, `AUTO_INCREMENT`, or unsupported column types from upstream `mysqldump` files) **before** mutating the target directory so partial or silently altered schemas cannot slip through.
+- **Equivalence verification:** After rebuilding via `restore` or `import`, compare canonical `ORDER BY` query digests and run `rustsql check` on both source and destination directories before cutting over.
+
+---
+
+## 6. Upgrade & Rollback Rehearsal Checklist
+
+Before upgrading `rustsql` to a newer release:
+
+1. Stop the running server cleanly (triggers final checkpoint and recycles `rustsql.wal`).
+2. Run `rustsql check --data-dir ./mydb`.
+3. Take and verify a backup: `rustsql backup` -> `rustsql verify`.
+4. Optionally capture a logical dump: `rustsql dump --data-dir ./mydb > ./pre-upgrade.sql`.
+5. Start the new binary against a **restored copy** first, run `rustsql check` and application tests, then cut over.
+6. **Rollback:** Stop the upgraded binary, switch back to the previous binary version, and point it at a clean `rustsql restore` of the pre-upgrade backup.
