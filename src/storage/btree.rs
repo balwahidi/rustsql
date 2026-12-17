@@ -1029,66 +1029,157 @@ impl BTree {
         let mut overflow_state: Option<(Vec<u8>, u32, u32)> = None;
 
         if let Some(hint_pid) = *leaf_hint {
-            let page = pager.read_page(hint_pid)?;
-            let header = PageHeader::decode(page, hint_pid)?;
-            if header.page_type != PageType::BTreeLeaf {
-                return Err(StorageError::CorruptPage {
-                    page_id: hint_pid,
-                    reason: format!(
-                        "expected BTreeLeaf for hinted page, got {:?}",
-                        header.page_type
-                    ),
-                });
-            }
-            let (cc, fe) = unpack_aux0(header.aux0);
-            let (count, free_end) = validate_slotted_layout(hint_pid, cc, fe)?;
-            if count > 0 {
-                let (f_off, f_len) = read_slot(page, hint_pid, count, free_end, 0)?;
-                let first_cell = parse_leaf_cell(&page[f_off..f_off + f_len], hint_pid)?;
-                match key.cmp(first_cell.key) {
-                    Ordering::Less => {}
-                    Ordering::Equal => match first_cell.overflow {
-                        None => return Ok(Some(f(first_cell.inline_val)?)),
-                        Some((total_len, head)) => {
-                            overflow_state =
-                                Some((first_cell.inline_val.to_vec(), total_len, head));
-                        }
-                    },
-                    Ordering::Greater if count > 1 => {
-                        let (l_off, l_len) = read_slot(page, hint_pid, count, free_end, count - 1)?;
-                        let last_cell = parse_leaf_cell(&page[l_off..l_off + l_len], hint_pid)?;
-                        match key.cmp(last_cell.key) {
-                            Ordering::Greater => {}
-                            Ordering::Equal => match last_cell.overflow {
-                                None => return Ok(Some(f(last_cell.inline_val)?)),
-                                Some((total_len, head)) => {
-                                    overflow_state =
-                                        Some((last_cell.inline_val.to_vec(), total_len, head));
+            let mut next_leaf_candidate: u32 = INVALID_PAGE_ID;
+            {
+                let page = pager.read_page(hint_pid)?;
+                let header = PageHeader::decode(page, hint_pid)?;
+                if header.page_type != PageType::BTreeLeaf {
+                    return Err(StorageError::CorruptPage {
+                        page_id: hint_pid,
+                        reason: format!(
+                            "expected BTreeLeaf for hinted page, got {:?}",
+                            header.page_type
+                        ),
+                    });
+                }
+                let (cc, fe) = unpack_aux0(header.aux0);
+                let (count, free_end) = validate_slotted_layout(hint_pid, cc, fe)?;
+                if count > 0 {
+                    let (f_off, f_len) = read_slot(page, hint_pid, count, free_end, 0)?;
+                    let first_cell = parse_leaf_cell(&page[f_off..f_off + f_len], hint_pid)?;
+                    match key.cmp(first_cell.key) {
+                        Ordering::Less => {}
+                        Ordering::Equal => match first_cell.overflow {
+                            None => return Ok(Some(f(first_cell.inline_val)?)),
+                            Some((total_len, head)) => {
+                                overflow_state =
+                                    Some((first_cell.inline_val.to_vec(), total_len, head));
+                            }
+                        },
+                        Ordering::Greater if count > 1 => {
+                            let (l_off, l_len) =
+                                read_slot(page, hint_pid, count, free_end, count - 1)?;
+                            let last_cell = parse_leaf_cell(&page[l_off..l_off + l_len], hint_pid)?;
+                            match key.cmp(last_cell.key) {
+                                Ordering::Greater => {
+                                    next_leaf_candidate = header.aux2;
                                 }
-                            },
-                            Ordering::Less => {
-                                match find_cell_in_leaf_range(
-                                    page,
-                                    hint_pid,
-                                    count,
-                                    free_end,
-                                    1..(count - 1),
-                                    key,
-                                )? {
-                                    LeafCellMatch::Inline(val) => return Ok(Some(f(val)?)),
-                                    LeafCellMatch::Overflow {
-                                        inline_prefix,
-                                        total_len,
-                                        head,
-                                    } => {
-                                        overflow_state = Some((inline_prefix, total_len, head));
+                                Ordering::Equal => match last_cell.overflow {
+                                    None => return Ok(Some(f(last_cell.inline_val)?)),
+                                    Some((total_len, head)) => {
+                                        overflow_state =
+                                            Some((last_cell.inline_val.to_vec(), total_len, head));
                                     }
-                                    LeafCellMatch::NotFound => return Ok(None),
+                                },
+                                Ordering::Less => {
+                                    match find_cell_in_leaf_range(
+                                        page,
+                                        hint_pid,
+                                        count,
+                                        free_end,
+                                        1..(count - 1),
+                                        key,
+                                    )? {
+                                        LeafCellMatch::Inline(val) => return Ok(Some(f(val)?)),
+                                        LeafCellMatch::Overflow {
+                                            inline_prefix,
+                                            total_len,
+                                            head,
+                                        } => {
+                                            overflow_state = Some((inline_prefix, total_len, head));
+                                        }
+                                        LeafCellMatch::NotFound => return Ok(None),
+                                    }
                                 }
                             }
                         }
+                        Ordering::Greater => {
+                            next_leaf_candidate = header.aux2;
+                        }
                     }
-                    Ordering::Greater => {}
+                }
+            }
+
+            // Sorted-batch sequential leaf hop: if `key > hint_leaf.last_key`, peek `next_leaf`
+            // directly without re-descending from the root.
+            if overflow_state.is_none() && next_leaf_candidate != INVALID_PAGE_ID {
+                let page = pager.read_page(next_leaf_candidate)?;
+                let header = PageHeader::decode(page, next_leaf_candidate)?;
+                if header.page_type != PageType::BTreeLeaf {
+                    return Err(StorageError::CorruptPage {
+                        page_id: next_leaf_candidate,
+                        reason: format!(
+                            "expected BTreeLeaf for next_leaf page, got {:?}",
+                            header.page_type
+                        ),
+                    });
+                }
+                let (cc, fe) = unpack_aux0(header.aux0);
+                let (count, free_end) = validate_slotted_layout(next_leaf_candidate, cc, fe)?;
+                if count > 0 {
+                    let (f_off, f_len) = read_slot(page, next_leaf_candidate, count, free_end, 0)?;
+                    let first_cell =
+                        parse_leaf_cell(&page[f_off..f_off + f_len], next_leaf_candidate)?;
+                    match key.cmp(first_cell.key) {
+                        Ordering::Less => {
+                            // Strictly between adjacent leaves `hint_pid` and `next_leaf_candidate`.
+                            return Ok(None);
+                        }
+                        Ordering::Equal => {
+                            *leaf_hint = Some(next_leaf_candidate);
+                            match first_cell.overflow {
+                                None => return Ok(Some(f(first_cell.inline_val)?)),
+                                Some((total_len, head)) => {
+                                    overflow_state =
+                                        Some((first_cell.inline_val.to_vec(), total_len, head));
+                                }
+                            }
+                        }
+                        Ordering::Greater if count > 1 => {
+                            let (l_off, l_len) =
+                                read_slot(page, next_leaf_candidate, count, free_end, count - 1)?;
+                            let last_cell =
+                                parse_leaf_cell(&page[l_off..l_off + l_len], next_leaf_candidate)?;
+                            match key.cmp(last_cell.key) {
+                                Ordering::Greater => {}
+                                Ordering::Equal => {
+                                    *leaf_hint = Some(next_leaf_candidate);
+                                    match last_cell.overflow {
+                                        None => return Ok(Some(f(last_cell.inline_val)?)),
+                                        Some((total_len, head)) => {
+                                            overflow_state = Some((
+                                                last_cell.inline_val.to_vec(),
+                                                total_len,
+                                                head,
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ordering::Less => {
+                                    *leaf_hint = Some(next_leaf_candidate);
+                                    match find_cell_in_leaf_range(
+                                        page,
+                                        next_leaf_candidate,
+                                        count,
+                                        free_end,
+                                        1..(count - 1),
+                                        key,
+                                    )? {
+                                        LeafCellMatch::Inline(val) => return Ok(Some(f(val)?)),
+                                        LeafCellMatch::Overflow {
+                                            inline_prefix,
+                                            total_len,
+                                            head,
+                                        } => {
+                                            overflow_state = Some((inline_prefix, total_len, head));
+                                        }
+                                        LeafCellMatch::NotFound => return Ok(None),
+                                    }
+                                }
+                            }
+                        }
+                        Ordering::Greater => {}
+                    }
                 }
             }
         }

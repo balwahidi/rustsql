@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::catalog::ColumnDef;
 use crate::error::{ErrorCategory, SqlError};
-use crate::types::{ColumnType, Value};
+use crate::types::{ColumnType, DecimalVal, MAX_DECIMAL_SCALE, Value};
 
 /// Fixed 8 KiB on-disk page size selected in Gate B (E04/E05).
 pub const PAGE_SIZE: usize = 8192;
@@ -45,6 +45,10 @@ const VALUE_TAG_INT: u8 = 1;
 const VALUE_TAG_BIGINT: u8 = 2;
 const VALUE_TAG_TEXT: u8 = 3;
 const VALUE_TAG_FLOAT: u8 = 4;
+const VALUE_TAG_TINYINT: u8 = 5;
+const VALUE_TAG_DECIMAL: u8 = 6;
+const VALUE_TAG_DATE: u8 = 7;
+const VALUE_TAG_DATETIME: u8 = 8;
 
 /// Bit layout for E05 generation-tagged 64-bit RowIDs: `(gen: u24 << 40) | slot: u40`.
 pub const ROWID_SLOT_BITS: u32 = 40;
@@ -564,6 +568,22 @@ impl Superblock {
     }
 }
 
+/// Encodes a signed `i8` into 1 byte whose lexicographic order equals signed ascending order.
+pub const fn encode_i8_key(v: i8) -> [u8; 1] {
+    [(v as u8) ^ 0x80]
+}
+
+/// Decodes a 1-byte sign-flipped `i8` key.
+pub fn decode_i8_key(bytes: &[u8]) -> Result<i8, StorageError> {
+    if bytes.len() != 1 {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("invalid i8 key length {} (expected 1)", bytes.len()),
+        });
+    }
+    Ok((bytes[0] ^ 0x80) as i8)
+}
+
 /// Encodes a signed `i32` into 4 bytes whose lexicographic order equals signed ascending order.
 pub const fn encode_i32_key(v: i32) -> [u8; 4] {
     ((v as u32) ^ 0x8000_0000).to_be_bytes()
@@ -598,6 +618,24 @@ pub fn decode_i64_key(bytes: &[u8]) -> Result<i64, StorageError> {
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
     Ok((raw ^ 0x8000_0000_0000_0000) as i64)
+}
+
+/// Encodes a signed `i128` into 16 bytes whose lexicographic order equals signed ascending order.
+pub const fn encode_i128_key(v: i128) -> [u8; 16] {
+    ((v as u128) ^ (1u128 << 127)).to_be_bytes()
+}
+
+/// Decodes a 16-byte sign-flipped big-endian `i128` key.
+pub fn decode_i128_key(bytes: &[u8]) -> Result<i128, StorageError> {
+    if bytes.len() != 16 {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("invalid i128 key length {} (expected 16)", bytes.len()),
+        });
+    }
+    let arr: [u8; 16] = bytes.try_into().expect("16 bytes");
+    let raw = u128::from_be_bytes(arr);
+    Ok((raw ^ (1u128 << 127)) as i128)
 }
 
 /// Encodes an unsigned 64-bit RowID in big-endian byte order for heap/RowID tables.
@@ -703,32 +741,64 @@ pub fn encode_index_col(
     col_type: ColumnType,
     val: &Value,
 ) -> Result<(), StorageError> {
-    match val {
-        Value::Null => {
-            out.push(INDEX_NULL_PREFIX);
+    if matches!(val, Value::Null) {
+        out.push(INDEX_NULL_PREFIX);
+        return Ok(());
+    }
+    match (col_type, val) {
+        (ColumnType::TinyInt, Value::TinyInt(v)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_i8_key(*v));
             Ok(())
         }
-        Value::Int(v) if col_type == ColumnType::Int => {
+        (ColumnType::Int, Value::Int(v)) => {
             out.push(INDEX_NON_NULL_PREFIX);
             out.extend_from_slice(&encode_i32_key(*v));
             Ok(())
         }
-        Value::BigInt(v) if col_type == ColumnType::BigInt => {
+        (ColumnType::BigInt, Value::BigInt(v)) => {
             out.push(INDEX_NON_NULL_PREFIX);
             out.extend_from_slice(&encode_i64_key(*v));
             Ok(())
         }
-        Value::Float(v) if col_type == ColumnType::Double => {
+        (ColumnType::Double, Value::Float(v)) => {
             out.push(INDEX_NON_NULL_PREFIX);
             out.extend_from_slice(&encode_f64_key(*v));
             Ok(())
         }
-        Value::Text(s) if matches!(col_type, ColumnType::Varchar(_)) => {
+        (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => {
+            let unscaled = if d.scale() == scale {
+                d.unscaled()
+            } else {
+                d.rescale(precision, scale)
+                    .map_err(|reason| StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: format!(
+                            "DECIMAL index value {d} cannot be rescaled to DECIMAL({precision},{scale}): {reason}"
+                        ),
+                    })?
+                    .unscaled()
+            };
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_i128_key(unscaled));
+            Ok(())
+        }
+        (ColumnType::Date, Value::Date(days)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_i32_key(*days));
+            Ok(())
+        }
+        (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(us)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_i64_key(*us));
+            Ok(())
+        }
+        (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
             out.push(INDEX_NON_NULL_PREFIX);
             encode_escaped_str(out, s);
             Ok(())
         }
-        other => Err(StorageError::CorruptPage {
+        (_, other) => Err(StorageError::CorruptPage {
             page_id: 0,
             reason: format!(
                 "index column value {other:?} does not match expected type {col_type:?}"
@@ -751,6 +821,16 @@ pub fn decode_index_col(
     match tag {
         INDEX_NULL_PREFIX => Ok(Value::Null),
         INDEX_NON_NULL_PREFIX => match col_type {
+            ColumnType::TinyInt => {
+                let end = pos.checked_add(1).ok_or_else(|| {
+                    corrupt("offset overflow decoding TINYINT index col".to_owned())
+                })?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated TINYINT in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::TinyInt(decode_i8_key(slice)?))
+            }
             ColumnType::Int => {
                 let end = pos
                     .checked_add(4)
@@ -781,7 +861,42 @@ pub fn decode_index_col(
                 *pos = end;
                 Ok(Value::float(decode_f64_key(slice)?))
             }
-            ColumnType::Varchar(_) => Ok(Value::Text(decode_escaped_str(bytes, pos)?)),
+            ColumnType::Decimal { scale, .. } => {
+                let end = pos.checked_add(16).ok_or_else(|| {
+                    corrupt("offset overflow decoding DECIMAL index col".to_owned())
+                })?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated DECIMAL in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::Decimal(DecimalVal::new(
+                    decode_i128_key(slice)?,
+                    scale,
+                )))
+            }
+            ColumnType::Date => {
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow decoding DATE index col".to_owned()))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated DATE in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::Date(decode_i32_key(slice)?))
+            }
+            ColumnType::DateTime | ColumnType::Timestamp => {
+                let end = pos.checked_add(8).ok_or_else(|| {
+                    corrupt("offset overflow decoding DATETIME index col".to_owned())
+                })?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated DATETIME in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::DateTime(decode_i64_key(slice)?))
+            }
+            ColumnType::Varchar(_) | ColumnType::Text => {
+                Ok(Value::Text(decode_escaped_str(bytes, pos)?))
+            }
         },
         other => Err(corrupt(format!(
             "invalid null-prefix tag 0x{other:02x} in index key"
@@ -799,13 +914,22 @@ pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u
     match tag {
         INDEX_NULL_PREFIX => Ok(&bytes[..1]),
         INDEX_NON_NULL_PREFIX => match col_type {
-            ColumnType::Int => bytes
+            ColumnType::TinyInt => bytes
+                .get(..2)
+                .ok_or_else(|| corrupt("truncated TINYINT leading index column".to_owned())),
+            ColumnType::Int | ColumnType::Date => bytes
                 .get(..5)
-                .ok_or_else(|| corrupt("truncated INT leading index column".to_owned())),
-            ColumnType::BigInt | ColumnType::Double => bytes
+                .ok_or_else(|| corrupt("truncated 4B leading index column".to_owned())),
+            ColumnType::BigInt
+            | ColumnType::Double
+            | ColumnType::DateTime
+            | ColumnType::Timestamp => bytes
                 .get(..9)
                 .ok_or_else(|| corrupt("truncated 8B leading index column".to_owned())),
-            ColumnType::Varchar(_) => {
+            ColumnType::Decimal { .. } => bytes
+                .get(..17)
+                .ok_or_else(|| corrupt("truncated DECIMAL leading index column".to_owned())),
+            ColumnType::Varchar(_) | ColumnType::Text => {
                 let mut pos = 1usize;
                 while pos < bytes.len() {
                     if bytes[pos] == 0x00 {
@@ -841,6 +965,10 @@ pub fn encode_pk_locator(
     pk_val: &Value,
 ) -> Result<(), StorageError> {
     match (pk_type, pk_val) {
+        (ColumnType::TinyInt, Value::TinyInt(v)) => {
+            out.extend_from_slice(&encode_i8_key(*v));
+            Ok(())
+        }
         (ColumnType::Int, Value::Int(v)) => {
             out.extend_from_slice(&encode_i32_key(*v));
             Ok(())
@@ -853,7 +981,31 @@ pub fn encode_pk_locator(
             out.extend_from_slice(&encode_f64_key(*v));
             Ok(())
         }
-        (ColumnType::Varchar(_), Value::Text(s)) => {
+        (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => {
+            let unscaled = if d.scale() == scale {
+                d.unscaled()
+            } else {
+                d.rescale(precision, scale)
+                    .map_err(|reason| StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: format!(
+                            "DECIMAL PK locator {d} cannot be rescaled to DECIMAL({precision},{scale}): {reason}"
+                        ),
+                    })?
+                    .unscaled()
+            };
+            out.extend_from_slice(&encode_i128_key(unscaled));
+            Ok(())
+        }
+        (ColumnType::Date, Value::Date(days)) => {
+            out.extend_from_slice(&encode_i32_key(*days));
+            Ok(())
+        }
+        (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(us)) => {
+            out.extend_from_slice(&encode_i64_key(*us));
+            Ok(())
+        }
+        (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
             encode_escaped_str(out, s);
             Ok(())
         }
@@ -872,6 +1024,16 @@ pub fn decode_pk_locator(
 ) -> Result<(Value, Vec<u8>), StorageError> {
     let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
     match pk_type {
+        ColumnType::TinyInt => {
+            let end = pos
+                .checked_add(1)
+                .ok_or_else(|| corrupt("offset overflow decoding TINYINT PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated TINYINT PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::TinyInt(decode_i8_key(slice)?), slice.to_vec()))
+        }
         ColumnType::Int => {
             let end = pos
                 .checked_add(4)
@@ -902,7 +1064,40 @@ pub fn decode_pk_locator(
             *pos = end;
             Ok((Value::float(decode_f64_key(slice)?), slice.to_vec()))
         }
-        ColumnType::Varchar(_) => {
+        ColumnType::Decimal { scale, .. } => {
+            let end = pos
+                .checked_add(16)
+                .ok_or_else(|| corrupt("offset overflow decoding DECIMAL PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated DECIMAL PK locator".to_owned()))?;
+            *pos = end;
+            Ok((
+                Value::Decimal(DecimalVal::new(decode_i128_key(slice)?, scale)),
+                slice.to_vec(),
+            ))
+        }
+        ColumnType::Date => {
+            let end = pos
+                .checked_add(4)
+                .ok_or_else(|| corrupt("offset overflow decoding DATE PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated DATE PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::Date(decode_i32_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::DateTime | ColumnType::Timestamp => {
+            let end = pos.checked_add(8).ok_or_else(|| {
+                corrupt("offset overflow decoding DATETIME PK locator".to_owned())
+            })?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated DATETIME PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::DateTime(decode_i64_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::Varchar(_) | ColumnType::Text => {
             let s = decode_escaped_str(bytes, pos)?;
             let raw = s.as_bytes().to_vec();
             Ok((Value::Text(s), raw))
@@ -1012,8 +1207,10 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
     for v in values {
         approx += match v {
             Value::Null => 1,
-            Value::Int(_) => 5,
-            Value::BigInt(_) | Value::Float(_) => 9,
+            Value::TinyInt(_) => 2,
+            Value::Int(_) | Value::Date(_) => 5,
+            Value::BigInt(_) | Value::Float(_) | Value::DateTime(_) => 9,
+            Value::Decimal(_) => 18,
             Value::Text(s) => 5 + s.len(),
         };
     }
@@ -1025,6 +1222,10 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
     for val in values {
         match val {
             Value::Null => out.push(VALUE_TAG_NULL),
+            Value::TinyInt(v) => {
+                out.push(VALUE_TAG_TINYINT);
+                out.push(*v as u8);
+            }
             Value::Int(v) => {
                 out.push(VALUE_TAG_INT);
                 out.extend_from_slice(&v.to_le_bytes());
@@ -1036,6 +1237,19 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
             Value::Float(v) => {
                 out.push(VALUE_TAG_FLOAT);
                 out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            Value::Decimal(d) => {
+                out.push(VALUE_TAG_DECIMAL);
+                out.push(d.scale());
+                out.extend_from_slice(&d.unscaled().to_le_bytes());
+            }
+            Value::Date(days) => {
+                out.push(VALUE_TAG_DATE);
+                out.extend_from_slice(&days.to_le_bytes());
+            }
+            Value::DateTime(us) => {
+                out.push(VALUE_TAG_DATETIME);
+                out.extend_from_slice(&us.to_le_bytes());
             }
             Value::Text(s) => {
                 out.push(VALUE_TAG_TEXT);
@@ -1125,9 +1339,9 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                 ]))
             }
             VALUE_TAG_TEXT => {
-                if !matches!(col.col_type, ColumnType::Varchar(_)) {
+                if !matches!(col.col_type, ColumnType::Varchar(_) | ColumnType::Text) {
                     return Err(corrupt(format!(
-                        "TEXT value decoded for non-VARCHAR column '{}'",
+                        "TEXT value decoded for non-VARCHAR/TEXT column '{}'",
                         col.name
                     )));
                 }
@@ -1173,6 +1387,76 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                     slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
                 ]);
                 Value::float(f64::from_bits(bits))
+            }
+            VALUE_TAG_TINYINT => {
+                if col.col_type != ColumnType::TinyInt {
+                    return Err(corrupt(format!(
+                        "TINYINT value decoded for non-TINYINT column '{}'",
+                        col.name
+                    )));
+                }
+                let b = *bytes
+                    .get(pos)
+                    .ok_or_else(|| corrupt(format!("truncated TINYINT value at column {idx}")))?;
+                pos += 1;
+                Value::TinyInt(b as i8)
+            }
+            VALUE_TAG_DECIMAL => {
+                if !matches!(col.col_type, ColumnType::Decimal { .. }) {
+                    return Err(corrupt(format!(
+                        "DECIMAL value decoded for non-DECIMAL column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(17)
+                    .ok_or_else(|| corrupt("offset overflow reading DECIMAL".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated DECIMAL value at column {idx}")))?;
+                pos = end;
+                let scale = slice[0];
+                if scale > MAX_DECIMAL_SCALE {
+                    return Err(corrupt(format!(
+                        "invalid DECIMAL scale {scale} at column {idx}"
+                    )));
+                }
+                let unscaled = i128::from_le_bytes(slice[1..17].try_into().expect("16 bytes"));
+                Value::Decimal(DecimalVal::new(unscaled, scale))
+            }
+            VALUE_TAG_DATE => {
+                if col.col_type != ColumnType::Date {
+                    return Err(corrupt(format!(
+                        "DATE value decoded for non-DATE column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading DATE".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated DATE value at column {idx}")))?;
+                pos = end;
+                Value::Date(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+            }
+            VALUE_TAG_DATETIME => {
+                if !matches!(col.col_type, ColumnType::DateTime | ColumnType::Timestamp) {
+                    return Err(corrupt(format!(
+                        "DATETIME value decoded for non-DATETIME/TIMESTAMP column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading DATETIME".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated DATETIME value at column {idx}")))?;
+                pos = end;
+                Value::DateTime(i64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]))
             }
             other => {
                 return Err(corrupt(format!(
@@ -1253,15 +1537,25 @@ pub fn decode_row_projected(
             }
             match tag {
                 VALUE_TAG_NULL => {}
-                VALUE_TAG_INT => {
+                VALUE_TAG_TINYINT => {
+                    scan_pos = scan_pos
+                        .checked_add(1)
+                        .ok_or_else(|| corrupt("offset overflow skipping TINYINT".to_owned()))?;
+                }
+                VALUE_TAG_INT | VALUE_TAG_DATE => {
                     scan_pos = scan_pos
                         .checked_add(4)
-                        .ok_or_else(|| corrupt("offset overflow skipping INT".to_owned()))?;
+                        .ok_or_else(|| corrupt("offset overflow skipping 4B scalar".to_owned()))?;
                 }
-                VALUE_TAG_BIGINT | VALUE_TAG_FLOAT => {
+                VALUE_TAG_BIGINT | VALUE_TAG_FLOAT | VALUE_TAG_DATETIME => {
                     scan_pos = scan_pos
                         .checked_add(8)
                         .ok_or_else(|| corrupt("offset overflow skipping 8B scalar".to_owned()))?;
+                }
+                VALUE_TAG_DECIMAL => {
+                    scan_pos = scan_pos
+                        .checked_add(17)
+                        .ok_or_else(|| corrupt("offset overflow skipping DECIMAL".to_owned()))?;
                 }
                 VALUE_TAG_TEXT => {
                     let len_end = scan_pos
@@ -1358,9 +1652,9 @@ pub fn decode_row_projected(
                 }
             }
             VALUE_TAG_TEXT => {
-                if !matches!(col.col_type, ColumnType::Varchar(_)) {
+                if !matches!(col.col_type, ColumnType::Varchar(_) | ColumnType::Text) {
                     return Err(corrupt(format!(
-                        "TEXT value decoded for non-VARCHAR column '{}'",
+                        "TEXT value decoded for non-VARCHAR/TEXT column '{}'",
                         col.name
                     )));
                 }
@@ -1416,6 +1710,93 @@ pub fn decode_row_projected(
                     Value::Null
                 }
             }
+            VALUE_TAG_TINYINT => {
+                if col.col_type != ColumnType::TinyInt {
+                    return Err(corrupt(format!(
+                        "TINYINT value decoded for non-TINYINT column '{}'",
+                        col.name
+                    )));
+                }
+                let b = *bytes
+                    .get(pos)
+                    .ok_or_else(|| corrupt(format!("truncated TINYINT value at column {idx}")))?;
+                pos += 1;
+                if want {
+                    Value::TinyInt(b as i8)
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_DECIMAL => {
+                if !matches!(col.col_type, ColumnType::Decimal { .. }) {
+                    return Err(corrupt(format!(
+                        "DECIMAL value decoded for non-DECIMAL column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(17)
+                    .ok_or_else(|| corrupt("offset overflow reading DECIMAL".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated DECIMAL value at column {idx}")))?;
+                pos = end;
+                let scale = slice[0];
+                if scale > MAX_DECIMAL_SCALE {
+                    return Err(corrupt(format!(
+                        "invalid DECIMAL scale {scale} at column {idx}"
+                    )));
+                }
+                if want {
+                    let unscaled = i128::from_le_bytes(slice[1..17].try_into().expect("16 bytes"));
+                    Value::Decimal(DecimalVal::new(unscaled, scale))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_DATE => {
+                if col.col_type != ColumnType::Date {
+                    return Err(corrupt(format!(
+                        "DATE value decoded for non-DATE column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading DATE".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated DATE value at column {idx}")))?;
+                pos = end;
+                if want {
+                    Value::Date(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_DATETIME => {
+                if !matches!(col.col_type, ColumnType::DateTime | ColumnType::Timestamp) {
+                    return Err(corrupt(format!(
+                        "DATETIME value decoded for non-DATETIME/TIMESTAMP column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading DATETIME".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated DATETIME value at column {idx}")))?;
+                pos = end;
+                if want {
+                    Value::DateTime(i64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]))
+                } else {
+                    Value::Null
+                }
+            }
             other => {
                 return Err(corrupt(format!(
                     "unknown value tag 0x{other:02x} at column {idx}"
@@ -1432,6 +1813,405 @@ pub fn decode_row_projected(
         )));
     }
     Ok(Some(values))
+}
+
+/// Parsed raw column span `(value_tag, payload_start, payload_end)` inside an encoded row slice.
+pub type RawColSpan = (u8, usize, usize);
+
+/// Scans an encoded row prefix `0..limit_cols` into a caller-owned stack slice of `RawColSpan`s
+/// with zero heap allocations while validating format version, column count, column types, and bounds.
+/// When `limit_cols == columns.len()`, also validates exact trailing byte consumption.
+pub fn scan_raw_row_spans(
+    bytes: &[u8],
+    columns: &[ColumnDef],
+    limit_cols: usize,
+    out_spans: &mut [RawColSpan],
+) -> Result<(), StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    if bytes.len() < 3 {
+        return Err(corrupt(format!(
+            "encoded row truncated ({} bytes, need at least 3)",
+            bytes.len()
+        )));
+    }
+    if bytes[0] != ROW_FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "unsupported row encoding version {}",
+            bytes[0]
+        )));
+    }
+    let count = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
+    if count != columns.len() || count > out_spans.len() {
+        return Err(corrupt(format!(
+            "row column count {count} does not match schema column count {}",
+            columns.len()
+        )));
+    }
+    let scan_end = limit_cols.min(columns.len());
+    let mut pos = 3usize;
+    for (idx, col) in columns.iter().enumerate().take(scan_end) {
+        let tag = *bytes
+            .get(pos)
+            .ok_or_else(|| corrupt(format!("unexpected EOF reading tag for column {idx}")))?;
+        pos += 1;
+        let (start, end) = match tag {
+            VALUE_TAG_NULL => {
+                if col.not_null {
+                    return Err(corrupt(format!(
+                        "NULL value decoded for NOT NULL column '{}'",
+                        col.name
+                    )));
+                }
+                (pos, pos)
+            }
+            VALUE_TAG_TINYINT => {
+                if col.col_type != ColumnType::TinyInt {
+                    return Err(corrupt(format!(
+                        "TINYINT value decoded for non-TINYINT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 1;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated TINYINT at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_INT => {
+                if col.col_type != ColumnType::Int {
+                    return Err(corrupt(format!(
+                        "INT value decoded for non-INT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 4;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated INT at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_DATE => {
+                if col.col_type != ColumnType::Date {
+                    return Err(corrupt(format!(
+                        "DATE value decoded for non-DATE column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 4;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated DATE at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_BIGINT => {
+                if col.col_type != ColumnType::BigInt {
+                    return Err(corrupt(format!(
+                        "BIGINT value decoded for non-BIGINT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 8;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated BIGINT at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_FLOAT => {
+                if col.col_type != ColumnType::Double {
+                    return Err(corrupt(format!(
+                        "FLOAT value decoded for non-DOUBLE column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 8;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated FLOAT at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_DATETIME => {
+                if !matches!(col.col_type, ColumnType::DateTime | ColumnType::Timestamp) {
+                    return Err(corrupt(format!(
+                        "DATETIME value decoded for non-DATETIME/TIMESTAMP column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 8;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated DATETIME at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_DECIMAL => {
+                if !matches!(col.col_type, ColumnType::Decimal { .. }) {
+                    return Err(corrupt(format!(
+                        "DECIMAL value decoded for non-DECIMAL column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 17;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated DECIMAL at column {idx}")));
+                }
+                if bytes[pos] > MAX_DECIMAL_SCALE {
+                    return Err(corrupt(format!(
+                        "invalid DECIMAL scale {} at column {idx}",
+                        bytes[pos]
+                    )));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_TEXT => {
+                if !matches!(col.col_type, ColumnType::Varchar(_) | ColumnType::Text) {
+                    return Err(corrupt(format!(
+                        "TEXT value decoded for non-VARCHAR/TEXT column '{}'",
+                        col.name
+                    )));
+                }
+                let len_end = pos + 4;
+                if len_end > bytes.len() {
+                    return Err(corrupt(format!("truncated TEXT length at column {idx}")));
+                }
+                let byte_len = u32::from_le_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]) as usize;
+                pos = len_end;
+                let str_end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| corrupt("offset overflow reading TEXT payload".to_owned()))?;
+                if str_end > bytes.len() {
+                    return Err(corrupt(format!("truncated TEXT payload at column {idx}")));
+                }
+                let s = pos;
+                pos = str_end;
+                (s, str_end)
+            }
+            other => {
+                return Err(corrupt(format!(
+                    "unknown value tag 0x{other:02x} at column {idx}"
+                )));
+            }
+        };
+        out_spans[idx] = (tag, start, end);
+    }
+    if scan_end == columns.len() && pos != bytes.len() {
+        return Err(corrupt(format!(
+            "trailing {} bytes after encoded row",
+            bytes.len() - pos
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_mysql_lenenc_bytes(dst: &mut Vec<u8>, payload: &[u8]) {
+    let n = payload.len() as u64;
+    if n < 251 {
+        dst.push(n as u8);
+    } else if n < (1 << 16) {
+        dst.push(0xFC);
+        dst.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n < (1 << 24) {
+        dst.push(0xFD);
+        let b = (n as u32).to_le_bytes();
+        dst.extend_from_slice(&b[..3]);
+    } else {
+        dst.push(0xFE);
+        dst.extend_from_slice(&n.to_le_bytes());
+    }
+    dst.extend_from_slice(payload);
+}
+
+#[inline]
+fn write_mysql_lenenc_i64(dst: &mut Vec<u8>, v: i64) {
+    let mut digits = [0u8; 24];
+    let neg = v < 0;
+    let mut mag = v.unsigned_abs();
+    let mut idx = digits.len();
+    if mag == 0 {
+        idx -= 1;
+        digits[idx] = b'0';
+    } else {
+        while mag > 0 {
+            idx -= 1;
+            digits[idx] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        idx -= 1;
+        digits[idx] = b'-';
+    }
+    let slice = &digits[idx..];
+    dst.push(slice.len() as u8);
+    dst.extend_from_slice(slice);
+}
+
+#[inline]
+fn write_mysql_lenenc_display<T: std::fmt::Display>(dst: &mut Vec<u8>, v: T) {
+    use std::io::Write;
+    let mut stack = [0u8; 64];
+    let mut cur = std::io::Cursor::new(&mut stack[..]);
+    if write!(cur, "{v}").is_ok() {
+        let len = cur.position() as usize;
+        write_mysql_lenenc_bytes(dst, &stack[..len]);
+    } else {
+        let s = v.to_string();
+        write_mysql_lenenc_bytes(dst, s.as_bytes());
+    }
+}
+
+/// Encodes projected columns directly from raw B+ tree row bytes into MySQL text-protocol row
+/// payload bytes in `dst` with zero per-cell `Value` or `String` heap allocations.
+pub fn encode_raw_row_text_cells(
+    bytes: &[u8],
+    columns: &[ColumnDef],
+    spans: &[RawColSpan],
+    proj_cols: &[usize],
+    dst: &mut Vec<u8>,
+) -> Result<(), StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    for &col_idx in proj_cols {
+        let (tag, s, e) = spans[col_idx];
+        let slice = &bytes[s..e];
+        match tag {
+            VALUE_TAG_NULL => dst.push(0xFB),
+            VALUE_TAG_TINYINT => write_mysql_lenenc_i64(dst, i64::from(slice[0] as i8)),
+            VALUE_TAG_INT => {
+                let v = i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                write_mysql_lenenc_i64(dst, i64::from(v));
+            }
+            VALUE_TAG_BIGINT => {
+                let v = i64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                write_mysql_lenenc_i64(dst, v);
+            }
+            VALUE_TAG_FLOAT => {
+                let bits = u64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                let v = crate::types::normalize_f64(f64::from_bits(bits));
+                write_mysql_lenenc_display(dst, v);
+            }
+            VALUE_TAG_DECIMAL => {
+                let scale = slice[0];
+                let unscaled = i128::from_le_bytes(slice[1..17].try_into().expect("16 bytes"));
+                write_mysql_lenenc_display(dst, DecimalVal::new(unscaled, scale));
+            }
+            VALUE_TAG_DATE => {
+                let days = i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                let (y, m, d) = crate::types::days_to_ymd(days);
+                use std::io::Write;
+                let mut stack = [0u8; 16];
+                let mut cur = std::io::Cursor::new(&mut stack[..]);
+                let _ = write!(cur, "{y:04}-{m:02}-{d:02}");
+                let len = cur.position() as usize;
+                write_mysql_lenenc_bytes(dst, &stack[..len]);
+            }
+            VALUE_TAG_DATETIME => {
+                let us = i64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                let (y, m, d, hh, mm, ss, micros) = crate::types::datetime_to_ymdhms_us(us);
+                use std::io::Write;
+                let mut stack = [0u8; 32];
+                let mut cur = std::io::Cursor::new(&mut stack[..]);
+                if micros == 0 {
+                    let _ = write!(cur, "{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}");
+                } else {
+                    let _ = write!(
+                        cur,
+                        "{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{micros:06}"
+                    );
+                }
+                let len = cur.position() as usize;
+                write_mysql_lenenc_bytes(dst, &stack[..len]);
+            }
+            VALUE_TAG_TEXT => {
+                if std::str::from_utf8(slice).is_err() {
+                    return Err(corrupt(format!(
+                        "invalid UTF-8 in column '{}'",
+                        columns[col_idx].name
+                    )));
+                }
+                write_mysql_lenenc_bytes(dst, slice);
+            }
+            other => {
+                return Err(corrupt(format!(
+                    "unknown value tag 0x{other:02x} at column {col_idx}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compares two raw-encoded same-column values using exact MySQL `ORDER BY` (`sql_cmp_values`)
+/// semantics without allocating `Value`s or `String`s.
+#[inline]
+pub fn compare_raw_encoded_col(
+    tag_a: u8,
+    bytes_a: &[u8],
+    tag_b: u8,
+    bytes_b: &[u8],
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (tag_a, tag_b) {
+        (VALUE_TAG_NULL, VALUE_TAG_NULL) => Ordering::Equal,
+        (VALUE_TAG_NULL, _) => Ordering::Less,
+        (_, VALUE_TAG_NULL) => Ordering::Greater,
+        (VALUE_TAG_TINYINT, VALUE_TAG_TINYINT) => (bytes_a[0] as i8).cmp(&(bytes_b[0] as i8)),
+        (VALUE_TAG_INT, VALUE_TAG_INT) | (VALUE_TAG_DATE, VALUE_TAG_DATE) => {
+            let a = i32::from_le_bytes([bytes_a[0], bytes_a[1], bytes_a[2], bytes_a[3]]);
+            let b = i32::from_le_bytes([bytes_b[0], bytes_b[1], bytes_b[2], bytes_b[3]]);
+            a.cmp(&b)
+        }
+        (VALUE_TAG_BIGINT, VALUE_TAG_BIGINT) | (VALUE_TAG_DATETIME, VALUE_TAG_DATETIME) => {
+            let a = i64::from_le_bytes(bytes_a.try_into().expect("8 bytes"));
+            let b = i64::from_le_bytes(bytes_b.try_into().expect("8 bytes"));
+            a.cmp(&b)
+        }
+        (VALUE_TAG_FLOAT, VALUE_TAG_FLOAT) => {
+            let a = crate::types::normalize_f64(f64::from_bits(u64::from_le_bytes(
+                bytes_a.try_into().expect("8 bytes"),
+            )));
+            let b = crate::types::normalize_f64(f64::from_bits(u64::from_le_bytes(
+                bytes_b.try_into().expect("8 bytes"),
+            )));
+            a.total_cmp(&b)
+        }
+        (VALUE_TAG_DECIMAL, VALUE_TAG_DECIMAL) => {
+            let da = DecimalVal::new(
+                i128::from_le_bytes(bytes_a[1..17].try_into().expect("16 bytes")),
+                bytes_a[0],
+            );
+            let db = DecimalVal::new(
+                i128::from_le_bytes(bytes_b[1..17].try_into().expect("16 bytes")),
+                bytes_b[0],
+            );
+            da.cmp_numeric(db)
+        }
+        (VALUE_TAG_TEXT, VALUE_TAG_TEXT) => bytes_a.cmp(bytes_b),
+        _ => tag_a.cmp(&tag_b),
+    }
 }
 
 #[cfg(test)]
@@ -1520,18 +2300,24 @@ mod tests {
                 col_type: ColumnType::Int,
                 not_null: true,
                 primary_key: true,
+                auto_increment: false,
+                default_current_timestamp: false,
             },
             ColumnDef {
                 name: "label".to_owned(),
                 col_type: ColumnType::Varchar(64),
                 not_null: false,
                 primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
             },
             ColumnDef {
                 name: "big".to_owned(),
                 col_type: ColumnType::BigInt,
                 not_null: false,
                 primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
             },
         ];
 
@@ -1568,12 +2354,16 @@ mod tests {
                 col_type: ColumnType::Varchar(32),
                 not_null: false,
                 primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
             },
             ColumnDef {
                 name: "n".to_owned(),
                 col_type: ColumnType::Int,
                 not_null: false,
                 primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
             },
         ];
         let samples = vec![
@@ -1621,5 +2411,258 @@ mod tests {
         assert!(encoded[6] >= p_a && encoded[6] < hi_a); // ("a", NULL)
         assert!(encoded[9] >= p_a && encoded[9] < hi_a); // ("a", MAX)
         assert!(encoded[10] >= hi_a); // ("a\0", 1)
+    }
+
+    #[test]
+    fn i8_and_i128_key_encoding_preserves_signed_order() {
+        let i8_samples = [i8::MIN, -42, -1, 0, 1, 42, i8::MAX];
+        let enc8: Vec<[u8; 1]> = i8_samples.iter().copied().map(encode_i8_key).collect();
+        for pair in enc8.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} not < {:?}", pair[0], pair[1]);
+        }
+        for (&orig, enc) in i8_samples.iter().zip(enc8.iter()) {
+            assert_eq!(decode_i8_key(enc).unwrap(), orig);
+        }
+        assert!(decode_i8_key(&[]).is_err());
+        assert!(decode_i8_key(&[0, 1]).is_err());
+
+        let i128_samples = [
+            i128::MIN,
+            -10_000_000_000_000_000_000_000_000i128,
+            -1,
+            0,
+            1,
+            10_000_000_000_000_000_000_000_000i128,
+            i128::MAX,
+        ];
+        let enc128: Vec<[u8; 16]> = i128_samples.iter().copied().map(encode_i128_key).collect();
+        for pair in enc128.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} not < {:?}", pair[0], pair[1]);
+        }
+        for (&orig, enc) in i128_samples.iter().zip(enc128.iter()) {
+            assert_eq!(decode_i128_key(enc).unwrap(), orig);
+        }
+        assert!(decode_i128_key(&[0u8; 15]).is_err());
+    }
+
+    #[test]
+    fn new_types_row_codec_and_projected_decoding() {
+        let cols = vec![
+            ColumnDef {
+                name: "flag".to_owned(),
+                col_type: ColumnType::TinyInt,
+                not_null: true,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+            },
+            ColumnDef {
+                name: "price".to_owned(),
+                col_type: ColumnType::Decimal {
+                    precision: 12,
+                    scale: 2,
+                },
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+            },
+            ColumnDef {
+                name: "d".to_owned(),
+                col_type: ColumnType::Date,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+            },
+            ColumnDef {
+                name: "dt".to_owned(),
+                col_type: ColumnType::DateTime,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+            },
+            ColumnDef {
+                name: "ts".to_owned(),
+                col_type: ColumnType::Timestamp,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: true,
+            },
+            ColumnDef {
+                name: "body".to_owned(),
+                col_type: ColumnType::Text,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+            },
+        ];
+
+        let row = vec![
+            Value::TinyInt(-12),
+            Value::Decimal(DecimalVal::new(-123456, 2)),
+            Value::Date(crate::types::parse_date_str("2026-12-17").unwrap()),
+            Value::DateTime(
+                crate::types::parse_datetime_str("2026-12-17 13:45:09.123456").unwrap(),
+            ),
+            Value::DateTime(crate::types::parse_datetime_str("2026-12-17 00:00:00").unwrap()),
+            Value::Text("long body text".to_owned()),
+        ];
+
+        let encoded = encode_row(&row);
+        assert_eq!(decode_row(&encoded, &cols).unwrap(), row);
+
+        // Projected decode requesting only columns 1 (Decimal) and 5 (Text) with pre-filter on col 5
+        let mask = (1u64 << 1) | (1u64 << 5);
+        let projected = decode_row_projected(
+            &encoded,
+            &cols,
+            Some(mask),
+            Some(RowColFilter::IsNotNull(5)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            projected,
+            vec![
+                Value::Null,
+                row[1].clone(),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                row[5].clone(),
+            ]
+        );
+        assert!(
+            decode_row_projected(&encoded, &cols, Some(mask), Some(RowColFilter::IsNull(5)))
+                .unwrap()
+                .is_none()
+        );
+
+        // Every truncated prefix fails cleanly without panicking.
+        for cut in 0..encoded.len() {
+            assert!(decode_row(&encoded[..cut], &cols).is_err());
+            assert!(decode_row_projected(&encoded[..cut], &cols, None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn new_types_index_keys_and_pk_locators_preserve_order() {
+        let dec_type = ColumnType::Decimal {
+            precision: 10,
+            scale: 2,
+        };
+        let cases: Vec<(ColumnType, Vec<Value>)> = vec![
+            (
+                ColumnType::TinyInt,
+                vec![
+                    Value::Null,
+                    Value::TinyInt(i8::MIN),
+                    Value::TinyInt(-1),
+                    Value::TinyInt(0),
+                    Value::TinyInt(1),
+                    Value::TinyInt(i8::MAX),
+                ],
+            ),
+            (
+                dec_type,
+                vec![
+                    Value::Null,
+                    Value::Decimal(DecimalVal::new(-10050, 2)),
+                    Value::Decimal(DecimalVal::new(-1, 2)),
+                    Value::Decimal(DecimalVal::new(0, 2)),
+                    Value::Decimal(DecimalVal::new(50, 2)),
+                    Value::Decimal(DecimalVal::new(999999, 2)),
+                ],
+            ),
+            (
+                ColumnType::Date,
+                vec![
+                    Value::Null,
+                    Value::Date(crate::types::parse_date_str("1969-12-31").unwrap()),
+                    Value::Date(crate::types::parse_date_str("1970-01-01").unwrap()),
+                    Value::Date(crate::types::parse_date_str("2026-12-17").unwrap()),
+                ],
+            ),
+            (
+                ColumnType::DateTime,
+                vec![
+                    Value::Null,
+                    Value::DateTime(
+                        crate::types::parse_datetime_str("1969-12-31 23:59:59").unwrap(),
+                    ),
+                    Value::DateTime(
+                        crate::types::parse_datetime_str("1970-01-01 00:00:00").unwrap(),
+                    ),
+                    Value::DateTime(
+                        crate::types::parse_datetime_str("2026-12-17 13:45:09.123456").unwrap(),
+                    ),
+                ],
+            ),
+            (
+                ColumnType::Timestamp,
+                vec![
+                    Value::Null,
+                    Value::DateTime(
+                        crate::types::parse_datetime_str("2020-01-01 00:00:00").unwrap(),
+                    ),
+                    Value::DateTime(
+                        crate::types::parse_datetime_str("2026-12-17 12:00:00").unwrap(),
+                    ),
+                ],
+            ),
+            (
+                ColumnType::Text,
+                vec![
+                    Value::Null,
+                    Value::Text(String::new()),
+                    Value::Text("alpha".to_owned()),
+                    Value::Text("beta".to_owned()),
+                ],
+            ),
+        ];
+
+        for (col_type, vals) in cases {
+            let mut keys = Vec::new();
+            for val in &vals {
+                let mut key = Vec::new();
+                encode_index_col(&mut key, col_type, val).unwrap();
+                let lead = leading_index_col_slice(&key, col_type).unwrap();
+                assert_eq!(lead, key.as_slice());
+
+                let mut pos = 0;
+                let decoded = decode_index_col(&key, &mut pos, col_type).unwrap();
+                assert_eq!(decoded, *val);
+                assert_eq!(pos, key.len());
+
+                if !matches!(val, Value::Null) {
+                    let mut loc = Vec::new();
+                    encode_pk_locator(&mut loc, col_type, val).unwrap();
+                    let mut lpos = 0;
+                    let (pk_val, _raw) = decode_pk_locator(&loc, &mut lpos, col_type).unwrap();
+                    assert_eq!(pk_val, *val);
+                    assert_eq!(lpos, loc.len());
+                }
+                keys.push(key);
+            }
+            for pair in keys.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "order broken for {col_type:?}: {:?} not < {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+
+        // Rescaling a lower-scale Decimal during index key encoding produces canonical column scale.
+        let mut key = Vec::new();
+        encode_index_col(&mut key, dec_type, &Value::Decimal(DecimalVal::new(15, 1))).unwrap();
+        let mut pos = 0;
+        let decoded = decode_index_col(&key, &mut pos, dec_type).unwrap();
+        assert_eq!(decoded, Value::Decimal(DecimalVal::new(150, 2)));
     }
 }

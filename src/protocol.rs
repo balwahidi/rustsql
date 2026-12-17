@@ -16,8 +16,9 @@ use crate::binary_proto::{
 };
 use crate::catalog::SharedCatalog;
 use crate::error::SqlError;
-use crate::session::{SERVER_VERSION, Session, SessionConfig};
-use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value};
+use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
+use crate::storage::WireTextRowBatch;
+use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, format_date, format_datetime};
 
 // MySQL 8.4 classic client/server capability flags.
 pub const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
@@ -994,14 +995,21 @@ fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &s
     buf.push(0x0C);
 
     let (charset, column_length, mut flags): (u16, u32, u16) = match col.col_type {
+        ColumnType::TinyInt => (CHARSET_BINARY, 4, FIELD_FLAG_NUM),
         ColumnType::BigInt => (CHARSET_BINARY, 2, FIELD_FLAG_NUM),
         ColumnType::Int => (CHARSET_BINARY, 11, FIELD_FLAG_NUM),
         ColumnType::Double => (CHARSET_BINARY, 22, FIELD_FLAG_NUM),
+        ColumnType::Decimal { precision, .. } => {
+            (CHARSET_BINARY, u32::from(precision) + 2, FIELD_FLAG_NUM)
+        }
+        ColumnType::Date => (CHARSET_BINARY, 10, FIELD_FLAG_BINARY),
+        ColumnType::DateTime | ColumnType::Timestamp => (CHARSET_BINARY, 19, FIELD_FLAG_BINARY),
         ColumnType::Varchar(len) => (
             CHARSET_UTF8MB4_BIN,
             len.saturating_mul(4),
             FIELD_FLAG_BINARY,
         ),
+        ColumnType::Text => (CHARSET_UTF8MB4_BIN, 65_535 * 4, FIELD_FLAG_BINARY),
     };
     if col.not_null {
         flags |= FIELD_FLAG_NOT_NULL;
@@ -1014,11 +1022,7 @@ fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &s
     buf.extend_from_slice(&column_length.to_le_bytes());
     buf.push(col.mysql_type);
     buf.extend_from_slice(&flags.to_le_bytes());
-    buf.push(if col.col_type == ColumnType::Double {
-        31
-    } else {
-        0
-    }); // decimals
+    buf.push(col.decimals); // decimals
     buf.extend_from_slice(&[0, 0]); // filler
 }
 
@@ -1066,9 +1070,18 @@ fn encode_text_row_into(buf: &mut Vec<u8>, row: &[Value]) {
     for val in row {
         match val {
             Value::Null => buf.push(0xFB),
+            Value::TinyInt(v) => write_lenenc_i64(buf, i64::from(*v)),
             Value::Int(v) => write_lenenc_i64(buf, i64::from(*v)),
             Value::BigInt(v) => write_lenenc_i64(buf, *v),
-            Value::Float(_) => write_lenenc_display(buf, val),
+            Value::Float(_) | Value::Decimal(_) => write_lenenc_display(buf, val),
+            Value::Date(days) => {
+                let s = format_date(*days);
+                write_lenenc_str(buf, s.as_bytes());
+            }
+            Value::DateTime(us) => {
+                let s = format_datetime(*us);
+                write_lenenc_str(buf, s.as_bytes());
+            }
             Value::Text(s) => write_lenenc_str(buf, s.as_bytes()),
         }
     }
@@ -1122,6 +1135,67 @@ fn write_text_resultset_into(
         seq = write_packet_in_place(out_buf, seq, |buf| {
             encode_text_row_into(buf, row);
         });
+    }
+
+    if deprecate_eof {
+        let term = encode_resultset_ok_terminator(status_flags, 0);
+        write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&term);
+        });
+    } else {
+        let eof = encode_eof_packet(0, status_flags);
+        write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&eof);
+        });
+    }
+}
+
+fn write_text_resultset_from_wire_batch_into(
+    out_buf: &mut Vec<u8>,
+    mut seq: u8,
+    columns: &[ColumnMeta],
+    batch: &WireTextRowBatch,
+    schema: &str,
+    deprecate_eof: bool,
+    status_flags: u16,
+) {
+    let col_est = columns.len().saturating_mul(64).min(64 * 1024);
+    let row_est = batch
+        .arena
+        .len()
+        .saturating_add(batch.rows.len().saturating_mul(4));
+    out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
+
+    seq = write_packet_in_place(out_buf, seq, |buf| {
+        write_lenenc_int(buf, columns.len() as u64);
+    });
+
+    for col in columns {
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            encode_column_definition_into(buf, col, schema);
+        });
+    }
+
+    if !deprecate_eof {
+        let eof = encode_eof_packet(0, status_flags);
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&eof);
+        });
+    }
+
+    for &(start, len) in &batch.rows {
+        let payload = &batch.arena[start..start + len];
+        if payload.len() < MAX_MYSQL_PACKET_CHUNK {
+            let l = payload.len() as u32;
+            out_buf.push((l & 0xFF) as u8);
+            out_buf.push(((l >> 8) & 0xFF) as u8);
+            out_buf.push(((l >> 16) & 0xFF) as u8);
+            out_buf.push(seq);
+            out_buf.extend_from_slice(payload);
+            seq = seq.wrapping_add(1);
+        } else {
+            seq = write_packet(out_buf, seq, payload).expect("Vec write is infallible");
+        }
     }
 
     if deprecate_eof {
@@ -1722,17 +1796,18 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             ctx.telemetry
                                 .record_startup_query(ctx.connection_id, sql.trim().to_owned());
                         }
-                        let exec_res = session.execute_one(sql);
+                        let exec_res = session.execute_one_wire(sql);
                         cancel_guard.clear();
                         match exec_res {
-                            Ok(QueryOutput::Exec { affected_rows, .. }) => {
+                            Ok(WireQueryOutput::Exec { affected_rows, .. }) => {
                                 let status = session_status_flags(&session);
                                 let info = session.last_info();
+                                let last_insert_id = session.last_ok_insert_id();
                                 write_packet_in_place(&mut out_buf, reply_seq, |buf| {
                                     encode_ok_packet_into(
                                         buf,
                                         affected_rows,
-                                        0,
+                                        last_insert_id,
                                         status,
                                         0,
                                         info,
@@ -1740,13 +1815,25 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                     );
                                 });
                             }
-                            Ok(QueryOutput::Rows { columns, rows }) => {
+                            Ok(WireQueryOutput::Rows { columns, rows }) => {
                                 let status = session_status_flags(&session);
                                 write_text_resultset_into(
                                     &mut out_buf,
                                     reply_seq,
                                     &columns,
                                     &rows,
+                                    &ctx.database,
+                                    deprecate_eof,
+                                    status,
+                                );
+                            }
+                            Ok(WireQueryOutput::WireTextRows { columns, batch }) => {
+                                let status = session_status_flags(&session);
+                                write_text_resultset_from_wire_batch_into(
+                                    &mut out_buf,
+                                    reply_seq,
+                                    &columns,
+                                    &batch,
                                     &ctx.database,
                                     deprecate_eof,
                                     status,
@@ -1851,11 +1938,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         Ok(QueryOutput::Exec { affected_rows, .. }) => {
                             let status = session_status_flags(&session);
                             let info = session.last_info();
+                            let last_insert_id = session.last_ok_insert_id();
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
                                 encode_ok_packet_into(
                                     buf,
                                     affected_rows,
-                                    0,
+                                    last_insert_id,
                                     status,
                                     0,
                                     info,
@@ -2354,5 +2442,190 @@ mod tests {
                 .is_none()
         );
         assert_eq!(pr2.buf.capacity(), PACKET_READER_INITIAL_BUF);
+    }
+
+    #[test]
+    fn column_definition_and_text_row_encode_new_types() {
+        use crate::types::{
+            DecimalVal, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME,
+            MYSQL_TYPE_NEWDECIMAL, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY, parse_date_str,
+            parse_datetime_str,
+        };
+
+        let cols = [
+            ColumnMeta::new("b", "t", ColumnType::TinyInt, true, false),
+            ColumnMeta::new(
+                "price",
+                "t",
+                ColumnType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                true,
+                false,
+            ),
+            ColumnMeta::new("d", "t", ColumnType::Date, false, false),
+            ColumnMeta::new("dt", "t", ColumnType::DateTime, false, false),
+            ColumnMeta::new("ts", "t", ColumnType::Timestamp, true, false),
+            ColumnMeta::new("body", "t", ColumnType::Text, false, false),
+        ];
+
+        let expected_meta = [
+            (CHARSET_BINARY, 4u32, MYSQL_TYPE_TINY, 0u8),
+            (CHARSET_BINARY, 12u32, MYSQL_TYPE_NEWDECIMAL, 2u8),
+            (CHARSET_BINARY, 10u32, MYSQL_TYPE_DATE, 0u8),
+            (CHARSET_BINARY, 19u32, MYSQL_TYPE_DATETIME, 0u8),
+            (CHARSET_BINARY, 19u32, MYSQL_TYPE_TIMESTAMP, 0u8),
+            (CHARSET_UTF8MB4_BIN, 65_535 * 4, MYSQL_TYPE_BLOB, 0u8),
+        ];
+        for (col, (exp_cs, exp_len, exp_type, exp_dec)) in cols.iter().zip(expected_meta) {
+            let def = encode_column_definition(col, "app");
+            let fixed_start = def.len() - 12;
+            assert_eq!(def[fixed_start - 1], 0x0C);
+            let cs = u16::from_le_bytes([def[fixed_start], def[fixed_start + 1]]);
+            let clen = u32::from_le_bytes([
+                def[fixed_start + 2],
+                def[fixed_start + 3],
+                def[fixed_start + 4],
+                def[fixed_start + 5],
+            ]);
+            let mtype = def[fixed_start + 6];
+            let dec = def[fixed_start + 9];
+            assert_eq!((cs, clen, mtype, dec), (exp_cs, exp_len, exp_type, exp_dec));
+        }
+
+        let row = vec![
+            Value::TinyInt(-1),
+            Value::Decimal(DecimalVal::new(1999, 2)),
+            Value::Date(parse_date_str("2026-12-17").unwrap()),
+            Value::DateTime(parse_datetime_str("2026-12-17 13:45:09").unwrap()),
+            Value::DateTime(parse_datetime_str("2026-12-17 13:45:09.123456").unwrap()),
+            Value::Text("hello world".to_owned()),
+        ];
+        let mut actual = Vec::new();
+        encode_text_row_into(&mut actual, &row);
+        let mut expected = Vec::new();
+        for s in [
+            "-1",
+            "19.99",
+            "2026-12-17",
+            "2026-12-17 13:45:09",
+            "2026-12-17 13:45:09.123456",
+            "hello world",
+        ] {
+            write_lenenc_str(&mut expected, s.as_bytes());
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn wire_text_batch_matches_standard_text_resultset_byte_for_byte() {
+        use crate::catalog::ColumnDef;
+        use crate::storage::format::{
+            RawColSpan, encode_raw_row_text_cells, encode_row, scan_raw_row_spans,
+        };
+        use crate::types::{DecimalVal, parse_date_str, parse_datetime_str};
+
+        let col = |name: &str, col_type: ColumnType, not_null: bool, primary_key: bool| ColumnDef {
+            name: name.to_owned(),
+            col_type,
+            not_null,
+            primary_key,
+            auto_increment: false,
+            default_current_timestamp: false,
+        };
+        let schema_cols = vec![
+            col("id", ColumnType::BigInt, true, true),
+            col("flag", ColumnType::TinyInt, false, false),
+            col("cnt", ColumnType::Int, false, false),
+            col("price", ColumnType::Double, false, false),
+            col(
+                "amt",
+                ColumnType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                false,
+                false,
+            ),
+            col("d", ColumnType::Date, false, false),
+            col("dt", ColumnType::DateTime, false, false),
+            col("sku", ColumnType::Varchar(64), false, false),
+        ];
+        let proj = [7usize, 0, 3, 4, 1, 2, 5, 6];
+        let col_metas: Vec<ColumnMeta> = proj
+            .iter()
+            .map(|&i| {
+                let c = &schema_cols[i];
+                ColumnMeta::new(&c.name, "t", c.col_type, c.not_null, c.primary_key)
+            })
+            .collect();
+
+        let full_rows = vec![
+            vec![
+                Value::BigInt(1),
+                Value::TinyInt(-1),
+                Value::Int(-42),
+                Value::float(105.5),
+                Value::Decimal(DecimalVal::new(-1999, 2)),
+                Value::Date(parse_date_str("2026-12-17").unwrap()),
+                Value::DateTime(parse_datetime_str("2026-12-17 09:05:01").unwrap()),
+                Value::Text("SKU-0001".to_owned()),
+            ],
+            vec![
+                Value::BigInt(9_000_000_000_000),
+                Value::Null,
+                Value::Int(0),
+                Value::float(-0.0),
+                Value::Decimal(DecimalVal::new(0, 2)),
+                Value::Null,
+                Value::DateTime(parse_datetime_str("2026-12-17 09:05:01.000789").unwrap()),
+                Value::Text("café".to_owned()),
+            ],
+        ];
+        let proj_rows: Vec<Vec<Value>> = full_rows
+            .iter()
+            .map(|r| proj.iter().map(|&i| r[i].clone()).collect())
+            .collect();
+
+        let mut arena = Vec::new();
+        let mut row_spans = Vec::new();
+        let mut col_spans: [RawColSpan; 64] = [(0, 0, 0); 64];
+        for r in &full_rows {
+            let encoded = encode_row(r);
+            scan_raw_row_spans(&encoded, &schema_cols, schema_cols.len(), &mut col_spans).unwrap();
+            let start = arena.len();
+            encode_raw_row_text_cells(&encoded, &schema_cols, &col_spans, &proj, &mut arena)
+                .unwrap();
+            row_spans.push((start, arena.len() - start));
+        }
+        let batch = WireTextRowBatch {
+            arena,
+            rows: row_spans,
+        };
+
+        for deprecate_eof in [false, true] {
+            let mut std_buf = Vec::new();
+            let mut fast_buf = Vec::new();
+            write_text_resultset_into(
+                &mut std_buf,
+                1,
+                &col_metas,
+                &proj_rows,
+                "app",
+                deprecate_eof,
+                SERVER_STATUS_AUTOCOMMIT,
+            );
+            write_text_resultset_from_wire_batch_into(
+                &mut fast_buf,
+                1,
+                &col_metas,
+                &batch,
+                "app",
+                deprecate_eof,
+                SERVER_STATUS_AUTOCOMMIT,
+            );
+            assert_eq!(fast_buf, std_buf, "deprecate_eof={deprecate_eof}");
+        }
     }
 }

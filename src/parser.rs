@@ -133,6 +133,7 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) => format!("'{w}'"),
             TokenKind::QuotedIdent(id) => format!("'`{id}`'"),
             TokenKind::IntLit(n) => format!("'{n}'"),
+            TokenKind::DecLit(s) => format!("'{s}'"),
             TokenKind::StrLit(_) => "string literal".to_string(),
             TokenKind::LParen => "'('".to_string(),
             TokenKind::RParen => "')'".to_string(),
@@ -147,6 +148,8 @@ impl<'a> Parser<'a> {
             TokenKind::Plus => "'+'".to_string(),
             TokenKind::Minus => "'-'".to_string(),
             TokenKind::Star => "'*'".to_string(),
+            TokenKind::Slash => "'/'".to_string(),
+            TokenKind::Percent => "'%'".to_string(),
             TokenKind::Question => "'?'".to_string(),
             TokenKind::AtAt => "'@@'".to_string(),
             // Stage 7:
@@ -461,26 +464,46 @@ impl<'a> Parser<'a> {
         match self.current.kind {
             TokenKind::Minus => {
                 let minus = self.advance()?;
-                let tok =
-                    self.expect_kind("integer literal", |k| matches!(k, TokenKind::IntLit(_)))?;
-                let TokenKind::IntLit(raw) = tok.kind else {
-                    unreachable!();
-                };
-                let val = i128::try_from(raw).map_err(|_| {
-                    SqlError::scalar_out_of_range(
-                        format!("Integer literal out of range: {raw}"),
-                        Some(tok.span),
-                    )
-                })?;
-                let inner = Expr {
-                    kind: ExprKind::IntLit(val),
-                    span: tok.span,
+                let (inner, end_span) = match self.current.kind {
+                    TokenKind::IntLit(_) => {
+                        let tok = self.advance()?;
+                        let TokenKind::IntLit(raw) = tok.kind else {
+                            unreachable!();
+                        };
+                        let val = i128::try_from(raw).map_err(|_| {
+                            SqlError::scalar_out_of_range(
+                                format!("Integer literal out of range: {raw}"),
+                                Some(tok.span),
+                            )
+                        })?;
+                        (
+                            Expr {
+                                kind: ExprKind::IntLit(val),
+                                span: tok.span,
+                            },
+                            tok.span,
+                        )
+                    }
+                    TokenKind::DecLit(_) => {
+                        let tok = self.advance()?;
+                        let TokenKind::DecLit(raw) = tok.kind else {
+                            unreachable!();
+                        };
+                        (
+                            Expr {
+                                kind: ExprKind::DecLit(raw),
+                                span: tok.span,
+                            },
+                            tok.span,
+                        )
+                    }
+                    _ => return Err(self.unexpected_token("numeric literal")),
                 };
                 Ok(Expr {
                     kind: ExprKind::UnaryNeg(Box::new(inner)),
                     span: Span::new(
                         minus.span.start,
-                        tok.span.end,
+                        end_span.end,
                         minus.span.line,
                         minus.span.column,
                     ),
@@ -488,26 +511,46 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Plus => {
                 let plus = self.advance()?;
-                let tok =
-                    self.expect_kind("integer literal", |k| matches!(k, TokenKind::IntLit(_)))?;
-                let TokenKind::IntLit(raw) = tok.kind else {
-                    unreachable!();
-                };
-                let val = i128::try_from(raw).map_err(|_| {
-                    SqlError::scalar_out_of_range(
-                        format!("Integer literal out of range: {raw}"),
-                        Some(tok.span),
-                    )
-                })?;
-                let inner = Expr {
-                    kind: ExprKind::IntLit(val),
-                    span: tok.span,
+                let (inner, end_span) = match self.current.kind {
+                    TokenKind::IntLit(_) => {
+                        let tok = self.advance()?;
+                        let TokenKind::IntLit(raw) = tok.kind else {
+                            unreachable!();
+                        };
+                        let val = i128::try_from(raw).map_err(|_| {
+                            SqlError::scalar_out_of_range(
+                                format!("Integer literal out of range: {raw}"),
+                                Some(tok.span),
+                            )
+                        })?;
+                        (
+                            Expr {
+                                kind: ExprKind::IntLit(val),
+                                span: tok.span,
+                            },
+                            tok.span,
+                        )
+                    }
+                    TokenKind::DecLit(_) => {
+                        let tok = self.advance()?;
+                        let TokenKind::DecLit(raw) = tok.kind else {
+                            unreachable!();
+                        };
+                        (
+                            Expr {
+                                kind: ExprKind::DecLit(raw),
+                                span: tok.span,
+                            },
+                            tok.span,
+                        )
+                    }
+                    _ => return Err(self.unexpected_token("numeric literal")),
                 };
                 Ok(Expr {
                     kind: ExprKind::UnaryPos(Box::new(inner)),
                     span: Span::new(
                         plus.span.start,
-                        tok.span.end,
+                        end_span.end,
                         plus.span.line,
                         plus.span.column,
                     ),
@@ -529,6 +572,16 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
+            TokenKind::DecLit(_) => {
+                let tok = self.advance()?;
+                let TokenKind::DecLit(raw) = tok.kind else {
+                    unreachable!();
+                };
+                Ok(Expr {
+                    kind: ExprKind::DecLit(raw),
+                    span: tok.span,
+                })
+            }
             TokenKind::StrLit(_) => {
                 let tok = self.advance()?;
                 let TokenKind::StrLit(s) = tok.kind else {
@@ -541,7 +594,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 Err(self
-                    .unexpected_token("DEFAULT literal value (NULL, integer, boolean, or string)"))
+                    .unexpected_token("DEFAULT literal value (NULL, number, boolean, or string)"))
             }
         }
     }
@@ -798,6 +851,13 @@ impl<'a> Parser<'a> {
 
     fn parse_create_table_body(&mut self) -> Result<CreateTableStmt<'a>, SqlError> {
         self.expect_kw("TABLE")?;
+        let if_not_exists = if self.consume_kw("IF")? {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
         let table = self.parse_ident()?;
         self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
 
@@ -927,6 +987,7 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(CreateTableStmt {
+            if_not_exists,
             table,
             columns,
             table_pk,
@@ -942,6 +1003,8 @@ impl<'a> Parser<'a> {
         let mut explicit_null = false;
         let mut primary_key = false;
         let mut unique = false;
+        let mut auto_increment = false;
+        let mut default_current_timestamp = false;
         let mut default_value: Option<Expr<'a>> = None;
         let mut references: Option<InlineForeignKeyAst<'a>> = None;
 
@@ -955,6 +1018,8 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 primary_key = true;
+            } else if self.consume_kw("AUTO_INCREMENT")? {
+                auto_increment = true;
             } else if self.consume_kw("NOT")? {
                 let null_span = self.expect_kw("NULL")?;
                 if explicit_not_null {
@@ -983,13 +1048,21 @@ impl<'a> Parser<'a> {
                 unique = true;
             } else if self.is_kw("DEFAULT") {
                 let def_span = self.advance()?.span;
-                if default_value.is_some() {
+                if default_value.is_some() || default_current_timestamp {
                     return Err(SqlError::syntax(
                         "Duplicate DEFAULT constraint on column",
                         Some(def_span),
                     ));
                 }
-                default_value = Some(self.parse_default_literal()?);
+                if self.consume_kw("CURRENT_TIMESTAMP")? {
+                    if matches!(self.current.kind, TokenKind::LParen) {
+                        self.advance()?;
+                        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                    }
+                    default_current_timestamp = true;
+                } else {
+                    default_value = Some(self.parse_default_literal()?);
+                }
             } else if self.is_kw("REFERENCES") {
                 let ref_span = self.advance()?.span;
                 if references.is_some() {
@@ -1021,22 +1094,125 @@ impl<'a> Parser<'a> {
         Ok(ColumnDefAst {
             name,
             col_type,
-            not_null: explicit_not_null || primary_key,
+            not_null: explicit_not_null || primary_key || auto_increment,
             primary_key,
             unique,
+            auto_increment,
+            default_current_timestamp,
             default_value,
             references,
         })
     }
 
+    fn consume_optional_display_width(&mut self) -> Result<(), SqlError> {
+        if matches!(self.current.kind, TokenKind::LParen) {
+            self.advance()?;
+            let _ = self.expect_kind("positive integer width", |k| {
+                matches!(k, TokenKind::IntLit(_))
+            })?;
+            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        }
+        Ok(())
+    }
+
     fn parse_column_type(&mut self) -> Result<ColumnType, SqlError> {
         if self.consume_kw("INT")? || self.consume_kw("INTEGER")? {
+            self.consume_optional_display_width()?;
             Ok(ColumnType::Int)
         } else if self.consume_kw("BIGINT")? {
+            self.consume_optional_display_width()?;
             Ok(ColumnType::BigInt)
+        } else if self.consume_kw("TINYINT")? {
+            self.consume_optional_display_width()?;
+            Ok(ColumnType::TinyInt)
+        } else if self.consume_kw("BOOLEAN")? || self.consume_kw("BOOL")? {
+            Ok(ColumnType::TinyInt)
         } else if self.consume_kw("DOUBLE")? {
-            // Stage 7:
+            let _ = self.consume_kw("PRECISION")?;
             Ok(ColumnType::Double)
+        } else if self.consume_kw("DECIMAL")? || self.consume_kw("NUMERIC")? {
+            let (precision, scale) = if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let p_tok =
+                    self.expect_kind("DECIMAL precision", |k| matches!(k, TokenKind::IntLit(_)))?;
+                let TokenKind::IntLit(raw_p) = p_tok.kind else {
+                    unreachable!();
+                };
+                if raw_p == 0 || raw_p > u128::from(crate::types::MAX_DECIMAL_PRECISION) {
+                    return Err(SqlError::syntax(
+                        format!(
+                            "Invalid DECIMAL precision {raw_p}; expected 1..={}",
+                            crate::types::MAX_DECIMAL_PRECISION
+                        ),
+                        Some(p_tok.span),
+                    ));
+                }
+                let p = raw_p as u8;
+                let s = if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                    let s_tok =
+                        self.expect_kind("DECIMAL scale", |k| matches!(k, TokenKind::IntLit(_)))?;
+                    let TokenKind::IntLit(raw_s) = s_tok.kind else {
+                        unreachable!();
+                    };
+                    if raw_s > u128::from(p) || raw_s > u128::from(crate::types::MAX_DECIMAL_SCALE)
+                    {
+                        return Err(SqlError::syntax(
+                            format!(
+                                "Invalid DECIMAL scale {raw_s}; expected 0..={}",
+                                p.min(crate::types::MAX_DECIMAL_SCALE)
+                            ),
+                            Some(s_tok.span),
+                        ));
+                    }
+                    raw_s as u8
+                } else {
+                    0
+                };
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                (p, s)
+            } else {
+                (10, 0)
+            };
+            Ok(ColumnType::Decimal { precision, scale })
+        } else if self.consume_kw("DATE")? {
+            Ok(ColumnType::Date)
+        } else if self.consume_kw("DATETIME")? {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok = self.expect_kind("DATETIME fractional precision", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+                let TokenKind::IntLit(fsp) = tok.kind else {
+                    unreachable!();
+                };
+                if fsp > 6 {
+                    return Err(SqlError::syntax(
+                        format!("Invalid DATETIME precision {fsp}; expected 0..=6"),
+                        Some(tok.span),
+                    ));
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            }
+            Ok(ColumnType::DateTime)
+        } else if self.consume_kw("TIMESTAMP")? {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok = self.expect_kind("TIMESTAMP fractional precision", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+                let TokenKind::IntLit(fsp) = tok.kind else {
+                    unreachable!();
+                };
+                if fsp > 6 {
+                    return Err(SqlError::syntax(
+                        format!("Invalid TIMESTAMP precision {fsp}; expected 0..=6"),
+                        Some(tok.span),
+                    ));
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            }
+            Ok(ColumnType::Timestamp)
         } else if self.consume_kw("VARCHAR")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -1053,10 +1229,15 @@ impl<'a> Parser<'a> {
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             Ok(ColumnType::Varchar(raw_len as u32))
+        } else if self.consume_kw("TEXT")?
+            || self.consume_kw("MEDIUMTEXT")?
+            || self.consume_kw("LONGTEXT")?
+        {
+            Ok(ColumnType::Text)
         } else {
             Err(SqlError::syntax(
                 format!(
-                    "Unsupported or unknown column type near line {} column {}; expected INT, BIGINT, or VARCHAR(N)",
+                    "Unsupported or unknown column type near line {} column {}; expected TINYINT/BOOLEAN, INT, BIGINT, DOUBLE, DECIMAL, DATE, DATETIME, TIMESTAMP, VARCHAR(N), or TEXT",
                     self.current.span.line, self.current.span.column
                 ),
                 Some(self.current.span),
@@ -1099,10 +1280,36 @@ impl<'a> Parser<'a> {
             }
         }
 
+        let row_alias = if self.consume_kw("AS")? {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+
+        let mut on_duplicate = Vec::new();
+        if self.consume_kw("ON")? {
+            self.expect_kw("DUPLICATE")?;
+            self.expect_kw("KEY")?;
+            self.expect_kw("UPDATE")?;
+            loop {
+                let column = self.parse_ident()?;
+                self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+                let value = self.parse_expr()?;
+                on_duplicate.push(Assignment { column, value });
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                } else {
+                    break;
+                }
+            }
+        }
+
         Ok(InsertStmt {
             table,
             columns,
             rows,
+            row_alias,
+            on_duplicate,
         })
     }
 
@@ -1848,18 +2055,30 @@ impl<'a> Parser<'a> {
         }
 
         if self.is_kw("NOT") {
-            let next_is_between_or_in = matches!(
-                self.peek()?.kind,
-                TokenKind::Word(w) if w.eq_ignore_ascii_case("BETWEEN") || w.eq_ignore_ascii_case("IN")
-            );
-            if next_is_between_or_in {
-                self.advance()?; // NOT
-                return self.parse_between_or_in(lhs, true);
+            let next_kind = match self.peek()?.kind {
+                TokenKind::Word(w) if w.eq_ignore_ascii_case("BETWEEN") => Some(1u8),
+                TokenKind::Word(w) if w.eq_ignore_ascii_case("IN") => Some(1u8),
+                TokenKind::Word(w) if w.eq_ignore_ascii_case("LIKE") => Some(2u8),
+                _ => None,
+            };
+            match next_kind {
+                Some(1) => {
+                    self.advance()?; // NOT
+                    return self.parse_between_or_in(lhs, true);
+                }
+                Some(2) => {
+                    self.advance()?; // NOT
+                    return self.parse_like(lhs, true);
+                }
+                _ => {}
             }
         }
 
         if self.is_kw("BETWEEN") || self.is_kw("IN") {
             return self.parse_between_or_in(lhs, false);
+        }
+        if self.is_kw("LIKE") {
+            return self.parse_like(lhs, false);
         }
 
         let op = match self.current.kind {
@@ -1879,6 +2098,29 @@ impl<'a> Parser<'a> {
                 op,
                 left: Box::new(lhs),
                 right: Box::new(rhs),
+            },
+            span,
+        })
+    }
+
+    fn parse_like(&mut self, lhs: Expr<'a>, negated: bool) -> Result<Expr<'a>, SqlError> {
+        self.expect_kw("LIKE")?;
+        let pattern = self.parse_additive()?;
+        let mut end = pattern.span.end;
+        let escape = if self.consume_kw("ESCAPE")? {
+            let esc = self.parse_additive()?;
+            end = esc.span.end;
+            Some(Box::new(esc))
+        } else {
+            None
+        };
+        let span = Span::new(lhs.span.start, end, lhs.span.line, lhs.span.column);
+        Ok(Expr {
+            kind: ExprKind::Like {
+                expr: Box::new(lhs),
+                pattern: Box::new(pattern),
+                escape,
+                negated,
             },
             span,
         })
@@ -1967,13 +2209,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_multiplicative_tail(&mut self, mut lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
-        while matches!(self.current.kind, TokenKind::Star) {
+        loop {
+            let op = match self.current.kind {
+                TokenKind::Star => BinaryOp::Mul,
+                TokenKind::Slash => BinaryOp::Div,
+                TokenKind::Percent => BinaryOp::Mod,
+                TokenKind::Word(w) if w.eq_ignore_ascii_case("MOD") => BinaryOp::Mod,
+                _ => break,
+            };
             self.advance()?;
             let rhs = self.parse_unary()?;
             let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
             lhs = Expr {
                 kind: ExprKind::Binary {
-                    op: BinaryOp::Mul,
+                    op,
                     left: Box::new(lhs),
                     right: Box::new(rhs),
                 },
@@ -2043,6 +2292,78 @@ impl<'a> Parser<'a> {
             return Ok(Expr {
                 kind: ExprKind::BoolLit(false),
                 span: tok.span,
+            });
+        }
+        // CASE [operand] WHEN cond THEN res ... [ELSE default] END
+        if self.is_kw("CASE") {
+            let case_tok = self.advance()?;
+            self.enter_nesting(case_tok.span)?;
+            type CaseParts<'b> = (
+                Option<Box<Expr<'b>>>,
+                Vec<(Expr<'b>, Expr<'b>)>,
+                Option<Box<Expr<'b>>>,
+            );
+            let res: Result<CaseParts<'a>, SqlError> = (|| {
+                let operand = if !self.is_kw("WHEN") {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                let mut when_clauses = Vec::with_capacity(2);
+                while self.consume_kw("WHEN")? {
+                    let cond = self.parse_expr()?;
+                    self.expect_kw("THEN")?;
+                    let result = self.parse_expr()?;
+                    when_clauses.push((cond, result));
+                }
+                if when_clauses.is_empty() {
+                    return Err(SqlError::syntax(
+                        "CASE expression requires at least one WHEN clause",
+                        Some(case_tok.span),
+                    ));
+                }
+                let else_expr = if self.consume_kw("ELSE")? {
+                    Some(Box::new(self.parse_expr()?))
+                } else {
+                    None
+                };
+                Ok((operand, when_clauses, else_expr))
+            })();
+            self.leave_nesting();
+            let (operand, when_clauses, else_expr) = res?;
+            let end_span = self.expect_kw("END")?;
+            return Ok(Expr {
+                kind: ExprKind::Case {
+                    operand,
+                    when_clauses,
+                    else_expr,
+                },
+                span: Span::new(
+                    case_tok.span.start,
+                    end_span.end,
+                    case_tok.span.line,
+                    case_tok.span.column,
+                ),
+            });
+        }
+        // Zero-arg temporal niladic functions: CURRENT_TIMESTAMP[()] and CURRENT_DATE[()].
+        if self.is_kw("CURRENT_TIMESTAMP") || self.is_kw("CURRENT_DATE") {
+            let tok = self.advance()?;
+            let TokenKind::Word(name) = tok.kind else {
+                unreachable!();
+            };
+            let mut end = tok.span.end;
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                end = close.span.end;
+            }
+            return Ok(Expr {
+                kind: ExprKind::FuncCall {
+                    name,
+                    args: Vec::new(),
+                },
+                span: Span::new(tok.span.start, end, tok.span.line, tok.span.column),
             });
         }
         // Stage 7: CURRENT_USER() / CURRENT_USER and CONNECTION_ID().
@@ -2127,6 +2448,58 @@ impl<'a> Parser<'a> {
                     ),
                 });
             }
+
+            // General scalar function call: `FUNC(arg1, arg2, ...)` including reserved-keyword
+            // MySQL functions (`IF`, `VALUES`, `LEFT`, `RIGHT`, `REPLACE`, `MOD`).
+            let blocked_kw = w.eq_ignore_ascii_case("NOT")
+                || w.eq_ignore_ascii_case("AND")
+                || w.eq_ignore_ascii_case("OR")
+                || w.eq_ignore_ascii_case("IN")
+                || w.eq_ignore_ascii_case("BETWEEN")
+                || w.eq_ignore_ascii_case("LIKE")
+                || w.eq_ignore_ascii_case("CASE")
+                || w.eq_ignore_ascii_case("WHEN")
+                || w.eq_ignore_ascii_case("THEN")
+                || w.eq_ignore_ascii_case("ELSE")
+                || w.eq_ignore_ascii_case("END")
+                || w.eq_ignore_ascii_case("EXISTS")
+                || w.eq_ignore_ascii_case("SELECT")
+                || w.eq_ignore_ascii_case("FROM")
+                || w.eq_ignore_ascii_case("WHERE");
+            if !blocked_kw {
+                let fn_tok = self.advance()?;
+                let TokenKind::Word(fname) = fn_tok.kind else {
+                    unreachable!();
+                };
+                let open = self.advance()?; // '('
+                self.enter_nesting(open.span)?;
+                let args_res: Result<Vec<Expr<'a>>, SqlError> = (|| {
+                    let mut args = Vec::new();
+                    if !matches!(self.current.kind, TokenKind::RParen) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if matches!(self.current.kind, TokenKind::Comma) {
+                                self.advance()?;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(args)
+                })();
+                self.leave_nesting();
+                let args = args_res?;
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                return Ok(Expr {
+                    kind: ExprKind::FuncCall { name: fname, args },
+                    span: Span::new(
+                        fn_tok.span.start,
+                        close.span.end,
+                        fn_tok.span.line,
+                        fn_tok.span.column,
+                    ),
+                });
+            }
         }
 
         match &self.current.kind {
@@ -2143,6 +2516,16 @@ impl<'a> Parser<'a> {
                 })?;
                 Ok(Expr {
                     kind: ExprKind::IntLit(val),
+                    span: tok.span,
+                })
+            }
+            TokenKind::DecLit(_) => {
+                let tok = self.advance()?;
+                let TokenKind::DecLit(raw) = tok.kind else {
+                    unreachable!();
+                };
+                Ok(Expr {
+                    kind: ExprKind::DecLit(raw),
                     span: tok.span,
                 })
             }

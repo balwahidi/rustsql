@@ -193,6 +193,13 @@ impl MvccVersionStore {
             .visible_seq
     }
 
+    /// Returns `true` when there are neither active undo chains nor in-flight staged ELR commits,
+    /// meaning `Pager` directly holds the exact committed state at `visible_seq`.
+    pub fn has_no_retained_versions(&self) -> bool {
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        st.chains.is_empty() && st.staged_undo_queue.is_empty()
+    }
+
     /// Returns live MVCC snapshot and undo-reclamation metrics.
     pub fn metrics(&self) -> MvccMetrics {
         let st = self.state.read().unwrap_or_else(PoisonError::into_inner);

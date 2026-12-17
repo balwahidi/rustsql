@@ -26,7 +26,7 @@ use crate::storage::{
     PersistentStore, PersistentStoreConfig, TableLayoutMode, build_secondary_index_key,
     select_layout_mode,
 };
-use crate::types::{ColumnType, QueryOutput, Value, normalize_f64};
+use crate::types::{ColumnType, QueryOutput, Value, current_utc_datetime_us, normalize_f64};
 
 /// Manifest filename written inside every RustSQL snapshot backup directory.
 pub const BACKUP_MANIFEST_FILE: &str = "backup-manifest.json";
@@ -605,6 +605,22 @@ fn hash_value(hasher: &mut Sha256, val: &Value) {
             hasher.update((sb.len() as u32).to_le_bytes());
             hasher.update(sb);
         }
+        Value::TinyInt(v) => {
+            hasher.update([5u8]);
+            hasher.update([*v as u8]);
+        }
+        Value::Decimal(d) => {
+            hasher.update([6u8, d.scale()]);
+            hasher.update(d.unscaled().to_le_bytes());
+        }
+        Value::Date(days) => {
+            hasher.update([7u8]);
+            hasher.update(days.to_le_bytes());
+        }
+        Value::DateTime(us) => {
+            hasher.update([8u8]);
+            hasher.update(us.to_le_bytes());
+        }
     }
 }
 
@@ -628,8 +644,19 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
                 h.update([4u8]);
                 h.update(n.to_le_bytes());
             }
+            ColumnType::TinyInt => h.update([5u8, 0, 0, 0, 0]),
+            ColumnType::Decimal { precision, scale } => h.update([6u8, precision, scale, 0, 0]),
+            ColumnType::Date => h.update([7u8, 0, 0, 0, 0]),
+            ColumnType::DateTime => h.update([8u8, 0, 0, 0, 0]),
+            ColumnType::Timestamp => h.update([9u8, 0, 0, 0, 0]),
+            ColumnType::Text => h.update([10u8, 0, 0, 0, 0]),
         }
-        h.update([u8::from(col.not_null), u8::from(col.primary_key)]);
+        h.update([
+            u8::from(col.not_null),
+            u8::from(col.primary_key),
+            u8::from(col.auto_increment),
+            u8::from(col.default_current_timestamp),
+        ]);
         match schema.column_default(idx) {
             None => h.update([0u8]),
             Some(v) => {
@@ -845,6 +872,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         autocommit: true,
         cancel_flag: None,
         deadline: None,
+        last_insert_id: 0,
+        now_utc_us: crate::types::current_utc_datetime_us(),
     };
 
     let mut warnings = Vec::new();
@@ -870,7 +899,45 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 col_type: col_ast.col_type,
                 not_null: col_ast.not_null,
                 primary_key: false,
+                auto_increment: col_ast.auto_increment,
+                default_current_timestamp: col_ast.default_current_timestamp,
             };
+            if col_ast.auto_increment {
+                if !matches!(
+                    col_ast.col_type,
+                    ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt
+                ) {
+                    precheck_errors.push(format!(
+                        "AUTO_INCREMENT column '{col_name}' must be an integer type"
+                    ));
+                }
+                if schema.columns.iter().any(|c| c.auto_increment) {
+                    precheck_errors.push(
+                        "Incorrect table definition; there can be only one auto column".to_owned(),
+                    );
+                }
+                if col_ast.default_value.is_some() || col_ast.default_current_timestamp {
+                    precheck_errors.push(format!(
+                        "Invalid default value for AUTO_INCREMENT column '{col_name}'"
+                    ));
+                }
+                if !col_ast.primary_key && !col_ast.unique {
+                    precheck_errors.push(
+                        "Incorrect table definition; there can be only one auto column and it must be defined as a key"
+                            .to_owned(),
+                    );
+                }
+            }
+            if col_ast.default_current_timestamp
+                && !matches!(
+                    col_ast.col_type,
+                    ColumnType::DateTime | ColumnType::Timestamp
+                )
+            {
+                precheck_errors.push(format!(
+                    "Invalid default value for '{col_name}': DEFAULT CURRENT_TIMESTAMP requires DATETIME or TIMESTAMP"
+                ));
+            }
             let mut default_val: Option<Value> = None;
             if let Some(ref expr) = col_ast.default_value {
                 match evaluate_column_default(expr, &col_def, eval_ctx) {
@@ -878,13 +945,31 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     Err(err) => precheck_errors.push(err.message),
                 }
             }
-            if row_count > 0 && col_def.not_null && default_val.is_none() {
+            let has_default = default_val.is_some() || col_def.default_current_timestamp;
+            if row_count > 0 && col_def.not_null && !has_default && !col_def.auto_increment {
                 precheck_errors.push(format!(
                     "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{table_name}' ({row_count} existing rows)"
                 ));
             }
-            let backfill = default_val.clone().unwrap_or(Value::Null);
-            if col_ast.unique && row_count > 1 && !matches!(backfill, Value::Null) {
+            let backfill = if let Some(ref v) = default_val {
+                v.clone()
+            } else if col_def.default_current_timestamp {
+                Value::DateTime(current_utc_datetime_us())
+            } else if col_def.auto_increment {
+                match col_def.col_type {
+                    ColumnType::TinyInt => Value::TinyInt(1),
+                    ColumnType::Int => Value::Int(1),
+                    ColumnType::BigInt => Value::BigInt(1),
+                    _ => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+            if col_ast.unique
+                && !col_def.auto_increment
+                && row_count > 1
+                && !matches!(backfill, Value::Null)
+            {
                 precheck_errors.push(format!(
                     "Duplicate value '{}' for UNIQUE column '{col_name}' across {row_count} existing rows",
                     backfill
