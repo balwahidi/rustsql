@@ -6431,7 +6431,12 @@ fn exec_insert_concurrent(
                             &empty_excl,
                         )?
                     {
-                        if let Some(old_id) = entry.auto_generated_id
+                        let written_by_self = matches!(
+                            tx.write_buf.get_mutation(table_id, pk_bytes),
+                            Some(RowMutation::Upsert { .. })
+                        );
+                        if !written_by_self
+                            && let Some(old_id) = entry.auto_generated_id
                             && ai_col.is_some()
                         {
                             retry_row_idx = Some((row_idx, old_id));
@@ -6487,7 +6492,7 @@ fn exec_insert_concurrent(
                 break;
             };
             let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
-            let mut floor = old_id.max(max_explicit_auto_inc.get()).saturating_add(1);
+            let mut floor = old_id.saturating_add(1);
             let new_pk_bytes = loop {
                 let new_id = sc.reserve_auto_inc(table_id, floor, 1);
                 let new_val = auto_inc_id_to_value(new_id, &schema.columns[ai_idx], row_idx + 1)?;
@@ -6571,8 +6576,11 @@ fn exec_insert_concurrent(
     let mut upsert_max_explicit_ai: u64 = 0;
     let ai_col = schema.auto_increment_index();
 
-    for (row_offset, entry) in staged.into_iter().enumerate() {
+    let mut staged_iter = staged.into_iter();
+    let mut row_offset = 0usize;
+    while let Some(entry) = staged_iter.next() {
         let row_num = row_offset + 1;
+        row_offset += 1;
         let StagedInsertEntry {
             raw_pk: mut maybe_pk,
             row: mut proposed_row,
@@ -6598,6 +6606,7 @@ fn exec_insert_concurrent(
 
                 let mut found_ck: Option<Vec<u8>> = None;
                 let mut via_pk = false;
+                let mut pk_written_by_self = false;
                 if let Some(ref pk_bytes) = maybe_pk
                     && pk_exists_in_concurrent_tx(
                         &mut cat,
@@ -6610,8 +6619,13 @@ fn exec_insert_concurrent(
                 {
                     found_ck = Some(pk_bytes.clone());
                     via_pk = true;
+                    pk_written_by_self = matches!(
+                        tx.write_buf.get_mutation(table_id, pk_bytes),
+                        Some(RowMutation::Upsert { .. })
+                    );
                 }
                 if via_pk
+                    && !pk_written_by_self
                     && let Some(old_id) = auto_generated_id
                     && ai_col.is_some()
                 {
@@ -6683,11 +6697,24 @@ fn exec_insert_concurrent(
             match probe {
                 ProbeResult::RetryAutoInc(old_id) => {
                     let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
-                    let new_id = sc.reserve_auto_inc(table_id, old_id.saturating_add(1), 1);
-                    proposed_row[ai_idx] =
-                        auto_inc_id_to_value(new_id, &schema.columns[ai_idx], row_num)?;
-                    auto_generated_id = Some(new_id);
-                    maybe_pk = encode_raw_pk(&schema, &proposed_row).map_err(SqlError::from)?;
+                    let mut floor = old_id.saturating_add(1);
+                    let remaining = staged_iter.as_slice();
+                    loop {
+                        let new_id = sc.reserve_auto_inc(table_id, floor, 1);
+                        proposed_row[ai_idx] =
+                            auto_inc_id_to_value(new_id, &schema.columns[ai_idx], row_num)?;
+                        auto_generated_id = Some(new_id);
+                        maybe_pk = encode_raw_pk(&schema, &proposed_row).map_err(SqlError::from)?;
+                        let intra_dup = maybe_pk.as_ref().is_some_and(|pk| {
+                            remaining
+                                .iter()
+                                .any(|other| other.raw_pk.as_ref() == Some(pk))
+                        });
+                        if !intra_dup {
+                            break;
+                        }
+                        floor = new_id.saturating_add(1);
+                    }
                     if let Some(ref pk) = maybe_pk {
                         acquire_tx_lock(
                             tx,

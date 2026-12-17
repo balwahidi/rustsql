@@ -2437,3 +2437,172 @@ fn block_a_pr4_review_regressions() {
         "SHOW CREATE TABLE must reflect SharedCatalog high-water mark AUTO_INCREMENT=4, got:\n{ddl}"
     );
 }
+
+#[test]
+fn block_a_pr4_concurrent_retry_auto_inc_regressions() {
+    // 1. Upsert batch where row 0 updates an existing row's PK to row 1's generated ID:
+    //    row 1 must update the row the batch just wrote instead of retrying to a fresh ID.
+    let sc1 = SharedCatalog::new();
+    let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc1);
+    exec_ok(
+        &mut s1,
+        "CREATE TABLE u_self (id INT PRIMARY KEY AUTO_INCREMENT, u INT UNIQUE, v VARCHAR(16))",
+    );
+    exec_ok(&mut s1, "INSERT INTO u_self (u, v) VALUES (100, 'orig')");
+    exec_ok(&mut s1, "UPDATE u_self SET id = 10 WHERE id = 1");
+    // SharedCatalog next_auto_inc is now 11; row 0 gets generated id=11 (hits u=100, updates id->12),
+    // row 1 gets generated id=12 (hits row 0's newly written id=12 in tx.write_buf -> must update!).
+    exec_ok(
+        &mut s1,
+        "INSERT INTO u_self (id, u, v) VALUES (NULL, 100, 'r0'), (NULL, 200, 'r1') \
+         ON DUPLICATE KEY UPDATE id = 12, v = VALUES(v)",
+    );
+    assert_eq!(
+        query_rows(&mut s1, "SELECT id, u, v FROM u_self ORDER BY id"),
+        vec![vec![
+            Value::Int(12),
+            Value::Int(100),
+            Value::Text("r1".to_owned())
+        ]],
+        "row 1 must update the row written by row 0 at id=12 instead of inserting an extra row"
+    );
+
+    // 2. Concurrent upsert retry must NOT steal an explicit ID supplied by a later batch row.
+    let sc2 = SharedCatalog::new();
+    let mut tx1 = Session::with_shared_catalog(SessionConfig::default(), sc2.clone());
+    exec_ok(
+        &mut tx1,
+        "CREATE TABLE u_steal (id INT PRIMARY KEY AUTO_INCREMENT, u INT UNIQUE, v VARCHAR(16))",
+    );
+    exec_ok(&mut tx1, "INSERT INTO u_steal (u, v) VALUES (100, 'seed')");
+    // Hold PrimaryRow(1) lock in tx1 so tx2 stages (1, NULL->2, 3) then blocks on PrimaryRow(1)
+    // BEFORE locking PrimaryRow(2).
+    exec_ok(&mut tx1, "BEGIN");
+    exec_ok(&mut tx1, "UPDATE u_steal SET v = 'held' WHERE id = 1");
+
+    let sc2_t = sc2.clone();
+    let t2 = thread::spawn(move || {
+        let mut tx2 = Session::with_shared_catalog(
+            SessionConfig {
+                lock_wait_timeout_ms: 5_000,
+                ..SessionConfig::default()
+            },
+            sc2_t,
+        );
+        exec_ok(
+            &mut tx2,
+            "INSERT INTO u_steal (id, u, v) \
+             VALUES (1, 101, 'upd1'), (NULL, 200, 'auto'), (3, 300, 'explicit') \
+             ON DUPLICATE KEY UPDATE v = VALUES(v)",
+        );
+    });
+
+    // Wait until tx2 has staged auto_inc=2 and is blocked waiting on PrimaryRow(1).
+    let table_id2 = sc2.lock().get_table_id("u_steal").expect("u_steal id");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sc2.current_auto_inc(table_id2) < 3 && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    thread::sleep(std::time::Duration::from_millis(20));
+
+    // tx1 claims explicit id=2 and commits, unblocking tx2.
+    exec_ok(
+        &mut tx1,
+        "INSERT INTO u_steal (id, u, v) VALUES (2, 250, 'tx1_claimed_2')",
+    );
+    exec_ok(&mut tx1, "COMMIT");
+    t2.join().expect("tx2 thread must finish without panic");
+
+    assert_eq!(
+        query_rows(&mut tx1, "SELECT id, u, v FROM u_steal ORDER BY id"),
+        vec![
+            vec![
+                Value::Int(1),
+                Value::Int(100),
+                Value::Text("upd1".to_owned())
+            ],
+            vec![
+                Value::Int(2),
+                Value::Int(250),
+                Value::Text("tx1_claimed_2".to_owned())
+            ],
+            vec![
+                Value::Int(3),
+                Value::Int(300),
+                Value::Text("explicit".to_owned())
+            ],
+            vec![
+                Value::Int(4),
+                Value::Int(200),
+                Value::Text("auto".to_owned())
+            ],
+        ],
+        "retrying row 1 must skip later batch row's explicit id=3 and not overwrite it"
+    );
+
+    // 3. Regular insert retry must NOT jump floor past an explicit i32::MAX in the same batch.
+    let sc3 = SharedCatalog::new();
+    let mut tx1_b = Session::with_shared_catalog(SessionConfig::default(), sc3.clone());
+    exec_ok(
+        &mut tx1_b,
+        "CREATE TABLE u_max (id INT PRIMARY KEY AUTO_INCREMENT, u INT UNIQUE, v VARCHAR(16))",
+    );
+    exec_ok(&mut tx1_b, "INSERT INTO u_max (u, v) VALUES (100, 'seed')");
+    exec_ok(&mut tx1_b, "BEGIN");
+    exec_ok(&mut tx1_b, "UPDATE u_max SET v = 'held' WHERE id = 1");
+
+    let sc3_t = sc3.clone();
+    let t3 = thread::spawn(move || {
+        let mut tx2 = Session::with_shared_catalog(
+            SessionConfig {
+                lock_wait_timeout_ms: 5_000,
+                ..SessionConfig::default()
+            },
+            sc3_t,
+        );
+        tx2.execute_one(
+            "INSERT INTO u_max (id, u, v) \
+             VALUES (1, 101, 'r0'), (NULL, 200, 'auto'), (2147483647, 250, 'max_dup')",
+        )
+    });
+
+    let table_id3 = sc3.lock().get_table_id("u_max").expect("u_max id");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sc3.current_auto_inc(table_id3) < 3 && std::time::Instant::now() < deadline {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    thread::sleep(std::time::Duration::from_millis(20));
+
+    // tx1 deletes id=1 (so row 0 passes PK check), inserts id=2 with u=250 (colliding with
+    // row 1's generated id=2 AND row 2's UNIQUE u=250), and commits.
+    exec_ok(&mut tx1_b, "DELETE FROM u_max WHERE id = 1");
+    exec_ok(
+        &mut tx1_b,
+        "INSERT INTO u_max (id, u, v) VALUES (2, 250, 'tx1_claimed_2')",
+    );
+    exec_ok(&mut tx1_b, "COMMIT");
+
+    let err = t3
+        .join()
+        .expect("tx2 thread must finish")
+        .expect_err("duplicate UNIQUE u=250 must fail with 1062, not 1264");
+    assert_eq!(err.errno, 1062);
+
+    // Subsequent auto-generated insert must still get a low ID (not exhausted past i32::MAX).
+    exec_ok(&mut tx1_b, "INSERT INTO u_max (u, v) VALUES (300, 'after')");
+    let rows = query_rows(&mut tx1_b, "SELECT id, u, v FROM u_max ORDER BY id");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        vec![
+            Value::Int(2),
+            Value::Int(250),
+            Value::Text("tx1_claimed_2".to_owned())
+        ]
+    );
+    assert!(
+        rows[1][0].as_i64().unwrap() < 10,
+        "auto_inc must remain low after failed retry batch, got {:?}",
+        rows[1][0]
+    );
+}
