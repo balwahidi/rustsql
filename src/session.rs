@@ -1817,17 +1817,24 @@ impl Session {
 
     fn exec_show_create_table(&self, ident: &Ident<'_>) -> Result<QueryOutput, SqlError> {
         let name = ident.name.as_ref();
-        let schema_opt: Option<TableSchema> = match self.active_tx.as_ref().map(|t| &t.state) {
-            Some(ActiveTxState::InMemory { tables, .. }) => {
-                tables.get(name).map(|t| t.schema.clone())
-            }
-            Some(ActiveTxState::Persistent { overlay, .. }) => {
-                overlay.staged_entries.get(name).map(|e| e.schema.clone())
-            }
-            _ => self.with_catalog(|cat| cat.get_schema(name).ok().cloned()),
+        let found: Option<(TableSchema, u64)> = match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::InMemory { tables, .. }) => tables
+                .get(name)
+                .map(|t| (t.schema.clone(), t.next_auto_inc)),
+            Some(ActiveTxState::Persistent { overlay, .. }) => overlay
+                .staged_entries
+                .get(name)
+                .map(|e| (e.schema.clone(), e.next_auto_inc)),
+            _ => self.with_catalog(|cat| {
+                cat.get_schema(name).ok().cloned().map(|s| {
+                    let next_ai = cat.get_table_next_auto_inc(name).unwrap_or(1);
+                    (s, next_ai)
+                })
+            }),
         };
-        let schema = schema_opt.ok_or_else(|| SqlError::unknown_table(name, Some(ident.span)))?;
-        let ddl = schema.render_create_table_ddl();
+        let (schema, next_auto_inc) =
+            found.ok_or_else(|| SqlError::unknown_table(name, Some(ident.span)))?;
+        let ddl = schema.render_create_table_ddl_with_auto_inc(true, Some(next_auto_inc));
         Ok(QueryOutput::Rows {
             columns: vec![
                 ColumnMeta::new("Table", "", ColumnType::Varchar(64), true, false),
@@ -2010,6 +2017,8 @@ impl Session {
             validate_create_table_local(stmt, ctx)?
         };
 
+        let initial_auto_inc = stmt.auto_increment_start.unwrap_or(1).max(1);
+
         // MySQL 8.4 parity: DDL implicitly commits any active transaction first.
         if self.active_tx.is_some() {
             self.commit_active_tx()?;
@@ -2033,7 +2042,7 @@ impl Session {
                 let schema = finalize_create_table_fks(base_schema, &all_fks, |name| {
                     find_schema_case_insensitive_catalog(cat, name)
                 })?;
-                cat.create_table(schema)?;
+                cat.create_table_with_auto_inc(schema, initial_auto_inc)?;
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
                     changed_rows: 0,
@@ -2043,7 +2052,7 @@ impl Session {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let schema_write = sc.schema_lock().write();
-                let maybe_ticket = {
+                let (created_table_id, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     if let Some(store) = cat.persistent_store_mut() {
@@ -2068,10 +2077,15 @@ impl Session {
                                 .find(|e| e.schema.name.eq_ignore_ascii_case(name))
                                 .map(|e| e.schema.clone())
                         })?;
-                        store
-                            .create_table_in_tx(&mut overlay, schema)
+                        let tid = store
+                            .create_table_with_auto_inc_in_tx(
+                                &mut overlay,
+                                schema,
+                                initial_auto_inc,
+                            )
                             .map_err(SqlError::from)?;
-                        store.stage_commit(overlay).map_err(SqlError::from)?
+                        let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
+                        (tid, ticket)
                     } else {
                         if cat.has_table(&base_schema.name) {
                             if stmt.if_not_exists {
@@ -2089,17 +2103,20 @@ impl Session {
                         let schema = finalize_create_table_fks(base_schema, &all_fks, |name| {
                             find_schema_case_insensitive_catalog(&cat, name)
                         })?;
-                        cat.create_table(schema)?;
-                        None
+                        let tid = cat.create_table_with_auto_inc(schema, initial_auto_inc)?;
+                        (tid, None)
                     }
                 };
-                sc.bump_schema_version();
                 let needs_cp = if let Some(ticket) = maybe_ticket {
                     sc.commit_staged_ticket_no_checkpoint(ticket)
                         .map_err(SqlError::from)?
                 } else {
                     false
                 };
+                if initial_auto_inc > 1 {
+                    sc.observe_auto_inc(created_table_id, initial_auto_inc - 1);
+                }
+                sc.bump_schema_version();
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;

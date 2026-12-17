@@ -185,6 +185,16 @@ impl TableSchema {
     /// Renders a valid `CREATE TABLE` DDL statement, optionally omitting secondary indexes
     /// (for logical SQL dumps that emit separate `CREATE [UNIQUE] INDEX` statements).
     pub fn render_create_table_ddl_with_options(&self, include_secondary_indexes: bool) -> String {
+        self.render_create_table_ddl_with_auto_inc(include_secondary_indexes, None)
+    }
+
+    /// Renders a valid `CREATE TABLE` DDL statement, optionally including an explicit
+    /// `AUTO_INCREMENT=<n>` table option when the table has an `AUTO_INCREMENT` column and `n > 1`.
+    pub fn render_create_table_ddl_with_auto_inc(
+        &self,
+        include_secondary_indexes: bool,
+        next_auto_inc: Option<u64>,
+    ) -> String {
         fn quote_ident(name: &str) -> String {
             format!("`{}`", name.replace('`', "``"))
         }
@@ -258,8 +268,16 @@ impl TableSchema {
                 fk.on_delete.as_sql()
             ));
         }
+        let auto_inc_tail = if self.auto_increment_index().is_some()
+            && let Some(next_ai) = next_auto_inc
+            && next_ai > 1
+        {
+            format!(" AUTO_INCREMENT={next_ai}")
+        } else {
+            String::new()
+        };
         format!(
-            "CREATE TABLE {} (\n{}\n)",
+            "CREATE TABLE {} (\n{}\n){auto_inc_tail}",
             quote_ident(&self.name),
             lines.join(",\n")
         )
@@ -296,6 +314,10 @@ impl Table {
     }
 
     pub fn with_id(table_id: u32, schema: TableSchema) -> Self {
+        Self::with_id_and_auto_inc(table_id, schema, 1)
+    }
+
+    pub fn with_id_and_auto_inc(table_id: u32, schema: TableSchema, initial_auto_inc: u64) -> Self {
         let layout_mode = select_layout_mode(&schema);
         let pk_map = if layout_mode == TableLayoutMode::RowId && schema.pk_index.is_some() {
             Some(BTreeMap::new())
@@ -310,7 +332,7 @@ impl Table {
             rows: BTreeMap::new(),
             pk_map,
             next_row_id: 1,
-            next_auto_inc: 1,
+            next_auto_inc: initial_auto_inc.max(1),
             secondary_indexes,
         }
     }
@@ -1229,10 +1251,26 @@ impl Catalog {
         }
     }
 
+    pub fn get_table_next_auto_inc(&self, name: &str) -> Option<u64> {
+        match &self.inner {
+            CatalogInner::InMemory { tables, .. } => tables.get(name).map(|t| t.next_auto_inc),
+            CatalogInner::Persistent(store) => store.get_entry(name).map(|e| e.next_auto_inc),
+        }
+    }
+
     pub fn create_table(&mut self, schema: TableSchema) -> Result<(), SqlError> {
+        self.create_table_with_auto_inc(schema, 1).map(|_| ())
+    }
+
+    pub fn create_table_with_auto_inc(
+        &mut self,
+        schema: TableSchema,
+        initial_auto_inc: u64,
+    ) -> Result<u32, SqlError> {
         if self.has_table(&schema.name) {
             return Err(SqlError::duplicate_table(&schema.name, None));
         }
+        let start = initial_auto_inc.max(1);
         match &mut self.inner {
             CatalogInner::InMemory {
                 tables,
@@ -1241,12 +1279,14 @@ impl Catalog {
                 let tid = *next_table_id;
                 *next_table_id = next_table_id.saturating_add(1);
                 let name = schema.name.clone();
-                tables.insert(name, Table::with_id(tid, schema));
-                Ok(())
+                tables.insert(name, Table::with_id_and_auto_inc(tid, schema, start));
+                Ok(tid)
             }
             CatalogInner::Persistent(store) => {
-                store.create_table(schema).map_err(SqlError::from)?;
-                Ok(())
+                let entry = store
+                    .create_table_with_auto_inc(schema, start)
+                    .map_err(SqlError::from)?;
+                Ok(entry.table_id)
             }
         }
     }

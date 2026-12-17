@@ -980,6 +980,25 @@ impl<'a> Parser<'a> {
         }
 
         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        let mut auto_increment_start: Option<u64> = None;
+        if self.consume_kw("AUTO_INCREMENT")? {
+            if matches!(self.current.kind, TokenKind::Eq) {
+                self.advance()?;
+            }
+            let tok = self.expect_kind("non-negative integer AUTO_INCREMENT value", |k| {
+                matches!(k, TokenKind::IntLit(_))
+            })?;
+            let TokenKind::IntLit(raw) = tok.kind else {
+                unreachable!();
+            };
+            let val = u64::try_from(raw).map_err(|_| {
+                SqlError::scalar_out_of_range(
+                    format!("AUTO_INCREMENT value out of range: {raw}"),
+                    Some(tok.span),
+                )
+            })?;
+            auto_increment_start = Some(val.max(1));
+        }
         if columns.is_empty() {
             return Err(SqlError::syntax(
                 "Table must define at least one column",
@@ -993,6 +1012,7 @@ impl<'a> Parser<'a> {
             table_pk,
             table_indexes,
             foreign_keys,
+            auto_increment_start,
         })
     }
 

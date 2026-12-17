@@ -263,6 +263,7 @@ pub struct CreateTableStmt<'a> {
     pub table_pk: Option<Ident<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
+    pub auto_increment_start: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

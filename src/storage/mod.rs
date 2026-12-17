@@ -2055,8 +2055,20 @@ impl PersistentStore {
     pub fn create_table_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
-        mut schema: TableSchema,
+        schema: TableSchema,
     ) -> Result<(), StorageError> {
+        self.create_table_with_auto_inc_in_tx(overlay, schema, 1)?;
+        Ok(())
+    }
+
+    /// Creates a new table exclusively inside `overlay` with an explicit initial `AUTO_INCREMENT`
+    /// floor (`>= 1`), returning the allocated `table_id`.
+    pub fn create_table_with_auto_inc_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        mut schema: TableSchema,
+        initial_auto_inc: u64,
+    ) -> Result<u32, StorageError> {
         let layout_mode = select_layout_mode(&schema);
         let (root_page_id, pk_index_root_page) = {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
@@ -2093,12 +2105,12 @@ impl PersistentStore {
                 root_page_id,
                 pk_index_root_page,
                 next_row_id: 1,
-                next_auto_inc: 1,
+                next_auto_inc: initial_auto_inc.max(1),
             },
         );
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
-        Ok(())
+        Ok(table_id)
     }
 
     /// Creates and backfills a new secondary/unique index on `table_name` inside `overlay`.
@@ -3068,9 +3080,18 @@ impl PersistentStore {
 
     /// Creates a new persistent table with its own B+ tree root page and commits it durably via WAL.
     pub fn create_table(&mut self, schema: TableSchema) -> Result<&CatalogEntry, StorageError> {
+        self.create_table_with_auto_inc(schema, 1)
+    }
+
+    /// Creates a new persistent table with an explicit initial `AUTO_INCREMENT` floor (`>= 1`).
+    pub fn create_table_with_auto_inc(
+        &mut self,
+        schema: TableSchema,
+        initial_auto_inc: u64,
+    ) -> Result<&CatalogEntry, StorageError> {
         let name = schema.name.clone();
         let mut overlay = self.begin_overlay()?;
-        self.create_table_in_tx(&mut overlay, schema)?;
+        self.create_table_with_auto_inc_in_tx(&mut overlay, schema, initial_auto_inc)?;
         self.commit_overlay_owned(overlay)?;
         Ok(self.entries.get(&name).expect("just committed"))
     }

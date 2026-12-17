@@ -269,54 +269,69 @@ impl DecimalVal {
 
     pub fn checked_mul(self, rhs: Self) -> Option<Self> {
         let total_scale = self.scale.saturating_add(rhs.scale);
-        let prod = self.unscaled().checked_mul(rhs.unscaled())?;
         if total_scale <= MAX_DECIMAL_SCALE {
-            Some(Self::new(prod, total_scale))
-        } else {
-            let drop = total_scale - MAX_DECIMAL_SCALE;
-            let rounded = div_round_half_away(prod, pow10_i128(drop));
-            Some(Self::new(rounded, MAX_DECIMAL_SCALE))
+            let prod = self.unscaled().checked_mul(rhs.unscaled())?;
+            return Some(Self::new(prod, total_scale));
         }
+        let neg = (self.unscaled() < 0) ^ (rhs.unscaled() < 0);
+        let prod = mul_u128_to_u256(
+            self.unscaled().unsigned_abs(),
+            rhs.unscaled().unsigned_abs(),
+        );
+        let drop = total_scale - MAX_DECIMAL_SCALE;
+        let q_mag = div_u256_by_u128_round_half_away(prod, pow10_u128(drop))?;
+        let q = signed_from_mag(q_mag, neg)?;
+        Some(Self::new(q, MAX_DECIMAL_SCALE))
     }
 
     /// Exact decimal division with MySQL-style result scale `(a.scale + 4).min(18)`.
+    /// Uses exact 256-bit integer arithmetic with zero floating-point fallback.
     /// Returns `Ok(None)` on division by zero, `Err` on overflow.
     pub fn checked_div(self, rhs: Self) -> Result<Option<Self>, &'static str> {
         if rhs.is_zero() {
             return Ok(None);
         }
         let target_scale = self.scale.saturating_add(4).min(MAX_DECIMAL_SCALE);
+        let neg = (self.unscaled() < 0) ^ (rhs.unscaled() < 0);
+        let mut a_mag = self.unscaled().unsigned_abs();
+        let mut b_mag = rhs.unscaled().unsigned_abs();
+        if a_mag == 0 {
+            return Ok(Some(Self::new(0, target_scale)));
+        }
         // Result = (a / 10^sa) / (b / 10^sb) * 10^target_scale
         //        = (a * 10^(target_scale + sb - sa)) / b
-        let shift = i32::from(target_scale) + i32::from(rhs.scale) - i32::from(self.scale);
+        let mut shift = i32::from(target_scale) + i32::from(rhs.scale) - i32::from(self.scale);
+        while shift > 0 && b_mag.is_multiple_of(10) {
+            b_mag /= 10;
+            shift -= 1;
+        }
+        while shift < 0 && a_mag.is_multiple_of(10) {
+            a_mag /= 10;
+            shift += 1;
+        }
+
         let q = if shift >= 0 {
             let sh = shift as u8;
-            if sh <= MAX_DECIMAL_PRECISION
-                && let Some(num) = self.unscaled().checked_mul(pow10_i128(sh))
-            {
-                div_round_half_away(num, rhs.unscaled())
-            } else {
-                // High-range fallback via f64 when intermediate 10^shift overflows i128.
-                let f = self.to_f64() / rhs.to_f64();
-                if !f.is_finite() {
-                    return Err("decimal division overflow");
-                }
-                let scaled = (f * (pow10_i128(target_scale) as f64)).round();
-                if scaled >= (i128::MAX as f64) || scaled <= (i128::MIN as f64) {
-                    return Err("decimal division overflow");
-                }
-                scaled as i128
-            }
+            let num = mul_u128_to_u256(a_mag, pow10_u128(sh));
+            let q_mag =
+                div_u256_by_u128_round_half_away(num, b_mag).ok_or("decimal division overflow")?;
+            signed_from_mag(q_mag, neg).ok_or("decimal division overflow")?
         } else {
             let neg_sh = (-shift) as u8;
-            if neg_sh > MAX_DECIMAL_PRECISION {
-                0
-            } else {
-                let den = rhs
-                    .unscaled()
-                    .checked_mul(pow10_i128(neg_sh))
-                    .ok_or("decimal division overflow")?;
-                div_round_half_away(self.unscaled(), den)
+            match b_mag.checked_mul(pow10_u128(neg_sh)) {
+                Some(den) => {
+                    let q_mag = a_mag / den;
+                    let rem = a_mag % den;
+                    let rounded = if rem >= den - rem {
+                        q_mag.checked_add(1).ok_or("decimal division overflow")?
+                    } else {
+                        q_mag
+                    };
+                    signed_from_mag(rounded, neg).ok_or("decimal division overflow")?
+                }
+                // `den = b_mag * 10^neg_sh > u128::MAX >= 2 * a_mag` (divisible by 5, so strictly
+                // > 2^128), hence exact quotient < 0.5 and rounds to 0.
+                None => 0,
             }
         };
         Ok(Some(Self::new(q, target_scale)))
@@ -378,6 +393,92 @@ impl DecimalVal {
         let q = raw / d;
         let r = raw % d;
         if r > 0 { q + 1 } else { q }
+    }
+}
+
+#[inline]
+fn pow10_u128(exp: u8) -> u128 {
+    debug_assert!(exp <= 38);
+    let mut acc = 1u128;
+    let mut i = 0u8;
+    while i < exp {
+        acc *= 10;
+        i += 1;
+    }
+    acc
+}
+
+/// Exact widening multiplication `u128 * u128 -> [u64; 4]` (little-endian limbs).
+fn mul_u128_to_u256(a: u128, b: u128) -> [u64; 4] {
+    let a0 = a as u64 as u128;
+    let a1 = (a >> 64) as u64 as u128;
+    let b0 = b as u64 as u128;
+    let b1 = (b >> 64) as u64 as u128;
+
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+
+    let w0 = p00 as u64;
+    let mid1 = (p00 >> 64) + (p01 as u64 as u128) + (p10 as u64 as u128);
+    let w1 = mid1 as u64;
+    let mid2 = (mid1 >> 64) + (p01 >> 64) + (p10 >> 64) + (p11 as u64 as u128);
+    let w2 = mid2 as u64;
+    let w3 = ((mid2 >> 64) + (p11 >> 64)) as u64;
+    [w0, w1, w2, w3]
+}
+
+/// Exact `u256 / u128` rounded half-away-from-zero, returning `None` if the rounded quotient
+/// exceeds `u128::MAX`.
+fn div_u256_by_u128_round_half_away(num: [u64; 4], den: u128) -> Option<u128> {
+    debug_assert!(den != 0);
+    if num[2] == 0 && num[3] == 0 {
+        let n = (u128::from(num[1]) << 64) | u128::from(num[0]);
+        let q = n / den;
+        let r = n % den;
+        return if r >= den - r {
+            q.checked_add(1)
+        } else {
+            Some(q)
+        };
+    }
+
+    let mut q = [0u64; 4];
+    let mut rem_lo = 0u128;
+
+    for bit_idx in (0..256usize).rev() {
+        let word = num[bit_idx / 64];
+        let bit = ((word >> (bit_idx % 64)) & 1) as u128;
+        let carry_out = (rem_lo >> 127) != 0;
+        rem_lo = (rem_lo << 1) | bit;
+        if carry_out || rem_lo >= den {
+            rem_lo = rem_lo.wrapping_sub(den);
+            q[bit_idx / 64] |= 1u64 << (bit_idx % 64);
+        }
+    }
+
+    if q[2] != 0 || q[3] != 0 {
+        return None;
+    }
+    let q_u128 = (u128::from(q[1]) << 64) | u128::from(q[0]);
+    if rem_lo >= den - rem_lo {
+        q_u128.checked_add(1)
+    } else {
+        Some(q_u128)
+    }
+}
+
+#[inline]
+fn signed_from_mag(mag: u128, neg: bool) -> Option<i128> {
+    if neg {
+        if mag == (1u128 << 127) {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i128::try_from(mag).ok()
     }
 }
 
@@ -1056,6 +1157,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(div.to_string(), "2.5000");
+
+        // Devin Review regression: high-scale identity division must stay bit-exact (no f64 loss).
+        let exact_div = DecimalVal::parse_str("123456789012345.1234")
+            .unwrap()
+            .checked_div(DecimalVal::parse_str("1.000000000000000000").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact_div.to_string(), "123456789012345.12340000");
+
+        // Devin Review regression: high-scale multiplication must not falsely overflow before scale drop.
+        let exact_mul = DecimalVal::parse_str("10000000000000.0000000000")
+            .unwrap()
+            .checked_mul(DecimalVal::parse_str("100.000000000000000000").unwrap())
+            .unwrap();
+        assert_eq!(exact_mul.to_string(), "1000000000000000.000000000000000000");
     }
 
     #[test]
