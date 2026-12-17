@@ -1,11 +1,11 @@
 use std::collections::btree_map::Keys;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::error::SqlError;
+use crate::error::{Span, SqlError};
 use crate::storage::format::{
     DecodedLocator, StorageError, decode_secondary_index_key, encode_u64_key, next_prefix_key,
     pack_row_id,
@@ -73,13 +73,131 @@ impl OnDeleteAction {
     }
 }
 
+/// Default database name used when no explicit database has been configured.
+pub const DEFAULT_DATABASE: &str = "default";
+
+/// Internal NUL delimiter separating non-default database name from table name in storage keys.
+pub const TABLE_KEY_SEP: char = '\0';
+
+/// Returns `true` for the virtual reserved `information_schema` database (case-insensitive).
+pub fn is_reserved_database_name(db: &str) -> bool {
+    db.eq_ignore_ascii_case("information_schema")
+}
+
+/// Validates a user database name (non-empty, `<= 64` bytes, no NUL byte).
+pub fn validate_database_name(db: &str, span: Option<Span>) -> Result<(), SqlError> {
+    if db.is_empty() || db.len() > 64 || db.contains(TABLE_KEY_SEP) {
+        return Err(SqlError::wrong_db_name(db, span));
+    }
+    Ok(())
+}
+
+/// Encodes `(db, table_name)` into the canonical internal storage key given the catalog's
+/// `effective_default_db` (`default_db.as_deref().unwrap_or(DEFAULT_DATABASE)`).
+///
+/// Tables in `effective_default_db` use unqualified keys (`"users"`) for 100% V1–V5 and
+/// single-database backward compatibility; tables in any other database use `"<db>\0<table>"`.
+pub fn encode_storage_table_key(db: &str, table: &str, effective_default_db: &str) -> String {
+    if db.eq_ignore_ascii_case(effective_default_db) {
+        table.to_owned()
+    } else {
+        let mut key = String::with_capacity(db.len() + 1 + table.len());
+        key.push_str(db);
+        key.push(TABLE_KEY_SEP);
+        key.push_str(table);
+        key
+    }
+}
+
+/// Splits an internal storage key into `(db_name, display_table_name)`.
+pub fn split_storage_table_key<'a>(
+    storage_key: &'a str,
+    effective_default_db: &'a str,
+) -> (&'a str, &'a str) {
+    match storage_key.split_once(TABLE_KEY_SEP) {
+        Some((db, tbl)) => (db, tbl),
+        None => (effective_default_db, storage_key),
+    }
+}
+
+/// Formats an internal storage key for stats, diagnostics, and backup manifest keys:
+/// unqualified (`"users"`) for the default database, `"db.users"` for non-default databases.
+pub fn format_storage_key_for_stats(storage_key: &str) -> String {
+    match storage_key.split_once(TABLE_KEY_SEP) {
+        Some((db, tbl)) => format!("{db}.{tbl}"),
+        None => storage_key.to_owned(),
+    }
+}
+
+/// Returns `true` when the catalog state matches a completely empty default catalog (so
+/// persistent storage can omit catalog pages and keep `catalog_pages == 0`).
+pub fn is_empty_default_catalog_state(
+    entries_empty: bool,
+    pending_drops_empty: bool,
+    default_db: Option<&str>,
+    databases: &BTreeSet<String>,
+) -> bool {
+    entries_empty
+        && pending_drops_empty
+        && default_db.is_none()
+        && databases.len() == 1
+        && databases.contains(DEFAULT_DATABASE)
+}
+
+/// Looks up `req_db` in `databases`, preferring an exact match and falling back to ASCII
+/// case-insensitive matching.
+pub fn resolve_database_in_set<'a>(
+    databases: &'a BTreeSet<String>,
+    req_db: &str,
+) -> Option<&'a str> {
+    if let Some(exact) = databases.get(req_db) {
+        return Some(exact.as_str());
+    }
+    databases
+        .iter()
+        .find(|d| d.eq_ignore_ascii_case(req_db))
+        .map(String::as_str)
+}
+
+/// Resolves an exact table storage key in `map` for canonical database `db` and `table`.
+pub fn resolve_table_key_in_map<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    db: &str,
+    table: &str,
+    effective_default_db: &str,
+) -> Option<&'a str> {
+    let key = encode_storage_table_key(db, table, effective_default_db);
+    map.get_key_value(&key).map(|(k, _)| k.as_str())
+}
+
+/// Resolves a table storage key in `map` within `db`, trying exact match first and falling back
+/// to ASCII case-insensitive table matching within the same database (used for FK references).
+pub fn resolve_table_key_ci_in_map<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    db: &str,
+    table: &str,
+    effective_default_db: &str,
+) -> Option<&'a str> {
+    if let Some(exact) = resolve_table_key_in_map(map, db, table, effective_default_db) {
+        return Some(exact);
+    }
+    map.keys()
+        .find(|k| {
+            let (k_db, k_tbl) = split_storage_table_key(k, effective_default_db);
+            k_db.eq_ignore_ascii_case(db) && k_tbl.eq_ignore_ascii_case(table)
+        })
+        .map(String::as_str)
+}
+
 /// Definition of a single-column foreign key constraint on a child table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyDef {
     pub name: String,
     /// Column index into the child table's `TableSchema::columns`.
     pub column: usize,
-    /// Referenced parent table name.
+    /// Optional referenced parent database (`None` means same database as child table).
+    pub ref_db: Option<String>,
+    /// Referenced parent table display name (unqualified).
     pub ref_table: String,
     /// Referenced column name in the parent table.
     pub ref_column: String,
@@ -284,11 +402,14 @@ impl TableSchema {
             }
         }
         for fk in &self.foreign_keys {
+            let ref_target = match &fk.ref_db {
+                Some(db) => format!("{}.{}", quote_ident(db), quote_ident(&fk.ref_table)),
+                None => quote_ident(&fk.ref_table),
+            };
             lines.push(format!(
-                "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {}",
+                "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {ref_target} ({}) ON DELETE {}",
                 quote_ident(&fk.name),
                 quote_ident(&self.columns[fk.column].name),
-                quote_ident(&fk.ref_table),
                 quote_ident(&fk.ref_column),
                 fk.on_delete.as_sql()
             ));
@@ -1122,6 +1243,9 @@ impl Table {
 enum CatalogInner {
     InMemory {
         tables: BTreeMap<String, Table>,
+        databases: BTreeSet<String>,
+        default_db: Option<String>,
+        databases_explicit: bool,
         next_table_id: u32,
     },
     Persistent(Box<PersistentStore>),
@@ -1165,9 +1289,14 @@ impl Default for Catalog {
 impl Catalog {
     /// Creates an empty in-memory catalog.
     pub fn new() -> Self {
+        let mut databases = BTreeSet::new();
+        databases.insert(DEFAULT_DATABASE.to_owned());
         Self {
             inner: CatalogInner::InMemory {
                 tables: BTreeMap::new(),
+                databases,
+                default_db: None,
+                databases_explicit: false,
                 next_table_id: 1,
             },
         }
@@ -1225,6 +1354,40 @@ impl Catalog {
         }
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn in_memory_parts(
+        &self,
+    ) -> Option<(&BTreeMap<String, Table>, &BTreeSet<String>, Option<&str>)> {
+        match &self.inner {
+            CatalogInner::InMemory {
+                tables,
+                databases,
+                default_db,
+                ..
+            } => Some((tables, databases, default_db.as_deref())),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn in_memory_parts_mut(
+        &mut self,
+    ) -> Option<(
+        &mut BTreeMap<String, Table>,
+        &BTreeSet<String>,
+        Option<&str>,
+    )> {
+        match &mut self.inner {
+            CatalogInner::InMemory {
+                tables,
+                databases,
+                default_db,
+                ..
+            } => Some((tables, databases, default_db.as_deref())),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
     /// Flushes and durably syncs all dirty pages if this catalog is persistent.
     pub fn flush(&mut self) -> Result<(), SqlError> {
         match &mut self.inner {
@@ -1243,9 +1406,242 @@ impl Catalog {
 
     pub fn clear(&mut self) {
         match &mut self.inner {
-            CatalogInner::InMemory { tables, .. } => tables.clear(),
+            CatalogInner::InMemory {
+                tables,
+                databases,
+                default_db,
+                databases_explicit,
+                ..
+            } => {
+                tables.clear();
+                databases.clear();
+                databases.insert(DEFAULT_DATABASE.to_owned());
+                *default_db = None;
+                *databases_explicit = false;
+            }
             CatalogInner::Persistent(store) => {
                 let _ = store.clear_all_tables();
+            }
+        }
+    }
+
+    /// Returns the set of user databases currently tracked by this catalog (sorted).
+    pub fn databases_set(&self) -> &BTreeSet<String> {
+        match &self.inner {
+            CatalogInner::InMemory { databases, .. } => databases,
+            CatalogInner::Persistent(store) => store.databases_set(),
+        }
+    }
+
+    /// Returns all user database names in sorted order.
+    pub fn databases(&self) -> Vec<String> {
+        self.databases_set().iter().cloned().collect()
+    }
+
+    /// Returns the explicit default database name if configured (`None` means `DEFAULT_DATABASE`).
+    pub fn default_database(&self) -> Option<&str> {
+        match &self.inner {
+            CatalogInner::InMemory { default_db, .. } => default_db.as_deref(),
+            CatalogInner::Persistent(store) => store.default_database(),
+        }
+    }
+
+    /// Returns the effective default database name whose tables use unqualified storage keys.
+    pub fn effective_default_db(&self) -> &str {
+        self.default_database().unwrap_or(DEFAULT_DATABASE)
+    }
+
+    /// Returns whether databases have been explicitly seeded or loaded from a V6 catalog.
+    pub fn databases_explicit(&self) -> bool {
+        match &self.inner {
+            CatalogInner::InMemory {
+                databases_explicit, ..
+            } => *databases_explicit,
+            CatalogInner::Persistent(store) => store.databases_explicit(),
+        }
+    }
+
+    /// Resolves `db` (case-insensitively) to its canonical stored database name.
+    pub fn resolve_database(&self, db: &str) -> Option<String> {
+        resolve_database_in_set(self.databases_set(), db).map(str::to_owned)
+    }
+
+    /// Returns `true` if a user database matching `db` (case-insensitively) exists.
+    pub fn has_database(&self, db: &str) -> bool {
+        resolve_database_in_set(self.databases_set(), db).is_some()
+    }
+
+    /// Resolves `(db, table)` to its canonical storage key if `db` and `table` exist.
+    pub fn resolve_table_key(&self, db: &str, table: &str) -> Option<String> {
+        let canonical_db = resolve_database_in_set(self.databases_set(), db)?;
+        let eff_default = self.effective_default_db();
+        let key = encode_storage_table_key(canonical_db, table, eff_default);
+        self.has_table(&key).then_some(key)
+    }
+
+    /// Seeds or ensures a startup database exists (used by `LoopbackServer --database` and
+    /// single-DB `Session` initialization on pristine or legacy V1–V5 catalogs).
+    pub fn ensure_startup_database(
+        &mut self,
+        db: &str,
+        persist_if_new: bool,
+    ) -> Result<(), SqlError> {
+        if db.is_empty() || is_reserved_database_name(db) {
+            return Ok(());
+        }
+        match &mut self.inner {
+            CatalogInner::InMemory {
+                databases,
+                default_db,
+                databases_explicit,
+                ..
+            } => {
+                if !*databases_explicit {
+                    if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
+                        return Ok(());
+                    }
+                    databases.clear();
+                    databases.insert(db.to_owned());
+                    *default_db = Some(db.to_owned());
+                    *databases_explicit = true;
+                    return Ok(());
+                }
+                if persist_if_new && resolve_database_in_set(databases, db).is_none() {
+                    databases.insert(db.to_owned());
+                }
+                Ok(())
+            }
+            CatalogInner::Persistent(store) => store
+                .ensure_startup_database(db, persist_if_new)
+                .map_err(SqlError::from),
+        }
+    }
+
+    /// Creates a new database in an in-memory or persistent owned catalog.
+    /// Returns `Ok(true)` if created, `Ok(false)` if it already existed and `if_not_exists` is true.
+    pub fn create_database(
+        &mut self,
+        db: &str,
+        if_not_exists: bool,
+        span: Option<Span>,
+    ) -> Result<bool, SqlError> {
+        validate_database_name(db, span)?;
+        match &mut self.inner {
+            CatalogInner::InMemory {
+                databases,
+                databases_explicit,
+                ..
+            } => {
+                if resolve_database_in_set(databases, db).is_some() {
+                    if if_not_exists {
+                        return Ok(false);
+                    }
+                    return Err(SqlError::database_exists(db, span));
+                }
+                databases.insert(db.to_owned());
+                *databases_explicit = true;
+                Ok(true)
+            }
+            CatalogInner::Persistent(store) => {
+                if resolve_database_in_set(store.databases_set(), db).is_some() {
+                    if if_not_exists {
+                        return Ok(false);
+                    }
+                    return Err(SqlError::database_exists(db, span));
+                }
+                store.create_database(db).map_err(SqlError::from)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Drops a database and all of its tables from an in-memory catalog, validating that no
+    /// surviving table in another database has a foreign key referencing a table in `db`.
+    /// Returns `(Some(canonical_db), dropped_table_ids)` if dropped, or `(None, Vec::new())` if
+    /// missing with `if_exists`.
+    pub fn drop_database_in_memory(
+        &mut self,
+        db: &str,
+        if_exists: bool,
+        span: Option<Span>,
+    ) -> Result<(Option<String>, Vec<u32>), SqlError> {
+        let CatalogInner::InMemory {
+            tables,
+            databases,
+            default_db,
+            databases_explicit,
+            ..
+        } = &mut self.inner
+        else {
+            return Err(SqlError::unsupported(
+                "drop_database_in_memory called on persistent catalog",
+                span,
+            ));
+        };
+        let Some(canonical_db) = resolve_database_in_set(databases, db).map(str::to_owned) else {
+            if if_exists {
+                return Ok((None, Vec::new()));
+            }
+            return Err(SqlError::cant_drop_database(db, span));
+        };
+        let eff_default = default_db.as_deref().unwrap_or(DEFAULT_DATABASE);
+        validate_drop_database_fk_safety(
+            &canonical_db,
+            eff_default,
+            tables.iter().map(|(k, t)| (k.as_str(), &t.schema)),
+        )?;
+
+        let keys_to_drop: Vec<String> = tables
+            .keys()
+            .filter(|k| {
+                split_storage_table_key(k, eff_default)
+                    .0
+                    .eq_ignore_ascii_case(&canonical_db)
+            })
+            .cloned()
+            .collect();
+        let mut dropped_tids = Vec::with_capacity(keys_to_drop.len());
+        for k in keys_to_drop {
+            if let Some(t) = tables.remove(&k) {
+                dropped_tids.push(t.table_id);
+            }
+        }
+        databases.remove(&canonical_db);
+        *databases_explicit = true;
+        Ok((Some(canonical_db), dropped_tids))
+    }
+
+    pub fn create_table_in_db_with_auto_inc(
+        &mut self,
+        db: &str,
+        schema: TableSchema,
+        initial_auto_inc: u64,
+    ) -> Result<u32, SqlError> {
+        let canonical_db = self
+            .resolve_database(db)
+            .ok_or_else(|| SqlError::unknown_database(db, None))?;
+        let eff_default = self.effective_default_db().to_owned();
+        let storage_key = encode_storage_table_key(&canonical_db, &schema.name, &eff_default);
+        if self.has_table(&storage_key) {
+            return Err(SqlError::duplicate_table(&schema.name, None));
+        }
+        let start = initial_auto_inc.max(1);
+        match &mut self.inner {
+            CatalogInner::InMemory {
+                tables,
+                next_table_id,
+                ..
+            } => {
+                let tid = *next_table_id;
+                *next_table_id = next_table_id.saturating_add(1);
+                tables.insert(storage_key, Table::with_id_and_auto_inc(tid, schema, start));
+                Ok(tid)
+            }
+            CatalogInner::Persistent(store) => {
+                let entry = store
+                    .create_table_keyed_with_auto_inc(storage_key, schema, start)
+                    .map_err(SqlError::from)?;
+                Ok(entry.table_id)
             }
         }
     }
@@ -1316,26 +1712,33 @@ impl Catalog {
         schema: TableSchema,
         initial_auto_inc: u64,
     ) -> Result<u32, SqlError> {
-        if self.has_table(&schema.name) {
-            return Err(SqlError::duplicate_table(&schema.name, None));
-        }
-        let start = initial_auto_inc.max(1);
-        match &mut self.inner {
-            CatalogInner::InMemory {
-                tables,
-                next_table_id,
-            } => {
-                let tid = *next_table_id;
-                *next_table_id = next_table_id.saturating_add(1);
-                let name = schema.name.clone();
-                tables.insert(name, Table::with_id_and_auto_inc(tid, schema, start));
-                Ok(tid)
+        let default_db = self.effective_default_db().to_owned();
+        if self.has_database(&default_db) {
+            self.create_table_in_db_with_auto_inc(&default_db, schema, initial_auto_inc)
+        } else {
+            // Direct low-level Catalog::create_table fallback when default DB was dropped.
+            if self.has_table(&schema.name) {
+                return Err(SqlError::duplicate_table(&schema.name, None));
             }
-            CatalogInner::Persistent(store) => {
-                let entry = store
-                    .create_table_with_auto_inc(schema, start)
-                    .map_err(SqlError::from)?;
-                Ok(entry.table_id)
+            let start = initial_auto_inc.max(1);
+            match &mut self.inner {
+                CatalogInner::InMemory {
+                    tables,
+                    next_table_id,
+                    ..
+                } => {
+                    let tid = *next_table_id;
+                    *next_table_id = next_table_id.saturating_add(1);
+                    let name = schema.name.clone();
+                    tables.insert(name, Table::with_id_and_auto_inc(tid, schema, start));
+                    Ok(tid)
+                }
+                CatalogInner::Persistent(store) => {
+                    let entry = store
+                        .create_table_with_auto_inc(schema, start)
+                        .map_err(SqlError::from)?;
+                    Ok(entry.table_id)
+                }
             }
         }
     }
@@ -1838,7 +2241,115 @@ impl SharedCatalog {
         self.lock().table_count()
     }
 
+    pub fn databases(&self) -> Vec<String> {
+        self.lock().databases()
+    }
+
+    pub fn resolve_database(&self, db: &str) -> Option<String> {
+        self.lock().resolve_database(db)
+    }
+
+    pub fn has_database(&self, db: &str) -> bool {
+        self.lock().has_database(db)
+    }
+
+    /// Seeds or ensures a startup database exists obeying the strict lock hierarchy
+    /// (`L0 -> L1.5 -> L2`) when persisting to WAL.
+    pub fn ensure_startup_database(&self, db: &str, persist_if_new: bool) -> Result<(), SqlError> {
+        if db.is_empty() || is_reserved_database_name(db) {
+            return Ok(());
+        }
+        // Fast path: check under L2 without acquiring L0 write lock if no catalog mutation is
+        // needed. Taking L0 write on every `Session::with_shared_catalog` would stall behind
+        // active concurrent transactions holding L0 read locks.
+        {
+            let cat = self.lock();
+            let needs_change = if !cat.databases_explicit() {
+                !db.eq_ignore_ascii_case(DEFAULT_DATABASE)
+            } else {
+                persist_if_new && !cat.has_database(db)
+            };
+            if !needs_change {
+                return Ok(());
+            }
+        }
+        let schema_write = self.schema_lock.write();
+        let (changed, maybe_ticket) = {
+            let _cp_read = self.checkpoint_gate.read();
+            let mut cat = self.lock();
+            if let Some(store) = cat.persistent_store_mut() {
+                store
+                    .ensure_startup_database_staged(db, persist_if_new)
+                    .map_err(SqlError::from)?
+            } else {
+                let had_db = cat.has_database(db);
+                let was_explicit = cat.databases_explicit();
+                cat.ensure_startup_database(db, persist_if_new)?;
+                (
+                    had_db != cat.has_database(db) || was_explicit != cat.databases_explicit(),
+                    None,
+                )
+            }
+        };
+        let needs_cp = if let Some(ticket) = maybe_ticket {
+            self.commit_staged_ticket_no_checkpoint(ticket)
+                .map_err(SqlError::from)?
+        } else {
+            false
+        };
+        if changed {
+            self.bump_schema_version();
+        }
+        drop(schema_write);
+        if needs_cp {
+            self.try_checkpoint().map_err(SqlError::from)?;
+        }
+        Ok(())
+    }
+
     pub fn estimated_memory_bytes(&self) -> usize {
         self.lock().estimated_memory_bytes()
     }
+}
+
+/// Validates that dropping `target_db` will not break any foreign key on a table in ANOTHER
+/// database referencing a table inside `target_db`.
+pub fn validate_drop_database_fk_safety<'a>(
+    target_db: &str,
+    effective_default_db: &str,
+    tables: impl IntoIterator<Item = (&'a str, &'a TableSchema)>,
+) -> Result<(), SqlError> {
+    let all: Vec<(&'a str, &'a TableSchema)> = tables.into_iter().collect();
+    let mut dropped_exact: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    let mut dropped_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for &(storage_key, schema) in &all {
+        let (db, _) = split_storage_table_key(storage_key, effective_default_db);
+        if db.eq_ignore_ascii_case(target_db) {
+            dropped_exact.insert(schema.name.as_str());
+            dropped_lower.insert(schema.name.to_ascii_lowercase());
+        }
+    }
+    if dropped_exact.is_empty() {
+        return Ok(());
+    }
+    for &(storage_key, child_schema) in &all {
+        let (child_db, _) = split_storage_table_key(storage_key, effective_default_db);
+        if child_db.eq_ignore_ascii_case(target_db) {
+            continue;
+        }
+        for fk in &child_schema.foreign_keys {
+            let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
+            if parent_db.eq_ignore_ascii_case(target_db)
+                && (dropped_exact.contains(fk.ref_table.as_str())
+                    || dropped_lower.contains(&fk.ref_table.to_ascii_lowercase()))
+            {
+                return Err(SqlError::cannot_drop_fk_parent(
+                    &fk.ref_table,
+                    &fk.name,
+                    &child_schema.name,
+                ));
+            }
+        }
+    }
+    Ok(())
 }

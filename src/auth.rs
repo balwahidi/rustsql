@@ -281,6 +281,22 @@ impl Account {
         mask
     }
 
+    pub fn has_any_database_priv(&self, db: &str) -> bool {
+        if !self.global_privs.is_empty() {
+            return true;
+        }
+        if self
+            .db_privs
+            .iter()
+            .any(|(k_db, &p)| k_db.eq_ignore_ascii_case(db) && !p.is_empty())
+        {
+            return true;
+        }
+        self.table_privs
+            .iter()
+            .any(|((k_db, _), &p)| k_db.eq_ignore_ascii_case(db) && !p.is_empty())
+    }
+
     pub fn render_grants(&self) -> Vec<String> {
         let mut out = Vec::new();
         let user_spec = format!("'{}'@'{}'", self.username, self.host);
@@ -526,6 +542,49 @@ impl AccountStore {
                 .and_then(|k| guard.accounts.get(&k))
         });
         acct.is_some_and(|a| !a.effective_privs(Some(db), Some(table)).is_empty())
+    }
+
+    /// Returns true if `user@host` has any privilege on database `db` (global, DB-level, or on
+    /// any table inside `db`). Used for `SHOW DATABASES`, `USE db`, `COM_INIT_DB`, and
+    /// `INFORMATION_SCHEMA.SCHEMATA`.
+    pub fn has_any_database_privilege(&self, username: &str, host: &str, db: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        let acct = guard.accounts.get(&key).or_else(|| {
+            Self::find_account_key(&guard.accounts, username, None)
+                .and_then(|k| guard.accounts.get(&k))
+        });
+        acct.is_some_and(|a| a.has_any_database_priv(db))
+    }
+
+    /// Checks whether `user@host` holds `required` database-level (or global) privilege on `db`.
+    /// Returns MySQL `1044 / 42000` (`Access denied for user '...'@'...' to database '...'`) on failure.
+    pub fn check_database_privilege(
+        &self,
+        username: &str,
+        host: &str,
+        db: &str,
+        required: Privilege,
+        span: Option<Span>,
+    ) -> Result<(), SqlError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        let acct = guard.accounts.get(&key).or_else(|| {
+            Self::find_account_key(&guard.accounts, username, None)
+                .and_then(|k| guard.accounts.get(&k))
+        });
+        let allowed = acct.is_some_and(|a| a.effective_privs(Some(db), None).contains(required));
+        if allowed {
+            Ok(())
+        } else {
+            Err(SqlError::db_access_denied(username, host, db, span))
+        }
     }
 
     /// `CREATE USER [IF NOT EXISTS] 'user'[@'host'] IDENTIFIED BY 'password'`.
