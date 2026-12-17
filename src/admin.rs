@@ -1039,6 +1039,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         last_insert_id: 0,
         now_utc_us: crate::types::current_utc_datetime_us(),
         active_views: &[],
+        string_wire_params: &[],
     };
 
     let mut warnings = Vec::new();
@@ -1560,13 +1561,34 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         AlterTableAction::ModifyColumn(col_ast) => {
             let col_name = col_ast.name.name.as_ref();
             let operation = format!("MODIFY COLUMN {col_name}");
-            if schema.find_column(col_name).is_none() {
-                precheck_errors.push(format!("Unknown column '{col_name}' in '{table_name}'"));
-            }
             let est_bytes: u64 = existing_rows
                 .iter()
                 .map(|r| encode_row(r).len() as u64)
                 .sum();
+            match crate::session::plan_modify_or_change_column(
+                &schema,
+                &col_ast.name,
+                col_ast,
+                &all_schemas,
+                existing_rows,
+                0,
+                eval_ctx,
+            ) {
+                Ok((new_schema, new_rows, _, _)) => {
+                    if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
+                        &schema,
+                        &new_schema,
+                        col_name,
+                        col_name,
+                        &new_rows,
+                        &all_schemas,
+                        &mut |tbl| scan_catalog_table_rows(catalog, tbl),
+                    ) {
+                        precheck_errors.push(err.message);
+                    }
+                }
+                Err(err) => precheck_errors.push(err.message),
+            }
             let requires_table_rewrite = row_count > 0;
             Ok(MigrationPreview {
                 table: table_name,
@@ -1586,16 +1608,34 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         }
         AlterTableAction::ChangeColumn { old_name, new_col } => {
             let operation = format!("CHANGE COLUMN {} {}", old_name.name, new_col.name.name);
-            if schema.find_column(old_name.name.as_ref()).is_none() {
-                precheck_errors.push(format!(
-                    "Unknown column '{}' in '{table_name}'",
-                    old_name.name
-                ));
-            }
             let est_bytes: u64 = existing_rows
                 .iter()
                 .map(|r| encode_row(r).len() as u64)
                 .sum();
+            match crate::session::plan_modify_or_change_column(
+                &schema,
+                old_name,
+                new_col,
+                &all_schemas,
+                existing_rows,
+                0,
+                eval_ctx,
+            ) {
+                Ok((new_schema, new_rows, _, _)) => {
+                    if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
+                        &schema,
+                        &new_schema,
+                        old_name.name.as_ref(),
+                        new_col.name.name.as_ref(),
+                        &new_rows,
+                        &all_schemas,
+                        &mut |tbl| scan_catalog_table_rows(catalog, tbl),
+                    ) {
+                        precheck_errors.push(err.message);
+                    }
+                }
+                Err(err) => precheck_errors.push(err.message),
+            }
             let requires_table_rewrite = row_count > 0;
             Ok(MigrationPreview {
                 table: table_name,

@@ -19,7 +19,7 @@ use crate::json::{
     parse_json_path, require_single_target_path,
 };
 use crate::lexer::{Lexer, TokenKind};
-use crate::parser::{parse_expr_standalone, parse_query_body_standalone};
+use crate::parser::{MAX_STORED_SQL_BYTES, parse_expr_standalone, parse_query_body_standalone};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
 use crate::storage::format::{
     INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, RowColFilter, decode_u64_key,
@@ -49,6 +49,7 @@ pub struct EvalCtx<'a> {
     pub last_insert_id: u64,
     pub now_utc_us: i64,
     pub active_views: &'a [String],
+    pub string_wire_params: &'a [bool],
 }
 
 impl EvalCtx<'_> {
@@ -1199,6 +1200,10 @@ pub enum EvalValue<'a> {
     Text(Cow<'a, str>),
     Json(Cow<'a, str>),
     Bytes(Cow<'a, [u8]>),
+    /// Non-UTF-8 raw bytes received from a MySQL string wire parameter (`MYSQL_TYPE_VAR_STRING` /
+    /// `STRING` / `VARCHAR`): accepted by binary columns (`BLOB`/`VARBINARY`/`BINARY`), but NOT
+    /// coerced as big-endian integers into numeric columns (`Finding #7`).
+    RawStringBytes(Cow<'a, [u8]>),
 }
 
 impl EvalValue<'_> {
@@ -1214,6 +1219,7 @@ impl EvalValue<'_> {
             Self::Text(s) => EvalValue::Text(Cow::Owned(s.into_owned())),
             Self::Json(s) => EvalValue::Json(Cow::Owned(s.into_owned())),
             Self::Bytes(b) => EvalValue::Bytes(Cow::Owned(b.into_owned())),
+            Self::RawStringBytes(b) => EvalValue::RawStringBytes(Cow::Owned(b.into_owned())),
         }
     }
 
@@ -1236,7 +1242,9 @@ impl EvalValue<'_> {
             Self::DateTime(us) => Ok(Value::DateTime(*us)),
             Self::Text(s) => Ok(Value::Text(s.as_ref().to_owned())),
             Self::Json(s) => Ok(Value::Json(s.as_ref().to_owned().into_boxed_str())),
-            Self::Bytes(b) => Ok(Value::Bytes(b.as_ref().to_vec().into_boxed_slice())),
+            Self::Bytes(b) | Self::RawStringBytes(b) => {
+                Ok(Value::Bytes(b.as_ref().to_vec().into_boxed_slice()))
+            }
         }
     }
 }
@@ -1270,7 +1278,9 @@ fn eval_value_to_string(val: &EvalValue<'_>) -> String {
         EvalValue::DateTime(us) => format_datetime(*us),
         EvalValue::Text(s) => s.as_ref().to_owned(),
         EvalValue::Json(s) => s.as_ref().to_owned(),
-        EvalValue::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+            String::from_utf8_lossy(b).into_owned()
+        }
     }
 }
 
@@ -1964,6 +1974,7 @@ pub fn coerce_for_column(
             | EvalValue::Date(_)
             | EvalValue::DateTime(_)
             | EvalValue::Json(_)
+            | EvalValue::RawStringBytes(_)
             | EvalValue::Null => Err(SqlError::type_error(
                 format!(
                     "Incorrect integer value for column '{}' at row {row_num}",
@@ -2012,6 +2023,7 @@ pub fn coerce_for_column(
             | EvalValue::Date(_)
             | EvalValue::DateTime(_)
             | EvalValue::Json(_)
+            | EvalValue::RawStringBytes(_)
             | EvalValue::Null => Err(SqlError::type_error(
                 format!(
                     "Incorrect integer value for column '{}' at row {row_num}",
@@ -2061,6 +2073,7 @@ pub fn coerce_for_column(
             | EvalValue::Date(_)
             | EvalValue::DateTime(_)
             | EvalValue::Json(_)
+            | EvalValue::RawStringBytes(_)
             | EvalValue::Null => Err(SqlError::type_error(
                 format!(
                     "Incorrect integer value for column '{}' at row {row_num}",
@@ -2094,15 +2107,17 @@ pub fn coerce_for_column(
                     ))
                 }
             }
-            EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Json(_) | EvalValue::Null => {
-                Err(SqlError::type_error(
-                    format!(
-                        "Incorrect double value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                ))
-            }
+            EvalValue::Date(_)
+            | EvalValue::DateTime(_)
+            | EvalValue::Json(_)
+            | EvalValue::RawStringBytes(_)
+            | EvalValue::Null => Err(SqlError::type_error(
+                format!(
+                    "Incorrect double value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )),
         },
         ColumnType::Decimal { precision, scale } => match val {
             EvalValue::Decimal(d) => {
@@ -2167,15 +2182,17 @@ pub fn coerce_for_column(
                     None,
                 )),
             },
-            EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Json(_) | EvalValue::Null => {
-                Err(SqlError::type_error(
-                    format!(
-                        "Incorrect decimal value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                ))
-            }
+            EvalValue::Date(_)
+            | EvalValue::DateTime(_)
+            | EvalValue::Json(_)
+            | EvalValue::RawStringBytes(_)
+            | EvalValue::Null => Err(SqlError::type_error(
+                format!(
+                    "Incorrect decimal value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )),
         },
         ColumnType::Date => match val {
             EvalValue::Date(d) => Ok(Value::Date(d)),
@@ -2260,25 +2277,31 @@ pub fn coerce_for_column(
             EvalValue::Text(s) | EvalValue::Json(s) => {
                 coerce_string_len(s, max_chars as usize, col, row_num, strict_mode)
             }
-            EvalValue::Bytes(b) => match String::from_utf8(b.into_owned()) {
-                Ok(s) => {
-                    coerce_string_len(Cow::Owned(s), max_chars as usize, col, row_num, strict_mode)
-                }
-                Err(_) if !strict_mode => coerce_string_len(
-                    Cow::Owned(String::new()),
-                    max_chars as usize,
-                    col,
-                    row_num,
-                    strict_mode,
-                ),
-                Err(_) => Err(SqlError::type_error(
-                    format!(
-                        "Incorrect string value for column '{}' at row {row_num}",
-                        col.name
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+                match String::from_utf8(b.into_owned()) {
+                    Ok(s) => coerce_string_len(
+                        Cow::Owned(s),
+                        max_chars as usize,
+                        col,
+                        row_num,
+                        strict_mode,
                     ),
-                    None,
-                )),
-            },
+                    Err(_) if !strict_mode => coerce_string_len(
+                        Cow::Owned(String::new()),
+                        max_chars as usize,
+                        col,
+                        row_num,
+                        strict_mode,
+                    ),
+                    Err(_) => Err(SqlError::type_error(
+                        format!(
+                            "Incorrect string value for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    )),
+                }
+            }
             EvalValue::Decimal(d) => coerce_string_len(
                 Cow::Owned(d.to_string()),
                 max_chars as usize,
@@ -2314,22 +2337,24 @@ pub fn coerce_for_column(
             EvalValue::Text(s) | EvalValue::Json(s) => {
                 coerce_string_len(s, MAX_TEXT_CHARS, col, row_num, strict_mode)
             }
-            EvalValue::Bytes(b) => match String::from_utf8(b.into_owned()) {
-                Ok(s) => {
-                    coerce_string_len(Cow::Owned(s), MAX_TEXT_CHARS, col, row_num, strict_mode)
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+                match String::from_utf8(b.into_owned()) {
+                    Ok(s) => {
+                        coerce_string_len(Cow::Owned(s), MAX_TEXT_CHARS, col, row_num, strict_mode)
+                    }
+                    Err(err) if !strict_mode => {
+                        let s = String::from_utf8_lossy(err.as_bytes()).into_owned();
+                        coerce_string_len(Cow::Owned(s), MAX_TEXT_CHARS, col, row_num, strict_mode)
+                    }
+                    Err(_) => Err(SqlError::type_error(
+                        format!(
+                            "Incorrect string value for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    )),
                 }
-                Err(err) if !strict_mode => {
-                    let s = String::from_utf8_lossy(err.as_bytes()).into_owned();
-                    coerce_string_len(Cow::Owned(s), MAX_TEXT_CHARS, col, row_num, strict_mode)
-                }
-                Err(_) => Err(SqlError::type_error(
-                    format!(
-                        "Incorrect string value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                )),
-            },
+            }
             other => coerce_string_len(
                 Cow::Owned(eval_value_to_string(&other)),
                 MAX_TEXT_CHARS,
@@ -2373,7 +2398,7 @@ pub fn coerce_for_column(
         },
         ColumnType::Blob => {
             let bytes = match val {
-                EvalValue::Bytes(b) => b.into_owned(),
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
@@ -2381,7 +2406,7 @@ pub fn coerce_for_column(
         }
         ColumnType::VarBinary(max_bytes) => {
             let mut bytes = match val {
-                EvalValue::Bytes(b) => b.into_owned(),
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
@@ -2397,7 +2422,7 @@ pub fn coerce_for_column(
         }
         ColumnType::Binary(fixed_bytes) => {
             let mut bytes = match val {
-                EvalValue::Bytes(b) => b.into_owned(),
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => b.into_owned(),
                 EvalValue::Text(s) | EvalValue::Json(s) => s.into_owned().into_bytes(),
                 other => eval_value_to_string(&other).into_bytes(),
             };
@@ -5497,12 +5522,13 @@ fn check_col_const_type_compat(
                 ))
             }
         }
-        (ColumnType::Varchar(_) | ColumnType::Text, EvalValue::Text(_) | EvalValue::Bytes(_)) => {
-            Ok(())
-        }
+        (
+            ColumnType::Varchar(_) | ColumnType::Text,
+            EvalValue::Text(_) | EvalValue::Bytes(_) | EvalValue::RawStringBytes(_),
+        ) => Ok(()),
         (
             ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob,
-            EvalValue::Bytes(_) | EvalValue::Text(_),
+            EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) | EvalValue::Text(_),
         ) => Ok(()),
         (ColumnType::Json, _) => Ok(()),
         (
@@ -5556,7 +5582,9 @@ fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlE
         EvalValue::DateTime(us) => Ok(JsonValue::String(format_datetime(*us))),
         EvalValue::Text(s) => Ok(JsonValue::String(s.as_ref().to_owned())),
         EvalValue::Json(s) => parse_json(s, Some(span)),
-        EvalValue::Bytes(b) => Ok(JsonValue::String(String::from_utf8_lossy(b).into_owned())),
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+            Ok(JsonValue::String(String::from_utf8_lossy(b).into_owned()))
+        }
     }
 }
 
@@ -5683,9 +5711,16 @@ fn compare_eval_values(
             }
         },
         (EvalValue::Text(a), EvalValue::Text(b)) => a.as_ref().cmp(b.as_ref()),
-        (EvalValue::Bytes(a), EvalValue::Bytes(b)) => a.as_ref().cmp(b.as_ref()),
-        (EvalValue::Bytes(a), EvalValue::Text(b)) => a.as_ref().cmp(b.as_bytes()),
-        (EvalValue::Text(a), EvalValue::Bytes(b)) => a.as_bytes().cmp(b.as_ref()),
+        (
+            EvalValue::Bytes(a) | EvalValue::RawStringBytes(a),
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b),
+        ) => a.as_ref().cmp(b.as_ref()),
+        (EvalValue::Bytes(a) | EvalValue::RawStringBytes(a), EvalValue::Text(b)) => {
+            a.as_ref().cmp(b.as_bytes())
+        }
+        (EvalValue::Text(a), EvalValue::Bytes(b) | EvalValue::RawStringBytes(b)) => {
+            a.as_bytes().cmp(b.as_ref())
+        }
         (EvalValue::Bytes(a), EvalValue::Int(b)) => match bytes_to_u64_be(a) {
             Some(u) => i128::from(u).cmp(b),
             None => Ordering::Greater,
@@ -6059,6 +6094,11 @@ fn eval_cast_to_i128(
             _ if !strict_mode => Ok(0),
             _ => Err(SqlError::invalid_cast_value(target_label, s, Some(span))),
         },
+        EvalValue::RawStringBytes(_) => Err(SqlError::invalid_cast_value(
+            target_label,
+            "<binary>",
+            Some(span),
+        )),
         EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
             Some(u) => Ok(i128::from(u)),
             None => {
@@ -6214,6 +6254,13 @@ fn eval_cast_value(
                         .map_err(|_| SqlError::invalid_cast_value("DECIMAL", &inner, Some(span)))?,
                     _ => return Err(SqlError::invalid_cast_value("DECIMAL", s, Some(span))),
                 },
+                EvalValue::RawStringBytes(_) => {
+                    return Err(SqlError::invalid_cast_value(
+                        "DECIMAL",
+                        "<binary>",
+                        Some(span),
+                    ));
+                }
                 EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
                     Some(u) => DecimalVal::from_i128(i128::from(u)),
                     None => {
@@ -6304,6 +6351,11 @@ fn eval_cast_value(
                 },
                 _ => Err(SqlError::invalid_cast_value("DOUBLE", s, Some(span))),
             },
+            EvalValue::RawStringBytes(_) => Err(SqlError::invalid_cast_value(
+                "DOUBLE",
+                "<binary>",
+                Some(span),
+            )),
             EvalValue::Bytes(b) => match bytes_to_u64_be(b) {
                 Some(u) => Ok(EvalValue::Float(normalize_f64(u as f64))),
                 None => Err(SqlError::scalar_out_of_range(
@@ -6409,7 +6461,7 @@ fn eval_value_in_family(v: &EvalValue<'_>) -> Option<CachedInFamily> {
         EvalValue::Text(_) => Some(CachedInFamily::Text),
         EvalValue::Date(_) | EvalValue::DateTime(_) => Some(CachedInFamily::Temporal),
         EvalValue::Json(_) => Some(CachedInFamily::Json),
-        EvalValue::Bytes(_) => Some(CachedInFamily::Bytes),
+        EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => Some(CachedInFamily::Bytes),
     }
 }
 
@@ -6477,7 +6529,9 @@ fn eval_in_set(
             EvalValue::DateTime(us) => Some(Value::DateTime(*us)),
             EvalValue::Text(s) => Some(Value::Text(s.as_ref().to_owned())),
             EvalValue::Json(s) => Some(Value::Json(s.as_ref().to_owned().into_boxed_str())),
-            EvalValue::Bytes(b) => Some(Value::Bytes(b.as_ref().to_vec().into_boxed_slice())),
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+                Some(Value::Bytes(b.as_ref().to_vec().into_boxed_slice()))
+            }
         };
         if let Some(lhs_val) = lhs_val_opt {
             if cached.set.contains(&GroupKey(lhs_val)) {
@@ -7179,7 +7233,8 @@ fn eval_bool_with_upsert(
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
                 | EvalValue::Text(_)
-                | EvalValue::Json(_) => Err(SqlError::type_error(
+                | EvalValue::Json(_)
+                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
                     "Boolean expression expected",
                     Some(expr.span),
                 )),
@@ -7742,6 +7797,7 @@ fn eval_scalar_func<'a>(
                     _ => true,
                 },
                 EvalValue::Bytes(ref b) => bytes_to_u64_be(b).is_some_and(|u| u != 0),
+                EvalValue::RawStringBytes(_) => false,
             };
             if is_true {
                 eval_expr_with_upsert(
@@ -7776,7 +7832,7 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Null);
             }
             let len = match &v {
-                EvalValue::Bytes(b) => match func {
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => match func {
                     ScalarFunc::BitLength => b.len() * 8,
                     ScalarFunc::Length | ScalarFunc::CharLength => b.len(),
                     _ => unreachable!(),
@@ -8178,7 +8234,8 @@ fn eval_scalar_func<'a>(
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
                 | EvalValue::Json(_)
-                | EvalValue::Bytes(_) => Err(SqlError::type_error(
+                | EvalValue::Bytes(_)
+                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
                     "ABS requires numeric argument",
                     Some(span),
                 )),
@@ -8266,6 +8323,7 @@ fn eval_scalar_func<'a>(
                 | EvalValue::DateTime(_)
                 | EvalValue::Json(_)
                 | EvalValue::Bytes(_)
+                | EvalValue::RawStringBytes(_)
                 | EvalValue::Null => Err(SqlError::type_error(
                     "ROUND requires numeric argument",
                     Some(span),
@@ -8308,7 +8366,8 @@ fn eval_scalar_func<'a>(
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
                 | EvalValue::Json(_)
-                | EvalValue::Bytes(_) => Err(SqlError::type_error(
+                | EvalValue::Bytes(_)
+                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
                     "FLOOR/CEIL requires numeric argument",
                     Some(span),
                 )),
@@ -8411,7 +8470,7 @@ fn eval_scalar_func<'a>(
                     "{:X}",
                     d.to_i128_rounded() as i64 as u64
                 )))),
-                EvalValue::Bytes(b) => {
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
                     let mut out = String::with_capacity(b.len() * 2);
                     for byte in b.as_ref() {
                         use std::fmt::Write as _;
@@ -8438,10 +8497,12 @@ fn eval_scalar_func<'a>(
                 return Ok(EvalValue::Null);
             }
             let s = match &v {
-                EvalValue::Bytes(b) => match std::str::from_utf8(b) {
-                    Ok(s) => s.to_owned(),
-                    Err(_) => return Ok(EvalValue::Null),
-                },
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+                    match std::str::from_utf8(b) {
+                        Ok(s) => s.to_owned(),
+                        Err(_) => return Ok(EvalValue::Null),
+                    }
+                }
                 other => eval_value_to_string(other),
             };
             match crate::lexer::decode_hex_digits(s.as_bytes(), true) {
@@ -8940,7 +9001,13 @@ fn eval_expr_with_upsert<'a>(
             let val = params
                 .get(*idx)
                 .ok_or_else(|| SqlError::unbound_placeholder(Some(expr.span)))?;
-            Ok(value_to_eval(val))
+            if ctx.string_wire_params.get(*idx).copied().unwrap_or(false)
+                && let Value::Bytes(b) = val
+            {
+                Ok(EvalValue::RawStringBytes(Cow::Borrowed(b.as_ref())))
+            } else {
+                Ok(value_to_eval(val))
+            }
         }
         ExprKind::Column { table, column } => {
             if let Some(u) = upsert
@@ -9040,7 +9107,8 @@ fn eval_expr_with_upsert<'a>(
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
                 | EvalValue::Text(_)
-                | EvalValue::Json(_) => Err(SqlError::type_error(
+                | EvalValue::Json(_)
+                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
                     "Unary '+' requires a numeric operand",
                     Some(expr.span),
                 )),
@@ -9067,7 +9135,8 @@ fn eval_expr_with_upsert<'a>(
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
                 | EvalValue::Text(_)
-                | EvalValue::Json(_) => Err(SqlError::type_error(
+                | EvalValue::Json(_)
+                | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
                     "Unary '-' requires a numeric operand",
                     Some(expr.span),
                 )),
@@ -9479,7 +9548,8 @@ impl SumAcc {
             | EvalValue::Date(_)
             | EvalValue::DateTime(_)
             | EvalValue::Json(_)
-            | EvalValue::Bytes(_) => Err(SqlError::type_error(
+            | EvalValue::Bytes(_)
+            | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
                 format!("{func_name} requires numeric argument"),
                 Some(span),
             )),
@@ -9579,7 +9649,8 @@ impl SumAcc {
             | EvalValue::Date(_)
             | EvalValue::DateTime(_)
             | EvalValue::Json(_)
-            | EvalValue::Bytes(_) => Err(SqlError::type_error(
+            | EvalValue::Bytes(_)
+            | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
                 format!("{func_name} requires numeric argument"),
                 Some(span),
             )),
@@ -10335,7 +10406,7 @@ fn classify_bound_const(
         }
         (
             ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob,
-            EvalValue::Bytes(b),
+            EvalValue::Bytes(b) | EvalValue::RawStringBytes(b),
         ) => {
             if b.len() <= MAX_KEY_BYTES {
                 Ok(BoundConst::Exact(Value::Bytes(
@@ -19832,11 +19903,11 @@ pub fn freeze_view_definition_wildcards(
 ) -> Result<String, SqlError> {
     let body = parse_query_body_standalone(definition_sql, ctx.config)?;
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    collect_query_body_wildcard_rewrites(store, &body, ctx, None, 0, &mut replacements)?;
+    collect_query_body_wildcard_rewrites(store, &body, ctx, None, None, 0, &mut replacements)?;
     if replacements.is_empty() {
         return Ok(definition_sql.to_owned());
     }
-    replacements.sort_by_key(|(start, _, _)| *start);
+    replacements.sort_by_key(|(start, end, _)| (*start, *end));
     let mut out = String::with_capacity(definition_sql.len() + 64);
     let mut cursor = 0usize;
     for (start, end, rep) in replacements {
@@ -19848,6 +19919,13 @@ pub fn freeze_view_definition_wildcards(
         cursor = end;
     }
     out.push_str(&definition_sql[cursor..]);
+    let max_stored = ctx.config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
+    if out.len() > max_stored {
+        return Err(SqlError::limit_exceeded(
+            format!("Expanded view definition exceeds maximum stored size of {max_stored} bytes"),
+            None,
+        ));
+    }
     Ok(out)
 }
 
@@ -19856,6 +19934,7 @@ fn collect_query_body_wildcard_rewrites(
     store: &QueryStore<'_>,
     body: &QueryBody<'_>,
     ctx: EvalCtx<'_>,
+    outer: Option<&OuterScope<'_>>,
     outer_ctes: Option<&CteScope>,
     depth: usize,
     replacements: &mut Vec<(usize, usize, String)>,
@@ -19864,9 +19943,15 @@ fn collect_query_body_wildcard_rewrites(
         return Ok(());
     }
     match body {
-        QueryBody::Select(sel) => {
-            collect_select_wildcard_rewrites(store, sel, ctx, outer_ctes, depth, replacements)
-        }
+        QueryBody::Select(sel) => collect_select_wildcard_rewrites(
+            store,
+            sel,
+            ctx,
+            outer,
+            outer_ctes,
+            depth,
+            replacements,
+        ),
         QueryBody::Union(u) => {
             let owned_ctes = if u.ctes.is_empty() {
                 None
@@ -19875,6 +19960,7 @@ fn collect_query_body_wildcard_rewrites(
                     store,
                     &u.ctes,
                     ctx,
+                    outer,
                     outer_ctes,
                     depth,
                     replacements,
@@ -19884,7 +19970,7 @@ fn collect_query_body_wildcard_rewrites(
                     &u.ctes,
                     ctx,
                     &[],
-                    None,
+                    outer,
                     outer_ctes,
                     depth,
                 )?)
@@ -19894,6 +19980,7 @@ fn collect_query_body_wildcard_rewrites(
                 store,
                 &u.first,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -19903,6 +19990,18 @@ fn collect_query_body_wildcard_rewrites(
                     store,
                     &branch.select,
                     ctx,
+                    outer,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            for ob in &u.order_by {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    &ob.expr,
+                    ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -19913,10 +20012,12 @@ fn collect_query_body_wildcard_rewrites(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_cte_wildcard_rewrites(
     store: &QueryStore<'_>,
     ctes: &[CteDef<'_>],
     ctx: EvalCtx<'_>,
+    outer: Option<&OuterScope<'_>>,
     outer_ctes: Option<&CteScope>,
     depth: usize,
     replacements: &mut Vec<(usize, usize, String)>,
@@ -19927,6 +20028,7 @@ fn collect_cte_wildcard_rewrites(
             store,
             &cte.query,
             ctx,
+            outer,
             Some(&progressive),
             depth + 1,
             replacements,
@@ -19936,7 +20038,7 @@ fn collect_cte_wildcard_rewrites(
             std::slice::from_ref(cte),
             ctx,
             &[],
-            None,
+            outer,
             Some(&progressive),
             depth,
         )?;
@@ -19945,10 +20047,12 @@ fn collect_cte_wildcard_rewrites(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_expr_subquery_wildcard_rewrites(
     store: &QueryStore<'_>,
     expr: &Expr<'_>,
     ctx: EvalCtx<'_>,
+    outer: Option<&OuterScope<'_>>,
     active_ctes: Option<&CteScope>,
     depth: usize,
     replacements: &mut Vec<(usize, usize, String)>,
@@ -19958,6 +20062,7 @@ fn collect_expr_subquery_wildcard_rewrites(
             store,
             q,
             ctx,
+            outer,
             active_ctes,
             depth + 1,
             replacements,
@@ -19967,6 +20072,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 expr,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -19975,6 +20081,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 query,
                 ctx,
+                outer,
                 active_ctes,
                 depth + 1,
                 replacements,
@@ -19986,14 +20093,21 @@ fn collect_expr_subquery_wildcard_rewrites(
         | ExprKind::UnaryNeg(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
-        | ExprKind::Cast { expr: e, .. } => {
-            collect_expr_subquery_wildcard_rewrites(store, e, ctx, active_ctes, depth, replacements)
-        }
+        | ExprKind::Cast { expr: e, .. } => collect_expr_subquery_wildcard_rewrites(
+            store,
+            e,
+            ctx,
+            outer,
+            active_ctes,
+            depth,
+            replacements,
+        ),
         ExprKind::Binary { left, right, .. } => {
             collect_expr_subquery_wildcard_rewrites(
                 store,
                 left,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20002,6 +20116,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 right,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20012,6 +20127,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 base,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20020,6 +20136,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 amount,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20032,6 +20149,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 expr,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20040,6 +20158,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 low,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20048,6 +20167,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 high,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20058,6 +20178,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 expr,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20067,6 +20188,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     it,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20084,6 +20206,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 expr,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20092,6 +20215,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                 store,
                 pattern,
                 ctx,
+                outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20101,6 +20225,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     esc,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20118,6 +20243,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     op,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20128,6 +20254,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     c,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20136,6 +20263,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     r,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20146,6 +20274,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     el,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20159,6 +20288,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     a,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20172,6 +20302,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     a,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20185,6 +20316,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     a,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20195,6 +20327,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     p,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20205,6 +20338,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     &ob.expr,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20220,6 +20354,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     e,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20230,6 +20365,7 @@ fn collect_expr_subquery_wildcard_rewrites(
                     store,
                     &ob.expr,
                     ctx,
+                    outer,
                     active_ctes,
                     depth,
                     replacements,
@@ -20246,6 +20382,7 @@ fn collect_select_wildcard_rewrites(
     store: &QueryStore<'_>,
     sel: &SelectStmt<'_>,
     ctx: EvalCtx<'_>,
+    outer: Option<&OuterScope<'_>>,
     outer_ctes: Option<&CteScope>,
     depth: usize,
     replacements: &mut Vec<(usize, usize, String)>,
@@ -20253,13 +20390,21 @@ fn collect_select_wildcard_rewrites(
     let owned_ctes = if sel.ctes.is_empty() {
         None
     } else {
-        collect_cte_wildcard_rewrites(store, &sel.ctes, ctx, outer_ctes, depth, replacements)?;
+        collect_cte_wildcard_rewrites(
+            store,
+            &sel.ctes,
+            ctx,
+            outer,
+            outer_ctes,
+            depth,
+            replacements,
+        )?;
         Some(materialize_ctes_validate(
             store,
             &sel.ctes,
             ctx,
             &[],
-            None,
+            outer,
             outer_ctes,
             depth,
         )?)
@@ -20273,6 +20418,7 @@ fn collect_select_wildcard_rewrites(
             store,
             sub,
             ctx,
+            None,
             active_ctes,
             depth + 1,
             replacements,
@@ -20284,16 +20430,39 @@ fn collect_select_wildcard_rewrites(
                 store,
                 sub,
                 ctx,
+                None,
                 active_ctes,
                 depth + 1,
                 replacements,
             )?;
         }
+    }
+
+    let scope_opt = if sel.from.is_some() {
+        Some(build_query_scope_readonly(
+            store,
+            active_ctes,
+            sel,
+            ctx,
+            &[],
+            depth,
+        )?)
+    } else {
+        None
+    };
+    let child_outer = scope_opt.as_ref().map(|sc| OuterScope::Scope {
+        scope: sc,
+        parent: outer,
+    });
+    let eff_outer = child_outer.as_ref().or(outer);
+
+    for j in &sel.joins {
         if let Some(ref on_expr) = j.on {
             collect_expr_subquery_wildcard_rewrites(
                 store,
                 on_expr,
                 ctx,
+                eff_outer,
                 active_ctes,
                 depth,
                 replacements,
@@ -20301,12 +20470,7 @@ fn collect_select_wildcard_rewrites(
         }
     }
 
-    let has_wildcard = sel
-        .projection
-        .iter()
-        .any(|p| matches!(p, SelectProjectionItem::Wildcard { .. }));
-    if has_wildcard {
-        let scope = build_query_scope_readonly(store, active_ctes, sel, ctx, &[], depth)?;
+    if let Some(ref scope) = scope_opt {
         for item in &sel.projection {
             if let SelectProjectionItem::Wildcard { table, span } = item {
                 let mut cols_sql = Vec::new();
@@ -20341,28 +20505,73 @@ fn collect_select_wildcard_rewrites(
     }
 
     for item in &sel.projection {
-        if let SelectProjectionItem::Expr { expr, .. } = item {
+        if let SelectProjectionItem::Expr {
+            expr,
+            alias,
+            raw_text,
+        } = item
+        {
+            let before = replacements.len();
             collect_expr_subquery_wildcard_rewrites(
                 store,
                 expr,
                 ctx,
+                eff_outer,
                 active_ctes,
                 depth,
                 replacements,
             )?;
+            // Preserve the original unaliased column name whenever an inner wildcard inside this
+            // projection expression was rewritten so outer derived-table references and view
+            // output column names never vanish (`Finding #1`).
+            if alias.is_none() && replacements.len() > before {
+                replacements.push((
+                    expr.span.end,
+                    expr.span.end,
+                    format!(" AS {}", quote_sql_ident(raw_text)),
+                ));
+            }
         }
     }
     if let Some(ref w) = sel.where_clause {
-        collect_expr_subquery_wildcard_rewrites(store, w, ctx, active_ctes, depth, replacements)?;
+        collect_expr_subquery_wildcard_rewrites(
+            store,
+            w,
+            ctx,
+            eff_outer,
+            active_ctes,
+            depth,
+            replacements,
+        )?;
+    }
+    for g in &sel.group_by {
+        collect_expr_subquery_wildcard_rewrites(
+            store,
+            g,
+            ctx,
+            eff_outer,
+            active_ctes,
+            depth,
+            replacements,
+        )?;
     }
     if let Some(ref h) = sel.having {
-        collect_expr_subquery_wildcard_rewrites(store, h, ctx, active_ctes, depth, replacements)?;
+        collect_expr_subquery_wildcard_rewrites(
+            store,
+            h,
+            ctx,
+            eff_outer,
+            active_ctes,
+            depth,
+            replacements,
+        )?;
     }
     for ob in &sel.order_by {
         collect_expr_subquery_wildcard_rewrites(
             store,
             &ob.expr,
             ctx,
+            eff_outer,
             active_ctes,
             depth,
             replacements,
@@ -20383,10 +20592,17 @@ pub fn validate_check_constraint_expr(
     let expr = parse_expr_standalone(expr_sql, ctx.config)?;
     check_expr_disallowed_constructs(&expr, constraint_name, single_col_only, &schema.name)?;
     validate_single_table_expr(&expr, Some(schema), ctx, &[], "check constraint")?;
-    Ok(canonicalize_check_constraint_sql(
-        expr_sql,
-        ctx.config.no_backslash_escapes,
-    ))
+    let canonical = canonicalize_check_constraint_sql(expr_sql, ctx.config.no_backslash_escapes);
+    let max_stored = ctx.config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
+    if canonical.len() > max_stored {
+        return Err(SqlError::limit_exceeded(
+            format!(
+                "Canonicalized CHECK constraint '{constraint_name}' exceeds maximum stored size of {max_stored} bytes"
+            ),
+            None,
+        ));
+    }
+    Ok(canonical)
 }
 
 /// Re-validates an already-stored (canonical `no_backslash_escapes = false`) `CHECK` constraint

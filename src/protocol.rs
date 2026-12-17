@@ -11,8 +11,8 @@ use subtle::ConstantTimeEq;
 use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
-    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute, write_binary_resultset,
-    write_stmt_prepare_response,
+    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute_with_meta,
+    write_binary_resultset, write_stmt_prepare_response,
 };
 use crate::catalog::SharedCatalog;
 use crate::error::SqlError;
@@ -1944,9 +1944,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     Ok(())
                 }
             },
-            COM_STMT_EXECUTE => match decode_stmt_execute(body, &mut prepared_stmts) {
-                Ok((sql, params)) => {
-                    let exec_res = session.execute_with_params(&sql, &params);
+            COM_STMT_EXECUTE => match decode_stmt_execute_with_meta(body, &mut prepared_stmts) {
+                Ok((sql, params, string_wire_raw)) => {
+                    let exec_res =
+                        session.execute_with_params_and_meta(&sql, &params, &string_wire_raw);
                     cancel_guard.clear();
                     match exec_res {
                         Ok(QueryOutput::Exec { affected_rows, .. }) => {

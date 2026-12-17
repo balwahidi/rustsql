@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
 // Stage 7:
@@ -856,6 +856,7 @@ pub struct Session {
     cancel_flag: Option<Arc<AtomicBool>>,
     cancel_registry: Option<CancelRegistry>,
     schema_cache: SessionSchemaCache,
+    active_string_wire_params: Vec<bool>,
 }
 
 impl Default for Session {
@@ -883,6 +884,7 @@ impl Session {
             cancel_flag: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
+            active_string_wire_params: Vec::new(),
         }
     }
 
@@ -900,6 +902,7 @@ impl Session {
             cancel_flag: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
+            active_string_wire_params: Vec::new(),
         }
     }
 
@@ -929,6 +932,7 @@ impl Session {
             cancel_flag: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
+            active_string_wire_params: Vec::new(),
         }
     }
 
@@ -964,6 +968,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         }
     }
 
@@ -1271,6 +1276,15 @@ impl Session {
         sql: &str,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        self.execute_with_params_and_meta(sql, params, &[])
+    }
+
+    pub fn execute_with_params_and_meta(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        string_wire_params: &[bool],
+    ) -> Result<QueryOutput, SqlError> {
         let stmt = match parse_statement(sql, &self.config) {
             Ok(s) => s,
             Err(err) => {
@@ -1279,7 +1293,12 @@ impl Session {
                 return Err(err);
             }
         };
-        self.execute_statement(&stmt, params)
+        self.active_string_wire_params.clear();
+        self.active_string_wire_params
+            .extend_from_slice(string_wire_params);
+        let res = self.execute_statement(&stmt, params);
+        self.active_string_wire_params.clear();
+        res
     }
 
     // Stage 7: prepares a SQL statement for `COM_STMT_PREPARE`, performing syntax parsing,
@@ -2067,6 +2086,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
         let db_name = self.config.database.as_deref().unwrap_or("default");
         let user_filter = UserTableFilter {
@@ -2200,6 +2220,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
         let db_name = self.config.database.as_deref().unwrap_or("default");
         let needs_is = expr_references_info_schema(w);
@@ -3351,6 +3372,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
         let db_name = self.config.database.as_deref().unwrap_or("default");
         let needs_is = view
@@ -3446,6 +3468,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
         let db_name = self.config.database.as_deref().unwrap_or("default");
         let user_filter = UserTableFilter {
@@ -3629,6 +3652,7 @@ impl Session {
                 last_insert_id: self.last_insert_id,
                 now_utc_us: current_utc_datetime_us(),
                 active_views: &[],
+                string_wire_params: &[],
             };
             validate_create_table_local(stmt, ctx)?
         };
@@ -4054,6 +4078,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &active_views,
+            string_wire_params: &[],
         };
         let db_name = self.config.database.as_deref().unwrap_or("default");
         let needs_is = query_body_references_info_schema(&stmt.query)
@@ -4418,6 +4443,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
 
         let affected = match &mut self.catalog {
@@ -4905,6 +4931,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
 
         let mut target_cols = Vec::with_capacity(stmt.assignments.len());
@@ -5105,6 +5132,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
 
         // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
@@ -5189,6 +5217,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
         let CatalogBackend::Owned(cat) = &mut self.catalog else {
             unreachable!();
@@ -5236,6 +5265,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
         };
         let res = match &mut self.active_tx.as_mut().expect("active tx").state {
             ActiveTxState::Persistent { overlay } => {
@@ -7338,7 +7368,7 @@ fn coerce_for_alter_column(
     coerce_for_column(ev, col, row_num, strict_mode)
 }
 
-type ModifyPlanResult = (TableSchema, Vec<Vec<Value>>, u64, Option<(String, String)>);
+pub(crate) type ModifyPlanResult = (TableSchema, Vec<Vec<Value>>, u64, Option<(String, String)>);
 type RowDelta = (Vec<Value>, Vec<Value>);
 type TableRowUpdates = BTreeMap<Vec<u8>, RowDelta>;
 type FkCascadeUpdateMap = BTreeMap<String, TableRowUpdates>;
@@ -7347,7 +7377,7 @@ type FkMatchedChildUpdate = (Vec<u8>, Vec<Value>, Vec<Value>, Vec<Value>);
 type ConcurrentSetNullMap = BTreeMap<String, (u32, TableRowUpdates)>;
 
 #[allow(clippy::too_many_arguments)]
-fn plan_modify_or_change_column(
+pub(crate) fn plan_modify_or_change_column(
     schema: &TableSchema,
     old_name_ident: &Ident<'_>,
     new_col_ast: &ColumnDefAst<'_>,
@@ -7712,9 +7742,12 @@ fn plan_modify_or_change_column(
 }
 
 /// Validates that migrating `old_schema` -> `new_schema` with `new_rows` does not orphan any
-/// outgoing foreign keys on `new_schema` (including newly added inline `REFERENCES`) or any
-/// incoming child foreign keys referencing `old_schema` (`Findings #5 & #6`).
-fn validate_alter_modify_fk_integrity<F>(
+/// Validates in `O((N + M) log M)` that migrating `old_schema` -> `new_schema` with `new_rows`
+/// does not orphan any affected outgoing foreign keys on `new_schema` (newly added inline
+/// `REFERENCES`, or outgoing FKs referencing the modified column when its type changed) or any
+/// incoming child foreign keys referencing `old_schema` when the modified parent column's type
+/// changed (`Findings #3, #5, #6`).
+pub(crate) fn validate_alter_modify_fk_integrity<F>(
     old_schema: &TableSchema,
     new_schema: &TableSchema,
     old_col_name: &str,
@@ -7726,10 +7759,21 @@ fn validate_alter_modify_fk_integrity<F>(
 where
     F: FnMut(&str) -> Result<Vec<Vec<Value>>, SqlError>,
 {
+    let Some((col_idx, old_col)) = old_schema.find_column(old_col_name) else {
+        return Ok(());
+    };
+    let type_changed = old_col.col_type != new_schema.columns[col_idx].col_type;
+    let old_fk_count = old_schema.foreign_keys.len();
+
     let mut row_cache: HashMap<String, Vec<Vec<Value>>> = HashMap::new();
 
-    // 1. Outgoing FKs on `new_schema`: every non-NULL tuple in `new_rows` must exist in its parent.
-    for fk in &new_schema.foreign_keys {
+    // 1. Outgoing FKs on `new_schema`: only check newly added inline FKs or existing outgoing FKs
+    //    that involve the modified column when its type changed.
+    for (fk_idx, fk) in new_schema.foreign_keys.iter().enumerate() {
+        let is_new_fk = fk_idx >= old_fk_count;
+        if !is_new_fk && !(type_changed && fk.columns.contains(&col_idx)) {
+            continue;
+        }
         let is_self = fk.ref_table.eq_ignore_ascii_case(&new_schema.name);
         let parent_schema = if is_self {
             new_schema
@@ -7765,14 +7809,28 @@ where
         } else {
             row_cache[&parent_schema.name].as_slice()
         };
+        // Build parent key tuple set ONCE (`O(M log M)`), then probe each child row (`O(N log M)`).
+        let mut parent_tuples: BTreeSet<Vec<&Value>> = BTreeSet::new();
+        for pr in parent_rows {
+            if pcol_indices.iter().all(|&i| !matches!(pr[i], Value::Null)) {
+                parent_tuples.insert(pcol_indices.iter().map(|&i| &pr[i]).collect());
+            }
+        }
+        let mut probe_tuple: Vec<&Value> = Vec::with_capacity(fk.columns.len());
         for row in new_rows {
-            let Some(tuple) = extract_fk_tuple(row, &fk.columns) else {
+            probe_tuple.clear();
+            let mut has_null = false;
+            for &c in &fk.columns {
+                if matches!(row[c], Value::Null) {
+                    has_null = true;
+                    break;
+                }
+                probe_tuple.push(&row[c]);
+            }
+            if has_null {
                 continue;
-            };
-            let found = parent_rows
-                .iter()
-                .any(|pr| row_matches_fk_tuple(pr, &pcol_indices, &tuple));
-            if !found {
+            }
+            if !parent_tuples.contains(&probe_tuple) {
                 return Err(SqlError::cannot_add_or_update_child_row(
                     &new_schema.name,
                     &fk.name,
@@ -7784,8 +7842,11 @@ where
         }
     }
 
-    // 2. Incoming FKs from other tables referencing `old_schema`: every existing non-NULL child
-    //    FK tuple must still match a migrated parent row in `new_rows`.
+    // 2. Incoming FKs from other tables referencing `(old_schema.name, old_col_name)`:
+    //    only needed when the modified column's type changed (otherwise stored values are unchanged).
+    if !type_changed {
+        return Ok(());
+    }
     for other in all_schemas {
         if other.name.eq_ignore_ascii_case(&old_schema.name) {
             continue;
@@ -7826,14 +7887,27 @@ where
                 row_cache.insert(other.name.clone(), rows);
             }
             let child_rows = row_cache[&other.name].as_slice();
+            let mut migrated_parent_tuples: BTreeSet<Vec<&Value>> = BTreeSet::new();
+            for pr in new_rows {
+                if pcol_indices.iter().all(|&i| !matches!(pr[i], Value::Null)) {
+                    migrated_parent_tuples.insert(pcol_indices.iter().map(|&i| &pr[i]).collect());
+                }
+            }
+            let mut probe_tuple: Vec<&Value> = Vec::with_capacity(fk.columns.len());
             for crow in child_rows {
-                let Some(tuple) = extract_fk_tuple(crow, &fk.columns) else {
+                probe_tuple.clear();
+                let mut has_null = false;
+                for &c in &fk.columns {
+                    if matches!(crow[c], Value::Null) {
+                        has_null = true;
+                        break;
+                    }
+                    probe_tuple.push(&crow[c]);
+                }
+                if has_null {
                     continue;
-                };
-                let found = new_rows
-                    .iter()
-                    .any(|pr| row_matches_fk_tuple(pr, &pcol_indices, &tuple));
-                if !found {
+                }
+                if !migrated_parent_tuples.contains(&probe_tuple) {
                     return Err(SqlError::cannot_delete_or_update_parent_row(
                         &other.name,
                         &fk.name,
@@ -12742,7 +12816,9 @@ fn eval_value_to_sort_value(v: EvalValue<'_>) -> Value {
         EvalValue::DateTime(us) => Value::DateTime(us),
         EvalValue::Text(s) => Value::Text(s.into_owned()),
         EvalValue::Json(s) => Value::Json(s.into_owned().into_boxed_str()),
-        EvalValue::Bytes(b) => Value::Bytes(b.into_owned().into_boxed_slice()),
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+            Value::Bytes(b.into_owned().into_boxed_slice())
+        }
     }
 }
 

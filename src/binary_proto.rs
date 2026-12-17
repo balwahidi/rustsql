@@ -238,6 +238,18 @@ pub fn decode_stmt_execute(
     body: &[u8],
     store: &mut PreparedStmtStore,
 ) -> Result<(String, Vec<Value>), SqlError> {
+    let (sql, params, _) = decode_stmt_execute_with_meta(body, store)?;
+    Ok((sql, params))
+}
+
+/// Parses a `COM_STMT_EXECUTE` payload and additionally reports, for each parameter, whether a
+/// non-UTF-8 `Value::Bytes` originated from a MySQL string wire type (`MYSQL_TYPE_VAR_STRING` /
+/// `MYSQL_TYPE_STRING` / `MYSQL_TYPE_VARCHAR` / `ENUM` / `SET`) rather than an explicit binary/BLOB
+/// wire type (`Finding #7`).
+pub fn decode_stmt_execute_with_meta(
+    body: &[u8],
+    store: &mut PreparedStmtStore,
+) -> Result<(String, Vec<Value>, Vec<bool>), SqlError> {
     if body.len() < 9 {
         return Err(SqlError::invalid_stmt_args(
             "Truncated COM_STMT_EXECUTE packet (expected at least 9 bytes)",
@@ -255,7 +267,7 @@ pub fn decode_stmt_execute(
     let sql = stmt.sql.clone();
     let num_params = stmt.num_params;
     if num_params == 0 {
-        return Ok((sql, Vec::new()));
+        return Ok((sql, Vec::new(), Vec::new()));
     }
 
     let mut pos = 9usize;
@@ -304,18 +316,30 @@ pub fn decode_stmt_execute(
     };
 
     let mut params = Vec::with_capacity(num_params);
+    let mut string_wire_raw = Vec::with_capacity(num_params);
     for (idx, &(field_type, unsigned_flag)) in param_types.iter().enumerate() {
         let is_null = (null_bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
         if is_null || field_type == MYSQL_TYPE_NULL {
             params.push(Value::Null);
+            string_wire_raw.push(false);
             continue;
         }
         let is_unsigned = (unsigned_flag & 0x80) != 0;
+        let is_string_wire = matches!(
+            field_type,
+            MYSQL_TYPE_VAR_STRING
+                | MYSQL_TYPE_STRING
+                | MYSQL_TYPE_VARCHAR
+                | MYSQL_TYPE_ENUM
+                | MYSQL_TYPE_SET
+        );
         let val = decode_binary_param(body, &mut pos, field_type, is_unsigned)?;
+        let from_string_wire_non_utf8 = is_string_wire && matches!(val, Value::Bytes(_));
         params.push(val);
+        string_wire_raw.push(from_string_wire_non_utf8);
     }
 
-    Ok((sql, params))
+    Ok((sql, params, string_wire_raw))
 }
 
 fn decode_binary_param(

@@ -1720,8 +1720,68 @@ fn wire_protocol_text_and_binary_prepared_json_blob_views() {
     let (_, su_eof) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
     assert_eq!(su_eof[0], 0xFE);
 
+    // Finding #7 regression: binding raw `0xFF` via MYSQL_TYPE_VAR_STRING into an INT column
+    // MUST fail with errno 1366 (never silently become integer 255!), while binding `0xFF` via
+    // MYSQL_TYPE_BLOB into an INT column still coerces as binary integer 255.
+    exec_ok(
+        &mut stream,
+        "CREATE TABLE wire_int (id INT PRIMARY KEY, n INT);",
+    );
+    let ins_int_sql = "INSERT INTO wire_int VALUES (?, ?)";
+    let mut p_int = Vec::with_capacity(1 + ins_int_sql.len());
+    p_int.push(COM_STMT_PREPARE);
+    p_int.extend_from_slice(ins_int_sql.as_bytes());
+    write_packet(&mut stream, 0, &p_int).unwrap();
+    let (_, p_int_ok) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(p_int_ok[0], 0x00);
+    let int_stmt_id = u32::from_le_bytes([p_int_ok[1], p_int_ok[2], p_int_ok[3], p_int_ok[4]]);
+    for _ in 0..2 {
+        let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    }
+    // 0xFF via MYSQL_TYPE_VAR_STRING -> ERR 1366!
+    let mut ex_int_bad = Vec::new();
+    ex_int_bad.push(COM_STMT_EXECUTE);
+    ex_int_bad.extend_from_slice(&int_stmt_id.to_le_bytes());
+    ex_int_bad.push(0);
+    ex_int_bad.extend_from_slice(&1u32.to_le_bytes());
+    ex_int_bad.push(0);
+    ex_int_bad.push(1);
+    ex_int_bad.extend_from_slice(&[MYSQL_TYPE_LONG, 0, MYSQL_TYPE_VAR_STRING, 0]);
+    ex_int_bad.extend_from_slice(&1i32.to_le_bytes());
+    write_lenenc_str(&mut ex_int_bad, &[0xFF]);
+    write_packet(&mut stream, 0, &ex_int_bad).unwrap();
+    let (_, ex_int_bad_resp) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(
+        ex_int_bad_resp[0], 0xFF,
+        "expected ERR for non-UTF-8 VAR_STRING into INT, got {ex_int_bad_resp:?}"
+    );
+    assert_eq!(
+        u16::from_le_bytes([ex_int_bad_resp[1], ex_int_bad_resp[2]]),
+        1366
+    );
+    // 0xFF via MYSQL_TYPE_BLOB -> OK (255)!
+    let mut ex_int_blob = Vec::new();
+    ex_int_blob.push(COM_STMT_EXECUTE);
+    ex_int_blob.extend_from_slice(&int_stmt_id.to_le_bytes());
+    ex_int_blob.push(0);
+    ex_int_blob.extend_from_slice(&1u32.to_le_bytes());
+    ex_int_blob.push(0);
+    ex_int_blob.push(1);
+    ex_int_blob.extend_from_slice(&[MYSQL_TYPE_LONG, 0, MYSQL_TYPE_BLOB, 0]);
+    ex_int_blob.extend_from_slice(&1i32.to_le_bytes());
+    write_lenenc_str(&mut ex_int_blob, &[0xFF]);
+    write_packet(&mut stream, 0, &ex_int_blob).unwrap();
+    let (_, ex_int_blob_resp) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(ex_int_blob_resp[0], 0x00);
+
     // Close prepared statements & QUIT cleanly
-    for sid in [ins_stmt_id, sel_stmt_id, vb_stmt_id, vc_stmt_id] {
+    for sid in [
+        ins_stmt_id,
+        sel_stmt_id,
+        vb_stmt_id,
+        vc_stmt_id,
+        int_stmt_id,
+    ] {
         let mut cl = Vec::with_capacity(5);
         cl.push(COM_STMT_CLOSE);
         cl.extend_from_slice(&sid.to_le_bytes());
@@ -2140,4 +2200,244 @@ fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
             .errno,
         1054
     );
+}
+
+#[test]
+fn round2_review_regressions_views_limits_fks_and_preview() {
+    run_on_all_backends("b5_r2", |s, backend| {
+        // Finding #1: Unaliased derived-table expression containing rewritten wildcard preserves column name!
+        s.execute_one("CREATE TABLE single_col_t (v INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO single_col_t VALUES (77);")
+            .unwrap();
+        s.execute_one(
+            "CREATE VIEW v_der_unaliased AS SELECT * FROM (SELECT (SELECT * FROM single_col_t)) AS sub;",
+        )
+        .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT * FROM v_der_unaliased;"),
+            vec![vec![Value::Int(77)]],
+            "backend={backend}"
+        );
+        // Adding a column to single_col_t must not break v_der_unaliased!
+        s.execute_one("ALTER TABLE single_col_t ADD COLUMN extra INT DEFAULT 9;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT * FROM v_der_unaliased;"),
+            vec![vec![Value::Int(77)]],
+            "backend={backend}"
+        );
+
+        // Finding #4: Correlated CTE inside a subquery in a VIEW
+        s.execute_one("CREATE TABLE corr_outer (id INT PRIMARY KEY, val INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO corr_outer VALUES (1, 10), (2, 20);")
+            .unwrap();
+        s.execute_one("CREATE TABLE corr_lookup (k INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO corr_lookup VALUES (1), (2);")
+            .unwrap();
+        s.execute_one(
+            "CREATE VIEW v_corr_cte AS
+             SELECT o.id,
+                    (WITH inner_cte AS (SELECT o.val + 1 AS v) SELECT v FROM inner_cte) AS bumped,
+                    (WITH lk AS (SELECT * FROM corr_lookup WHERE corr_lookup.k = o.id) SELECT k FROM lk) AS hit
+             FROM corr_outer o;",
+        )
+        .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, bumped, hit FROM v_corr_cte ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::BigInt(11), Value::Int(1)],
+                vec![Value::Int(2), Value::BigInt(21), Value::Int(2)],
+            ],
+            "backend={backend}"
+        );
+        // Freezing wildcard inside correlated CTE also shields it from later ADD COLUMN!
+        s.execute_one("ALTER TABLE corr_lookup ADD COLUMN hidden INT DEFAULT 99;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, bumped, hit FROM v_corr_cte ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::BigInt(11), Value::Int(1)],
+                vec![Value::Int(2), Value::BigInt(21), Value::Int(2)],
+            ],
+            "backend={backend}"
+        );
+
+        // Finding #5: Scalar wildcard subquery inside GROUP BY is frozen at CREATE VIEW time!
+        s.execute_one("CREATE TABLE grp_t (id INT PRIMARY KEY, g INT);")
+            .unwrap();
+        s.execute_one("CREATE TABLE grp_k (k INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO grp_t VALUES (1, 10), (2, 10), (3, 20);")
+            .unwrap();
+        s.execute_one("INSERT INTO grp_k VALUES (5);").unwrap();
+        s.execute_one(
+            "CREATE VIEW v_grp_sub AS
+             SELECT g, COUNT(*) AS cnt
+             FROM grp_t
+             GROUP BY g, (SELECT * FROM grp_k LIMIT 1);",
+        )
+        .unwrap();
+        s.execute_one("ALTER TABLE grp_k ADD COLUMN extra INT DEFAULT 1;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT g, cnt FROM v_grp_sub ORDER BY g;"),
+            vec![
+                vec![Value::Int(10), Value::BigInt(2)],
+                vec![Value::Int(20), Value::BigInt(1)],
+            ],
+            "backend={backend}"
+        );
+    });
+
+    // Finding #2: Stored expanded VIEW SQL and canonicalized CHECK SQL exceeding default
+    // max_sql_bytes (4096) remain readable/writable under default SessionConfig!
+    let dir_wide = temp_dir("wide_stored_sql");
+    {
+        // Create a wide table via slightly higher DDL config (or ALTER TABLE ADD COLUMN in chunks
+        // under default 4096-byte max_sql_bytes!) so SELECT * expands to >5000 bytes!
+        let mut s = Session::open(&dir_wide).unwrap();
+        s.execute_one(
+            "CREATE TABLE wide_t (c_00_long_column_identifier_for_expansion_test INT PRIMARY KEY);",
+        )
+        .unwrap();
+        for i in 1..90 {
+            s.execute_one(&format!(
+                "ALTER TABLE wide_t ADD COLUMN c_{i:02}_long_column_identifier_for_expansion_test INT DEFAULT {i};"
+            ))
+            .unwrap();
+        }
+        // `CREATE VIEW v_wide_star AS SELECT * FROM wide_t;` is <60 bytes on input,
+        // but freezes to ~5,400 bytes (> 4096 default max_sql_bytes)!
+        s.execute_one(
+            "INSERT INTO wide_t (c_00_long_column_identifier_for_expansion_test) VALUES (1);",
+        )
+        .unwrap();
+        s.execute_one("CREATE VIEW v_wide_star AS SELECT * FROM wide_t;")
+            .unwrap();
+        let rows = select_rows(&mut s, "SELECT * FROM v_wide_star;");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 90);
+        assert_eq!(rows[0][0], Value::Int(1));
+        assert_eq!(rows[0][89], Value::Int(89));
+
+        // CHECK constraint with 2,500 backslashes under NO_BACKSLASH_ESCAPES (< 4096 bytes input,
+        // ~5,050 bytes after canonicalization > 4096 default max_sql_bytes!)
+        s.execute_one("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES';")
+            .unwrap();
+        let slashes = "\\".repeat(2500);
+        s.execute_one(&format!(
+            "CREATE TABLE big_chk (id INT PRIMARY KEY, s TEXT, CHECK (s != '{slashes}'));"
+        ))
+        .unwrap();
+        s.execute_one("SET SESSION sql_mode = 'STRICT_ALL_TABLES';")
+            .unwrap();
+        s.execute_one("INSERT INTO big_chk VALUES (1, 'ok');")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    // Reopen under default SessionConfig (max_sql_bytes = 4096) and verify both still work!
+    {
+        let mut s = Session::open(&dir_wide).unwrap();
+        let rows = select_rows(&mut s, "SELECT * FROM v_wide_star;");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 90);
+        s.execute_one("INSERT INTO big_chk VALUES (2, 'still_ok');")
+            .unwrap();
+    }
+    let _ = fs::remove_dir_all(&dir_wide);
+
+    // Finding #3: O((N + M) log M) MODIFY FK integrity check over 1,500 rows (fast, non-quadratic)
+    {
+        let mut s = Session::new();
+        s.execute_one("CREATE TABLE big_p (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE big_c (id INT PRIMARY KEY, pid INT, note VARCHAR(16));")
+            .unwrap();
+        s.execute_one("BEGIN;").unwrap();
+        for i in 1..=1500 {
+            s.execute_one(&format!("INSERT INTO big_p VALUES ({i});"))
+                .unwrap();
+            s.execute_one(&format!("INSERT INTO big_c VALUES ({i}, {i}, 'n{i}');"))
+                .unwrap();
+        }
+        s.execute_one("COMMIT;").unwrap();
+        let t0 = std::time::Instant::now();
+        s.execute_one("ALTER TABLE big_c MODIFY COLUMN pid INT REFERENCES big_p(id);")
+            .unwrap();
+        s.execute_one("ALTER TABLE big_c MODIFY COLUMN note VARCHAR(64);")
+            .unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "O((N+M) log M) MODIFY FK check should be fast, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    // Finding #6: preview_alter catches orphaned rows on MODIFY/CHANGE with inline REFERENCES
+    //             and on parent BINARY(2) -> BINARY(4) widening!
+    let dir_prev = temp_dir("preview_modify_fk");
+    {
+        let mut s = Session::open(&dir_prev).unwrap();
+        s.execute_one("CREATE TABLE pp (id INT PRIMARY KEY, code BINARY(2) UNIQUE);")
+            .unwrap();
+        s.execute_one("INSERT INTO pp VALUES (1, X'4142');")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE pc (id INT PRIMARY KEY, pid INT, pcode VARBINARY(16), FOREIGN KEY (pcode) REFERENCES pp(code));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO pc VALUES (10, 999, X'4142');")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    {
+        let mut cat = Catalog::open(&dir_prev).unwrap();
+        // Orphaned pid=999 -> preview_alter MUST mark MODIFY ... REFERENCES unsafe!
+        let p_mod = preview_alter(
+            &mut cat,
+            "ALTER TABLE pc MODIFY COLUMN pid INT REFERENCES pp(id);",
+        )
+        .unwrap();
+        assert!(!p_mod.safe_to_execute);
+        assert!(!p_mod.precheck_errors.is_empty());
+
+        // Orphaned pid=999 -> preview_alter MUST mark CHANGE ... REFERENCES unsafe!
+        let p_chg = preview_alter(
+            &mut cat,
+            "ALTER TABLE pc CHANGE COLUMN pid parent_id INT REFERENCES pp(id);",
+        )
+        .unwrap();
+        assert!(!p_chg.safe_to_execute);
+        assert!(!p_chg.precheck_errors.is_empty());
+
+        // Parent BINARY(2) -> BINARY(4) would orphan child pc.pcode=0x4142 -> unsafe!
+        let p_bin =
+            preview_alter(&mut cat, "ALTER TABLE pp MODIFY COLUMN code BINARY(4);").unwrap();
+        assert!(!p_bin.safe_to_execute);
+        assert!(!p_bin.precheck_errors.is_empty());
+    }
+    // Fix orphaned pid=999 -> 1, now preview_alter reports safe_to_execute == true!
+    {
+        let mut s = Session::open(&dir_prev).unwrap();
+        s.execute_one("UPDATE pc SET pid = 1 WHERE id = 10;")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    {
+        let mut cat = Catalog::open(&dir_prev).unwrap();
+        let p_ok = preview_alter(
+            &mut cat,
+            "ALTER TABLE pc MODIFY COLUMN pid INT REFERENCES pp(id);",
+        )
+        .unwrap();
+        assert!(
+            p_ok.safe_to_execute,
+            "expected safe preview after fixing orphan, got {:?}",
+            p_ok.precheck_errors
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_prev);
 }

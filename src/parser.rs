@@ -58,17 +58,19 @@ pub fn parse_statement_with_param_count<'a>(
     Ok((stmt, parser.next_placeholder))
 }
 
+/// Maximum byte length allowed for internally stored & expanded catalog SQL
+/// (`VIEW` definitions after wildcard freezing and `CHECK` constraints after canonicalization).
+pub const MAX_STORED_SQL_BYTES: usize = 1024 * 1024;
+
 /// Parses a standalone SQL expression (used for persisted `CHECK` constraint validation/evaluation).
 pub fn parse_expr_standalone<'a>(
     sql: &'a str,
     config: &SessionConfig,
 ) -> Result<Expr<'a>, SqlError> {
-    if sql.len() > config.max_sql_bytes {
+    let max_bytes = config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
+    if sql.len() > max_bytes {
         return Err(SqlError::limit_exceeded(
-            format!(
-                "SQL expression exceeds maximum allowed size of {} bytes",
-                config.max_sql_bytes
-            ),
+            format!("SQL expression exceeds maximum allowed size of {max_bytes} bytes"),
             Some(Span::new(0, sql.len(), 1, 1)),
         ));
     }
@@ -85,12 +87,10 @@ pub fn parse_query_body_standalone<'a>(
     sql: &'a str,
     config: &SessionConfig,
 ) -> Result<QueryBody<'a>, SqlError> {
-    if sql.len() > config.max_sql_bytes {
+    let max_bytes = config.max_sql_bytes.max(MAX_STORED_SQL_BYTES);
+    if sql.len() > max_bytes {
         return Err(SqlError::limit_exceeded(
-            format!(
-                "SQL query exceeds maximum allowed size of {} bytes",
-                config.max_sql_bytes
-            ),
+            format!("SQL query exceeds maximum allowed size of {max_bytes} bytes"),
             Some(Span::new(0, sql.len(), 1, 1)),
         ));
     }
