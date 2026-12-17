@@ -1255,7 +1255,7 @@ struct CteEntry {
 
 /// Lexical stack of active `WITH` CTEs; reverse lookup enables inner shadowing and chained CTEs.
 #[derive(Debug, Clone, Default)]
-struct CteScope {
+pub struct CteScope {
     entries: Vec<CteEntry>,
 }
 
@@ -2829,6 +2829,21 @@ pub fn eval_multi_table_expr_with_cache(
     }
 }
 
+/// Materializes `ctes` once for a locking `SELECT` so CTEs containing side effects (such as
+/// `@var := expr` user-variable assignments) execute exactly once per statement across
+/// lock-and-reverify passes.
+pub fn materialize_ctes_for_select(
+    store: &mut QueryStore<'_>,
+    ctes: &[CteDef<'_>],
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Option<CteScope>, SqlError> {
+    if ctes.is_empty() {
+        return Ok(None);
+    }
+    materialize_ctes_exec(store, ctes, ctx, params, None, None, 0).map(Some)
+}
+
 /// Evaluates `from` + `joins` + optional `where_clause` carrying each base table's canonical row
 /// key alongside the combined column values.
 ///
@@ -2837,7 +2852,7 @@ pub fn eval_multi_table_expr_with_cache(
 #[allow(clippy::too_many_arguments)]
 pub fn eval_keyed_join_with_store(
     store: &mut QueryStore<'_>,
-    ctes: &[CteDef<'_>],
+    active_ctes: Option<&CteScope>,
     from: &TableRef<'_>,
     joins: &[JoinClause<'_>],
     where_clause: Option<&Expr<'_>>,
@@ -2845,15 +2860,6 @@ pub fn eval_keyed_join_with_store(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(QueryScope, Vec<KeyedJoinRow>), SqlError> {
-    let owned_ctes = if ctes.is_empty() {
-        None
-    } else {
-        Some(materialize_ctes_exec(
-            store, ctes, ctx, params, None, None, 0,
-        )?)
-    };
-    let active_ctes = owned_ctes.as_ref();
-
     let mut tables = Vec::with_capacity(1 + joins.len());
     let mut seen_aliases: Vec<String> = Vec::with_capacity(1 + joins.len());
     let mut offset = 0usize;
@@ -3232,20 +3238,13 @@ pub fn eval_keyed_join_with_store(
 #[allow(clippy::too_many_arguments)]
 pub fn project_locked_rows(
     store: &mut QueryStore<'_>,
+    active_ctes: Option<&CteScope>,
     stmt: &SelectStmt<'_>,
     scope: &QueryScope,
     rows: Vec<Vec<Value>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
-    let owned_ctes = if stmt.ctes.is_empty() {
-        None
-    } else {
-        Some(materialize_ctes_exec(
-            store, &stmt.ctes, ctx, params, None, None, 0,
-        )?)
-    };
-    let active_ctes = owned_ctes.as_ref();
     let expanded = expand_select_projection(
         stmt,
         Some(scope),
@@ -3301,6 +3300,7 @@ pub fn project_locked_rows(
 #[allow(clippy::too_many_arguments)]
 pub fn sort_keyed_join_rows_for_select(
     store: &mut QueryStore<'_>,
+    active_ctes: Option<&CteScope>,
     stmt: &SelectStmt<'_>,
     scope: &QueryScope,
     jrows: &mut Vec<KeyedJoinRow>,
@@ -3310,14 +3310,6 @@ pub fn sort_keyed_join_rows_for_select(
     if stmt.order_by.is_empty() || jrows.len() <= 1 {
         return Ok(());
     }
-    let owned_ctes = if stmt.ctes.is_empty() {
-        None
-    } else {
-        Some(materialize_ctes_exec(
-            store, &stmt.ctes, ctx, params, None, None, 0,
-        )?)
-    };
-    let active_ctes = owned_ctes.as_ref();
     let expanded = expand_select_projection(
         stmt,
         Some(scope),
@@ -3400,20 +3392,13 @@ pub fn sort_keyed_join_rows_for_select(
 #[allow(clippy::too_many_arguments)]
 pub fn execute_select_from_locked_rows(
     store: &mut QueryStore<'_>,
+    active_ctes: Option<&CteScope>,
     stmt: &SelectStmt<'_>,
     scope: &QueryScope,
     combined_rows: Vec<Vec<Value>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
-    let owned_ctes = if stmt.ctes.is_empty() {
-        None
-    } else {
-        Some(materialize_ctes_exec(
-            store, &stmt.ctes, ctx, params, None, None, 0,
-        )?)
-    };
-    let active_ctes = owned_ctes.as_ref();
     let expanded = expand_select_projection(
         stmt,
         Some(scope),
@@ -12346,17 +12331,19 @@ fn validate_or_infer_recursive_cte(
     }
 
     let anchor_merged = merge_union_column_metas(&anchor_branch_cols);
-    let anchor_metas: Vec<ColumnMeta> = anchor_merged.iter().map(|c| c.meta.clone()).collect();
+    let mut anchor_metas: Vec<ColumnMeta> = anchor_merged.iter().map(|c| c.meta.clone()).collect();
     let anchor_untyped_nulls: Vec<bool> = anchor_merged.iter().map(|c| c.is_untyped_null).collect();
     let anchor_schema = build_cte_schema(cte, &anchor_metas)?;
 
     // 2. Validate/infer recursive branches with anchor schema bound under `cte.name`.
-    // Per MySQL 8.4, recursive CTE column types are fixed strictly by the non-recursive
-    // anchor term(s) alone — recursive branches NEVER widen the anchor schema!
+    // Per MySQL 8.4, recursive CTE column TYPES are fixed strictly by the non-recursive anchor
+    // term(s) alone (recursive branches NEVER widen types), while NULLABILITY is the union of
+    // anchor and recursive branches (if any recursive branch can produce NULL, the CTE column is
+    // nullable).
     let mut rec_scope = anchor_ctes.clone();
     rec_scope.push(CteEntry {
         name: cte_name.to_owned(),
-        schema: anchor_schema.clone(),
+        schema: anchor_schema,
         rows: Arc::new(Vec::new()),
     });
 
@@ -12386,21 +12373,33 @@ fn validate_or_infer_recursive_cte(
         if br_cols.len() != ncols {
             return Err(SqlError::union_column_count_mismatch(Some(branch.span)));
         }
+        for (meta, br_col) in anchor_metas.iter_mut().zip(br_cols.iter()) {
+            if br_col.is_untyped_null || !br_col.meta.not_null {
+                meta.not_null = false;
+            }
+        }
     }
 
+    let final_schema = build_cte_schema(cte, &anchor_metas)?;
     if full_validate {
+        let mut order_scope = anchor_ctes.clone();
+        order_scope.push(CteEntry {
+            name: cte_name.to_owned(),
+            schema: final_schema.clone(),
+            rows: Arc::new(Vec::new()),
+        });
         validate_union_order_by(
             &u.order_by,
             &anchor_metas,
             store,
             outer,
-            Some(&rec_scope),
+            Some(&order_scope),
             ctx,
             params,
             depth + 1,
         )?;
     }
-    Ok((anchor_schema, anchor_metas, anchor_untyped_nulls))
+    Ok((final_schema, anchor_metas, anchor_untyped_nulls))
 }
 
 fn coerce_recursive_cte_value(
@@ -12511,9 +12510,34 @@ fn coerce_recursive_cte_value(
             Value::Text(_) => val,
             other => Value::Text(eval_value_to_string(&value_to_eval(&other))),
         }),
-        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
-            Ok(coerce_union_value(val, target))
-        }
+        ColumnType::Date => match val {
+            Value::Date(_) => Ok(val),
+            Value::DateTime(us) => Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32)),
+            Value::Text(s) => {
+                if let Ok(d) = parse_date_str(&s) {
+                    Ok(Value::Date(d))
+                } else if let Ok(us) = parse_datetime_str(&s) {
+                    Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32))
+                } else {
+                    Err(SqlError::invalid_cast_value("DATE", &s, None))
+                }
+            }
+            other => Ok(coerce_union_value(other, target)),
+        },
+        ColumnType::DateTime | ColumnType::Timestamp => match val {
+            Value::DateTime(_) => Ok(val),
+            Value::Date(d) => Ok(Value::DateTime(i64::from(d) * MICROS_PER_DAY)),
+            Value::Text(s) => {
+                if let Ok(us) = parse_datetime_str(&s) {
+                    Ok(Value::DateTime(us))
+                } else if let Ok(d) = parse_date_str(&s) {
+                    Ok(Value::DateTime(i64::from(d) * MICROS_PER_DAY))
+                } else {
+                    Err(SqlError::invalid_cast_value("DATETIME", &s, None))
+                }
+            }
+            other => Ok(coerce_union_value(other, target)),
+        },
     }
 }
 

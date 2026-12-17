@@ -30,8 +30,9 @@ use crate::exec::{
     eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
     eval_single_table_where_with_cache_and_alias, eval_upsert_expr, execute_explain,
     execute_query_body, execute_select, execute_select_from_locked_rows, execute_union,
-    expr_has_subquery, project_locked_rows, sort_keyed_join_rows_for_select, sql_like_match,
-    try_execute_select_wire_text, try_extract_dml_point_pk, validate_multi_table_expr_with_store,
+    expr_has_subquery, materialize_ctes_for_select, project_locked_rows,
+    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
+    try_extract_dml_point_pk, validate_multi_table_expr_with_store,
     validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns,
     validate_single_table_expr, validate_single_table_expr_with_alias,
     validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
@@ -1414,14 +1415,7 @@ impl Session {
                                 Privilege::DELETE,
                             );
                             if !can_lock_exclusive {
-                                store.check_privilege(
-                                    user,
-                                    host,
-                                    eff_db,
-                                    Some(tbl),
-                                    Privilege::UPDATE,
-                                    "UPDATE",
-                                )?;
+                                return Err(SqlError::command_denied("UPDATE", user, tbl));
                             }
                         }
                     }
@@ -1578,14 +1572,14 @@ impl Session {
             }
             Statement::MultiDelete(md) => {
                 let mut refs = Vec::new();
-                let mut alias_map: Vec<(Option<&str>, &str, &str)> = Vec::new();
+                let mut alias_map: Vec<(Option<&str>, &str, &str, bool)> = Vec::new();
                 for tr in std::iter::once(&md.from).chain(md.joins.iter().map(|j| &j.table)) {
                     match &tr.source {
                         TableSource::Named { schema, name } => {
                             let s = schema.as_ref().map(|i| i.name.as_ref());
                             let n = name.name.as_ref();
                             let exposed = tr.alias.as_ref().map_or(n, |a| a.name.as_ref());
-                            alias_map.push((s, n, exposed));
+                            alias_map.push((s, n, exposed, tr.alias.is_some()));
                             refs.push((s, n));
                         }
                         TableSource::Derived(body) => {
@@ -1602,9 +1596,16 @@ impl Session {
                     collect_expr_table_refs(w, &mut refs);
                 }
                 for tgt in &md.targets {
-                    if let Some(&(schema, tbl, _)) = alias_map.iter().find(|(_, _, exposed)| {
-                        exposed.eq_ignore_ascii_case(tgt.name.name.as_ref())
-                    }) {
+                    let matched = if tgt.schema.is_some() {
+                        alias_map.iter().find(|(_, tbl, _, has_alias)| {
+                            !*has_alias && tbl.eq_ignore_ascii_case(tgt.name.name.as_ref())
+                        })
+                    } else {
+                        alias_map.iter().find(|(_, _, exposed, _)| {
+                            exposed.eq_ignore_ascii_case(tgt.name.name.as_ref())
+                        })
+                    };
+                    if let Some(&(schema, tbl, _, _)) = matched {
                         let eff_db = tgt
                             .schema
                             .as_ref()
@@ -4637,6 +4638,8 @@ impl Session {
             )?;
             let _ = resolve_multi_delete_targets(
                 &scope,
+                &stmt.from,
+                &stmt.joins,
                 &stmt.targets,
                 ctx.config.database.as_deref(),
             )?;
@@ -14491,7 +14494,7 @@ fn exec_locking_select_single_table(
                         layout_mode,
                         has_pk_map,
                     );
-                    project_locked_rows(qs, stmt, &scope, rows, ctx, params)
+                    project_locked_rows(qs, None, stmt, &scope, rows, ctx, params)
                 },
             )
         };
@@ -14918,13 +14921,15 @@ fn exec_locking_select_general(
             db_name,
             user_filter,
             |qs| {
+                let prematerialized_ctes =
+                    materialize_ctes_for_select(qs, &stmt.ctes, ctx, params)?;
                 let empty_slots: Vec<Option<Vec<KeyedRow>>> = slot_metas
                     .iter()
                     .map(|m| m.as_ref().map(|_| Vec::new()))
                     .collect();
                 let (scope, _) = eval_keyed_join_with_store(
                     qs,
-                    &stmt.ctes,
+                    prematerialized_ctes.as_ref(),
                     from_ref,
                     &stmt.joins,
                     stmt.where_clause.as_ref(),
@@ -14932,10 +14937,41 @@ fn exec_locking_select_general(
                     ctx,
                     params,
                 )?;
-                execute_select_from_locked_rows(qs, stmt, &scope, Vec::new(), ctx, params)
+                execute_select_from_locked_rows(
+                    qs,
+                    prematerialized_ctes.as_ref(),
+                    stmt,
+                    &scope,
+                    Vec::new(),
+                    ctx,
+                    params,
+                )
             },
         );
     }
+
+    // Materialize CTEs ONCE before entering the lock-and-reverify loop so CTEs with side effects
+    // (e.g. `@n := @n + 1` user-variable assignments) never re-run across lock recheck passes.
+    let prematerialized_ctes = if stmt.ctes.is_empty() {
+        None
+    } else {
+        let mut cat = sc.lock();
+        tx.observe_staged_epoch(&cat);
+        let snap_ctx = SnapshotReadCtx {
+            mvcc: sc.mvcc(),
+            snap_seq: sc.mvcc().visible_seq(),
+            write_buf: Some(&tx.write_buf),
+        };
+        with_catalog_query_store(
+            &mut cat,
+            Some(snap_ctx),
+            needs_is,
+            db_name,
+            user_filter,
+            |qs| materialize_ctes_for_select(qs, &stmt.ctes, ctx, params),
+        )?
+    };
+    let active_ctes = prematerialized_ctes.as_ref();
 
     let is_simple_row_level = !stmt.distinct
         && stmt.group_by.is_empty()
@@ -14972,10 +15008,10 @@ fn exec_locking_select_general(
         enum LockingProbe {
             Done(QueryOutput),
             NeedWaitOrNoWait(Vec<(u32, Vec<u8>)>),
-            NeedSkipLocked {
-                already_locked_rows: usize,
-                candidate_batches: Vec<Vec<(u32, Vec<u8>)>>,
-            },
+            /// Ordered per-row remaining unlocked keys for every non-skipped row in `jrows`.
+            /// Empty inner `Vec` means that row is already fully locked (or has no lock keys,
+            /// e.g. a NULL-extended outer-join row), preserving exact row order for `LIMIT`.
+            NeedSkipLocked(Vec<Vec<(u32, Vec<u8>)>>),
         }
 
         let probe = {
@@ -15011,7 +15047,7 @@ fn exec_locking_select_general(
                 |qs| -> Result<LockingProbe, SqlError> {
                     let (scope, mut jrows) = eval_keyed_join_with_store(
                         qs,
-                        &stmt.ctes,
+                        active_ctes,
                         from_ref,
                         &stmt.joins,
                         stmt.where_clause.as_ref(),
@@ -15020,7 +15056,15 @@ fn exec_locking_select_general(
                         params,
                     )?;
                     if is_simple_row_level && !stmt.order_by.is_empty() && jrows.len() > 1 {
-                        sort_keyed_join_rows_for_select(qs, stmt, &scope, &mut jrows, ctx, params)?;
+                        sort_keyed_join_rows_for_select(
+                            qs,
+                            active_ctes,
+                            stmt,
+                            &scope,
+                            &mut jrows,
+                            ctx,
+                            params,
+                        )?;
                     }
 
                     if wait_mode == SelectLockWait::SkipLocked {
@@ -15053,24 +15097,27 @@ fn exec_locking_select_general(
                                 if let Some(lim) = stmt.limit {
                                     final_rows.truncate(lim.count);
                                 }
-                                let out =
-                                    project_locked_rows(qs, stmt, &scope, final_rows, ctx, params)?;
+                                let out = project_locked_rows(
+                                    qs,
+                                    active_ctes,
+                                    stmt,
+                                    &scope,
+                                    final_rows,
+                                    ctx,
+                                    params,
+                                )?;
                                 return Ok(LockingProbe::Done(out));
                             }
-                            let mut already_locked_rows = 0usize;
-                            let mut candidate_batches = Vec::new();
-                            for jr in &jrows {
-                                let rkeys = extract_row_keys(jr);
-                                if rkeys.iter().all(|k| locked_keys.contains(k)) {
-                                    already_locked_rows += 1;
-                                } else {
-                                    candidate_batches.push(rkeys);
-                                }
-                            }
-                            return Ok(LockingProbe::NeedSkipLocked {
-                                already_locked_rows,
-                                candidate_batches,
-                            });
+                            let ordered_candidates: Vec<Vec<(u32, Vec<u8>)>> = jrows
+                                .iter()
+                                .map(|jr| {
+                                    extract_row_keys(jr)
+                                        .into_iter()
+                                        .filter(|k| !locked_keys.contains(k))
+                                        .collect()
+                                })
+                                .collect();
+                            return Ok(LockingProbe::NeedSkipLocked(ordered_candidates));
                         }
 
                         // Grouped / DISTINCT / HAVING / aggregate / window SKIP LOCKED:
@@ -15082,21 +15129,26 @@ fn exec_locking_select_general(
                             let rows: Vec<Vec<Value>> =
                                 jrows.into_iter().map(|jr| jr.row).collect();
                             let out = execute_select_from_locked_rows(
-                                qs, stmt, &scope, rows, ctx, params,
+                                qs,
+                                active_ctes,
+                                stmt,
+                                &scope,
+                                rows,
+                                ctx,
+                                params,
                             )?;
                             return Ok(LockingProbe::Done(out));
                         }
-                        let mut candidate_batches = Vec::new();
-                        for jr in &jrows {
-                            let rkeys = extract_row_keys(jr);
-                            if !rkeys.iter().all(|k| locked_keys.contains(k)) {
-                                candidate_batches.push(rkeys);
-                            }
-                        }
-                        return Ok(LockingProbe::NeedSkipLocked {
-                            already_locked_rows: 0,
-                            candidate_batches,
-                        });
+                        let ordered_candidates: Vec<Vec<(u32, Vec<u8>)>> = jrows
+                            .iter()
+                            .map(|jr| {
+                                extract_row_keys(jr)
+                                    .into_iter()
+                                    .filter(|k| !locked_keys.contains(k))
+                                    .collect()
+                            })
+                            .collect();
+                        return Ok(LockingProbe::NeedSkipLocked(ordered_candidates));
                     }
 
                     // Wait or NoWait: bound simple row-level locking strictly to `<= offset + count`.
@@ -15122,11 +15174,27 @@ fn exec_locking_select_general(
                             if let Some(lim) = stmt.limit {
                                 final_rows.truncate(lim.count);
                             }
-                            project_locked_rows(qs, stmt, &scope, final_rows, ctx, params)?
+                            project_locked_rows(
+                                qs,
+                                active_ctes,
+                                stmt,
+                                &scope,
+                                final_rows,
+                                ctx,
+                                params,
+                            )?
                         } else {
                             let rows: Vec<Vec<Value>> =
                                 jrows.into_iter().map(|jr| jr.row).collect();
-                            execute_select_from_locked_rows(qs, stmt, &scope, rows, ctx, params)?
+                            execute_select_from_locked_rows(
+                                qs,
+                                active_ctes,
+                                stmt,
+                                &scope,
+                                rows,
+                                ctx,
+                                params,
+                            )?
                         };
                         return Ok(LockingProbe::Done(out));
                     }
@@ -15167,15 +15235,18 @@ fn exec_locking_select_general(
                     locked_keys.insert((tid, ck));
                 }
             }
-            LockingProbe::NeedSkipLocked {
-                already_locked_rows,
-                candidate_batches,
-            } => {
-                let mut satisfied = already_locked_rows;
-                for row_keys in candidate_batches {
+            LockingProbe::NeedSkipLocked(ordered_candidates) => {
+                // Process rows strictly in order so a later lock-free (outer-join NULL) row
+                // NEVER counts toward `needed` ahead of an earlier unlocked row!
+                let mut satisfied = 0usize;
+                for row_keys in ordered_candidates {
                     ctx.check_cancelled()?;
                     if is_simple_row_level && needed.is_some_and(|lim| satisfied >= lim) {
                         break;
+                    }
+                    if row_keys.is_empty() {
+                        satisfied += 1;
+                        continue;
                     }
                     if row_keys.iter().any(|k| skipped_keys.contains(k)) {
                         continue;
@@ -15580,19 +15651,51 @@ fn resolve_multi_update_targets(
 
 fn resolve_multi_delete_targets(
     scope: &QueryScope,
+    from: &TableRef<'_>,
+    joins: &[JoinClause<'_>],
     targets: &[MultiDeleteTarget<'_>],
     active_db: Option<&str>,
 ) -> Result<Vec<usize>, SqlError> {
+    let table_ref_for_slot = |slot: usize| -> &TableRef<'_> {
+        if slot == 0 {
+            from
+        } else {
+            &joins[slot - 1].table
+        }
+    };
     let mut slots = Vec::with_capacity(targets.len());
     for tgt in targets {
-        validate_named_schema(active_db, tgt.schema.as_ref(), &tgt.name)?;
-        let slot = scope
-            .tables
-            .iter()
-            .position(|bt| bt.alias.eq_ignore_ascii_case(tgt.name.name.as_ref()))
-            .ok_or_else(|| {
-                SqlError::unknown_multi_delete_table(tgt.name.name.as_ref(), Some(tgt.name.span))
-            })?;
+        let slot = if tgt.schema.is_some() {
+            // Per MySQL 8.4: a schema-qualified target (`DELETE db.t FROM ...`) ONLY matches an
+            // unaliased table reference in FROM/JOIN whose real table name equals `tgt.name`
+            // (`DELETE db.a FROM t AS a` and `DELETE db.t FROM t AS a` both fail with 1109!).
+            validate_named_schema(active_db, tgt.schema.as_ref(), &tgt.name)?;
+            scope
+                .tables
+                .iter()
+                .enumerate()
+                .position(|(idx, bt)| {
+                    table_ref_for_slot(idx).alias.is_none()
+                        && bt.table_name.eq_ignore_ascii_case(tgt.name.name.as_ref())
+                })
+                .ok_or_else(|| {
+                    SqlError::unknown_multi_delete_table(
+                        tgt.name.name.as_ref(),
+                        Some(tgt.name.span),
+                    )
+                })?
+        } else {
+            scope
+                .tables
+                .iter()
+                .position(|bt| bt.alias.eq_ignore_ascii_case(tgt.name.name.as_ref()))
+                .ok_or_else(|| {
+                    SqlError::unknown_multi_delete_table(
+                        tgt.name.name.as_ref(),
+                        Some(tgt.name.span),
+                    )
+                })?
+        };
         if !matches!(scope.tables[slot].source, BoundTableSource::UserTable) {
             return Err(SqlError::target_table_not_updatable(
                 &scope.tables[slot].alias,
@@ -16019,7 +16122,7 @@ fn exec_multi_update_in_memory(
         };
         let (scope, jrows) = eval_keyed_join_with_store(
             &mut qs,
-            &[],
+            None,
             &stmt.from,
             &stmt.joins,
             stmt.where_clause.as_ref(),
@@ -16205,7 +16308,7 @@ fn exec_multi_update_persistent(
         };
         let (scope, jrows) = eval_keyed_join_with_store(
             &mut qs,
-            &[],
+            None,
             &stmt.from,
             &stmt.joins,
             stmt.where_clause.as_ref(),
@@ -16395,7 +16498,7 @@ fn exec_multi_update_concurrent(
                 |qs| {
                     let (scope, jrows) = eval_keyed_join_with_store(
                         qs,
-                        &[],
+                        None,
                         &stmt.from,
                         &stmt.joins,
                         stmt.where_clause.as_ref(),
@@ -16761,7 +16864,7 @@ fn exec_multi_delete_in_memory(
         };
         let (scope, jrows) = eval_keyed_join_with_store(
             &mut qs,
-            &[],
+            None,
             &stmt.from,
             &stmt.joins,
             stmt.where_clause.as_ref(),
@@ -16769,8 +16872,13 @@ fn exec_multi_delete_in_memory(
             ctx,
             params,
         )?;
-        let target_slots =
-            resolve_multi_delete_targets(&scope, &stmt.targets, ctx.config.database.as_deref())?;
+        let target_slots = resolve_multi_delete_targets(
+            &scope,
+            &stmt.from,
+            &stmt.joins,
+            &stmt.targets,
+            ctx.config.database.as_deref(),
+        )?;
         collect_multi_delete_seeds(&scope, &jrows, &target_slots)
     };
 
@@ -16848,7 +16956,7 @@ fn exec_multi_delete_persistent(
         };
         let (scope, jrows) = eval_keyed_join_with_store(
             &mut qs,
-            &[],
+            None,
             &stmt.from,
             &stmt.joins,
             stmt.where_clause.as_ref(),
@@ -16856,8 +16964,13 @@ fn exec_multi_delete_persistent(
             ctx,
             params,
         )?;
-        let target_slots =
-            resolve_multi_delete_targets(&scope, &stmt.targets, ctx.config.database.as_deref())?;
+        let target_slots = resolve_multi_delete_targets(
+            &scope,
+            &stmt.from,
+            &stmt.joins,
+            &stmt.targets,
+            ctx.config.database.as_deref(),
+        )?;
         collect_multi_delete_seeds(&scope, &jrows, &target_slots)
     };
 
@@ -16952,7 +17065,7 @@ fn exec_multi_delete_concurrent(
                 |qs| {
                     let (scope, jrows) = eval_keyed_join_with_store(
                         qs,
-                        &[],
+                        None,
                         &stmt.from,
                         &stmt.joins,
                         stmt.where_clause.as_ref(),
@@ -16962,6 +17075,8 @@ fn exec_multi_delete_concurrent(
                     )?;
                     let target_slots = resolve_multi_delete_targets(
                         &scope,
+                        &stmt.from,
+                        &stmt.joins,
                         &stmt.targets,
                         ctx.config.database.as_deref(),
                     )?;

@@ -2103,3 +2103,258 @@ fn block_b6_pr8_concurrent_locking_join_cte_regressions() {
         assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
     }
 }
+
+#[test]
+fn block_b6_pr8_round2_seven_edge_case_regressions() {
+    let shared = SharedCatalog::new();
+    let cfg = SessionConfig {
+        database: Some("appdb".into()),
+        ..SessionConfig::default()
+    };
+    let mut s = Session::with_shared_catalog(cfg.clone(), shared.clone());
+
+    // 1. Nested scalar subqueries with outer operators and parenthesized UNION subqueries
+    assert_eq!(
+        query_scalar(&mut s, "SELECT (((SELECT 1)) + 2)"),
+        Value::BigInt(3)
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT ((((SELECT 1) + 1)) * 3)"),
+        Value::BigInt(6)
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT (((SELECT 1) + (SELECT 2)) * 3)"),
+        Value::BigInt(9)
+    );
+    assert_eq!(
+        query_scalar(
+            &mut s,
+            "SELECT ((SELECT 1) UNION (SELECT 2) ORDER BY 1 DESC LIMIT 1)"
+        ),
+        Value::BigInt(2)
+    );
+    assert_eq!(
+        query_scalar(
+            &mut s,
+            "SELECT (((SELECT 1) UNION (SELECT 2) ORDER BY 1 ASC LIMIT 1) + 10)"
+        ),
+        Value::BigInt(11)
+    );
+
+    // 2. Limited SKIP LOCKED with a later lock-free outer-join row must NOT hang!
+    exec_ok(
+        &mut s,
+        "CREATE TABLE r_tbl (id INT PRIMARY KEY, v INT NOT NULL)",
+    );
+    exec_ok(&mut s, "INSERT INTO r_tbl VALUES (1, 100)");
+    {
+        let mut t1 = Session::with_shared_catalog(cfg.clone(), shared.clone());
+        let mut t2 = Session::with_shared_catalog(cfg.clone(), shared.clone());
+
+        // Case 2a: row 1 is free, row 2 has NULL right side (lock-free). Must lock & return row 1!
+        exec_ok(&mut t1, "BEGIN");
+        let rows = query_rows(
+            &mut t1,
+            "WITH ids(id) AS (SELECT 1 UNION ALL SELECT 2) \
+             SELECT ids.id, r.v FROM ids LEFT JOIN r_tbl r ON ids.id = r.id \
+             ORDER BY ids.id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        );
+        assert_eq!(rows, vec![vec![Value::BigInt(1), Value::Int(100)]]);
+
+        // Prove t1 locked r_tbl(1), AND now Case 2b: t2 runs the same query while r_tbl(1) is
+        // contended -> skips row 1 and returns lock-free outer-join row (2, NULL) without hanging!
+        exec_ok(&mut t2, "BEGIN");
+        assert_err_code(
+            &mut t2,
+            "SELECT id FROM r_tbl WHERE id = 1 FOR UPDATE NOWAIT",
+            3572,
+        );
+        let skipped = query_rows(
+            &mut t2,
+            "WITH ids(id) AS (SELECT 1 UNION ALL SELECT 2) \
+             SELECT ids.id, r.v FROM ids LEFT JOIN r_tbl r ON ids.id = r.id \
+             ORDER BY ids.id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        );
+        assert_eq!(skipped, vec![vec![Value::BigInt(2), Value::Null]]);
+
+        exec_ok(&mut t2, "ROLLBACK");
+        exec_ok(&mut t1, "ROLLBACK");
+        assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+    }
+
+    // 3. Schema-qualified multi-table DELETE target rejects aliased references with 1109
+    exec_ok(&mut s, "CREATE TABLE md_t1 (id INT PRIMARY KEY)");
+    exec_ok(&mut s, "CREATE TABLE md_t2 (id INT PRIMARY KEY)");
+    exec_ok(&mut s, "INSERT INTO md_t1 VALUES (1), (2)");
+    exec_ok(&mut s, "INSERT INTO md_t2 VALUES (1), (2)");
+    assert_err_code(
+        &mut s,
+        "DELETE appdb.a FROM md_t1 AS a JOIN md_t2 AS b ON a.id = b.id",
+        1109,
+    );
+    assert_err_code(
+        &mut s,
+        "DELETE appdb.md_t1 FROM md_t1 AS a JOIN md_t2 AS b ON a.id = b.id",
+        1109,
+    );
+    assert_err_code(
+        &mut s,
+        "DELETE appdb.md_t1 FROM md_t1 AS md_t1 JOIN md_t2 AS b ON md_t1.id = b.id",
+        1109,
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT COUNT(*) FROM md_t1"),
+        Value::BigInt(2)
+    );
+    // Unaliased schema-qualified target succeeds cleanly!
+    exec_ok(
+        &mut s,
+        "DELETE appdb.md_t1 FROM md_t1 JOIN md_t2 ON md_t1.id = md_t2.id WHERE md_t1.id = 1",
+    );
+    assert_eq!(
+        query_rows(&mut s, "SELECT id FROM md_t1 ORDER BY id"),
+        vec![vec![Value::Int(2)]]
+    );
+
+    // 4. CTE user-variable assignment in locking read executes EXACTLY ONCE (not per lock pass)
+    exec_ok(&mut s, "CREATE TABLE cte_lock_t (id INT PRIMARY KEY)");
+    exec_ok(&mut s, "INSERT INTO cte_lock_t VALUES (1), (2), (3)");
+    exec_ok(&mut s, "SET @n = 0");
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "WITH c AS (SELECT (@n := @n + 1) AS x) \
+             SELECT id FROM cte_lock_t WHERE id IN (SELECT x FROM c) FOR UPDATE"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT @n"),
+        Value::BigInt(1),
+        "CTE side-effect in FOR UPDATE must execute exactly once, not on every lock recheck pass"
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "WITH c AS (SELECT (@n := @n + 1) AS x) \
+             SELECT id FROM cte_lock_t WHERE id IN (SELECT x FROM c) \
+             ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
+        ),
+        vec![vec![Value::Int(2)]]
+    );
+    assert_eq!(query_scalar(&mut s, "SELECT @n"), Value::BigInt(2));
+
+    // 5. Recursive CTE DATE anchor converts recursive DATETIME values to DATE (drops time)
+    let QueryOutput::Rows {
+        columns: dcols,
+        rows: drows,
+    } = s
+        .execute_one(
+            "WITH RECURSIVE r(n, d) AS (\
+                SELECT 1, CAST('2025-01-01' AS DATE) \
+                UNION ALL \
+                SELECT n + 1, DATE_ADD(d, INTERVAL 12 HOUR) FROM r WHERE n < 3\
+             ) SELECT n, d FROM r",
+        )
+        .expect("recursive DATE CTE")
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(dcols[1].col_type, rustsql::ColumnType::Date);
+    assert!(
+        drows.iter().all(|r| matches!(r[1], Value::Date(_))),
+        "recursive DATE column must yield Value::Date (not DateTime), got {drows:?}"
+    );
+    assert_eq!(drows[0][1], drows[1][1]);
+    assert_eq!(drows[1][1], drows[2][1]);
+
+    let dt_rows = query_rows(
+        &mut s,
+        "WITH RECURSIVE r(n, d) AS (\
+            SELECT 1, CAST('2025-01-01' AS DATE) \
+            UNION ALL \
+            SELECT n + 1, CAST('2025-01-02 15:30:00' AS DATETIME) FROM r WHERE n < 2\
+         ) SELECT n, d FROM r",
+    );
+    assert!(matches!(dt_rows[1][1], Value::Date(_)));
+    assert_ne!(dt_rows[0][1], dt_rows[1][1]);
+
+    // 6. Recursive CTE column nullability merges anchor + recursive branch nullability
+    let QueryOutput::Rows {
+        columns: ncols,
+        rows: nrows,
+    } = s
+        .execute_one(
+            "WITH RECURSIVE r(n, v) AS (\
+                SELECT 1, 10 UNION ALL SELECT n + 1, NULL FROM r WHERE n < 2\
+             ) SELECT n, v FROM r",
+        )
+        .expect("recursive nullable CTE")
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(ncols[1].col_type, rustsql::ColumnType::BigInt);
+    assert!(
+        !ncols[1].not_null,
+        "recursive CTE column with NULL recursive term must be nullable"
+    );
+    assert_eq!(
+        nrows,
+        vec![
+            vec![Value::BigInt(1), Value::BigInt(10)],
+            vec![Value::BigInt(2), Value::Null],
+        ]
+    );
+
+    // 7. SEC_0001: Dropped session account must NOT inherit FOR UPDATE lock privilege from
+    // another host account with the same username!
+    let store = AccountStore::new_in_memory("root", "RootPass123!").expect("account store");
+    let mut root = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("appdb".into()),
+            current_user: Some("root".into()),
+            current_host: "127.0.0.1".into(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(store.clone());
+
+    exec_ok(
+        &mut root,
+        "CREATE USER 'bob'@'%' IDENTIFIED BY 'BobWild123!'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT, UPDATE ON appdb.r_tbl TO 'bob'@'%'",
+    );
+    exec_ok(
+        &mut root,
+        "CREATE USER 'bob'@'127.0.0.1' IDENTIFIED BY 'BobLocal123!'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT ON appdb.r_tbl TO 'bob'@'127.0.0.1'",
+    );
+
+    // Simulate existing live session authenticated as `'bob'@'127.0.0.1'`.
+    let mut bob_local = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("appdb".into()),
+            current_user: Some("bob".into()),
+            current_host: "127.0.0.1".into(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(store);
+
+    // Drop `'bob'@'127.0.0.1'` while `'bob'@'%'` still holds SELECT + UPDATE!
+    exec_ok(&mut root, "DROP USER 'bob'@'127.0.0.1'");
+    assert_err_code(
+        &mut bob_local,
+        "SELECT id FROM r_tbl WHERE id = 1 FOR UPDATE",
+        1142,
+    );
+    assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+}

@@ -936,6 +936,14 @@ impl<'a> Parser<'a> {
             return Ok(QueryBody::Select(Box::new(first)));
         }
 
+        self.parse_union_continuation(ctes, first)
+    }
+
+    fn parse_union_continuation(
+        &mut self,
+        ctes: Vec<CteDef<'a>>,
+        first: SelectStmt<'a>,
+    ) -> Result<QueryBody<'a>, SqlError> {
         let mut branches = Vec::new();
         while self.is_kw("UNION") {
             let u_span = self.advance()?.span;
@@ -2726,24 +2734,7 @@ impl<'a> Parser<'a> {
                     return Err(err);
                 }
             };
-            let is_subq = self.is_kw("SELECT")
-                || self.is_kw("WITH")
-                || (matches!(self.current.kind, TokenKind::LParen)
-                    && match self.peek() {
-                        Ok(tok) => matches!(
-                            tok.kind,
-                            TokenKind::Word(w)
-                                if w.eq_ignore_ascii_case("SELECT")
-                                    || w.eq_ignore_ascii_case("WITH")
-                        ),
-                        Err(err) => {
-                            for _ in 0..opens.len() {
-                                self.leave_nesting();
-                            }
-                            return Err(err);
-                        }
-                    });
-            if is_subq {
+            if self.is_kw("SELECT") || self.is_kw("WITH") {
                 match self.parse_primary_scalar_subquery(open.span) {
                     Ok(subq) => {
                         inner_opt = Some(subq);
@@ -2767,7 +2758,108 @@ impl<'a> Parser<'a> {
         }
 
         let mut expr = match inner_opt {
-            Some(e) => e,
+            Some(subq) => {
+                if !opens.is_empty() {
+                    let cont = (|| -> Result<Expr<'a>, SqlError> {
+                        if self.is_kw("UNION") {
+                            let Expr {
+                                kind: ExprKind::ScalarSubquery(body),
+                                span: subq_span,
+                            } = subq
+                            else {
+                                unreachable!(
+                                    "parse_primary_scalar_subquery returns ScalarSubquery"
+                                );
+                            };
+                            let first = match *body {
+                                QueryBody::Select(sel) => *sel,
+                                QueryBody::Union(_) => {
+                                    return Err(SqlError::unsupported(
+                                        "Nested UNION inside a UNION branch is not supported",
+                                        Some(self.current.span),
+                                    ));
+                                }
+                            };
+                            let union_body = self.parse_union_continuation(Vec::new(), first)?;
+                            return Ok(Expr {
+                                kind: ExprKind::ScalarSubquery(Box::new(union_body)),
+                                span: subq_span,
+                            });
+                        }
+                        if self.is_kw("ORDER") || self.is_kw("LIMIT") {
+                            let Expr {
+                                kind: ExprKind::ScalarSubquery(mut body),
+                                span: subq_span,
+                            } = subq
+                            else {
+                                unreachable!(
+                                    "parse_primary_scalar_subquery returns ScalarSubquery"
+                                );
+                            };
+                            let tail_order = self.parse_order_by_clause()?;
+                            let tail_limit = self.parse_limit_clause()?;
+                            match body.as_mut() {
+                                QueryBody::Select(sel) => {
+                                    if !tail_order.is_empty() {
+                                        if !sel.order_by.is_empty() || sel.limit.is_some() {
+                                            return Err(SqlError::unsupported(
+                                                "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
+                                                Some(tail_order[0].expr.span),
+                                            ));
+                                        }
+                                        sel.order_by = tail_order;
+                                    }
+                                    if tail_limit.is_some() {
+                                        if sel.limit.is_some() {
+                                            return Err(SqlError::unsupported(
+                                                "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
+                                                Some(self.current.span),
+                                            ));
+                                        }
+                                        sel.limit = tail_limit;
+                                    }
+                                }
+                                QueryBody::Union(u) => {
+                                    if !tail_order.is_empty() {
+                                        if !u.order_by.is_empty() || u.limit.is_some() {
+                                            return Err(SqlError::unsupported(
+                                                "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
+                                                Some(tail_order[0].expr.span),
+                                            ));
+                                        }
+                                        u.order_by = tail_order;
+                                    }
+                                    if tail_limit.is_some() {
+                                        if u.limit.is_some() {
+                                            return Err(SqlError::unsupported(
+                                                "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
+                                                Some(self.current.span),
+                                            ));
+                                        }
+                                        u.limit = tail_limit;
+                                    }
+                                }
+                            }
+                            return Ok(Expr {
+                                kind: ExprKind::ScalarSubquery(body),
+                                span: subq_span,
+                            });
+                        }
+                        self.parse_expr_with_lhs(subq)
+                    })();
+                    match cont {
+                        Ok(e) => e,
+                        Err(err) => {
+                            for _ in 0..opens.len() {
+                                self.leave_nesting();
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    subq
+                }
+            }
             None => match self.parse_expr_non_lparen() {
                 Ok(e) => e,
                 Err(err) => {
