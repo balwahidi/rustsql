@@ -584,6 +584,130 @@ impl SqlError {
         )
     }
 
+    pub fn not_thread_owner(conn_id: u32) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1095,
+            "HY000",
+            format!("You are not owner of thread {conn_id}"),
+            None,
+        )
+    }
+
+    pub fn lock_nowait() -> Self {
+        Self::new(
+            ErrorCategory::LockTimeout,
+            3572,
+            "HY000",
+            "Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set.",
+            None,
+        )
+    }
+
+    pub fn cte_recursive_requires_union(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            3573,
+            "HY000",
+            format!("Recursive Common Table Expression '{name}' should contain a UNION"),
+            span,
+        )
+    }
+
+    pub fn cte_recursive_requires_nonrecursive_first(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            3574,
+            "HY000",
+            format!(
+                "Recursive Common Table Expression '{name}' should have one or more non-recursive query blocks followed by one or more recursive ones"
+            ),
+            span,
+        )
+    }
+
+    pub fn cte_recursive_forbids_aggregation(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            3575,
+            "HY000",
+            format!(
+                "Recursive Common Table Expression '{name}' can contain neither aggregation nor window functions in recursive query block"
+            ),
+            span,
+        )
+    }
+
+    pub fn cte_recursive_forbidden_join_order(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            3576,
+            "HY000",
+            format!(
+                "In recursive query block of Recursive Common Table Expression '{name}', the recursive table must neither be in the right argument of a LEFT JOIN, nor be forced to be non-first with join order hints"
+            ),
+            span,
+        )
+    }
+
+    pub fn cte_recursive_requires_single_reference(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            3577,
+            "HY000",
+            format!(
+                "In recursive query block of Recursive Common Table Expression '{name}', the recursive table must be referenced only once, and not in any subquery"
+            ),
+            span,
+        )
+    }
+
+    pub fn cte_max_recursion_depth_exceeded(iterations: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            3636,
+            "HY000",
+            format!(
+                "Recursive query aborted after {iterations} iterations. Try increasing @@cte_max_recursion_depth to a larger value."
+            ),
+            span,
+        )
+    }
+
+    pub fn invalid_regex(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::Syntax, 3685, "HY000", message, span)
+    }
+
+    pub fn unknown_multi_delete_table(table: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownTable,
+            1109,
+            "42S02",
+            format!("Unknown table '{table}' in MULTI DELETE"),
+            span,
+        )
+    }
+
+    pub fn target_table_not_updatable(table: &str, op: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1288,
+            "HY000",
+            format!("The target table {table} of the {op} is not updatable"),
+            span,
+        )
+    }
+
+    pub fn incorrect_usage(lhs: &str, rhs: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1221,
+            "HY000",
+            format!("Incorrect usage of {lhs} and {rhs}"),
+            span,
+        )
+    }
+
     pub fn query_interrupted() -> Self {
         Self::new(
             ErrorCategory::QueryInterrupted,

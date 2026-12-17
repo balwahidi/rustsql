@@ -1272,6 +1272,24 @@ impl Write for ConnStream {
 }
 
 impl ConnStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) {
+        match self {
+            Self::Plain(tcp) => {
+                let _ = tcp.set_read_timeout(dur);
+            }
+            Self::Tls(tls) => {
+                let _ = tls.sock.set_read_timeout(dur);
+            }
+        }
+    }
+
+    fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        match self {
+            Self::Plain(tcp) => tcp.read_timeout(),
+            Self::Tls(tls) => tls.sock.read_timeout(),
+        }
+    }
+
     fn shutdown_write_and_drain(&mut self) {
         let mut scratch = [0u8; 1024];
         match self {
@@ -1330,6 +1348,7 @@ fn flush_wire_buf(conn: &mut ConnStream, out_buf: &mut Vec<u8>) -> io::Result<()
 /// Context passed into `serve_connection` for one accepted TCP client.
 pub struct ConnectionContext {
     pub connection_id: u32,
+    pub peer_addr: String,
     pub server_port: u16,
     pub database: String,
     pub max_packet_bytes: usize,
@@ -1344,6 +1363,7 @@ pub struct ConnectionContext {
 /// Handles one MySQL 8.4 classic/binary wire protocol connection from `HandshakeV10` to `COM_QUIT`.
 pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let _ = stream.set_nodelay(true);
+    let peer_tcp = stream.try_clone().ok();
     let mut conn = ConnStream::Plain(stream);
     let mut out_buf: Vec<u8> = Vec::with_capacity(4096);
 
@@ -1722,9 +1742,14 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     }
 
     // 6. Initialize per-connection Session, CancelGuard, and PreparedStmtStore.
-    let cancel_guard = ctx
-        .cancel_registry
-        .register(ctx.connection_id, authed_user.username.clone());
+    let cancel_guard = ctx.cancel_registry.register_connection(
+        ctx.connection_id,
+        authed_user.username.clone(),
+        authed_user.host.clone(),
+        ctx.peer_addr.clone(),
+        initial_database.clone(),
+        peer_tcp,
+    );
     let session_cfg = SessionConfig {
         found_rows,
         database: initial_database,
@@ -1741,24 +1766,49 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         .with_cancel_registry(ctx.cancel_registry);
     let mut prepared_stmts = PreparedStmtStore::new(DEFAULT_MAX_PREPARED_STMTS);
     let mut pkt_reader = PacketReader::new();
+    let configured_read_timeout = conn.read_timeout().ok().flatten();
+    let kill_poll_slice = Duration::from_millis(25);
+    let effective_poll =
+        configured_read_timeout.map_or(kill_poll_slice, |t| t.min(kill_poll_slice));
+    conn.set_read_timeout(Some(effective_poll));
 
     // 7. Command phase loop.
-    loop {
-        let (seq, cmd_pkt) = match pkt_reader.read_packet(&mut conn, ctx.max_packet_bytes) {
-            Ok(Some(pkt)) => pkt,
-            Ok(None) => break,
-            Err(PacketReadError::TooLarge { seq, .. }) => {
-                let err = SqlError::packet_too_large(ctx.max_packet_bytes);
-                send_terminal_err(
-                    &mut conn,
-                    seq.wrapping_add(1),
-                    err.errno,
-                    err.sqlstate,
-                    &err.message,
-                );
-                break;
+    'cmd_loop: loop {
+        if cancel_guard.is_killed() {
+            break;
+        }
+        let idle_start = std::time::Instant::now();
+        let (seq, cmd_pkt) = loop {
+            match pkt_reader.read_packet(&mut conn, ctx.max_packet_bytes) {
+                Ok(Some(pkt)) => break pkt,
+                Ok(None) => break 'cmd_loop,
+                Err(PacketReadError::TooLarge { seq, .. }) => {
+                    let err = SqlError::packet_too_large(ctx.max_packet_bytes);
+                    send_terminal_err(
+                        &mut conn,
+                        seq.wrapping_add(1),
+                        err.errno,
+                        err.sqlstate,
+                        &err.message,
+                    );
+                    break 'cmd_loop;
+                }
+                Err(PacketReadError::Io(ref err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if cancel_guard.is_killed() {
+                        break 'cmd_loop;
+                    }
+                    if configured_read_timeout.is_some_and(|lim| idle_start.elapsed() >= lim) {
+                        break 'cmd_loop;
+                    }
+                    continue;
+                }
+                Err(PacketReadError::Io(_)) => break 'cmd_loop,
             }
-            Err(PacketReadError::Io(_)) => break,
         };
 
         let reply_seq = seq.wrapping_add(1);
@@ -1791,6 +1841,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         );
                         match session.use_database(db_name, None) {
                             Ok(_) => {
+                                cancel_guard.set_db(session.config().database.clone());
                                 let status = session_status_flags(&session);
                                 write_packet_in_place(&mut out_buf, reply_seq, |buf| {
                                     encode_ok_packet_into(
@@ -1836,8 +1887,17 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             ctx.telemetry
                                 .record_startup_query(ctx.connection_id, sql.trim().to_owned());
                         }
+                        cancel_guard.set_command("Query", "executing", Some(sql));
                         let exec_res = session.execute_one_wire(sql);
+                        cancel_guard.set_idle();
+                        cancel_guard.set_db(session.config().database.clone());
                         cancel_guard.clear();
+                        if cancel_guard.is_killed()
+                            && matches!(&exec_res, Err(e) if e.errno == 1317)
+                        {
+                            // Connection was killed mid-query by another thread; drop immediately.
+                            break;
+                        }
                         match exec_res {
                             Ok(WireQueryOutput::Exec { affected_rows, .. }) => {
                                 let status = session_status_flags(&session);
@@ -1983,9 +2043,15 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             },
             COM_STMT_EXECUTE => match decode_stmt_execute_with_db(body, &mut prepared_stmts) {
                 Ok((sql, prepare_db, params)) => {
+                    cancel_guard.set_command("Execute", "executing", Some(&sql));
                     let exec_res =
                         session.execute_with_params_in_db(&sql, &params, prepare_db.as_deref());
+                    cancel_guard.set_idle();
+                    cancel_guard.set_db(session.config().database.clone());
                     cancel_guard.clear();
+                    if cancel_guard.is_killed() && matches!(&exec_res, Err(e) if e.errno == 1317) {
+                        break;
+                    }
                     match exec_res {
                         Ok(QueryOutput::Exec { affected_rows, .. }) => {
                             let status = session_status_flags(&session);
@@ -2069,6 +2135,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             COM_RESET_CONNECTION => {
                 session.reset_connection();
                 prepared_stmts.clear();
+                cancel_guard.set_db(session.config().database.clone());
                 cancel_guard.clear();
                 let status = session_status_flags(&session);
                 write_packet_in_place(&mut out_buf, reply_seq, |buf| {
@@ -2085,7 +2152,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             }
         };
 
-        if write_res.is_err() || flush_wire_buf(&mut conn, &mut out_buf).is_err() {
+        if write_res.is_err()
+            || flush_wire_buf(&mut conn, &mut out_buf).is_err()
+            || cancel_guard.is_killed()
+        {
             break;
         }
     }

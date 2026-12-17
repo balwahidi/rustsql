@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -110,7 +110,7 @@ impl Drop for SchemaWriteGuard {
 // ============================================================================
 
 /// Canonical lock target in `RowLockManager`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LockKey {
     /// Exclusive write lock on a primary row `(table_id, canonical_key)`.
     /// `canonical_key` is `raw_pk` for any table with a PK (Clustered or RowId wide-PK)
@@ -123,6 +123,37 @@ pub enum LockKey {
         index_id: u32,
         key: Vec<u8>,
     },
+}
+
+/// Row lock compatibility mode (`FOR SHARE` / `LOCK IN SHARE MODE` vs `FOR UPDATE` / DML).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+/// Outcome of a blocking lock acquisition (`acquire_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquireResult {
+    /// Lock was not previously held by this transaction and has now been acquired.
+    NewlyAcquired,
+    /// Lock was previously held in `Shared` mode by this transaction and upgraded to `Exclusive`.
+    Upgraded,
+    /// Lock was already held by this transaction in an equal or stronger mode.
+    AlreadyHeld,
+}
+
+/// Outcome of a non-blocking lock attempt (`try_acquire_lock`, used by `NOWAIT` and `SKIP LOCKED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryLockResult {
+    /// Lock was not previously held by this transaction and has now been acquired.
+    NewlyAcquired,
+    /// Lock was previously held in `Shared` mode by this transaction and upgraded to `Exclusive`.
+    Upgraded,
+    /// Lock was already held by this transaction in an equal or stronger mode.
+    AlreadyHeld,
+    /// Lock is currently held in a conflicting mode (or blocked by queued incompatible waiters).
+    Contended,
 }
 
 /// Live lock manager diagnostics counters.
@@ -140,19 +171,24 @@ enum WaitOutcome {
     Waiting,
     Granted,
     DeadlockVictim,
+    Aborted,
 }
 
 #[derive(Debug)]
 struct WaiterSlot {
     tx_id: u64,
+    mode: LockMode,
+    is_upgrade: bool,
     outcome: Mutex<WaitOutcome>,
     cvar: Condvar,
 }
 
 impl WaiterSlot {
-    fn new(tx_id: u64) -> Self {
+    fn new(tx_id: u64, mode: LockMode, is_upgrade: bool) -> Self {
         Self {
             tx_id,
+            mode,
+            is_upgrade,
             outcome: Mutex::new(WaitOutcome::Waiting),
             cvar: Condvar::new(),
         }
@@ -173,8 +209,27 @@ impl WaiterSlot {
 
 #[derive(Debug)]
 struct RowLockEntry {
-    holder: u64,
+    /// Active holders of this lock (`tx_id -> LockMode`).
+    /// Invariants:
+    /// - Never empty while the entry is present in `LockManagerState::locks`.
+    /// - If any holder has `LockMode::Exclusive`, `holders.len() == 1`.
+    holders: HashMap<u64, LockMode>,
     waiters: VecDeque<Arc<WaiterSlot>>,
+}
+
+impl RowLockEntry {
+    fn single(tx_id: u64, mode: LockMode) -> Self {
+        let mut holders = HashMap::with_capacity(1);
+        holders.insert(tx_id, mode);
+        Self {
+            holders,
+            waiters: VecDeque::new(),
+        }
+    }
+
+    fn all_shared(&self) -> bool {
+        self.holders.values().all(|&m| m == LockMode::Shared)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -188,11 +243,13 @@ struct LockManagerState {
     total_lock_waits: u64,
 }
 
-/// Pessimistic per-row & unique-key exclusive lock manager with:
+/// Pessimistic per-row & unique-key shared/exclusive lock manager with:
+/// - Shared (`FOR SHARE`) and Exclusive (`FOR UPDATE` / DML) modes plus cycle-safe lock upgrades
+/// - Non-blocking `try_acquire_lock` for `NOWAIT` (`3572`) and `SKIP LOCKED`
 /// - Dedicated per-waiter `Condvar::notify_one()` wakeups (zero thundering herd)
 /// - Immediate Wait-For Graph (WFG) DFS deadlock detection aborting the youngest transaction
 ///   (`max(tx_id)`) with MySQL `1213 / 40001`
-/// - Bounded per-statement lock wait timeouts (`1205 / HY000`)
+/// - Bounded per-statement lock wait timeouts (`1205 / HY000`) and cooperative query cancellation
 /// - O(held_locks) RAII disconnect / rollback / Early Lock Release cleanup
 #[derive(Debug)]
 pub struct RowLockManager {
@@ -237,48 +294,148 @@ impl RowLockManager {
         }
     }
 
+    /// Non-blocking lock acquisition for `NOWAIT` and `SKIP LOCKED`.
+    pub fn try_acquire_lock(
+        &self,
+        tx_id: u64,
+        key: LockKey,
+        mode: LockMode,
+    ) -> Result<TryLockResult, SqlError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(entry) = st.locks.get_mut(&key) {
+            if let Some(&cur_mode) = entry.holders.get(&tx_id) {
+                if cur_mode == LockMode::Exclusive || mode == LockMode::Shared {
+                    return Ok(TryLockResult::AlreadyHeld);
+                }
+                // Upgrade Shared -> Exclusive: succeeds immediately iff we are the sole holder.
+                if entry.holders.len() == 1 {
+                    entry.holders.insert(tx_id, LockMode::Exclusive);
+                    return Ok(TryLockResult::Upgraded);
+                }
+                return Ok(TryLockResult::Contended);
+            }
+
+            // Not yet held by `tx_id`: compatible iff requesting Shared, all holders are Shared,
+            // and no conflicting waiter is queued ahead.
+            if mode == LockMode::Shared && entry.waiters.is_empty() && entry.all_shared() {
+                let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+                if held_count >= self.max_locks_per_tx {
+                    return Err(SqlError::lock_table_full());
+                }
+                st.locks
+                    .get_mut(&key)
+                    .expect("checked present")
+                    .holders
+                    .insert(tx_id, LockMode::Shared);
+                st.held_by.entry(tx_id).or_default().push(key);
+                return Ok(TryLockResult::NewlyAcquired);
+            }
+
+            return Ok(TryLockResult::Contended);
+        }
+
+        let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+        if held_count >= self.max_locks_per_tx {
+            return Err(SqlError::lock_table_full());
+        }
+        st.locks
+            .insert(key.clone(), RowLockEntry::single(tx_id, mode));
+        st.held_by.entry(tx_id).or_default().push(key);
+        Ok(TryLockResult::NewlyAcquired)
+    }
+
     /// Acquires an exclusive lock on `key` for `tx_id`.
     ///
     /// Returns:
-    /// - `Ok(true)` if the lock was newly acquired by this call
-    /// - `Ok(false)` if `tx_id` already held `key` (reentrant)
+    /// - `Ok(true)` if the lock was newly acquired by this call (not previously held)
+    /// - `Ok(false)` if `tx_id` already held `key` (reentrant or upgraded)
     /// - `Err(SqlError::deadlock())` (`1213 / 40001`) if a Wait-For Graph cycle selects `tx_id`
     /// - `Err(SqlError::lock_wait_timeout())` (`1205 / HY000`) if `timeout` expires
     /// - `Err(SqlError::lock_table_full())` (`1206 / HY000`) if per-tx lock limit is exceeded
     pub fn acquire(&self, tx_id: u64, key: LockKey, timeout: Duration) -> Result<bool, SqlError> {
-        let (slot, remote_victims) = {
+        self.acquire_mode(tx_id, key, LockMode::Exclusive, timeout)
+            .map(|r| r == AcquireResult::NewlyAcquired)
+    }
+
+    /// Acquires a `Shared` or `Exclusive` lock on `key` for `tx_id` (supporting upgrades).
+    pub fn acquire_mode(
+        &self,
+        tx_id: u64,
+        key: LockKey,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> Result<AcquireResult, SqlError> {
+        self.acquire_mode_cancellable(tx_id, key, mode, timeout, None)
+    }
+
+    /// Acquires a `Shared` or `Exclusive` lock with optional cooperative query cancellation.
+    pub fn acquire_mode_cancellable(
+        &self,
+        tx_id: u64,
+        key: LockKey,
+        mode: LockMode,
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<AcquireResult, SqlError> {
+        if let Some(flag) = cancel_flag
+            && flag.load(Ordering::Relaxed)
+        {
+            return Err(SqlError::query_interrupted());
+        }
+
+        let (slot, is_upgrade, to_notify) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
-            if let Some(entry) = st.locks.get(&key) {
-                if entry.holder == tx_id {
-                    return Ok(false);
+            let mut is_upgrade = false;
+            if let Some(entry) = st.locks.get_mut(&key) {
+                if let Some(&cur_mode) = entry.holders.get(&tx_id) {
+                    if cur_mode == LockMode::Exclusive || mode == LockMode::Shared {
+                        return Ok(AcquireResult::AlreadyHeld);
+                    }
+                    // Shared -> Exclusive lock upgrade.
+                    if entry.holders.len() == 1 {
+                        entry.holders.insert(tx_id, LockMode::Exclusive);
+                        return Ok(AcquireResult::Upgraded);
+                    }
+                    is_upgrade = true;
+                } else if mode == LockMode::Shared && entry.waiters.is_empty() && entry.all_shared()
+                {
+                    let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+                    if held_count >= self.max_locks_per_tx {
+                        return Err(SqlError::lock_table_full());
+                    }
+                    st.locks
+                        .get_mut(&key)
+                        .expect("checked present")
+                        .holders
+                        .insert(tx_id, LockMode::Shared);
+                    st.held_by.entry(tx_id).or_default().push(key);
+                    return Ok(AcquireResult::NewlyAcquired);
                 }
             } else {
                 let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
                 if held_count >= self.max_locks_per_tx {
                     return Err(SqlError::lock_table_full());
                 }
-                st.locks.insert(
-                    key.clone(),
-                    RowLockEntry {
-                        holder: tx_id,
-                        waiters: VecDeque::new(),
-                    },
-                );
+                st.locks
+                    .insert(key.clone(), RowLockEntry::single(tx_id, mode));
                 st.held_by.entry(tx_id).or_default().push(key);
-                return Ok(true);
+                return Ok(AcquireResult::NewlyAcquired);
             }
 
-            // Contended: verify per-tx lock cap before waiting.
-            let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
-            if held_count >= self.max_locks_per_tx {
-                return Err(SqlError::lock_table_full());
+            // Contended: verify per-tx lock cap before waiting (upgrades keep same key count).
+            if !is_upgrade {
+                let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
+                if held_count >= self.max_locks_per_tx {
+                    return Err(SqlError::lock_table_full());
+                }
             }
 
             // Immediate Wait-For Graph (WFG) cycle detection BEFORE sleeping!
-            let mut remote_victims: Vec<Arc<WaiterSlot>> = Vec::new();
+            let mut to_notify: Vec<Arc<WaiterSlot>> = Vec::new();
             let mut self_victim = false;
-            while let Some(cycle) = find_cycle_for(&st, tx_id, &key) {
+            while let Some(cycle) = find_cycle_for(&st, tx_id, &key, mode, is_upgrade) {
                 st.deadlocks_detected += 1;
                 let victim = *cycle.iter().max().expect("cycle is non-empty");
                 if victim == tx_id {
@@ -286,14 +443,17 @@ impl RowLockManager {
                     break;
                 }
                 // Remote victim: remove from wait queue and mark DeadlockVictim while holding L1.
-                if let Some(v_key) = st.waiting_for.remove(&victim)
-                    && let Some(v_entry) = st.locks.get_mut(&v_key)
-                {
-                    v_entry.waiters.retain(|w| w.tx_id != victim);
+                if let Some(v_key) = st.waiting_for.remove(&victim) {
+                    if let Some(v_entry) = st.locks.get_mut(&v_key) {
+                        v_entry.waiters.retain(|w| w.tx_id != victim);
+                    }
+                    // Removing a blocking waiter (e.g. X waiter) may unblock compatible waiters behind it.
+                    let woken = grant_eligible_waiters_locked(&mut st, &v_key);
+                    to_notify.extend(woken);
                 }
                 if let Some(v_slot) = st.waiter_slots.remove(&victim) {
                     if v_slot.set_outcome(WaitOutcome::DeadlockVictim) {
-                        remote_victims.push(v_slot);
+                        to_notify.push(v_slot);
                     }
                 } else {
                     // Defensive guard: victim had no slot, abort self to guarantee progress.
@@ -304,60 +464,112 @@ impl RowLockManager {
 
             if self_victim {
                 drop(st);
-                for v_slot in remote_victims {
+                for v_slot in to_notify {
                     v_slot.cvar.notify_one();
                 }
                 return Err(SqlError::deadlock());
             }
 
-            // Check if the key somehow became free (should not happen since victims were waiters,
-            // but keeping defensive fast path is clean).
-            let Some(entry) = st.locks.get_mut(&key) else {
-                st.locks.insert(
-                    key.clone(),
-                    RowLockEntry {
-                        holder: tx_id,
-                        waiters: VecDeque::new(),
-                    },
-                );
-                st.held_by.entry(tx_id).or_default().push(key);
-                drop(st);
-                for v_slot in remote_victims {
-                    v_slot.cvar.notify_one();
+            // Re-check immediate grant fast path after removing any remote deadlock victims.
+            match st.locks.get_mut(&key) {
+                None => {
+                    st.locks
+                        .insert(key.clone(), RowLockEntry::single(tx_id, mode));
+                    st.held_by.entry(tx_id).or_default().push(key);
+                    drop(st);
+                    for s in to_notify {
+                        s.cvar.notify_one();
+                    }
+                    return Ok(AcquireResult::NewlyAcquired);
                 }
-                return Ok(true);
-            };
-
-            let slot = Arc::new(WaiterSlot::new(tx_id));
-            entry.waiters.push_back(Arc::clone(&slot));
-            st.waiting_for.insert(tx_id, key.clone());
-            st.waiter_slots.insert(tx_id, Arc::clone(&slot));
-            st.total_lock_waits += 1;
-
-            (slot, remote_victims)
+                Some(entry)
+                    if is_upgrade
+                        && entry.holders.len() == 1
+                        && entry.holders.contains_key(&tx_id) =>
+                {
+                    entry.holders.insert(tx_id, LockMode::Exclusive);
+                    drop(st);
+                    for s in to_notify {
+                        s.cvar.notify_one();
+                    }
+                    return Ok(AcquireResult::Upgraded);
+                }
+                Some(entry)
+                    if !is_upgrade
+                        && mode == LockMode::Shared
+                        && entry.waiters.is_empty()
+                        && entry.all_shared() =>
+                {
+                    entry.holders.insert(tx_id, LockMode::Shared);
+                    st.held_by.entry(tx_id).or_default().push(key);
+                    drop(st);
+                    for s in to_notify {
+                        s.cvar.notify_one();
+                    }
+                    return Ok(AcquireResult::NewlyAcquired);
+                }
+                Some(entry) => {
+                    let slot = Arc::new(WaiterSlot::new(tx_id, mode, is_upgrade));
+                    if is_upgrade {
+                        // Place upgrade waiters ahead of non-upgrade waiters so an existing Shared
+                        // holder never deadlocks with a queued Exclusive waiter behind itself.
+                        let pos = entry
+                            .waiters
+                            .iter()
+                            .position(|w| !w.is_upgrade)
+                            .unwrap_or(entry.waiters.len());
+                        entry.waiters.insert(pos, Arc::clone(&slot));
+                    } else {
+                        entry.waiters.push_back(Arc::clone(&slot));
+                    }
+                    st.waiting_for.insert(tx_id, key.clone());
+                    st.waiter_slots.insert(tx_id, Arc::clone(&slot));
+                    st.total_lock_waits += 1;
+                    (slot, is_upgrade, to_notify)
+                }
+            }
         }; // L1 mutex released BEFORE notifying remote victims or sleeping!
 
-        for v_slot in remote_victims {
-            v_slot.cvar.notify_one();
+        for s in to_notify {
+            s.cvar.notify_one();
         }
 
-        // Sleep on our dedicated WaiterSlot Condvar with bounded timeout.
+        // Sleep on our dedicated WaiterSlot Condvar with bounded timeout (and cancellation polling).
         let deadline = Instant::now() + timeout;
+        let mut interrupted = false;
         {
             let mut out = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 match *out {
-                    WaitOutcome::Granted => return Ok(true),
+                    WaitOutcome::Granted => {
+                        return Ok(if is_upgrade {
+                            AcquireResult::Upgraded
+                        } else {
+                            AcquireResult::NewlyAcquired
+                        });
+                    }
                     WaitOutcome::DeadlockVictim => return Err(SqlError::deadlock()),
+                    WaitOutcome::Aborted => return Err(SqlError::lock_wait_timeout()),
                     WaitOutcome::Waiting => {
+                        if let Some(flag) = cancel_flag
+                            && flag.load(Ordering::Relaxed)
+                        {
+                            interrupted = true;
+                            break;
+                        }
                         let now = Instant::now();
                         if now >= deadline {
                             break;
                         }
                         let rem = deadline.saturating_duration_since(now);
+                        let slice = if cancel_flag.is_some() {
+                            rem.min(Duration::from_millis(25))
+                        } else {
+                            rem
+                        };
                         let (guard, _) = slot
                             .cvar
-                            .wait_timeout(out, rem)
+                            .wait_timeout(out, slice)
                             .unwrap_or_else(PoisonError::into_inner);
                         out = guard;
                     }
@@ -365,27 +577,50 @@ impl RowLockManager {
             }
         } // Drop `slot.outcome` BEFORE acquiring `self.state` (strict internal order: state -> outcome)!
 
-        // Timeout cleanup: re-check `slot.outcome` under `self.state` to close the grant/timeout race!
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let final_outcome = *slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
-        match final_outcome {
-            WaitOutcome::Granted => Ok(true),
-            WaitOutcome::DeadlockVictim => Err(SqlError::deadlock()),
-            WaitOutcome::Waiting => {
-                if let Some(awaited) = st.waiting_for.remove(&tx_id)
-                    && let Some(entry) = st.locks.get_mut(&awaited)
-                {
-                    entry.waiters.retain(|w| w.tx_id != tx_id);
+        // Timeout / cancellation cleanup: re-check `slot.outcome` under `self.state` to close the
+        // grant/timeout race!
+        let (res, woken_after_cancel) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut out = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+            match *out {
+                WaitOutcome::Granted => (
+                    Ok(if is_upgrade {
+                        AcquireResult::Upgraded
+                    } else {
+                        AcquireResult::NewlyAcquired
+                    }),
+                    Vec::new(),
+                ),
+                WaitOutcome::DeadlockVictim => (Err(SqlError::deadlock()), Vec::new()),
+                WaitOutcome::Waiting | WaitOutcome::Aborted => {
+                    *out = WaitOutcome::Aborted;
+                    drop(out);
+                    let mut woken = Vec::new();
+                    if let Some(awaited) = st.waiting_for.remove(&tx_id) {
+                        if let Some(entry) = st.locks.get_mut(&awaited) {
+                            entry.waiters.retain(|w| w.tx_id != tx_id);
+                        }
+                        woken = grant_eligible_waiters_locked(&mut st, &awaited);
+                    }
+                    st.waiter_slots.remove(&tx_id);
+                    if interrupted {
+                        (Err(SqlError::query_interrupted()), woken)
+                    } else {
+                        st.lock_wait_timeouts += 1;
+                        (Err(SqlError::lock_wait_timeout()), woken)
+                    }
                 }
-                st.waiter_slots.remove(&tx_id);
-                st.lock_wait_timeouts += 1;
-                Err(SqlError::lock_wait_timeout())
             }
+        };
+        for s in woken_after_cancel {
+            s.cvar.notify_one();
         }
+        res
     }
 
     /// Releases a single lock `key` held by `tx_id` (used for statement-level savepoint rollback
-    /// when a statement fails with `1062` / `1264` / `1205`) and hands it off to the next FIFO waiter.
+    /// when a statement fails with `1062` / `1264` / `1205` / `3572`) and wakes any newly eligible
+    /// FIFO waiters.
     pub fn release_key(&self, tx_id: u64, key: &LockKey) {
         let to_notify = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -399,35 +634,33 @@ impl RowLockManager {
             if remove_tx_entry {
                 st.held_by.remove(&tx_id);
             }
-            handoff_lock_locked(&mut st, tx_id, key)
+            release_holder_and_handoff_locked(&mut st, tx_id, key)
         };
-        if let Some(next_slot) = to_notify {
+        for next_slot in to_notify {
             next_slot.cvar.notify_one();
         }
     }
 
     /// Releases EVERY lock held by `tx_id` (used on `COMMIT`/ELR, `ROLLBACK`, `Deadlock`, and
-    /// RAII `Drop` on disconnect), handing each released key directly to its next FIFO waiter via
-    /// targeted `Condvar::notify_one()`.
+    /// RAII `Drop` on disconnect / `KILL CONNECTION`), handing each released key to newly eligible
+    /// FIFO waiters via targeted `Condvar::notify_one()`.
     pub fn release_all(&self, tx_id: u64) {
         let to_notify: Vec<Arc<WaiterSlot>> = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut wake_list = Vec::new();
 
             // Defensive cleanup in case tx_id was still recorded as waiting.
-            if let Some(awaited) = st.waiting_for.remove(&tx_id)
-                && let Some(entry) = st.locks.get_mut(&awaited)
-            {
-                entry.waiters.retain(|w| w.tx_id != tx_id);
+            if let Some(awaited) = st.waiting_for.remove(&tx_id) {
+                if let Some(entry) = st.locks.get_mut(&awaited) {
+                    entry.waiters.retain(|w| w.tx_id != tx_id);
+                }
+                wake_list.extend(grant_eligible_waiters_locked(&mut st, &awaited));
             }
             st.waiter_slots.remove(&tx_id);
 
-            let Some(keys) = st.held_by.remove(&tx_id) else {
-                return;
-            };
-            let mut wake_list = Vec::new();
-            for key in keys {
-                if let Some(next_slot) = handoff_lock_locked(&mut st, tx_id, &key) {
-                    wake_list.push(next_slot);
+            if let Some(keys) = st.held_by.remove(&tx_id) {
+                for key in keys {
+                    wake_list.extend(release_holder_and_handoff_locked(&mut st, tx_id, &key));
                 }
             }
             wake_list
@@ -439,49 +672,118 @@ impl RowLockManager {
     }
 }
 
-/// Transfers ownership of `key` from `tx_id` to the head of `key`'s FIFO wait queue (or removes the
-/// entry if no waiters remain). Caller MUST hold `LockManagerState`.
-fn handoff_lock_locked(
+/// Removes `tx_id` from `key`'s holder set and wakes all newly compatible FIFO waiters (or removes
+/// the entry if empty). Caller MUST hold `LockManagerState`.
+fn release_holder_and_handoff_locked(
     st: &mut LockManagerState,
     tx_id: u64,
     key: &LockKey,
-) -> Option<Arc<WaiterSlot>> {
-    let is_holder = st.locks.get(key).is_some_and(|e| e.holder == tx_id);
-    if !is_holder {
-        return None;
+) -> Vec<Arc<WaiterSlot>> {
+    let removed = st
+        .locks
+        .get_mut(key)
+        .is_some_and(|e| e.holders.remove(&tx_id).is_some());
+    if !removed {
+        return Vec::new();
     }
-    let next_waiter = st.locks.get_mut(key).and_then(|e| e.waiters.pop_front());
-    if let Some(next_slot) = next_waiter {
-        let next_tx = next_slot.tx_id;
-        st.locks.get_mut(key).expect("checked holder").holder = next_tx;
+    grant_eligible_waiters_locked(st, key)
+}
+
+/// Grants locks to the head of `key`'s FIFO wait queue while compatible with active holders
+/// (waking consecutive `Shared` waiters together, or a single `Exclusive`/upgrade waiter), and
+/// cleans up `st.locks[key]` once both holders and waiters are empty. Caller MUST hold L1.
+fn grant_eligible_waiters_locked(st: &mut LockManagerState, key: &LockKey) -> Vec<Arc<WaiterSlot>> {
+    let mut wake_list = Vec::new();
+    while let Some(entry) = st.locks.get_mut(key) {
+        let Some(front) = entry.waiters.front() else {
+            if entry.holders.is_empty() {
+                st.locks.remove(key);
+            }
+            break;
+        };
+        let can_grant = match front.mode {
+            LockMode::Shared => entry.all_shared(),
+            LockMode::Exclusive => {
+                entry.holders.is_empty()
+                    || (entry.holders.len() == 1 && entry.holders.contains_key(&front.tx_id))
+            }
+        };
+        if !can_grant {
+            break;
+        }
+        let slot = entry.waiters.pop_front().expect("checked front");
+        let next_tx = slot.tx_id;
+        let was_already_holder = entry.holders.contains_key(&next_tx);
+        entry.holders.insert(next_tx, slot.mode);
         st.waiting_for.remove(&next_tx);
         st.waiter_slots.remove(&next_tx);
-        st.held_by.entry(next_tx).or_default().push(key.clone());
-        if next_slot.set_outcome(WaitOutcome::Granted) {
-            return Some(next_slot);
+        if !was_already_holder {
+            st.held_by.entry(next_tx).or_default().push(key.clone());
         }
-    } else {
-        st.locks.remove(key);
+        if slot.set_outcome(WaitOutcome::Granted) {
+            wake_list.push(slot.clone());
+        }
+        if slot.mode == LockMode::Exclusive {
+            break;
+        }
     }
-    None
+    wake_list
+}
+
+/// Collects every transaction `tx` currently blocking a waiter `(requester_tx, req_mode, is_upgrade)`
+/// on `entry` in the Wait-For Graph.
+fn collect_blocking_txs(
+    entry: &RowLockEntry,
+    requester_tx: u64,
+    req_mode: LockMode,
+    is_upgrade: bool,
+    stop_at_self_in_waiters: bool,
+    out: &mut Vec<u64>,
+) {
+    // 1. Conflicting holders (excluding self).
+    for (&holder_tx, &holder_mode) in &entry.holders {
+        if holder_tx == requester_tx {
+            continue;
+        }
+        let conflicts = req_mode == LockMode::Exclusive || holder_mode == LockMode::Exclusive;
+        if conflicts {
+            out.push(holder_tx);
+        }
+    }
+    // 2. Conflicting waiters ahead in queue.
+    for w in &entry.waiters {
+        if stop_at_self_in_waiters && w.tx_id == requester_tx {
+            break;
+        }
+        if is_upgrade && !w.is_upgrade {
+            // Upgrade waiters are placed ahead of non-upgrade waiters and do not wait on them.
+            break;
+        }
+        if w.tx_id == requester_tx {
+            continue;
+        }
+        let blocks = req_mode == LockMode::Exclusive || w.mode == LockMode::Exclusive;
+        if blocks {
+            out.push(w.tx_id);
+        }
+    }
 }
 
 /// Searches the Wait-For Graph for a cycle containing `start_tx` if `start_tx` were to wait on
-/// `requested_key`. Returns the exact list of transaction IDs forming the cycle.
+/// `(requested_key, req_mode, is_upgrade)`. Returns the list of transaction IDs forming the cycle.
 fn find_cycle_for(
     st: &LockManagerState,
     start_tx: u64,
     requested_key: &LockKey,
+    req_mode: LockMode,
+    is_upgrade: bool,
 ) -> Option<Vec<u64>> {
     let entry = st.locks.get(requested_key)?;
     let mut visited = HashSet::new();
     let mut path = vec![start_tx];
 
-    let mut initial = Vec::with_capacity(1 + entry.waiters.len());
-    initial.push(entry.holder);
-    for w in &entry.waiters {
-        initial.push(w.tx_id);
-    }
+    let mut initial = Vec::with_capacity(entry.holders.len() + entry.waiters.len());
+    collect_blocking_txs(entry, start_tx, req_mode, is_upgrade, false, &mut initial);
 
     for next in initial {
         if next == start_tx {
@@ -509,20 +811,17 @@ fn dfs_to_target(
     if let Some(awaited_key) = st.waiting_for.get(&cur)
         && let Some(entry) = st.locks.get(awaited_key)
     {
-        if entry.holder == target {
-            return true;
-        }
-        if dfs_to_target(st, entry.holder, target, visited, path) {
-            return true;
-        }
-        for w in &entry.waiters {
-            if w.tx_id == cur {
-                break; // Only waiters ahead of `cur` in FIFO order block `cur`.
-            }
-            if w.tx_id == target {
+        let (cur_mode, cur_upgrade) = st
+            .waiter_slots
+            .get(&cur)
+            .map_or((LockMode::Exclusive, false), |s| (s.mode, s.is_upgrade));
+        let mut blockers = Vec::with_capacity(entry.holders.len() + entry.waiters.len());
+        collect_blocking_txs(entry, cur, cur_mode, cur_upgrade, true, &mut blockers);
+        for next in blockers {
+            if next == target {
                 return true;
             }
-            if dfs_to_target(st, w.tx_id, target, visited, path) {
+            if dfs_to_target(st, next, target, visited, path) {
                 return true;
             }
         }
@@ -735,5 +1034,156 @@ mod tests {
 
         mgr.release_all(tx1);
         assert_eq!(mgr.metrics().active_locks, 0);
+    }
+
+    #[test]
+    fn shared_locks_compatible_and_exclusive_blocks_until_all_shared_release() {
+        let mgr = Arc::new(RowLockManager::new());
+        let tx1 = mgr.alloc_tx_id();
+        let tx2 = mgr.alloc_tx_id();
+        let tx3 = mgr.alloc_tx_id();
+
+        assert_eq!(
+            mgr.acquire_mode(tx1, pk(1), LockMode::Shared, Duration::from_secs(1))
+                .unwrap(),
+            AcquireResult::NewlyAcquired
+        );
+        assert_eq!(
+            mgr.acquire_mode(tx2, pk(1), LockMode::Shared, Duration::from_secs(1))
+                .unwrap(),
+            AcquireResult::NewlyAcquired
+        );
+        // Re-acquiring Shared by same tx is idempotent.
+        assert_eq!(
+            mgr.acquire_mode(tx1, pk(1), LockMode::Shared, Duration::from_secs(1))
+                .unwrap(),
+            AcquireResult::AlreadyHeld
+        );
+        // Non-blocking Exclusive is contended while Shared holders exist.
+        assert_eq!(
+            mgr.try_acquire_lock(tx3, pk(1), LockMode::Exclusive)
+                .unwrap(),
+            TryLockResult::Contended
+        );
+
+        let mgr_c = Arc::clone(&mgr);
+        let h = thread::spawn(move || {
+            mgr_c
+                .acquire_mode(tx3, pk(1), LockMode::Exclusive, Duration::from_secs(2))
+                .unwrap()
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        mgr.release_all(tx1);
+        // Still held by tx2; tx3 must wait until tx2 releases too.
+        thread::sleep(Duration::from_millis(20));
+        mgr.release_all(tx2);
+
+        assert_eq!(h.join().unwrap(), AcquireResult::NewlyAcquired);
+        mgr.release_all(tx3);
+        assert_eq!(mgr.metrics().active_locks, 0);
+        assert_eq!(mgr.metrics().active_waiters, 0);
+    }
+
+    #[test]
+    fn shared_to_exclusive_upgrade_and_upgrade_deadlock_both_orders() {
+        // Sole Shared holder upgrades immediately with zero blocking.
+        let mgr = Arc::new(RowLockManager::new());
+        let tx1 = mgr.alloc_tx_id();
+        assert_eq!(
+            mgr.try_acquire_lock(tx1, pk(1), LockMode::Shared).unwrap(),
+            TryLockResult::NewlyAcquired
+        );
+        assert_eq!(
+            mgr.try_acquire_lock(tx1, pk(1), LockMode::Exclusive)
+                .unwrap(),
+            TryLockResult::Upgraded
+        );
+        assert_eq!(
+            mgr.try_acquire_lock(tx1, pk(1), LockMode::Shared).unwrap(),
+            TryLockResult::AlreadyHeld
+        );
+        mgr.release_all(tx1);
+
+        // Two Shared holders both attempting Shared -> Exclusive upgrade must detect 1213 cycle
+        // cleanly regardless of which transaction requests the upgrade first.
+        for youngest_first in [false, true] {
+            let mgr = Arc::new(RowLockManager::new());
+            let older = mgr.alloc_tx_id();
+            let younger = mgr.alloc_tx_id();
+            mgr.acquire_mode(older, pk(7), LockMode::Shared, Duration::from_secs(1))
+                .unwrap();
+            mgr.acquire_mode(younger, pk(7), LockMode::Shared, Duration::from_secs(1))
+                .unwrap();
+
+            let (first, second) = if youngest_first {
+                (younger, older)
+            } else {
+                (older, younger)
+            };
+            let mgr_c = Arc::clone(&mgr);
+            let h = thread::spawn(move || {
+                let res =
+                    mgr_c.acquire_mode(first, pk(7), LockMode::Exclusive, Duration::from_secs(2));
+                if res.is_err() {
+                    mgr_c.release_all(first);
+                }
+                res
+            });
+
+            thread::sleep(Duration::from_millis(25));
+            let res_second =
+                mgr.acquire_mode(second, pk(7), LockMode::Exclusive, Duration::from_secs(2));
+            if res_second.is_err() {
+                mgr.release_all(second);
+            }
+            let res_first = h.join().unwrap();
+
+            if youngest_first {
+                assert_eq!(res_first.unwrap_err().errno, 1213);
+                assert_eq!(res_second.unwrap(), AcquireResult::Upgraded);
+                mgr.release_all(second);
+            } else {
+                assert_eq!(res_second.unwrap_err().errno, 1213);
+                assert_eq!(res_first.unwrap(), AcquireResult::Upgraded);
+                mgr.release_all(first);
+            }
+            assert_eq!(mgr.metrics().active_locks, 0);
+            assert_eq!(mgr.metrics().active_waiters, 0);
+        }
+    }
+
+    #[test]
+    fn queued_exclusive_waiter_timeout_wakes_compatible_shared_waiter_behind_it() {
+        let mgr = Arc::new(RowLockManager::new());
+        let tx_s1 = mgr.alloc_tx_id();
+        let tx_x = mgr.alloc_tx_id();
+        let tx_s2 = mgr.alloc_tx_id();
+
+        mgr.acquire_mode(tx_s1, pk(1), LockMode::Shared, Duration::from_secs(1))
+            .unwrap();
+
+        let m_x = Arc::clone(&mgr);
+        let h_x = thread::spawn(move || {
+            m_x.acquire_mode(tx_x, pk(1), LockMode::Exclusive, Duration::from_millis(60))
+        });
+
+        thread::sleep(Duration::from_millis(15));
+        // tx_s2 arrives behind tx_x, so FIFO fairness queues tx_s2 behind tx_x; once tx_x times
+        // out, grant_eligible_waiters_locked MUST immediately wake tx_s2 even while tx_s1 still
+        // holds Shared!
+        let m_s2 = Arc::clone(&mgr);
+        let h_s2 = thread::spawn(move || {
+            m_s2.acquire_mode(tx_s2, pk(1), LockMode::Shared, Duration::from_secs(2))
+        });
+
+        let err_x = h_x.join().unwrap().unwrap_err();
+        assert_eq!(err_x.errno, 1205);
+        assert_eq!(h_s2.join().unwrap().unwrap(), AcquireResult::NewlyAcquired);
+
+        mgr.release_all(tx_s1);
+        mgr.release_all(tx_s2);
+        assert_eq!(mgr.metrics().active_locks, 0);
+        assert_eq!(mgr.metrics().active_waiters, 0);
     }
 }
