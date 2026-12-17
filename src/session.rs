@@ -2840,7 +2840,19 @@ impl Session {
                         store
                             .commit_overlay_owned(overlay)
                             .map_err(SqlError::from)?;
-                        store.reclaim_all_pending_drops().map_err(SqlError::from)?;
+                        // DDL has already committed durably; never turn a retryable post-commit
+                        // cleanup error into a failed DROP TABLE response.
+                        if let Err(err) = store.reclaim_all_pending_drops() {
+                            let sql_err = SqlError::from(err);
+                            self.last_warnings.push(WarningEntry {
+                                level: "Warning",
+                                code: sql_err.errno,
+                                message: format!(
+                                    "Deferred page reclamation paused after committed DROP TABLE: {}",
+                                    sql_err.message
+                                ),
+                            });
+                        }
                     }
                 } else {
                     let mem_tables = cat.in_memory_tables_mut().expect("in-memory catalog");
@@ -2910,7 +2922,16 @@ impl Session {
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
                 }
-                drain_shared_pending_drops(&sc)?;
+                if let Err(err) = drain_shared_pending_drops(&sc) {
+                    self.last_warnings.push(WarningEntry {
+                        level: "Warning",
+                        code: err.errno,
+                        message: format!(
+                            "Deferred page reclamation paused after committed DROP TABLE: {}",
+                            err.message
+                        ),
+                    });
+                }
             }
         }
 
@@ -2943,7 +2964,19 @@ impl Session {
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
-                    store.reclaim_all_pending_drops().map_err(SqlError::from)?;
+                    // DDL has already committed durably; keep retryable cleanup failures distinct
+                    // from the committed TRUNCATE TABLE result.
+                    if let Err(err) = store.reclaim_all_pending_drops() {
+                        let sql_err = SqlError::from(err);
+                        self.last_warnings.push(WarningEntry {
+                            level: "Warning",
+                            code: sql_err.errno,
+                            message: format!(
+                                "Deferred page reclamation paused after committed TRUNCATE TABLE: {}",
+                                sql_err.message
+                            ),
+                        });
+                    }
                 } else {
                     let mem_tables = cat.in_memory_tables_mut().expect("in-memory catalog");
                     let all_schemas: Vec<TableSchema> =
@@ -2997,7 +3030,16 @@ impl Session {
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
                 }
-                drain_shared_pending_drops(&sc)?;
+                if let Err(err) = drain_shared_pending_drops(&sc) {
+                    self.last_warnings.push(WarningEntry {
+                        level: "Warning",
+                        code: err.errno,
+                        message: format!(
+                            "Deferred page reclamation paused after committed TRUNCATE TABLE: {}",
+                            err.message
+                        ),
+                    });
+                }
             }
         }
 

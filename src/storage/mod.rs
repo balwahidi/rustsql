@@ -461,8 +461,14 @@ impl PersistentStore {
             fpi_logged_pages: HashSet::new(),
             last_wal_page0: None,
         };
-        if store.has_pending_drops() {
-            store.reclaim_all_pending_drops()?;
+        if store.has_pending_drops()
+            && let Err(err) = store.reclaim_all_pending_drops()
+        {
+            match err {
+                StorageError::DiskFull(_) | StorageError::TransactionTooLarge { .. }
+                    if store.halted_error.is_none() => {}
+                other => return Err(other),
+            }
         }
         Ok((store, report))
     }
@@ -2258,10 +2264,36 @@ impl PersistentStore {
         if overlay.staged_pending_drops.is_empty() {
             return Ok(false);
         }
+        let old_catalog_pages = {
+            let old_head = overlay.staged_superblock.catalog_root_page;
+            if old_head == INVALID_PAGE_ID {
+                0usize
+            } else {
+                let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+                let (_, pids) = read_catalog_pages(&mut op, old_head)?;
+                pids.len()
+            }
+        };
+        // Each popped B+ tree page frees 1 page and can push at most ~1,000 child pointers
+        // (<= 4,000 B < 8,168 B = at most +1 catalog page), while persisting the catalog also
+        // dirties all `old_catalog_pages` when freeing them. Guarantee the maintenance overlay
+        // can always complete at least 1 reclamation step + full catalog rewrite even under tiny
+        // user `max_tx_dirty_pages` settings (such as 2 pages).
+        let catalog_overhead = old_catalog_pages.saturating_mul(2).saturating_add(2);
+        let min_required = overlay
+            .dirty_pages
+            .len()
+            .saturating_add(catalog_overhead)
+            .saturating_add(2);
+        if overlay.max_dirty_pages < min_required {
+            overlay.max_dirty_pages = min_required;
+        }
         let available = overlay
             .max_dirty_pages
             .saturating_sub(overlay.dirty_pages.len());
-        let batch_limit = (available / 2).clamp(1, 256);
+        let budget = available.saturating_sub(catalog_overhead);
+        // Worst-case dirty pages for K steps: 2*C + K + ceil(K/2) <= 2*C + 2*K <= available.
+        let batch_limit = (budget / 2).clamp(1, 256);
         let mut pending = std::mem::take(&mut overlay.staged_pending_drops);
         let step_res = {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
@@ -5557,5 +5589,169 @@ mod tests {
         assert_eq!(final_stats.catalog_pages, 0);
         assert!(final_stats.tables.is_empty());
         assert_eq!(final_stats.free_pages, final_stats.total_pages - 1);
+    }
+
+    #[test]
+    fn reclaim_pending_drops_succeeds_under_two_page_dirty_limit_and_catalog_expansion() {
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "rustsql_tiny_dirty_reclaim_{}_{}",
+            std::process::id(),
+            nanos
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+
+        // 1. Populate with default limit: fill 1 catalog page nearly to capacity (< 200 B free)
+        //    plus a table `drop_me` whose B+ tree root has >40 child leaves so expanding its root
+        //    grows the catalog from 1 page to 2 pages during reclamation.
+        {
+            let mut store = PersistentStore::open(&dir.0).expect("open store for setup");
+            let drop_schema = TableSchema {
+                name: "drop_me".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        col_type: ColumnType::Int,
+                        not_null: true,
+                        primary_key: true,
+                        auto_increment: false,
+                        default_current_timestamp: false,
+                    },
+                    ColumnDef {
+                        name: "pad".to_owned(),
+                        col_type: ColumnType::Varchar(2048),
+                        not_null: true,
+                        primary_key: false,
+                        auto_increment: false,
+                        default_current_timestamp: false,
+                    },
+                ],
+                pk_index: Some(0),
+                pk_columns: vec![0],
+                indexes: Vec::new(),
+                column_defaults: vec![None, None],
+                foreign_keys: Vec::new(),
+            };
+            store
+                .create_table(drop_schema.clone())
+                .expect("create drop_me table");
+            let pad = "x".repeat(1800);
+            let mut batch = Vec::with_capacity(200);
+            for i in 1..=200i32 {
+                let row = vec![Value::Int(i), Value::Text(pad.clone())];
+                let pk = encode_raw_pk(&drop_schema, &row)
+                    .expect("encode pk")
+                    .expect("some pk");
+                batch.push((Some(pk), row));
+            }
+            store
+                .insert_rows("drop_me", batch)
+                .expect("insert drop_me rows");
+
+            // Fill remaining bytes of the 1-page catalog with surviving tables until < 200 B free.
+            let mut tbl_idx = 0usize;
+            loop {
+                let payload_len =
+                    encode_catalog(store.entries.as_ref(), &store.pending_drop_roots).len();
+                if payload_len + 200 >= CATALOG_PAGE_CAPACITY {
+                    break;
+                }
+                let tname = format!("surviving_table_{tbl_idx:03}");
+                let s = TableSchema {
+                    name: tname,
+                    columns: vec![
+                        ColumnDef {
+                            name: "id".to_owned(),
+                            col_type: ColumnType::Int,
+                            not_null: true,
+                            primary_key: true,
+                            auto_increment: false,
+                            default_current_timestamp: false,
+                        },
+                        ColumnDef {
+                            name: "c1".to_owned(),
+                            col_type: ColumnType::Varchar(64),
+                            not_null: false,
+                            primary_key: false,
+                            auto_increment: false,
+                            default_current_timestamp: false,
+                        },
+                        ColumnDef {
+                            name: "c2".to_owned(),
+                            col_type: ColumnType::Varchar(64),
+                            not_null: false,
+                            primary_key: false,
+                            auto_increment: false,
+                            default_current_timestamp: false,
+                        },
+                    ],
+                    pk_index: Some(0),
+                    pk_columns: vec![0],
+                    indexes: Vec::new(),
+                    column_defaults: vec![None, None, None],
+                    foreign_keys: Vec::new(),
+                };
+                store
+                    .create_table(s)
+                    .expect("create surviving filler table");
+                tbl_idx += 1;
+            }
+            let stats = store
+                .verify_integrity()
+                .expect("integrity before tiny-cap drop");
+            assert_eq!(
+                stats.catalog_pages, 1,
+                "expected 1-page catalog right before drop"
+            );
+            assert!(
+                stats.tables["drop_me"].total_pages() > 40,
+                "expected drop_me to span >40 pages, got {}",
+                stats.tables["drop_me"].total_pages()
+            );
+        }
+
+        // 2. Reopen with a tiny 2-page dirty limit, drop `drop_me`, leave pending drops on disk
+        //    (simulating crash right after DROP commit), then reopen STILL with 2-page limit!
+        let tiny_cfg = PersistentStoreConfig {
+            max_tx_dirty_pages: 2,
+            ..PersistentStoreConfig::default()
+        };
+        {
+            let mut store = PersistentStore::open_with_config(&dir.0, tiny_cfg)
+                .expect("open with 2-page dirty limit");
+            let mut ov = store.begin_overlay().expect("begin drop overlay");
+            store
+                .drop_table_in_tx(&mut ov, "drop_me")
+                .expect("drop_table_in_tx under 2-page dirty limit");
+            store
+                .commit_overlay_owned(ov)
+                .expect("commit drop under 2-page dirty limit");
+            assert!(store.get_entry("drop_me").is_none());
+            assert!(store.has_pending_drops());
+            // Do NOT drain here so reopen with the exact same 2-page dirty limit exercises recovery!
+        }
+
+        let mut reopened = PersistentStore::open_with_config(&dir.0, tiny_cfg)
+            .expect("reopen with 2-page dirty limit must reclaim expanding catalog cleanly");
+        assert!(!reopened.has_pending_drops());
+        assert!(reopened.get_entry("drop_me").is_none());
+        let final_stats = reopened
+            .verify_integrity()
+            .expect("verify_integrity after 2-page dirty limit reclamation");
+        assert!(!final_stats.tables.contains_key("drop_me"));
     }
 }
