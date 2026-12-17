@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use crate::catalog::OnDeleteAction;
 use crate::error::Span;
 use crate::types::ColumnType;
 
@@ -17,6 +18,7 @@ pub enum Statement<'a> {
     Select(Box<SelectStmt<'a>>),
     Explain(Box<SelectStmt<'a>>),
     CreateTable(CreateTableStmt<'a>),
+    AlterTable(Box<AlterTableStmt<'a>>),
     CreateIndex(CreateIndexStmt<'a>),
     DropIndex(DropIndexStmt<'a>),
     Insert(InsertStmt<'a>),
@@ -215,12 +217,32 @@ pub struct SelectStmt<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineForeignKeyAst<'a> {
+    pub ref_table: Ident<'a>,
+    pub ref_column: Ident<'a>,
+    pub on_delete: OnDeleteAction,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyAst<'a> {
+    pub name: Option<Ident<'a>>,
+    pub column: Ident<'a>,
+    pub ref_table: Ident<'a>,
+    pub ref_column: Ident<'a>,
+    pub on_delete: OnDeleteAction,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDefAst<'a> {
     pub name: Ident<'a>,
     pub col_type: ColumnType,
     pub not_null: bool,
     pub primary_key: bool,
     pub unique: bool,
+    pub default_value: Option<Expr<'a>>,
+    pub references: Option<InlineForeignKeyAst<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +259,29 @@ pub struct CreateTableStmt<'a> {
     pub columns: Vec<ColumnDefAst<'a>>,
     pub table_pk: Option<Ident<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
+    pub foreign_keys: Vec<ForeignKeyAst<'a>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlterTableStmt<'a> {
+    pub table: Ident<'a>,
+    pub action: AlterTableAction<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterTableAction<'a> {
+    AddColumn(ColumnDefAst<'a>),
+    DropColumn(Ident<'a>),
+    RenameTable(Ident<'a>),
+    AddIndex {
+        name: Option<Ident<'a>>,
+        columns: Vec<Ident<'a>>,
+        unique: bool,
+        span: Span,
+    },
+    DropIndex(Ident<'a>),
+    AddForeignKey(ForeignKeyAst<'a>),
+    DropForeignKey(Ident<'a>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

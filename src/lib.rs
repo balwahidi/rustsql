@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod ast;
 // Stage 7:
 pub mod auth;
@@ -15,6 +16,16 @@ pub mod session;
 pub mod storage;
 pub mod types;
 
+pub use admin::{
+    BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE, BackupManifest, DiagnosticSeverity, DoctorFinding,
+    DoctorReport, DuplicateIndexFinding, ForeignKeyViolation, ImportPrecheck, ImportReport,
+    IntegrityReport, LockRisk, MigrationPreview, RestoreReport, StatusReport, TableDigest,
+    TableStatusSummary, UnsupportedClause, backup_data_dir, check_import_sql,
+    compute_table_digests, doctor_report, doctor_report_with_backup, export_logical_sql,
+    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_readonly_catalog,
+    preview_alter, preview_alter_data_dir, redact_secrets, restore_backup, status_report,
+    verify_backup, verify_foreign_keys,
+};
 pub use auth::{
     Account, AccountStore, AuthenticatedUser, CancelGuard, CancelRegistry, DEFAULT_ACCOUNT_HOST,
     Privilege, compute_password_stage2, verify_stage2_scramble,
@@ -24,7 +35,8 @@ pub use binary_proto::{
     DEFAULT_MAX_PREPARED_STMTS, PreparedStatement, PreparedStmtStore, TlsServerConfig,
 };
 pub use catalog::{
-    Catalog, ColumnDef, ConcurrencyMetrics, IndexDef, SharedCatalog, Table, TableSchema,
+    Catalog, ColumnDef, ConcurrencyMetrics, ForeignKeyDef, IndexDef, OnDeleteAction, SharedCatalog,
+    Table, TableSchema,
 };
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;

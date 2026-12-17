@@ -42,6 +42,74 @@ pub struct IndexDef {
     pub root_page_id: u32,
 }
 
+/// Referential action executed when a referenced parent row is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OnDeleteAction {
+    Restrict = 1,
+    Cascade = 2,
+    NoAction = 3,
+}
+
+impl OnDeleteAction {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Restrict),
+            2 => Some(Self::Cascade),
+            3 => Some(Self::NoAction),
+            _ => None,
+        }
+    }
+
+    pub const fn as_sql(self) -> &'static str {
+        match self {
+            Self::Restrict => "RESTRICT",
+            Self::Cascade => "CASCADE",
+            Self::NoAction => "NO ACTION",
+        }
+    }
+}
+
+/// Definition of a single-column foreign key constraint on a child table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyDef {
+    pub name: String,
+    /// Column index into the child table's `TableSchema::columns`.
+    pub column: usize,
+    /// Referenced parent table name.
+    pub ref_table: String,
+    /// Referenced column name in the parent table.
+    pub ref_column: String,
+    pub on_delete: OnDeleteAction,
+}
+
+/// Formats a SQL `Value` as a MySQL-compatible literal string for DDL/DML export.
+pub fn format_sql_literal(val: &Value) -> String {
+    match val {
+        Value::Null => "NULL".to_owned(),
+        Value::Int(v) => v.to_string(),
+        Value::BigInt(v) => v.to_string(),
+        Value::Float(v) => format!("{}", crate::types::normalize_f64(*v)),
+        Value::Text(s) => {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('\'');
+            for ch in s.chars() {
+                match ch {
+                    '\'' => out.push_str("''"),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\0' => out.push_str("\\0"),
+                    c => out.push(c),
+                }
+            }
+            out.push('\'');
+            out
+        }
+    }
+}
+
 /// Immutable schema of a table stored in the session catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSchema {
@@ -49,6 +117,10 @@ pub struct TableSchema {
     pub columns: Vec<ColumnDef>,
     pub pk_index: Option<usize>,
     pub indexes: Vec<IndexDef>,
+    /// Optional literal DEFAULT values parallel to `columns`.
+    pub column_defaults: Vec<Option<Value>>,
+    /// Foreign key constraints referencing parent tables.
+    pub foreign_keys: Vec<ForeignKeyDef>,
 }
 
 impl TableSchema {
@@ -68,6 +140,19 @@ impl TableSchema {
             .find(|(_, idx)| idx.name.eq_ignore_ascii_case(name))
     }
 
+    /// Finds a foreign key position and definition using ASCII case-insensitive matching.
+    pub fn find_foreign_key(&self, name: &str) -> Option<(usize, &ForeignKeyDef)> {
+        self.foreign_keys
+            .iter()
+            .enumerate()
+            .find(|(_, fk)| fk.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Returns the explicit literal DEFAULT value for column `idx`, if defined.
+    pub fn column_default(&self, idx: usize) -> Option<&Value> {
+        self.column_defaults.get(idx).and_then(Option::as_ref)
+    }
+
     /// Builds MySQL-compatible column metadata for column `idx`.
     pub fn column_meta(&self, idx: usize) -> ColumnMeta {
         let col = &self.columns[idx];
@@ -82,13 +167,20 @@ impl TableSchema {
 
     /// Renders a valid MySQL `CREATE TABLE` DDL statement for `SHOW CREATE TABLE`.
     pub fn render_create_table_ddl(&self) -> String {
+        self.render_create_table_ddl_with_options(true)
+    }
+
+    /// Renders a valid `CREATE TABLE` DDL statement, optionally omitting secondary indexes
+    /// (for logical SQL dumps that emit separate `CREATE [UNIQUE] INDEX` statements).
+    pub fn render_create_table_ddl_with_options(&self, include_secondary_indexes: bool) -> String {
         fn quote_ident(name: &str) -> String {
             format!("`{}`", name.replace('`', "``"))
         }
 
-        let mut lines: Vec<String> =
-            Vec::with_capacity(self.columns.len() + self.indexes.len() + 1);
-        for col in &self.columns {
+        let mut lines: Vec<String> = Vec::with_capacity(
+            self.columns.len() + self.indexes.len() + self.foreign_keys.len() + 1,
+        );
+        for (idx, col) in self.columns.iter().enumerate() {
             let type_sql = match col.col_type {
                 ColumnType::Int => "int".to_owned(),
                 ColumnType::BigInt => "bigint".to_owned(),
@@ -96,7 +188,14 @@ impl TableSchema {
                 ColumnType::Varchar(n) => format!("varchar({n})"),
             };
             let null_sql = if col.not_null { " NOT NULL" } else { "" };
-            lines.push(format!("  {} {type_sql}{null_sql}", quote_ident(&col.name)));
+            let default_sql = match self.column_default(idx) {
+                Some(val) => format!(" DEFAULT {}", format_sql_literal(val)),
+                None => String::new(),
+            };
+            lines.push(format!(
+                "  {} {type_sql}{null_sql}{default_sql}",
+                quote_ident(&col.name)
+            ));
         }
         if let Some(pk_idx) = self.pk_index {
             lines.push(format!(
@@ -104,21 +203,33 @@ impl TableSchema {
                 quote_ident(&self.columns[pk_idx].name)
             ));
         }
-        for idx in &self.indexes {
-            let col_list = idx
-                .columns
-                .iter()
-                .map(|&c| quote_ident(&self.columns[c].name))
-                .collect::<Vec<_>>()
-                .join(",");
-            if idx.unique {
-                lines.push(format!(
-                    "  UNIQUE KEY {} ({col_list})",
-                    quote_ident(&idx.name)
-                ));
-            } else {
-                lines.push(format!("  KEY {} ({col_list})", quote_ident(&idx.name)));
+        if include_secondary_indexes {
+            for idx in &self.indexes {
+                let col_list = idx
+                    .columns
+                    .iter()
+                    .map(|&c| quote_ident(&self.columns[c].name))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if idx.unique {
+                    lines.push(format!(
+                        "  UNIQUE KEY {} ({col_list})",
+                        quote_ident(&idx.name)
+                    ));
+                } else {
+                    lines.push(format!("  KEY {} ({col_list})", quote_ident(&idx.name)));
+                }
             }
+        }
+        for fk in &self.foreign_keys {
+            lines.push(format!(
+                "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {}",
+                quote_ident(&fk.name),
+                quote_ident(&self.columns[fk.column].name),
+                quote_ident(&fk.ref_table),
+                quote_ident(&fk.ref_column),
+                fk.on_delete.as_sql()
+            ));
         }
         format!(
             "CREATE TABLE {} (\n{}\n)",
@@ -698,6 +809,78 @@ impl Table {
     pub fn drop_index(&mut self, idx_pos: usize) {
         self.schema.indexes.remove(idx_pos);
         self.secondary_indexes.remove(idx_pos);
+    }
+
+    /// Appends a new column to this in-memory table, backfilling existing rows with `backfill`,
+    /// and optionally attaching a unique secondary index and/or foreign key.
+    pub fn add_column(
+        &mut self,
+        col: ColumnDef,
+        default_val: Option<Value>,
+        backfill: Value,
+        unique_index: Option<IndexDef>,
+        foreign_key: Option<ForeignKeyDef>,
+    ) -> Result<(), StorageError> {
+        self.schema.columns.push(col);
+        self.schema.column_defaults.push(default_val);
+        for row in self.rows.values_mut() {
+            row.push(backfill.clone());
+        }
+        if let Some(idx) = unique_index {
+            self.add_index(idx)?;
+        }
+        if let Some(fk) = foreign_key {
+            self.schema.foreign_keys.push(fk);
+        }
+        Ok(())
+    }
+
+    /// Drops column `col_idx` from this in-memory table, rewriting all rows and remapping/rebuilding
+    /// affected secondary indexes and foreign key column indices.
+    pub fn drop_column(&mut self, col_idx: usize) -> Result<(), StorageError> {
+        self.schema.columns.remove(col_idx);
+        if col_idx < self.schema.column_defaults.len() {
+            self.schema.column_defaults.remove(col_idx);
+        }
+        if let Some(ref mut pk) = self.schema.pk_index
+            && *pk > col_idx
+        {
+            *pk -= 1;
+        }
+        for fk in &mut self.schema.foreign_keys {
+            if fk.column > col_idx {
+                fk.column -= 1;
+            }
+        }
+        for row in self.rows.values_mut() {
+            row.remove(col_idx);
+        }
+
+        let old_indexes = std::mem::take(&mut self.schema.indexes);
+        let old_trees = std::mem::take(&mut self.secondary_indexes);
+        for (mut idx, tree) in old_indexes.into_iter().zip(old_trees) {
+            let contained = idx.columns.contains(&col_idx);
+            if !contained {
+                for c in &mut idx.columns {
+                    if *c > col_idx {
+                        *c -= 1;
+                    }
+                }
+                self.schema.indexes.push(idx);
+                self.secondary_indexes.push(tree);
+            } else {
+                idx.columns.retain(|&c| c != col_idx);
+                for c in &mut idx.columns {
+                    if *c > col_idx {
+                        *c -= 1;
+                    }
+                }
+                if !idx.columns.is_empty() {
+                    self.add_index(idx)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Estimates heap bytes owned by this table's schema, rows, PK map, and secondary indexes.

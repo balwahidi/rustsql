@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -8,7 +9,9 @@ use std::thread;
 
 use rustsql::{
     DEFAULT_MAX_CONNECTIONS, LoopbackServer, QueryOutput, ServerConfig, Session, SessionConfig,
-    split_statements,
+    backup_data_dir, check_import_sql, doctor_report_with_backup, export_logical_sql_from_dir,
+    import_logical_sql, integrity_check, preview_alter_data_dir, restore_backup, split_statements,
+    status_report, verify_backup,
 };
 
 enum CliCommand {
@@ -19,13 +22,56 @@ enum CliCommand {
         data_dir: Option<PathBuf>,
     },
     Serve(ServerConfig),
+    Backup {
+        data_dir: PathBuf,
+        backup_dir: PathBuf,
+    },
+    Restore {
+        backup_dir: PathBuf,
+        target_dir: PathBuf,
+    },
+    Verify {
+        backup_dir: PathBuf,
+    },
+    Dump {
+        data_dir: PathBuf,
+        output_file: Option<PathBuf>,
+    },
+    Import {
+        data_dir: PathBuf,
+        input_file: Option<PathBuf>,
+        check_only: bool,
+    },
+    Check {
+        data_dir: PathBuf,
+    },
+    Status {
+        data_dir: PathBuf,
+    },
+    Doctor {
+        data_dir: PathBuf,
+        backup_dir: Option<PathBuf>,
+    },
+    MigratePreview {
+        data_dir: PathBuf,
+        sql: String,
+    },
 }
 
 fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>]\n\n\
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>]\n  \
+           rustsql backup --data-dir <DIR> --output <BACKUP_DIR>\n  \
+           rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR>\n  \
+           rustsql verify --backup-dir <BACKUP_DIR>\n  \
+           rustsql dump --data-dir <DIR> [--output <FILE>]\n  \
+           rustsql import --data-dir <DIR> [--input <FILE>] [--check-only]\n  \
+           rustsql check --data-dir <DIR>\n  \
+           rustsql status --data-dir <DIR>\n  \
+           rustsql doctor --data-dir <DIR> [--backup-dir <BACKUP_DIR>]\n  \
+           rustsql migrate-preview --data-dir <DIR> --sql \"<ALTER SQL>\"\n\n\
          Script Options:\n  \
            --data-dir <PATH>        Persist tables and catalog in <PATH> across runs\n  \
            --continue-on-error      Continue executing statements after errors\n  \
@@ -239,10 +285,288 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Serve(config))
 }
 
+fn take_flag_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    if let Some(rest) = args[*idx]
+        .strip_prefix(flag)
+        .and_then(|s| s.strip_prefix('='))
+    {
+        if rest.is_empty() {
+            return Err(format!("{flag} must not be empty"));
+        }
+        return Ok(rest);
+    }
+    *idx += 1;
+    let raw = args
+        .get(*idx)
+        .ok_or_else(|| format!("Missing value for {flag}"))?;
+    if raw.is_empty() {
+        return Err(format!("{flag} must not be empty"));
+    }
+    Ok(raw.as_str())
+}
+
+fn flag_matches(arg: &str, flag: &str) -> bool {
+    arg == flag || arg.starts_with(&format!("{flag}="))
+}
+
+fn parse_backup_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--output") {
+            backup_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--output")?));
+        } else if flag_matches(arg, "--backup-dir") {
+            backup_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--backup-dir",
+            )?));
+        } else if flag_matches(arg, "--to") {
+            backup_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--to")?));
+        } else {
+            return Err(format!("Unknown backup option: {arg}"));
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| "Missing required option --data-dir <DIR>".to_owned())?;
+    let backup_dir =
+        backup_dir.ok_or_else(|| "Missing required option --output <BACKUP_DIR>".to_owned())?;
+    Ok(CliCommand::Backup {
+        data_dir,
+        backup_dir,
+    })
+}
+
+fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut target_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--backup-dir") {
+            backup_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--backup-dir",
+            )?));
+        } else if flag_matches(arg, "--from") {
+            backup_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--from")?));
+        } else if flag_matches(arg, "--target-dir") {
+            target_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--target-dir",
+            )?));
+        } else if flag_matches(arg, "--to") {
+            target_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--to")?));
+        } else if flag_matches(arg, "--data-dir") {
+            target_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else {
+            return Err(format!("Unknown restore option: {arg}"));
+        }
+        i += 1;
+    }
+    let backup_dir =
+        backup_dir.ok_or_else(|| "Missing required option --backup-dir <BACKUP_DIR>".to_owned())?;
+    let target_dir =
+        target_dir.ok_or_else(|| "Missing required option --target-dir <TARGET_DIR>".to_owned())?;
+    Ok(CliCommand::Restore {
+        backup_dir,
+        target_dir,
+    })
+}
+
+fn parse_verify_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--backup-dir") {
+            backup_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--backup-dir",
+            )?));
+        } else if flag_matches(arg, "--from") {
+            backup_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--from")?));
+        } else if !arg.starts_with('-') && backup_dir.is_none() {
+            backup_dir = Some(PathBuf::from(arg));
+        } else {
+            return Err(format!("Unknown verify option: {arg}"));
+        }
+        i += 1;
+    }
+    let backup_dir =
+        backup_dir.ok_or_else(|| "Missing required option --backup-dir <BACKUP_DIR>".to_owned())?;
+    Ok(CliCommand::Verify { backup_dir })
+}
+
+fn parse_dump_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut output_file: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--output") {
+            output_file = Some(PathBuf::from(take_flag_value(args, &mut i, "--output")?));
+        } else {
+            return Err(format!("Unknown dump option: {arg}"));
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| "Missing required option --data-dir <DIR>".to_owned())?;
+    Ok(CliCommand::Dump {
+        data_dir,
+        output_file,
+    })
+}
+
+fn parse_import_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut input_file: Option<PathBuf> = None;
+    let mut check_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if arg == "--check-only" {
+            check_only = true;
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--input") {
+            input_file = Some(PathBuf::from(take_flag_value(args, &mut i, "--input")?));
+        } else {
+            return Err(format!("Unknown import option: {arg}"));
+        }
+        i += 1;
+    }
+    let data_dir = match data_dir {
+        Some(d) => d,
+        None if check_only => PathBuf::new(),
+        None => return Err("Missing required option --data-dir <DIR>".to_owned()),
+    };
+    Ok(CliCommand::Import {
+        data_dir,
+        input_file,
+        check_only,
+    })
+}
+
+fn parse_single_data_dir_args(args: &[String], cmd_name: &str) -> Result<Option<PathBuf>, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(None);
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else {
+            return Err(format!("Unknown {cmd_name} option: {arg}"));
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| "Missing required option --data-dir <DIR>".to_owned())?;
+    Ok(Some(data_dir))
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--backup-dir") {
+            backup_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--backup-dir",
+            )?));
+        } else {
+            return Err(format!("Unknown doctor option: {arg}"));
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| "Missing required option --data-dir <DIR>".to_owned())?;
+    Ok(CliCommand::Doctor {
+        data_dir,
+        backup_dir,
+    })
+}
+
+fn parse_migrate_preview_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut sql: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--sql") {
+            sql = Some(take_flag_value(args, &mut i, "--sql")?.to_owned());
+        } else {
+            return Err(format!("Unknown migrate-preview option: {arg}"));
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| "Missing required option --data-dir <DIR>".to_owned())?;
+    let sql = sql.ok_or_else(|| "Missing required option --sql \"<ALTER SQL>\"".to_owned())?;
+    Ok(CliCommand::MigratePreview { data_dir, sql })
+}
+
 fn parse_args() -> Result<CliCommand, String> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("serve") {
-        return parse_serve_args(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some("serve") => return parse_serve_args(&args[1..]),
+        Some("backup") => return parse_backup_args(&args[1..]),
+        Some("restore") => return parse_restore_args(&args[1..]),
+        Some("verify") => return parse_verify_args(&args[1..]),
+        Some("dump") => return parse_dump_args(&args[1..]),
+        Some("import") => return parse_import_args(&args[1..]),
+        Some("check") => {
+            return Ok(match parse_single_data_dir_args(&args[1..], "check")? {
+                Some(data_dir) => CliCommand::Check { data_dir },
+                None => CliCommand::Help,
+            });
+        }
+        Some("status") => {
+            return Ok(match parse_single_data_dir_args(&args[1..], "status")? {
+                Some(data_dir) => CliCommand::Status { data_dir },
+                None => CliCommand::Help,
+            });
+        }
+        Some("doctor") => return parse_doctor_args(&args[1..]),
+        Some("migrate-preview") => return parse_migrate_preview_args(&args[1..]),
+        _ => {}
     }
 
     let mut continue_on_error = false;
@@ -382,6 +706,172 @@ fn main() -> ExitCode {
     match cmd {
         CliCommand::Help => ExitCode::SUCCESS,
         CliCommand::Serve(config) => run_serve(config),
+        CliCommand::Backup {
+            data_dir,
+            backup_dir,
+        } => match backup_data_dir(&data_dir, &backup_dir) {
+            Ok(manifest) => {
+                println!("backup_dir: {}", backup_dir.display());
+                println!("format_version: {}", manifest.format_version);
+                println!("files: {}", manifest.file_sha256.len());
+                println!("tables: {}", manifest.table_digests.len());
+                println!("total_rows: {}", manifest.total_rows);
+                println!("verified: {}", manifest.verified);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::Restore {
+            backup_dir,
+            target_dir,
+        } => match restore_backup(&backup_dir, &target_dir) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::Verify { backup_dir } => match verify_backup(&backup_dir) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::Dump {
+            data_dir,
+            output_file,
+        } => match export_logical_sql_from_dir(&data_dir) {
+            Ok(sql) => {
+                if let Some(path) = output_file {
+                    if let Err(err) = fs::write(&path, sql.as_bytes()) {
+                        eprintln!(
+                            "error: failed to write dump file '{}': {err}",
+                            path.display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                } else {
+                    print!("{sql}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::Import {
+            data_dir,
+            input_file,
+            check_only,
+        } => {
+            let sql = match input_file {
+                Some(path) => match fs::read_to_string(&path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("error: failed to read '{}': {err}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => {
+                    let mut buf = String::new();
+                    if let Err(err) = io::stdin().read_to_string(&mut buf) {
+                        eprintln!("error: failed to read stdin: {err}");
+                        return ExitCode::from(2);
+                    }
+                    buf
+                }
+            };
+            if check_only {
+                let precheck = check_import_sql(&sql);
+                print!("{precheck}");
+                return if precheck.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            let mut session = match Session::open(&data_dir) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match import_logical_sql(&mut session, &sql) {
+                Ok(report) => {
+                    print!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::Check { data_dir } => match integrity_check(&data_dir) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::Status { data_dir } => match status_report(&data_dir) {
+            Ok(report) => {
+                print!("{report}");
+                if report.healthy {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::Doctor {
+            data_dir,
+            backup_dir,
+        } => match doctor_report_with_backup(&data_dir, backup_dir.as_deref()) {
+            Ok(report) => {
+                print!("{report}");
+                if report.healthy {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::MigratePreview { data_dir, sql } => {
+            match preview_alter_data_dir(&data_dir, &sql) {
+                Ok(preview) => {
+                    print!("{preview}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CliCommand::Script {
             continue_on_error,
             config,

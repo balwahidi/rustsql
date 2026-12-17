@@ -1,11 +1,13 @@
 use std::borrow::Cow;
 
 use crate::ast::{
-    AggFunc, Assignment, AutocommitValue, BinaryOp, ColumnDefAst, CreateIndexStmt, CreateTableStmt,
-    DeleteStmt, DropIndexStmt, Expr, ExprKind, GrantTarget, Ident, InsertStmt, JoinClause,
-    JoinType, LimitClause, OrderByItem, PrivilegeKind, SelectProjectionItem, SelectStmt, SetStmt,
-    SortDirection, Statement, SysVarScope, TableIndexAst, TableRef, UpdateStmt, UserSpec,
+    AggFunc, AlterTableAction, AlterTableStmt, Assignment, AutocommitValue, BinaryOp, ColumnDefAst,
+    CreateIndexStmt, CreateTableStmt, DeleteStmt, DropIndexStmt, Expr, ExprKind, ForeignKeyAst,
+    GrantTarget, Ident, InlineForeignKeyAst, InsertStmt, JoinClause, JoinType, LimitClause,
+    OrderByItem, PrivilegeKind, SelectProjectionItem, SelectStmt, SetStmt, SortDirection,
+    Statement, SysVarScope, TableIndexAst, TableRef, UpdateStmt, UserSpec,
 };
+use crate::catalog::OnDeleteAction;
 use crate::error::{Span, SqlError};
 use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
 use crate::session::SessionConfig;
@@ -218,6 +220,7 @@ impl<'a> Parser<'a> {
                 self.parse_select().map(|s| Statement::Explain(Box::new(s)))
             }
             TokenKind::Word(w) if w.eq_ignore_ascii_case("CREATE") => self.parse_create(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("ALTER") => self.parse_alter(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("DROP") => self.parse_drop(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("INSERT") => {
                 self.parse_insert().map(Statement::Insert)
@@ -238,7 +241,6 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("COMMIT") => self.parse_commit(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("ROLLBACK") => self.parse_rollback(),
             // Stage 7: account management, grants, and query cancellation.
-            TokenKind::Word(w) if w.eq_ignore_ascii_case("ALTER") => self.parse_alter_user(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("GRANT") => self.parse_grant(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("REVOKE") => self.parse_revoke(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("KILL") => self.parse_kill(),
@@ -273,6 +275,275 @@ impl<'a> Parser<'a> {
         self.expect_kw("ON")?;
         let table = self.parse_ident()?;
         Ok(Statement::DropIndex(DropIndexStmt { name, table }))
+    }
+
+    fn parse_alter(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("ALTER")?;
+        if self.is_kw("USER") {
+            self.parse_alter_user_body()
+        } else if self.is_kw("TABLE") {
+            self.parse_alter_table_body()
+                .map(|a| Statement::AlterTable(Box::new(a)))
+        } else {
+            Err(self.unexpected_token("TABLE or USER"))
+        }
+    }
+
+    fn parse_alter_table_body(&mut self) -> Result<AlterTableStmt<'a>, SqlError> {
+        self.expect_kw("TABLE")?;
+        let table = self.parse_ident()?;
+
+        let action = if self.consume_kw("ADD")? {
+            if self.is_kw("CONSTRAINT") || self.is_kw("FOREIGN") {
+                let fk = self.parse_table_foreign_key()?;
+                AlterTableAction::AddForeignKey(fk)
+            } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") || self.is_kw("KEY") {
+                let start_span = self.current.span;
+                let unique = self.consume_kw("UNIQUE")?;
+                if unique {
+                    let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
+                } else {
+                    self.advance()?; // INDEX or KEY
+                }
+                let name = if matches!(self.current.kind, TokenKind::LParen) {
+                    None
+                } else {
+                    Some(self.parse_ident()?)
+                };
+                let columns = self.parse_ident_list_parens()?;
+                AlterTableAction::AddIndex {
+                    name,
+                    columns,
+                    unique,
+                    span: start_span,
+                }
+            } else {
+                let _ = self.consume_kw("COLUMN")?;
+                let col = self.parse_column_def()?;
+                AlterTableAction::AddColumn(col)
+            }
+        } else if self.consume_kw("DROP")? {
+            if self.consume_kw("INDEX")? || self.consume_kw("KEY")? {
+                let name = self.parse_ident()?;
+                AlterTableAction::DropIndex(name)
+            } else if self.consume_kw("FOREIGN")? {
+                self.expect_kw("KEY")?;
+                let name = self.parse_ident()?;
+                AlterTableAction::DropForeignKey(name)
+            } else if self.is_kw("PRIMARY") {
+                let span = self.current.span;
+                return Err(SqlError::unsupported(
+                    "ALTER TABLE DROP PRIMARY KEY is not supported",
+                    Some(span),
+                ));
+            } else {
+                let _ = self.consume_kw("COLUMN")?;
+                let col = self.parse_ident()?;
+                AlterTableAction::DropColumn(col)
+            }
+        } else if self.consume_kw("RENAME")? {
+            if self.is_kw("COLUMN") {
+                let span = self.current.span;
+                return Err(SqlError::unsupported(
+                    "ALTER TABLE RENAME COLUMN is not supported",
+                    Some(span),
+                ));
+            }
+            let _ = self.consume_kw("TO")? || self.consume_kw("AS")?;
+            let new_name = self.parse_ident()?;
+            AlterTableAction::RenameTable(new_name)
+        } else if self.is_kw("MODIFY") || self.is_kw("CHANGE") {
+            let span = self.current.span;
+            return Err(SqlError::unsupported(
+                "ALTER TABLE MODIFY/CHANGE COLUMN is not supported; use ADD/DROP COLUMN or logical migration",
+                Some(span),
+            ));
+        } else {
+            return Err(self.unexpected_token("ADD, DROP, or RENAME"));
+        };
+
+        Ok(AlterTableStmt { table, action })
+    }
+
+    fn parse_on_delete_clause(&mut self) -> Result<OnDeleteAction, SqlError> {
+        let mut on_delete = OnDeleteAction::Restrict;
+        while self.consume_kw("ON")? {
+            if self.consume_kw("DELETE")? {
+                if self.consume_kw("RESTRICT")? {
+                    on_delete = OnDeleteAction::Restrict;
+                } else if self.consume_kw("CASCADE")? {
+                    on_delete = OnDeleteAction::Cascade;
+                } else if self.consume_kw("NO")? {
+                    self.expect_kw("ACTION")?;
+                    on_delete = OnDeleteAction::NoAction;
+                } else {
+                    let span = self.current.span;
+                    return Err(SqlError::unsupported(
+                        "Unsupported ON DELETE action; supported: RESTRICT, CASCADE, NO ACTION",
+                        Some(span),
+                    ));
+                }
+            } else if self.consume_kw("UPDATE")? {
+                if self.consume_kw("RESTRICT")? {
+                    // Implicit default behavior.
+                } else if self.consume_kw("NO")? {
+                    self.expect_kw("ACTION")?;
+                } else {
+                    let span = self.current.span;
+                    return Err(SqlError::unsupported(
+                        "Unsupported ON UPDATE action; only RESTRICT / NO ACTION is supported",
+                        Some(span),
+                    ));
+                }
+            } else {
+                return Err(self.unexpected_token("DELETE or UPDATE"));
+            }
+        }
+        Ok(on_delete)
+    }
+
+    fn parse_table_foreign_key(&mut self) -> Result<ForeignKeyAst<'a>, SqlError> {
+        let start_span = self.current.span;
+        let name = if self.consume_kw("CONSTRAINT")? {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+        let fk_span = self.expect_kw("FOREIGN")?;
+        self.expect_kw("KEY")?;
+        let fk_cols = self.parse_ident_list_parens()?;
+        if fk_cols.len() != 1 {
+            return Err(SqlError::unsupported(
+                "Composite FOREIGN KEY is not supported; use a single-column FOREIGN KEY",
+                Some(fk_span),
+            ));
+        }
+        self.expect_kw("REFERENCES")?;
+        let ref_table = self.parse_ident()?;
+        let ref_cols = self.parse_ident_list_parens()?;
+        if ref_cols.len() != 1 {
+            return Err(SqlError::unsupported(
+                "Composite FOREIGN KEY REFERENCES is not supported; use a single referenced column",
+                Some(fk_span),
+            ));
+        }
+        let on_delete = self.parse_on_delete_clause()?;
+        Ok(ForeignKeyAst {
+            name,
+            column: fk_cols.into_iter().next().expect("1 col"),
+            ref_table,
+            ref_column: ref_cols.into_iter().next().expect("1 col"),
+            on_delete,
+            span: start_span,
+        })
+    }
+
+    fn parse_default_literal(&mut self) -> Result<Expr<'a>, SqlError> {
+        let start_span = self.current.span;
+        if self.consume_kw("NULL")? {
+            return Ok(Expr {
+                kind: ExprKind::NullLit,
+                span: start_span,
+            });
+        }
+        if self.consume_kw("TRUE")? {
+            return Ok(Expr {
+                kind: ExprKind::BoolLit(true),
+                span: start_span,
+            });
+        }
+        if self.consume_kw("FALSE")? {
+            return Ok(Expr {
+                kind: ExprKind::BoolLit(false),
+                span: start_span,
+            });
+        }
+        match self.current.kind {
+            TokenKind::Minus => {
+                let minus = self.advance()?;
+                let tok =
+                    self.expect_kind("integer literal", |k| matches!(k, TokenKind::IntLit(_)))?;
+                let TokenKind::IntLit(raw) = tok.kind else {
+                    unreachable!();
+                };
+                let val = i128::try_from(raw).map_err(|_| {
+                    SqlError::scalar_out_of_range(
+                        format!("Integer literal out of range: {raw}"),
+                        Some(tok.span),
+                    )
+                })?;
+                let inner = Expr {
+                    kind: ExprKind::IntLit(val),
+                    span: tok.span,
+                };
+                Ok(Expr {
+                    kind: ExprKind::UnaryNeg(Box::new(inner)),
+                    span: Span::new(
+                        minus.span.start,
+                        tok.span.end,
+                        minus.span.line,
+                        minus.span.column,
+                    ),
+                })
+            }
+            TokenKind::Plus => {
+                let plus = self.advance()?;
+                let tok =
+                    self.expect_kind("integer literal", |k| matches!(k, TokenKind::IntLit(_)))?;
+                let TokenKind::IntLit(raw) = tok.kind else {
+                    unreachable!();
+                };
+                let val = i128::try_from(raw).map_err(|_| {
+                    SqlError::scalar_out_of_range(
+                        format!("Integer literal out of range: {raw}"),
+                        Some(tok.span),
+                    )
+                })?;
+                let inner = Expr {
+                    kind: ExprKind::IntLit(val),
+                    span: tok.span,
+                };
+                Ok(Expr {
+                    kind: ExprKind::UnaryPos(Box::new(inner)),
+                    span: Span::new(
+                        plus.span.start,
+                        tok.span.end,
+                        plus.span.line,
+                        plus.span.column,
+                    ),
+                })
+            }
+            TokenKind::IntLit(_) => {
+                let tok = self.advance()?;
+                let TokenKind::IntLit(raw) = tok.kind else {
+                    unreachable!();
+                };
+                let val = i128::try_from(raw).map_err(|_| {
+                    SqlError::scalar_out_of_range(
+                        format!("Integer literal out of range: {raw}"),
+                        Some(tok.span),
+                    )
+                })?;
+                Ok(Expr {
+                    kind: ExprKind::IntLit(val),
+                    span: tok.span,
+                })
+            }
+            TokenKind::StrLit(_) => {
+                let tok = self.advance()?;
+                let TokenKind::StrLit(s) = tok.kind else {
+                    unreachable!();
+                };
+                Ok(Expr {
+                    kind: ExprKind::StrLit(s),
+                    span: tok.span,
+                })
+            }
+            _ => {
+                Err(self
+                    .unexpected_token("DEFAULT literal value (NULL, integer, boolean, or string)"))
+            }
+        }
     }
 
     fn parse_create_index_body(&mut self) -> Result<CreateIndexStmt<'a>, SqlError> {
@@ -540,9 +811,70 @@ impl<'a> Parser<'a> {
         let mut columns = Vec::with_capacity(4);
         let mut table_pk: Option<Ident<'a>> = None;
         let mut table_indexes = Vec::new();
+        let mut foreign_keys = Vec::new();
 
         loop {
-            if self.is_kw("PRIMARY") {
+            if self.is_kw("CONSTRAINT") {
+                let constraint_span = self.advance()?.span;
+                let cname = self.parse_ident()?;
+                if self.is_kw("FOREIGN") {
+                    let fk_span = self.expect_kw("FOREIGN")?;
+                    self.expect_kw("KEY")?;
+                    let fk_cols = self.parse_ident_list_parens()?;
+                    if fk_cols.len() != 1 {
+                        return Err(SqlError::unsupported(
+                            "Composite FOREIGN KEY is not supported; use a single-column FOREIGN KEY",
+                            Some(fk_span),
+                        ));
+                    }
+                    self.expect_kw("REFERENCES")?;
+                    let ref_table = self.parse_ident()?;
+                    let ref_cols = self.parse_ident_list_parens()?;
+                    if ref_cols.len() != 1 {
+                        return Err(SqlError::unsupported(
+                            "Composite FOREIGN KEY REFERENCES is not supported; use a single referenced column",
+                            Some(fk_span),
+                        ));
+                    }
+                    let on_delete = self.parse_on_delete_clause()?;
+                    foreign_keys.push(ForeignKeyAst {
+                        name: Some(cname),
+                        column: fk_cols.into_iter().next().expect("1 col"),
+                        ref_table,
+                        ref_column: ref_cols.into_iter().next().expect("1 col"),
+                        on_delete,
+                        span: constraint_span,
+                    });
+                } else if self.is_kw("PRIMARY") {
+                    let span = self.advance()?.span;
+                    self.expect_kw("KEY")?;
+                    let pk_cols = self.parse_ident_list_parens()?;
+                    if pk_cols.len() != 1 {
+                        return Err(SqlError::unsupported(
+                            "Composite PRIMARY KEY is not supported; use a single-column PRIMARY KEY",
+                            Some(span),
+                        ));
+                    }
+                    if table_pk.is_some() {
+                        return Err(SqlError::multiple_primary_keys(Some(span)));
+                    }
+                    table_pk = pk_cols.into_iter().next();
+                } else if self.is_kw("UNIQUE") {
+                    let start_span = self.advance()?.span;
+                    let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
+                    let idx_cols = self.parse_ident_list_parens()?;
+                    table_indexes.push(TableIndexAst {
+                        name: Some(cname),
+                        columns: idx_cols,
+                        unique: true,
+                        span: start_span,
+                    });
+                } else {
+                    return Err(self.unexpected_token("FOREIGN KEY, PRIMARY KEY, or UNIQUE"));
+                }
+            } else if self.is_kw("FOREIGN") {
+                foreign_keys.push(self.parse_table_foreign_key()?);
+            } else if self.is_kw("PRIMARY") {
                 let span = self.advance()?.span;
                 self.expect_kw("KEY")?;
                 let pk_cols = self.parse_ident_list_parens()?;
@@ -599,6 +931,7 @@ impl<'a> Parser<'a> {
             columns,
             table_pk,
             table_indexes,
+            foreign_keys,
         })
     }
 
@@ -609,6 +942,8 @@ impl<'a> Parser<'a> {
         let mut explicit_null = false;
         let mut primary_key = false;
         let mut unique = false;
+        let mut default_value: Option<Expr<'a>> = None;
+        let mut references: Option<InlineForeignKeyAst<'a>> = None;
 
         loop {
             if self.consume_kw("PRIMARY")? {
@@ -646,6 +981,38 @@ impl<'a> Parser<'a> {
             } else if self.consume_kw("UNIQUE")? {
                 let _ = self.consume_kw("KEY")?;
                 unique = true;
+            } else if self.is_kw("DEFAULT") {
+                let def_span = self.advance()?.span;
+                if default_value.is_some() {
+                    return Err(SqlError::syntax(
+                        "Duplicate DEFAULT constraint on column",
+                        Some(def_span),
+                    ));
+                }
+                default_value = Some(self.parse_default_literal()?);
+            } else if self.is_kw("REFERENCES") {
+                let ref_span = self.advance()?.span;
+                if references.is_some() {
+                    return Err(SqlError::syntax(
+                        "Duplicate REFERENCES constraint on column",
+                        Some(ref_span),
+                    ));
+                }
+                let ref_table = self.parse_ident()?;
+                let ref_cols = self.parse_ident_list_parens()?;
+                if ref_cols.len() != 1 {
+                    return Err(SqlError::unsupported(
+                        "Composite FOREIGN KEY REFERENCES is not supported; use a single referenced column",
+                        Some(ref_span),
+                    ));
+                }
+                let on_delete = self.parse_on_delete_clause()?;
+                references = Some(InlineForeignKeyAst {
+                    ref_table,
+                    ref_column: ref_cols.into_iter().next().expect("1 col"),
+                    on_delete,
+                    span: ref_span,
+                });
             } else {
                 break;
             }
@@ -657,6 +1024,8 @@ impl<'a> Parser<'a> {
             not_null: explicit_not_null || primary_key,
             primary_key,
             unique,
+            default_value,
+            references,
         })
     }
 
@@ -1145,8 +1514,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_alter_user(&mut self) -> Result<Statement<'a>, SqlError> {
-        self.expect_kw("ALTER")?;
+    fn parse_alter_user_body(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("USER")?;
         let if_exists = if self.consume_kw("IF")? {
             self.expect_kw("EXISTS")?;
