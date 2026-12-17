@@ -2398,6 +2398,176 @@ impl BTree {
         Ok(())
     }
 
+    /// Incrementally reclaims up to `max_pages` pages from the `pending` DFS stack of dropped
+    /// B+ tree roots, subtrees, and overflow chains, pushing discovered child/next pages onto
+    /// `pending` before freeing each popped page.
+    ///
+    /// Every iteration frees strictly 1 page so callers can bound dirty-page counts per WAL commit
+    /// well below `max_tx_dirty_pages` regardless of total tree size.
+    pub fn reclaim_pending_step<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        pending: &mut Vec<u32>,
+        max_pages: usize,
+    ) -> Result<usize, StorageError> {
+        let mut freed = 0usize;
+        while freed < max_pages
+            && let Some(pid) = pending.pop()
+        {
+            {
+                let page = pager.read_page(pid)?;
+                let header = PageHeader::decode(page, pid)?;
+                match header.page_type {
+                    PageType::BTreeInternal => {
+                        let (cc, fe) = unpack_aux0(header.aux0);
+                        let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
+                        if header.aux1 == INVALID_PAGE_ID || header.aux1 == pid {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: format!(
+                                    "internal node has invalid leftmost_child {}",
+                                    header.aux1
+                                ),
+                            });
+                        }
+                        pending.push(header.aux1);
+                        for idx in 0..count {
+                            let (off, len) = read_slot(page, pid, count, free_end, idx)?;
+                            let cell = parse_internal_cell(&page[off..off + len], pid)?;
+                            if cell.right_child == pid {
+                                return Err(StorageError::CorruptPage {
+                                    page_id: pid,
+                                    reason: "self-referential internal child pointer".to_owned(),
+                                });
+                            }
+                            pending.push(cell.right_child);
+                        }
+                    }
+                    PageType::BTreeLeaf => {
+                        let (cc, fe) = unpack_aux0(header.aux0);
+                        let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
+                        for idx in 0..count {
+                            let (off, len) = read_slot(page, pid, count, free_end, idx)?;
+                            let cell = parse_leaf_cell(&page[off..off + len], pid)?;
+                            if let Some((_, head)) = cell.overflow {
+                                if head == pid {
+                                    return Err(StorageError::CorruptPage {
+                                        page_id: pid,
+                                        reason: "self-referential overflow pointer".to_owned(),
+                                    });
+                                }
+                                pending.push(head);
+                            }
+                        }
+                    }
+                    PageType::Overflow => {
+                        let clen = header.aux0 as usize;
+                        if clen == 0 || clen > OVERFLOW_PAYLOAD_CAPACITY {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: format!("invalid overflow chunk_len {clen}"),
+                            });
+                        }
+                        let next = header.aux1;
+                        if next == pid {
+                            return Err(StorageError::CorruptPage {
+                                page_id: pid,
+                                reason: "self-referential overflow next pointer".to_owned(),
+                            });
+                        }
+                        if next != INVALID_PAGE_ID {
+                            pending.push(next);
+                        }
+                    }
+                    other => {
+                        return Err(StorageError::CorruptPage {
+                            page_id: pid,
+                            reason: format!(
+                                "unexpected page type {other:?} while reclaiming dropped tree"
+                            ),
+                        });
+                    }
+                }
+            }
+            pager.free_page(pid)?;
+            freed += 1;
+        }
+        Ok(freed)
+    }
+
+    /// Walks every page reachable from `pending_roots` (internal, leaf, and overflow pages)
+    /// read-only without mutating the pager, returning all unique reachable page IDs for
+    /// integrity verification and zero-leak page accounting.
+    pub fn collect_pending_drop_pages<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        pending_roots: &[u32],
+    ) -> Result<Vec<u32>, StorageError> {
+        let mut stack: Vec<u32> = pending_roots.to_vec();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut owned: Vec<u32> = Vec::new();
+
+        while let Some(pid) = stack.pop() {
+            if !seen.insert(pid) {
+                return Err(StorageError::CorruptPage {
+                    page_id: pid,
+                    reason: format!("duplicate or cyclic page {pid} in pending drop set"),
+                });
+            }
+            owned.push(pid);
+
+            let page = pager.read_page(pid)?;
+            let header = PageHeader::decode(page, pid)?;
+            match header.page_type {
+                PageType::BTreeInternal => {
+                    let (cc, fe) = unpack_aux0(header.aux0);
+                    let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
+                    if header.aux1 == INVALID_PAGE_ID {
+                        return Err(StorageError::CorruptPage {
+                            page_id: pid,
+                            reason: "internal node has invalid leftmost_child 0".to_owned(),
+                        });
+                    }
+                    stack.push(header.aux1);
+                    for idx in 0..count {
+                        let (off, len) = read_slot(page, pid, count, free_end, idx)?;
+                        let cell = parse_internal_cell(&page[off..off + len], pid)?;
+                        stack.push(cell.right_child);
+                    }
+                }
+                PageType::BTreeLeaf => {
+                    let (cc, fe) = unpack_aux0(header.aux0);
+                    let (count, free_end) = validate_slotted_layout(pid, cc, fe)?;
+                    for idx in 0..count {
+                        let (off, len) = read_slot(page, pid, count, free_end, idx)?;
+                        let cell = parse_leaf_cell(&page[off..off + len], pid)?;
+                        if let Some((_, head)) = cell.overflow {
+                            stack.push(head);
+                        }
+                    }
+                }
+                PageType::Overflow => {
+                    let clen = header.aux0 as usize;
+                    if clen == 0 || clen > OVERFLOW_PAYLOAD_CAPACITY {
+                        return Err(StorageError::CorruptPage {
+                            page_id: pid,
+                            reason: format!("invalid overflow chunk_len {clen}"),
+                        });
+                    }
+                    if header.aux1 != INVALID_PAGE_ID {
+                        stack.push(header.aux1);
+                    }
+                }
+                other => {
+                    return Err(StorageError::CorruptPage {
+                        page_id: pid,
+                        reason: format!("unexpected page type {other:?} in pending drop set"),
+                    });
+                }
+            }
+        }
+
+        Ok(owned)
+    }
+
     /// Performs a full structural, ordering, sibling-chain, overflow-chain, and checksum
     /// verification of the B+ tree, returning stats and every owned page ID.
     pub fn verify_integrity<P: PageAccess + ?Sized>(
@@ -2969,5 +3139,46 @@ mod tests {
                 "inline sub-range scan must never call read_page_box"
             );
         }
+    }
+
+    #[test]
+    fn btree_reclaim_pending_step_drains_internal_leaf_and_overflow_cleanly() {
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 64).unwrap();
+        let mut root = BTree::create(&mut pager).unwrap();
+
+        for i in 0..150i32 {
+            let k = encode_i32_key(i);
+            let v = if i % 3 == 0 {
+                vec![(i & 0xFF) as u8; 20_000]
+            } else {
+                format!("inline-row-{i:04}-{}", "p".repeat(120)).into_bytes()
+            };
+            let (new_root, existed) = BTree::insert(&mut pager, root, &k, &v, false).unwrap();
+            assert!(!existed);
+            root = new_root;
+        }
+
+        let (stats_before, owned_before) = BTree::verify_integrity(&mut pager, root).unwrap();
+        assert!(stats_before.internal_pages >= 1);
+        assert!(stats_before.leaf_pages >= 2);
+        assert!(stats_before.overflow_pages >= 100);
+
+        let mut pending = vec![root];
+        let mut total_freed = 0usize;
+        let expected_data_pages = (pager.superblock().total_pages - 1) as usize;
+
+        while !pending.is_empty() {
+            let freed = BTree::reclaim_pending_step(&mut pager, &mut pending, 7).unwrap();
+            assert!((1..=7).contains(&freed));
+            total_freed += freed;
+
+            let remaining = BTree::collect_pending_drop_pages(&mut pager, &pending).unwrap();
+            let free = pager.verify_free_list().unwrap();
+            assert_eq!(remaining.len() + free.len(), expected_data_pages);
+        }
+
+        assert_eq!(total_freed, owned_before.len());
+        let free = pager.verify_free_list().unwrap();
+        assert_eq!(free.len(), expected_data_pages);
     }
 }

@@ -31,10 +31,10 @@ use crate::types::{ColumnType, QueryOutput, Value, current_utc_datetime_us, norm
 /// Manifest filename written inside every RustSQL snapshot backup directory.
 pub const BACKUP_MANIFEST_FILE: &str = "backup-manifest.json";
 
-/// Legacy pre-Block-A backup manifest format version (2-byte column flags).
+/// Legacy pre-Block-A backup manifest format version (2-byte column flags, single-column PK).
 pub const BACKUP_FORMAT_VERSION_V1: u32 = 1;
 
-/// Current backup manifest JSON schema version (Block A+ 4-byte column flags).
+/// Current backup manifest JSON schema version (Block A+ flags + composite PK digest).
 pub const BACKUP_FORMAT_VERSION: u32 = 2;
 
 /// Maximum SQL statement byte budget used during logical dump import (supports wide rows).
@@ -718,10 +718,16 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
         }
     }
 
-    match schema.pk_index {
-        None => h.update([0u8]),
-        Some(pk) => {
-            h.update([1u8]);
+    let pk_cols = schema.pk_cols();
+    if pk_cols.is_empty() {
+        h.update([0u8]);
+    } else if pk_cols.len() == 1 {
+        h.update([1u8]);
+        h.update((pk_cols[0] as u32).to_le_bytes());
+    } else {
+        h.update([2u8]);
+        h.update((pk_cols.len() as u32).to_le_bytes());
+        for &pk in pk_cols {
             h.update((pk as u32).to_le_bytes());
         }
     }
@@ -953,7 +959,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 precheck_errors.push(format!("Duplicate column name '{col_name}'"));
             }
             if col_ast.primary_key {
-                if schema.pk_index.is_some() {
+                if schema.has_pk() {
                     precheck_errors.push("Multiple primary key defined".to_owned());
                 } else {
                     precheck_errors
@@ -1096,7 +1102,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             .to_owned(),
                     );
                 }
-                if schema.pk_index == Some(col_idx) {
+                if schema.pk_cols().contains(&col_idx) {
                     precheck_errors.push(format!("Cannot drop PRIMARY KEY column '{col_name}'"));
                 }
                 for fk in &schema.foreign_keys {
@@ -1260,12 +1266,15 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             let mut est_bytes = 0u64;
             if precheck_errors.is_empty() {
                 // Check redundant / duplicate index warning.
-                if let Some(pk) = schema.pk_index
-                    && col_indices == [pk]
-                {
+                let pk_cols = schema.pk_cols();
+                if !pk_cols.is_empty() && col_indices == pk_cols {
+                    let pk_names = pk_cols
+                        .iter()
+                        .map(|&c| schema.columns[c].name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     warnings.push(format!(
-                        "Index '{idx_name}' duplicates the table PRIMARY KEY on '{}'",
-                        schema.columns[pk].name
+                        "Index '{idx_name}' duplicates the table PRIMARY KEY on '{pk_names}'"
                     ));
                 }
                 for existing_idx in &schema.indexes {
@@ -3000,18 +3009,32 @@ fn find_duplicate_indexes(schema: &TableSchema) -> Vec<DuplicateIndexFinding> {
     let mut findings = Vec::new();
     let mut flagged: HashSet<String> = HashSet::new();
 
-    // 1. Secondary index duplicating the table's single-column PRIMARY KEY.
-    if let Some(pk_col) = schema.pk_index {
+    // 1. Secondary index duplicating the table's PRIMARY KEY (single-column or composite).
+    let pk_cols = schema.pk_cols();
+    if !pk_cols.is_empty() {
         for idx in &schema.indexes {
-            if idx.columns == [pk_col] && flagged.insert(idx.name.clone()) {
+            if idx.columns == pk_cols && flagged.insert(idx.name.clone()) {
+                let reason = if pk_cols.len() == 1 {
+                    format!(
+                        "Index '{}' duplicates PRIMARY KEY on column '{}'",
+                        idx.name, schema.columns[pk_cols[0]].name
+                    )
+                } else {
+                    let cols = pk_cols
+                        .iter()
+                        .map(|&c| schema.columns[c].name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "Index '{}' duplicates composite PRIMARY KEY on ({cols})",
+                        idx.name
+                    )
+                };
                 findings.push(DuplicateIndexFinding {
                     table: schema.name.clone(),
                     index_name: idx.name.clone(),
                     shadowed_by: "PRIMARY".to_owned(),
-                    reason: format!(
-                        "Index '{}' duplicates PRIMARY KEY on column '{}'",
-                        idx.name, schema.columns[pk_col].name
-                    ),
+                    reason,
                 });
             }
         }
@@ -3274,7 +3297,7 @@ pub fn doctor_report_with_backup(
                 }
 
                 for fk in &schema.foreign_keys {
-                    let covered_by_pk = schema.pk_index == Some(fk.column);
+                    let covered_by_pk = schema.pk_cols().first() == Some(&fk.column);
                     let covered_by_idx = schema
                         .indexes
                         .iter()
@@ -3339,6 +3362,122 @@ pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn composite_pk_schema(pk_columns: Vec<usize>) -> TableSchema {
+        let pk_index = if pk_columns.len() == 1 {
+            Some(pk_columns[0])
+        } else {
+            None
+        };
+        let pk0 = pk_columns.contains(&0);
+        let pk1 = pk_columns.contains(&1);
+        TableSchema {
+            name: "memberships".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "tenant_id".to_owned(),
+                    col_type: ColumnType::Int,
+                    not_null: true,
+                    primary_key: pk0,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "member_id".to_owned(),
+                    col_type: ColumnType::Int,
+                    not_null: true,
+                    primary_key: pk1,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "role".to_owned(),
+                    col_type: ColumnType::Varchar(32),
+                    not_null: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+            ],
+            pk_index,
+            pk_columns,
+            indexes: Vec::new(),
+            column_defaults: vec![None, None, None],
+            foreign_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn schema_hash_distinguishes_composite_pk_columns_and_order() {
+        let heap = hash_logical_schema(&composite_pk_schema(Vec::new()));
+        let single = hash_logical_schema(&composite_pk_schema(vec![0]));
+        let comp_ab = hash_logical_schema(&composite_pk_schema(vec![0, 1]));
+        let comp_ba = hash_logical_schema(&composite_pk_schema(vec![1, 0]));
+
+        assert_ne!(heap, single);
+        assert_ne!(heap, comp_ab);
+        assert_ne!(single, comp_ab);
+        assert_ne!(comp_ab, comp_ba);
+    }
+
+    #[test]
+    fn preview_alter_and_duplicate_index_check_handle_composite_pk() {
+        let mut schema = composite_pk_schema(vec![0, 1]);
+        schema.indexes.push(IndexDef {
+            name: "idx_dup_pk".to_owned(),
+            columns: vec![0, 1],
+            unique: false,
+            root_page_id: 0,
+        });
+        let dups = find_duplicate_indexes(&schema);
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].index_name, "idx_dup_pk");
+        assert_eq!(dups[0].shadowed_by, "PRIMARY");
+
+        let mut catalog = Catalog::new();
+        catalog
+            .create_table(composite_pk_schema(vec![0, 1]))
+            .expect("create table");
+
+        let drop_pk = preview_alter(
+            &mut catalog,
+            "ALTER TABLE memberships DROP COLUMN member_id",
+        )
+        .expect("preview drop pk");
+        assert!(!drop_pk.safe_to_execute);
+        assert!(
+            drop_pk
+                .precheck_errors
+                .iter()
+                .any(|e| e.contains("PRIMARY KEY"))
+        );
+
+        let add_pk = preview_alter(
+            &mut catalog,
+            "ALTER TABLE memberships ADD COLUMN extra INT PRIMARY KEY",
+        )
+        .expect("preview add pk");
+        assert!(!add_pk.safe_to_execute);
+        assert!(
+            add_pk
+                .precheck_errors
+                .iter()
+                .any(|e| e.contains("Multiple primary key"))
+        );
+
+        let add_dup = preview_alter(
+            &mut catalog,
+            "ALTER TABLE memberships ADD INDEX idx_tm (tenant_id, member_id)",
+        )
+        .expect("preview add dup idx");
+        assert!(add_dup.safe_to_execute);
+        assert!(
+            add_dup
+                .warnings
+                .iter()
+                .any(|w| w.contains("duplicates the table PRIMARY KEY"))
+        );
+    }
 
     struct TestTempDir(PathBuf);
     impl TestTempDir {

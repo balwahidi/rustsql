@@ -39,7 +39,8 @@ use crate::types::{ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SC
 const CATALOG_FORMAT_VERSION_V1: u32 = 1;
 const CATALOG_FORMAT_VERSION_V2: u32 = 2;
 const CATALOG_FORMAT_VERSION_V3: u32 = 3;
-const CATALOG_FORMAT_VERSION: u32 = 4;
+const CATALOG_FORMAT_VERSION_V4: u32 = 4;
+const CATALOG_FORMAT_VERSION: u32 = 5;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -85,10 +86,15 @@ pub struct ResolvedSecLookup {
 pub type PkRowChunk = (Vec<Vec<Value>>, Option<Vec<u8>>);
 
 /// Selects the Gate B E05 hybrid adaptive table storage layout mode:
-/// - Fixed-width scalar PKs (`TINYINT`, `INT`, `BIGINT`, `DOUBLE`, `DECIMAL`, `DATE`, `DATETIME`,
-///   `TIMESTAMP`) or compact `VARCHAR(<=8)` PK -> `Clustered` (`0` extra PK mapping index)
-/// - Wide `VARCHAR(>8)` PK (e.g. `VARCHAR(36)` UUID), `TEXT` PK, or heap (no PK) -> `RowId`
+/// - Fixed-width single-column scalar PKs (`TINYINT`, `INT`, `BIGINT`, `DOUBLE`, `DECIMAL`,
+///   `DATE`, `DATETIME`, `TIMESTAMP`) or compact `VARCHAR(<=8)` PK -> `Clustered` (`0` extra PK
+///   mapping index)
+/// - Composite PKs (`PRIMARY KEY (a, b, ...)`), wide `VARCHAR(>8)` PK (e.g. `VARCHAR(36)` UUID),
+///   `TEXT` PK, or heap (no PK) -> `RowId`
 pub fn select_layout_mode(schema: &TableSchema) -> TableLayoutMode {
+    if schema.pk_cols().len() > 1 {
+        return TableLayoutMode::RowId;
+    }
     match schema.pk_index {
         None => TableLayoutMode::RowId,
         Some(pk_idx) => match schema.columns[pk_idx].col_type {
@@ -106,12 +112,30 @@ pub fn select_layout_mode(schema: &TableSchema) -> TableLayoutMode {
     }
 }
 
-/// Encodes a table's primary key value into raw B+ tree key bytes (enforcing `MAX_KEY_BYTES`).
+/// Encodes a table's primary key value(s) into raw B+ tree key bytes (enforcing `MAX_KEY_BYTES`).
 pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u8>>, StorageError> {
-    let Some(pk_col) = schema.pk_index else {
+    let pk_cols = schema.pk_cols();
+    if pk_cols.is_empty() {
         return Ok(None);
-    };
-    encode_raw_pk_val(schema.columns[pk_col].col_type, &row[pk_col]).map(Some)
+    }
+    if pk_cols.len() == 1 {
+        let pk_col = pk_cols[0];
+        return encode_raw_pk_val(schema.columns[pk_col].col_type, &row[pk_col]).map(Some);
+    }
+    let (bytes, has_null) = encode_index_prefix(row, &schema.columns, pk_cols)?;
+    if has_null {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: "NULL value in composite primary key".to_owned(),
+        });
+    }
+    if bytes.len() > MAX_KEY_BYTES {
+        return Err(StorageError::KeyTooLarge {
+            len: bytes.len(),
+            max: MAX_KEY_BYTES,
+        });
+    }
+    Ok(Some(bytes))
 }
 
 /// Encodes a single typed primary key `Value` into raw B+ tree key bytes.
@@ -321,6 +345,7 @@ struct StagedTx {
     dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
     superblock: Option<Superblock>,
     entries: Option<Arc<BTreeMap<String, CatalogEntry>>>,
+    pending_drop_roots: Option<Vec<u32>>,
 }
 
 /// Persistent table and catalog storage engine backed by checksummed 8 KiB B+ tree pages,
@@ -329,6 +354,7 @@ struct StagedTx {
 pub struct PersistentStore {
     pager: Pager,
     entries: Arc<BTreeMap<String, CatalogEntry>>,
+    pending_drop_roots: Vec<u32>,
     staged: VecDeque<StagedTx>,
     staged_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
     staged_epoch: u64,
@@ -391,8 +417,8 @@ impl PersistentStore {
 
         let catalog_root = pager.superblock().catalog_root_page;
         let total_pages = pager.superblock().total_pages;
-        let entries = if catalog_root == INVALID_PAGE_ID {
-            BTreeMap::new()
+        let (entries, pending_drop_roots) = if catalog_root == INVALID_PAGE_ID {
+            (BTreeMap::new(), Vec::new())
         } else {
             let (payload, _) = read_catalog_pages(&mut pager, catalog_root)?;
             decode_catalog(&payload, total_pages, catalog_root)?
@@ -420,9 +446,10 @@ impl PersistentStore {
             config.checkpoint_wal_bytes,
         ));
 
-        let store = Self {
+        let mut store = Self {
             pager,
             entries: Arc::new(entries),
+            pending_drop_roots,
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
@@ -434,6 +461,15 @@ impl PersistentStore {
             fpi_logged_pages: HashSet::new(),
             last_wal_page0: None,
         };
+        if store.has_pending_drops()
+            && let Err(err) = store.reclaim_all_pending_drops()
+        {
+            match err {
+                StorageError::DiskFull(_) | StorageError::TransactionTooLarge { .. }
+                    if store.halted_error.is_none() => {}
+                other => return Err(other),
+            }
+        }
         Ok((store, report))
     }
 
@@ -442,8 +478,8 @@ impl PersistentStore {
         pager.set_flush_on_drop(false);
         let catalog_root = pager.superblock().catalog_root_page;
         let total_pages = pager.superblock().total_pages;
-        let entries = if catalog_root == INVALID_PAGE_ID {
-            BTreeMap::new()
+        let (entries, pending_drop_roots) = if catalog_root == INVALID_PAGE_ID {
+            (BTreeMap::new(), Vec::new())
         } else {
             let (payload, _) = read_catalog_pages(&mut pager, catalog_root)?;
             decode_catalog(&payload, total_pages, catalog_root)?
@@ -469,6 +505,7 @@ impl PersistentStore {
         Ok(Self {
             pager,
             entries: Arc::new(entries),
+            pending_drop_roots,
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
@@ -512,6 +549,11 @@ impl PersistentStore {
 
     pub fn has_staged_commits(&self) -> bool {
         !self.staged.is_empty()
+    }
+
+    /// Returns `true` if dropped or truncated B+ tree pages are still pending bounded reclamation.
+    pub fn has_pending_drops(&self) -> bool {
+        !self.latest_pending_drops_for_writer().is_empty()
     }
 
     pub fn get_latest_entry(&self, name: &str) -> Option<&CatalogEntry> {
@@ -559,7 +601,9 @@ impl PersistentStore {
                     + e.schema.columns.len() * std::mem::size_of::<ColumnDef>()
             })
             .sum();
-        self.pager.estimated_memory_bytes() + catalog_bytes
+        self.pager.estimated_memory_bytes()
+            + catalog_bytes
+            + self.pending_drop_roots.capacity() * std::mem::size_of::<u32>()
     }
 
     fn latest_superblock_for_writer(&self) -> Superblock {
@@ -580,6 +624,15 @@ impl PersistentStore {
         &self.entries
     }
 
+    fn latest_pending_drops_for_writer(&self) -> &[u32] {
+        for tx in self.staged.iter().rev() {
+            if let Some(ref pending) = tx.pending_drop_roots {
+                return pending;
+            }
+        }
+        &self.pending_drop_roots
+    }
+
     /// Creates a new private `TxOverlay` snapshotting the latest committed/staged state in O(1)
     /// via copy-on-write `Arc::clone` of the catalog map.
     pub fn begin_overlay(&self) -> Result<TxOverlay, StorageError> {
@@ -594,6 +647,7 @@ impl PersistentStore {
         Ok(TxOverlay::new(
             self.latest_superblock_for_writer(),
             Arc::clone(self.latest_entries_for_writer()),
+            self.latest_pending_drops_for_writer().to_vec(),
             self.staged_epoch,
             self.max_tx_dirty_pages,
         ))
@@ -1081,7 +1135,7 @@ impl PersistentStore {
             let canonical_key = match loc {
                 DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
                 DecodedLocator::RowId { raw_key, .. } => {
-                    if entry.schema.pk_index.is_some() {
+                    if entry.schema.has_pk() {
                         encode_raw_pk(&entry.schema, &row)?.unwrap_or_else(|| raw_key.to_vec())
                     } else {
                         raw_key.to_vec()
@@ -1116,7 +1170,7 @@ impl PersistentStore {
                     reason: format!("missing catalog entry for table_id {table_id}"),
                 })?;
             let table_name = entry.schema.name.as_str();
-            let has_pk = entry.schema.pk_index.is_some();
+            let has_pk = entry.schema.has_pk();
 
             let mut deletes: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
             let mut updates: Vec<RowUpdateOp> = Vec::new();
@@ -2073,8 +2127,7 @@ impl PersistentStore {
         let (root_page_id, pk_index_root_page) = {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             let primary_root = BTree::create(&mut op)?;
-            let pk_map_root = if layout_mode == TableLayoutMode::RowId && schema.pk_index.is_some()
-            {
+            let pk_map_root = if layout_mode == TableLayoutMode::RowId && schema.has_pk() {
                 BTree::create(&mut op)?
             } else {
                 INVALID_PAGE_ID
@@ -2111,6 +2164,163 @@ impl PersistentStore {
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(table_id)
+    }
+
+    fn push_table_roots(dst: &mut Vec<u32>, entry: &CatalogEntry) {
+        if entry.root_page_id != INVALID_PAGE_ID {
+            dst.push(entry.root_page_id);
+        }
+        if entry.pk_index_root_page != INVALID_PAGE_ID {
+            dst.push(entry.pk_index_root_page);
+        }
+        for idx in &entry.schema.indexes {
+            if idx.root_page_id != INVALID_PAGE_ID {
+                dst.push(idx.root_page_id);
+            }
+        }
+    }
+
+    /// Drops `table_name` inside `overlay` in O(1) dirty pages by removing its catalog entry and
+    /// durably enqueueing its primary, PK-map, and secondary-index B+ tree roots for crash-safe
+    /// bounded batch reclamation. Returns the dropped table's `table_id`.
+    pub fn drop_table_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+    ) -> Result<u32, StorageError> {
+        let entry = Arc::make_mut(&mut overlay.staged_entries)
+            .remove(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?;
+        Self::push_table_roots(&mut overlay.staged_pending_drops, &entry);
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(entry.table_id)
+    }
+
+    /// Truncates `table_name` inside `overlay` in O(1) dirty pages by allocating fresh empty
+    /// B+ trees for primary storage, optional PK map, and every secondary index, resetting
+    /// `next_row_id` and `next_auto_inc` to `1`, and durably enqueueing the old tree roots for
+    /// crash-safe bounded batch reclamation. Returns the table's `table_id`.
+    pub fn truncate_table_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+    ) -> Result<u32, StorageError> {
+        let old_entry = overlay
+            .staged_entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        let needs_pk_map =
+            old_entry.layout_mode == TableLayoutMode::RowId && old_entry.schema.has_pk();
+        let idx_count = old_entry.schema.indexes.len();
+
+        let (new_root, new_pk_map, new_idx_roots) = {
+            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            let new_root = BTree::create(&mut op)?;
+            let new_pk_map = if needs_pk_map {
+                BTree::create(&mut op)?
+            } else {
+                INVALID_PAGE_ID
+            };
+            let mut new_idx_roots = Vec::with_capacity(idx_count);
+            for _ in 0..idx_count {
+                new_idx_roots.push(BTree::create(&mut op)?);
+            }
+            (new_root, new_pk_map, new_idx_roots)
+        };
+
+        Self::push_table_roots(&mut overlay.staged_pending_drops, &old_entry);
+
+        if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
+            e.root_page_id = new_root;
+            e.pk_index_root_page = new_pk_map;
+            for (idx, root) in e.schema.indexes.iter_mut().zip(new_idx_roots) {
+                idx.root_page_id = root;
+            }
+            e.next_row_id = 1;
+            e.next_auto_inc = 1;
+        }
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(old_entry.table_id)
+    }
+
+    /// Reclaims one bounded batch of deferred dropped B+ tree and overflow pages inside `overlay`
+    /// and persists the updated catalog.
+    ///
+    /// Returns `Ok(true)` if at least one page was reclaimed (caller should commit `overlay`),
+    /// or `Ok(false)` when no pending drops remain.
+    pub fn reclaim_pending_drop_batch_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+    ) -> Result<bool, StorageError> {
+        if overlay.staged_pending_drops.is_empty() {
+            return Ok(false);
+        }
+        let old_catalog_pages = {
+            let old_head = overlay.staged_superblock.catalog_root_page;
+            if old_head == INVALID_PAGE_ID {
+                0usize
+            } else {
+                let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+                let (_, pids) = read_catalog_pages(&mut op, old_head)?;
+                pids.len()
+            }
+        };
+        // Each popped B+ tree page frees 1 page and can push at most ~1,000 child pointers
+        // (<= 4,000 B < 8,168 B = at most +1 catalog page), while persisting the catalog also
+        // dirties all `old_catalog_pages` when freeing them. Guarantee the maintenance overlay
+        // can always complete at least 1 reclamation step + full catalog rewrite even under tiny
+        // user `max_tx_dirty_pages` settings (such as 2 pages).
+        let catalog_overhead = old_catalog_pages.saturating_mul(2).saturating_add(2);
+        let min_required = overlay
+            .dirty_pages
+            .len()
+            .saturating_add(catalog_overhead)
+            .saturating_add(2);
+        if overlay.max_dirty_pages < min_required {
+            overlay.max_dirty_pages = min_required;
+        }
+        let available = overlay
+            .max_dirty_pages
+            .saturating_sub(overlay.dirty_pages.len());
+        let budget = available.saturating_sub(catalog_overhead);
+        // Worst-case dirty pages for K steps: 2*C + K + ceil(K/2) <= 2*C + 2*K <= available.
+        let batch_limit = (budget / 2).clamp(1, 256);
+        let mut pending = std::mem::take(&mut overlay.staged_pending_drops);
+        let step_res = {
+            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            BTree::reclaim_pending_step(&mut op, &mut pending, batch_limit)
+        };
+        overlay.staged_pending_drops = pending;
+        let freed = step_res?;
+        if freed == 0 {
+            return Ok(false);
+        }
+        overlay.catalog_dirty = true;
+        overlay.has_writes = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(true)
+    }
+
+    /// Drains all deferred pending-drop B+ tree and overflow pages across one or more bounded,
+    /// crash-safe WAL-committed batches until no pending drops remain.
+    pub fn reclaim_all_pending_drops(&mut self) -> Result<(), StorageError> {
+        while self.has_pending_drops() {
+            let mut overlay = self.begin_overlay()?;
+            if !self.reclaim_pending_drop_batch_in_tx(&mut overlay)? {
+                break;
+            }
+            self.commit_overlay_owned(overlay)?;
+        }
+        Ok(())
     }
 
     /// Creates and backfills a new secondary/unique index on `table_name` inside `overlay`.
@@ -2315,6 +2525,11 @@ impl PersistentStore {
             && *pk > col_idx
         {
             *pk -= 1;
+        }
+        for pk in &mut new_schema.pk_columns {
+            if *pk > col_idx {
+                *pk -= 1;
+            }
         }
         for fk in &mut new_schema.foreign_keys {
             if fk.column > col_idx {
@@ -2815,29 +3030,17 @@ impl PersistentStore {
         Ok(())
     }
 
-    /// Drops every table inside `overlay`, reclaiming all primary, PK-map, secondary index, and
-    /// catalog pages.
+    /// Drops every table inside `overlay` in O(1) dirty pages by clearing catalog entries and
+    /// durably enqueueing all primary, PK-map, and secondary-index B+ tree roots for crash-safe
+    /// bounded batch reclamation.
     pub fn clear_all_tables_in_tx(&mut self, overlay: &mut TxOverlay) -> Result<(), StorageError> {
-        let mut roots: Vec<u32> = Vec::new();
-        for e in overlay.staged_entries.values() {
-            roots.push(e.root_page_id);
-            if e.pk_index_root_page != INVALID_PAGE_ID {
-                roots.push(e.pk_index_root_page);
-            }
-            for idx in &e.schema.indexes {
-                roots.push(idx.root_page_id);
-            }
-        }
-        if roots.is_empty() {
+        if overlay.staged_entries.is_empty() {
             return Ok(());
         }
-        Arc::make_mut(&mut overlay.staged_entries).clear();
-        {
-            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
-            for root in roots {
-                BTree::drop_tree(&mut op, root)?;
-            }
+        for entry in overlay.staged_entries.values() {
+            Self::push_table_roots(&mut overlay.staged_pending_drops, entry);
         }
+        Arc::make_mut(&mut overlay.staged_entries).clear();
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -2853,10 +3056,12 @@ impl PersistentStore {
             pids
         };
 
-        let new_head = if overlay.staged_entries.is_empty() {
+        let new_head = if overlay.staged_entries.is_empty()
+            && overlay.staged_pending_drops.is_empty()
+        {
             INVALID_PAGE_ID
         } else {
-            let payload = encode_catalog(&overlay.staged_entries);
+            let payload = encode_catalog(&overlay.staged_entries, &overlay.staged_pending_drops);
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             write_catalog_pages(&mut op, &payload)?
         };
@@ -2957,6 +3162,9 @@ impl PersistentStore {
                 .superblock_dirty
                 .then_some(overlay.staged_superblock),
             entries: overlay.catalog_dirty.then_some(overlay.staged_entries),
+            pending_drop_roots: overlay
+                .catalog_dirty
+                .then_some(overlay.staged_pending_drops),
         });
 
         Ok(Some(enq.ticket))
@@ -2983,6 +3191,9 @@ impl PersistentStore {
                         .apply_committed_batch(tx.dirty_pages, tx.superblock)?;
                     if let Some(new_entries) = tx.entries {
                         self.entries = new_entries;
+                    }
+                    if let Some(new_pending) = tx.pending_drop_roots {
+                        self.pending_drop_roots = new_pending;
                     }
                 }
                 if self.staged.is_empty() {
@@ -3126,11 +3337,13 @@ impl PersistentStore {
         self.commit_overlay_owned(overlay)
     }
 
-    /// Drops every table in the store as one atomic WAL-committed transaction.
+    /// Drops every table in the store as one atomic WAL-committed transaction, then reclaims all
+    /// deferred dropped B+ tree pages in bounded crash-safe batches.
     pub fn clear_all_tables(&mut self) -> Result<(), StorageError> {
         let mut overlay = self.begin_overlay()?;
         self.clear_all_tables_in_tx(&mut overlay)?;
-        self.commit_overlay_owned(overlay)
+        self.commit_overlay_owned(overlay)?;
+        self.reclaim_all_pending_drops()
     }
 
     pub fn flush_dirty_pages(&mut self) -> Result<(), StorageError> {
@@ -3267,6 +3480,23 @@ impl PersistentStore {
             table_stats.insert(name, stats);
         }
 
+        // 3b. Account for any pending dropped B+ tree / overflow pages awaiting batch reclamation
+        //     (read-only safe, so inspecting a mid-reclamation store never reports false leaks).
+        if !self.pending_drop_roots.is_empty() {
+            let pending_owned =
+                BTree::collect_pending_drop_pages(&mut self.pager, &self.pending_drop_roots)?;
+            for pid in pending_owned {
+                if !accounted.insert(pid) {
+                    return Err(StorageError::CorruptPage {
+                        page_id: pid,
+                        reason: format!(
+                            "page {pid} double-owned (conflict while verifying pending drop set)"
+                        ),
+                    });
+                }
+            }
+        }
+
         // 4. Verify zero leaked pages across 1..total_pages.
         let expected_data_pages = (total_pages - 1) as usize;
         if accounted.len() != expected_data_pages {
@@ -3381,12 +3611,12 @@ fn unique_prefix_canonical_key_with_pager<P: PageAccess + ?Sized>(
     match loc {
         DecodedLocator::Clustered { raw_pk, .. } => Ok(Some(raw_pk)),
         DecodedLocator::RowId { raw_key, .. } => {
-            if entry.schema.pk_index.is_some() {
+            if entry.schema.has_pk() {
                 let Some(val_bytes) = BTree::get(pager, entry.root_page_id, &raw_key)? else {
                     return Ok(None);
                 };
                 let row = decode_row(&val_bytes, &entry.schema.columns)?;
-                Ok(encode_raw_pk(&entry.schema, &row)?)
+                encode_raw_pk(&entry.schema, &row)
             } else {
                 Ok(Some(raw_key.to_vec()))
             }
@@ -3443,15 +3673,11 @@ fn scan_pk_range_with_pager<P: PageAccess + ?Sized>(
         return Ok(Vec::new());
     }
     if entry.pk_index_root_page != INVALID_PAGE_ID {
-        let pk_col = entry
-            .schema
-            .pk_index
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: entry.pk_index_root_page,
-                reason: "pk_index_root_page set without pk_index".to_owned(),
-            })?;
-        let pk_type = entry.schema.columns[pk_col].col_type;
-        if covering_only && filter.is_none() {
+        if covering_only
+            && filter.is_none()
+            && let Some(pk_col) = entry.schema.pk_index
+        {
+            let pk_type = entry.schema.columns[pk_col].col_type;
             let mut out = Vec::with_capacity(limit.unwrap_or(64).min(1024));
             BTree::visit_range(
                 pager,
@@ -3914,8 +4140,10 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
     Ok(out)
 }
 
-fn encode_catalog(entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
+type DecodedCatalog = (BTreeMap<String, CatalogEntry>, Vec<u32>);
+
+fn encode_catalog(entries: &BTreeMap<String, CatalogEntry>, pending_drop_roots: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256 + pending_drop_roots.len() * 4);
     out.extend_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
 
@@ -3931,15 +4159,10 @@ fn encode_catalog(entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(name_bytes);
 
-        match entry.schema.pk_index {
-            Some(pk_idx) => {
-                out.push(1);
-                out.extend_from_slice(&(pk_idx as u16).to_le_bytes());
-            }
-            None => {
-                out.push(0);
-                out.extend_from_slice(&0u16.to_le_bytes());
-            }
+        let pk_cols = entry.schema.pk_cols();
+        out.extend_from_slice(&(pk_cols.len() as u16).to_le_bytes());
+        for &pk_col in pk_cols {
+            out.extend_from_slice(&(pk_col as u16).to_le_bytes());
         }
 
         out.extend_from_slice(&(entry.schema.columns.len() as u16).to_le_bytes());
@@ -4056,6 +4279,12 @@ fn encode_catalog(entries: &BTreeMap<String, CatalogEntry>) -> Vec<u8> {
         }
     }
 
+    // Catalog v5+: durable pending-drop B+ tree / overflow roots awaiting bounded reclamation.
+    out.extend_from_slice(&(pending_drop_roots.len() as u32).to_le_bytes());
+    for &pid in pending_drop_roots {
+        out.extend_from_slice(&pid.to_le_bytes());
+    }
+
     out
 }
 
@@ -4063,7 +4292,7 @@ fn decode_catalog(
     bytes: &[u8],
     total_pages: u32,
     catalog_root: u32,
-) -> Result<BTreeMap<String, CatalogEntry>, StorageError> {
+) -> Result<DecodedCatalog, StorageError> {
     let corrupt = |reason: String| StorageError::CorruptPage {
         page_id: catalog_root,
         reason,
@@ -4083,11 +4312,7 @@ fn decode_catalog(
     let mut pos = 0usize;
     let ver_bytes = read_exact_slice(&mut pos, 4)?;
     let ver = u32::from_le_bytes([ver_bytes[0], ver_bytes[1], ver_bytes[2], ver_bytes[3]]);
-    if ver != CATALOG_FORMAT_VERSION_V1
-        && ver != CATALOG_FORMAT_VERSION_V2
-        && ver != CATALOG_FORMAT_VERSION_V3
-        && ver != CATALOG_FORMAT_VERSION
-    {
+    if !(CATALOG_FORMAT_VERSION_V1..=CATALOG_FORMAT_VERSION).contains(&ver) {
         return Err(corrupt(format!(
             "unsupported catalog payload version {ver}"
         )));
@@ -4131,7 +4356,7 @@ fn decode_catalog(
             nrid_b[0], nrid_b[1], nrid_b[2], nrid_b[3], nrid_b[4], nrid_b[5], nrid_b[6], nrid_b[7],
         ]);
 
-        let next_auto_inc = if ver >= CATALOG_FORMAT_VERSION {
+        let next_auto_inc = if ver >= CATALOG_FORMAT_VERSION_V4 {
             let nai_b = read_exact_slice(&mut pos, 8)?;
             u64::from_le_bytes([
                 nai_b[0], nai_b[1], nai_b[2], nai_b[3], nai_b[4], nai_b[5], nai_b[6], nai_b[7],
@@ -4147,9 +4372,29 @@ fn decode_catalog(
             .map_err(|err| corrupt(format!("invalid UTF-8 table name in catalog: {err}")))?
             .to_owned();
 
-        let has_pk = read_exact_slice(&mut pos, 1)?[0];
-        let pk_idx_b = read_exact_slice(&mut pos, 2)?;
-        let pk_idx_raw = u16::from_le_bytes([pk_idx_b[0], pk_idx_b[1]]) as usize;
+        let pk_columns = if ver >= CATALOG_FORMAT_VERSION {
+            let pk_count_b = read_exact_slice(&mut pos, 2)?;
+            let pk_count = u16::from_le_bytes([pk_count_b[0], pk_count_b[1]]) as usize;
+            let mut pk_cols = Vec::with_capacity(pk_count.min(64));
+            for _ in 0..pk_count {
+                let cb = read_exact_slice(&mut pos, 2)?;
+                pk_cols.push(u16::from_le_bytes([cb[0], cb[1]]) as usize);
+            }
+            pk_cols
+        } else {
+            let has_pk = read_exact_slice(&mut pos, 1)?[0];
+            let pk_idx_b = read_exact_slice(&mut pos, 2)?;
+            let pk_idx_raw = u16::from_le_bytes([pk_idx_b[0], pk_idx_b[1]]) as usize;
+            match has_pk {
+                0 => Vec::new(),
+                1 => vec![pk_idx_raw],
+                other => {
+                    return Err(corrupt(format!(
+                        "invalid catalog has_pk flag {other} for table '{name}'"
+                    )));
+                }
+            }
+        };
 
         let col_count_b = read_exact_slice(&mut pos, 2)?;
         let col_count = u16::from_le_bytes([col_count_b[0], col_count_b[1]]) as usize;
@@ -4223,21 +4468,23 @@ fn decode_catalog(
             });
         }
 
-        let pk_index = match has_pk {
-            0 => None,
-            1 => {
-                if pk_idx_raw >= columns.len() {
-                    return Err(corrupt(format!(
-                        "catalog pk_index {pk_idx_raw} out of bounds for table '{name}'"
-                    )));
-                }
-                Some(pk_idx_raw)
-            }
-            other => {
+        let mut seen_pk = HashSet::with_capacity(pk_columns.len());
+        for &pk_col in &pk_columns {
+            if pk_col >= columns.len() {
                 return Err(corrupt(format!(
-                    "invalid catalog has_pk flag {other} for table '{name}'"
+                    "catalog pk_column {pk_col} out of bounds for table '{name}'"
                 )));
             }
+            if !seen_pk.insert(pk_col) {
+                return Err(corrupt(format!(
+                    "duplicate catalog pk_column {pk_col} for table '{name}'"
+                )));
+            }
+        }
+        let pk_index = if pk_columns.len() == 1 {
+            Some(pk_columns[0])
+        } else {
+            None
         };
 
         let mut indexes = Vec::new();
@@ -4429,6 +4676,7 @@ fn decode_catalog(
             name: name.clone(),
             columns,
             pk_index,
+            pk_columns,
             indexes,
             column_defaults,
             foreign_keys,
@@ -4454,13 +4702,44 @@ fn decode_catalog(
         }
     }
 
+    let mut pending_drop_roots = Vec::new();
+    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+        let pd_count_b = read_exact_slice(&mut pos, 4)?;
+        let pd_count =
+            u32::from_le_bytes([pd_count_b[0], pd_count_b[1], pd_count_b[2], pd_count_b[3]])
+                as usize;
+        let remaining = bytes.len() - pos;
+        if pd_count > remaining / 4 {
+            return Err(corrupt(format!(
+                "catalog pending_drop_roots count {pd_count} exceeds remaining {remaining} bytes"
+            )));
+        }
+        pending_drop_roots.reserve(pd_count);
+        let mut seen_pending = HashSet::with_capacity(pd_count);
+        for _ in 0..pd_count {
+            let pid_b = read_exact_slice(&mut pos, 4)?;
+            let pid = u32::from_le_bytes([pid_b[0], pid_b[1], pid_b[2], pid_b[3]]);
+            if pid == INVALID_PAGE_ID || pid >= total_pages {
+                return Err(corrupt(format!(
+                    "catalog pending_drop_root {pid} out of bounds (total_pages={total_pages})"
+                )));
+            }
+            if !seen_pending.insert(pid) {
+                return Err(corrupt(format!(
+                    "duplicate catalog pending_drop_root {pid}"
+                )));
+            }
+            pending_drop_roots.push(pid);
+        }
+    }
+
     if pos != bytes.len() {
         return Err(corrupt(format!(
             "trailing {} bytes in catalog payload",
             bytes.len() - pos
         )));
     }
-    Ok(entries)
+    Ok((entries, pending_drop_roots))
 }
 
 fn write_catalog_pages<P: PageAccess + ?Sized>(
@@ -4578,9 +4857,13 @@ mod tests {
         v2.push(COL_FLAG_NOT_NULL | COL_FLAG_PRIMARY_KEY);
         v2.extend_from_slice(&0u16.to_le_bytes()); // 0 indexes
 
-        let decoded_v2 = decode_catalog(&v2, 8, 1).expect("v2 catalog decodes cleanly");
+        let (decoded_v2, pending_v2) =
+            decode_catalog(&v2, 8, 1).expect("v2 catalog decodes cleanly");
+        assert!(pending_v2.is_empty());
         let entry = decoded_v2.get("items").expect("items table");
         assert_eq!(entry.schema.columns.len(), 1);
+        assert_eq!(entry.schema.pk_index, Some(0));
+        assert_eq!(entry.schema.pk_columns, vec![0]);
         assert_eq!(entry.schema.column_defaults, vec![None]);
         assert!(entry.schema.foreign_keys.is_empty());
         assert_eq!(entry.next_auto_inc, 1);
@@ -4622,19 +4905,57 @@ mod tests {
         // v3 foreign keys: 0
         v3.extend_from_slice(&0u16.to_le_bytes());
 
-        let decoded_v3 = decode_catalog(&v3, 8, 1).expect("v3 catalog decodes cleanly");
+        let (decoded_v3, pending_v3) =
+            decode_catalog(&v3, 8, 1).expect("v3 catalog decodes cleanly");
+        assert!(pending_v3.is_empty());
         let e3 = decoded_v3.get("items").expect("items v3");
         assert_eq!(e3.next_auto_inc, 1);
+        assert_eq!(e3.schema.pk_index, Some(0));
+        assert_eq!(e3.schema.pk_columns, vec![0]);
         assert_eq!(
             e3.schema.column_defaults,
             vec![Some(Value::Int(42)), Some(Value::Text("ok".to_owned()))]
         );
 
-        // 3. Round-trip through v4 encoder/decoder with new column types, flags, defaults, FKs, and next_auto_inc.
-        let mut v4_entries = BTreeMap::new();
+        // 3. Construct a synthetic v4 catalog payload (with next_auto_inc and legacy has_pk/pk_idx).
+        let mut v4 = Vec::new();
+        v4.extend_from_slice(&CATALOG_FORMAT_VERSION_V4.to_le_bytes());
+        v4.extend_from_slice(&1u32.to_le_bytes()); // 1 table
+        v4.extend_from_slice(&3u32.to_le_bytes()); // table_id
+        v4.push(TableLayoutMode::Clustered as u8);
+        v4.extend_from_slice(&2u32.to_le_bytes()); // root_page_id
+        v4.extend_from_slice(&0u32.to_le_bytes()); // pk_index_root_page
+        v4.extend_from_slice(&1u64.to_le_bytes()); // next_row_id
+        v4.extend_from_slice(&99u64.to_le_bytes()); // next_auto_inc
+        v4.extend_from_slice(&5u16.to_le_bytes());
+        v4.extend_from_slice(b"users");
+        v4.push(1u8); // legacy has_pk
+        v4.extend_from_slice(&0u16.to_le_bytes()); // legacy pk_idx = 0
+        v4.extend_from_slice(&1u16.to_le_bytes()); // 1 column
+        v4.extend_from_slice(&2u16.to_le_bytes());
+        v4.extend_from_slice(b"id");
+        v4.push(COL_TYPE_BIGINT);
+        v4.extend_from_slice(&0u32.to_le_bytes());
+        v4.push(COL_FLAG_NOT_NULL | COL_FLAG_PRIMARY_KEY | COL_FLAG_AUTO_INCREMENT);
+        v4.extend_from_slice(&0u16.to_le_bytes()); // 0 indexes
+        v4.extend_from_slice(&1u16.to_le_bytes()); // 1 default slot
+        v4.push(DEF_TAG_NONE);
+        v4.extend_from_slice(&0u16.to_le_bytes()); // 0 FKs
+
+        let (decoded_v4, pending_v4) =
+            decode_catalog(&v4, 8, 1).expect("v4 catalog decodes cleanly");
+        assert!(pending_v4.is_empty());
+        let e4 = decoded_v4.get("users").expect("users v4");
+        assert_eq!(e4.next_auto_inc, 99);
+        assert_eq!(e4.schema.pk_index, Some(0));
+        assert_eq!(e4.schema.pk_columns, vec![0]);
+        assert!(e4.schema.columns[0].auto_increment);
+
+        // 4. Round-trip through v5 encoder/decoder with single-column PK, composite PK, and heap tables.
+        let mut v5_entries = BTreeMap::new();
         let d_val = crate::types::parse_date_str("2026-12-17").unwrap();
         let dt_val = crate::types::parse_datetime_str("2026-12-17 09:30:00").unwrap();
-        let v4_schema = TableSchema {
+        let v5_schema = TableSchema {
             name: "orders".to_owned(),
             columns: vec![
                 ColumnDef {
@@ -4698,6 +5019,7 @@ mod tests {
                 },
             ],
             pk_index: Some(0),
+            pk_columns: vec![0],
             indexes: Vec::new(),
             column_defaults: vec![
                 None,
@@ -4716,11 +5038,11 @@ mod tests {
                 on_delete: OnDeleteAction::Cascade,
             }],
         };
-        v4_entries.insert(
+        v5_entries.insert(
             "orders".to_owned(),
             CatalogEntry {
                 table_id: 7,
-                schema: v4_schema,
+                schema: v5_schema,
                 layout_mode: TableLayoutMode::Clustered,
                 root_page_id: 2,
                 pk_index_root_page: 0,
@@ -4728,8 +5050,708 @@ mod tests {
                 next_auto_inc: 42,
             },
         );
-        let encoded_v4 = encode_catalog(&v4_entries);
-        let decoded_v4 = decode_catalog(&encoded_v4, 8, 1).expect("v4 catalog decodes cleanly");
-        assert_eq!(decoded_v4, v4_entries);
+        let comp_schema = TableSchema {
+            name: "memberships".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "tenant_id".to_owned(),
+                    col_type: ColumnType::Int,
+                    not_null: true,
+                    primary_key: true,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "member_id".to_owned(),
+                    col_type: ColumnType::Varchar(32),
+                    not_null: true,
+                    primary_key: true,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "role".to_owned(),
+                    col_type: ColumnType::Varchar(16),
+                    not_null: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+            ],
+            pk_index: None,
+            pk_columns: vec![0, 1],
+            indexes: Vec::new(),
+            column_defaults: vec![None, None, None],
+            foreign_keys: Vec::new(),
+        };
+        v5_entries.insert(
+            "memberships".to_owned(),
+            CatalogEntry {
+                table_id: 8,
+                schema: comp_schema,
+                layout_mode: TableLayoutMode::RowId,
+                root_page_id: 3,
+                pk_index_root_page: 4,
+                next_row_id: 5,
+                next_auto_inc: 1,
+            },
+        );
+        let heap_schema = TableSchema {
+            name: "audit_log".to_owned(),
+            columns: vec![ColumnDef {
+                name: "msg".to_owned(),
+                col_type: ColumnType::Text,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+            }],
+            pk_index: None,
+            pk_columns: Vec::new(),
+            indexes: Vec::new(),
+            column_defaults: vec![None],
+            foreign_keys: Vec::new(),
+        };
+        v5_entries.insert(
+            "audit_log".to_owned(),
+            CatalogEntry {
+                table_id: 9,
+                schema: heap_schema,
+                layout_mode: TableLayoutMode::RowId,
+                root_page_id: 5,
+                pk_index_root_page: 0,
+                next_row_id: 10,
+                next_auto_inc: 1,
+            },
+        );
+        let encoded_v5 = encode_catalog(&v5_entries, &[]);
+        let (decoded_v5, pending_v5) =
+            decode_catalog(&encoded_v5, 8, 1).expect("v5 catalog decodes cleanly");
+        assert_eq!(decoded_v5, v5_entries);
+        assert!(pending_v5.is_empty());
+
+        // Legacy v5 payload without trailing pending_drop_roots section also decodes cleanly.
+        let legacy_v5 = &encoded_v5[..encoded_v5.len() - 4];
+        let (decoded_legacy_v5, pending_legacy_v5) =
+            decode_catalog(legacy_v5, 8, 1).expect("legacy v5 catalog decodes cleanly");
+        assert_eq!(decoded_legacy_v5, v5_entries);
+        assert!(pending_legacy_v5.is_empty());
+
+        // V5 with non-empty pending_drop_roots (both with tables and with 0 tables).
+        let encoded_v5_pending = encode_catalog(&v5_entries, &[6, 7]);
+        let (decoded_v5_p, pending_v5_p) =
+            decode_catalog(&encoded_v5_pending, 8, 1).expect("v5 with pending drops");
+        assert_eq!(decoded_v5_p, v5_entries);
+        assert_eq!(pending_v5_p, vec![6, 7]);
+
+        let empty_entries = BTreeMap::new();
+        let encoded_v5_only_pending = encode_catalog(&empty_entries, &[2, 5]);
+        let (decoded_empty, pending_only) =
+            decode_catalog(&encoded_v5_only_pending, 8, 1).expect("v5 with 0 tables + pending");
+        assert!(decoded_empty.is_empty());
+        assert_eq!(pending_only, vec![2, 5]);
+    }
+
+    #[test]
+    fn composite_pk_drop_and_truncate_preserve_integrity() {
+        let (mut store, _) = PersistentStore::open_with_stores(
+            Box::new(crate::storage::pager::MemPageStore::new()),
+            Box::new(MemWalStore::new()),
+            PersistentStoreConfig::default(),
+        )
+        .expect("open in-memory persistent store");
+
+        let schema = TableSchema {
+            name: "memberships".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "pad".to_owned(),
+                    col_type: ColumnType::Int,
+                    not_null: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "tenant_id".to_owned(),
+                    col_type: ColumnType::Int,
+                    not_null: true,
+                    primary_key: true,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "member_id".to_owned(),
+                    col_type: ColumnType::Int,
+                    not_null: true,
+                    primary_key: true,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "email".to_owned(),
+                    col_type: ColumnType::Varchar(64),
+                    not_null: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+            ],
+            pk_index: None,
+            pk_columns: vec![1, 2],
+            indexes: vec![IndexDef {
+                name: "idx_email".to_owned(),
+                columns: vec![3],
+                unique: true,
+                root_page_id: 0,
+            }],
+            column_defaults: vec![None, None, None, None],
+            foreign_keys: Vec::new(),
+        };
+
+        assert_eq!(select_layout_mode(&schema), TableLayoutMode::RowId);
+        // NULL in composite PK is rejected.
+        let null_row = vec![
+            Value::Int(0),
+            Value::Int(1),
+            Value::Null,
+            Value::Text("x@example.com".to_owned()),
+        ];
+        assert!(encode_raw_pk(&schema, &null_row).is_err());
+
+        let created = store
+            .create_table(schema.clone())
+            .expect("create composite PK table");
+        let table_id = created.table_id;
+        assert_eq!(created.layout_mode, TableLayoutMode::RowId);
+        assert_ne!(created.pk_index_root_page, INVALID_PAGE_ID);
+
+        let row1 = vec![
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(20),
+            Value::Text("b@example.com".to_owned()),
+        ];
+        let row2 = vec![
+            Value::Int(0),
+            Value::Int(1),
+            Value::Int(10),
+            Value::Text("a@example.com".to_owned()),
+        ];
+        let pk1 = encode_raw_pk(&schema, &row1).expect("pk1").expect("some");
+        let pk2 = encode_raw_pk(&schema, &row2).expect("pk2").expect("some");
+        assert!(pk2 < pk1);
+
+        store
+            .insert_rows(
+                "memberships",
+                vec![
+                    (Some(pk1.clone()), row1.clone()),
+                    (Some(pk2.clone()), row2.clone()),
+                ],
+            )
+            .expect("insert composite PK rows");
+
+        assert!(store.contains_key("memberships", &pk1).expect("contains"));
+        assert_eq!(
+            store.get_row("memberships", &pk1).expect("get_row"),
+            Some(row1.clone())
+        );
+
+        // covering_only=true must fall through to full primary decode for composite PKs.
+        let range_rows = store
+            .scan_pk_range_in_tx(None, "memberships", None, true, None, true, true)
+            .expect("scan_pk_range_in_tx");
+        assert_eq!(range_rows, vec![row2, row1.clone()]);
+
+        // Secondary index canonical key lookup returns the composite PK bytes.
+        let (email_prefix, _) =
+            encode_index_prefix(&row1, &schema.columns, &[3]).expect("email prefix");
+        assert_eq!(
+            store
+                .latest_unique_prefix_canonical_key("memberships", 0, &email_prefix)
+                .expect("unique prefix lookup"),
+            Some(pk1.clone())
+        );
+        let sec_keyed = store
+            .scan_committed_secondary_keyed("memberships", 0, None, true, None, true)
+            .expect("scan_committed_secondary_keyed");
+        assert_eq!(sec_keyed.len(), 2);
+        assert_eq!(sec_keyed[0].0, pk2);
+        assert_eq!(sec_keyed[1].0, pk1);
+
+        store.verify_integrity().expect("integrity after insert");
+
+        // Drop leading non-PK column `pad` and verify pk_columns remaps [1, 2] -> [0, 1].
+        let mut ov = store.begin_overlay().expect("begin overlay");
+        store
+            .alter_table_drop_column_in_tx(&mut ov, "memberships", 0)
+            .expect("drop pad column");
+        store.commit_overlay_owned(ov).expect("commit drop column");
+        let after_drop_col = store.get_entry("memberships").expect("entry");
+        assert_eq!(after_drop_col.schema.pk_index, None);
+        assert_eq!(after_drop_col.schema.pk_columns, vec![0, 1]);
+        assert_eq!(
+            store
+                .get_row("memberships", &pk1)
+                .expect("get after drop col"),
+            Some(row1[1..].to_vec())
+        );
+        store
+            .verify_integrity()
+            .expect("integrity after drop column");
+
+        // TRUNCATE TABLE enqueues old trees, allocates empty trees, resets counters, keeps integrity.
+        let mut ov = store.begin_overlay().expect("begin overlay");
+        let trunc_tid = store
+            .truncate_table_in_tx(&mut ov, "memberships")
+            .expect("truncate_table_in_tx");
+        store.commit_overlay_owned(ov).expect("commit truncate");
+        assert_eq!(trunc_tid, table_id);
+        assert!(store.has_pending_drops());
+        let after_trunc = store
+            .get_entry("memberships")
+            .expect("entry after truncate");
+        assert_eq!(after_trunc.next_row_id, 1);
+        assert_eq!(after_trunc.next_auto_inc, 1);
+        assert_ne!(after_trunc.pk_index_root_page, INVALID_PAGE_ID);
+        assert!(
+            store
+                .scan_rows("memberships")
+                .expect("scan empty")
+                .is_empty()
+        );
+        // Integrity check passes both before and after draining deferred pending drops.
+        store
+            .verify_integrity()
+            .expect("integrity before truncate reclaim");
+        store
+            .reclaim_all_pending_drops()
+            .expect("reclaim after truncate");
+        assert!(!store.has_pending_drops());
+        let trunc_stats = store.verify_integrity().expect("integrity after truncate");
+        assert_eq!(trunc_stats.tables["memberships"].entry_count, 0);
+        assert_eq!(trunc_stats.pk_map_stats["memberships"].entry_count, 0);
+
+        // Re-inserting after truncate works cleanly.
+        let short_row = row1[1..].to_vec();
+        store
+            .insert_rows("memberships", vec![(Some(pk1.clone()), short_row.clone())])
+            .expect("re-insert after truncate");
+        assert_eq!(
+            store.get_row("memberships", &pk1).expect("get re-inserted"),
+            Some(short_row)
+        );
+        store.verify_integrity().expect("integrity after re-insert");
+
+        // DROP TABLE removes catalog entry and reclaims all pages cleanly via pending-drop batches.
+        let mut ov = store.begin_overlay().expect("begin overlay");
+        let drop_tid = store
+            .drop_table_in_tx(&mut ov, "memberships")
+            .expect("drop_table_in_tx");
+        store.commit_overlay_owned(ov).expect("commit drop table");
+        assert_eq!(drop_tid, table_id);
+        assert!(store.get_entry("memberships").is_none());
+        assert_eq!(store.table_count(), 0);
+        assert!(store.has_pending_drops());
+        store
+            .verify_integrity()
+            .expect("integrity before drop reclaim");
+        store
+            .reclaim_all_pending_drops()
+            .expect("reclaim after drop");
+        assert!(!store.has_pending_drops());
+        let drop_stats = store.verify_integrity().expect("integrity after drop");
+        assert_eq!(drop_stats.catalog_pages, 0);
+        assert!(drop_stats.tables.is_empty());
+        assert_eq!(drop_stats.free_pages, drop_stats.total_pages - 1);
+    }
+
+    #[test]
+    fn large_table_exceeding_tx_dirty_page_limit_truncates_and_drops_cleanly() {
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "rustsql_large_drop_truncate_{}_{}",
+            std::process::id(),
+            nanos
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+
+        let schema = TableSchema {
+            name: "big_blobs".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    col_type: ColumnType::BigInt,
+                    not_null: true,
+                    primary_key: true,
+                    auto_increment: true,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "tag".to_owned(),
+                    col_type: ColumnType::Varchar(32),
+                    not_null: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+                ColumnDef {
+                    name: "body".to_owned(),
+                    col_type: ColumnType::Text,
+                    not_null: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                },
+            ],
+            pk_index: Some(0),
+            pk_columns: vec![0],
+            indexes: vec![IndexDef {
+                name: "idx_tag".to_owned(),
+                columns: vec![1],
+                unique: false,
+                root_page_id: 0,
+            }],
+            column_defaults: vec![None, None, None],
+            foreign_keys: Vec::new(),
+        };
+
+        let populate_large = |store: &mut PersistentStore| {
+            let big_text = "x".repeat(20_000);
+            // 400 rows * 3 overflow pages/row = 1,200+ pages (> DEFAULT_MAX_TX_DIRTY_PAGES = 1024).
+            for chunk_idx in 0..10i64 {
+                let mut batch = Vec::with_capacity(40);
+                for offset in 1..=40i64 {
+                    let id = chunk_idx * 40 + offset;
+                    let row = vec![
+                        Value::BigInt(id),
+                        Value::Text(format!("tag-{id:04}")),
+                        Value::Text(big_text.clone()),
+                    ];
+                    let pk = encode_raw_pk(&schema, &row)
+                        .expect("encode pk")
+                        .expect("some pk");
+                    batch.push((Some(pk), row));
+                }
+                store
+                    .insert_rows("big_blobs", batch)
+                    .expect("insert 40-row overflow batch");
+            }
+        };
+
+        {
+            let mut store = PersistentStore::open(&dir.0).expect("open persistent store");
+            store
+                .create_table(schema.clone())
+                .expect("create big_blobs");
+            populate_large(&mut store);
+
+            let pre_stats = store.verify_integrity().expect("integrity before truncate");
+            let pre_table_pages = pre_stats.tables["big_blobs"].total_pages() as usize;
+            assert!(
+                pre_table_pages > DEFAULT_MAX_TX_DIRTY_PAGES,
+                "expected > {DEFAULT_MAX_TX_DIRTY_PAGES} table pages, got {pre_table_pages}"
+            );
+            assert_eq!(store.get_entry("big_blobs").unwrap().next_auto_inc, 401);
+
+            // 1. TRUNCATE TABLE commits in O(1) dirty pages, then drains all >1,200 pages cleanly.
+            let mut ov = store.begin_overlay().expect("begin truncate overlay");
+            store
+                .truncate_table_in_tx(&mut ov, "big_blobs")
+                .expect("truncate_table_in_tx on >1024-page table");
+            assert!(
+                ov.dirty_pages.len() <= 8,
+                "expected O(1) dirty pages for TRUNCATE, got {}",
+                ov.dirty_pages.len()
+            );
+            store
+                .commit_overlay_owned(ov)
+                .expect("commit truncate overlay");
+            assert!(store.has_pending_drops());
+            assert!(
+                store
+                    .scan_rows("big_blobs")
+                    .expect("scan truncated table")
+                    .is_empty()
+            );
+            assert_eq!(store.get_entry("big_blobs").unwrap().next_auto_inc, 1);
+            store
+                .verify_integrity()
+                .expect("verify_integrity before truncate reclamation");
+
+            store
+                .reclaim_all_pending_drops()
+                .expect("reclaim all pending drops after truncate");
+            assert!(!store.has_pending_drops());
+            let post_trunc = store
+                .verify_integrity()
+                .expect("verify_integrity after truncate reclamation");
+            assert_eq!(post_trunc.tables["big_blobs"].entry_count, 0);
+            assert_eq!(post_trunc.tables["big_blobs"].total_pages(), 1);
+            assert_eq!(
+                post_trunc.index_stats["big_blobs"]["idx_tag"].entry_count,
+                0
+            );
+            assert!(
+                post_trunc.free_pages as usize >= DEFAULT_MAX_TX_DIRTY_PAGES,
+                "expected >= {DEFAULT_MAX_TX_DIRTY_PAGES} reclaimed free pages, got {}",
+                post_trunc.free_pages
+            );
+
+            // 2. Repopulate >1,200 pages (reusing reclaimed free list) and verify DROP TABLE +
+            //    full synchronous `reclaim_all_pending_drops()` reclaims every single page.
+            populate_large(&mut store);
+            let repop_stats = store
+                .verify_integrity()
+                .expect("integrity after repopulate");
+            assert!(
+                repop_stats.tables["big_blobs"].total_pages() as usize > DEFAULT_MAX_TX_DIRTY_PAGES
+            );
+
+            let mut ov = store.begin_overlay().expect("begin drop overlay");
+            store
+                .drop_table_in_tx(&mut ov, "big_blobs")
+                .expect("drop_table_in_tx on >1024-page table");
+            assert!(
+                ov.dirty_pages.len() <= 4,
+                "expected O(1) dirty pages for DROP TABLE, got {}",
+                ov.dirty_pages.len()
+            );
+            store.commit_overlay_owned(ov).expect("commit drop overlay");
+            assert!(store.get_entry("big_blobs").is_none());
+            assert!(store.has_pending_drops());
+            store
+                .reclaim_all_pending_drops()
+                .expect("reclaim all pending drops after drop");
+            assert!(!store.has_pending_drops());
+            let post_drop = store
+                .verify_integrity()
+                .expect("verify_integrity after synchronous drop reclamation");
+            assert_eq!(post_drop.catalog_pages, 0);
+            assert!(post_drop.tables.is_empty());
+            assert_eq!(post_drop.free_pages, post_drop.total_pages - 1);
+
+            // 3. Recreate + repopulate >1,200 pages, drop, run ONE bounded reclaim batch, verify
+            //    mid-reclamation read-only integrity, then simulate a crash before completion!
+            store
+                .create_table(schema.clone())
+                .expect("recreate big_blobs for crash test");
+            populate_large(&mut store);
+            let mut ov = store.begin_overlay().expect("begin crash-test drop");
+            store
+                .drop_table_in_tx(&mut ov, "big_blobs")
+                .expect("drop_table_in_tx for crash test");
+            store
+                .commit_overlay_owned(ov)
+                .expect("commit crash-test drop");
+            assert!(store.has_pending_drops());
+
+            let mut batch_ov = store.begin_overlay().expect("begin partial reclaim batch");
+            let reclaimed_any = store
+                .reclaim_pending_drop_batch_in_tx(&mut batch_ov)
+                .expect("reclaim first bounded batch");
+            assert!(reclaimed_any);
+            store
+                .commit_overlay_owned(batch_ov)
+                .expect("commit partial reclaim batch");
+            assert!(
+                store.has_pending_drops(),
+                "expected remaining pending drops after single bounded batch on >1200-page table"
+            );
+            store
+                .verify_integrity()
+                .expect("verify_integrity must pass cleanly mid-reclamation");
+        }
+
+        // 4. Reopen after simulated crash: `PersistentStore::open` must automatically drain
+        //    all remaining pending drop pages to 0 catalog pages and 0 leaked pages!
+        let mut reopened = PersistentStore::open(&dir.0).expect("reopen after mid-reclaim crash");
+        assert!(!reopened.has_pending_drops());
+        assert_eq!(reopened.table_count(), 0);
+        let final_stats = reopened
+            .verify_integrity()
+            .expect("verify_integrity after crash-recovery reopen");
+        assert_eq!(final_stats.catalog_pages, 0);
+        assert!(final_stats.tables.is_empty());
+        assert_eq!(final_stats.free_pages, final_stats.total_pages - 1);
+    }
+
+    #[test]
+    fn reclaim_pending_drops_succeeds_under_two_page_dirty_limit_and_catalog_expansion() {
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "rustsql_tiny_dirty_reclaim_{}_{}",
+            std::process::id(),
+            nanos
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("create temp dir");
+
+        // 1. Populate with default limit: fill 1 catalog page nearly to capacity (< 200 B free)
+        //    plus a table `drop_me` whose B+ tree root has >40 child leaves so expanding its root
+        //    grows the catalog from 1 page to 2 pages during reclamation.
+        {
+            let mut store = PersistentStore::open(&dir.0).expect("open store for setup");
+            let drop_schema = TableSchema {
+                name: "drop_me".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        col_type: ColumnType::Int,
+                        not_null: true,
+                        primary_key: true,
+                        auto_increment: false,
+                        default_current_timestamp: false,
+                    },
+                    ColumnDef {
+                        name: "pad".to_owned(),
+                        col_type: ColumnType::Varchar(2048),
+                        not_null: true,
+                        primary_key: false,
+                        auto_increment: false,
+                        default_current_timestamp: false,
+                    },
+                ],
+                pk_index: Some(0),
+                pk_columns: vec![0],
+                indexes: Vec::new(),
+                column_defaults: vec![None, None],
+                foreign_keys: Vec::new(),
+            };
+            store
+                .create_table(drop_schema.clone())
+                .expect("create drop_me table");
+            let pad = "x".repeat(1800);
+            let mut batch = Vec::with_capacity(200);
+            for i in 1..=200i32 {
+                let row = vec![Value::Int(i), Value::Text(pad.clone())];
+                let pk = encode_raw_pk(&drop_schema, &row)
+                    .expect("encode pk")
+                    .expect("some pk");
+                batch.push((Some(pk), row));
+            }
+            store
+                .insert_rows("drop_me", batch)
+                .expect("insert drop_me rows");
+
+            // Fill remaining bytes of the 1-page catalog with surviving tables until < 200 B free.
+            let mut tbl_idx = 0usize;
+            loop {
+                let payload_len =
+                    encode_catalog(store.entries.as_ref(), &store.pending_drop_roots).len();
+                if payload_len + 200 >= CATALOG_PAGE_CAPACITY {
+                    break;
+                }
+                let tname = format!("surviving_table_{tbl_idx:03}");
+                let s = TableSchema {
+                    name: tname,
+                    columns: vec![
+                        ColumnDef {
+                            name: "id".to_owned(),
+                            col_type: ColumnType::Int,
+                            not_null: true,
+                            primary_key: true,
+                            auto_increment: false,
+                            default_current_timestamp: false,
+                        },
+                        ColumnDef {
+                            name: "c1".to_owned(),
+                            col_type: ColumnType::Varchar(64),
+                            not_null: false,
+                            primary_key: false,
+                            auto_increment: false,
+                            default_current_timestamp: false,
+                        },
+                        ColumnDef {
+                            name: "c2".to_owned(),
+                            col_type: ColumnType::Varchar(64),
+                            not_null: false,
+                            primary_key: false,
+                            auto_increment: false,
+                            default_current_timestamp: false,
+                        },
+                    ],
+                    pk_index: Some(0),
+                    pk_columns: vec![0],
+                    indexes: Vec::new(),
+                    column_defaults: vec![None, None, None],
+                    foreign_keys: Vec::new(),
+                };
+                store
+                    .create_table(s)
+                    .expect("create surviving filler table");
+                tbl_idx += 1;
+            }
+            let stats = store
+                .verify_integrity()
+                .expect("integrity before tiny-cap drop");
+            assert_eq!(
+                stats.catalog_pages, 1,
+                "expected 1-page catalog right before drop"
+            );
+            assert!(
+                stats.tables["drop_me"].total_pages() > 40,
+                "expected drop_me to span >40 pages, got {}",
+                stats.tables["drop_me"].total_pages()
+            );
+        }
+
+        // 2. Reopen with a tiny 2-page dirty limit, drop `drop_me`, leave pending drops on disk
+        //    (simulating crash right after DROP commit), then reopen STILL with 2-page limit!
+        let tiny_cfg = PersistentStoreConfig {
+            max_tx_dirty_pages: 2,
+            ..PersistentStoreConfig::default()
+        };
+        {
+            let mut store = PersistentStore::open_with_config(&dir.0, tiny_cfg)
+                .expect("open with 2-page dirty limit");
+            let mut ov = store.begin_overlay().expect("begin drop overlay");
+            store
+                .drop_table_in_tx(&mut ov, "drop_me")
+                .expect("drop_table_in_tx under 2-page dirty limit");
+            store
+                .commit_overlay_owned(ov)
+                .expect("commit drop under 2-page dirty limit");
+            assert!(store.get_entry("drop_me").is_none());
+            assert!(store.has_pending_drops());
+            // Do NOT drain here so reopen with the exact same 2-page dirty limit exercises recovery!
+        }
+
+        let mut reopened = PersistentStore::open_with_config(&dir.0, tiny_cfg)
+            .expect("reopen with 2-page dirty limit must reclaim expanding catalog cleanly");
+        assert!(!reopened.has_pending_drops());
+        assert!(reopened.get_entry("drop_me").is_none());
+        let final_stats = reopened
+            .verify_integrity()
+            .expect("verify_integrity after 2-page dirty limit reclamation");
+        assert!(!final_stats.tables.contains_key("drop_me"));
     }
 }

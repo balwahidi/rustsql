@@ -201,6 +201,88 @@ impl SqlError {
         )
     }
 
+    pub fn unknown_table_drop(table: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownTable,
+            1051,
+            "42S02",
+            format!("Unknown table '{table}'"),
+            span,
+        )
+    }
+
+    pub fn cannot_drop_fk_parent(table: &str, constraint: &str, child_table: &str) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3730,
+            "HY000",
+            format!(
+                "Cannot drop table '{table}' referenced by a foreign key constraint '{constraint}' on table '{child_table}'."
+            ),
+            None,
+        )
+    }
+
+    pub fn cannot_truncate_fk_parent(table: &str) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1701,
+            "42000",
+            format!("Cannot truncate a table referenced in a foreign key constraint (`{table}`)"),
+            None,
+        )
+    }
+
+    pub fn union_column_count_mismatch(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1222,
+            "21000",
+            "The used SELECT statements have a different number of columns",
+            span,
+        )
+    }
+
+    pub fn derived_table_must_have_alias(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1248,
+            "42000",
+            "Every derived table must have its own alias",
+            span,
+        )
+    }
+
+    pub fn subquery_operand_columns(expected: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1241,
+            "21000",
+            format!("Operand should contain {expected} column(s)"),
+            span,
+        )
+    }
+
+    pub fn subquery_more_than_one_row(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1242,
+            "21000",
+            "Subquery returns more than 1 row",
+            span,
+        )
+    }
+
+    pub fn invalid_cast_value(target: &str, val: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1292,
+            "22007",
+            format!("Truncated incorrect {target} value: '{val}'"),
+            span,
+        )
+    }
+
     pub fn duplicate_table(table: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::DuplicateTable,

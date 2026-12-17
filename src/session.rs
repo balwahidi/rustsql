@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use crate::ast::{
     AlterTableAction, AlterTableStmt, AutocommitValue, CreateIndexStmt, CreateTableStmt,
     DeleteStmt, DropIndexStmt, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertStmt,
-    PrivilegeKind, SelectProjectionItem, SelectStmt, SetStmt, Statement, UpdateStmt, UserSpec,
+    PrivilegeKind, QueryBody, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, Statement,
+    TableRef, TableSource, UpdateStmt, UserSpec,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege};
@@ -18,10 +19,12 @@ use crate::catalog::{
 };
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
-    EvalCtx, EvalValue, QueryStore, SnapshotReadCtx, coerce_for_column, eval_single_table_expr,
-    eval_single_table_where, eval_upsert_expr, execute_explain, execute_select,
-    try_execute_select_wire_text, try_extract_dml_point_pk, validate_select_and_columns,
-    validate_single_table_expr, validate_upsert_expr,
+    DmlSubqueryCache, EvalCtx, EvalValue, QueryStore, SnapshotReadCtx, coerce_for_column,
+    eval_single_table_expr, eval_single_table_where, eval_single_table_where_with_cache,
+    eval_upsert_expr, execute_explain, execute_select, execute_union, expr_has_subquery,
+    sql_like_match, try_execute_select_wire_text, try_extract_dml_point_pk,
+    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
+    validate_single_table_where_with_store, validate_upsert_expr,
 };
 use crate::parser::{parse_statement, parse_statement_with_param_count};
 use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix, next_prefix_key};
@@ -63,12 +66,212 @@ pub enum WireQueryOutput {
     },
 }
 
+fn is_info_schema_name(schema: Option<&str>) -> bool {
+    schema.is_some_and(|s| s.eq_ignore_ascii_case("INFORMATION_SCHEMA"))
+}
+
+fn collect_query_table_refs<'a>(
+    body: &'a QueryBody<'_>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
+    match body {
+        QueryBody::Select(s) => collect_select_table_refs(s, out),
+        QueryBody::Union(u) => collect_union_table_refs(u, out),
+    }
+}
+
+fn collect_union_table_refs<'a>(u: &'a SetOpQuery<'_>, out: &mut Vec<(Option<&'a str>, &'a str)>) {
+    collect_select_table_refs(&u.first, out);
+    for branch in &u.branches {
+        collect_select_table_refs(&branch.select, out);
+    }
+    for ob in &u.order_by {
+        collect_expr_table_refs(&ob.expr, out);
+    }
+}
+
+fn collect_select_table_refs<'a>(
+    stmt: &'a SelectStmt<'_>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
+    for item in &stmt.projection {
+        if let SelectProjectionItem::Expr { expr, .. } = item {
+            collect_expr_table_refs(expr, out);
+        }
+    }
+    if let Some(ref from) = stmt.from {
+        collect_table_ref_tables(from, out);
+    }
+    for j in &stmt.joins {
+        collect_table_ref_tables(&j.table, out);
+        collect_expr_table_refs(&j.on, out);
+    }
+    if let Some(ref w) = stmt.where_clause {
+        collect_expr_table_refs(w, out);
+    }
+    for g in &stmt.group_by {
+        collect_expr_table_refs(g, out);
+    }
+    if let Some(ref h) = stmt.having {
+        collect_expr_table_refs(h, out);
+    }
+    for ob in &stmt.order_by {
+        collect_expr_table_refs(&ob.expr, out);
+    }
+}
+
+fn collect_table_ref_tables<'a>(tr: &'a TableRef<'_>, out: &mut Vec<(Option<&'a str>, &'a str)>) {
+    match &tr.source {
+        TableSource::Named { schema, name } => {
+            out.push((schema.as_ref().map(|s| s.name.as_ref()), name.name.as_ref()));
+        }
+        TableSource::Derived(body) => collect_query_table_refs(body, out),
+    }
+}
+
+fn collect_expr_table_refs<'a>(expr: &'a Expr<'_>, out: &mut Vec<(Option<&'a str>, &'a str)>) {
+    match &expr.kind {
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::Placeholder(_)
+        | ExprKind::Column { .. }
+        | ExprKind::SysVar { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId => {}
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. } => collect_expr_table_refs(e, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_table_refs(left, out);
+            collect_expr_table_refs(right, out);
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_table_refs(expr, out);
+            collect_expr_table_refs(low, out);
+            collect_expr_table_refs(high, out);
+        }
+        ExprKind::InList { expr, list, .. } => {
+            collect_expr_table_refs(expr, out);
+            for item in list {
+                collect_expr_table_refs(item, out);
+            }
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_table_refs(expr, out);
+            collect_expr_table_refs(pattern, out);
+            if let Some(esc) = escape {
+                collect_expr_table_refs(esc, out);
+            }
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_table_refs(op, out);
+            }
+            for (w, t) in when_clauses {
+                collect_expr_table_refs(w, out);
+                collect_expr_table_refs(t, out);
+            }
+            if let Some(el) = else_expr {
+                collect_expr_table_refs(el, out);
+            }
+        }
+        ExprKind::FuncCall { args, .. } => {
+            for a in args {
+                collect_expr_table_refs(a, out);
+            }
+        }
+        ExprKind::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                collect_expr_table_refs(a, out);
+            }
+        }
+        ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
+            collect_query_table_refs(q, out);
+        }
+        ExprKind::InSubquery { expr, query, .. } => {
+            collect_expr_table_refs(expr, out);
+            collect_query_table_refs(query, out);
+        }
+    }
+}
+
+fn query_body_references_info_schema(body: &QueryBody<'_>) -> bool {
+    let mut refs = Vec::new();
+    collect_query_table_refs(body, &mut refs);
+    refs.iter().any(|(s, _)| is_info_schema_name(*s))
+}
+
+fn expr_references_info_schema(expr: &Expr<'_>) -> bool {
+    let mut refs = Vec::new();
+    collect_expr_table_refs(expr, &mut refs);
+    refs.iter().any(|(s, _)| is_info_schema_name(*s))
+}
+
+#[derive(Clone, Copy)]
+enum QueryRef<'a, 'b> {
+    Select(&'b SelectStmt<'a>),
+    Union(&'b SetOpQuery<'a>),
+    Explain(&'b QueryBody<'a>),
+}
+
+impl<'a, 'b> QueryRef<'a, 'b> {
+    const fn is_explain(self) -> bool {
+        matches!(self, Self::Explain(_))
+    }
+
+    fn collect_table_refs(self, out: &mut Vec<(Option<&'b str>, &'b str)>) {
+        match self {
+            Self::Select(s) => collect_select_table_refs(s, out),
+            Self::Union(u) => collect_union_table_refs(u, out),
+            Self::Explain(body) => collect_query_table_refs(body, out),
+        }
+    }
+
+    fn references_info_schema(self) -> bool {
+        match self {
+            Self::Select(s) => {
+                let mut refs = Vec::new();
+                collect_select_table_refs(s, &mut refs);
+                refs.iter().any(|(sch, _)| is_info_schema_name(*sch))
+            }
+            Self::Union(u) => {
+                let mut refs = Vec::new();
+                collect_union_table_refs(u, &mut refs);
+                refs.iter().any(|(sch, _)| is_info_schema_name(*sch))
+            }
+            Self::Explain(body) => query_body_references_info_schema(body),
+        }
+    }
+}
+
 fn is_wire_text_select_candidate(stmt: &SelectStmt<'_>) -> bool {
-    stmt.from.is_some()
-        && stmt.joins.is_empty()
+    matches!(
+        stmt.from.as_ref(),
+        Some(TableRef {
+            source: TableSource::Named { schema, .. },
+            ..
+        }) if !is_info_schema_name(schema.as_ref().map(|s| s.name.as_ref()))
+    ) && stmt.joins.is_empty()
         && !stmt.distinct
         && stmt.group_by.is_empty()
         && stmt.having.is_none()
+        && !stmt.where_clause.as_ref().is_some_and(expr_has_subquery)
         && stmt.order_by.len() <= 4
         && stmt
             .order_by
@@ -749,7 +952,7 @@ impl Session {
                     return Ok(WireQueryOutput::WireTextRows { columns, batch });
                 }
                 Ok(None) => {
-                    let res = self.exec_query_stmt(s, &[], false);
+                    let res = self.exec_query_stmt(QueryRef::Select(s), &[]);
                     match &res {
                         Ok(_) => self.last_warnings.clear(),
                         Err(err) => {
@@ -861,29 +1064,37 @@ impl Session {
         let host = self.config.current_host.as_str();
         let db = self.config.database.as_deref();
 
-        match stmt {
-            Statement::Select(s) | Statement::Explain(s) => {
-                if let Some(ref from) = s.from {
+        let check_select_refs = |refs: &[(Option<&str>, &str)]| -> Result<(), SqlError> {
+            for &(schema, tbl) in refs {
+                if !is_info_schema_name(schema) {
                     store.check_privilege(
                         user,
                         host,
-                        db,
-                        Some(from.name.name.as_ref()),
+                        schema.or(db),
+                        Some(tbl),
                         Privilege::SELECT,
                         "SELECT",
                     )?;
-                    for j in &s.joins {
-                        store.check_privilege(
-                            user,
-                            host,
-                            db,
-                            Some(j.table.name.name.as_ref()),
-                            Privilege::SELECT,
-                            "SELECT",
-                        )?;
-                    }
                 }
-                Ok(())
+            }
+            Ok(())
+        };
+
+        match stmt {
+            Statement::Select(s) => {
+                let mut refs = Vec::new();
+                collect_select_table_refs(s, &mut refs);
+                check_select_refs(&refs)
+            }
+            Statement::Union(u) => {
+                let mut refs = Vec::new();
+                collect_union_table_refs(u, &mut refs);
+                check_select_refs(&refs)
+            }
+            Statement::Explain(body) => {
+                let mut refs = Vec::new();
+                collect_query_table_refs(body, &mut refs);
+                check_select_refs(&refs)
             }
             Statement::Insert(i) => {
                 store.check_privilege(
@@ -904,24 +1115,50 @@ impl Session {
                         "UPDATE",
                     )?;
                 }
-                Ok(())
+                let mut refs = Vec::new();
+                for row in &i.rows {
+                    for expr in row {
+                        collect_expr_table_refs(expr, &mut refs);
+                    }
+                }
+                for assign in &i.on_duplicate {
+                    collect_expr_table_refs(&assign.value, &mut refs);
+                }
+                check_select_refs(&refs)
             }
-            Statement::Update(u) => store.check_privilege(
-                user,
-                host,
-                db,
-                Some(u.table.name.as_ref()),
-                Privilege::UPDATE,
-                "UPDATE",
-            ),
-            Statement::Delete(d) => store.check_privilege(
-                user,
-                host,
-                db,
-                Some(d.table.name.as_ref()),
-                Privilege::DELETE,
-                "DELETE",
-            ),
+            Statement::Update(u) => {
+                store.check_privilege(
+                    user,
+                    host,
+                    db,
+                    Some(u.table.name.as_ref()),
+                    Privilege::UPDATE,
+                    "UPDATE",
+                )?;
+                let mut refs = Vec::new();
+                for assign in &u.assignments {
+                    collect_expr_table_refs(&assign.value, &mut refs);
+                }
+                if let Some(ref w) = u.where_clause {
+                    collect_expr_table_refs(w, &mut refs);
+                }
+                check_select_refs(&refs)
+            }
+            Statement::Delete(d) => {
+                store.check_privilege(
+                    user,
+                    host,
+                    db,
+                    Some(d.table.name.as_ref()),
+                    Privilege::DELETE,
+                    "DELETE",
+                )?;
+                let mut refs = Vec::new();
+                if let Some(ref w) = d.where_clause {
+                    collect_expr_table_refs(w, &mut refs);
+                }
+                check_select_refs(&refs)
+            }
             Statement::CreateTable(c) => store.check_privilege(
                 user,
                 host,
@@ -929,6 +1166,27 @@ impl Session {
                 Some(c.table.name.as_ref()),
                 Privilege::CREATE,
                 "CREATE",
+            ),
+            Statement::DropTable { tables, .. } => {
+                for t in tables {
+                    store.check_privilege(
+                        user,
+                        host,
+                        db,
+                        Some(t.name.as_ref()),
+                        Privilege::DROP,
+                        "DROP",
+                    )?;
+                }
+                Ok(())
+            }
+            Statement::TruncateTable { table } => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(table.name.as_ref()),
+                Privilege::DROP,
+                "DROP",
             ),
             Statement::AlterTable(a) => store.check_privilege(
                 user,
@@ -961,6 +1219,22 @@ impl Session {
                 Some(t.name.as_ref()),
                 Privilege::SELECT,
                 "SHOW CREATE TABLE",
+            ),
+            Statement::DescribeTable { table, .. } => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(table.name.as_ref()),
+                Privilege::SELECT,
+                "DESCRIBE",
+            ),
+            Statement::ShowIndexes { table } => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(table.name.as_ref()),
+                Privilege::SELECT,
+                "SHOW INDEXES",
             ),
             Statement::CreateUser { .. } => store.check_privilege(
                 user,
@@ -1007,6 +1281,7 @@ impl Session {
             Statement::Set(_)
             | Statement::ShowWarnings
             | Statement::ShowTables
+            | Statement::ShowDatabases
             | Statement::Use(_)
             | Statement::Begin
             | Statement::Commit
@@ -1035,9 +1310,10 @@ impl Session {
     ) -> Result<Vec<ColumnMeta>, SqlError> {
         let dummy_params = vec![Value::Null; num_params];
         match stmt {
-            Statement::Select(s) => self.validate_select_stmt_prepare(s, num_params),
-            Statement::Explain(s) => {
-                let _ = self.validate_select_stmt_prepare(s, num_params)?;
+            Statement::Select(s) => self.validate_query_prepare(QueryRef::Select(s), num_params),
+            Statement::Union(u) => self.validate_query_prepare(QueryRef::Union(u), num_params),
+            Statement::Explain(body) => {
+                let _ = self.validate_query_prepare(QueryRef::Explain(body), num_params)?;
                 Ok(vec![
                     ColumnMeta::new("id", "", ColumnType::BigInt, true, false),
                     ColumnMeta::new("select_type", "", ColumnType::Varchar(32), true, false),
@@ -1109,46 +1385,57 @@ impl Session {
             Statement::Update(upd) => {
                 let schema =
                     self.lookup_table_schema(upd.table.name.as_ref(), Some(upd.table.span))?;
-                let ctx = self.make_eval_ctx();
-                for assign in &upd.assignments {
-                    if schema.find_column(assign.column.name.as_ref()).is_none() {
-                        return Err(SqlError::unknown_column(
-                            assign.column.name.as_ref(),
+                {
+                    let ctx = self.make_eval_ctx();
+                    for assign in &upd.assignments {
+                        if schema.find_column(assign.column.name.as_ref()).is_none() {
+                            return Err(SqlError::unknown_column(
+                                assign.column.name.as_ref(),
+                                "field list",
+                                Some(assign.column.span),
+                            ));
+                        }
+                        validate_single_table_expr(
+                            &assign.value,
+                            Some(&schema),
+                            ctx,
+                            &dummy_params,
                             "field list",
-                            Some(assign.column.span),
-                        ));
+                        )?;
                     }
-                    validate_single_table_expr(
-                        &assign.value,
-                        Some(&schema),
-                        ctx,
-                        &dummy_params,
-                        "field list",
-                    )?;
                 }
                 if let Some(ref w) = upd.where_clause {
-                    validate_single_table_expr(
-                        w,
-                        Some(&schema),
-                        ctx,
-                        &dummy_params,
-                        "where clause",
-                    )?;
+                    if expr_has_subquery(w) {
+                        self.validate_dml_where_with_subquery(w, &schema, &dummy_params)?;
+                    } else {
+                        let ctx = self.make_eval_ctx();
+                        validate_single_table_expr(
+                            w,
+                            Some(&schema),
+                            ctx,
+                            &dummy_params,
+                            "where clause",
+                        )?;
+                    }
                 }
                 Ok(Vec::new())
             }
             Statement::Delete(del) => {
                 let schema =
                     self.lookup_table_schema(del.table.name.as_ref(), Some(del.table.span))?;
-                let ctx = self.make_eval_ctx();
                 if let Some(ref w) = del.where_clause {
-                    validate_single_table_expr(
-                        w,
-                        Some(&schema),
-                        ctx,
-                        &dummy_params,
-                        "where clause",
-                    )?;
+                    if expr_has_subquery(w) {
+                        self.validate_dml_where_with_subquery(w, &schema, &dummy_params)?;
+                    } else {
+                        let ctx = self.make_eval_ctx();
+                        validate_single_table_expr(
+                            w,
+                            Some(&schema),
+                            ctx,
+                            &dummy_params,
+                            "where clause",
+                        )?;
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -1164,6 +1451,21 @@ impl Session {
                     ColumnMeta::new("Create Table", "", ColumnType::Varchar(1024), true, false),
                 ])
             }
+            Statement::DescribeTable { table, full, .. } => {
+                let _ = self.lookup_table_schema(table.name.as_ref(), Some(table.span))?;
+                Ok(describe_table_columns(*full))
+            }
+            Statement::ShowIndexes { table } => {
+                let _ = self.lookup_table_schema(table.name.as_ref(), Some(table.span))?;
+                Ok(show_indexes_columns())
+            }
+            Statement::ShowDatabases => Ok(vec![ColumnMeta::new(
+                "Database",
+                "",
+                ColumnType::Varchar(64),
+                true,
+                false,
+            )]),
             Statement::ShowTables => {
                 let db = self.config.database.as_deref().unwrap_or("default");
                 Ok(vec![ColumnMeta::new(
@@ -1195,11 +1497,20 @@ impl Session {
         }
     }
 
-    fn validate_select_stmt_prepare(
+    fn validate_query_prepare(
         &mut self,
-        stmt: &SelectStmt<'_>,
+        query: QueryRef<'_, '_>,
         num_params: usize,
     ) -> Result<Vec<ColumnMeta>, SqlError> {
+        let mut table_refs = Vec::new();
+        query.collect_table_refs(&mut table_refs);
+        let has_tables = !table_refs.is_empty();
+        let needs_info_schema = query.references_info_schema();
+        let union_body = match query {
+            QueryRef::Union(u) => Some(QueryBody::Union(Box::new(u.clone()))),
+            _ => None,
+        };
+
         let deadline = self.compute_deadline();
         let ctx = EvalCtx {
             config: &self.config,
@@ -1209,69 +1520,188 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
         };
-        if stmt.from.is_none() {
+        let db_name = self.config.database.as_deref().unwrap_or("default");
+        let user_filter = UserTableFilter {
+            account_store: self.account_store.as_ref(),
+            user: self.config.current_user.as_deref(),
+            host: self.config.current_host.as_str(),
+        };
+        let run_validate = |qs: &QueryStore<'_>| -> Result<Vec<ColumnMeta>, SqlError> {
+            match query {
+                QueryRef::Select(s) => validate_select_and_columns(qs, s, ctx, num_params),
+                QueryRef::Union(_) => validate_query_body_and_columns(
+                    qs,
+                    union_body.as_ref().expect("union body"),
+                    ctx,
+                    num_params,
+                ),
+                QueryRef::Explain(body) => {
+                    validate_query_body_and_columns(qs, body, ctx, num_params)
+                }
+            }
+        };
+
+        if !has_tables {
             let empty = BTreeMap::new();
             let qs = QueryStore::InMemory {
                 tables: &empty,
                 snapshot: None,
+                virtual_tables: None,
             };
-            return validate_select_and_columns(&qs, stmt, ctx, num_params);
+            return run_validate(&qs);
         }
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let _schema_guard = sc.schema_lock().read();
-                let mut cat = sc.lock();
-                if let Some(store) = cat.persistent_store_mut() {
-                    let qs = QueryStore::Persistent {
-                        store,
-                        overlay: None,
-                        snapshot: None,
-                    };
-                    validate_select_and_columns(&qs, stmt, ctx, num_params)
+                let _schema_guard = if let Some(ActiveTx {
+                    state: ActiveTxState::Concurrent(tx),
+                }) = self.active_tx.as_mut()
+                {
+                    tx.ensure_schema_read(&sc);
+                    None
                 } else {
-                    let tables = cat.in_memory_tables().expect("in-memory catalog");
-                    let qs = QueryStore::InMemory {
-                        tables,
-                        snapshot: None,
-                    };
-                    validate_select_and_columns(&qs, stmt, ctx, num_params)
-                }
+                    Some(sc.schema_lock().read())
+                };
+                let mut cat = sc.lock();
+                with_catalog_query_store(
+                    &mut cat,
+                    None,
+                    needs_info_schema,
+                    db_name,
+                    Some(user_filter),
+                    |qs| run_validate(qs),
+                )
             }
             CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
                 Some(ActiveTxState::InMemory { tables, .. }) => {
+                    let vtables = if needs_info_schema {
+                        let mut infos = collect_in_memory_table_infos(tables);
+                        user_filter.filter_infos(db_name, &mut infos);
+                        Some(build_information_schema_tables(db_name, &infos))
+                    } else {
+                        None
+                    };
                     let qs = QueryStore::InMemory {
                         tables,
                         snapshot: None,
+                        virtual_tables: vtables.as_ref(),
                     };
-                    validate_select_and_columns(&qs, stmt, ctx, num_params)
+                    run_validate(&qs)
                 }
                 Some(ActiveTxState::Persistent { overlay }) => {
                     let store = cat.persistent_store_mut().expect("persistent catalog");
+                    let vtables = if needs_info_schema {
+                        let mut infos = collect_persistent_table_infos(store, Some(overlay))?;
+                        user_filter.filter_infos(db_name, &mut infos);
+                        Some(build_information_schema_tables(db_name, &infos))
+                    } else {
+                        None
+                    };
                     let qs = QueryStore::Persistent {
                         store,
                         overlay: Some(overlay),
                         snapshot: None,
+                        virtual_tables: vtables.as_ref(),
                     };
-                    validate_select_and_columns(&qs, stmt, ctx, num_params)
+                    run_validate(&qs)
                 }
-                _ => {
-                    if let Some(store) = cat.persistent_store_mut() {
-                        let qs = QueryStore::Persistent {
-                            store,
-                            overlay: None,
-                            snapshot: None,
-                        };
-                        validate_select_and_columns(&qs, stmt, ctx, num_params)
+                _ => with_catalog_query_store(
+                    cat,
+                    None,
+                    needs_info_schema,
+                    db_name,
+                    Some(user_filter),
+                    |qs| run_validate(qs),
+                ),
+            },
+        }
+    }
+
+    fn validate_dml_where_with_subquery(
+        &mut self,
+        w: &Expr<'_>,
+        schema: &TableSchema,
+        params: &[Value],
+    ) -> Result<(), SqlError> {
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+            last_insert_id: self.last_insert_id,
+            now_utc_us: current_utc_datetime_us(),
+        };
+        let db_name = self.config.database.as_deref().unwrap_or("default");
+        let needs_is = expr_references_info_schema(w);
+        let user_filter = UserTableFilter {
+            account_store: self.account_store.as_ref(),
+            user: self.config.current_user.as_deref(),
+            host: self.config.current_host.as_str(),
+        };
+        match &mut self.catalog {
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let _schema_guard = if let Some(ActiveTx {
+                    state: ActiveTxState::Concurrent(tx),
+                }) = self.active_tx.as_mut()
+                {
+                    tx.ensure_schema_read(&sc);
+                    None
+                } else {
+                    Some(sc.schema_lock().read())
+                };
+                let mut cat = sc.lock();
+                with_catalog_query_store(
+                    &mut cat,
+                    None,
+                    needs_is,
+                    db_name,
+                    Some(user_filter),
+                    |qs| validate_single_table_where_with_store(w, schema, qs, ctx, params),
+                )
+            }
+            CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
+                Some(ActiveTxState::InMemory { tables, .. }) => {
+                    let vtables = if needs_is {
+                        let mut infos = collect_in_memory_table_infos(tables);
+                        user_filter.filter_infos(db_name, &mut infos);
+                        Some(build_information_schema_tables(db_name, &infos))
                     } else {
-                        let tables = cat.in_memory_tables().expect("in-memory catalog");
-                        let qs = QueryStore::InMemory {
-                            tables,
-                            snapshot: None,
-                        };
-                        validate_select_and_columns(&qs, stmt, ctx, num_params)
-                    }
+                        None
+                    };
+                    let qs = QueryStore::InMemory {
+                        tables,
+                        snapshot: None,
+                        virtual_tables: vtables.as_ref(),
+                    };
+                    validate_single_table_where_with_store(w, schema, &qs, ctx, params)
                 }
+                Some(ActiveTxState::Persistent { overlay }) => {
+                    let store = cat.persistent_store_mut().expect("persistent catalog");
+                    let vtables = if needs_is {
+                        let mut infos = collect_persistent_table_infos(store, Some(overlay))?;
+                        user_filter.filter_infos(db_name, &mut infos);
+                        Some(build_information_schema_tables(db_name, &infos))
+                    } else {
+                        None
+                    };
+                    let qs = QueryStore::Persistent {
+                        store,
+                        overlay: Some(overlay),
+                        snapshot: None,
+                        virtual_tables: vtables.as_ref(),
+                    };
+                    validate_single_table_where_with_store(w, schema, &qs, ctx, params)
+                }
+                _ => with_catalog_query_store(
+                    cat,
+                    None,
+                    needs_is,
+                    db_name,
+                    Some(user_filter),
+                    |qs| validate_single_table_where_with_store(w, schema, qs, ctx, params),
+                ),
             },
         }
     }
@@ -1286,6 +1716,7 @@ impl Session {
         if matches!(stmt, Statement::ShowWarnings) {
             return Ok(self.exec_show_warnings());
         }
+        self.last_warnings.clear();
 
         // Stage 7: check cancellation & privileges BEFORE executing DML/DDL/queries.
         if let Err(err) = self
@@ -1298,9 +1729,14 @@ impl Session {
         }
 
         let result = match stmt {
-            Statement::Select(s) => self.exec_query_stmt(s, params, false),
-            Statement::Explain(s) => self.exec_query_stmt(s, params, true),
+            Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),
+            Statement::Union(u) => self.exec_query_stmt(QueryRef::Union(u), params),
+            Statement::Explain(body) => self.exec_query_stmt(QueryRef::Explain(body), params),
             Statement::CreateTable(c) => self.exec_create_table_stmt(c),
+            Statement::DropTable { if_exists, tables } => {
+                self.exec_drop_table_stmt(*if_exists, tables)
+            }
+            Statement::TruncateTable { table } => self.exec_truncate_table_stmt(table),
             Statement::AlterTable(a) => self.exec_alter_table_stmt(a),
             Statement::CreateIndex(ci) => self.exec_create_index_stmt(ci),
             Statement::DropIndex(di) => self.exec_drop_index_stmt(di),
@@ -1323,6 +1759,11 @@ impl Session {
             Statement::Set(s) => self.exec_set(s),
             Statement::ShowWarnings => unreachable!(),
             Statement::ShowCreateTable(ident) => self.exec_show_create_table(ident),
+            Statement::DescribeTable { table, full, like } => {
+                self.exec_describe_table(table, *full, like.as_deref())
+            }
+            Statement::ShowIndexes { table } => self.exec_show_indexes(table),
+            Statement::ShowDatabases => Ok(self.exec_show_databases()),
             Statement::Use(ident) => {
                 return self.use_database(ident.name.as_ref(), Some(ident.span));
             }
@@ -1386,12 +1827,9 @@ impl Session {
             Statement::KillQuery { connection_id, .. } => self.exec_kill_query(*connection_id),
         };
 
-        match &result {
-            Ok(_) => self.last_warnings.clear(),
-            Err(err) => {
-                self.last_info = None;
-                self.record_error_warning(err);
-            }
+        if let Err(err) = &result {
+            self.last_info = None;
+            self.record_error_warning(err);
         }
         result
     }
@@ -1880,12 +2318,215 @@ impl Session {
         })
     }
 
+    fn lookup_table_schema_and_count(
+        &mut self,
+        name: &str,
+        span: Option<Span>,
+    ) -> Result<(TableSchema, u64), SqlError> {
+        match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::InMemory { tables, .. }) => tables
+                .get(name)
+                .map(|t| (t.schema.clone(), t.row_count() as u64))
+                .ok_or_else(|| SqlError::unknown_table(name, span)),
+            Some(ActiveTxState::Persistent { overlay }) => {
+                let schema = overlay
+                    .staged_entries
+                    .get(name)
+                    .map(|e| e.schema.clone())
+                    .ok_or_else(|| SqlError::unknown_table(name, span))?;
+                let CatalogBackend::Owned(cat) = &mut self.catalog else {
+                    unreachable!("ActiveTxState::Persistent requires Owned catalog");
+                };
+                let store = cat.persistent_store_mut().expect("persistent catalog");
+                let count = store
+                    .table_entry_count_in_tx(Some(overlay), &schema.name)
+                    .map_err(SqlError::from)?;
+                Ok((schema, count))
+            }
+            _ => match &mut self.catalog {
+                CatalogBackend::Owned(cat) => {
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let schema = store
+                            .get_entry(name)
+                            .map(|e| e.schema.clone())
+                            .ok_or_else(|| SqlError::unknown_table(name, span))?;
+                        let count = store
+                            .table_entry_count_in_tx(None, &schema.name)
+                            .map_err(SqlError::from)?;
+                        Ok((schema, count))
+                    } else {
+                        cat.in_memory_tables()
+                            .expect("in-memory catalog")
+                            .get(name)
+                            .map(|t| (t.schema.clone(), t.row_count() as u64))
+                            .ok_or_else(|| SqlError::unknown_table(name, span))
+                    }
+                }
+                CatalogBackend::Shared(sc) => {
+                    let mut cat = sc.lock();
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let schema = store
+                            .get_entry(name)
+                            .map(|e| e.schema.clone())
+                            .ok_or_else(|| SqlError::unknown_table(name, span))?;
+                        let count = store
+                            .table_entry_count_in_tx(None, &schema.name)
+                            .map_err(SqlError::from)?;
+                        Ok((schema, count))
+                    } else {
+                        cat.in_memory_tables()
+                            .expect("in-memory catalog")
+                            .get(name)
+                            .map(|t| (t.schema.clone(), t.row_count() as u64))
+                            .ok_or_else(|| SqlError::unknown_table(name, span))
+                    }
+                }
+            },
+        }
+    }
+
+    fn exec_describe_table(
+        &self,
+        table: &Ident<'_>,
+        full: bool,
+        like: Option<&str>,
+    ) -> Result<QueryOutput, SqlError> {
+        let schema = self.lookup_table_schema(table.name.as_ref(), Some(table.span))?;
+        let mut rows = Vec::with_capacity(schema.columns.len());
+        for (col_idx, col) in schema.columns.iter().enumerate() {
+            if let Some(pat) = like
+                && !sql_like_match(&col.name, pat, '\\')
+            {
+                continue;
+            }
+            let field = Value::Text(col.name.clone());
+            let col_type = Value::Text(format_mysql_column_type(col.col_type));
+            let null_flag = Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned());
+            let key_flag = Value::Text(compute_column_key_flag(&schema, col_idx).to_owned());
+            let default_val = format_column_default(&schema, col_idx);
+            let extra = Value::Text(format_column_extra(col).to_owned());
+            if full {
+                let collation = if matches!(col.col_type, ColumnType::Varchar(_) | ColumnType::Text)
+                {
+                    Value::Text("utf8mb4_bin".to_owned())
+                } else {
+                    Value::Null
+                };
+                rows.push(vec![
+                    field,
+                    col_type,
+                    collation,
+                    null_flag,
+                    key_flag,
+                    default_val,
+                    extra,
+                    Value::Text("select,insert,update,references".to_owned()),
+                    Value::Text(String::new()),
+                ]);
+            } else {
+                rows.push(vec![
+                    field,
+                    col_type,
+                    null_flag,
+                    key_flag,
+                    default_val,
+                    extra,
+                ]);
+            }
+        }
+        Ok(QueryOutput::Rows {
+            columns: describe_table_columns(full),
+            rows,
+        })
+    }
+
+    fn exec_show_indexes(&mut self, table: &Ident<'_>) -> Result<QueryOutput, SqlError> {
+        let (schema, row_count) =
+            self.lookup_table_schema_and_count(table.name.as_ref(), Some(table.span))?;
+        let mut rows = Vec::new();
+        let cardinality = Value::BigInt(row_count as i64);
+
+        let pk_cols = schema.pk_cols();
+        for (seq, &col_idx) in pk_cols.iter().enumerate() {
+            let col = &schema.columns[col_idx];
+            rows.push(vec![
+                Value::Text(schema.name.clone()),
+                Value::BigInt(0),
+                Value::Text("PRIMARY".to_owned()),
+                Value::BigInt((seq + 1) as i64),
+                Value::Text(col.name.clone()),
+                Value::Text("A".to_owned()),
+                cardinality.clone(),
+                Value::Null,
+                Value::Null,
+                Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
+                Value::Text("BTREE".to_owned()),
+                Value::Text(String::new()),
+                Value::Text(String::new()),
+                Value::Text("YES".to_owned()),
+                Value::Null,
+            ]);
+        }
+
+        for idx in &schema.indexes {
+            let non_unique = Value::BigInt(i64::from(!idx.unique));
+            for (seq, &col_idx) in idx.columns.iter().enumerate() {
+                let col = &schema.columns[col_idx];
+                rows.push(vec![
+                    Value::Text(schema.name.clone()),
+                    non_unique.clone(),
+                    Value::Text(idx.name.clone()),
+                    Value::BigInt((seq + 1) as i64),
+                    Value::Text(col.name.clone()),
+                    Value::Text("A".to_owned()),
+                    cardinality.clone(),
+                    Value::Null,
+                    Value::Null,
+                    Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
+                    Value::Text("BTREE".to_owned()),
+                    Value::Text(String::new()),
+                    Value::Text(String::new()),
+                    Value::Text("YES".to_owned()),
+                    Value::Null,
+                ]);
+            }
+        }
+
+        Ok(QueryOutput::Rows {
+            columns: show_indexes_columns(),
+            rows,
+        })
+    }
+
+    fn exec_show_databases(&self) -> QueryOutput {
+        let active_db = self.config.database.as_deref().unwrap_or("default");
+        let mut rows = vec![vec![Value::Text("information_schema".to_owned())]];
+        if !active_db.eq_ignore_ascii_case("information_schema") {
+            rows.push(vec![Value::Text(active_db.to_owned())]);
+        }
+        QueryOutput::Rows {
+            columns: vec![ColumnMeta::new(
+                "Database",
+                "",
+                ColumnType::Varchar(64),
+                true,
+                false,
+            )],
+            rows,
+        }
+    }
+
     fn exec_query_stmt(
         &mut self,
-        stmt: &SelectStmt<'_>,
+        query: QueryRef<'_, '_>,
         params: &[Value],
-        is_explain: bool,
     ) -> Result<QueryOutput, SqlError> {
+        let mut table_refs = Vec::new();
+        query.collect_table_refs(&mut table_refs);
+        let has_tables = !table_refs.is_empty();
+        let needs_info_schema = query.references_info_schema();
+        let is_explain = query.is_explain();
+
         // Stage 7: carry cancel_flag & deadline into EvalCtx.
         let deadline = self.compute_deadline();
         let ctx = EvalCtx {
@@ -1896,26 +2537,34 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
         };
+        let db_name = self.config.database.as_deref().unwrap_or("default");
+        let user_filter = UserTableFilter {
+            account_store: self.account_store.as_ref(),
+            user: self.config.current_user.as_deref(),
+            host: self.config.current_host.as_str(),
+        };
         let run = |qs: &mut QueryStore<'_>| -> Result<QueryOutput, SqlError> {
-            if is_explain {
-                execute_explain(qs, stmt, ctx, params)
-            } else {
-                execute_select(qs, stmt, ctx, params)
+            match query {
+                QueryRef::Select(s) => execute_select(qs, s, ctx, params),
+                QueryRef::Union(u) => execute_union(qs, u, ctx, params),
+                QueryRef::Explain(body) => execute_explain(qs, body, ctx, params),
             }
         };
+
+        if !has_tables {
+            // Table-less expression/sysvar query (`SELECT 1`, `SELECT @@version`): zero locks!
+            let empty = BTreeMap::new();
+            let mut qs = QueryStore::InMemory {
+                tables: &empty,
+                snapshot: None,
+                virtual_tables: None,
+            };
+            return run(&mut qs);
+        }
 
         // SharedCatalog path: non-locking consistent MVCC ReadView snapshot + TxWriteBuffer overlay!
         if let CatalogBackend::Shared(sc) = &self.catalog {
             let sc = sc.clone();
-            if stmt.from.is_none() {
-                // Table-less expression/sysvar query (`SELECT 1`, `SELECT @@version`): zero locks!
-                let empty = BTreeMap::new();
-                let mut qs = QueryStore::InMemory {
-                    tables: &empty,
-                    snapshot: None,
-                };
-                return run(&mut qs);
-            }
 
             // If autocommit=0 and no active tx yet, start an implicit transaction on first read
             // (MySQL 8.4 parity for consistent reads under autocommit=0).
@@ -1949,24 +2598,17 @@ impl Session {
                 };
 
                 let mut cat = sc.lock();
-                return if let Some(store) = cat.persistent_store_mut() {
-                    let mut qs = QueryStore::Persistent {
-                        store,
-                        overlay: None,
-                        snapshot: Some(snap_ctx),
-                    };
-                    run(&mut qs)
-                } else {
-                    let tables = cat.in_memory_tables().expect("in-memory catalog");
-                    let mut qs = QueryStore::InMemory {
-                        tables,
-                        snapshot: Some(snap_ctx),
-                    };
-                    run(&mut qs)
-                };
+                return with_catalog_query_store(
+                    &mut cat,
+                    Some(snap_ctx),
+                    needs_info_schema,
+                    db_name,
+                    Some(user_filter),
+                    run,
+                );
             }
 
-            // Autocommit SELECT / EXPLAIN on SharedCatalog: statement-scoped SchemaLock::read + ReadView!
+            // Autocommit SELECT / UNION / EXPLAIN on SharedCatalog: statement-scoped SchemaLock::read + ReadView!
             let _schema_guard = sc.schema_lock().read();
             let stmt_rv = sc.mvcc().register_snapshot();
             let snap_ctx = SnapshotReadCtx {
@@ -1975,29 +2617,30 @@ impl Session {
                 write_buf: None,
             };
             let mut cat = sc.lock();
-            return if let Some(store) = cat.persistent_store_mut() {
-                let mut qs = QueryStore::Persistent {
-                    store,
-                    overlay: None,
-                    snapshot: Some(snap_ctx),
-                };
-                run(&mut qs)
-            } else {
-                let tables = cat.in_memory_tables().expect("in-memory catalog");
-                let mut qs = QueryStore::InMemory {
-                    tables,
-                    snapshot: Some(snap_ctx),
-                };
-                run(&mut qs)
-            };
+            return with_catalog_query_store(
+                &mut cat,
+                Some(snap_ctx),
+                needs_info_schema,
+                db_name,
+                Some(user_filter),
+                run,
+            );
         }
 
         // Owned single-session catalog path (Stage 1-5 single-owner CLI / FaultDisk tests).
         match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::InMemory { tables, .. }) => {
+                let vtables = if needs_info_schema {
+                    let mut infos = collect_in_memory_table_infos(tables);
+                    user_filter.filter_infos(db_name, &mut infos);
+                    Some(build_information_schema_tables(db_name, &infos))
+                } else {
+                    None
+                };
                 let mut qs = QueryStore::InMemory {
                     tables,
                     snapshot: None,
+                    virtual_tables: vtables.as_ref(),
                 };
                 run(&mut qs)
             }
@@ -2006,10 +2649,18 @@ impl Session {
                     unreachable!();
                 };
                 let store = cat.persistent_store_mut().expect("persistent catalog");
+                let vtables = if needs_info_schema {
+                    let mut infos = collect_persistent_table_infos(store, Some(overlay))?;
+                    user_filter.filter_infos(db_name, &mut infos);
+                    Some(build_information_schema_tables(db_name, &infos))
+                } else {
+                    None
+                };
                 let mut qs = QueryStore::Persistent {
                     store,
                     overlay: Some(overlay),
                     snapshot: None,
+                    virtual_tables: vtables.as_ref(),
                 };
                 run(&mut qs)
             }
@@ -2017,21 +2668,14 @@ impl Session {
                 let CatalogBackend::Owned(cat) = &mut self.catalog else {
                     unreachable!();
                 };
-                if let Some(store) = cat.persistent_store_mut() {
-                    let mut qs = QueryStore::Persistent {
-                        store,
-                        overlay: None,
-                        snapshot: None,
-                    };
-                    run(&mut qs)
-                } else {
-                    let tables = cat.in_memory_tables().expect("in-memory catalog");
-                    let mut qs = QueryStore::InMemory {
-                        tables,
-                        snapshot: None,
-                    };
-                    run(&mut qs)
-                }
+                with_catalog_query_store(
+                    cat,
+                    None,
+                    needs_info_schema,
+                    db_name,
+                    Some(user_filter),
+                    run,
+                )
             }
         }
     }
@@ -2120,8 +2764,7 @@ impl Session {
                                 initial_auto_inc,
                             )
                             .map_err(SqlError::from)?;
-                        let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
-                        (tid, ticket)
+                        (tid, store.stage_commit(overlay).map_err(SqlError::from)?)
                     } else {
                         if cat.has_table(&base_schema.name) {
                             if stmt.if_not_exists {
@@ -2143,16 +2786,16 @@ impl Session {
                         (tid, None)
                     }
                 };
+                if initial_auto_inc > 1 {
+                    sc.observe_auto_inc(created_table_id, initial_auto_inc - 1);
+                }
+                sc.bump_schema_version();
                 let needs_cp = if let Some(ticket) = maybe_ticket {
                     sc.commit_staged_ticket_no_checkpoint(ticket)
                         .map_err(SqlError::from)?
                 } else {
                     false
                 };
-                if initial_auto_inc > 1 {
-                    sc.observe_auto_inc(created_table_id, initial_auto_inc - 1);
-                }
-                sc.bump_schema_version();
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -2164,6 +2807,245 @@ impl Session {
                 })
             }
         }
+    }
+
+    fn exec_drop_table_stmt(
+        &mut self,
+        if_exists: bool,
+        tables: &[Ident<'_>],
+    ) -> Result<QueryOutput, SqlError> {
+        // MySQL 8.4 parity: DDL implicitly commits any active transaction first.
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                if let Some(store) = cat.persistent_store_mut() {
+                    let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                    let all_schemas: Vec<TableSchema> = overlay
+                        .staged_entries
+                        .values()
+                        .map(|e| e.schema.clone())
+                        .collect();
+                    let to_drop = validate_drop_tables_safety(if_exists, tables, &all_schemas)?;
+                    if !to_drop.is_empty() {
+                        for name in &to_drop {
+                            let _ = store
+                                .drop_table_in_tx(&mut overlay, name)
+                                .map_err(SqlError::from)?;
+                        }
+                        store
+                            .commit_overlay_owned(overlay)
+                            .map_err(SqlError::from)?;
+                        // DDL has already committed durably; never turn a retryable post-commit
+                        // cleanup error into a failed DROP TABLE response.
+                        if let Err(err) = store.reclaim_all_pending_drops() {
+                            let sql_err = SqlError::from(err);
+                            self.last_warnings.push(WarningEntry {
+                                level: "Warning",
+                                code: sql_err.errno,
+                                message: format!(
+                                    "Deferred page reclamation paused after committed DROP TABLE: {}",
+                                    sql_err.message
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    let mem_tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+                    let all_schemas: Vec<TableSchema> =
+                        mem_tables.values().map(|t| t.schema.clone()).collect();
+                    let to_drop = validate_drop_tables_safety(if_exists, tables, &all_schemas)?;
+                    for name in &to_drop {
+                        mem_tables.remove(name);
+                    }
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let schema_write = sc.schema_lock().write();
+                let (dropped_tids, maybe_ticket) = {
+                    let _cp_read = sc.checkpoint_gate().read();
+                    let mut cat = sc.lock();
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        let all_schemas: Vec<TableSchema> = overlay
+                            .staged_entries
+                            .values()
+                            .map(|e| e.schema.clone())
+                            .collect();
+                        let to_drop = validate_drop_tables_safety(if_exists, tables, &all_schemas)?;
+                        if to_drop.is_empty() {
+                            (Vec::new(), None)
+                        } else {
+                            let mut tids = Vec::with_capacity(to_drop.len());
+                            for name in &to_drop {
+                                let tid = store
+                                    .drop_table_in_tx(&mut overlay, name)
+                                    .map_err(SqlError::from)?;
+                                tids.push(tid);
+                            }
+                            let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
+                            (tids, ticket)
+                        }
+                    } else {
+                        let mem_tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+                        let all_schemas: Vec<TableSchema> =
+                            mem_tables.values().map(|t| t.schema.clone()).collect();
+                        let to_drop = validate_drop_tables_safety(if_exists, tables, &all_schemas)?;
+                        let mut tids = Vec::with_capacity(to_drop.len());
+                        for name in &to_drop {
+                            if let Some(tbl) = mem_tables.remove(name) {
+                                tids.push(tbl.table_id);
+                            }
+                        }
+                        (tids, None)
+                    }
+                };
+                let needs_cp = if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket_no_checkpoint(ticket)
+                        .map_err(SqlError::from)?
+                } else {
+                    false
+                };
+                if !dropped_tids.is_empty() {
+                    for tid in dropped_tids {
+                        sc.remove_auto_inc(tid);
+                        sc.mvcc().remove_table_metadata(tid);
+                    }
+                    sc.bump_schema_version();
+                }
+                drop(schema_write);
+                if needs_cp {
+                    sc.try_checkpoint().map_err(SqlError::from)?;
+                }
+                if let Err(err) = drain_shared_pending_drops(&sc) {
+                    self.last_warnings.push(WarningEntry {
+                        level: "Warning",
+                        code: err.errno,
+                        message: format!(
+                            "Deferred page reclamation paused after committed DROP TABLE: {}",
+                            err.message
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_truncate_table_stmt(&mut self, table: &Ident<'_>) -> Result<QueryOutput, SqlError> {
+        // MySQL 8.4 parity: DDL implicitly commits any active transaction first.
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                if let Some(store) = cat.persistent_store_mut() {
+                    let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                    let all_schemas: Vec<TableSchema> = overlay
+                        .staged_entries
+                        .values()
+                        .map(|e| e.schema.clone())
+                        .collect();
+                    let target_name = validate_truncate_table_safety(table, &all_schemas)?;
+                    let _ = store
+                        .truncate_table_in_tx(&mut overlay, &target_name)
+                        .map_err(SqlError::from)?;
+                    store
+                        .commit_overlay_owned(overlay)
+                        .map_err(SqlError::from)?;
+                    // DDL has already committed durably; keep retryable cleanup failures distinct
+                    // from the committed TRUNCATE TABLE result.
+                    if let Err(err) = store.reclaim_all_pending_drops() {
+                        let sql_err = SqlError::from(err);
+                        self.last_warnings.push(WarningEntry {
+                            level: "Warning",
+                            code: sql_err.errno,
+                            message: format!(
+                                "Deferred page reclamation paused after committed TRUNCATE TABLE: {}",
+                                sql_err.message
+                            ),
+                        });
+                    }
+                } else {
+                    let mem_tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+                    let all_schemas: Vec<TableSchema> =
+                        mem_tables.values().map(|t| t.schema.clone()).collect();
+                    let target_name = validate_truncate_table_safety(table, &all_schemas)?;
+                    mem_tables
+                        .get_mut(&target_name)
+                        .expect("validated table")
+                        .truncate();
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let schema_write = sc.schema_lock().write();
+                let (table_id, maybe_ticket) = {
+                    let _cp_read = sc.checkpoint_gate().read();
+                    let mut cat = sc.lock();
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        let all_schemas: Vec<TableSchema> = overlay
+                            .staged_entries
+                            .values()
+                            .map(|e| e.schema.clone())
+                            .collect();
+                        let target_name = validate_truncate_table_safety(table, &all_schemas)?;
+                        let tid = store
+                            .truncate_table_in_tx(&mut overlay, &target_name)
+                            .map_err(SqlError::from)?;
+                        let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
+                        (tid, ticket)
+                    } else {
+                        let mem_tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+                        let all_schemas: Vec<TableSchema> =
+                            mem_tables.values().map(|t| t.schema.clone()).collect();
+                        let target_name = validate_truncate_table_safety(table, &all_schemas)?;
+                        let tbl = mem_tables.get_mut(&target_name).expect("validated table");
+                        let tid = tbl.table_id;
+                        tbl.truncate();
+                        (tid, None)
+                    }
+                };
+                let needs_cp = if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket_no_checkpoint(ticket)
+                        .map_err(SqlError::from)?
+                } else {
+                    false
+                };
+                sc.reset_auto_inc(table_id);
+                sc.bump_schema_version();
+                drop(schema_write);
+                if needs_cp {
+                    sc.try_checkpoint().map_err(SqlError::from)?;
+                }
+                if let Err(err) = drain_shared_pending_drops(&sc) {
+                    self.last_warnings.push(WarningEntry {
+                        level: "Warning",
+                        code: err.errno,
+                        message: format!(
+                            "Deferred page reclamation paused after committed TRUNCATE TABLE: {}",
+                            err.message
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
     }
 
     fn exec_alter_table_stmt(
@@ -2438,6 +3320,14 @@ impl Session {
         stmt: &UpdateStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let acct = self.account_store.clone();
+        let cur_user = self.config.current_user.clone();
+        let cur_host = self.config.current_host.clone();
+        let make_filter = || UserTableFilter {
+            account_store: acct.as_ref(),
+            user: cur_user.as_deref(),
+            host: cur_host.as_str(),
+        };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             if self.active_tx.is_none()
                 && self.autocommit
@@ -2445,21 +3335,27 @@ impl Session {
             {
                 return Ok(out);
             }
+            let uf = make_filter();
             return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
-                exec_update_concurrent(tx, sc, schema_cache, ctx, stmt, params)
+                exec_update_concurrent(tx, sc, schema_cache, ctx, stmt, params, Some(uf))
             });
         }
 
+        let uf = make_filter();
         if self.active_tx.is_none() && self.autocommit {
             return self.exec_autocommit_dml_owned(
-                |tables, ctx| exec_update_in_memory(tables, ctx, stmt, params),
-                |store, overlay, ctx| exec_update_persistent(store, overlay, ctx, stmt, params),
+                |tables, ctx| exec_update_in_memory(tables, ctx, stmt, params, Some(uf)),
+                |store, overlay, ctx| {
+                    exec_update_persistent(store, overlay, ctx, stmt, params, Some(uf))
+                },
             );
         }
 
         self.exec_tx_dml_owned(
-            |tables, ctx| exec_update_in_memory(tables, ctx, stmt, params),
-            |store, overlay, ctx| exec_update_persistent(store, overlay, ctx, stmt, params),
+            |tables, ctx| exec_update_in_memory(tables, ctx, stmt, params, Some(uf)),
+            |store, overlay, ctx| {
+                exec_update_persistent(store, overlay, ctx, stmt, params, Some(uf))
+            },
         )
     }
 
@@ -2468,22 +3364,34 @@ impl Session {
         stmt: &DeleteStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let acct = self.account_store.clone();
+        let cur_user = self.config.current_user.clone();
+        let cur_host = self.config.current_host.clone();
+        let uf = UserTableFilter {
+            account_store: acct.as_ref(),
+            user: cur_user.as_deref(),
+            host: cur_host.as_str(),
+        };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
-                exec_delete_concurrent(tx, sc, schema_cache, ctx, stmt, params)
+                exec_delete_concurrent(tx, sc, schema_cache, ctx, stmt, params, Some(uf))
             });
         }
 
         if self.active_tx.is_none() && self.autocommit {
             return self.exec_autocommit_dml_owned(
-                |tables, ctx| exec_delete_in_memory(tables, ctx, stmt, params),
-                |store, overlay, ctx| exec_delete_persistent(store, overlay, ctx, stmt, params),
+                |tables, ctx| exec_delete_in_memory(tables, ctx, stmt, params, Some(uf)),
+                |store, overlay, ctx| {
+                    exec_delete_persistent(store, overlay, ctx, stmt, params, Some(uf))
+                },
             );
         }
 
         self.exec_tx_dml_owned(
-            |tables, ctx| exec_delete_in_memory(tables, ctx, stmt, params),
-            |store, overlay, ctx| exec_delete_persistent(store, overlay, ctx, stmt, params),
+            |tables, ctx| exec_delete_in_memory(tables, ctx, stmt, params, Some(uf)),
+            |store, overlay, ctx| {
+                exec_delete_persistent(store, overlay, ctx, stmt, params, Some(uf))
+            },
         )
     }
 
@@ -2569,6 +3477,9 @@ impl Session {
         let Some(ref w) = stmt.where_clause else {
             return Ok(None);
         };
+        if expr_has_subquery(w) {
+            return Ok(None);
+        }
         validate_single_table_expr(w, Some(&meta.schema), ctx, params, "where clause")?;
         let Some(opt_pk) = try_extract_dml_point_pk(w, &meta.schema, ctx, params)? else {
             return Ok(None);
@@ -2898,6 +3809,842 @@ impl Session {
 }
 
 // ============================================================================
+// Virtual INFORMATION_SCHEMA Synthesizer & ORM Introspection Metadata Helpers
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct UserTableFilter<'a> {
+    account_store: Option<&'a AccountStore>,
+    user: Option<&'a str>,
+    host: &'a str,
+}
+
+impl UserTableFilter<'_> {
+    fn filter_infos(self, db_name: &str, infos: &mut Vec<(TableSchema, u64, u64)>) {
+        if let (Some(store), Some(user)) = (self.account_store, self.user) {
+            infos.retain(|(schema, _, _)| {
+                store.has_any_table_privilege(user, self.host, db_name, &schema.name)
+            });
+        }
+    }
+}
+
+fn collect_in_memory_table_infos(tables: &BTreeMap<String, Table>) -> Vec<(TableSchema, u64, u64)> {
+    tables
+        .values()
+        .map(|t| (t.schema.clone(), t.row_count() as u64, t.next_auto_inc))
+        .collect()
+}
+
+fn collect_persistent_table_infos(
+    store: &mut PersistentStore,
+    overlay: Option<&TxOverlay>,
+) -> Result<Vec<(TableSchema, u64, u64)>, SqlError> {
+    let entries: Vec<(TableSchema, u64)> = match overlay {
+        Some(ov) => ov
+            .staged_entries
+            .values()
+            .map(|e| (e.schema.clone(), e.next_auto_inc))
+            .collect(),
+        None => store
+            .table_names()
+            .filter_map(|n| store.get_entry(n))
+            .map(|e| (e.schema.clone(), e.next_auto_inc))
+            .collect(),
+    };
+    let mut infos = Vec::with_capacity(entries.len());
+    for (schema, next_auto_inc) in entries {
+        let row_count = store
+            .table_entry_count_in_tx(overlay, &schema.name)
+            .map_err(SqlError::from)?;
+        infos.push((schema, row_count, next_auto_inc));
+    }
+    Ok(infos)
+}
+
+fn with_catalog_query_store<R>(
+    cat: &mut Catalog,
+    snapshot: Option<SnapshotReadCtx<'_>>,
+    needs_info_schema: bool,
+    db_name: &str,
+    user_filter: Option<UserTableFilter<'_>>,
+    f: impl FnOnce(&mut QueryStore<'_>) -> Result<R, SqlError>,
+) -> Result<R, SqlError> {
+    if let Some(store) = cat.persistent_store_mut() {
+        let vtables = if needs_info_schema {
+            let mut infos = collect_persistent_table_infos(store, None)?;
+            if let Some(filter) = user_filter {
+                filter.filter_infos(db_name, &mut infos);
+            }
+            Some(build_information_schema_tables(db_name, &infos))
+        } else {
+            None
+        };
+        let mut qs = QueryStore::Persistent {
+            store,
+            overlay: None,
+            snapshot,
+            virtual_tables: vtables.as_ref(),
+        };
+        f(&mut qs)
+    } else {
+        let tables = cat.in_memory_tables().expect("in-memory catalog");
+        let vtables = if needs_info_schema {
+            let mut infos = collect_in_memory_table_infos(tables);
+            if let Some(filter) = user_filter {
+                filter.filter_infos(db_name, &mut infos);
+            }
+            Some(build_information_schema_tables(db_name, &infos))
+        } else {
+            None
+        };
+        let mut qs = QueryStore::InMemory {
+            tables,
+            snapshot,
+            virtual_tables: vtables.as_ref(),
+        };
+        f(&mut qs)
+    }
+}
+
+fn format_mysql_column_type(col_type: ColumnType) -> String {
+    match col_type {
+        ColumnType::TinyInt => "tinyint".to_owned(),
+        ColumnType::Int => "int".to_owned(),
+        ColumnType::BigInt => "bigint".to_owned(),
+        ColumnType::Double => "double".to_owned(),
+        ColumnType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
+        ColumnType::Date => "date".to_owned(),
+        ColumnType::DateTime => "datetime".to_owned(),
+        ColumnType::Timestamp => "timestamp".to_owned(),
+        ColumnType::Varchar(n) => format!("varchar({n})"),
+        ColumnType::Text => "text".to_owned(),
+    }
+}
+
+const fn format_mysql_data_type(col_type: ColumnType) -> &'static str {
+    match col_type {
+        ColumnType::TinyInt => "tinyint",
+        ColumnType::Int => "int",
+        ColumnType::BigInt => "bigint",
+        ColumnType::Double => "double",
+        ColumnType::Decimal { .. } => "decimal",
+        ColumnType::Date => "date",
+        ColumnType::DateTime => "datetime",
+        ColumnType::Timestamp => "timestamp",
+        ColumnType::Varchar(_) => "varchar",
+        ColumnType::Text => "text",
+    }
+}
+
+fn compute_column_key_flag(schema: &TableSchema, col_idx: usize) -> &'static str {
+    if schema.columns[col_idx].primary_key || schema.pk_cols().contains(&col_idx) {
+        "PRI"
+    } else if schema
+        .indexes
+        .iter()
+        .any(|idx| idx.unique && idx.columns.as_slice() == [col_idx])
+    {
+        "UNI"
+    } else if schema
+        .indexes
+        .iter()
+        .any(|idx| idx.columns.first() == Some(&col_idx))
+    {
+        "MUL"
+    } else {
+        ""
+    }
+}
+
+fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
+    if schema.columns[col_idx].default_current_timestamp {
+        Value::Text("CURRENT_TIMESTAMP".to_owned())
+    } else {
+        match schema.column_default(col_idx) {
+            None | Some(Value::Null) => Value::Null,
+            Some(val) => Value::Text(val.to_string()),
+        }
+    }
+}
+
+const fn format_column_extra(col: &ColumnDef) -> &'static str {
+    if col.auto_increment {
+        "auto_increment"
+    } else if col.default_current_timestamp {
+        "DEFAULT_GENERATED"
+    } else {
+        ""
+    }
+}
+
+fn describe_table_columns(full: bool) -> Vec<ColumnMeta> {
+    if full {
+        vec![
+            ColumnMeta::new("Field", "", ColumnType::Varchar(64), true, false),
+            ColumnMeta::new("Type", "", ColumnType::Text, true, false),
+            ColumnMeta::new("Collation", "", ColumnType::Varchar(64), false, false),
+            ColumnMeta::new("Null", "", ColumnType::Varchar(3), true, false),
+            ColumnMeta::new("Key", "", ColumnType::Varchar(3), true, false),
+            ColumnMeta::new("Default", "", ColumnType::Text, false, false),
+            ColumnMeta::new("Extra", "", ColumnType::Varchar(64), true, false),
+            ColumnMeta::new("Privileges", "", ColumnType::Varchar(154), true, false),
+            ColumnMeta::new("Comment", "", ColumnType::Varchar(1024), true, false),
+        ]
+    } else {
+        vec![
+            ColumnMeta::new("Field", "", ColumnType::Varchar(64), true, false),
+            ColumnMeta::new("Type", "", ColumnType::Text, true, false),
+            ColumnMeta::new("Null", "", ColumnType::Varchar(3), true, false),
+            ColumnMeta::new("Key", "", ColumnType::Varchar(3), true, false),
+            ColumnMeta::new("Default", "", ColumnType::Text, false, false),
+            ColumnMeta::new("Extra", "", ColumnType::Varchar(64), true, false),
+        ]
+    }
+}
+
+fn show_indexes_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta::new("Table", "", ColumnType::Varchar(64), true, false),
+        ColumnMeta::new("Non_unique", "", ColumnType::BigInt, true, false),
+        ColumnMeta::new("Key_name", "", ColumnType::Varchar(64), true, false),
+        ColumnMeta::new("Seq_in_index", "", ColumnType::BigInt, true, false),
+        ColumnMeta::new("Column_name", "", ColumnType::Varchar(64), false, false),
+        ColumnMeta::new("Collation", "", ColumnType::Varchar(1), false, false),
+        ColumnMeta::new("Cardinality", "", ColumnType::BigInt, false, false),
+        ColumnMeta::new("Sub_part", "", ColumnType::BigInt, false, false),
+        ColumnMeta::new("Packed", "", ColumnType::Varchar(10), false, false),
+        ColumnMeta::new("Null", "", ColumnType::Varchar(3), true, false),
+        ColumnMeta::new("Index_type", "", ColumnType::Varchar(16), true, false),
+        ColumnMeta::new("Comment", "", ColumnType::Varchar(16), true, false),
+        ColumnMeta::new("Index_comment", "", ColumnType::Varchar(1024), true, false),
+        ColumnMeta::new("Visible", "", ColumnType::Varchar(3), true, false),
+        ColumnMeta::new("Expression", "", ColumnType::Text, false, false),
+    ]
+}
+
+fn make_virtual_table(
+    name: &str,
+    cols: &[(&str, ColumnType, bool)],
+    rows: Vec<Vec<Value>>,
+) -> Table {
+    let columns: Vec<ColumnDef> = cols
+        .iter()
+        .map(|&(cname, col_type, not_null)| ColumnDef {
+            name: cname.to_owned(),
+            col_type,
+            not_null,
+            primary_key: false,
+            auto_increment: false,
+            default_current_timestamp: false,
+        })
+        .collect();
+    let column_defaults = vec![None; columns.len()];
+    let schema = TableSchema {
+        name: name.to_owned(),
+        columns,
+        pk_index: None,
+        pk_columns: Vec::new(),
+        indexes: Vec::new(),
+        column_defaults,
+        foreign_keys: Vec::new(),
+    };
+    let mut tbl = Table::new(schema);
+    for row in rows {
+        debug_assert_eq!(row.len(), tbl.schema.columns.len());
+        tbl.insert_row(row).expect("virtual table row insert");
+    }
+    tbl
+}
+
+fn build_information_schema_tables(
+    db_name: &str,
+    table_infos: &[(TableSchema, u64, u64)],
+) -> BTreeMap<String, Table> {
+    let mut out = BTreeMap::new();
+
+    // 1. SCHEMATA
+    let mut schemata_rows = vec![vec![
+        Value::Text("def".to_owned()),
+        Value::Text("information_schema".to_owned()),
+        Value::Text("utf8mb4".to_owned()),
+        Value::Text("utf8mb4_bin".to_owned()),
+        Value::Null,
+        Value::Text("NO".to_owned()),
+    ]];
+    if !db_name.eq_ignore_ascii_case("information_schema") {
+        schemata_rows.push(vec![
+            Value::Text("def".to_owned()),
+            Value::Text(db_name.to_owned()),
+            Value::Text("utf8mb4".to_owned()),
+            Value::Text("utf8mb4_bin".to_owned()),
+            Value::Null,
+            Value::Text("NO".to_owned()),
+        ]);
+    }
+    out.insert(
+        "SCHEMATA".to_owned(),
+        make_virtual_table(
+            "SCHEMATA",
+            &[
+                ("CATALOG_NAME", ColumnType::Varchar(64), true),
+                ("SCHEMA_NAME", ColumnType::Varchar(64), true),
+                ("DEFAULT_CHARACTER_SET_NAME", ColumnType::Varchar(64), true),
+                ("DEFAULT_COLLATION_NAME", ColumnType::Varchar(64), true),
+                ("SQL_PATH", ColumnType::Varchar(64), false),
+                ("DEFAULT_ENCRYPTION", ColumnType::Varchar(3), true),
+            ],
+            schemata_rows,
+        ),
+    );
+
+    // 2. TABLES
+    let mut tables_rows = Vec::with_capacity(table_infos.len());
+    for (schema, row_count, next_auto_inc) in table_infos {
+        let auto_inc_val = if schema.auto_increment_index().is_some() {
+            Value::BigInt((*next_auto_inc).max(1) as i64)
+        } else {
+            Value::Null
+        };
+        tables_rows.push(vec![
+            Value::Text("def".to_owned()),
+            Value::Text(db_name.to_owned()),
+            Value::Text(schema.name.clone()),
+            Value::Text("BASE TABLE".to_owned()),
+            Value::Text("InnoDB".to_owned()),
+            Value::BigInt(10),
+            Value::Text("Dynamic".to_owned()),
+            Value::BigInt(*row_count as i64),
+            auto_inc_val,
+            Value::Text("utf8mb4_bin".to_owned()),
+            Value::Text(String::new()),
+        ]);
+    }
+    out.insert(
+        "TABLES".to_owned(),
+        make_virtual_table(
+            "TABLES",
+            &[
+                ("TABLE_CATALOG", ColumnType::Varchar(64), true),
+                ("TABLE_SCHEMA", ColumnType::Varchar(64), true),
+                ("TABLE_NAME", ColumnType::Varchar(64), true),
+                ("TABLE_TYPE", ColumnType::Varchar(64), true),
+                ("ENGINE", ColumnType::Varchar(64), false),
+                ("VERSION", ColumnType::BigInt, false),
+                ("ROW_FORMAT", ColumnType::Varchar(16), false),
+                ("TABLE_ROWS", ColumnType::BigInt, false),
+                ("AUTO_INCREMENT", ColumnType::BigInt, false),
+                ("TABLE_COLLATION", ColumnType::Varchar(64), false),
+                ("TABLE_COMMENT", ColumnType::Varchar(256), true),
+            ],
+            tables_rows,
+        ),
+    );
+
+    // 3. COLUMNS
+    let mut columns_rows = Vec::new();
+    for (schema, _, _) in table_infos {
+        for (col_idx, col) in schema.columns.iter().enumerate() {
+            let (char_max, char_octet) = match col.col_type {
+                ColumnType::Varchar(n) => {
+                    (Value::BigInt(i64::from(n)), Value::BigInt(i64::from(n) * 4))
+                }
+                ColumnType::Text => (Value::BigInt(65_535), Value::BigInt(65_535)),
+                _ => (Value::Null, Value::Null),
+            };
+            let (num_prec, num_scale) = match col.col_type {
+                ColumnType::TinyInt => (Value::BigInt(3), Value::BigInt(0)),
+                ColumnType::Int => (Value::BigInt(10), Value::BigInt(0)),
+                ColumnType::BigInt => (Value::BigInt(19), Value::BigInt(0)),
+                ColumnType::Double => (Value::BigInt(22), Value::Null),
+                ColumnType::Decimal { precision, scale } => (
+                    Value::BigInt(i64::from(precision)),
+                    Value::BigInt(i64::from(scale)),
+                ),
+                _ => (Value::Null, Value::Null),
+            };
+            let dt_prec = match col.col_type {
+                ColumnType::DateTime | ColumnType::Timestamp => Value::BigInt(0),
+                _ => Value::Null,
+            };
+            let (charset, collation) = match col.col_type {
+                ColumnType::Varchar(_) | ColumnType::Text => (
+                    Value::Text("utf8mb4".to_owned()),
+                    Value::Text("utf8mb4_bin".to_owned()),
+                ),
+                _ => (Value::Null, Value::Null),
+            };
+            columns_rows.push(vec![
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(schema.name.clone()),
+                Value::Text(col.name.clone()),
+                Value::BigInt((col_idx + 1) as i64),
+                format_column_default(schema, col_idx),
+                Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned()),
+                Value::Text(format_mysql_data_type(col.col_type).to_owned()),
+                char_max,
+                char_octet,
+                num_prec,
+                num_scale,
+                dt_prec,
+                charset,
+                collation,
+                Value::Text(format_mysql_column_type(col.col_type)),
+                Value::Text(compute_column_key_flag(schema, col_idx).to_owned()),
+                Value::Text(format_column_extra(col).to_owned()),
+                Value::Text("select,insert,update,references".to_owned()),
+                Value::Text(String::new()),
+            ]);
+        }
+    }
+    out.insert(
+        "COLUMNS".to_owned(),
+        make_virtual_table(
+            "COLUMNS",
+            &[
+                ("TABLE_CATALOG", ColumnType::Varchar(64), true),
+                ("TABLE_SCHEMA", ColumnType::Varchar(64), true),
+                ("TABLE_NAME", ColumnType::Varchar(64), true),
+                ("COLUMN_NAME", ColumnType::Varchar(64), true),
+                ("ORDINAL_POSITION", ColumnType::BigInt, true),
+                ("COLUMN_DEFAULT", ColumnType::Text, false),
+                ("IS_NULLABLE", ColumnType::Varchar(3), true),
+                ("DATA_TYPE", ColumnType::Varchar(64), true),
+                ("CHARACTER_MAXIMUM_LENGTH", ColumnType::BigInt, false),
+                ("CHARACTER_OCTET_LENGTH", ColumnType::BigInt, false),
+                ("NUMERIC_PRECISION", ColumnType::BigInt, false),
+                ("NUMERIC_SCALE", ColumnType::BigInt, false),
+                ("DATETIME_PRECISION", ColumnType::BigInt, false),
+                ("CHARACTER_SET_NAME", ColumnType::Varchar(64), false),
+                ("COLLATION_NAME", ColumnType::Varchar(64), false),
+                ("COLUMN_TYPE", ColumnType::Text, true),
+                ("COLUMN_KEY", ColumnType::Varchar(3), true),
+                ("EXTRA", ColumnType::Varchar(64), true),
+                ("PRIVILEGES", ColumnType::Varchar(154), true),
+                ("COLUMN_COMMENT", ColumnType::Varchar(1024), true),
+            ],
+            columns_rows,
+        ),
+    );
+
+    // 4. STATISTICS
+    let mut stats_rows = Vec::new();
+    for (schema, row_count, _) in table_infos {
+        let card = Value::BigInt(*row_count as i64);
+        for (seq, &col_idx) in schema.pk_cols().iter().enumerate() {
+            let col = &schema.columns[col_idx];
+            stats_rows.push(vec![
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(schema.name.clone()),
+                Value::BigInt(0),
+                Value::Text(db_name.to_owned()),
+                Value::Text("PRIMARY".to_owned()),
+                Value::BigInt((seq + 1) as i64),
+                Value::Text(col.name.clone()),
+                Value::Text("A".to_owned()),
+                card.clone(),
+                Value::Null,
+                Value::Null,
+                Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
+                Value::Text("BTREE".to_owned()),
+                Value::Text(String::new()),
+                Value::Text(String::new()),
+                Value::Text("YES".to_owned()),
+                Value::Null,
+            ]);
+        }
+        for idx in &schema.indexes {
+            let non_unique = Value::BigInt(i64::from(!idx.unique));
+            for (seq, &col_idx) in idx.columns.iter().enumerate() {
+                let col = &schema.columns[col_idx];
+                stats_rows.push(vec![
+                    Value::Text("def".to_owned()),
+                    Value::Text(db_name.to_owned()),
+                    Value::Text(schema.name.clone()),
+                    non_unique.clone(),
+                    Value::Text(db_name.to_owned()),
+                    Value::Text(idx.name.clone()),
+                    Value::BigInt((seq + 1) as i64),
+                    Value::Text(col.name.clone()),
+                    Value::Text("A".to_owned()),
+                    card.clone(),
+                    Value::Null,
+                    Value::Null,
+                    Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
+                    Value::Text("BTREE".to_owned()),
+                    Value::Text(String::new()),
+                    Value::Text(String::new()),
+                    Value::Text("YES".to_owned()),
+                    Value::Null,
+                ]);
+            }
+        }
+    }
+    out.insert(
+        "STATISTICS".to_owned(),
+        make_virtual_table(
+            "STATISTICS",
+            &[
+                ("TABLE_CATALOG", ColumnType::Varchar(64), true),
+                ("TABLE_SCHEMA", ColumnType::Varchar(64), true),
+                ("TABLE_NAME", ColumnType::Varchar(64), true),
+                ("NON_UNIQUE", ColumnType::BigInt, true),
+                ("INDEX_SCHEMA", ColumnType::Varchar(64), true),
+                ("INDEX_NAME", ColumnType::Varchar(64), true),
+                ("SEQ_IN_INDEX", ColumnType::BigInt, true),
+                ("COLUMN_NAME", ColumnType::Varchar(64), false),
+                ("COLLATION", ColumnType::Varchar(1), false),
+                ("CARDINALITY", ColumnType::BigInt, false),
+                ("SUB_PART", ColumnType::BigInt, false),
+                ("PACKED", ColumnType::Varchar(10), false),
+                ("NULLABLE", ColumnType::Varchar(3), true),
+                ("INDEX_TYPE", ColumnType::Varchar(16), true),
+                ("COMMENT", ColumnType::Varchar(16), true),
+                ("INDEX_COMMENT", ColumnType::Varchar(1024), true),
+                ("IS_VISIBLE", ColumnType::Varchar(3), true),
+                ("EXPRESSION", ColumnType::Text, false),
+            ],
+            stats_rows,
+        ),
+    );
+
+    let visible_tables: HashSet<&str> = table_infos
+        .iter()
+        .map(|(s, _, _)| s.name.as_str())
+        .collect();
+    let is_parent_visible = |ref_table: &str| visible_tables.contains(ref_table);
+
+    // 5. TABLE_CONSTRAINTS
+    let mut tc_rows = Vec::new();
+    for (schema, _, _) in table_infos {
+        if schema.has_pk() {
+            tc_rows.push(vec![
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text("PRIMARY".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(schema.name.clone()),
+                Value::Text("PRIMARY KEY".to_owned()),
+                Value::Text("YES".to_owned()),
+            ]);
+        }
+        for idx in &schema.indexes {
+            if idx.unique {
+                tc_rows.push(vec![
+                    Value::Text("def".to_owned()),
+                    Value::Text(db_name.to_owned()),
+                    Value::Text(idx.name.clone()),
+                    Value::Text(db_name.to_owned()),
+                    Value::Text(schema.name.clone()),
+                    Value::Text("UNIQUE".to_owned()),
+                    Value::Text("YES".to_owned()),
+                ]);
+            }
+        }
+        for fk in &schema.foreign_keys {
+            if !is_parent_visible(&fk.ref_table) {
+                continue;
+            }
+            tc_rows.push(vec![
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(fk.name.clone()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(schema.name.clone()),
+                Value::Text("FOREIGN KEY".to_owned()),
+                Value::Text("YES".to_owned()),
+            ]);
+        }
+    }
+    out.insert(
+        "TABLE_CONSTRAINTS".to_owned(),
+        make_virtual_table(
+            "TABLE_CONSTRAINTS",
+            &[
+                ("CONSTRAINT_CATALOG", ColumnType::Varchar(64), true),
+                ("CONSTRAINT_SCHEMA", ColumnType::Varchar(64), true),
+                ("CONSTRAINT_NAME", ColumnType::Varchar(64), true),
+                ("TABLE_SCHEMA", ColumnType::Varchar(64), true),
+                ("TABLE_NAME", ColumnType::Varchar(64), true),
+                ("CONSTRAINT_TYPE", ColumnType::Varchar(16), true),
+                ("ENFORCED", ColumnType::Varchar(3), true),
+            ],
+            tc_rows,
+        ),
+    );
+
+    // 6. KEY_COLUMN_USAGE
+    let mut kcu_rows = Vec::new();
+    for (schema, _, _) in table_infos {
+        for (pos, &col_idx) in schema.pk_cols().iter().enumerate() {
+            kcu_rows.push(vec![
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text("PRIMARY".to_owned()),
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(schema.name.clone()),
+                Value::Text(schema.columns[col_idx].name.clone()),
+                Value::BigInt((pos + 1) as i64),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]);
+        }
+        for idx in &schema.indexes {
+            if !idx.unique {
+                continue;
+            }
+            for (pos, &col_idx) in idx.columns.iter().enumerate() {
+                kcu_rows.push(vec![
+                    Value::Text("def".to_owned()),
+                    Value::Text(db_name.to_owned()),
+                    Value::Text(idx.name.clone()),
+                    Value::Text("def".to_owned()),
+                    Value::Text(db_name.to_owned()),
+                    Value::Text(schema.name.clone()),
+                    Value::Text(schema.columns[col_idx].name.clone()),
+                    Value::BigInt((pos + 1) as i64),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]);
+            }
+        }
+        for fk in &schema.foreign_keys {
+            if !is_parent_visible(&fk.ref_table) {
+                continue;
+            }
+            kcu_rows.push(vec![
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(fk.name.clone()),
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(schema.name.clone()),
+                Value::Text(schema.columns[fk.column].name.clone()),
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::Text(db_name.to_owned()),
+                Value::Text(fk.ref_table.clone()),
+                Value::Text(fk.ref_column.clone()),
+            ]);
+        }
+    }
+    out.insert(
+        "KEY_COLUMN_USAGE".to_owned(),
+        make_virtual_table(
+            "KEY_COLUMN_USAGE",
+            &[
+                ("CONSTRAINT_CATALOG", ColumnType::Varchar(64), true),
+                ("CONSTRAINT_SCHEMA", ColumnType::Varchar(64), true),
+                ("CONSTRAINT_NAME", ColumnType::Varchar(64), true),
+                ("TABLE_CATALOG", ColumnType::Varchar(64), true),
+                ("TABLE_SCHEMA", ColumnType::Varchar(64), true),
+                ("TABLE_NAME", ColumnType::Varchar(64), true),
+                ("COLUMN_NAME", ColumnType::Varchar(64), true),
+                ("ORDINAL_POSITION", ColumnType::BigInt, true),
+                ("POSITION_IN_UNIQUE_CONSTRAINT", ColumnType::BigInt, false),
+                ("REFERENCED_TABLE_SCHEMA", ColumnType::Varchar(64), false),
+                ("REFERENCED_TABLE_NAME", ColumnType::Varchar(64), false),
+                ("REFERENCED_COLUMN_NAME", ColumnType::Varchar(64), false),
+            ],
+            kcu_rows,
+        ),
+    );
+
+    // 7. REFERENTIAL_CONSTRAINTS
+    let mut rc_rows = Vec::new();
+    for (schema, _, _) in table_infos {
+        for fk in &schema.foreign_keys {
+            if !is_parent_visible(&fk.ref_table) {
+                continue;
+            }
+            let unique_constraint_name = table_infos
+                .iter()
+                .find(|(s, _, _)| s.name == fk.ref_table)
+                .or_else(|| {
+                    table_infos
+                        .iter()
+                        .find(|(s, _, _)| s.name.eq_ignore_ascii_case(&fk.ref_table))
+                })
+                .and_then(|(parent, _, _)| {
+                    let (pcol_idx, _) = parent.find_column(&fk.ref_column)?;
+                    if parent.pk_cols().contains(&pcol_idx) {
+                        Some("PRIMARY".to_owned())
+                    } else {
+                        parent
+                            .indexes
+                            .iter()
+                            .find(|ix| ix.unique && ix.columns.first() == Some(&pcol_idx))
+                            .map(|ix| ix.name.clone())
+                    }
+                })
+                .unwrap_or_else(|| "PRIMARY".to_owned());
+            rc_rows.push(vec![
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(fk.name.clone()),
+                Value::Text("def".to_owned()),
+                Value::Text(db_name.to_owned()),
+                Value::Text(unique_constraint_name),
+                Value::Text("NONE".to_owned()),
+                Value::Text("RESTRICT".to_owned()),
+                Value::Text(fk.on_delete.as_sql().to_owned()),
+                Value::Text(schema.name.clone()),
+                Value::Text(fk.ref_table.clone()),
+            ]);
+        }
+    }
+    out.insert(
+        "REFERENTIAL_CONSTRAINTS".to_owned(),
+        make_virtual_table(
+            "REFERENTIAL_CONSTRAINTS",
+            &[
+                ("CONSTRAINT_CATALOG", ColumnType::Varchar(64), true),
+                ("CONSTRAINT_SCHEMA", ColumnType::Varchar(64), true),
+                ("CONSTRAINT_NAME", ColumnType::Varchar(64), true),
+                ("UNIQUE_CONSTRAINT_CATALOG", ColumnType::Varchar(64), true),
+                ("UNIQUE_CONSTRAINT_SCHEMA", ColumnType::Varchar(64), true),
+                ("UNIQUE_CONSTRAINT_NAME", ColumnType::Varchar(64), false),
+                ("MATCH_OPTION", ColumnType::Varchar(64), true),
+                ("UPDATE_RULE", ColumnType::Varchar(64), true),
+                ("DELETE_RULE", ColumnType::Varchar(64), true),
+                ("TABLE_NAME", ColumnType::Varchar(64), true),
+                ("REFERENCED_TABLE_NAME", ColumnType::Varchar(64), true),
+            ],
+            rc_rows,
+        ),
+    );
+
+    out
+}
+
+fn drain_shared_pending_drops(sc: &SharedCatalog) -> Result<(), SqlError> {
+    loop {
+        let schema_write = sc.schema_lock().write();
+        let maybe_ticket = {
+            let _cp_read = sc.checkpoint_gate().read();
+            let mut cat = sc.lock();
+            if let Some(store) = cat.persistent_store_mut() {
+                if !store.has_pending_drops() {
+                    None
+                } else {
+                    let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                    if store
+                        .reclaim_pending_drop_batch_in_tx(&mut overlay)
+                        .map_err(SqlError::from)?
+                    {
+                        store.stage_commit(overlay).map_err(SqlError::from)?
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        let Some(ticket) = maybe_ticket else {
+            drop(schema_write);
+            break;
+        };
+        let needs_cp = sc
+            .commit_staged_ticket_no_checkpoint(ticket)
+            .map_err(SqlError::from)?;
+        drop(schema_write);
+        if needs_cp {
+            sc.try_checkpoint().map_err(SqlError::from)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_drop_tables_safety(
+    if_exists: bool,
+    req_tables: &[Ident<'_>],
+    all_schemas: &[TableSchema],
+) -> Result<Vec<String>, SqlError> {
+    let mut to_drop: Vec<String> = Vec::with_capacity(req_tables.len());
+    let mut drop_set_exact: HashSet<&str> = HashSet::with_capacity(req_tables.len());
+    let mut drop_set_lower: HashSet<String> = HashSet::with_capacity(req_tables.len());
+
+    for ident in req_tables {
+        let name = ident.name.as_ref();
+        let exists = all_schemas.iter().any(|s| s.name == name);
+        if !exists || drop_set_exact.contains(name) {
+            if if_exists {
+                continue;
+            }
+            return Err(SqlError::unknown_table_drop(name, Some(ident.span)));
+        }
+        drop_set_exact.insert(name);
+        drop_set_lower.insert(name.to_ascii_lowercase());
+        to_drop.push(name.to_owned());
+    }
+
+    if to_drop.is_empty() {
+        return Ok(to_drop);
+    }
+
+    for other in all_schemas {
+        // Only skip tables that are actually being dropped (exact catalog name match!).
+        if drop_set_exact.contains(other.name.as_str()) {
+            continue;
+        }
+        for fk in &other.foreign_keys {
+            let exact_ref_dropped = drop_set_exact.contains(fk.ref_table.as_str());
+            let exact_ref_survives = all_schemas
+                .iter()
+                .any(|s| !drop_set_exact.contains(s.name.as_str()) && s.name == fk.ref_table);
+            let ci_ref_dropped =
+                !exact_ref_survives && drop_set_lower.contains(&fk.ref_table.to_ascii_lowercase());
+            if exact_ref_dropped || ci_ref_dropped {
+                return Err(SqlError::cannot_drop_fk_parent(
+                    &fk.ref_table,
+                    &fk.name,
+                    &other.name,
+                ));
+            }
+        }
+    }
+
+    Ok(to_drop)
+}
+
+fn validate_truncate_table_safety(
+    table: &Ident<'_>,
+    all_schemas: &[TableSchema],
+) -> Result<String, SqlError> {
+    let name = table.name.as_ref();
+    let target = all_schemas
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| SqlError::unknown_table(name, Some(table.span)))?;
+
+    for other in all_schemas {
+        if other.name == target.name {
+            continue;
+        }
+        for fk in &other.foreign_keys {
+            let exact_ref_target = fk.ref_table == target.name;
+            let exact_ref_other = all_schemas
+                .iter()
+                .any(|s| s.name != target.name && s.name == fk.ref_table);
+            let ci_ref_target = !exact_ref_other && fk.ref_table.eq_ignore_ascii_case(&target.name);
+            if exact_ref_target || ci_ref_target {
+                return Err(SqlError::cannot_truncate_fk_parent(&target.name));
+            }
+        }
+    }
+
+    Ok(target.name.clone())
+}
+
+// ============================================================================
 // DDL Validation Helpers (CREATE TABLE, CREATE INDEX, DROP INDEX)
 // ============================================================================
 
@@ -3158,29 +4905,46 @@ fn validate_create_table_local<'a>(
         column_defaults.push(default_val);
     }
 
-    if let Some(ref pk_ident) = stmt.table_pk {
-        if pk_index.is_some() {
-            return Err(SqlError::multiple_primary_keys(Some(pk_ident.span)));
+    let mut pk_columns: Vec<usize> = match pk_index {
+        Some(idx) => vec![idx],
+        None => Vec::new(),
+    };
+    if !stmt.table_pk.is_empty() {
+        if !pk_columns.is_empty() {
+            return Err(SqlError::multiple_primary_keys(Some(stmt.table_pk[0].span)));
         }
-        let found = columns
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(pk_ident.name.as_ref()))
-            .ok_or_else(|| {
-                SqlError::unknown_column(pk_ident.name.as_ref(), "primary key", Some(pk_ident.span))
-            })?;
-        columns[found].primary_key = true;
-        columns[found].not_null = true;
-        if matches!(column_defaults[found], Some(Value::Null)) {
-            return Err(SqlError::invalid_default(
-                &columns[found].name,
-                Some(pk_ident.span),
-            ));
+        for pk_ident in &stmt.table_pk {
+            let found = columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(pk_ident.name.as_ref()))
+                .ok_or_else(|| {
+                    SqlError::unknown_column(
+                        pk_ident.name.as_ref(),
+                        "primary key",
+                        Some(pk_ident.span),
+                    )
+                })?;
+            if pk_columns.contains(&found) {
+                return Err(SqlError::duplicate_column(
+                    pk_ident.name.as_ref(),
+                    Some(pk_ident.span),
+                ));
+            }
+            columns[found].primary_key = true;
+            columns[found].not_null = true;
+            if matches!(column_defaults[found], Some(Value::Null)) {
+                return Err(SqlError::invalid_default(
+                    &columns[found].name,
+                    Some(pk_ident.span),
+                ));
+            }
+            pk_columns.push(found);
         }
-        pk_index = Some(found);
+        pk_index = (pk_columns.len() == 1).then(|| pk_columns[0]);
     }
 
     if let Some(ai_idx) = auto_inc_index
-        && pk_index != Some(ai_idx)
+        && pk_columns.first() != Some(&ai_idx)
     {
         return Err(SqlError::new(
             ErrorCategory::Constraint,
@@ -3253,6 +5017,7 @@ fn validate_create_table_local<'a>(
             name: stmt.table.name.as_ref().to_owned(),
             columns,
             pk_index,
+            pk_columns,
             indexes,
             column_defaults,
             foreign_keys: Vec::new(),
@@ -3450,7 +5215,7 @@ fn validate_drop_column_safety(
     if schema.columns.len() <= 1 {
         return Err(SqlError::cannot_drop_all_columns(Some(col_ident.span)));
     }
-    if schema.pk_index == Some(col_idx) {
+    if schema.pk_cols().contains(&col_idx) {
         return Err(SqlError::cannot_drop_pk_column(
             &col_def.name,
             Some(col_ident.span),
@@ -3584,7 +5349,7 @@ fn exec_alter_table_persistent(
                 ));
             }
             if col_ast.primary_key {
-                if schema.pk_index.is_some() {
+                if schema.has_pk() {
                     return Err(SqlError::multiple_primary_keys(Some(col_ast.name.span)));
                 }
                 return Err(SqlError::unsupported(
@@ -3864,7 +5629,7 @@ fn exec_alter_table_in_memory(
                 ));
             }
             if col_ast.primary_key {
-                if schema.pk_index.is_some() {
+                if schema.has_pk() {
                     return Err(SqlError::multiple_primary_keys(Some(col_ast.name.span)));
                 }
                 return Err(SqlError::unsupported(
@@ -4918,13 +6683,14 @@ fn stage_and_validate_insert_rows(
         }
 
         let maybe_pk = encode_raw_pk(schema, &row).map_err(SqlError::from)?;
-        if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, maybe_pk.as_ref())
+        if schema.has_pk()
+            && let Some(pk_bytes) = maybe_pk.as_ref()
             && check_intra_batch_dups
             && !batch_pks.insert(pk_bytes.clone())
         {
             return Err(SqlError::duplicate_primary_key(
                 &schema.name,
-                &row[pk_col].to_string(),
+                &format_index_tuple_display(&row, schema.pk_cols()),
             ));
         }
 
@@ -5053,12 +6819,13 @@ fn exec_insert_in_memory(
             .get(stmt.table.name.as_ref())
             .expect("validated table");
         for (maybe_pk, row) in &staged_pairs {
-            if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, maybe_pk.as_ref())
+            if schema.has_pk()
+                && let Some(pk_bytes) = maybe_pk.as_ref()
                 && table.contains_pk(pk_bytes)
             {
                 return Err(SqlError::duplicate_primary_key(
                     &schema.name,
-                    &row[pk_col].to_string(),
+                    &format_index_tuple_display(row, schema.pk_cols()),
                 ));
             }
             for (i, idx) in schema.indexes.iter().enumerate() {
@@ -5145,7 +6912,7 @@ fn exec_insert_upsert_in_memory(
                             .unique_prefix_canonical_key(idx_pos, &prefix)
                             .map_err(SqlError::from)?
                     {
-                        found = if schema.pk_index.is_some() {
+                        found = if schema.has_pk() {
                             table.get_keyed_by_pk(&ck)
                         } else {
                             table.rows.get(&ck).map(|r| (ck, r.clone()))
@@ -5325,14 +7092,15 @@ fn exec_insert_persistent(
 
     // Check existing PK and UNIQUE secondary indexes BEFORE mutating any B+ tree!
     for (maybe_pk, row) in &staged_pairs {
-        if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, maybe_pk.as_ref())
+        if schema.has_pk()
+            && let Some(pk_bytes) = maybe_pk.as_ref()
             && store
                 .contains_key_in_tx(Some(&*overlay), &schema.name, pk_bytes)
                 .map_err(SqlError::from)?
         {
             return Err(SqlError::duplicate_primary_key(
                 &schema.name,
-                &row[pk_col].to_string(),
+                &format_index_tuple_display(row, schema.pk_cols()),
             ));
         }
         for (i, idx) in schema.indexes.iter().enumerate() {
@@ -5566,7 +7334,8 @@ fn validate_persistent_update_constraints(
     pk_changed_any: bool,
 ) -> Result<(), SqlError> {
     if pk_changed_any {
-        let pk_col = schema.pk_index.expect("pk_changed_any implies pk_index");
+        let pk_cols = schema.pk_cols();
+        debug_assert!(!pk_cols.is_empty(), "pk_changed_any implies PK");
         let removed_pks: HashSet<&[u8]> = prepared
             .iter()
             .filter_map(|u| u.old_raw_pk.as_deref())
@@ -5582,7 +7351,7 @@ fn validate_persistent_update_constraints(
             {
                 return Err(SqlError::duplicate_primary_key(
                     &schema.name,
-                    &u.new_row[pk_col].to_string(),
+                    &format_index_tuple_display(&u.new_row, pk_cols),
                 ));
             }
         }
@@ -5626,12 +7395,51 @@ fn validate_persistent_update_constraints(
 }
 
 fn collect_dml_matches_in_memory(
-    table: &Table,
+    tables: &BTreeMap<String, Table>,
+    table_name: &str,
+    table_span: Span,
     where_clause: Option<&Expr<'_>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<Vec<KeyedRow>, SqlError> {
+    let table = tables
+        .get(table_name)
+        .ok_or_else(|| SqlError::unknown_table(table_name, Some(table_span)))?;
     if let Some(w) = where_clause {
+        if expr_has_subquery(w) {
+            let db_name = ctx.config.database.as_deref().unwrap_or("default");
+            let vtables = expr_references_info_schema(w).then(|| {
+                let mut infos = collect_in_memory_table_infos(tables);
+                if let Some(uf) = user_filter {
+                    uf.filter_infos(db_name, &mut infos);
+                }
+                build_information_schema_tables(db_name, &infos)
+            });
+            let mut qs = QueryStore::InMemory {
+                tables,
+                snapshot: None,
+                virtual_tables: vtables.as_ref(),
+            };
+            validate_single_table_where_with_store(w, &table.schema, &qs, ctx, params)?;
+            let all = table.scan_all_keyed();
+            let mut matched = Vec::new();
+            let mut sq_cache = DmlSubqueryCache::new();
+            for (k, row) in all {
+                if eval_single_table_where_with_cache(
+                    &mut qs,
+                    w,
+                    &table.schema,
+                    &row,
+                    ctx,
+                    params,
+                    &mut sq_cache,
+                )? {
+                    matched.push((k, row));
+                }
+            }
+            return Ok(matched);
+        }
         validate_single_table_expr(w, Some(&table.schema), ctx, params, "where clause")?;
         if let Some(opt_pk) = try_extract_dml_point_pk(w, &table.schema, ctx, params)? {
             return Ok(opt_pk
@@ -5660,8 +7468,55 @@ fn collect_dml_matches_persistent(
     where_clause: Option<&Expr<'_>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<Vec<KeyedRow>, SqlError> {
     if let Some(w) = where_clause {
+        if expr_has_subquery(w) {
+            let db_name = ctx.config.database.as_deref().unwrap_or("default");
+            let vtables = if expr_references_info_schema(w) {
+                let mut infos = collect_persistent_table_infos(store, overlay)?;
+                if let Some(uf) = user_filter {
+                    uf.filter_infos(db_name, &mut infos);
+                }
+                Some(build_information_schema_tables(db_name, &infos))
+            } else {
+                None
+            };
+            {
+                let qs = QueryStore::Persistent {
+                    store,
+                    overlay,
+                    snapshot: None,
+                    virtual_tables: vtables.as_ref(),
+                };
+                validate_single_table_where_with_store(w, schema, &qs, ctx, params)?;
+            }
+            let all = store
+                .scan_rows_in_tx(overlay, &schema.name)
+                .map_err(SqlError::from)?;
+            let mut qs = QueryStore::Persistent {
+                store,
+                overlay,
+                snapshot: None,
+                virtual_tables: vtables.as_ref(),
+            };
+            let mut matched = Vec::new();
+            let mut sq_cache = DmlSubqueryCache::new();
+            for (k, row) in all {
+                if eval_single_table_where_with_cache(
+                    &mut qs,
+                    w,
+                    schema,
+                    &row,
+                    ctx,
+                    params,
+                    &mut sq_cache,
+                )? {
+                    matched.push((k, row));
+                }
+            }
+            return Ok(matched);
+        }
         validate_single_table_expr(w, Some(schema), ctx, params, "where clause")?;
         if let Some(opt_pk) = try_extract_dml_point_pk(w, schema, ctx, params)? {
             let mut out = Vec::new();
@@ -5788,7 +7643,8 @@ where
     FUniq: FnMut(usize, &[u8]) -> Result<Option<Vec<u8>>, SqlError>,
 {
     if pk_changed_any {
-        let pk_col = schema.pk_index.expect("pk_changed_any implies pk_index");
+        let pk_cols = schema.pk_cols();
+        debug_assert!(!pk_cols.is_empty(), "pk_changed_any implies PK");
         let removed_pks: HashSet<&[u8]> = prepared
             .iter()
             .filter_map(|u| u.old_raw_pk.as_deref())
@@ -5799,7 +7655,7 @@ where
             if !new_pk_set.insert(new_pk) || (!removed_pks.contains(new_pk) && pk_exists(new_pk)?) {
                 return Err(SqlError::duplicate_primary_key(
                     &schema.name,
-                    &u.new_row[pk_col].to_string(),
+                    &format_index_tuple_display(&u.new_row, pk_cols),
                 ));
             }
         }
@@ -5847,6 +7703,7 @@ fn exec_update_in_memory(
     ctx: EvalCtx<'_>,
     stmt: &UpdateStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
     let (schema, layout_mode, matched) = {
         let table = tables.get(stmt.table.name.as_ref()).ok_or_else(|| {
@@ -5873,8 +7730,18 @@ fn exec_update_in_memory(
                 "field list",
             )?;
         }
-        let m = collect_dml_matches_in_memory(table, stmt.where_clause.as_ref(), ctx, params)?;
-        (table.schema.clone(), table.layout_mode, m)
+        let schema = table.schema.clone();
+        let layout_mode = table.layout_mode;
+        let m = collect_dml_matches_in_memory(
+            tables,
+            stmt.table.name.as_ref(),
+            stmt.table.span,
+            stmt.where_clause.as_ref(),
+            ctx,
+            params,
+            user_filter,
+        )?;
+        (schema, layout_mode, m)
     };
 
     let (prepared, pk_changed_any) =
@@ -5927,6 +7794,7 @@ fn exec_update_persistent(
     ctx: EvalCtx<'_>,
     stmt: &UpdateStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
     let (schema, layout_mode) = overlay
         .staged_entries
@@ -5952,6 +7820,7 @@ fn exec_update_persistent(
         stmt.where_clause.as_ref(),
         ctx,
         params,
+        user_filter,
     )?;
 
     let (prepared, pk_changed_any) =
@@ -5997,13 +7866,17 @@ fn exec_delete_in_memory(
     ctx: EvalCtx<'_>,
     stmt: &DeleteStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
-    let matched = {
-        let table = tables.get(stmt.table.name.as_ref()).ok_or_else(|| {
-            SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span))
-        })?;
-        collect_dml_matches_in_memory(table, stmt.where_clause.as_ref(), ctx, params)?
-    };
+    let matched = collect_dml_matches_in_memory(
+        tables,
+        stmt.table.name.as_ref(),
+        stmt.table.span,
+        stmt.where_clause.as_ref(),
+        ctx,
+        params,
+        user_filter,
+    )?;
     let count = matched.len() as u64;
     if count > 0 {
         let pending = plan_delete_with_fks_in_memory(tables, stmt.table.name.as_ref(), matched)?;
@@ -6028,6 +7901,7 @@ fn exec_delete_persistent(
     ctx: EvalCtx<'_>,
     stmt: &DeleteStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
     let schema = overlay
         .staged_entries
@@ -6042,6 +7916,7 @@ fn exec_delete_persistent(
         stmt.where_clause.as_ref(),
         ctx,
         params,
+        user_filter,
     )?;
     let count = matched.len() as u64;
     if count > 0 {
@@ -6149,7 +8024,7 @@ fn get_latest_row_by_canonical_key(
     if is_synthetic_heap_key(ck) {
         return Ok(None);
     }
-    if schema.pk_index.is_some() {
+    if schema.has_pk() {
         if let Some(store) = cat.persistent_store_mut() {
             Ok(store
                 .get_latest_keyed_row_by_pk(&schema.name, ck)
@@ -6211,7 +8086,7 @@ fn scan_latest_canonical_rows(
             .ok_or_else(|| SqlError::unknown_table(&schema.name, None))?
             .scan_all_keyed()
     };
-    let needs_pk_rekey = schema.pk_index.is_some() && layout_mode == TableLayoutMode::RowId;
+    let needs_pk_rekey = schema.has_pk() && layout_mode == TableLayoutMode::RowId;
     let mut map: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
     for (k, row) in raw {
         let ck = if needs_pk_rekey {
@@ -6421,7 +8296,8 @@ fn exec_insert_concurrent(
                 tx.observe_staged_epoch(&cat);
                 let empty_excl: HashSet<&[u8]> = HashSet::new();
                 for (row_idx, entry) in staged.iter().enumerate() {
-                    if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, entry.raw_pk.as_ref())
+                    if schema.has_pk()
+                        && let Some(pk_bytes) = entry.raw_pk.as_ref()
                         && pk_exists_in_concurrent_tx(
                             &mut cat,
                             tx,
@@ -6444,7 +8320,7 @@ fn exec_insert_concurrent(
                         }
                         return Err(SqlError::duplicate_primary_key(
                             &schema.name,
-                            &entry.row[pk_col].to_string(),
+                            &format_index_tuple_display(&entry.row, schema.pk_cols()),
                         ));
                     }
                     for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -6819,7 +8695,7 @@ fn exec_insert_concurrent(
                         break;
                     }
 
-                    let new_ck = if schema.pk_index.is_some() {
+                    let new_ck = if schema.has_pk() {
                         encode_raw_pk(&schema, &updated_row)
                             .map_err(SqlError::from)?
                             .expect("table with PK encodes PK")
@@ -6872,16 +8748,15 @@ fn exec_insert_concurrent(
                         let mut excluded: HashSet<&[u8]> = HashSet::with_capacity(1);
                         excluded.insert(existing_ck.as_slice());
 
-                        if pk_changed {
-                            let pk_col = schema.pk_index.expect("pk_changed implies pk_index");
-                            if pk_exists_in_concurrent_tx(
+                        if pk_changed
+                            && pk_exists_in_concurrent_tx(
                                 &mut cat, tx, table_id, &schema, &new_ck, &excluded,
-                            )? {
-                                return Err(SqlError::duplicate_primary_key(
-                                    &schema.name,
-                                    &updated_row[pk_col].to_string(),
-                                ));
-                            }
+                            )?
+                        {
+                            return Err(SqlError::duplicate_primary_key(
+                                &schema.name,
+                                &format_index_tuple_display(&updated_row, schema.pk_cols()),
+                            ));
                         }
                         if unique_changed {
                             for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -6992,6 +8867,7 @@ fn exec_update_concurrent(
     ctx: EvalCtx<'_>,
     stmt: &UpdateStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
     let meta = schema_cache.get_or_load(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
     let (table_id, schema, layout_mode, has_referencing_fks) = (
@@ -7016,12 +8892,71 @@ fn exec_update_concurrent(
         validate_single_table_expr(&assign.value, Some(&schema), ctx, params, "field list")?;
         target_cols.push(idx);
     }
-    if let Some(ref w) = stmt.where_clause {
+    let has_subquery = stmt.where_clause.as_ref().is_some_and(expr_has_subquery);
+    if let Some(ref w) = stmt.where_clause
+        && !has_subquery
+    {
         validate_single_table_expr(w, Some(&schema), ctx, params, "where clause")?;
     }
 
     // 1. Identify candidate canonical keys (O(1) point-PK fast path skips pre-scan completely!).
-    let (candidates, is_point_pk): (Vec<Vec<u8>>, bool) = if let Some(ref w) = stmt.where_clause
+    let (candidates, is_point_pk): (Vec<Vec<u8>>, bool) = if has_subquery {
+        let w = stmt
+            .where_clause
+            .as_ref()
+            .expect("has_subquery implies where");
+        let db_name = ctx.config.database.as_deref().unwrap_or("default");
+        let needs_is = expr_references_info_schema(w);
+        let cands = {
+            let mut cat = sc.lock();
+            let snap_ctx = SnapshotReadCtx {
+                mvcc: sc.mvcc(),
+                snap_seq: sc.mvcc().visible_seq(),
+                write_buf: Some(&tx.write_buf),
+            };
+            with_catalog_query_store(
+                &mut cat,
+                Some(snap_ctx),
+                needs_is,
+                db_name,
+                user_filter,
+                |qs| validate_single_table_where_with_store(w, &schema, qs, ctx, params),
+            )?;
+            let all = scan_latest_canonical_rows(
+                &mut cat,
+                &schema,
+                layout_mode,
+                table_id,
+                &tx.write_buf,
+            )?;
+            with_catalog_query_store(
+                &mut cat,
+                Some(snap_ctx),
+                needs_is,
+                db_name,
+                user_filter,
+                |qs| {
+                    let mut out = Vec::new();
+                    let mut sq_cache = DmlSubqueryCache::new();
+                    for (ck, row) in all {
+                        if eval_single_table_where_with_cache(
+                            qs,
+                            w,
+                            &schema,
+                            &row,
+                            ctx,
+                            params,
+                            &mut sq_cache,
+                        )? {
+                            out.push(ck);
+                        }
+                    }
+                    Ok(out)
+                },
+            )?
+        };
+        (cands, false)
+    } else if let Some(ref w) = stmt.where_clause
         && let Some(opt_pk) = try_extract_dml_point_pk(w, &schema, ctx, params)?
     {
         match opt_pk {
@@ -7072,22 +9007,70 @@ fn exec_update_concurrent(
     let matched: Vec<(Vec<u8>, Vec<Value>)> = {
         let mut cat = sc.lock();
         tx.observe_staged_epoch(&cat);
-        let mut out = Vec::with_capacity(candidates.len());
-        for ck in candidates {
-            if let Some(latest_row) = get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
-            {
-                let still_matches = match stmt.where_clause.as_ref() {
-                    Some(w) if !is_point_pk => {
-                        eval_single_table_where(w, &schema, &latest_row, ctx, params)?
-                    }
-                    _ => true,
-                };
-                if still_matches {
-                    out.push((ck, latest_row));
+        if has_subquery {
+            let w = stmt
+                .where_clause
+                .as_ref()
+                .expect("has_subquery implies where");
+            let db_name = ctx.config.database.as_deref().unwrap_or("default");
+            let needs_is = expr_references_info_schema(w);
+            let mut loaded = Vec::with_capacity(candidates.len());
+            for ck in candidates {
+                if let Some(latest_row) =
+                    get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
+                {
+                    loaded.push((ck, latest_row));
                 }
             }
+            let snap_ctx = SnapshotReadCtx {
+                mvcc: sc.mvcc(),
+                snap_seq: sc.mvcc().visible_seq(),
+                write_buf: Some(&tx.write_buf),
+            };
+            with_catalog_query_store(
+                &mut cat,
+                Some(snap_ctx),
+                needs_is,
+                db_name,
+                user_filter,
+                |qs| {
+                    let mut out = Vec::with_capacity(loaded.len());
+                    let mut sq_cache = DmlSubqueryCache::new();
+                    for (ck, latest_row) in loaded {
+                        if eval_single_table_where_with_cache(
+                            qs,
+                            w,
+                            &schema,
+                            &latest_row,
+                            ctx,
+                            params,
+                            &mut sq_cache,
+                        )? {
+                            out.push((ck, latest_row));
+                        }
+                    }
+                    Ok(out)
+                },
+            )?
+        } else {
+            let mut out = Vec::with_capacity(candidates.len());
+            for ck in candidates {
+                if let Some(latest_row) =
+                    get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
+                {
+                    let still_matches = match stmt.where_clause.as_ref() {
+                        Some(w) if !is_point_pk => {
+                            eval_single_table_where(w, &schema, &latest_row, ctx, params)?
+                        }
+                        _ => true,
+                    };
+                    if still_matches {
+                        out.push((ck, latest_row));
+                    }
+                }
+            }
+            out
         }
-        out
     }; // Release L2!
 
     // 4. Evaluate SET assignments & coerce values (zero locks held).
@@ -7112,7 +9095,7 @@ fn exec_update_concurrent(
                 coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?;
         }
 
-        let new_ck = if schema.pk_index.is_some() {
+        let new_ck = if schema.has_pk() {
             encode_raw_pk(&schema, &new_row)
                 .map_err(SqlError::from)?
                 .expect("table with PK encodes PK")
@@ -7198,7 +9181,8 @@ fn exec_update_concurrent(
         let removed_cks: HashSet<&[u8]> = prepared.iter().map(|u| u.old_ck.as_slice()).collect();
 
         if pk_changed_any {
-            let pk_col = schema.pk_index.expect("pk_changed_any implies pk_index");
+            let pk_cols = schema.pk_cols();
+            debug_assert!(!pk_cols.is_empty(), "pk_changed_any implies PK");
             let mut new_pk_set: HashSet<&[u8]> = HashSet::with_capacity(prepared.len());
             for u in &prepared {
                 if !new_pk_set.insert(u.new_ck.as_slice())
@@ -7214,7 +9198,7 @@ fn exec_update_concurrent(
                 {
                     return Err(SqlError::duplicate_primary_key(
                         &schema.name,
-                        &u.new_row[pk_col].to_string(),
+                        &format_index_tuple_display(&u.new_row, pk_cols),
                     ));
                 }
             }
@@ -7309,6 +9293,7 @@ fn exec_delete_concurrent(
     ctx: EvalCtx<'_>,
     stmt: &DeleteStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
     let meta = schema_cache.get_or_load(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
     let (table_id, schema, layout_mode, has_referencing_fks) = (
@@ -7318,11 +9303,70 @@ fn exec_delete_concurrent(
         meta.has_referencing_fks,
     );
 
-    if let Some(ref w) = stmt.where_clause {
+    let has_subquery = stmt.where_clause.as_ref().is_some_and(expr_has_subquery);
+    if let Some(ref w) = stmt.where_clause
+        && !has_subquery
+    {
         validate_single_table_expr(w, Some(&schema), ctx, params, "where clause")?;
     }
 
-    let (candidates, is_point_pk): (Vec<Vec<u8>>, bool) = if let Some(ref w) = stmt.where_clause
+    let (candidates, is_point_pk): (Vec<Vec<u8>>, bool) = if has_subquery {
+        let w = stmt
+            .where_clause
+            .as_ref()
+            .expect("has_subquery implies where");
+        let db_name = ctx.config.database.as_deref().unwrap_or("default");
+        let needs_is = expr_references_info_schema(w);
+        let cands = {
+            let mut cat = sc.lock();
+            let snap_ctx = SnapshotReadCtx {
+                mvcc: sc.mvcc(),
+                snap_seq: sc.mvcc().visible_seq(),
+                write_buf: Some(&tx.write_buf),
+            };
+            with_catalog_query_store(
+                &mut cat,
+                Some(snap_ctx),
+                needs_is,
+                db_name,
+                user_filter,
+                |qs| validate_single_table_where_with_store(w, &schema, qs, ctx, params),
+            )?;
+            let all = scan_latest_canonical_rows(
+                &mut cat,
+                &schema,
+                layout_mode,
+                table_id,
+                &tx.write_buf,
+            )?;
+            with_catalog_query_store(
+                &mut cat,
+                Some(snap_ctx),
+                needs_is,
+                db_name,
+                user_filter,
+                |qs| {
+                    let mut out = Vec::new();
+                    let mut sq_cache = DmlSubqueryCache::new();
+                    for (ck, row) in all {
+                        if eval_single_table_where_with_cache(
+                            qs,
+                            w,
+                            &schema,
+                            &row,
+                            ctx,
+                            params,
+                            &mut sq_cache,
+                        )? {
+                            out.push(ck);
+                        }
+                    }
+                    Ok(out)
+                },
+            )?
+        };
+        (cands, false)
+    } else if let Some(ref w) = stmt.where_clause
         && let Some(opt_pk) = try_extract_dml_point_pk(w, &schema, ctx, params)?
     {
         match opt_pk {
@@ -7371,22 +9415,70 @@ fn exec_delete_concurrent(
     let to_delete: Vec<(Vec<u8>, Vec<Value>)> = {
         let mut cat = sc.lock();
         tx.observe_staged_epoch(&cat);
-        let mut out = Vec::with_capacity(candidates.len());
-        for ck in candidates {
-            if let Some(latest_row) = get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
-            {
-                let still_matches = match stmt.where_clause.as_ref() {
-                    Some(w) if !is_point_pk => {
-                        eval_single_table_where(w, &schema, &latest_row, ctx, params)?
-                    }
-                    _ => true,
-                };
-                if still_matches {
-                    out.push((ck, latest_row));
+        if has_subquery {
+            let w = stmt
+                .where_clause
+                .as_ref()
+                .expect("has_subquery implies where");
+            let db_name = ctx.config.database.as_deref().unwrap_or("default");
+            let needs_is = expr_references_info_schema(w);
+            let mut loaded = Vec::with_capacity(candidates.len());
+            for ck in candidates {
+                if let Some(latest_row) =
+                    get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
+                {
+                    loaded.push((ck, latest_row));
                 }
             }
+            let snap_ctx = SnapshotReadCtx {
+                mvcc: sc.mvcc(),
+                snap_seq: sc.mvcc().visible_seq(),
+                write_buf: Some(&tx.write_buf),
+            };
+            with_catalog_query_store(
+                &mut cat,
+                Some(snap_ctx),
+                needs_is,
+                db_name,
+                user_filter,
+                |qs| {
+                    let mut out = Vec::with_capacity(loaded.len());
+                    let mut sq_cache = DmlSubqueryCache::new();
+                    for (ck, latest_row) in loaded {
+                        if eval_single_table_where_with_cache(
+                            qs,
+                            w,
+                            &schema,
+                            &latest_row,
+                            ctx,
+                            params,
+                            &mut sq_cache,
+                        )? {
+                            out.push((ck, latest_row));
+                        }
+                    }
+                    Ok(out)
+                },
+            )?
+        } else {
+            let mut out = Vec::with_capacity(candidates.len());
+            for ck in candidates {
+                if let Some(latest_row) =
+                    get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
+                {
+                    let still_matches = match stmt.where_clause.as_ref() {
+                        Some(w) if !is_point_pk => {
+                            eval_single_table_where(w, &schema, &latest_row, ctx, params)?
+                        }
+                        _ => true,
+                    };
+                    if still_matches {
+                        out.push((ck, latest_row));
+                    }
+                }
+            }
+            out
         }
-        out
     };
 
     let count = to_delete.len() as u64;
