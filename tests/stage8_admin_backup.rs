@@ -654,7 +654,10 @@ fn backup_restore_verify_and_tampered_backup_rejection() {
 
     // 2. Backup into empty directory -> manifest has verified = false!
     let manifest = backup_data_dir(src.path(), backup.path()).expect("backup succeeds");
-    assert_eq!(manifest.format_version, 1);
+    assert_eq!(
+        manifest.format_version,
+        rustsql::admin::BACKUP_FORMAT_VERSION
+    );
     assert!(
         !manifest.verified,
         "backup must never claim verified without restore check"

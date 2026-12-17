@@ -62,6 +62,7 @@ pub use storage::{
     CatalogEntry, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
 };
 pub use types::{
-    ColumnMeta, ColumnType, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG,
-    MYSQL_TYPE_VAR_STRING, QueryOutput, TriBool, Value,
+    ColumnMeta, ColumnType, DecimalVal, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME,
+    MYSQL_TYPE_DOUBLE, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NEWDECIMAL,
+    MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING, QueryOutput, TriBool, Value,
 };

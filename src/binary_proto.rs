@@ -19,8 +19,13 @@ use crate::protocol::{
     CHARSET_BINARY, encode_column_definition, encode_eof_packet, encode_resultset_ok_terminator,
     read_lenenc_int, write_lenenc_int, write_lenenc_str, write_packet,
 };
-pub use crate::types::MYSQL_TYPE_VAR_STRING;
-use crate::types::{ColumnMeta, ColumnType, Value};
+use crate::types::{
+    ColumnMeta, ColumnType, DecimalVal, MICROS_PER_DAY, Value, datetime_to_ymdhms_us, days_to_ymd,
+    parse_date_str, parse_datetime_str, ymd_to_days, ymdhms_us_to_datetime,
+};
+pub use crate::types::{
+    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_VAR_STRING,
+};
 
 // MySQL binary prepared statement & connection-reset command bytes.
 pub const COM_STMT_PREPARE: u8 = 0x16;
@@ -401,18 +406,100 @@ fn decode_binary_param(
             let s = std::str::from_utf8(raw)
                 .map_err(|_| SqlError::invalid_stmt_args("Invalid UTF-8 in DECIMAL parameter"))?
                 .trim();
-            if let Ok(n) = s.parse::<i64>() {
-                Ok(Value::BigInt(n))
-            } else if let Ok(f) = s.parse::<f64>()
-                && f.is_finite()
-            {
-                Ok(Value::float(f))
-            } else {
-                Err(SqlError::type_error(
-                    format!("Invalid DECIMAL parameter value '{s}'"),
+            let d = DecimalVal::parse_str(s).map_err(|reason| {
+                SqlError::type_error(
+                    format!("Invalid DECIMAL parameter value '{s}': {reason}"),
                     None,
-                ))
+                )
+            })?;
+            Ok(Value::Decimal(d))
+        }
+        MYSQL_TYPE_DATE => {
+            let len = usize::from(take_bytes(pos, 1)?[0]);
+            if len == 0 {
+                return Err(SqlError::type_error(
+                    "Invalid zero DATE parameter value '0000-00-00'",
+                    None,
+                ));
             }
+            if !matches!(len, 4 | 7 | 11) {
+                return Err(SqlError::invalid_stmt_args(format!(
+                    "Invalid binary DATE parameter length {len} (expected 4, 7, or 11)"
+                )));
+            }
+            let b = take_bytes(pos, len)?;
+            let year = i32::from(u16::from_le_bytes([b[0], b[1]]));
+            let month = b[2];
+            let day = b[3];
+            let days = ymd_to_days(year, month, day).ok_or_else(|| {
+                SqlError::type_error(
+                    format!("Invalid DATE parameter value '{year:04}-{month:02}-{day:02}'"),
+                    None,
+                )
+            })?;
+            Ok(Value::Date(days))
+        }
+        MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
+            let len = usize::from(take_bytes(pos, 1)?[0]);
+            if len == 0 {
+                return Err(SqlError::type_error(
+                    "Invalid zero DATETIME parameter value '0000-00-00 00:00:00'",
+                    None,
+                ));
+            }
+            let (year, month, day, hour, minute, second, micros) = match len {
+                4 => {
+                    let b = take_bytes(pos, 4)?;
+                    (
+                        i32::from(u16::from_le_bytes([b[0], b[1]])),
+                        b[2],
+                        b[3],
+                        0u8,
+                        0u8,
+                        0u8,
+                        0u32,
+                    )
+                }
+                7 => {
+                    let b = take_bytes(pos, 7)?;
+                    (
+                        i32::from(u16::from_le_bytes([b[0], b[1]])),
+                        b[2],
+                        b[3],
+                        b[4],
+                        b[5],
+                        b[6],
+                        0u32,
+                    )
+                }
+                11 => {
+                    let b = take_bytes(pos, 11)?;
+                    (
+                        i32::from(u16::from_le_bytes([b[0], b[1]])),
+                        b[2],
+                        b[3],
+                        b[4],
+                        b[5],
+                        b[6],
+                        u32::from_le_bytes([b[7], b[8], b[9], b[10]]),
+                    )
+                }
+                other => {
+                    return Err(SqlError::invalid_stmt_args(format!(
+                        "Invalid binary DATETIME parameter length {other} (expected 4, 7, or 11)"
+                    )));
+                }
+            };
+            let us = ymdhms_us_to_datetime(year, month, day, hour, minute, second, micros)
+                .ok_or_else(|| {
+                    SqlError::type_error(
+                        format!(
+                            "Invalid DATETIME parameter value '{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}'"
+                        ),
+                        None,
+                    )
+                })?;
+            Ok(Value::DateTime(us))
         }
         MYSQL_TYPE_VAR_STRING
         | MYSQL_TYPE_STRING
@@ -460,11 +547,29 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
             continue;
         }
         match col.col_type {
+            ColumnType::TinyInt => {
+                let v: i8 = match *val {
+                    Value::TinyInt(n) => n,
+                    Value::Int(n) => n as i8,
+                    Value::BigInt(n) => n as i8,
+                    Value::Float(f) => f as i8,
+                    Value::Decimal(d) => d.to_i128_rounded() as i8,
+                    Value::Date(d) => d as i8,
+                    Value::DateTime(us) => us as i8,
+                    Value::Text(ref s) => s.parse::<i8>().unwrap_or(0),
+                    Value::Null => unreachable!(),
+                };
+                buf.push(v as u8);
+            }
             ColumnType::Int => {
                 let v = match *val {
+                    Value::TinyInt(n) => i32::from(n),
                     Value::Int(n) => n,
                     Value::BigInt(n) => n as i32,
                     Value::Float(f) => f as i32,
+                    Value::Decimal(d) => d.to_i128_rounded() as i32,
+                    Value::Date(d) => d,
+                    Value::DateTime(us) => us as i32,
                     Value::Text(ref s) => s.parse::<i32>().unwrap_or(0),
                     Value::Null => unreachable!(),
                 };
@@ -472,9 +577,13 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
             }
             ColumnType::BigInt => {
                 let v = match *val {
+                    Value::TinyInt(n) => i64::from(n),
                     Value::BigInt(n) => n,
                     Value::Int(n) => i64::from(n),
                     Value::Float(f) => f as i64,
+                    Value::Decimal(d) => d.to_i128_rounded() as i64,
+                    Value::Date(d) => i64::from(d),
+                    Value::DateTime(us) => us,
                     Value::Text(ref s) => s.parse::<i64>().unwrap_or(0),
                     Value::Null => unreachable!(),
                 };
@@ -482,15 +591,54 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
             }
             ColumnType::Double => {
                 let v = match *val {
+                    Value::TinyInt(n) => f64::from(n),
                     Value::Float(f) => f,
                     Value::Int(n) => f64::from(n),
                     Value::BigInt(n) => n as f64,
+                    Value::Decimal(d) => d.to_f64(),
+                    Value::Date(d) => f64::from(d),
+                    Value::DateTime(us) => us as f64,
                     Value::Text(ref s) => s.parse::<f64>().unwrap_or(0.0),
                     Value::Null => unreachable!(),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
             }
-            ColumnType::Varchar(_) => match val {
+            ColumnType::Decimal { .. } => {
+                write_lenenc_str(&mut buf, val.to_string().as_bytes());
+            }
+            ColumnType::Date => {
+                let days = match *val {
+                    Value::Date(d) => d,
+                    Value::DateTime(us) => us.div_euclid(MICROS_PER_DAY) as i32,
+                    Value::Text(ref s) => parse_date_str(s).unwrap_or(0),
+                    _ => 0,
+                };
+                let (year, month, day) = days_to_ymd(days);
+                let y_bytes = u16::try_from(year).unwrap_or(0).to_le_bytes();
+                buf.extend_from_slice(&[4, y_bytes[0], y_bytes[1], month, day]);
+            }
+            ColumnType::DateTime | ColumnType::Timestamp => {
+                let us = match *val {
+                    Value::DateTime(u) => u,
+                    Value::Date(d) => i64::from(d) * MICROS_PER_DAY,
+                    Value::Text(ref s) => parse_datetime_str(s).unwrap_or(0),
+                    _ => 0,
+                };
+                let (year, month, day, hour, minute, second, micros) = datetime_to_ymdhms_us(us);
+                let y_bytes = u16::try_from(year).unwrap_or(0).to_le_bytes();
+                if micros == 0 {
+                    buf.extend_from_slice(&[
+                        7, y_bytes[0], y_bytes[1], month, day, hour, minute, second,
+                    ]);
+                } else {
+                    let m_bytes = micros.to_le_bytes();
+                    buf.extend_from_slice(&[
+                        11, y_bytes[0], y_bytes[1], month, day, hour, minute, second, m_bytes[0],
+                        m_bytes[1], m_bytes[2], m_bytes[3],
+                    ]);
+                }
+            }
+            ColumnType::Varchar(_) | ColumnType::Text => match val {
                 Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
                 other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
             },
@@ -721,5 +869,102 @@ mod tests {
                 Value::Text("reused".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn binary_decode_and_encode_decimal_date_datetime_tinyint_text() {
+        let mut store = PreparedStmtStore::new(16);
+        let id = store
+            .insert("SELECT ?, ?, ?, ?".to_owned(), 4, 4)
+            .expect("insert");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&id.to_le_bytes());
+        body.push(0);
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.push(0); // null bitmap (no nulls)
+        body.push(1); // new_params_bind_flag = 1
+        body.extend_from_slice(&[MYSQL_TYPE_NEWDECIMAL, 0x00]);
+        body.extend_from_slice(&[MYSQL_TYPE_DATE, 0x00]);
+        body.extend_from_slice(&[MYSQL_TYPE_DATETIME, 0x00]);
+        body.extend_from_slice(&[MYSQL_TYPE_TIMESTAMP, 0x00]);
+
+        write_lenenc_str(&mut body, b"-123.45");
+        let y = 2026u16.to_le_bytes();
+        body.extend_from_slice(&[4, y[0], y[1], 12, 17]);
+        body.extend_from_slice(&[7, y[0], y[1], 12, 17, 13, 45, 9]);
+        let us = 123_456u32.to_le_bytes();
+        body.extend_from_slice(&[
+            11, y[0], y[1], 12, 17, 13, 45, 9, us[0], us[1], us[2], us[3],
+        ]);
+
+        let (_, params) = decode_stmt_execute(&body, &mut store).unwrap();
+        assert_eq!(
+            params,
+            vec![
+                Value::Decimal(DecimalVal::new(-12345, 2)),
+                Value::Date(parse_date_str("2026-12-17").unwrap()),
+                Value::DateTime(parse_datetime_str("2026-12-17 13:45:09").unwrap()),
+                Value::DateTime(parse_datetime_str("2026-12-17 13:45:09.123456").unwrap()),
+            ]
+        );
+
+        // Zero-date must be rejected.
+        let mut zero_pos = 0usize;
+        assert!(decode_binary_param(&[0u8], &mut zero_pos, MYSQL_TYPE_DATE, false).is_err());
+        let mut zero_dt_pos = 0usize;
+        assert!(decode_binary_param(&[0u8], &mut zero_dt_pos, MYSQL_TYPE_DATETIME, false).is_err());
+
+        // Encode binary row with all new column types.
+        let cols = vec![
+            ColumnMeta::new("b", "t", ColumnType::TinyInt, true, false),
+            ColumnMeta::new(
+                "p",
+                "t",
+                ColumnType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                true,
+                false,
+            ),
+            ColumnMeta::new("d", "t", ColumnType::Date, true, false),
+            ColumnMeta::new("dt", "t", ColumnType::DateTime, true, false),
+            ColumnMeta::new("ts", "t", ColumnType::Timestamp, true, false),
+            ColumnMeta::new("txt", "t", ColumnType::Text, true, false),
+        ];
+        let row = vec![
+            Value::TinyInt(-5),
+            params[0].clone(),
+            params[1].clone(),
+            params[2].clone(),
+            params[3].clone(),
+            Value::Text("memo".to_owned()),
+        ];
+        let enc = encode_binary_row(&cols, &row);
+        // 6 cols -> (6 + 2).div_ceil(8) = 1 bitmap byte
+        assert_eq!(enc[0], 0x00);
+        assert_eq!(enc[1], 0x00);
+        let mut pos = 2;
+        assert_eq!(enc[pos] as i8, -5);
+        pos += 1;
+        assert_eq!(enc[pos], 7); // "-123.45"
+        assert_eq!(&enc[pos + 1..pos + 8], b"-123.45");
+        pos += 8;
+        assert_eq!(&enc[pos..pos + 5], &[4, y[0], y[1], 12, 17]);
+        pos += 5;
+        assert_eq!(&enc[pos..pos + 8], &[7, y[0], y[1], 12, 17, 13, 45, 9]);
+        pos += 8;
+        assert_eq!(
+            &enc[pos..pos + 12],
+            &[
+                11, y[0], y[1], 12, 17, 13, 45, 9, us[0], us[1], us[2], us[3]
+            ]
+        );
+        pos += 12;
+        assert_eq!(enc[pos], 4);
+        assert_eq!(&enc[pos + 1..pos + 5], b"memo");
+        pos += 5;
+        assert_eq!(pos, enc.len());
     }
 }

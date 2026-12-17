@@ -10,7 +10,7 @@ use crate::ast::{
     SortDirection,
 };
 use crate::catalog::{ColumnDef, IndexDef, Table, TableSchema};
-use crate::error::{Span, SqlError};
+use crate::error::{ErrorCategory, Span, SqlError};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
 use crate::storage::format::{
     INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, RowColFilter, decode_u64_key,
@@ -20,10 +20,12 @@ use crate::storage::mvcc::{MvccVersionStore, RowMutation, TxWriteBuffer, Version
 use crate::storage::tx::TxOverlay;
 use crate::storage::{
     PersistentStore, PkRowChunk, ResolvedPkLookup, ResolvedSecLookup, TableLayoutMode,
-    build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
+    WireTextRowBatch, build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, QueryOutput, TriBool, Value, normalize_f64, sql_cmp_values,
+    ColumnMeta, ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MICROS_PER_DAY,
+    QueryOutput, TriBool, Value, datetime_to_ymdhms_us, days_to_ymd, format_date, format_datetime,
+    normalize_f64, parse_date_str, parse_datetime_str, pow10_i128, sql_cmp_values,
 };
 
 /// Read-only execution context carrying session flags.
@@ -34,6 +36,8 @@ pub struct EvalCtx<'a> {
     // Stage 7: cooperative query cancellation and execution deadline.
     pub cancel_flag: Option<&'a AtomicBool>,
     pub deadline: Option<Instant>,
+    pub last_insert_id: u64,
+    pub now_utc_us: i64,
 }
 
 impl EvalCtx<'_> {
@@ -148,12 +152,27 @@ fn encode_sec_prefix_val(out: &mut Vec<u8>, col_type: ColumnType, val: &Value) -
     out.clear();
     match (col_type, val) {
         (_, Value::Null) => false,
+        (ColumnType::TinyInt, Value::TinyInt(v)) => {
+            encode_index_col(out, ColumnType::TinyInt, &Value::TinyInt(*v)).is_ok()
+        }
+        (ColumnType::TinyInt, Value::Int(v)) => i8::try_from(*v).ok().is_some_and(|v8| {
+            encode_index_col(out, ColumnType::TinyInt, &Value::TinyInt(v8)).is_ok()
+        }),
+        (ColumnType::TinyInt, Value::BigInt(v)) => i8::try_from(*v).ok().is_some_and(|v8| {
+            encode_index_col(out, ColumnType::TinyInt, &Value::TinyInt(v8)).is_ok()
+        }),
+        (ColumnType::Int, Value::TinyInt(v)) => {
+            encode_index_col(out, ColumnType::Int, &Value::Int(i32::from(*v))).is_ok()
+        }
         (ColumnType::Int, Value::Int(v)) => {
             encode_index_col(out, ColumnType::Int, &Value::Int(*v)).is_ok()
         }
         (ColumnType::Int, Value::BigInt(v)) => i32::try_from(*v)
             .ok()
             .is_some_and(|v32| encode_index_col(out, ColumnType::Int, &Value::Int(v32)).is_ok()),
+        (ColumnType::BigInt, Value::TinyInt(v)) => {
+            encode_index_col(out, ColumnType::BigInt, &Value::BigInt(i64::from(*v))).is_ok()
+        }
         (ColumnType::BigInt, Value::BigInt(v)) => {
             encode_index_col(out, ColumnType::BigInt, &Value::BigInt(*v)).is_ok()
         }
@@ -163,7 +182,16 @@ fn encode_sec_prefix_val(out: &mut Vec<u8>, col_type: ColumnType, val: &Value) -
         (ColumnType::Double, Value::Float(v)) => {
             encode_index_col(out, ColumnType::Double, &Value::Float(*v)).is_ok()
         }
-        (ColumnType::Varchar(_), Value::Text(_)) => encode_index_col(out, col_type, val).is_ok(),
+        (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => d
+            .rescale(precision, scale)
+            .ok()
+            .filter(|r| r.cmp_numeric(*d) == Ordering::Equal)
+            .is_some_and(|r| encode_index_col(out, col_type, &Value::Decimal(r)).is_ok()),
+        (ColumnType::Date, Value::Date(_))
+        | (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(_))
+        | (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(_)) => {
+            encode_index_col(out, col_type, val).is_ok()
+        }
         _ => false,
     }
 }
@@ -1098,6 +1126,9 @@ pub enum EvalValue<'a> {
     Bool(bool),
     Int(i128),
     Float(f64),
+    Decimal(DecimalVal),
+    Date(i32),
+    DateTime(i64),
     Text(Cow<'a, str>),
 }
 
@@ -1108,6 +1139,9 @@ impl EvalValue<'_> {
             Self::Bool(b) => EvalValue::Bool(b),
             Self::Int(n) => EvalValue::Int(n),
             Self::Float(f) => EvalValue::Float(f),
+            Self::Decimal(d) => EvalValue::Decimal(d),
+            Self::Date(d) => EvalValue::Date(d),
+            Self::DateTime(us) => EvalValue::DateTime(us),
             Self::Text(s) => EvalValue::Text(Cow::Owned(s.into_owned())),
         }
     }
@@ -1126,8 +1160,30 @@ impl EvalValue<'_> {
                 Ok(Value::BigInt(v))
             }
             Self::Float(f) => Ok(Value::float(*f)),
+            Self::Decimal(d) => Ok(Value::Decimal(*d)),
+            Self::Date(d) => Ok(Value::Date(*d)),
+            Self::DateTime(us) => Ok(Value::DateTime(*us)),
             Self::Text(s) => Ok(Value::Text(s.as_ref().to_owned())),
         }
+    }
+}
+
+fn eval_value_to_string(val: &EvalValue<'_>) -> String {
+    match val {
+        EvalValue::Null => "NULL".to_owned(),
+        EvalValue::Bool(b) => {
+            if *b {
+                "1".to_owned()
+            } else {
+                "0".to_owned()
+            }
+        }
+        EvalValue::Int(n) => n.to_string(),
+        EvalValue::Float(f) => format!("{}", normalize_f64(*f)),
+        EvalValue::Decimal(d) => d.to_string(),
+        EvalValue::Date(days) => format_date(*days),
+        EvalValue::DateTime(us) => format_datetime(*us),
+        EvalValue::Text(s) => s.as_ref().to_owned(),
     }
 }
 
@@ -1353,33 +1409,160 @@ pub fn resolve_sysvar(
     }
 }
 
+const MAX_TEXT_CHARS: usize = 65_535;
+
+fn coerce_i128_to_tinyint(
+    n: i128,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    match i8::try_from(n) {
+        Ok(v) => Ok(Value::TinyInt(v)),
+        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+        Err(_) => Ok(Value::TinyInt(if n < i128::from(i8::MIN) {
+            i8::MIN
+        } else {
+            i8::MAX
+        })),
+    }
+}
+
+fn coerce_i128_to_int(
+    n: i128,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    match i32::try_from(n) {
+        Ok(v) => Ok(Value::Int(v)),
+        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+        Err(_) => Ok(Value::Int(if n < i128::from(i32::MIN) {
+            i32::MIN
+        } else {
+            i32::MAX
+        })),
+    }
+}
+
+fn coerce_i128_to_bigint(
+    n: i128,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    match i64::try_from(n) {
+        Ok(v) => Ok(Value::BigInt(v)),
+        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+        Err(_) => Ok(Value::BigInt(if n < i128::from(i64::MIN) {
+            i64::MIN
+        } else {
+            i64::MAX
+        })),
+    }
+}
+
+fn finalize_decimal_for_col(
+    d: DecimalVal,
+    precision: u8,
+    scale: u8,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    match d.rescale(precision, scale) {
+        Ok(rescaled) => Ok(Value::Decimal(rescaled)),
+        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+        Err(_) => {
+            let p = precision.clamp(1, MAX_DECIMAL_PRECISION);
+            let max_unscaled = pow10_i128(p) - 1;
+            let clamped = if d.unscaled() < 0 {
+                -max_unscaled
+            } else {
+                max_unscaled
+            };
+            Ok(Value::Decimal(DecimalVal::new(clamped, scale)))
+        }
+    }
+}
+
+fn coerce_string_len(
+    s: Cow<'_, str>,
+    max_chars: usize,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    if s.chars().count() <= max_chars {
+        Ok(Value::Text(s.into_owned()))
+    } else if strict_mode {
+        Err(SqlError::data_too_long(&col.name, row_num))
+    } else {
+        let truncated: String = s.chars().take(max_chars).collect();
+        Ok(Value::Text(truncated))
+    }
+}
+
 pub fn coerce_for_column(
     val: EvalValue<'_>,
     col: &ColumnDef,
     row_num: usize,
     strict_mode: bool,
 ) -> Result<Value, SqlError> {
+    if matches!(val, EvalValue::Null) {
+        return if col.not_null {
+            Err(SqlError::cannot_be_null(&col.name))
+        } else {
+            Ok(Value::Null)
+        };
+    }
+
     match col.col_type {
-        ColumnType::Int => match val {
-            EvalValue::Int(n) => match i32::try_from(n) {
-                Ok(v) => Ok(Value::Int(v)),
-                Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
-                Err(_) => {
-                    let clamped = if n < i128::from(i32::MIN) {
-                        i32::MIN
-                    } else {
-                        i32::MAX
-                    };
-                    Ok(Value::Int(clamped))
-                }
-            },
-            EvalValue::Bool(b) => Ok(Value::Int(i32::from(b))),
-            EvalValue::Null => {
-                if col.not_null {
-                    Err(SqlError::cannot_be_null(&col.name))
+        ColumnType::TinyInt => match val {
+            EvalValue::Int(n) => coerce_i128_to_tinyint(n, col, row_num, strict_mode),
+            EvalValue::Bool(b) => Ok(Value::TinyInt(i8::from(b))),
+            EvalValue::Decimal(d) => {
+                coerce_i128_to_tinyint(d.to_i128_rounded(), col, row_num, strict_mode)
+            }
+            EvalValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+                if (f64::from(i8::MIN)..=f64::from(i8::MAX)).contains(&f) {
+                    Ok(Value::TinyInt(f as i8))
+                } else if strict_mode {
+                    Err(SqlError::out_of_range(&col.name, row_num))
+                } else if f < f64::from(i8::MIN) {
+                    Ok(Value::TinyInt(i8::MIN))
                 } else {
-                    Ok(Value::Null)
+                    Ok(Value::TinyInt(i8::MAX))
                 }
+            }
+            EvalValue::Text(ref s) => {
+                if let Ok(n) = s.trim().parse::<i128>() {
+                    coerce_i128_to_tinyint(n, col, row_num, strict_mode)
+                } else {
+                    Err(SqlError::type_error(
+                        format!(
+                            "Incorrect integer value for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    ))
+                }
+            }
+            EvalValue::Float(_) | EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Null => {
+                Err(SqlError::type_error(
+                    format!(
+                        "Incorrect integer value for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                ))
+            }
+        },
+        ColumnType::Int => match val {
+            EvalValue::Int(n) => coerce_i128_to_int(n, col, row_num, strict_mode),
+            EvalValue::Bool(b) => Ok(Value::Int(i32::from(b))),
+            EvalValue::Decimal(d) => {
+                coerce_i128_to_int(d.to_i128_rounded(), col, row_num, strict_mode)
             }
             EvalValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
                 // Stage 7: Node `mysql2` encodes JS numbers as MYSQL_TYPE_DOUBLE.
@@ -1396,15 +1579,7 @@ pub fn coerce_for_column(
             EvalValue::Text(ref s) => {
                 // Stage 7: PHP PDO default `PARAM_STR` sends integer strings via binary protocol.
                 if let Ok(n) = s.trim().parse::<i128>() {
-                    match i32::try_from(n) {
-                        Ok(v) => Ok(Value::Int(v)),
-                        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
-                        Err(_) => Ok(Value::Int(if n < i128::from(i32::MIN) {
-                            i32::MIN
-                        } else {
-                            i32::MAX
-                        })),
-                    }
+                    coerce_i128_to_int(n, col, row_num, strict_mode)
                 } else {
                     Err(SqlError::type_error(
                         format!(
@@ -1415,34 +1590,21 @@ pub fn coerce_for_column(
                     ))
                 }
             }
-            EvalValue::Float(_) => Err(SqlError::type_error(
-                format!(
-                    "Incorrect integer value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
+            EvalValue::Float(_) | EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Null => {
+                Err(SqlError::type_error(
+                    format!(
+                        "Incorrect integer value for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                ))
+            }
         },
         ColumnType::BigInt => match val {
-            EvalValue::Int(n) => match i64::try_from(n) {
-                Ok(v) => Ok(Value::BigInt(v)),
-                Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
-                Err(_) => {
-                    let clamped = if n < i128::from(i64::MIN) {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    };
-                    Ok(Value::BigInt(clamped))
-                }
-            },
+            EvalValue::Int(n) => coerce_i128_to_bigint(n, col, row_num, strict_mode),
             EvalValue::Bool(b) => Ok(Value::BigInt(i64::from(b))),
-            EvalValue::Null => {
-                if col.not_null {
-                    Err(SqlError::cannot_be_null(&col.name))
-                } else {
-                    Ok(Value::Null)
-                }
+            EvalValue::Decimal(d) => {
+                coerce_i128_to_bigint(d.to_i128_rounded(), col, row_num, strict_mode)
             }
             EvalValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
                 // Stage 7: Node `mysql2` encodes JS numbers as MYSQL_TYPE_DOUBLE.
@@ -1460,15 +1622,7 @@ pub fn coerce_for_column(
             EvalValue::Text(ref s) => {
                 // Stage 7: PHP PDO default `PARAM_STR` sends integer strings via binary protocol.
                 if let Ok(n) = s.trim().parse::<i128>() {
-                    match i64::try_from(n) {
-                        Ok(v) => Ok(Value::BigInt(v)),
-                        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
-                        Err(_) => Ok(Value::BigInt(if n < i128::from(i64::MIN) {
-                            i64::MIN
-                        } else {
-                            i64::MAX
-                        })),
-                    }
+                    coerce_i128_to_bigint(n, col, row_num, strict_mode)
                 } else {
                     Err(SqlError::type_error(
                         format!(
@@ -1479,25 +1633,21 @@ pub fn coerce_for_column(
                     ))
                 }
             }
-            EvalValue::Float(_) => Err(SqlError::type_error(
-                format!(
-                    "Incorrect integer value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
+            EvalValue::Float(_) | EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Null => {
+                Err(SqlError::type_error(
+                    format!(
+                        "Incorrect integer value for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                ))
+            }
         },
         ColumnType::Double => match val {
             EvalValue::Float(f) => Ok(Value::float(f)),
             EvalValue::Int(n) => Ok(Value::float(n as f64)),
             EvalValue::Bool(b) => Ok(Value::float(f64::from(u8::from(b)))),
-            EvalValue::Null => {
-                if col.not_null {
-                    Err(SqlError::cannot_be_null(&col.name))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
+            EvalValue::Decimal(d) => Ok(Value::float(d.to_f64())),
             EvalValue::Text(ref s) => {
                 // Stage 7: allow exact numeric strings for binary-bound DOUBLE params.
                 if let Ok(f) = s.trim().parse::<f64>()
@@ -1514,28 +1664,183 @@ pub fn coerce_for_column(
                     ))
                 }
             }
+            EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Null => {
+                Err(SqlError::type_error(
+                    format!(
+                        "Incorrect double value for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                ))
+            }
         },
+        ColumnType::Decimal { precision, scale } => match val {
+            EvalValue::Decimal(d) => {
+                finalize_decimal_for_col(d, precision, scale, col, row_num, strict_mode)
+            }
+            EvalValue::Int(n) => finalize_decimal_for_col(
+                DecimalVal::from_i128(n),
+                precision,
+                scale,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Bool(b) => finalize_decimal_for_col(
+                DecimalVal::from_i128(i128::from(b)),
+                precision,
+                scale,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Float(f) => {
+                if !f.is_finite() {
+                    return Err(SqlError::out_of_range(&col.name, row_num));
+                }
+                let norm = normalize_f64(f);
+                match DecimalVal::parse_str(&format!("{norm}")) {
+                    Ok(d) => {
+                        finalize_decimal_for_col(d, precision, scale, col, row_num, strict_mode)
+                    }
+                    Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+                    Err(_) => {
+                        let p = precision.clamp(1, MAX_DECIMAL_PRECISION);
+                        let max_unscaled = pow10_i128(p) - 1;
+                        let clamped = if norm < 0.0 {
+                            -max_unscaled
+                        } else {
+                            max_unscaled
+                        };
+                        Ok(Value::Decimal(DecimalVal::new(clamped, scale)))
+                    }
+                }
+            }
+            EvalValue::Text(ref s) => match DecimalVal::parse_str(s) {
+                Ok(d) => finalize_decimal_for_col(d, precision, scale, col, row_num, strict_mode),
+                Err(_) => Err(SqlError::type_error(
+                    format!(
+                        "Incorrect decimal value: '{s}' for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                )),
+            },
+            EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Null => {
+                Err(SqlError::type_error(
+                    format!(
+                        "Incorrect decimal value for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                ))
+            }
+        },
+        ColumnType::Date => match val {
+            EvalValue::Date(d) => Ok(Value::Date(d)),
+            EvalValue::DateTime(us) => Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32)),
+            EvalValue::Text(ref s) => {
+                let parsed = parse_date_str(s).or_else(|_| {
+                    parse_datetime_str(s).map(|us| us.div_euclid(MICROS_PER_DAY) as i32)
+                });
+                match parsed {
+                    Ok(d) => Ok(Value::Date(d)),
+                    Err(_) => Err(SqlError::new(
+                        ErrorCategory::TypeError,
+                        1292,
+                        "22007",
+                        format!(
+                            "Incorrect date value: '{s}' for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    )),
+                }
+            }
+            _ => Err(SqlError::new(
+                ErrorCategory::TypeError,
+                1292,
+                "22007",
+                format!(
+                    "Incorrect date value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )),
+        },
+        ColumnType::DateTime | ColumnType::Timestamp => {
+            let us = match val {
+                EvalValue::DateTime(us) => us,
+                EvalValue::Date(d) => i64::from(d) * MICROS_PER_DAY,
+                EvalValue::Text(ref s) => match parse_datetime_str(s) {
+                    Ok(us) => us,
+                    Err(_) => {
+                        return Err(SqlError::new(
+                            ErrorCategory::TypeError,
+                            1292,
+                            "22007",
+                            format!(
+                                "Incorrect datetime value: '{s}' for column '{}' at row {row_num}",
+                                col.name
+                            ),
+                            None,
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(SqlError::new(
+                        ErrorCategory::TypeError,
+                        1292,
+                        "22007",
+                        format!(
+                            "Incorrect datetime value for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    ));
+                }
+            };
+            if col.col_type == ColumnType::Timestamp && strict_mode && us < 1_000_000 {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!(
+                        "Incorrect datetime value: '{}' for column '{}' at row {row_num}",
+                        format_datetime(us),
+                        col.name
+                    ),
+                    None,
+                ));
+            }
+            Ok(Value::DateTime(us))
+        }
         ColumnType::Varchar(max_chars) => match val {
             EvalValue::Text(s) => {
-                let max = max_chars as usize;
-                let char_len = s.chars().count();
-                if char_len <= max {
-                    Ok(Value::Text(s.into_owned()))
-                } else if strict_mode {
-                    Err(SqlError::data_too_long(&col.name, row_num))
-                } else {
-                    let truncated: String = s.chars().take(max).collect();
-                    Ok(Value::Text(truncated))
-                }
+                coerce_string_len(s, max_chars as usize, col, row_num, strict_mode)
             }
-            EvalValue::Null => {
-                if col.not_null {
-                    Err(SqlError::cannot_be_null(&col.name))
-                } else {
-                    Ok(Value::Null)
-                }
-            }
-            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_) => {
+            EvalValue::Decimal(d) => coerce_string_len(
+                Cow::Owned(d.to_string()),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Date(d) => coerce_string_len(
+                Cow::Owned(format_date(d)),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::DateTime(us) => coerce_string_len(
+                Cow::Owned(format_datetime(us)),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_) | EvalValue::Null => {
                 Err(SqlError::type_error(
                     format!(
                         "Incorrect string value for column '{}' at row {row_num}",
@@ -1545,7 +1850,24 @@ pub fn coerce_for_column(
                 ))
             }
         },
+        ColumnType::Text => match val {
+            EvalValue::Text(s) => coerce_string_len(s, MAX_TEXT_CHARS, col, row_num, strict_mode),
+            other => coerce_string_len(
+                Cow::Owned(eval_value_to_string(&other)),
+                MAX_TEXT_CHARS,
+                col,
+                row_num,
+                strict_mode,
+            ),
+        },
     }
+}
+
+#[derive(Clone, Copy)]
+struct UpsertEvalCtx<'a, 'b> {
+    schema: &'b TableSchema,
+    inserted_row: &'a [Value],
+    row_alias: Option<&'b str>,
 }
 
 pub fn validate_single_table_expr(
@@ -1575,6 +1897,53 @@ pub fn eval_single_table_expr<'a>(
         None => EvalSource::None,
     };
     eval_expr_inner(expr, scope.as_ref(), src, None, ctx, params, context)
+}
+
+pub fn validate_upsert_expr(
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    row_alias: Option<&str>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
+    validate_expr_with_upsert(
+        expr,
+        Some(&scope),
+        None,
+        ctx,
+        params,
+        "field list",
+        false,
+        Some((schema, row_alias)),
+    )
+}
+
+pub fn eval_upsert_expr<'a>(
+    expr: &'a Expr<'a>,
+    schema: &TableSchema,
+    existing_row: &'a [Value],
+    inserted_row: &'a [Value],
+    row_alias: Option<&str>,
+    ctx: EvalCtx<'_>,
+    params: &'a [Value],
+) -> Result<EvalValue<'a>, SqlError> {
+    let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
+    let upsert = UpsertEvalCtx {
+        schema,
+        inserted_row,
+        row_alias,
+    };
+    eval_expr_with_upsert(
+        expr,
+        Some(&scope),
+        EvalSource::Row(existing_row),
+        None,
+        ctx,
+        params,
+        "field list",
+        Some(upsert),
+    )
 }
 
 pub fn eval_single_table_where(
@@ -1640,27 +2009,13 @@ pub fn try_extract_dml_point_pk(
         "where clause",
     )?;
     let pk_type = schema.columns[pk_col].col_type;
-    check_col_const_type_compat(pk_type, &rhs, val_expr.span)?;
-    match (pk_type, rhs) {
-        (_, EvalValue::Null) => Ok(Some(None)),
-        (ColumnType::Int, EvalValue::Int(n)) => {
-            Ok(Some(i32::try_from(n).ok().and_then(|k| {
-                encode_raw_pk_val(ColumnType::Int, &Value::Int(k)).ok()
-            })))
-        }
-        (ColumnType::BigInt, EvalValue::Int(n)) => {
-            Ok(Some(i64::try_from(n).ok().and_then(|k| {
-                encode_raw_pk_val(ColumnType::BigInt, &Value::BigInt(k)).ok()
-            })))
-        }
-        (ColumnType::Varchar(_), EvalValue::Text(s)) => {
-            if s.len() <= MAX_KEY_BYTES {
-                Ok(Some(Some(s.as_bytes().to_vec())))
-            } else {
-                Ok(Some(None))
-            }
-        }
-        _ => Ok(None),
+    match classify_bound_const(pk_type, &rhs, val_expr.span)? {
+        BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => Ok(Some(None)),
+        BoundConst::Exact(val) => match encode_raw_pk_val(pk_type, &val) {
+            Ok(raw_pk) => Ok(Some(Some(raw_pk))),
+            Err(_) => Ok(None),
+        },
+        BoundConst::NonIndexable => Ok(None),
     }
 }
 
@@ -1688,6 +2043,7 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
         | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
@@ -1706,6 +2062,28 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         ExprKind::InList { expr, list, .. } => {
             expr_has_any_column(expr) || list.iter().any(expr_has_any_column)
         }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_has_any_column(expr)
+                || expr_has_any_column(pattern)
+                || escape.as_deref().is_some_and(expr_has_any_column)
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_any_column)
+                || when_clauses
+                    .iter()
+                    .any(|(c, r)| expr_has_any_column(c) || expr_has_any_column(r))
+                || else_expr.as_deref().is_some_and(expr_has_any_column)
+        }
+        ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_any_column),
         ExprKind::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_has_any_column),
     }
 }
@@ -1716,6 +2094,7 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
         | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
@@ -1735,6 +2114,28 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         ExprKind::InList { expr, list, .. } => {
             expr_has_aggregate(expr) || list.iter().any(expr_has_aggregate)
         }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_has_aggregate(expr)
+                || expr_has_aggregate(pattern)
+                || escape.as_deref().is_some_and(expr_has_aggregate)
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_aggregate)
+                || when_clauses
+                    .iter()
+                    .any(|(c, r)| expr_has_aggregate(c) || expr_has_aggregate(r))
+                || else_expr.as_deref().is_some_and(expr_has_aggregate)
+        }
+        ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_aggregate),
     }
 }
 
@@ -1755,6 +2156,7 @@ fn collect_expr_table_refs(
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
         | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
@@ -1784,6 +2186,42 @@ fn collect_expr_table_refs(
             }
             Ok(())
         }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_table_refs(expr, scope, out_tables, out_cols)?;
+            collect_expr_table_refs(pattern, scope, out_tables, out_cols)?;
+            if let Some(esc) = escape {
+                collect_expr_table_refs(esc, scope, out_tables, out_cols)?;
+            }
+            Ok(())
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_table_refs(op, scope, out_tables, out_cols)?;
+            }
+            for (c, r) in when_clauses {
+                collect_expr_table_refs(c, scope, out_tables, out_cols)?;
+                collect_expr_table_refs(r, scope, out_tables, out_cols)?;
+            }
+            if let Some(el) = else_expr {
+                collect_expr_table_refs(el, scope, out_tables, out_cols)?;
+            }
+            Ok(())
+        }
+        ExprKind::FuncCall { args, .. } => {
+            for a in args {
+                collect_expr_table_refs(a, scope, out_tables, out_cols)?;
+            }
+            Ok(())
+        }
         ExprKind::Aggregate { arg, .. } => {
             if let Some(a) = arg {
                 collect_expr_table_refs(a, scope, out_tables, out_cols)?;
@@ -1791,6 +2229,147 @@ fn collect_expr_table_refs(
             Ok(())
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarFunc {
+    Coalesce,
+    IfNull,
+    NullIf,
+    If,
+    Lower,
+    Upper,
+    Length,
+    CharLength,
+    Concat,
+    ConcatWs,
+    Substring,
+    Trim,
+    Ltrim,
+    Rtrim,
+    Left,
+    Right,
+    Replace,
+    Abs,
+    Round,
+    Floor,
+    Ceil,
+    Mod,
+    Now,
+    CurrentDate,
+    Year,
+    Month,
+    Day,
+    LastInsertId,
+}
+
+fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
+    if name.eq_ignore_ascii_case("COALESCE") {
+        Some(ScalarFunc::Coalesce)
+    } else if name.eq_ignore_ascii_case("IFNULL") {
+        Some(ScalarFunc::IfNull)
+    } else if name.eq_ignore_ascii_case("NULLIF") {
+        Some(ScalarFunc::NullIf)
+    } else if name.eq_ignore_ascii_case("IF") {
+        Some(ScalarFunc::If)
+    } else if name.eq_ignore_ascii_case("LOWER") || name.eq_ignore_ascii_case("LCASE") {
+        Some(ScalarFunc::Lower)
+    } else if name.eq_ignore_ascii_case("UPPER") || name.eq_ignore_ascii_case("UCASE") {
+        Some(ScalarFunc::Upper)
+    } else if name.eq_ignore_ascii_case("LENGTH") || name.eq_ignore_ascii_case("OCTET_LENGTH") {
+        Some(ScalarFunc::Length)
+    } else if name.eq_ignore_ascii_case("CHAR_LENGTH")
+        || name.eq_ignore_ascii_case("CHARACTER_LENGTH")
+    {
+        Some(ScalarFunc::CharLength)
+    } else if name.eq_ignore_ascii_case("CONCAT") {
+        Some(ScalarFunc::Concat)
+    } else if name.eq_ignore_ascii_case("CONCAT_WS") {
+        Some(ScalarFunc::ConcatWs)
+    } else if name.eq_ignore_ascii_case("SUBSTRING") || name.eq_ignore_ascii_case("SUBSTR") {
+        Some(ScalarFunc::Substring)
+    } else if name.eq_ignore_ascii_case("TRIM") {
+        Some(ScalarFunc::Trim)
+    } else if name.eq_ignore_ascii_case("LTRIM") {
+        Some(ScalarFunc::Ltrim)
+    } else if name.eq_ignore_ascii_case("RTRIM") {
+        Some(ScalarFunc::Rtrim)
+    } else if name.eq_ignore_ascii_case("LEFT") {
+        Some(ScalarFunc::Left)
+    } else if name.eq_ignore_ascii_case("RIGHT") {
+        Some(ScalarFunc::Right)
+    } else if name.eq_ignore_ascii_case("REPLACE") {
+        Some(ScalarFunc::Replace)
+    } else if name.eq_ignore_ascii_case("ABS") {
+        Some(ScalarFunc::Abs)
+    } else if name.eq_ignore_ascii_case("ROUND") {
+        Some(ScalarFunc::Round)
+    } else if name.eq_ignore_ascii_case("FLOOR") {
+        Some(ScalarFunc::Floor)
+    } else if name.eq_ignore_ascii_case("CEIL") || name.eq_ignore_ascii_case("CEILING") {
+        Some(ScalarFunc::Ceil)
+    } else if name.eq_ignore_ascii_case("MOD") {
+        Some(ScalarFunc::Mod)
+    } else if name.eq_ignore_ascii_case("NOW") || name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") {
+        Some(ScalarFunc::Now)
+    } else if name.eq_ignore_ascii_case("CURRENT_DATE") {
+        Some(ScalarFunc::CurrentDate)
+    } else if name.eq_ignore_ascii_case("YEAR") {
+        Some(ScalarFunc::Year)
+    } else if name.eq_ignore_ascii_case("MONTH") {
+        Some(ScalarFunc::Month)
+    } else if name.eq_ignore_ascii_case("DAY") {
+        Some(ScalarFunc::Day)
+    } else if name.eq_ignore_ascii_case("LAST_INSERT_ID") {
+        Some(ScalarFunc::LastInsertId)
+    } else {
+        None
+    }
+}
+
+impl ScalarFunc {
+    fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
+        let ok = match self {
+            Self::Now | Self::CurrentDate | Self::LastInsertId => argc == 0,
+            Self::Lower
+            | Self::Upper
+            | Self::Length
+            | Self::CharLength
+            | Self::Trim
+            | Self::Ltrim
+            | Self::Rtrim
+            | Self::Abs
+            | Self::Floor
+            | Self::Ceil
+            | Self::Year
+            | Self::Month
+            | Self::Day => argc == 1,
+            Self::IfNull | Self::NullIf | Self::Left | Self::Right | Self::Mod => argc == 2,
+            Self::If | Self::Replace => argc == 3,
+            Self::Round => matches!(argc, 1 | 2),
+            Self::Substring => matches!(argc, 2 | 3),
+            Self::Coalesce | Self::Concat => argc >= 1,
+            Self::ConcatWs => argc >= 2,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(SqlError::syntax(
+                format!("Incorrect parameter count in the call to native function '{name}'"),
+                Some(span),
+            ))
+        }
+    }
+}
+
+fn unknown_function_error(name: &str, span: Span) -> SqlError {
+    SqlError::new(
+        ErrorCategory::Unsupported,
+        1305,
+        "42000",
+        format!("FUNCTION {name} does not exist"),
+        Some(span),
+    )
 }
 
 fn validate_expr(
@@ -1802,6 +2381,29 @@ fn validate_expr(
     context: &str,
     allow_aggregates: bool,
 ) -> Result<(), SqlError> {
+    validate_expr_with_upsert(
+        expr,
+        scope,
+        aliases,
+        ctx,
+        params,
+        context,
+        allow_aggregates,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_expr_with_upsert(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    context: &str,
+    allow_aggregates: bool,
+    upsert_ctx: Option<(&TableSchema, Option<&str>)>,
+) -> Result<(), SqlError> {
     match &expr.kind {
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
@@ -1809,6 +2411,15 @@ fn validate_expr(
         | ExprKind::StrLit(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId => Ok(()),
+        ExprKind::DecLit(raw) => {
+            DecimalVal::parse_str(raw).map_err(|msg| {
+                SqlError::scalar_out_of_range(
+                    format!("Decimal literal '{raw}': {msg}"),
+                    Some(expr.span),
+                )
+            })?;
+            Ok(())
+        }
         ExprKind::SysVar { name, .. } => {
             let _ = resolve_sysvar(name, ctx, expr.span)?;
             Ok(())
@@ -1821,6 +2432,19 @@ fn validate_expr(
             }
         }
         ExprKind::Column { table, column } => {
+            if let Some((schema, Some(row_alias))) = upsert_ctx
+                && let Some(t_ident) = table
+                && t_ident.name.eq_ignore_ascii_case(row_alias)
+            {
+                if schema.find_column(column.name.as_ref()).is_none() {
+                    return Err(SqlError::unknown_column(
+                        &format!("{}.{}", t_ident.name, column.name),
+                        context,
+                        Some(column.span),
+                    ));
+                }
+                return Ok(());
+            }
             if table.is_none()
                 && let Some(am) = aliases
                 && am.find(column.name.as_ref()).is_some()
@@ -1840,12 +2464,28 @@ fn validate_expr(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::Not(e)
-        | ExprKind::IsNull { expr: e, .. } => {
-            validate_expr(e, scope, aliases, ctx, params, context, allow_aggregates)
-        }
+        | ExprKind::IsNull { expr: e, .. } => validate_expr_with_upsert(
+            e,
+            scope,
+            aliases,
+            ctx,
+            params,
+            context,
+            allow_aggregates,
+            upsert_ctx,
+        ),
         ExprKind::Binary { left, right, .. } => {
-            validate_expr(left, scope, aliases, ctx, params, context, allow_aggregates)?;
-            validate_expr(
+            validate_expr_with_upsert(
+                left,
+                scope,
+                aliases,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+                upsert_ctx,
+            )?;
+            validate_expr_with_upsert(
                 right,
                 scope,
                 aliases,
@@ -1853,19 +2493,213 @@ fn validate_expr(
                 params,
                 context,
                 allow_aggregates,
+                upsert_ctx,
             )
         }
         ExprKind::Between {
             expr, low, high, ..
         } => {
-            validate_expr(expr, scope, aliases, ctx, params, context, allow_aggregates)?;
-            validate_expr(low, scope, aliases, ctx, params, context, allow_aggregates)?;
-            validate_expr(high, scope, aliases, ctx, params, context, allow_aggregates)
+            validate_expr_with_upsert(
+                expr,
+                scope,
+                aliases,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+                upsert_ctx,
+            )?;
+            validate_expr_with_upsert(
+                low,
+                scope,
+                aliases,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+                upsert_ctx,
+            )?;
+            validate_expr_with_upsert(
+                high,
+                scope,
+                aliases,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+                upsert_ctx,
+            )
         }
         ExprKind::InList { expr, list, .. } => {
-            validate_expr(expr, scope, aliases, ctx, params, context, allow_aggregates)?;
+            validate_expr_with_upsert(
+                expr,
+                scope,
+                aliases,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+                upsert_ctx,
+            )?;
             for item in list {
-                validate_expr(item, scope, aliases, ctx, params, context, allow_aggregates)?;
+                validate_expr_with_upsert(
+                    item,
+                    scope,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    upsert_ctx,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Like {
+            expr: target,
+            pattern,
+            escape,
+            ..
+        } => {
+            validate_expr_with_upsert(
+                target,
+                scope,
+                aliases,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+                upsert_ctx,
+            )?;
+            validate_expr_with_upsert(
+                pattern,
+                scope,
+                aliases,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+                upsert_ctx,
+            )?;
+            if let Some(esc) = escape {
+                validate_expr_with_upsert(
+                    esc,
+                    scope,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    upsert_ctx,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_expr_with_upsert(
+                    op,
+                    scope,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    upsert_ctx,
+                )?;
+            }
+            for (c, r) in when_clauses {
+                validate_expr_with_upsert(
+                    c,
+                    scope,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    upsert_ctx,
+                )?;
+                validate_expr_with_upsert(
+                    r,
+                    scope,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    upsert_ctx,
+                )?;
+            }
+            if let Some(el) = else_expr {
+                validate_expr_with_upsert(
+                    el,
+                    scope,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    upsert_ctx,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::FuncCall { name, args } => {
+            if name.eq_ignore_ascii_case("VALUES") {
+                let Some((schema, _)) = upsert_ctx else {
+                    return Err(SqlError::syntax(
+                        "VALUES() is only valid inside INSERT ... ON DUPLICATE KEY UPDATE",
+                        Some(expr.span),
+                    ));
+                };
+                if args.len() != 1 {
+                    return Err(SqlError::syntax(
+                        "Incorrect parameter count in the call to native function 'VALUES'",
+                        Some(expr.span),
+                    ));
+                }
+                let ExprKind::Column { table, column } = &args[0].kind else {
+                    return Err(SqlError::syntax(
+                        "VALUES() requires a column name argument",
+                        Some(args[0].span),
+                    ));
+                };
+                if let Some(t) = table
+                    && !t.name.eq_ignore_ascii_case(&schema.name)
+                {
+                    return Err(SqlError::unknown_column(
+                        &format!("{}.{}", t.name, column.name),
+                        context,
+                        Some(column.span),
+                    ));
+                }
+                if schema.find_column(column.name.as_ref()).is_none() {
+                    return Err(SqlError::unknown_column(
+                        column.name.as_ref(),
+                        context,
+                        Some(column.span),
+                    ));
+                }
+                return Ok(());
+            }
+            let func =
+                resolve_scalar_func(name).ok_or_else(|| unknown_function_error(name, expr.span))?;
+            func.validate_arity(name, args.len(), expr.span)?;
+            for a in args {
+                validate_expr_with_upsert(
+                    a,
+                    scope,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    allow_aggregates,
+                    upsert_ctx,
+                )?;
             }
             Ok(())
         }
@@ -1883,11 +2717,141 @@ fn validate_expr(
                         Some(a.span),
                     ));
                 }
-                validate_expr(a, scope, None, ctx, params, context, false)?;
+                validate_expr_with_upsert(a, scope, None, ctx, params, context, false, upsert_ctx)?;
             }
             Ok(())
         }
     }
+}
+
+fn decimal_precision(d: DecimalVal) -> u8 {
+    let mut abs = d.unscaled().unsigned_abs();
+    let mut digits: u8 = if abs == 0 { 1 } else { 0 };
+    while abs > 0 {
+        digits = digits.saturating_add(1);
+        abs /= 10;
+    }
+    digits.max(d.scale().max(1)).min(MAX_DECIMAL_PRECISION)
+}
+
+fn merge_column_types(types: &[ColumnType]) -> ColumnType {
+    if types.is_empty() {
+        return ColumnType::BigInt;
+    }
+    if types.iter().any(|t| matches!(t, ColumnType::Text)) {
+        return ColumnType::Text;
+    }
+    if types.iter().any(|t| matches!(t, ColumnType::Varchar(_))) {
+        let max_len = types
+            .iter()
+            .map(|t| match *t {
+                ColumnType::Varchar(n) => n,
+                _ => 64,
+            })
+            .max()
+            .unwrap_or(255)
+            .max(1);
+        return ColumnType::Varchar(max_len);
+    }
+    let all_temporal = types.iter().all(|t| {
+        matches!(
+            t,
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp
+        )
+    });
+    if all_temporal {
+        return if types.iter().all(|t| matches!(t, ColumnType::Date)) {
+            ColumnType::Date
+        } else {
+            ColumnType::DateTime
+        };
+    }
+    let all_numeric = types.iter().all(|t| {
+        matches!(
+            t,
+            ColumnType::TinyInt
+                | ColumnType::Int
+                | ColumnType::BigInt
+                | ColumnType::Decimal { .. }
+                | ColumnType::Double
+        )
+    });
+    if all_numeric {
+        if types.iter().any(|t| matches!(t, ColumnType::Double)) {
+            return ColumnType::Double;
+        }
+        if types
+            .iter()
+            .any(|t| matches!(t, ColumnType::Decimal { .. }))
+        {
+            let mut max_int: u8 = 1;
+            let mut max_scale: u8 = 0;
+            for t in types {
+                let (int_d, s) = match *t {
+                    ColumnType::Decimal { precision, scale } => {
+                        (precision.saturating_sub(scale), scale)
+                    }
+                    ColumnType::TinyInt => (3, 0),
+                    ColumnType::Int => (10, 0),
+                    ColumnType::BigInt => (19, 0),
+                    _ => (1, 0),
+                };
+                max_int = max_int.max(int_d);
+                max_scale = max_scale.max(s);
+            }
+            let precision = max_int
+                .saturating_add(max_scale)
+                .clamp(1, MAX_DECIMAL_PRECISION);
+            return ColumnType::Decimal {
+                precision,
+                scale: max_scale,
+            };
+        }
+        if types.iter().any(|t| matches!(t, ColumnType::BigInt)) {
+            return ColumnType::BigInt;
+        }
+        if types.iter().any(|t| matches!(t, ColumnType::Int)) {
+            return ColumnType::Int;
+        }
+        return ColumnType::TinyInt;
+    }
+    ColumnType::Varchar(255)
+}
+
+fn infer_common_type(
+    exprs: &[&Expr<'_>],
+    scope: Option<&QueryScope>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<
+    (
+        ColumnType,
+        bool, /* all_not_null */
+        bool, /* any_not_null */
+    ),
+    SqlError,
+> {
+    let mut non_null_types: Vec<ColumnType> = Vec::with_capacity(exprs.len());
+    let mut all_not_null = !exprs.is_empty();
+    let mut any_not_null = false;
+    for e in exprs {
+        if matches!(e.kind, ExprKind::NullLit) {
+            all_not_null = false;
+            continue;
+        }
+        let (ct, nn) = infer_expr_type(e, scope, ctx, params)?;
+        if nn {
+            any_not_null = true;
+        } else {
+            all_not_null = false;
+        }
+        non_null_types.push(ct);
+    }
+    Ok((
+        merge_column_types(&non_null_types),
+        all_not_null,
+        any_not_null,
+    ))
 }
 
 fn infer_expr_type(
@@ -1899,6 +2863,21 @@ fn infer_expr_type(
     match &expr.kind {
         ExprKind::NullLit => Ok((ColumnType::BigInt, false)),
         ExprKind::BoolLit(_) | ExprKind::IntLit(_) => Ok((ColumnType::BigInt, true)),
+        ExprKind::DecLit(raw) => {
+            let d = DecimalVal::parse_str(raw).map_err(|msg| {
+                SqlError::scalar_out_of_range(
+                    format!("Decimal literal '{raw}': {msg}"),
+                    Some(expr.span),
+                )
+            })?;
+            Ok((
+                ColumnType::Decimal {
+                    precision: decimal_precision(d),
+                    scale: d.scale(),
+                },
+                true,
+            ))
+        }
         ExprKind::StrLit(s) => Ok((ColumnType::Varchar(s.chars().count() as u32), true)),
         ExprKind::SysVar { name, .. } => {
             let (ct, _) = resolve_sysvar(name, ctx, expr.span)?;
@@ -1918,8 +2897,16 @@ fn infer_expr_type(
                 .get(*idx)
                 .ok_or_else(|| SqlError::unbound_placeholder(Some(expr.span)))?;
             let ct = match val {
-                Value::Int(_) | Value::BigInt(_) | Value::Null => ColumnType::BigInt,
+                Value::TinyInt(_) | Value::Int(_) | Value::BigInt(_) | Value::Null => {
+                    ColumnType::BigInt
+                }
                 Value::Float(_) => ColumnType::Double,
+                Value::Decimal(d) => ColumnType::Decimal {
+                    precision: decimal_precision(*d),
+                    scale: d.scale(),
+                },
+                Value::Date(_) => ColumnType::Date,
+                Value::DateTime(_) => ColumnType::DateTime,
                 Value::Text(s) => ColumnType::Varchar(s.chars().count() as u32),
             };
             Ok((ct, !matches!(val, Value::Null)))
@@ -1935,16 +2922,19 @@ fn infer_expr_type(
         }
         ExprKind::UnaryPos(e) | ExprKind::UnaryNeg(e) => {
             let (ct, nn) = infer_expr_type(e, scope, ctx, params)?;
-            let out_ct = if ct == ColumnType::Double {
-                ColumnType::Double
-            } else {
-                ColumnType::BigInt
+            let out_ct = match ct {
+                ColumnType::Double => ColumnType::Double,
+                ColumnType::Decimal { precision, scale } => {
+                    ColumnType::Decimal { precision, scale }
+                }
+                _ => ColumnType::BigInt,
             };
             Ok((out_ct, nn))
         }
-        ExprKind::Not(_) | ExprKind::Between { .. } | ExprKind::InList { .. } => {
-            Ok((ColumnType::BigInt, false))
-        }
+        ExprKind::Not(_)
+        | ExprKind::Between { .. }
+        | ExprKind::InList { .. }
+        | ExprKind::Like { .. } => Ok((ColumnType::BigInt, false)),
         ExprKind::IsNull { .. } => Ok((ColumnType::BigInt, true)),
         ExprKind::Binary { op, left, right } => match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
@@ -1952,31 +2942,314 @@ fn infer_expr_type(
                 let (rt, rnn) = infer_expr_type(right, scope, ctx, params)?;
                 let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
                     ColumnType::Double
+                } else if matches!(lt, ColumnType::Decimal { .. })
+                    || matches!(rt, ColumnType::Decimal { .. })
+                {
+                    let ls = match lt {
+                        ColumnType::Decimal { scale, .. } => scale,
+                        _ => 0,
+                    };
+                    let rs = match rt {
+                        ColumnType::Decimal { scale, .. } => scale,
+                        _ => 0,
+                    };
+                    let out_scale = if *op == BinaryOp::Mul {
+                        ls.saturating_add(rs).min(MAX_DECIMAL_SCALE)
+                    } else {
+                        ls.max(rs)
+                    };
+                    ColumnType::Decimal {
+                        precision: MAX_DECIMAL_PRECISION,
+                        scale: out_scale,
+                    }
                 } else {
                     ColumnType::BigInt
                 };
                 Ok((out_ct, lnn && rnn))
             }
+            BinaryOp::Div => {
+                let (lt, _) = infer_expr_type(left, scope, ctx, params)?;
+                let (rt, _) = infer_expr_type(right, scope, ctx, params)?;
+                let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
+                    ColumnType::Double
+                } else {
+                    let ls = match lt {
+                        ColumnType::Decimal { scale, .. } => scale,
+                        _ => 0,
+                    };
+                    ColumnType::Decimal {
+                        precision: MAX_DECIMAL_PRECISION,
+                        scale: ls.saturating_add(4).min(MAX_DECIMAL_SCALE),
+                    }
+                };
+                Ok((out_ct, false))
+            }
+            BinaryOp::Mod => {
+                let (lt, _) = infer_expr_type(left, scope, ctx, params)?;
+                let (rt, _) = infer_expr_type(right, scope, ctx, params)?;
+                let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
+                    ColumnType::Double
+                } else if matches!(lt, ColumnType::Decimal { .. })
+                    || matches!(rt, ColumnType::Decimal { .. })
+                {
+                    let ls = match lt {
+                        ColumnType::Decimal { scale, .. } => scale,
+                        _ => 0,
+                    };
+                    let rs = match rt {
+                        ColumnType::Decimal { scale, .. } => scale,
+                        _ => 0,
+                    };
+                    ColumnType::Decimal {
+                        precision: MAX_DECIMAL_PRECISION,
+                        scale: ls.max(rs),
+                    }
+                } else {
+                    ColumnType::BigInt
+                };
+                Ok((out_ct, false))
+            }
             _ => Ok((ColumnType::BigInt, false)),
         },
+        ExprKind::Case {
+            when_clauses,
+            else_expr,
+            ..
+        } => {
+            let mut branches: Vec<&Expr<'_>> = Vec::with_capacity(when_clauses.len() + 1);
+            for (_, r) in when_clauses {
+                branches.push(r);
+            }
+            if let Some(el) = else_expr {
+                branches.push(el);
+            }
+            let (ct, all_nn, _) = infer_common_type(&branches, scope, ctx, params)?;
+            Ok((ct, else_expr.is_some() && all_nn))
+        }
+        ExprKind::FuncCall { name, args } => {
+            let func =
+                resolve_scalar_func(name).ok_or_else(|| unknown_function_error(name, expr.span))?;
+            func.validate_arity(name, args.len(), expr.span)?;
+            match func {
+                ScalarFunc::Coalesce => {
+                    let refs: Vec<&Expr<'_>> = args.iter().collect();
+                    let (ct, _, any_nn) = infer_common_type(&refs, scope, ctx, params)?;
+                    Ok((ct, any_nn))
+                }
+                ScalarFunc::IfNull => {
+                    let refs = [&args[0], &args[1]];
+                    let (ct, _, any_nn) = infer_common_type(&refs, scope, ctx, params)?;
+                    Ok((ct, any_nn))
+                }
+                ScalarFunc::NullIf => {
+                    let (ct, _) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    Ok((ct, false))
+                }
+                ScalarFunc::If => {
+                    let refs = [&args[1], &args[2]];
+                    let (ct, all_nn, _) = infer_common_type(&refs, scope, ctx, params)?;
+                    Ok((ct, all_nn))
+                }
+                ScalarFunc::Lower
+                | ScalarFunc::Upper
+                | ScalarFunc::Trim
+                | ScalarFunc::Ltrim
+                | ScalarFunc::Rtrim => {
+                    let (ct, nn) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    let out = match ct {
+                        ColumnType::Text => ColumnType::Text,
+                        ColumnType::Varchar(n) => ColumnType::Varchar(n),
+                        _ => ColumnType::Varchar(255),
+                    };
+                    Ok((out, nn))
+                }
+                ScalarFunc::Substring | ScalarFunc::Left | ScalarFunc::Right => {
+                    let (ct0, mut all_nn) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    for a in &args[1..] {
+                        let (_, nn) = infer_expr_type(a, scope, ctx, params)?;
+                        all_nn = all_nn && nn;
+                    }
+                    let out = match ct0 {
+                        ColumnType::Text => ColumnType::Text,
+                        ColumnType::Varchar(n) => ColumnType::Varchar(n),
+                        _ => ColumnType::Varchar(255),
+                    };
+                    Ok((out, all_nn))
+                }
+                ScalarFunc::Replace => {
+                    let (ct0, mut all_nn) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    for a in &args[1..] {
+                        let (_, nn) = infer_expr_type(a, scope, ctx, params)?;
+                        all_nn = all_nn && nn;
+                    }
+                    let out = if ct0 == ColumnType::Text {
+                        ColumnType::Text
+                    } else {
+                        ColumnType::Varchar(255)
+                    };
+                    Ok((out, all_nn))
+                }
+                ScalarFunc::Concat => {
+                    let mut all_nn = true;
+                    let mut has_text = false;
+                    for a in args {
+                        let (ct, nn) = infer_expr_type(a, scope, ctx, params)?;
+                        all_nn = all_nn && nn;
+                        if ct == ColumnType::Text {
+                            has_text = true;
+                        }
+                    }
+                    Ok((
+                        if has_text {
+                            ColumnType::Text
+                        } else {
+                            ColumnType::Varchar(255)
+                        },
+                        all_nn,
+                    ))
+                }
+                ScalarFunc::ConcatWs => {
+                    let (ct0, nn0) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    let mut has_text = ct0 == ColumnType::Text;
+                    for a in &args[1..] {
+                        let (ct, _) = infer_expr_type(a, scope, ctx, params)?;
+                        if ct == ColumnType::Text {
+                            has_text = true;
+                        }
+                    }
+                    Ok((
+                        if has_text {
+                            ColumnType::Text
+                        } else {
+                            ColumnType::Varchar(255)
+                        },
+                        nn0,
+                    ))
+                }
+                ScalarFunc::Length
+                | ScalarFunc::CharLength
+                | ScalarFunc::Floor
+                | ScalarFunc::Ceil => {
+                    let (_, nn) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    Ok((ColumnType::BigInt, nn))
+                }
+                ScalarFunc::Abs => {
+                    let (ct, nn) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    let out = match ct {
+                        ColumnType::Double | ColumnType::Varchar(_) | ColumnType::Text => {
+                            ColumnType::Double
+                        }
+                        ColumnType::Decimal { precision, scale } => {
+                            ColumnType::Decimal { precision, scale }
+                        }
+                        _ => ColumnType::BigInt,
+                    };
+                    Ok((out, nn))
+                }
+                ScalarFunc::Round => {
+                    let (ct, mut nn) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    if let Some(d_arg) = args.get(1) {
+                        let (_, dnn) = infer_expr_type(d_arg, scope, ctx, params)?;
+                        nn = nn && dnn;
+                    }
+                    let out = match ct {
+                        ColumnType::Double | ColumnType::Varchar(_) | ColumnType::Text => {
+                            ColumnType::Double
+                        }
+                        ColumnType::Decimal { precision, scale } => {
+                            let out_scale = match args.get(1) {
+                                None
+                                | Some(Expr {
+                                    kind: ExprKind::UnaryNeg(_),
+                                    ..
+                                }) => 0,
+                                Some(Expr {
+                                    kind: ExprKind::IntLit(d),
+                                    ..
+                                }) => {
+                                    if *d <= 0 {
+                                        0
+                                    } else {
+                                        (*d).min(i128::from(scale)) as u8
+                                    }
+                                }
+                                Some(_) => scale,
+                            };
+                            ColumnType::Decimal {
+                                precision,
+                                scale: out_scale,
+                            }
+                        }
+                        _ => ColumnType::BigInt,
+                    };
+                    Ok((out, nn))
+                }
+                ScalarFunc::Mod => {
+                    let (lt, _) = infer_expr_type(&args[0], scope, ctx, params)?;
+                    let (rt, _) = infer_expr_type(&args[1], scope, ctx, params)?;
+                    let out_ct = if lt == ColumnType::Double || rt == ColumnType::Double {
+                        ColumnType::Double
+                    } else if matches!(lt, ColumnType::Decimal { .. })
+                        || matches!(rt, ColumnType::Decimal { .. })
+                    {
+                        let ls = match lt {
+                            ColumnType::Decimal { scale, .. } => scale,
+                            _ => 0,
+                        };
+                        let rs = match rt {
+                            ColumnType::Decimal { scale, .. } => scale,
+                            _ => 0,
+                        };
+                        ColumnType::Decimal {
+                            precision: MAX_DECIMAL_PRECISION,
+                            scale: ls.max(rs),
+                        }
+                    } else {
+                        ColumnType::BigInt
+                    };
+                    Ok((out_ct, false))
+                }
+                ScalarFunc::Now => Ok((ColumnType::DateTime, true)),
+                ScalarFunc::CurrentDate => Ok((ColumnType::Date, true)),
+                ScalarFunc::Year | ScalarFunc::Month | ScalarFunc::Day => {
+                    Ok((ColumnType::BigInt, false))
+                }
+                ScalarFunc::LastInsertId => Ok((ColumnType::BigInt, true)),
+            }
+        }
         ExprKind::Aggregate { func, arg } => match func {
             AggFunc::CountStar | AggFunc::Count => Ok((ColumnType::BigInt, true)),
             AggFunc::Sum => {
-                let is_dbl = if let Some(a) = arg {
-                    infer_expr_type(a, scope, ctx, params)?.0 == ColumnType::Double
+                let arg_ct = if let Some(a) = arg {
+                    infer_expr_type(a, scope, ctx, params)?.0
                 } else {
-                    false
+                    ColumnType::BigInt
                 };
-                Ok((
-                    if is_dbl {
-                        ColumnType::Double
-                    } else {
-                        ColumnType::BigInt
+                let out_ct = match arg_ct {
+                    ColumnType::Double => ColumnType::Double,
+                    ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
+                        precision: MAX_DECIMAL_PRECISION,
+                        scale,
                     },
-                    false,
-                ))
+                    _ => ColumnType::BigInt,
+                };
+                Ok((out_ct, false))
             }
-            AggFunc::Avg => Ok((ColumnType::Double, false)),
+            AggFunc::Avg => {
+                let arg_ct = if let Some(a) = arg {
+                    infer_expr_type(a, scope, ctx, params)?.0
+                } else {
+                    ColumnType::Double
+                };
+                let out_ct = match arg_ct {
+                    ColumnType::Decimal { scale, .. } => ColumnType::Decimal {
+                        precision: MAX_DECIMAL_PRECISION,
+                        scale: scale.saturating_add(4).min(MAX_DECIMAL_SCALE),
+                    },
+                    _ => ColumnType::Double,
+                };
+                Ok((out_ct, false))
+            }
             AggFunc::Min | AggFunc::Max => {
                 let (ct, _) = if let Some(a) = arg {
                     infer_expr_type(a, scope, ctx, params)?
@@ -1997,13 +3270,25 @@ fn check_col_const_type_compat(
     match (col_type, rhs) {
         (_, EvalValue::Null) => Ok(()),
         (
-            ColumnType::Int | ColumnType::BigInt | ColumnType::Double,
-            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_),
+            ColumnType::TinyInt
+            | ColumnType::Int
+            | ColumnType::BigInt
+            | ColumnType::Double
+            | ColumnType::Decimal { .. },
+            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_) | EvalValue::Decimal(_),
         ) => Ok(()),
-        (ColumnType::Varchar(_), EvalValue::Text(_)) => Ok(()),
-        (ColumnType::Int | ColumnType::BigInt | ColumnType::Double, EvalValue::Text(s)) => {
+        (
+            ColumnType::TinyInt
+            | ColumnType::Int
+            | ColumnType::BigInt
+            | ColumnType::Double
+            | ColumnType::Decimal { .. },
+            EvalValue::Text(s),
+        ) => {
             // Stage 7: allow exact numeric strings (e.g. PHP PDO default PARAM_STR bindings).
-            if s.trim().parse::<i128>().is_ok() || s.trim().parse::<f64>().is_ok_and(f64::is_finite)
+            if s.trim().parse::<i128>().is_ok()
+                || DecimalVal::parse_str(s).is_ok()
+                || s.trim().parse::<f64>().is_ok_and(f64::is_finite)
             {
                 Ok(())
             } else {
@@ -2013,12 +3298,48 @@ fn check_col_const_type_compat(
                 ))
             }
         }
-        (ColumnType::Varchar(_), EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_)) => {
-            Err(SqlError::type_error(
-                "Cannot compare VARCHAR column against numeric literal",
-                Some(span),
-            ))
+        (
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
+            EvalValue::Date(_) | EvalValue::DateTime(_),
+        ) => Ok(()),
+        (ColumnType::Date, EvalValue::Text(s)) => {
+            if parse_date_str(s).is_ok() || parse_datetime_str(s).is_ok() {
+                Ok(())
+            } else {
+                Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect DATE value: '{s}'"),
+                    Some(span),
+                ))
+            }
         }
+        (ColumnType::DateTime | ColumnType::Timestamp, EvalValue::Text(s)) => {
+            if parse_datetime_str(s).is_ok() {
+                Ok(())
+            } else {
+                Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect DATETIME value: '{s}'"),
+                    Some(span),
+                ))
+            }
+        }
+        (ColumnType::Varchar(_) | ColumnType::Text, EvalValue::Text(_)) => Ok(()),
+        (
+            ColumnType::Varchar(_) | ColumnType::Text,
+            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_) | EvalValue::Decimal(_),
+        ) => Err(SqlError::type_error(
+            "Cannot compare VARCHAR column against numeric literal",
+            Some(span),
+        )),
+        _ => Err(SqlError::type_error(
+            "Cannot compare incompatible column and literal types",
+            Some(span),
+        )),
     }
 }
 
@@ -2036,6 +3357,15 @@ fn compare_eval_values(
         (EvalValue::Bool(a), EvalValue::Bool(b)) => a.cmp(b),
         (EvalValue::Bool(a), EvalValue::Int(b)) => i128::from(*a).cmp(b),
         (EvalValue::Int(a), EvalValue::Bool(b)) => a.cmp(&i128::from(*b)),
+        (EvalValue::Decimal(a), EvalValue::Decimal(b)) => a.cmp_numeric(*b),
+        (EvalValue::Decimal(a), EvalValue::Int(b)) => a.cmp_numeric(DecimalVal::from_i128(*b)),
+        (EvalValue::Int(a), EvalValue::Decimal(b)) => DecimalVal::from_i128(*a).cmp_numeric(*b),
+        (EvalValue::Decimal(a), EvalValue::Bool(b)) => {
+            a.cmp_numeric(DecimalVal::from_i128(i128::from(*b)))
+        }
+        (EvalValue::Bool(a), EvalValue::Decimal(b)) => {
+            DecimalVal::from_i128(i128::from(*a)).cmp_numeric(*b)
+        }
         (EvalValue::Float(a), EvalValue::Float(b)) => {
             normalize_f64(*a).total_cmp(&normalize_f64(*b))
         }
@@ -2051,11 +3381,77 @@ fn compare_eval_values(
         (EvalValue::Float(a), EvalValue::Bool(b)) => {
             normalize_f64(*a).total_cmp(&normalize_f64(f64::from(u8::from(*b))))
         }
+        (EvalValue::Decimal(a), EvalValue::Float(b)) => {
+            normalize_f64(a.to_f64()).total_cmp(&normalize_f64(*b))
+        }
+        (EvalValue::Float(a), EvalValue::Decimal(b)) => {
+            normalize_f64(*a).total_cmp(&normalize_f64(b.to_f64()))
+        }
+        (EvalValue::Date(a), EvalValue::Date(b)) => a.cmp(b),
+        (EvalValue::DateTime(a), EvalValue::DateTime(b)) => a.cmp(b),
+        (EvalValue::Date(a), EvalValue::DateTime(b)) => (i64::from(*a) * MICROS_PER_DAY).cmp(b),
+        (EvalValue::DateTime(a), EvalValue::Date(b)) => a.cmp(&(i64::from(*b) * MICROS_PER_DAY)),
+        (EvalValue::Date(a), EvalValue::Text(s)) => {
+            if let Ok(b) = parse_date_str(s) {
+                a.cmp(&b)
+            } else if let Ok(b_us) = parse_datetime_str(s) {
+                (i64::from(*a) * MICROS_PER_DAY).cmp(&b_us)
+            } else {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect DATE value: '{s}'"),
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Text(s), EvalValue::Date(b)) => {
+            if let Ok(a) = parse_date_str(s) {
+                a.cmp(b)
+            } else if let Ok(a_us) = parse_datetime_str(s) {
+                a_us.cmp(&(i64::from(*b) * MICROS_PER_DAY))
+            } else {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect DATE value: '{s}'"),
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::DateTime(a), EvalValue::Text(s)) => match parse_datetime_str(s) {
+            Ok(b_us) => a.cmp(&b_us),
+            Err(_) => {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect DATETIME value: '{s}'"),
+                    Some(span),
+                ));
+            }
+        },
+        (EvalValue::Text(s), EvalValue::DateTime(b)) => match parse_datetime_str(s) {
+            Ok(a_us) => a_us.cmp(b),
+            Err(_) => {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect DATETIME value: '{s}'"),
+                    Some(span),
+                ));
+            }
+        },
         (EvalValue::Text(a), EvalValue::Text(b)) => a.as_ref().cmp(b.as_ref()),
         // Stage 7: allow comparing numeric values against exact numeric strings (PDO PARAM_STR).
         (EvalValue::Int(a), EvalValue::Text(s)) => {
             if let Ok(b) = s.trim().parse::<i128>() {
                 a.cmp(&b)
+            } else if let Ok(d) = DecimalVal::parse_str(s) {
+                DecimalVal::from_i128(*a).cmp_numeric(d)
             } else if let Ok(b) = s.trim().parse::<f64>()
                 && b.is_finite()
             {
@@ -2070,10 +3466,40 @@ fn compare_eval_values(
         (EvalValue::Text(s), EvalValue::Int(b)) => {
             if let Ok(a) = s.trim().parse::<i128>() {
                 a.cmp(b)
+            } else if let Ok(d) = DecimalVal::parse_str(s) {
+                d.cmp_numeric(DecimalVal::from_i128(*b))
             } else if let Ok(a) = s.trim().parse::<f64>()
                 && a.is_finite()
             {
                 normalize_f64(a).total_cmp(&normalize_f64(*b as f64))
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Decimal(a), EvalValue::Text(s)) => {
+            if let Ok(b) = DecimalVal::parse_str(s) {
+                a.cmp_numeric(b)
+            } else if let Ok(b) = s.trim().parse::<f64>()
+                && b.is_finite()
+            {
+                normalize_f64(a.to_f64()).total_cmp(&normalize_f64(b))
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Text(s), EvalValue::Decimal(b)) => {
+            if let Ok(a) = DecimalVal::parse_str(s) {
+                a.cmp_numeric(*b)
+            } else if let Ok(a) = s.trim().parse::<f64>()
+                && a.is_finite()
+            {
+                normalize_f64(a).total_cmp(&normalize_f64(b.to_f64()))
             } else {
                 return Err(SqlError::type_error(
                     "Cannot compare incompatible types (string vs numeric)",
@@ -2107,7 +3533,7 @@ fn compare_eval_values(
         }
         _ => {
             return Err(SqlError::type_error(
-                "Cannot compare incompatible types (string vs numeric)",
+                "Cannot compare incompatible types",
                 Some(span),
             ));
         }
@@ -2124,6 +3550,88 @@ fn compare_eval_values(
     Ok(TriBool::from_bool(b))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikeToken {
+    AnySeq,
+    AnyChar,
+    Literal(char),
+}
+
+fn parse_like_tokens(pat: &str, escape: Option<char>) -> Vec<LikeToken> {
+    let mut tokens = Vec::with_capacity(pat.len());
+    let mut chars = pat.chars();
+    while let Some(c) = chars.next() {
+        if Some(c) == escape {
+            tokens.push(LikeToken::Literal(chars.next().unwrap_or(c)));
+        } else if c == '%' {
+            if tokens.last() != Some(&LikeToken::AnySeq) {
+                tokens.push(LikeToken::AnySeq);
+            }
+        } else if c == '_' {
+            tokens.push(LikeToken::AnyChar);
+        } else {
+            tokens.push(LikeToken::Literal(c));
+        }
+    }
+    tokens
+}
+
+#[inline]
+fn like_char_eq(a: char, b: char, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+/// Iterative O(N*M) two-pointer UTF-8 SQL `LIKE` matcher (zero recursion, zero exponential
+/// backtracking on repeated `%` wildcards).
+fn sql_like_match(text: &str, pat: &str, escape: Option<char>, case_insensitive: bool) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let p = parse_like_tokens(pat, escape);
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() {
+            match p[pi] {
+                LikeToken::AnySeq => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                LikeToken::AnyChar => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                LikeToken::Literal(pc) if like_char_eq(t[ti], pc, case_insensitive) => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == LikeToken::AnySeq {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 fn eval_bool_inner(
     expr: &Expr<'_>,
     scope: Option<&QueryScope>,
@@ -2133,19 +3641,35 @@ fn eval_bool_inner(
     params: &[Value],
     context: &str,
 ) -> Result<TriBool, SqlError> {
+    eval_bool_with_upsert(expr, scope, src, aliases, ctx, params, context, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_bool_with_upsert(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    src: EvalSource<'_>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    context: &str,
+    upsert: Option<UpsertEvalCtx<'_, '_>>,
+) -> Result<TriBool, SqlError> {
     match &expr.kind {
         ExprKind::NullLit => Ok(TriBool::Unknown),
         ExprKind::BoolLit(b) => Ok(TriBool::from_bool(*b)),
-        ExprKind::Not(inner) => {
-            Ok(eval_bool_inner(inner, scope, src, aliases, ctx, params, context)?.not())
-        }
+        ExprKind::Not(inner) => Ok(eval_bool_with_upsert(
+            inner, scope, src, aliases, ctx, params, context, upsert,
+        )?
+        .not()),
         ExprKind::Binary {
             op: BinaryOp::And,
             left,
             right,
         } => {
-            let l = eval_bool_inner(left, scope, src, aliases, ctx, params, context)?;
-            let r = eval_bool_inner(right, scope, src, aliases, ctx, params, context)?;
+            let l = eval_bool_with_upsert(left, scope, src, aliases, ctx, params, context, upsert)?;
+            let r =
+                eval_bool_with_upsert(right, scope, src, aliases, ctx, params, context, upsert)?;
             Ok(l.and(r))
         }
         ExprKind::Binary {
@@ -2153,15 +3677,17 @@ fn eval_bool_inner(
             left,
             right,
         } => {
-            let l = eval_bool_inner(left, scope, src, aliases, ctx, params, context)?;
-            let r = eval_bool_inner(right, scope, src, aliases, ctx, params, context)?;
+            let l = eval_bool_with_upsert(left, scope, src, aliases, ctx, params, context, upsert)?;
+            let r =
+                eval_bool_with_upsert(right, scope, src, aliases, ctx, params, context, upsert)?;
             Ok(l.or(r))
         }
         ExprKind::IsNull {
             expr: inner,
             negated,
         } => {
-            let v = eval_expr_inner(inner, scope, src, aliases, ctx, params, context)?;
+            let v =
+                eval_expr_with_upsert(inner, scope, src, aliases, ctx, params, context, upsert)?;
             let is_null = matches!(v, EvalValue::Null);
             Ok(TriBool::from_bool(if *negated {
                 !is_null
@@ -2175,9 +3701,11 @@ fn eval_bool_inner(
             high,
             negated,
         } => {
-            let v = eval_expr_inner(target, scope, src, aliases, ctx, params, context)?;
-            let lo = eval_expr_inner(low, scope, src, aliases, ctx, params, context)?;
-            let hi = eval_expr_inner(high, scope, src, aliases, ctx, params, context)?;
+            let v =
+                eval_expr_with_upsert(target, scope, src, aliases, ctx, params, context, upsert)?;
+            let lo = eval_expr_with_upsert(low, scope, src, aliases, ctx, params, context, upsert)?;
+            let hi =
+                eval_expr_with_upsert(high, scope, src, aliases, ctx, params, context, upsert)?;
             let ge = compare_eval_values(&v, &lo, BinaryOp::GtEq, expr.span)?;
             let le = compare_eval_values(&v, &hi, BinaryOp::LtEq, expr.span)?;
             let res = ge.and(le);
@@ -2188,14 +3716,68 @@ fn eval_bool_inner(
             list,
             negated,
         } => {
-            let v = eval_expr_inner(target, scope, src, aliases, ctx, params, context)?;
+            let v =
+                eval_expr_with_upsert(target, scope, src, aliases, ctx, params, context, upsert)?;
             let mut acc = TriBool::False;
             for item in list {
-                let iv = eval_expr_inner(item, scope, src, aliases, ctx, params, context)?;
+                let iv =
+                    eval_expr_with_upsert(item, scope, src, aliases, ctx, params, context, upsert)?;
                 let eq = compare_eval_values(&v, &iv, BinaryOp::Eq, expr.span)?;
                 acc = acc.or(eq);
             }
             Ok(if *negated { acc.not() } else { acc })
+        }
+        ExprKind::Like {
+            expr: target,
+            pattern,
+            escape,
+            negated,
+        } => {
+            let val =
+                eval_expr_with_upsert(target, scope, src, aliases, ctx, params, context, upsert)?;
+            let pat =
+                eval_expr_with_upsert(pattern, scope, src, aliases, ctx, params, context, upsert)?;
+            let esc_val = match escape {
+                Some(e) => Some(eval_expr_with_upsert(
+                    e, scope, src, aliases, ctx, params, context, upsert,
+                )?),
+                None => None,
+            };
+            if matches!(esc_val, Some(EvalValue::Null)) {
+                return Ok(TriBool::Unknown);
+            }
+            let esc_char = match esc_val {
+                None => Some('\\'),
+                Some(ref ev) => {
+                    let es = eval_value_to_string(ev);
+                    let mut chars = es.chars();
+                    match (chars.next(), chars.next()) {
+                        (None, _) => None,
+                        (Some(c), None) => Some(c),
+                        (Some(_), Some(_)) => {
+                            return Err(SqlError::new(
+                                ErrorCategory::Syntax,
+                                1210,
+                                "HY000",
+                                "Incorrect arguments to ESCAPE",
+                                Some(expr.span),
+                            ));
+                        }
+                    }
+                }
+            };
+            if matches!(val, EvalValue::Null) || matches!(pat, EvalValue::Null) {
+                return Ok(TriBool::Unknown);
+            }
+            let text_str = eval_value_to_string(&val);
+            let pat_str = eval_value_to_string(&pat);
+            let case_insensitive = ctx.config.collation_connection.ends_with("_ci");
+            let matched = sql_like_match(&text_str, &pat_str, esc_char, case_insensitive);
+            Ok(TriBool::from_bool(if *negated {
+                !matched
+            } else {
+                matched
+            }))
         }
         ExprKind::Binary {
             op:
@@ -2208,30 +3790,619 @@ fn eval_bool_inner(
             left,
             right,
         } => {
-            let l = eval_expr_inner(left, scope, src, aliases, ctx, params, context)?;
-            let r = eval_expr_inner(right, scope, src, aliases, ctx, params, context)?;
+            let l = eval_expr_with_upsert(left, scope, src, aliases, ctx, params, context, upsert)?;
+            let r =
+                eval_expr_with_upsert(right, scope, src, aliases, ctx, params, context, upsert)?;
             compare_eval_values(&l, &r, *op, expr.span)
         }
-        _ => match eval_expr_inner(expr, scope, src, aliases, ctx, params, context)? {
-            EvalValue::Null => Ok(TriBool::Unknown),
-            EvalValue::Bool(b) => Ok(TriBool::from_bool(b)),
-            EvalValue::Int(n) => Ok(TriBool::from_bool(n != 0)),
-            EvalValue::Float(f) => Ok(TriBool::from_bool(f != 0.0)),
-            EvalValue::Text(_) => Err(SqlError::type_error(
-                "Boolean expression expected",
-                Some(expr.span),
-            )),
-        },
+        _ => {
+            match eval_expr_with_upsert(expr, scope, src, aliases, ctx, params, context, upsert)? {
+                EvalValue::Null => Ok(TriBool::Unknown),
+                EvalValue::Bool(b) => Ok(TriBool::from_bool(b)),
+                EvalValue::Int(n) => Ok(TriBool::from_bool(n != 0)),
+                EvalValue::Float(f) => Ok(TriBool::from_bool(f != 0.0)),
+                EvalValue::Decimal(d) => Ok(TriBool::from_bool(!d.is_zero())),
+                EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Text(_) => Err(
+                    SqlError::type_error("Boolean expression expected", Some(expr.span)),
+                ),
+            }
+        }
     }
 }
 
 fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
     match val {
         Value::Null => EvalValue::Null,
+        Value::TinyInt(v) => EvalValue::Int(i128::from(*v)),
         Value::Int(v) => EvalValue::Int(i128::from(*v)),
         Value::BigInt(v) => EvalValue::Int(i128::from(*v)),
         Value::Float(v) => EvalValue::Float(*v),
+        Value::Decimal(d) => EvalValue::Decimal(*d),
+        Value::Date(d) => EvalValue::Date(*d),
+        Value::DateTime(us) => EvalValue::DateTime(*us),
         Value::Text(s) => EvalValue::Text(Cow::Borrowed(s.as_str())),
+    }
+}
+
+#[inline]
+fn eval_as_f64(val: &EvalValue<'_>) -> Option<f64> {
+    match val {
+        EvalValue::Float(f) => Some(*f),
+        EvalValue::Int(n) => Some(*n as f64),
+        EvalValue::Bool(b) => Some(f64::from(u8::from(*b))),
+        EvalValue::Decimal(d) => Some(d.to_f64()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_as_decimal(val: &EvalValue<'_>) -> Option<DecimalVal> {
+    match val {
+        EvalValue::Decimal(d) => Some(*d),
+        EvalValue::Int(n) => Some(DecimalVal::from_i128(*n)),
+        EvalValue::Bool(b) => Some(DecimalVal::from_i128(i128::from(*b))),
+        _ => None,
+    }
+}
+
+#[inline]
+fn eval_as_i128(val: &EvalValue<'_>) -> Option<i128> {
+    match val {
+        EvalValue::Int(n) => Some(*n),
+        EvalValue::Bool(b) => Some(i128::from(*b)),
+        _ => None,
+    }
+}
+
+fn eval_to_int_arg(val: &EvalValue<'_>, span: Span) -> Result<i128, SqlError> {
+    match val {
+        EvalValue::Int(n) => Ok(*n),
+        EvalValue::Bool(b) => Ok(i128::from(*b)),
+        EvalValue::Decimal(d) => Ok(d.to_i128_rounded()),
+        EvalValue::Float(f) if f.is_finite() => Ok(f.round() as i128),
+        EvalValue::Text(s) => s.trim().parse::<i128>().map_err(|_| {
+            SqlError::type_error(format!("Incorrect integer argument: '{s}'"), Some(span))
+        }),
+        _ => Err(SqlError::type_error(
+            "Integer argument expected",
+            Some(span),
+        )),
+    }
+}
+
+fn eval_to_ymd(val: &EvalValue<'_>, span: Span) -> Result<(i32, u8, u8), SqlError> {
+    match val {
+        EvalValue::Date(days) => Ok(days_to_ymd(*days)),
+        EvalValue::DateTime(us) => {
+            let (y, m, d, _, _, _, _) = datetime_to_ymdhms_us(*us);
+            Ok((y, m, d))
+        }
+        EvalValue::Text(s) => {
+            if let Ok(days) = parse_date_str(s) {
+                Ok(days_to_ymd(days))
+            } else if let Ok(us) = parse_datetime_str(s) {
+                let (y, m, d, _, _, _, _) = datetime_to_ymdhms_us(us);
+                Ok((y, m, d))
+            } else {
+                Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect datetime value: '{s}'"),
+                    Some(span),
+                ))
+            }
+        }
+        _ => Err(SqlError::new(
+            ErrorCategory::TypeError,
+            1292,
+            "22007",
+            "Incorrect datetime value",
+            Some(span),
+        )),
+    }
+}
+
+fn round_f64(f: f64, d: i32) -> f64 {
+    if !f.is_finite() {
+        return f;
+    }
+    let out = if d == 0 {
+        f.round()
+    } else if d > 0 {
+        let factor = 10f64.powi(d.min(308));
+        let scaled = f * factor;
+        if scaled.is_finite() {
+            scaled.round() / factor
+        } else {
+            f
+        }
+    } else {
+        let factor = 10f64.powi(d.saturating_abs().min(308));
+        if factor.is_finite() {
+            (f / factor).round() * factor
+        } else {
+            0.0
+        }
+    };
+    normalize_f64(out)
+}
+
+fn floor_or_ceil_f64(f: f64, is_floor: bool, span: Span) -> Result<EvalValue<'static>, SqlError> {
+    if !f.is_finite() {
+        return Err(SqlError::scalar_out_of_range(
+            "Numeric value out of range",
+            Some(span),
+        ));
+    }
+    let v = if is_floor { f.floor() } else { f.ceil() };
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if (-TWO_POW_63..TWO_POW_63).contains(&v) {
+        Ok(EvalValue::Int(v as i128))
+    } else {
+        Err(SqlError::scalar_out_of_range(
+            "Numeric value out of range",
+            Some(span),
+        ))
+    }
+}
+
+fn eval_mod_values<'a>(
+    l: EvalValue<'a>,
+    r: EvalValue<'a>,
+    span: Span,
+) -> Result<EvalValue<'a>, SqlError> {
+    if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
+        return Ok(EvalValue::Null);
+    }
+    if matches!(l, EvalValue::Float(_)) || matches!(r, EvalValue::Float(_)) {
+        let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
+            return Err(SqlError::type_error(
+                "Modulo operator requires numeric operands",
+                Some(span),
+            ));
+        };
+        if b == 0.0 {
+            return Ok(EvalValue::Null);
+        }
+        let rem = a % b;
+        if !rem.is_finite() {
+            return Ok(EvalValue::Null);
+        }
+        return Ok(EvalValue::Float(normalize_f64(rem)));
+    }
+    if matches!(l, EvalValue::Decimal(_)) || matches!(r, EvalValue::Decimal(_)) {
+        let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) else {
+            return Err(SqlError::type_error(
+                "Modulo operator requires numeric operands",
+                Some(span),
+            ));
+        };
+        if b.is_zero() {
+            return Ok(EvalValue::Null);
+        }
+        if a.scale() == 0 && b.scale() == 0 && a.unscaled() == i128::MIN && b.unscaled() == -1 {
+            return Ok(EvalValue::Decimal(DecimalVal::new(0, 0)));
+        }
+        return match a.checked_rem(b) {
+            Ok(None) => Ok(EvalValue::Null),
+            Ok(Some(rem)) => Ok(EvalValue::Decimal(rem)),
+            Err(msg) => Err(SqlError::scalar_out_of_range(
+                format!("Decimal modulo overflow: {msg}"),
+                Some(span),
+            )),
+        };
+    }
+    if let (Some(a), Some(b)) = (eval_as_i128(&l), eval_as_i128(&r)) {
+        if b == 0 {
+            Ok(EvalValue::Null)
+        } else if a == i128::MIN && b == -1 {
+            Ok(EvalValue::Int(0))
+        } else {
+            Ok(EvalValue::Int(a % b))
+        }
+    } else {
+        Err(SqlError::type_error(
+            "Modulo operator requires numeric operands",
+            Some(span),
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_scalar_func<'a>(
+    func: ScalarFunc,
+    args: &'a [Expr<'a>],
+    scope: Option<&QueryScope>,
+    src: EvalSource<'a>,
+    aliases: Option<&AliasMap<'a>>,
+    ctx: EvalCtx<'_>,
+    params: &'a [Value],
+    context: &str,
+    upsert: Option<UpsertEvalCtx<'a, '_>>,
+    span: Span,
+) -> Result<EvalValue<'a>, SqlError> {
+    match func {
+        ScalarFunc::Coalesce => {
+            for a in args {
+                let v =
+                    eval_expr_with_upsert(a, scope, src, aliases, ctx, params, context, upsert)?;
+                if !matches!(v, EvalValue::Null) {
+                    return Ok(v);
+                }
+            }
+            Ok(EvalValue::Null)
+        }
+        ScalarFunc::IfNull => {
+            let a =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            if !matches!(a, EvalValue::Null) {
+                return Ok(a);
+            }
+            eval_expr_with_upsert(&args[1], scope, src, aliases, ctx, params, context, upsert)
+        }
+        ScalarFunc::NullIf => {
+            let a =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            if matches!(a, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let b =
+                eval_expr_with_upsert(&args[1], scope, src, aliases, ctx, params, context, upsert)?;
+            if compare_eval_values(&a, &b, BinaryOp::Eq, span)?.is_true() {
+                Ok(EvalValue::Null)
+            } else {
+                Ok(a)
+            }
+        }
+        ScalarFunc::If => {
+            if eval_bool_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?
+                .is_true()
+            {
+                eval_expr_with_upsert(&args[1], scope, src, aliases, ctx, params, context, upsert)
+            } else {
+                eval_expr_with_upsert(&args[2], scope, src, aliases, ctx, params, context, upsert)
+            }
+        }
+        ScalarFunc::Lower | ScalarFunc::Upper => {
+            let v =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let s = eval_value_to_string(&v);
+            let out = if matches!(func, ScalarFunc::Lower) {
+                s.to_lowercase()
+            } else {
+                s.to_uppercase()
+            };
+            Ok(EvalValue::Text(Cow::Owned(out)))
+        }
+        ScalarFunc::Length | ScalarFunc::CharLength => {
+            let v =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let s = eval_value_to_string(&v);
+            let len = if matches!(func, ScalarFunc::Length) {
+                s.len()
+            } else {
+                s.chars().count()
+            };
+            Ok(EvalValue::Int(len as i128))
+        }
+        ScalarFunc::Concat => {
+            let mut out = String::new();
+            for a in args {
+                let v =
+                    eval_expr_with_upsert(a, scope, src, aliases, ctx, params, context, upsert)?;
+                if matches!(v, EvalValue::Null) {
+                    return Ok(EvalValue::Null);
+                }
+                out.push_str(&eval_value_to_string(&v));
+            }
+            Ok(EvalValue::Text(Cow::Owned(out)))
+        }
+        ScalarFunc::ConcatWs => {
+            let sep =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            if matches!(sep, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let sep_str = eval_value_to_string(&sep);
+            let mut out = String::new();
+            let mut first = true;
+            for a in &args[1..] {
+                let v =
+                    eval_expr_with_upsert(a, scope, src, aliases, ctx, params, context, upsert)?;
+                if matches!(v, EvalValue::Null) {
+                    continue;
+                }
+                if !first {
+                    out.push_str(&sep_str);
+                }
+                out.push_str(&eval_value_to_string(&v));
+                first = false;
+            }
+            Ok(EvalValue::Text(Cow::Owned(out)))
+        }
+        ScalarFunc::Substring => {
+            let s_val =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            let pos_val =
+                eval_expr_with_upsert(&args[1], scope, src, aliases, ctx, params, context, upsert)?;
+            let len_val = match args.get(2) {
+                Some(e) => Some(eval_expr_with_upsert(
+                    e, scope, src, aliases, ctx, params, context, upsert,
+                )?),
+                None => None,
+            };
+            if matches!(s_val, EvalValue::Null)
+                || matches!(pos_val, EvalValue::Null)
+                || matches!(len_val, Some(EvalValue::Null))
+            {
+                return Ok(EvalValue::Null);
+            }
+            let s = eval_value_to_string(&s_val);
+            let pos = eval_to_int_arg(&pos_val, args[1].span)?;
+            let len_opt = match len_val {
+                Some(ref lv) => Some(eval_to_int_arg(lv, args[2].span)?),
+                None => None,
+            };
+            if pos == 0 {
+                return Ok(EvalValue::Text(Cow::Borrowed("")));
+            }
+            let chars: Vec<char> = s.chars().collect();
+            let total = chars.len() as i128;
+            let start_i128 = if pos > 0 { pos - 1 } else { total + pos };
+            if start_i128 < 0 || start_i128 >= total {
+                return Ok(EvalValue::Text(Cow::Borrowed("")));
+            }
+            let start = start_i128 as usize;
+            let out: String = match len_opt {
+                None => chars[start..].iter().collect(),
+                Some(l) if l <= 0 => String::new(),
+                Some(l) => {
+                    let take_n = usize::try_from(l).unwrap_or(usize::MAX);
+                    chars[start..].iter().take(take_n).collect()
+                }
+            };
+            Ok(EvalValue::Text(Cow::Owned(out)))
+        }
+        ScalarFunc::Trim | ScalarFunc::Ltrim | ScalarFunc::Rtrim => {
+            let v =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let s = eval_value_to_string(&v);
+            let trimmed = match func {
+                ScalarFunc::Trim => s.trim_matches(' '),
+                ScalarFunc::Ltrim => s.trim_start_matches(' '),
+                ScalarFunc::Rtrim => s.trim_end_matches(' '),
+                _ => unreachable!(),
+            };
+            Ok(EvalValue::Text(Cow::Owned(trimmed.to_owned())))
+        }
+        ScalarFunc::Left | ScalarFunc::Right => {
+            let s_val =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            let n_val =
+                eval_expr_with_upsert(&args[1], scope, src, aliases, ctx, params, context, upsert)?;
+            if matches!(s_val, EvalValue::Null) || matches!(n_val, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let s = eval_value_to_string(&s_val);
+            let n = eval_to_int_arg(&n_val, args[1].span)?;
+            if n <= 0 {
+                return Ok(EvalValue::Text(Cow::Borrowed("")));
+            }
+            let count = usize::try_from(n).unwrap_or(usize::MAX);
+            let out: String = if matches!(func, ScalarFunc::Left) {
+                s.chars().take(count).collect()
+            } else {
+                let chars: Vec<char> = s.chars().collect();
+                let start = chars.len().saturating_sub(count);
+                chars[start..].iter().collect()
+            };
+            Ok(EvalValue::Text(Cow::Owned(out)))
+        }
+        ScalarFunc::Replace => {
+            let s_val =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            let from_val =
+                eval_expr_with_upsert(&args[1], scope, src, aliases, ctx, params, context, upsert)?;
+            let to_val =
+                eval_expr_with_upsert(&args[2], scope, src, aliases, ctx, params, context, upsert)?;
+            if matches!(s_val, EvalValue::Null)
+                || matches!(from_val, EvalValue::Null)
+                || matches!(to_val, EvalValue::Null)
+            {
+                return Ok(EvalValue::Null);
+            }
+            let s = eval_value_to_string(&s_val);
+            let from = eval_value_to_string(&from_val);
+            let to = eval_value_to_string(&to_val);
+            if from.is_empty() {
+                Ok(EvalValue::Text(Cow::Owned(s)))
+            } else {
+                Ok(EvalValue::Text(Cow::Owned(s.replace(&from, &to))))
+            }
+        }
+        ScalarFunc::Abs => {
+            let v =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            match v {
+                EvalValue::Null => Ok(EvalValue::Null),
+                EvalValue::Int(n) => n.checked_abs().map(EvalValue::Int).ok_or_else(|| {
+                    SqlError::scalar_out_of_range("ABS integer overflow", Some(span))
+                }),
+                EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
+                EvalValue::Decimal(d) => d.abs().map(EvalValue::Decimal).ok_or_else(|| {
+                    SqlError::scalar_out_of_range("ABS decimal overflow", Some(span))
+                }),
+                EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(f.abs()))),
+                EvalValue::Text(ref s) => {
+                    if let Ok(d) = DecimalVal::parse_str(s) {
+                        d.abs().map(EvalValue::Decimal).ok_or_else(|| {
+                            SqlError::scalar_out_of_range("ABS decimal overflow", Some(span))
+                        })
+                    } else if let Ok(f) = s.trim().parse::<f64>()
+                        && f.is_finite()
+                    {
+                        Ok(EvalValue::Float(normalize_f64(f.abs())))
+                    } else {
+                        Err(SqlError::type_error(
+                            "ABS requires numeric argument",
+                            Some(span),
+                        ))
+                    }
+                }
+                EvalValue::Date(_) | EvalValue::DateTime(_) => Err(SqlError::type_error(
+                    "ABS requires numeric argument",
+                    Some(span),
+                )),
+            }
+        }
+        ScalarFunc::Round => {
+            let x_val =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            let d_val = match args.get(1) {
+                Some(e) => Some(eval_expr_with_upsert(
+                    e, scope, src, aliases, ctx, params, context, upsert,
+                )?),
+                None => None,
+            };
+            if matches!(x_val, EvalValue::Null) || matches!(d_val, Some(EvalValue::Null)) {
+                return Ok(EvalValue::Null);
+            }
+            let d: i32 = match d_val {
+                None => 0,
+                Some(ref dv) => eval_to_int_arg(dv, args[1].span)?
+                    .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
+                    as i32,
+            };
+            match x_val {
+                EvalValue::Int(n) => {
+                    if d >= 0 {
+                        Ok(EvalValue::Int(n))
+                    } else {
+                        let r = DecimalVal::from_i128(n).round_to(d).map_err(|msg| {
+                            SqlError::scalar_out_of_range(
+                                format!("ROUND overflow: {msg}"),
+                                Some(span),
+                            )
+                        })?;
+                        Ok(EvalValue::Int(r.unscaled()))
+                    }
+                }
+                EvalValue::Bool(b) => {
+                    let n = i128::from(b);
+                    if d >= 0 {
+                        Ok(EvalValue::Int(n))
+                    } else {
+                        let r = DecimalVal::from_i128(n).round_to(d).map_err(|msg| {
+                            SqlError::scalar_out_of_range(
+                                format!("ROUND overflow: {msg}"),
+                                Some(span),
+                            )
+                        })?;
+                        Ok(EvalValue::Int(r.unscaled()))
+                    }
+                }
+                EvalValue::Decimal(dec) => dec.round_to(d).map(EvalValue::Decimal).map_err(|msg| {
+                    SqlError::scalar_out_of_range(format!("ROUND overflow: {msg}"), Some(span))
+                }),
+                EvalValue::Float(f) => Ok(EvalValue::Float(round_f64(f, d))),
+                EvalValue::Text(ref s) => {
+                    if let Ok(dec) = DecimalVal::parse_str(s) {
+                        dec.round_to(d).map(EvalValue::Decimal).map_err(|msg| {
+                            SqlError::scalar_out_of_range(
+                                format!("ROUND overflow: {msg}"),
+                                Some(span),
+                            )
+                        })
+                    } else if let Ok(f) = s.trim().parse::<f64>()
+                        && f.is_finite()
+                    {
+                        Ok(EvalValue::Float(round_f64(f, d)))
+                    } else {
+                        Err(SqlError::type_error(
+                            "ROUND requires numeric argument",
+                            Some(span),
+                        ))
+                    }
+                }
+                EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Null => Err(
+                    SqlError::type_error("ROUND requires numeric argument", Some(span)),
+                ),
+            }
+        }
+        ScalarFunc::Floor | ScalarFunc::Ceil => {
+            let is_floor = matches!(func, ScalarFunc::Floor);
+            let v =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            match v {
+                EvalValue::Null => Ok(EvalValue::Null),
+                EvalValue::Int(n) => Ok(EvalValue::Int(n)),
+                EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
+                EvalValue::Decimal(d) => Ok(EvalValue::Int(if is_floor {
+                    d.floor_i128()
+                } else {
+                    d.ceil_i128()
+                })),
+                EvalValue::Float(f) => floor_or_ceil_f64(f, is_floor, span),
+                EvalValue::Text(ref s) => {
+                    if let Ok(d) = DecimalVal::parse_str(s) {
+                        Ok(EvalValue::Int(if is_floor {
+                            d.floor_i128()
+                        } else {
+                            d.ceil_i128()
+                        }))
+                    } else if let Ok(f) = s.trim().parse::<f64>()
+                        && f.is_finite()
+                    {
+                        floor_or_ceil_f64(f, is_floor, span)
+                    } else {
+                        Err(SqlError::type_error(
+                            "FLOOR/CEIL requires numeric argument",
+                            Some(span),
+                        ))
+                    }
+                }
+                EvalValue::Date(_) | EvalValue::DateTime(_) => Err(SqlError::type_error(
+                    "FLOOR/CEIL requires numeric argument",
+                    Some(span),
+                )),
+            }
+        }
+        ScalarFunc::Mod => {
+            let l =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            let r =
+                eval_expr_with_upsert(&args[1], scope, src, aliases, ctx, params, context, upsert)?;
+            eval_mod_values(l, r, span)
+        }
+        ScalarFunc::Now => Ok(EvalValue::DateTime(ctx.now_utc_us)),
+        ScalarFunc::CurrentDate => Ok(EvalValue::Date(
+            ctx.now_utc_us.div_euclid(MICROS_PER_DAY) as i32
+        )),
+        ScalarFunc::Year | ScalarFunc::Month | ScalarFunc::Day => {
+            let v =
+                eval_expr_with_upsert(&args[0], scope, src, aliases, ctx, params, context, upsert)?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let (y, m, d) = eval_to_ymd(&v, span)?;
+            Ok(EvalValue::Int(match func {
+                ScalarFunc::Year => i128::from(y),
+                ScalarFunc::Month => i128::from(m),
+                ScalarFunc::Day => i128::from(d),
+                _ => unreachable!(),
+            }))
+        }
+        ScalarFunc::LastInsertId => Ok(EvalValue::Int(i128::from(ctx.last_insert_id))),
     }
 }
 
@@ -2244,10 +4415,34 @@ fn eval_expr_inner<'a>(
     params: &'a [Value],
     context: &str,
 ) -> Result<EvalValue<'a>, SqlError> {
+    eval_expr_with_upsert(expr, scope, src, aliases, ctx, params, context, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_expr_with_upsert<'a>(
+    expr: &'a Expr<'a>,
+    scope: Option<&QueryScope>,
+    src: EvalSource<'a>,
+    aliases: Option<&AliasMap<'a>>,
+    ctx: EvalCtx<'_>,
+    params: &'a [Value],
+    context: &str,
+    upsert: Option<UpsertEvalCtx<'a, '_>>,
+) -> Result<EvalValue<'a>, SqlError> {
     match &expr.kind {
         ExprKind::NullLit => Ok(EvalValue::Null),
         ExprKind::BoolLit(b) => Ok(EvalValue::Bool(*b)),
         ExprKind::IntLit(n) => Ok(EvalValue::Int(*n)),
+        ExprKind::DecLit(raw) => {
+            DecimalVal::parse_str(raw)
+                .map(EvalValue::Decimal)
+                .map_err(|msg| {
+                    SqlError::scalar_out_of_range(
+                        format!("Decimal literal '{raw}': {msg}"),
+                        Some(expr.span),
+                    )
+                })
+        }
         ExprKind::StrLit(s) => Ok(EvalValue::Text(Cow::Borrowed(s.as_ref()))),
         ExprKind::SysVar { name, .. } => {
             let (_, val) = resolve_sysvar(name, ctx, expr.span)?;
@@ -2265,6 +4460,20 @@ fn eval_expr_inner<'a>(
             Ok(value_to_eval(val))
         }
         ExprKind::Column { table, column } => {
+            if let Some(u) = upsert
+                && let Some(t_ident) = table
+                && let Some(alias) = u.row_alias
+                && t_ident.name.eq_ignore_ascii_case(alias)
+            {
+                let Some((local_idx, _)) = u.schema.find_column(column.name.as_ref()) else {
+                    return Err(SqlError::unknown_column(
+                        &format!("{}.{}", t_ident.name, column.name),
+                        context,
+                        Some(column.span),
+                    ));
+                };
+                return Ok(value_to_eval(&u.inserted_row[local_idx]));
+            }
             if table.is_none()
                 && let Some(am) = aliases
                 && let Some(item) = am.find(column.name.as_ref())
@@ -2279,7 +4488,7 @@ fn eval_expr_inner<'a>(
                         EvalSource::None => Ok(EvalValue::Null),
                     },
                     ExpandedSelectKind::Expr(e) => {
-                        eval_expr_inner(e, scope, src, None, ctx, params, context)
+                        eval_expr_with_upsert(e, scope, src, None, ctx, params, context, upsert)
                     }
                 };
             }
@@ -2305,103 +4514,242 @@ fn eval_expr_inner<'a>(
             }
         }
         ExprKind::UnaryPos(inner) => {
-            match eval_expr_inner(inner, scope, src, aliases, ctx, params, context)? {
+            match eval_expr_with_upsert(inner, scope, src, aliases, ctx, params, context, upsert)? {
                 EvalValue::Int(n) => Ok(EvalValue::Int(n)),
                 EvalValue::Float(f) => Ok(EvalValue::Float(f)),
+                EvalValue::Decimal(d) => Ok(EvalValue::Decimal(d)),
                 EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
                 EvalValue::Null => Ok(EvalValue::Null),
-                EvalValue::Text(_) => Err(SqlError::type_error(
-                    "Unary '+' requires a numeric operand",
-                    Some(expr.span),
-                )),
+                EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Text(_) => Err(
+                    SqlError::type_error("Unary '+' requires a numeric operand", Some(expr.span)),
+                ),
             }
         }
         ExprKind::UnaryNeg(inner) => {
-            match eval_expr_inner(inner, scope, src, aliases, ctx, params, context)? {
+            match eval_expr_with_upsert(inner, scope, src, aliases, ctx, params, context, upsert)? {
                 EvalValue::Int(n) => n.checked_neg().map(EvalValue::Int).ok_or_else(|| {
                     SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
                 }),
                 EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(-f))),
+                EvalValue::Decimal(d) => d.checked_neg().map(EvalValue::Decimal).ok_or_else(|| {
+                    SqlError::scalar_out_of_range("Decimal negation overflow", Some(expr.span))
+                }),
                 EvalValue::Bool(b) => Ok(EvalValue::Int(-i128::from(b))),
                 EvalValue::Null => Ok(EvalValue::Null),
-                EvalValue::Text(_) => Err(SqlError::type_error(
-                    "Unary '-' requires a numeric operand",
-                    Some(expr.span),
-                )),
+                EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Text(_) => Err(
+                    SqlError::type_error("Unary '-' requires a numeric operand", Some(expr.span)),
+                ),
             }
         }
         ExprKind::Not(_)
         | ExprKind::IsNull { .. }
         | ExprKind::Between { .. }
-        | ExprKind::InList { .. } => {
-            match eval_bool_inner(expr, scope, src, aliases, ctx, params, context)? {
+        | ExprKind::InList { .. }
+        | ExprKind::Like { .. } => {
+            match eval_bool_with_upsert(expr, scope, src, aliases, ctx, params, context, upsert)? {
                 TriBool::True => Ok(EvalValue::Bool(true)),
                 TriBool::False => Ok(EvalValue::Bool(false)),
                 TriBool::Unknown => Ok(EvalValue::Null),
             }
         }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            if let Some(op_expr) = operand {
+                let op_val = eval_expr_with_upsert(
+                    op_expr, scope, src, aliases, ctx, params, context, upsert,
+                )?;
+                if !matches!(op_val, EvalValue::Null) {
+                    for (when_expr, then_expr) in when_clauses {
+                        let w_val = eval_expr_with_upsert(
+                            when_expr, scope, src, aliases, ctx, params, context, upsert,
+                        )?;
+                        if compare_eval_values(&op_val, &w_val, BinaryOp::Eq, when_expr.span)?
+                            .is_true()
+                        {
+                            return eval_expr_with_upsert(
+                                then_expr, scope, src, aliases, ctx, params, context, upsert,
+                            );
+                        }
+                    }
+                }
+            } else {
+                for (cond_expr, then_expr) in when_clauses {
+                    if eval_bool_with_upsert(
+                        cond_expr, scope, src, aliases, ctx, params, context, upsert,
+                    )?
+                    .is_true()
+                    {
+                        return eval_expr_with_upsert(
+                            then_expr, scope, src, aliases, ctx, params, context, upsert,
+                        );
+                    }
+                }
+            }
+            match else_expr {
+                Some(e) => {
+                    eval_expr_with_upsert(e, scope, src, aliases, ctx, params, context, upsert)
+                }
+                None => Ok(EvalValue::Null),
+            }
+        }
+        ExprKind::FuncCall { name, args } => {
+            if name.eq_ignore_ascii_case("VALUES") {
+                let Some(u) = upsert else {
+                    return Err(SqlError::syntax(
+                        "VALUES() is only valid inside INSERT ... ON DUPLICATE KEY UPDATE",
+                        Some(expr.span),
+                    ));
+                };
+                if args.len() != 1 {
+                    return Err(SqlError::syntax(
+                        "Incorrect parameter count in the call to native function 'VALUES'",
+                        Some(expr.span),
+                    ));
+                }
+                let ExprKind::Column { table, column } = &args[0].kind else {
+                    return Err(SqlError::syntax(
+                        "VALUES() requires a column name argument",
+                        Some(args[0].span),
+                    ));
+                };
+                if let Some(t) = table
+                    && !t.name.eq_ignore_ascii_case(&u.schema.name)
+                {
+                    return Err(SqlError::unknown_column(
+                        &format!("{}.{}", t.name, column.name),
+                        context,
+                        Some(column.span),
+                    ));
+                }
+                let Some((local_idx, _)) = u.schema.find_column(column.name.as_ref()) else {
+                    return Err(SqlError::unknown_column(
+                        column.name.as_ref(),
+                        context,
+                        Some(column.span),
+                    ));
+                };
+                return Ok(value_to_eval(&u.inserted_row[local_idx]));
+            }
+            let func =
+                resolve_scalar_func(name).ok_or_else(|| unknown_function_error(name, expr.span))?;
+            func.validate_arity(name, args.len(), expr.span)?;
+            eval_scalar_func(
+                func, args, scope, src, aliases, ctx, params, context, upsert, expr.span,
+            )
+        }
         ExprKind::Binary { op, left, right } => match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
-                let l = eval_expr_inner(left, scope, src, aliases, ctx, params, context)?;
-                let r = eval_expr_inner(right, scope, src, aliases, ctx, params, context)?;
-                match (l, r) {
-                    (EvalValue::Null, _) | (_, EvalValue::Null) => Ok(EvalValue::Null),
-                    (EvalValue::Int(a), EvalValue::Int(b)) => {
-                        let res = match op {
-                            BinaryOp::Add => a.checked_add(b),
-                            BinaryOp::Sub => a.checked_sub(b),
-                            BinaryOp::Mul => a.checked_mul(b),
-                            _ => unreachable!(),
-                        };
-                        res.map(EvalValue::Int).ok_or_else(|| {
-                            SqlError::scalar_out_of_range(
-                                "Integer arithmetic overflow",
-                                Some(expr.span),
-                            )
-                        })
-                    }
-                    (EvalValue::Float(a), EvalValue::Float(b)) => {
-                        Ok(EvalValue::Float(eval_f64_arith(*op, a, b)))
-                    }
-                    (EvalValue::Int(a), EvalValue::Float(b)) => {
-                        Ok(EvalValue::Float(eval_f64_arith(*op, a as f64, b)))
-                    }
-                    (EvalValue::Float(a), EvalValue::Int(b)) => {
-                        Ok(EvalValue::Float(eval_f64_arith(*op, a, b as f64)))
-                    }
-                    (EvalValue::Bool(a), EvalValue::Int(b)) => {
-                        let res = match op {
-                            BinaryOp::Add => i128::from(a).checked_add(b),
-                            BinaryOp::Sub => i128::from(a).checked_sub(b),
-                            BinaryOp::Mul => i128::from(a).checked_mul(b),
-                            _ => unreachable!(),
-                        };
-                        res.map(EvalValue::Int).ok_or_else(|| {
-                            SqlError::scalar_out_of_range(
-                                "Integer arithmetic overflow",
-                                Some(expr.span),
-                            )
-                        })
-                    }
-                    (EvalValue::Int(a), EvalValue::Bool(b)) => {
-                        let res = match op {
-                            BinaryOp::Add => a.checked_add(i128::from(b)),
-                            BinaryOp::Sub => a.checked_sub(i128::from(b)),
-                            BinaryOp::Mul => a.checked_mul(i128::from(b)),
-                            _ => unreachable!(),
-                        };
-                        res.map(EvalValue::Int).ok_or_else(|| {
-                            SqlError::scalar_out_of_range(
-                                "Integer arithmetic overflow",
-                                Some(expr.span),
-                            )
-                        })
-                    }
-                    _ => Err(SqlError::type_error(
+                let l =
+                    eval_expr_with_upsert(left, scope, src, aliases, ctx, params, context, upsert)?;
+                let r = eval_expr_with_upsert(
+                    right, scope, src, aliases, ctx, params, context, upsert,
+                )?;
+                if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
+                    return Ok(EvalValue::Null);
+                }
+                if matches!(l, EvalValue::Float(_)) || matches!(r, EvalValue::Float(_)) {
+                    let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
+                        return Err(SqlError::type_error(
+                            "Arithmetic operators require numeric operands",
+                            Some(expr.span),
+                        ));
+                    };
+                    return Ok(EvalValue::Float(eval_f64_arith(*op, a, b)));
+                }
+                if matches!(l, EvalValue::Decimal(_)) || matches!(r, EvalValue::Decimal(_)) {
+                    let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) else {
+                        return Err(SqlError::type_error(
+                            "Arithmetic operators require numeric operands",
+                            Some(expr.span),
+                        ));
+                    };
+                    let res = match op {
+                        BinaryOp::Add => a.checked_add(b),
+                        BinaryOp::Sub => a.checked_sub(b),
+                        BinaryOp::Mul => a.checked_mul(b),
+                        _ => unreachable!(),
+                    };
+                    return res.map(EvalValue::Decimal).ok_or_else(|| {
+                        SqlError::scalar_out_of_range(
+                            "Decimal arithmetic overflow",
+                            Some(expr.span),
+                        )
+                    });
+                }
+                if let (Some(a), Some(b)) = (eval_as_i128(&l), eval_as_i128(&r)) {
+                    let res = match op {
+                        BinaryOp::Add => a.checked_add(b),
+                        BinaryOp::Sub => a.checked_sub(b),
+                        BinaryOp::Mul => a.checked_mul(b),
+                        _ => unreachable!(),
+                    };
+                    res.map(EvalValue::Int).ok_or_else(|| {
+                        SqlError::scalar_out_of_range(
+                            "Integer arithmetic overflow",
+                            Some(expr.span),
+                        )
+                    })
+                } else {
+                    Err(SqlError::type_error(
                         "Arithmetic operators require numeric operands",
                         Some(expr.span),
-                    )),
+                    ))
                 }
+            }
+            BinaryOp::Div => {
+                let l =
+                    eval_expr_with_upsert(left, scope, src, aliases, ctx, params, context, upsert)?;
+                let r = eval_expr_with_upsert(
+                    right, scope, src, aliases, ctx, params, context, upsert,
+                )?;
+                if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
+                    return Ok(EvalValue::Null);
+                }
+                if matches!(l, EvalValue::Float(_)) || matches!(r, EvalValue::Float(_)) {
+                    let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
+                        return Err(SqlError::type_error(
+                            "Division operator requires numeric operands",
+                            Some(expr.span),
+                        ));
+                    };
+                    if b == 0.0 {
+                        return Ok(EvalValue::Null);
+                    }
+                    let q = a / b;
+                    if !q.is_finite() {
+                        return Err(SqlError::scalar_out_of_range(
+                            "DOUBLE value is out of range in division",
+                            Some(expr.span),
+                        ));
+                    }
+                    return Ok(EvalValue::Float(normalize_f64(q)));
+                }
+                if let (Some(a), Some(b)) = (eval_as_decimal(&l), eval_as_decimal(&r)) {
+                    match a.checked_div(b) {
+                        Ok(None) => Ok(EvalValue::Null),
+                        Ok(Some(q)) => Ok(EvalValue::Decimal(q)),
+                        Err(msg) => Err(SqlError::scalar_out_of_range(
+                            format!("Decimal division overflow: {msg}"),
+                            Some(expr.span),
+                        )),
+                    }
+                } else {
+                    Err(SqlError::type_error(
+                        "Division operator requires numeric operands",
+                        Some(expr.span),
+                    ))
+                }
+            }
+            BinaryOp::Mod => {
+                let l =
+                    eval_expr_with_upsert(left, scope, src, aliases, ctx, params, context, upsert)?;
+                let r = eval_expr_with_upsert(
+                    right, scope, src, aliases, ctx, params, context, upsert,
+                )?;
+                eval_mod_values(l, r, expr.span)
             }
             BinaryOp::Eq
             | BinaryOp::Neq
@@ -2411,7 +4759,9 @@ fn eval_expr_inner<'a>(
             | BinaryOp::GtEq
             | BinaryOp::And
             | BinaryOp::Or => {
-                match eval_bool_inner(expr, scope, src, aliases, ctx, params, context)? {
+                match eval_bool_with_upsert(
+                    expr, scope, src, aliases, ctx, params, context, upsert,
+                )? {
                     TriBool::True => Ok(EvalValue::Bool(true)),
                     TriBool::False => Ok(EvalValue::Bool(false)),
                     TriBool::Unknown => Ok(EvalValue::Null),
@@ -2447,6 +4797,119 @@ fn eval_f64_arith(op: BinaryOp, a: f64, b: f64) -> f64 {
     })
 }
 
+enum SumAcc {
+    Empty,
+    Int(i128),
+    Decimal(DecimalVal),
+    Float(f64),
+}
+
+impl SumAcc {
+    fn add_value(&mut self, val: &Value, func_name: &str, span: Span) -> Result<bool, SqlError> {
+        let ev = value_to_eval(val);
+        self.add_eval(&ev, func_name, span)
+    }
+
+    fn add_eval(
+        &mut self,
+        val: &EvalValue<'_>,
+        func_name: &str,
+        span: Span,
+    ) -> Result<bool, SqlError> {
+        match val {
+            EvalValue::Null => Ok(false),
+            EvalValue::Int(n) => {
+                match self {
+                    Self::Empty => *self = Self::Int(*n),
+                    Self::Int(cur) => {
+                        *cur = cur.checked_add(*n).ok_or_else(|| {
+                            SqlError::scalar_out_of_range(
+                                format!("{func_name} overflow"),
+                                Some(span),
+                            )
+                        })?;
+                    }
+                    Self::Decimal(cur) => {
+                        *cur = cur.checked_add(DecimalVal::from_i128(*n)).ok_or_else(|| {
+                            SqlError::scalar_out_of_range(
+                                format!("{func_name} overflow"),
+                                Some(span),
+                            )
+                        })?;
+                    }
+                    Self::Float(cur) => *cur += *n as f64,
+                }
+                Ok(true)
+            }
+            EvalValue::Bool(b) => self.add_eval(&EvalValue::Int(i128::from(*b)), func_name, span),
+            EvalValue::Decimal(d) => {
+                match self {
+                    Self::Empty => *self = Self::Decimal(*d),
+                    Self::Int(cur) => {
+                        let sum = DecimalVal::from_i128(*cur).checked_add(*d).ok_or_else(|| {
+                            SqlError::scalar_out_of_range(
+                                format!("{func_name} overflow"),
+                                Some(span),
+                            )
+                        })?;
+                        *self = Self::Decimal(sum);
+                    }
+                    Self::Decimal(cur) => {
+                        *cur = cur.checked_add(*d).ok_or_else(|| {
+                            SqlError::scalar_out_of_range(
+                                format!("{func_name} overflow"),
+                                Some(span),
+                            )
+                        })?;
+                    }
+                    Self::Float(cur) => *cur += d.to_f64(),
+                }
+                Ok(true)
+            }
+            EvalValue::Float(f) => {
+                match self {
+                    Self::Empty => *self = Self::Float(*f),
+                    Self::Int(cur) => *self = Self::Float((*cur as f64) + *f),
+                    Self::Decimal(cur) => *self = Self::Float(cur.to_f64() + *f),
+                    Self::Float(cur) => *cur += *f,
+                }
+                Ok(true)
+            }
+            EvalValue::Text(_) | EvalValue::Date(_) | EvalValue::DateTime(_) => Err(
+                SqlError::type_error(format!("{func_name} requires numeric argument"), Some(span)),
+            ),
+        }
+    }
+
+    fn finalize_sum_eval(self) -> EvalValue<'static> {
+        match self {
+            Self::Empty => EvalValue::Null,
+            Self::Int(s) => EvalValue::Int(s),
+            Self::Decimal(d) => EvalValue::Decimal(d),
+            Self::Float(f) => EvalValue::Float(normalize_f64(f)),
+        }
+    }
+
+    fn finalize_avg_eval(self, count: u64, span: Span) -> Result<EvalValue<'static>, SqlError> {
+        if count == 0 {
+            return Ok(EvalValue::Null);
+        }
+        match self {
+            Self::Empty => Ok(EvalValue::Null),
+            Self::Int(s) => Ok(EvalValue::Float(normalize_f64((s as f64) / (count as f64)))),
+            Self::Float(f) => Ok(EvalValue::Float(normalize_f64(f / (count as f64)))),
+            Self::Decimal(d) => match d.checked_div(DecimalVal::from_i128(i128::from(count))) {
+                Ok(Some(q)) => Ok(EvalValue::Decimal(q)),
+                Ok(None) => Ok(EvalValue::Null),
+                Err(msg) => Err(SqlError::scalar_out_of_range(
+                    format!("AVG overflow: {msg}"),
+                    Some(span),
+                )),
+            },
+        }
+    }
+}
+
 fn eval_aggregate(
     func: AggFunc,
     arg: Option<&Expr<'_>>,
@@ -2479,10 +4942,7 @@ fn eval_aggregate(
         }
         AggFunc::Sum => {
             let arg_expr = arg.expect("SUM(expr) has argument");
-            let mut int_sum = 0i128;
-            let mut float_sum = 0.0f64;
-            let mut is_float = false;
-            let mut seen = false;
+            let mut acc = SumAcc::Empty;
             for r in group_rows {
                 let v = eval_expr_inner(
                     arg_expr,
@@ -2493,53 +4953,13 @@ fn eval_aggregate(
                     params,
                     "field list",
                 )?;
-                match v {
-                    EvalValue::Null => {}
-                    EvalValue::Int(n) => {
-                        seen = true;
-                        if is_float {
-                            float_sum += n as f64;
-                        } else {
-                            int_sum = int_sum.checked_add(n).ok_or_else(|| {
-                                SqlError::scalar_out_of_range("SUM overflow", Some(span))
-                            })?;
-                        }
-                    }
-                    EvalValue::Bool(b) => {
-                        seen = true;
-                        if is_float {
-                            float_sum += f64::from(u8::from(b));
-                        } else {
-                            int_sum += i128::from(b);
-                        }
-                    }
-                    EvalValue::Float(f) => {
-                        if !is_float {
-                            float_sum = int_sum as f64;
-                            is_float = true;
-                        }
-                        seen = true;
-                        float_sum += f;
-                    }
-                    EvalValue::Text(_) => {
-                        return Err(SqlError::type_error(
-                            "SUM requires numeric argument",
-                            Some(span),
-                        ));
-                    }
-                }
+                let _ = acc.add_eval(&v, "SUM", span)?;
             }
-            if !seen {
-                Ok(EvalValue::Null)
-            } else if is_float {
-                Ok(EvalValue::Float(normalize_f64(float_sum)))
-            } else {
-                Ok(EvalValue::Int(int_sum))
-            }
+            Ok(acc.finalize_sum_eval())
         }
         AggFunc::Avg => {
             let arg_expr = arg.expect("AVG(expr) has argument");
-            let mut sum = 0.0f64;
+            let mut acc = SumAcc::Empty;
             let mut count = 0u64;
             for r in group_rows {
                 let v = eval_expr_inner(
@@ -2551,33 +4971,11 @@ fn eval_aggregate(
                     params,
                     "field list",
                 )?;
-                match v {
-                    EvalValue::Null => {}
-                    EvalValue::Int(n) => {
-                        sum += n as f64;
-                        count += 1;
-                    }
-                    EvalValue::Bool(b) => {
-                        sum += f64::from(u8::from(b));
-                        count += 1;
-                    }
-                    EvalValue::Float(f) => {
-                        sum += f;
-                        count += 1;
-                    }
-                    EvalValue::Text(_) => {
-                        return Err(SqlError::type_error(
-                            "AVG requires numeric argument",
-                            Some(span),
-                        ));
-                    }
+                if acc.add_eval(&v, "AVG", span)? {
+                    count += 1;
                 }
             }
-            if count == 0 {
-                Ok(EvalValue::Null)
-            } else {
-                Ok(EvalValue::Float(normalize_f64(sum / (count as f64))))
-            }
+            acc.finalize_avg_eval(count, span)
         }
         AggFunc::Min | AggFunc::Max => {
             let arg_expr = arg.expect("MIN/MAX has argument");
@@ -2611,11 +5009,14 @@ fn eval_aggregate(
                 }
             }
             Ok(match best {
-                None => EvalValue::Null,
-                Some(Value::Null) => EvalValue::Null,
+                None | Some(Value::Null) => EvalValue::Null,
+                Some(Value::TinyInt(v)) => EvalValue::Int(i128::from(v)),
                 Some(Value::Int(v)) => EvalValue::Int(i128::from(v)),
                 Some(Value::BigInt(v)) => EvalValue::Int(i128::from(v)),
                 Some(Value::Float(v)) => EvalValue::Float(v),
+                Some(Value::Decimal(d)) => EvalValue::Decimal(d),
+                Some(Value::Date(d)) => EvalValue::Date(d),
+                Some(Value::DateTime(us)) => EvalValue::DateTime(us),
                 Some(Value::Text(s)) => EvalValue::Text(Cow::Owned(s)),
             })
         }
@@ -2840,6 +5241,36 @@ enum BoundConst {
     NonIndexable,
 }
 
+fn classify_i128_bound_tinyint(n: i128) -> BoundConst {
+    if let Ok(v) = i8::try_from(n) {
+        BoundConst::Exact(Value::TinyInt(v))
+    } else if n < i128::from(i8::MIN) {
+        BoundConst::BelowMin
+    } else {
+        BoundConst::AboveMax
+    }
+}
+
+fn classify_i128_bound_int(n: i128) -> BoundConst {
+    if let Ok(v) = i32::try_from(n) {
+        BoundConst::Exact(Value::Int(v))
+    } else if n < i128::from(i32::MIN) {
+        BoundConst::BelowMin
+    } else {
+        BoundConst::AboveMax
+    }
+}
+
+fn classify_i128_bound_bigint(n: i128) -> BoundConst {
+    if let Ok(v) = i64::try_from(n) {
+        BoundConst::Exact(Value::BigInt(v))
+    } else if n < i128::from(i64::MIN) {
+        BoundConst::BelowMin
+    } else {
+        BoundConst::AboveMax
+    }
+}
+
 fn classify_bound_const(
     col_type: ColumnType,
     ev: &EvalValue<'_>,
@@ -2848,27 +5279,116 @@ fn classify_bound_const(
     check_col_const_type_compat(col_type, ev, span)?;
     match (col_type, ev) {
         (_, EvalValue::Null) => Ok(BoundConst::Null),
-        (ColumnType::Int, EvalValue::Int(n)) => {
-            if let Ok(v) = i32::try_from(*n) {
-                Ok(BoundConst::Exact(Value::Int(v)))
-            } else if *n < i128::from(i32::MIN) {
-                Ok(BoundConst::BelowMin)
-            } else {
-                Ok(BoundConst::AboveMax)
-            }
+        (ColumnType::TinyInt, EvalValue::Int(n)) => Ok(classify_i128_bound_tinyint(*n)),
+        (ColumnType::TinyInt, EvalValue::Bool(b)) => {
+            Ok(BoundConst::Exact(Value::TinyInt(i8::from(*b))))
         }
-        (ColumnType::BigInt, EvalValue::Int(n)) => {
-            if let Ok(v) = i64::try_from(*n) {
-                Ok(BoundConst::Exact(Value::BigInt(v)))
-            } else if *n < i128::from(i64::MIN) {
-                Ok(BoundConst::BelowMin)
-            } else {
-                Ok(BoundConst::AboveMax)
-            }
+        (ColumnType::TinyInt, EvalValue::Decimal(d)) => Ok(d
+            .to_i128_exact()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_tinyint)),
+        (ColumnType::TinyInt, EvalValue::Text(s)) => Ok(s
+            .trim()
+            .parse::<i128>()
+            .ok()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_tinyint)),
+        (ColumnType::Int, EvalValue::Int(n)) => Ok(classify_i128_bound_int(*n)),
+        (ColumnType::Int, EvalValue::Bool(b)) => Ok(BoundConst::Exact(Value::Int(i32::from(*b)))),
+        (ColumnType::Int, EvalValue::Decimal(d)) => Ok(d
+            .to_i128_exact()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_int)),
+        (ColumnType::Int, EvalValue::Text(s)) => Ok(s
+            .trim()
+            .parse::<i128>()
+            .ok()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_int)),
+        (ColumnType::BigInt, EvalValue::Int(n)) => Ok(classify_i128_bound_bigint(*n)),
+        (ColumnType::BigInt, EvalValue::Bool(b)) => {
+            Ok(BoundConst::Exact(Value::BigInt(i64::from(*b))))
         }
+        (ColumnType::BigInt, EvalValue::Decimal(d)) => Ok(d
+            .to_i128_exact()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_bigint)),
+        (ColumnType::BigInt, EvalValue::Text(s)) => Ok(s
+            .trim()
+            .parse::<i128>()
+            .ok()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_bigint)),
         (ColumnType::Double, EvalValue::Float(f)) => Ok(BoundConst::Exact(Value::float(*f))),
         (ColumnType::Double, EvalValue::Int(n)) => Ok(BoundConst::Exact(Value::float(*n as f64))),
-        (ColumnType::Varchar(_), EvalValue::Text(s)) => {
+        (ColumnType::Double, EvalValue::Bool(b)) => {
+            Ok(BoundConst::Exact(Value::float(f64::from(u8::from(*b)))))
+        }
+        (ColumnType::Double, EvalValue::Decimal(d)) => {
+            Ok(BoundConst::Exact(Value::float(d.to_f64())))
+        }
+        (ColumnType::Decimal { precision, scale }, _) => {
+            let d_opt = match ev {
+                EvalValue::Decimal(d) => Some(*d),
+                EvalValue::Int(n) => Some(DecimalVal::from_i128(*n)),
+                EvalValue::Bool(b) => Some(DecimalVal::from_i128(i128::from(*b))),
+                EvalValue::Text(s) => DecimalVal::parse_str(s).ok(),
+                _ => None,
+            };
+            let Some(d) = d_opt else {
+                return Ok(BoundConst::NonIndexable);
+            };
+            match d.rescale(precision, scale) {
+                Ok(rescaled) if rescaled.cmp_numeric(d) == Ordering::Equal => {
+                    Ok(BoundConst::Exact(Value::Decimal(rescaled)))
+                }
+                Ok(_) => Ok(BoundConst::NonIndexable),
+                Err(_) => {
+                    let p = precision.clamp(1, MAX_DECIMAL_PRECISION);
+                    let max_u = pow10_i128(p) - 1;
+                    let min_val = DecimalVal::new(-max_u, scale);
+                    let max_val = DecimalVal::new(max_u, scale);
+                    if d.cmp_numeric(min_val) == Ordering::Less {
+                        Ok(BoundConst::BelowMin)
+                    } else if d.cmp_numeric(max_val) == Ordering::Greater {
+                        Ok(BoundConst::AboveMax)
+                    } else {
+                        Ok(BoundConst::NonIndexable)
+                    }
+                }
+            }
+        }
+        (ColumnType::Date, EvalValue::Date(d)) => Ok(BoundConst::Exact(Value::Date(*d))),
+        (ColumnType::Date, EvalValue::DateTime(us)) => {
+            if us.rem_euclid(MICROS_PER_DAY) == 0 {
+                Ok(BoundConst::Exact(Value::Date(
+                    us.div_euclid(MICROS_PER_DAY) as i32,
+                )))
+            } else {
+                Ok(BoundConst::NonIndexable)
+            }
+        }
+        (ColumnType::Date, EvalValue::Text(s)) => {
+            if let Ok(d) = parse_date_str(s) {
+                Ok(BoundConst::Exact(Value::Date(d)))
+            } else if let Ok(us) = parse_datetime_str(s)
+                && us.rem_euclid(MICROS_PER_DAY) == 0
+            {
+                Ok(BoundConst::Exact(Value::Date(
+                    us.div_euclid(MICROS_PER_DAY) as i32,
+                )))
+            } else {
+                Ok(BoundConst::NonIndexable)
+            }
+        }
+        (ColumnType::DateTime | ColumnType::Timestamp, EvalValue::DateTime(us)) => {
+            Ok(BoundConst::Exact(Value::DateTime(*us)))
+        }
+        (ColumnType::DateTime | ColumnType::Timestamp, EvalValue::Date(d)) => Ok(
+            BoundConst::Exact(Value::DateTime(i64::from(*d) * MICROS_PER_DAY)),
+        ),
+        (ColumnType::DateTime | ColumnType::Timestamp, EvalValue::Text(s)) => {
+            if let Ok(us) = parse_datetime_str(s) {
+                Ok(BoundConst::Exact(Value::DateTime(us)))
+            } else {
+                Ok(BoundConst::NonIndexable)
+            }
+        }
+        (ColumnType::Varchar(_) | ColumnType::Text, EvalValue::Text(s)) => {
             if s.len() <= MAX_KEY_BYTES {
                 Ok(BoundConst::Exact(Value::Text(s.as_ref().to_owned())))
             } else {
@@ -3585,6 +6105,40 @@ fn plan_base_table(
     })
 }
 
+/// Returns `true` iff every value of `outer_type` that can compare SQL-equal to a value of
+/// `inner_type` is guaranteed to map to `BoundConst::Exact` in `classify_bound_const` (never
+/// `BoundConst::NonIndexable`). Incompatible mixed-type joins (e.g. `DOUBLE` = `DECIMAL`,
+/// `DOUBLE` = `INT`, `VARCHAR` = `INT`, `DATETIME` = `DATE`) fall back to `NestedLoopScan` so
+/// index probes never miss valid SQL matches.
+fn is_join_probe_compatible(outer_type: ColumnType, inner_type: ColumnType) -> bool {
+    matches!(
+        (outer_type, inner_type),
+        (
+            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
+            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
+        ) | (
+            ColumnType::Decimal { .. },
+            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
+        ) | (
+            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt | ColumnType::Decimal { .. },
+            ColumnType::Decimal { .. },
+        ) | (
+            ColumnType::TinyInt
+                | ColumnType::Int
+                | ColumnType::BigInt
+                | ColumnType::Decimal { .. }
+                | ColumnType::Double,
+            ColumnType::Double,
+        ) | (
+            ColumnType::Varchar(_) | ColumnType::Text,
+            ColumnType::Varchar(_) | ColumnType::Text,
+        ) | (
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
+        )
+    )
+}
+
 fn plan_join_step<'a>(
     join_idx: usize,
     target_table_idx: usize,
@@ -3664,6 +6218,13 @@ fn plan_join_step<'a>(
                     .or_insert((JoinKeySource::ConstVal(v), "const".to_owned()));
             }
         } else if refs.iter().all(|&t| t < target_table_idx) {
+            let inner_type = bt.schema.columns[local_idx].col_type;
+            let outer_compatible = infer_expr_type(other_expr, Some(scope), ctx, params)
+                .ok()
+                .is_some_and(|(outer_type, _)| is_join_probe_compatible(outer_type, inner_type));
+            if !outer_compatible {
+                continue;
+            }
             let label = match &other_expr.kind {
                 ExprKind::Column { table, column } => {
                     if let Ok((ot, ol, _)) =
@@ -4011,6 +6572,7 @@ fn record_expr_deps_with_aliases(
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
         | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
@@ -4037,6 +6599,39 @@ fn record_expr_deps_with_aliases(
             record_expr_deps_with_aliases(expr, scope, aliases, needed);
             for item in list {
                 record_expr_deps_with_aliases(item, scope, aliases, needed);
+            }
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            record_expr_deps_with_aliases(expr, scope, aliases, needed);
+            record_expr_deps_with_aliases(pattern, scope, aliases, needed);
+            if let Some(esc) = escape {
+                record_expr_deps_with_aliases(esc, scope, aliases, needed);
+            }
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                record_expr_deps_with_aliases(op, scope, aliases, needed);
+            }
+            for (c, r) in when_clauses {
+                record_expr_deps_with_aliases(c, scope, aliases, needed);
+                record_expr_deps_with_aliases(r, scope, aliases, needed);
+            }
+            if let Some(el) = else_expr {
+                record_expr_deps_with_aliases(el, scope, aliases, needed);
+            }
+        }
+        ExprKind::FuncCall { args, .. } => {
+            for a in args {
+                record_expr_deps_with_aliases(a, scope, aliases, needed);
             }
         }
         ExprKind::Aggregate { arg, .. } => {
@@ -4253,6 +6848,239 @@ pub fn validate_select_and_columns(
         )?;
     }
     Ok(expanded.into_iter().map(|it| it.meta).collect())
+}
+
+fn resolve_order_by_base_col(
+    item: &crate::ast::OrderByItem<'_>,
+    scope: &QueryScope,
+    aliases: &AliasMap<'_>,
+) -> Option<usize> {
+    let ExprKind::Column { table, column } = &item.expr.kind else {
+        return None;
+    };
+    if table.is_none()
+        && let Some(alias_item) = aliases.find(column.name.as_ref())
+    {
+        return match alias_item.kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
+            ExpandedSelectKind::Expr(e) => {
+                if let ExprKind::Column {
+                    table: et,
+                    column: ec,
+                } = &e.kind
+                {
+                    match scope.resolve_column(et.as_ref(), ec, "order clause") {
+                        Ok((0, local_idx, _)) => Some(local_idx),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+    }
+    match scope.resolve_column(table.as_ref(), column, "order clause") {
+        Ok((0, local_idx, _)) => Some(local_idx),
+        _ => None,
+    }
+}
+
+/// Zero-allocation direct-to-wire fast path for single-table secondary-index `SELECT` queries
+/// on clean committed persistent storage (`retained_chains == 0 && staged_commits == 0`).
+///
+/// Returns `Ok(Some((columns, batch)))` when the query can be served directly from borrowed B+ tree
+/// leaf pages into pre-encoded MySQL text-protocol row payloads, or `Ok(None)` to fall back to
+/// general `execute_select`.
+pub fn try_execute_select_wire_text(
+    store: &mut PersistentStore,
+    stmt: &SelectStmt<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<Option<(Vec<ColumnMeta>, WireTextRowBatch)>, SqlError> {
+    ctx.check_cancelled()?;
+    if ctx.config.force_full_scan
+        || stmt.from.is_none()
+        || !stmt.joins.is_empty()
+        || stmt.distinct
+        || !stmt.group_by.is_empty()
+        || stmt.having.is_some()
+        || stmt.order_by.len() > 4
+    {
+        return Ok(None);
+    }
+
+    let scope = {
+        let qs = QueryStore::Persistent {
+            store,
+            overlay: None,
+            snapshot: None,
+        };
+        build_query_scope(&qs, stmt)?
+    };
+    let expanded = expand_select_projection(stmt, Some(&scope), ctx, params)?;
+    let plan = build_plan(scope, stmt, &expanded, ctx, params)?;
+    if plan.has_group_or_agg {
+        return Ok(None);
+    }
+
+    let base_bt = &plan.scope.tables[0];
+    if base_bt.schema.columns.len() > 64 {
+        return Ok(None);
+    }
+
+    let mut proj_cols = Vec::with_capacity(expanded.len());
+    for item in &expanded {
+        match item.kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => proj_cols.push(g_idx),
+            ExpandedSelectKind::Expr(_) => return Ok(None),
+        }
+    }
+
+    struct WireRangePlan {
+        idx_pos: usize,
+        start: Option<Vec<u8>>,
+        start_inc: bool,
+        end: Option<Vec<u8>>,
+        end_inc: bool,
+        is_unique_const: bool,
+    }
+
+    let range_plan = match &plan.base.method {
+        AccessMethod::SecondaryRange {
+            idx_pos, ranges, ..
+        } if ranges.len() == 1 => {
+            let lead_col = base_bt.schema.indexes[*idx_pos].columns[0];
+            if !where_fully_covered_by_single_col(
+                stmt.where_clause.as_ref(),
+                &plan.scope,
+                lead_col,
+                ctx,
+                params,
+            )? {
+                return Ok(None);
+            }
+            let r = &ranges[0];
+            WireRangePlan {
+                idx_pos: *idx_pos,
+                start: r.start.clone(),
+                start_inc: r.start_inc,
+                end: r.end.clone(),
+                end_inc: r.end_inc,
+                is_unique_const: false,
+            }
+        }
+        AccessMethod::SecondaryRef {
+            idx_pos,
+            prefix,
+            matched_cols: 1,
+            ..
+        } => {
+            let lead_col = base_bt.schema.indexes[*idx_pos].columns[0];
+            if !where_fully_covered_by_single_col(
+                stmt.where_clause.as_ref(),
+                &plan.scope,
+                lead_col,
+                ctx,
+                params,
+            )? {
+                return Ok(None);
+            }
+            WireRangePlan {
+                idx_pos: *idx_pos,
+                start: Some(prefix.clone()),
+                start_inc: true,
+                end: next_prefix_key(prefix),
+                end_inc: false,
+                is_unique_const: false,
+            }
+        }
+        AccessMethod::UniqueIndexConst {
+            idx_pos,
+            prefix,
+            matched_cols: 1,
+            ..
+        } => {
+            let lead_col = base_bt.schema.indexes[*idx_pos].columns[0];
+            if !where_fully_covered_by_single_col(
+                stmt.where_clause.as_ref(),
+                &plan.scope,
+                lead_col,
+                ctx,
+                params,
+            )? {
+                return Ok(None);
+            }
+            WireRangePlan {
+                idx_pos: *idx_pos,
+                start: Some(prefix.clone()),
+                start_inc: true,
+                end: next_prefix_key(prefix),
+                end_inc: false,
+                is_unique_const: true,
+            }
+        }
+        _ => return Ok(None),
+    };
+
+    let aliases = AliasMap { items: &expanded };
+    let (order_specs, prefix_group_limit): (Vec<(usize, SortDirection)>, bool) = if range_plan
+        .is_unique_const
+    {
+        (Vec::new(), false)
+    } else {
+        let mode = base_scan_order_mode(
+            base_bt,
+            &plan.base.method,
+            stmt.where_clause.as_ref(),
+            &stmt.order_by,
+            &plan.scope,
+            &aliases,
+            ctx,
+            params,
+        )?;
+        match mode {
+            BaseScanOrderMode::ExactOrder => (Vec::new(), false),
+            BaseScanOrderMode::PrefixTieGroup => {
+                let mut specs = Vec::with_capacity(stmt.order_by.len());
+                for ob in &stmt.order_by {
+                    let Some(col_idx) = resolve_order_by_base_col(ob, &plan.scope, &aliases) else {
+                        return Ok(None);
+                    };
+                    specs.push((col_idx, ob.direction));
+                }
+                (specs, true)
+            }
+            BaseScanOrderMode::None => {
+                let mut specs = Vec::with_capacity(stmt.order_by.len());
+                for ob in &stmt.order_by {
+                    let Some(col_idx) = resolve_order_by_base_col(ob, &plan.scope, &aliases) else {
+                        return Ok(None);
+                    };
+                    specs.push((col_idx, ob.direction));
+                }
+                (specs, false)
+            }
+        }
+    };
+
+    let limit_offset = stmt.limit.map(|l| (l.offset, l.count));
+    let batch = store
+        .scan_secondary_wire_text(
+            &base_bt.table_name,
+            range_plan.idx_pos,
+            range_plan.start.as_deref(),
+            range_plan.start_inc,
+            range_plan.end.as_deref(),
+            range_plan.end_inc,
+            &proj_cols,
+            &order_specs,
+            limit_offset,
+            prefix_group_limit,
+        )
+        .map_err(SqlError::from)?;
+    ctx.check_cancelled()?;
+    let columns: Vec<ColumnMeta> = expanded.into_iter().map(|it| it.meta).collect();
+    Ok(Some((columns, batch)))
 }
 
 pub fn execute_select(
@@ -6219,18 +9047,8 @@ enum StreamProjSpec {
 enum StreamProjAcc {
     FirstVal(Option<Value>),
     Count(i64),
-    Sum {
-        int_sum: i128,
-        float_sum: f64,
-        is_float: bool,
-        seen: bool,
-        span: Span,
-    },
-    Avg {
-        sum: f64,
-        count: u64,
-        span: Span,
-    },
+    Sum { acc: SumAcc, span: Span },
+    Avg { acc: SumAcc, count: u64, span: Span },
     Min(Option<Value>),
     Max(Option<Value>),
 }
@@ -6241,14 +9059,11 @@ impl StreamProjAcc {
             StreamProjSpec::FirstCol(_) => Self::FirstVal(None),
             StreamProjSpec::CountStar | StreamProjSpec::CountCol(_) => Self::Count(0),
             StreamProjSpec::SumCol(_, span) => Self::Sum {
-                int_sum: 0,
-                float_sum: 0.0,
-                is_float: false,
-                seen: false,
+                acc: SumAcc::Empty,
                 span,
             },
             StreamProjSpec::AvgCol(_, span) => Self::Avg {
-                sum: 0.0,
+                acc: SumAcc::Empty,
                 count: 0,
                 span,
             },
@@ -6272,73 +9087,14 @@ impl StreamProjAcc {
                     *c += 1;
                 }
             }
-            (
-                Self::Sum {
-                    int_sum,
-                    float_sum,
-                    is_float,
-                    seen,
-                    span,
-                },
-                StreamProjSpec::SumCol(col, _),
-            ) => match &row[col] {
-                Value::Null => {}
-                Value::Int(n) => {
-                    *seen = true;
-                    if *is_float {
-                        *float_sum += f64::from(*n);
-                    } else {
-                        *int_sum = int_sum.checked_add(i128::from(*n)).ok_or_else(|| {
-                            SqlError::scalar_out_of_range("SUM overflow", Some(*span))
-                        })?;
-                    }
-                }
-                Value::BigInt(n) => {
-                    *seen = true;
-                    if *is_float {
-                        *float_sum += *n as f64;
-                    } else {
-                        *int_sum = int_sum.checked_add(i128::from(*n)).ok_or_else(|| {
-                            SqlError::scalar_out_of_range("SUM overflow", Some(*span))
-                        })?;
-                    }
-                }
-                Value::Float(f) => {
-                    if !*is_float {
-                        *float_sum = *int_sum as f64;
-                        *is_float = true;
-                    }
-                    *seen = true;
-                    *float_sum += *f;
-                }
-                Value::Text(_) => {
-                    return Err(SqlError::type_error(
-                        "SUM requires numeric argument",
-                        Some(*span),
-                    ));
-                }
-            },
-            (Self::Avg { sum, count, span }, StreamProjSpec::AvgCol(col, _)) => match &row[col] {
-                Value::Null => {}
-                Value::Int(n) => {
-                    *sum += f64::from(*n);
+            (Self::Sum { acc, span }, StreamProjSpec::SumCol(col, _)) => {
+                let _ = acc.add_value(&row[col], "SUM", *span)?;
+            }
+            (Self::Avg { acc, count, span }, StreamProjSpec::AvgCol(col, _)) => {
+                if acc.add_value(&row[col], "AVG", *span)? {
                     *count += 1;
                 }
-                Value::BigInt(n) => {
-                    *sum += *n as f64;
-                    *count += 1;
-                }
-                Value::Float(f) => {
-                    *sum += *f;
-                    *count += 1;
-                }
-                Value::Text(_) => {
-                    return Err(SqlError::type_error(
-                        "AVG requires numeric argument",
-                        Some(*span),
-                    ));
-                }
-            },
+            }
             (Self::Min(best), StreamProjSpec::MinCol(col)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
@@ -6368,29 +9124,9 @@ impl StreamProjAcc {
         match self {
             Self::FirstVal(v) => Ok(v.unwrap_or(Value::Null)),
             Self::Count(c) => Ok(Value::BigInt(c)),
-            Self::Sum {
-                int_sum,
-                float_sum,
-                is_float,
-                seen,
-                span,
-            } => {
-                if !seen {
-                    Ok(Value::Null)
-                } else if is_float {
-                    Ok(Value::float(normalize_f64(float_sum)))
-                } else {
-                    let v = i64::try_from(int_sum)
-                        .map_err(|_| SqlError::scalar_out_of_range("SUM overflow", Some(span)))?;
-                    Ok(Value::BigInt(v))
-                }
-            }
-            Self::Avg { sum, count, .. } => {
-                if count == 0 {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::float(normalize_f64(sum / (count as f64))))
-                }
+            Self::Sum { acc, span } => acc.finalize_sum_eval().to_sql_value(span),
+            Self::Avg { acc, count, span } => {
+                acc.finalize_avg_eval(count, span)?.to_sql_value(span)
             }
             Self::Min(v) | Self::Max(v) => Ok(v.unwrap_or(Value::Null)),
         }
@@ -6692,9 +9428,12 @@ fn execute_base_access(
 
 fn col_type_key_len(col: &ColumnDef) -> usize {
     let base = match col.col_type {
-        ColumnType::Int => 4,
-        ColumnType::BigInt | ColumnType::Double => 8,
+        ColumnType::TinyInt => 1,
+        ColumnType::Int | ColumnType::Date => 4,
+        ColumnType::BigInt | ColumnType::Double | ColumnType::DateTime | ColumnType::Timestamp => 8,
+        ColumnType::Decimal { .. } => 16,
         ColumnType::Varchar(n) => (n as usize) * 4 + 2,
+        ColumnType::Text => 256,
     };
     base + usize::from(!col.not_null)
 }

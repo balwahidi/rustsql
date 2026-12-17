@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
 use std::collections::btree_map::Keys;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +21,7 @@ use crate::storage::{
     CatalogEntry, KeyedRow, PersistentStore, StoreStats, TableLayoutMode,
     build_secondary_index_key, encode_raw_pk, select_layout_mode,
 };
-use crate::types::{ColumnMeta, ColumnType, Value};
+use crate::types::{ColumnMeta, ColumnType, Value, format_date, format_datetime};
 
 /// Definition of one column in a table schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,8 @@ pub struct ColumnDef {
     pub col_type: ColumnType,
     pub not_null: bool,
     pub primary_key: bool,
+    pub auto_increment: bool,
+    pub default_current_timestamp: bool,
 }
 
 /// Definition of a secondary or unique index on a table.
@@ -88,9 +90,13 @@ pub struct ForeignKeyDef {
 pub fn format_sql_literal(val: &Value) -> String {
     match val {
         Value::Null => "NULL".to_owned(),
+        Value::TinyInt(v) => v.to_string(),
         Value::Int(v) => v.to_string(),
         Value::BigInt(v) => v.to_string(),
         Value::Float(v) => format!("{}", crate::types::normalize_f64(*v)),
+        Value::Decimal(d) => d.to_string(),
+        Value::Date(d) => format!("'{}'", format_date(*d)),
+        Value::DateTime(us) => format!("'{}'", format_datetime(*us)),
         Value::Text(s) => {
             let mut out = String::with_capacity(s.len() + 2);
             out.push('\'');
@@ -154,6 +160,11 @@ impl TableSchema {
         self.column_defaults.get(idx).and_then(Option::as_ref)
     }
 
+    /// Returns the column index of the table's `AUTO_INCREMENT` column, if any.
+    pub fn auto_increment_index(&self) -> Option<usize> {
+        self.columns.iter().position(|c| c.auto_increment)
+    }
+
     /// Builds MySQL-compatible column metadata for column `idx`.
     pub fn column_meta(&self, idx: usize) -> ColumnMeta {
         let col = &self.columns[idx];
@@ -174,6 +185,16 @@ impl TableSchema {
     /// Renders a valid `CREATE TABLE` DDL statement, optionally omitting secondary indexes
     /// (for logical SQL dumps that emit separate `CREATE [UNIQUE] INDEX` statements).
     pub fn render_create_table_ddl_with_options(&self, include_secondary_indexes: bool) -> String {
+        self.render_create_table_ddl_with_auto_inc(include_secondary_indexes, None)
+    }
+
+    /// Renders a valid `CREATE TABLE` DDL statement, optionally including an explicit
+    /// `AUTO_INCREMENT=<n>` table option when the table has an `AUTO_INCREMENT` column and `n > 1`.
+    pub fn render_create_table_ddl_with_auto_inc(
+        &self,
+        include_secondary_indexes: bool,
+        next_auto_inc: Option<u64>,
+    ) -> String {
         fn quote_ident(name: &str) -> String {
             format!("`{}`", name.replace('`', "``"))
         }
@@ -183,18 +204,33 @@ impl TableSchema {
         );
         for (idx, col) in self.columns.iter().enumerate() {
             let type_sql = match col.col_type {
+                ColumnType::TinyInt => "tinyint".to_owned(),
                 ColumnType::Int => "int".to_owned(),
                 ColumnType::BigInt => "bigint".to_owned(),
                 ColumnType::Double => "double".to_owned(),
+                ColumnType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
+                ColumnType::Date => "date".to_owned(),
+                ColumnType::DateTime => "datetime".to_owned(),
+                ColumnType::Timestamp => "timestamp".to_owned(),
                 ColumnType::Varchar(n) => format!("varchar({n})"),
+                ColumnType::Text => "text".to_owned(),
             };
             let null_sql = if col.not_null { " NOT NULL" } else { "" };
-            let default_sql = match self.column_default(idx) {
-                Some(val) => format!(" DEFAULT {}", format_sql_literal(val)),
-                None => String::new(),
+            let default_sql = if col.default_current_timestamp {
+                " DEFAULT CURRENT_TIMESTAMP".to_owned()
+            } else {
+                match self.column_default(idx) {
+                    Some(val) => format!(" DEFAULT {}", format_sql_literal(val)),
+                    None => String::new(),
+                }
+            };
+            let auto_inc_sql = if col.auto_increment {
+                " AUTO_INCREMENT"
+            } else {
+                ""
             };
             lines.push(format!(
-                "  {} {type_sql}{null_sql}{default_sql}",
+                "  {} {type_sql}{null_sql}{default_sql}{auto_inc_sql}",
                 quote_ident(&col.name)
             ));
         }
@@ -232,8 +268,16 @@ impl TableSchema {
                 fk.on_delete.as_sql()
             ));
         }
+        let auto_inc_tail = if self.auto_increment_index().is_some()
+            && let Some(next_ai) = next_auto_inc
+            && next_ai > 1
+        {
+            format!(" AUTO_INCREMENT={next_ai}")
+        } else {
+            String::new()
+        };
         format!(
-            "CREATE TABLE {} (\n{}\n)",
+            "CREATE TABLE {} (\n{}\n){auto_inc_tail}",
             quote_ident(&self.name),
             lines.join(",\n")
         )
@@ -258,6 +302,8 @@ pub struct Table {
     pub pk_map: Option<BTreeMap<Vec<u8>, [u8; 8]>>,
     /// Monotonic slot counter for `RowId` tables.
     pub next_row_id: u64,
+    /// Next `AUTO_INCREMENT` value for tables with an `AUTO_INCREMENT` column.
+    pub next_auto_inc: u64,
     /// Secondary/unique index trees parallel to `schema.indexes`.
     pub secondary_indexes: Vec<BTreeMap<Vec<u8>, ()>>,
 }
@@ -268,6 +314,10 @@ impl Table {
     }
 
     pub fn with_id(table_id: u32, schema: TableSchema) -> Self {
+        Self::with_id_and_auto_inc(table_id, schema, 1)
+    }
+
+    pub fn with_id_and_auto_inc(table_id: u32, schema: TableSchema, initial_auto_inc: u64) -> Self {
         let layout_mode = select_layout_mode(&schema);
         let pk_map = if layout_mode == TableLayoutMode::RowId && schema.pk_index.is_some() {
             Some(BTreeMap::new())
@@ -282,6 +332,7 @@ impl Table {
             rows: BTreeMap::new(),
             pk_map,
             next_row_id: 1,
+            next_auto_inc: initial_auto_inc.max(1),
             secondary_indexes,
         }
     }
@@ -621,6 +672,12 @@ impl Table {
     /// Inserts a pre-validated row into primary storage, optional PK map, and all secondary indexes.
     pub fn insert_row(&mut self, row: Vec<Value>) -> Result<(), StorageError> {
         let maybe_pk = encode_raw_pk(&self.schema, &row)?;
+        let observed_auto_inc = self
+            .schema
+            .auto_increment_index()
+            .and_then(|ai_col| row.get(ai_col).and_then(Value::as_i64))
+            .filter(|&v| v > 0)
+            .map(|v| v as u64);
         let row_id = if self.layout_mode == TableLayoutMode::RowId {
             let slot = self.next_row_id;
             self.next_row_id += 1;
@@ -657,6 +714,9 @@ impl Table {
         for (tree, key) in self.secondary_indexes.iter_mut().zip(sec_keys) {
             tree.insert(key, ());
         }
+        if let Some(val) = observed_auto_inc {
+            self.next_auto_inc = self.next_auto_inc.max(val.saturating_add(1));
+        }
         Ok(())
     }
 
@@ -667,10 +727,19 @@ impl Table {
         let mut idx_inserts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); self.schema.indexes.len()];
         let mut pk_deletes: Vec<Vec<u8>> = Vec::new();
         let mut pk_inserts: Vec<PkInsertOp> = Vec::new();
+        let ai_col = self.schema.auto_increment_index();
+        let mut max_observed_auto_inc: Option<u64> = None;
 
         for (old_primary_key, old_row, new_row, changed) in updates {
             if !changed {
                 continue;
+            }
+            if let Some(col_idx) = ai_col
+                && let Some(val) = new_row.get(col_idx).and_then(Value::as_i64)
+                && val > 0
+            {
+                let v = val as u64;
+                max_observed_auto_inc = Some(max_observed_auto_inc.map_or(v, |prev| prev.max(v)));
             }
             let row_id = if self.layout_mode == TableLayoutMode::RowId {
                 Some(crate::storage::format::decode_u64_key(&old_primary_key)?)
@@ -751,6 +820,9 @@ impl Table {
             for new_k in &idx_inserts[i] {
                 tree.insert(new_k.clone(), ());
             }
+        }
+        if let Some(val) = max_observed_auto_inc {
+            self.next_auto_inc = self.next_auto_inc.max(val.saturating_add(1));
         }
         Ok(())
     }
@@ -1179,10 +1251,33 @@ impl Catalog {
         }
     }
 
+    pub fn get_table_id(&self, name: &str) -> Option<u32> {
+        match &self.inner {
+            CatalogInner::InMemory { tables, .. } => tables.get(name).map(|t| t.table_id),
+            CatalogInner::Persistent(store) => store.get_entry(name).map(|e| e.table_id),
+        }
+    }
+
+    pub fn get_table_next_auto_inc(&self, name: &str) -> Option<u64> {
+        match &self.inner {
+            CatalogInner::InMemory { tables, .. } => tables.get(name).map(|t| t.next_auto_inc),
+            CatalogInner::Persistent(store) => store.get_entry(name).map(|e| e.next_auto_inc),
+        }
+    }
+
     pub fn create_table(&mut self, schema: TableSchema) -> Result<(), SqlError> {
+        self.create_table_with_auto_inc(schema, 1).map(|_| ())
+    }
+
+    pub fn create_table_with_auto_inc(
+        &mut self,
+        schema: TableSchema,
+        initial_auto_inc: u64,
+    ) -> Result<u32, SqlError> {
         if self.has_table(&schema.name) {
             return Err(SqlError::duplicate_table(&schema.name, None));
         }
+        let start = initial_auto_inc.max(1);
         match &mut self.inner {
             CatalogInner::InMemory {
                 tables,
@@ -1191,12 +1286,14 @@ impl Catalog {
                 let tid = *next_table_id;
                 *next_table_id = next_table_id.saturating_add(1);
                 let name = schema.name.clone();
-                tables.insert(name, Table::with_id(tid, schema));
-                Ok(())
+                tables.insert(name, Table::with_id_and_auto_inc(tid, schema, start));
+                Ok(tid)
             }
             CatalogInner::Persistent(store) => {
-                store.create_table(schema).map_err(SqlError::from)?;
-                Ok(())
+                let entry = store
+                    .create_table_with_auto_inc(schema, start)
+                    .map_err(SqlError::from)?;
+                Ok(entry.table_id)
             }
         }
     }
@@ -1390,6 +1487,7 @@ pub struct SharedCatalog {
     mvcc: Arc<MvccVersionStore>,
     wal: Option<Arc<WalCoordinator>>,
     schema_version: Arc<AtomicU64>,
+    auto_inc: Arc<Mutex<HashMap<u32, u64>>>,
 }
 
 impl Default for SharedCatalog {
@@ -1422,7 +1520,41 @@ impl SharedCatalog {
             mvcc: Arc::new(MvccVersionStore::new()),
             wal,
             schema_version: Arc::new(AtomicU64::new(1)),
+            auto_inc: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Atomically reserves `count` consecutive `AUTO_INCREMENT` IDs for `table_id`, ensuring the
+    /// allocated range starts at least at `floor.max(1)`. Returns the first reserved ID.
+    pub fn reserve_auto_inc(&self, table_id: u32, floor: u64, count: u64) -> u64 {
+        let mut map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(table_id).or_insert(1);
+        let start = (*entry).max(floor.max(1));
+        *entry = start.saturating_add(count);
+        start
+    }
+
+    /// Returns the currently tracked in-memory `AUTO_INCREMENT` high-water mark for `table_id`
+    /// (`>= 1`), including IDs reserved by rolled-back transactions.
+    pub fn current_auto_inc(&self, table_id: u32) -> u64 {
+        let map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&table_id).copied().unwrap_or(1)
+    }
+
+    /// Advances the tracked `AUTO_INCREMENT` high-water mark for `table_id` past `val`.
+    pub fn observe_auto_inc(&self, table_id: u32, val: u64) {
+        let mut map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(table_id).or_insert(1);
+        *entry = (*entry).max(val.saturating_add(1));
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Catalog> {
@@ -1607,6 +1739,10 @@ impl SharedCatalog {
         let _guard = self.write_gate.acquire();
         self.lock().clear();
         self.mvcc.clear();
+        self.auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.bump_schema_version();
     }
 

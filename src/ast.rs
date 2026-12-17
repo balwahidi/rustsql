@@ -241,6 +241,8 @@ pub struct ColumnDefAst<'a> {
     pub not_null: bool,
     pub primary_key: bool,
     pub unique: bool,
+    pub auto_increment: bool,
+    pub default_current_timestamp: bool,
     pub default_value: Option<Expr<'a>>,
     pub references: Option<InlineForeignKeyAst<'a>>,
 }
@@ -255,11 +257,13 @@ pub struct TableIndexAst<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableStmt<'a> {
+    pub if_not_exists: bool,
     pub table: Ident<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
     pub table_pk: Option<Ident<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
+    pub auto_increment_start: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,6 +307,8 @@ pub struct InsertStmt<'a> {
     pub table: Ident<'a>,
     pub columns: Vec<Ident<'a>>,
     pub rows: Vec<Vec<Expr<'a>>>,
+    pub row_alias: Option<Ident<'a>>,
+    pub on_duplicate: Vec<Assignment<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +335,8 @@ pub enum BinaryOp {
     Add,
     Sub,
     Mul,
+    Div,
+    Mod,
     Eq,
     Neq,
     Lt,
@@ -360,6 +368,7 @@ pub enum ExprKind<'a> {
     NullLit,
     BoolLit(bool),
     IntLit(i128),
+    DecLit(&'a str),
     StrLit(Cow<'a, str>),
     Placeholder(usize),
     Column {
@@ -392,6 +401,21 @@ pub enum ExprKind<'a> {
         expr: Box<Expr<'a>>,
         list: Vec<Expr<'a>>,
         negated: bool,
+    },
+    Like {
+        expr: Box<Expr<'a>>,
+        pattern: Box<Expr<'a>>,
+        escape: Option<Box<Expr<'a>>>,
+        negated: bool,
+    },
+    Case {
+        operand: Option<Box<Expr<'a>>>,
+        when_clauses: Vec<(Expr<'a>, Expr<'a>)>,
+        else_expr: Option<Box<Expr<'a>>>,
+    },
+    FuncCall {
+        name: &'a str,
+        args: Vec<Expr<'a>>,
     },
     Aggregate {
         func: AggFunc,

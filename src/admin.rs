@@ -26,13 +26,16 @@ use crate::storage::{
     PersistentStore, PersistentStoreConfig, TableLayoutMode, build_secondary_index_key,
     select_layout_mode,
 };
-use crate::types::{ColumnType, QueryOutput, Value, normalize_f64};
+use crate::types::{ColumnType, QueryOutput, Value, current_utc_datetime_us, normalize_f64};
 
 /// Manifest filename written inside every RustSQL snapshot backup directory.
 pub const BACKUP_MANIFEST_FILE: &str = "backup-manifest.json";
 
-/// Backup manifest JSON schema version.
-pub const BACKUP_FORMAT_VERSION: u32 = 1;
+/// Legacy pre-Block-A backup manifest format version (2-byte column flags).
+pub const BACKUP_FORMAT_VERSION_V1: u32 = 1;
+
+/// Current backup manifest JSON schema version (Block A+ 4-byte column flags).
+pub const BACKUP_FORMAT_VERSION: u32 = 2;
 
 /// Maximum SQL statement byte budget used during logical dump import (supports wide rows).
 const IMPORT_MAX_SQL_BYTES: usize = 1024 * 1024;
@@ -605,10 +608,26 @@ fn hash_value(hasher: &mut Sha256, val: &Value) {
             hasher.update((sb.len() as u32).to_le_bytes());
             hasher.update(sb);
         }
+        Value::TinyInt(v) => {
+            hasher.update([5u8]);
+            hasher.update([*v as u8]);
+        }
+        Value::Decimal(d) => {
+            hasher.update([6u8, d.scale()]);
+            hasher.update(d.unscaled().to_le_bytes());
+        }
+        Value::Date(days) => {
+            hasher.update([7u8]);
+            hasher.update(days.to_le_bytes());
+        }
+        Value::DateTime(us) => {
+            hasher.update([8u8]);
+            hasher.update(us.to_le_bytes());
+        }
     }
 }
 
-fn hash_logical_schema(schema: &TableSchema) -> String {
+fn hash_logical_schema_v1(schema: &TableSchema) -> String {
     let mut h = Sha256::new();
     h.update(b"RSQL_SCHEMA_V1");
     let tname = schema.name.as_bytes();
@@ -628,6 +647,12 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
                 h.update([4u8]);
                 h.update(n.to_le_bytes());
             }
+            ColumnType::TinyInt => h.update([5u8, 0, 0, 0, 0]),
+            ColumnType::Decimal { precision, scale } => h.update([6u8, precision, scale, 0, 0]),
+            ColumnType::Date => h.update([7u8, 0, 0, 0, 0]),
+            ColumnType::DateTime => h.update([8u8, 0, 0, 0, 0]),
+            ColumnType::Timestamp => h.update([9u8, 0, 0, 0, 0]),
+            ColumnType::Text => h.update([10u8, 0, 0, 0, 0]),
         }
         h.update([u8::from(col.not_null), u8::from(col.primary_key)]);
         match schema.column_default(idx) {
@@ -647,6 +672,65 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
         }
     }
 
+    hash_schema_indexes_and_fks(&mut h, schema);
+    hex_lower(&h.finalize())
+}
+
+fn hash_logical_schema(schema: &TableSchema) -> String {
+    let mut h = Sha256::new();
+    h.update(b"RSQL_SCHEMA_V2");
+    let tname = schema.name.as_bytes();
+    h.update((tname.len() as u32).to_le_bytes());
+    h.update(tname);
+
+    h.update((schema.columns.len() as u32).to_le_bytes());
+    for (idx, col) in schema.columns.iter().enumerate() {
+        let cname = col.name.as_bytes();
+        h.update((cname.len() as u32).to_le_bytes());
+        h.update(cname);
+        match col.col_type {
+            ColumnType::Int => h.update([1u8, 0, 0, 0, 0]),
+            ColumnType::BigInt => h.update([2u8, 0, 0, 0, 0]),
+            ColumnType::Double => h.update([3u8, 0, 0, 0, 0]),
+            ColumnType::Varchar(n) => {
+                h.update([4u8]);
+                h.update(n.to_le_bytes());
+            }
+            ColumnType::TinyInt => h.update([5u8, 0, 0, 0, 0]),
+            ColumnType::Decimal { precision, scale } => h.update([6u8, precision, scale, 0, 0]),
+            ColumnType::Date => h.update([7u8, 0, 0, 0, 0]),
+            ColumnType::DateTime => h.update([8u8, 0, 0, 0, 0]),
+            ColumnType::Timestamp => h.update([9u8, 0, 0, 0, 0]),
+            ColumnType::Text => h.update([10u8, 0, 0, 0, 0]),
+        }
+        h.update([
+            u8::from(col.not_null),
+            u8::from(col.primary_key),
+            u8::from(col.auto_increment),
+            u8::from(col.default_current_timestamp),
+        ]);
+        match schema.column_default(idx) {
+            None => h.update([0u8]),
+            Some(v) => {
+                h.update([1u8]);
+                hash_value(&mut h, v);
+            }
+        }
+    }
+
+    match schema.pk_index {
+        None => h.update([0u8]),
+        Some(pk) => {
+            h.update([1u8]);
+            h.update((pk as u32).to_le_bytes());
+        }
+    }
+
+    hash_schema_indexes_and_fks(&mut h, schema);
+    hex_lower(&h.finalize())
+}
+
+fn hash_schema_indexes_and_fks(h: &mut Sha256, schema: &TableSchema) {
     let mut idxs: Vec<&IndexDef> = schema.indexes.iter().collect();
     idxs.sort_by(|a, b| a.name.cmp(&b.name));
     h.update((idxs.len() as u32).to_le_bytes());
@@ -681,8 +765,6 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
         h.update(rc);
         h.update([fk.on_delete as u8]);
     }
-
-    hex_lower(&h.finalize())
 }
 
 fn scan_catalog_table_rows(
@@ -702,12 +784,23 @@ fn scan_catalog_table_rows(
 pub fn compute_table_digests(
     catalog: &mut Catalog,
 ) -> Result<BTreeMap<String, TableDigest>, SqlError> {
+    compute_table_digests_for_version(catalog, BACKUP_FORMAT_VERSION)
+}
+
+fn compute_table_digests_for_version(
+    catalog: &mut Catalog,
+    format_version: u32,
+) -> Result<BTreeMap<String, TableDigest>, SqlError> {
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
     let mut digests = BTreeMap::new();
 
     for name in table_names {
         let schema = catalog.get_schema(&name)?.clone();
-        let schema_sha256 = hash_logical_schema(&schema);
+        let schema_sha256 = if format_version == BACKUP_FORMAT_VERSION_V1 {
+            hash_logical_schema_v1(&schema)
+        } else {
+            hash_logical_schema(&schema)
+        };
         let mut rows = scan_catalog_table_rows(catalog, &name)?;
         rows.sort();
 
@@ -845,6 +938,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         autocommit: true,
         cancel_flag: None,
         deadline: None,
+        last_insert_id: 0,
+        now_utc_us: crate::types::current_utc_datetime_us(),
     };
 
     let mut warnings = Vec::new();
@@ -870,7 +965,45 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 col_type: col_ast.col_type,
                 not_null: col_ast.not_null,
                 primary_key: false,
+                auto_increment: col_ast.auto_increment,
+                default_current_timestamp: col_ast.default_current_timestamp,
             };
+            if col_ast.auto_increment {
+                if !matches!(
+                    col_ast.col_type,
+                    ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt
+                ) {
+                    precheck_errors.push(format!(
+                        "AUTO_INCREMENT column '{col_name}' must be an integer type"
+                    ));
+                }
+                if schema.columns.iter().any(|c| c.auto_increment) {
+                    precheck_errors.push(
+                        "Incorrect table definition; there can be only one auto column".to_owned(),
+                    );
+                }
+                if col_ast.default_value.is_some() || col_ast.default_current_timestamp {
+                    precheck_errors.push(format!(
+                        "Invalid default value for AUTO_INCREMENT column '{col_name}'"
+                    ));
+                }
+                if !col_ast.primary_key && !col_ast.unique {
+                    precheck_errors.push(
+                        "Incorrect table definition; there can be only one auto column and it must be defined as a key"
+                            .to_owned(),
+                    );
+                }
+            }
+            if col_ast.default_current_timestamp
+                && !matches!(
+                    col_ast.col_type,
+                    ColumnType::DateTime | ColumnType::Timestamp
+                )
+            {
+                precheck_errors.push(format!(
+                    "Invalid default value for '{col_name}': DEFAULT CURRENT_TIMESTAMP requires DATETIME or TIMESTAMP"
+                ));
+            }
             let mut default_val: Option<Value> = None;
             if let Some(ref expr) = col_ast.default_value {
                 match evaluate_column_default(expr, &col_def, eval_ctx) {
@@ -878,13 +1011,31 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     Err(err) => precheck_errors.push(err.message),
                 }
             }
-            if row_count > 0 && col_def.not_null && default_val.is_none() {
+            let has_default = default_val.is_some() || col_def.default_current_timestamp;
+            if row_count > 0 && col_def.not_null && !has_default && !col_def.auto_increment {
                 precheck_errors.push(format!(
                     "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{table_name}' ({row_count} existing rows)"
                 ));
             }
-            let backfill = default_val.clone().unwrap_or(Value::Null);
-            if col_ast.unique && row_count > 1 && !matches!(backfill, Value::Null) {
+            let backfill = if let Some(ref v) = default_val {
+                v.clone()
+            } else if col_def.default_current_timestamp {
+                Value::DateTime(current_utc_datetime_us())
+            } else if col_def.auto_increment {
+                match col_def.col_type {
+                    ColumnType::TinyInt => Value::TinyInt(1),
+                    ColumnType::Int => Value::Int(1),
+                    ColumnType::BigInt => Value::BigInt(1),
+                    _ => Value::Null,
+                }
+            } else {
+                Value::Null
+            };
+            if col_ast.unique
+                && !col_def.auto_increment
+                && row_count > 1
+                && !matches!(backfill, Value::Null)
+            {
                 precheck_errors.push(format!(
                     "Duplicate value '{}' for UNIQUE column '{col_name}' across {row_count} existing rows",
                     backfill
@@ -1729,9 +1880,9 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
             ));
         }
     };
-    if format_version != BACKUP_FORMAT_VERSION {
+    if format_version != BACKUP_FORMAT_VERSION_V1 && format_version != BACKUP_FORMAT_VERSION {
         return Err(SqlError::storage(format!(
-            "unsupported backup manifest format_version {format_version} (supported: {BACKUP_FORMAT_VERSION})"
+            "unsupported backup manifest format_version {format_version} (supported: {BACKUP_FORMAT_VERSION_V1}..={BACKUP_FORMAT_VERSION})"
         )));
     }
 
@@ -2017,7 +2168,7 @@ pub fn restore_backup(
             fk_violations.len()
         )));
     }
-    let actual_digests = compute_table_digests(&mut catalog)?;
+    let actual_digests = compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
     if actual_digests != manifest.table_digests {
         return Err(SqlError::storage(
             "restored database table schema/row digests do not match backup manifest",
@@ -2162,6 +2313,9 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
     let mut out = String::with_capacity(1024);
     out.push_str("-- RustSQL logical SQL export\n");
+    out.push_str(
+        "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO';\n",
+    );
 
     for table_name in &order {
         let mut schema = schemas[table_name].clone();
@@ -2169,8 +2323,9 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             .foreign_keys
             .retain(|fk| !deferred_set.contains(&(table_name.clone(), fk.name.clone())));
 
+        let next_ai = catalog.get_table_next_auto_inc(table_name);
         out.push('\n');
-        out.push_str(&schema.render_create_table_ddl_with_options(false));
+        out.push_str(&schema.render_create_table_ddl_with_auto_inc(false, next_ai));
         out.push_str(";\n");
 
         let mut idxs: Vec<&IndexDef> = schema.indexes.iter().collect();
@@ -2584,6 +2739,8 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
 
     let statements = split_statements(sql, session.config().no_backslash_escapes);
     let prev_max_bytes = session.config().max_sql_bytes;
+    let prev_no_backslash_escapes = session.config().no_backslash_escapes;
+    let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
     if prev_max_bytes < IMPORT_MAX_SQL_BYTES {
         session.config_mut().max_sql_bytes = IMPORT_MAX_SQL_BYTES;
     }
@@ -2616,6 +2773,8 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     })();
 
     session.config_mut().max_sql_bytes = prev_max_bytes;
+    session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
+    session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
     exec_res?;
     Ok(report)
 }
@@ -3175,4 +3334,120 @@ pub fn doctor_report_with_backup(
 /// Computes a deterministic SHA-256 hex string of arbitrary bytes (useful for comparing artifacts).
 pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
     sha256_hex(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestTempDir(PathBuf);
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            let mut r = [0u8; 8];
+            let _ = getrandom::getrandom(&mut r);
+            let seq = VERIFY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "rustsql_admin_test_{tag}_{}_{}_{:016x}",
+                std::process::id(),
+                seq,
+                u64::from_le_bytes(r)
+            ));
+            fs::create_dir_all(&p).expect("create test temp dir");
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn restore_and_verify_accept_both_v1_legacy_and_v2_backup_manifests() {
+        let src_dir = TestTempDir::new("src");
+        let bkp_v2 = TestTempDir::new("bkp_v2");
+        let bkp_v1 = TestTempDir::new("bkp_v1");
+        let restore_v1 = TestTempDir::new("restore_v1");
+
+        {
+            let mut session = Session::open(src_dir.path()).expect("open");
+            session
+                .execute_one(
+                    "CREATE TABLE legacy_t (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL)",
+                )
+                .expect("create");
+            session
+                .execute_one("INSERT INTO legacy_t VALUES (1, 'alpha'), (2, 'beta')")
+                .expect("insert");
+            session.flush().expect("flush");
+        }
+
+        let manifest_v2 = backup_data_dir(src_dir.path(), bkp_v2.path()).expect("create v2 backup");
+        assert_eq!(manifest_v2.format_version, BACKUP_FORMAT_VERSION);
+        verify_backup(bkp_v2.path()).expect("verify v2 backup");
+
+        // Synthesize a pre-upgrade V1 manifest for the exact same backed-up files.
+        for name in manifest_v2.file_sha256.keys() {
+            fs::copy(bkp_v2.path().join(name), bkp_v1.path().join(name)).expect("copy file");
+        }
+        let mut cat = Catalog::open(src_dir.path()).expect("open src");
+        let v1_digests =
+            compute_table_digests_for_version(&mut cat, BACKUP_FORMAT_VERSION_V1).expect("v1");
+        assert_ne!(
+            v1_digests["legacy_t"].schema_sha256,
+            manifest_v2.table_digests["legacy_t"].schema_sha256
+        );
+        let mut manifest_v1 = manifest_v2.clone();
+        manifest_v1.format_version = BACKUP_FORMAT_VERSION_V1;
+        manifest_v1.table_digests = v1_digests;
+        fs::write(
+            bkp_v1.path().join(BACKUP_MANIFEST_FILE),
+            serialize_manifest_json(&manifest_v1),
+        )
+        .expect("write v1 manifest");
+
+        let v1_rep = verify_backup(bkp_v1.path()).expect("verify v1 backup");
+        assert!(v1_rep.verified);
+        let restored = restore_backup(bkp_v1.path(), restore_v1.path()).expect("restore v1");
+        assert_eq!(restored.total_rows, 2);
+    }
+
+    #[test]
+    fn logical_dump_and_import_preserve_auto_increment_after_deleting_highest_id() {
+        let src_dir = TestTempDir::new("ai_src");
+        let dst_dir = TestTempDir::new("ai_dst");
+
+        let sql_dump = {
+            let mut session = Session::open(src_dir.path()).expect("open src");
+            session
+                .execute_one(
+                    "CREATE TABLE seq_t (id BIGINT PRIMARY KEY AUTO_INCREMENT, label VARCHAR(32))",
+                )
+                .expect("create");
+            session
+                .execute_one("INSERT INTO seq_t (label) VALUES ('one'), ('two')")
+                .expect("insert");
+            session
+                .execute_one("DELETE FROM seq_t WHERE id = 2")
+                .expect("delete highest");
+            session.flush().expect("flush");
+            drop(session);
+            let mut cat = Catalog::open(src_dir.path()).expect("reopen cat");
+            export_logical_sql(&mut cat).expect("export")
+        };
+        assert!(
+            sql_dump.contains("AUTO_INCREMENT=3"),
+            "logical dump must preserve next_auto_inc=3 after deleting id=2:\n{sql_dump}"
+        );
+
+        let mut restored = Session::open(dst_dir.path()).expect("open dst");
+        import_logical_sql(&mut restored, &sql_dump).expect("import");
+        restored
+            .execute_one("INSERT INTO seq_t (label) VALUES ('three')")
+            .expect("insert post-restore");
+        assert_eq!(restored.last_insert_id(), 3);
+    }
 }

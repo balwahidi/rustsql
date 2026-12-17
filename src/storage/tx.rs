@@ -1084,11 +1084,20 @@ impl WalCoordinator {
                     while last_pending < MAX_GROUP_BATCH_TXS
                         && self.pending_bytes_atomic.load(Ordering::Acquire) < MAX_GROUP_BATCH_BYTES
                     {
+                        let cur_pending = self.pending_len.load(Ordering::Acquire);
+                        // Instant flush: if at least 2 writers are already batched and every
+                        // active writer/committer is accounted for in `st.pending`, don't wait
+                        // even `GROUP_COMMIT_IDLE_GAP` — launch `sync_data()` immediately!
+                        if cur_pending >= 2
+                            && self.write_gate.queued_or_active() == 0
+                            && cur_pending >= self.total_active_writers()
+                        {
+                            break;
+                        }
                         let cur_now = Instant::now();
                         if cur_now >= deadline {
                             break;
                         }
-                        let cur_pending = self.pending_len.load(Ordering::Acquire);
                         if cur_pending != last_pending {
                             last_pending = cur_pending;
                             last_arrival = cur_now;
@@ -1099,11 +1108,14 @@ impl WalCoordinator {
                         {
                             break;
                         }
-                        for _ in 0..16 {
+                        for _ in 0..64 {
                             std::hint::spin_loop();
                         }
                         spin_iters = spin_iters.wrapping_add(1);
-                        if spin_iters.is_multiple_of(4) {
+                        // Avoid `sched_yield()` during short sub-50 µs coalesce windows so Linux
+                        // CFS does not deschedule the Group Leader for multi-ms slices right before
+                        // `fdatasync()`. Only yield infrequently on longer (> 50 µs) coalesce caps.
+                        if wait_cap > Duration::from_micros(50) && spin_iters.is_multiple_of(64) {
                             std::thread::yield_now();
                         }
                     }

@@ -8,6 +8,7 @@ pub enum TokenKind<'a> {
     Word(&'a str),
     QuotedIdent(Cow<'a, str>),
     IntLit(u128),
+    DecLit(&'a str),
     StrLit(Cow<'a, str>),
     LParen,
     RParen,
@@ -22,6 +23,8 @@ pub enum TokenKind<'a> {
     Plus,
     Minus,
     Star,
+    Slash,
+    Percent,
     Question,
     AtAt,
     // Stage 7:
@@ -419,9 +422,20 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::Star
             }
+            b'/' => {
+                self.bump();
+                TokenKind::Slash
+            }
+            b'%' => {
+                self.bump();
+                TokenKind::Percent
+            }
             b'?' => {
                 self.bump();
                 TokenKind::Question
+            }
+            b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) => {
+                self.lex_leading_dot_decimal(start)
             }
             b'.' => {
                 self.bump();
@@ -439,7 +453,7 @@ impl<'a> Lexer<'a> {
             }
             b'\'' => self.lex_string(start, line, col)?,
             b'`' => self.lex_quoted_ident(start, line, col)?,
-            b'0'..=b'9' => self.lex_integer(start, line, col)?,
+            b'0'..=b'9' => self.lex_number(start, line, col)?,
             _ if is_ident_start_byte(b, &self.src[self.pos..]) => self.lex_word(),
             _ => {
                 let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
@@ -587,7 +601,19 @@ impl<'a> Lexer<'a> {
         ))
     }
 
-    fn lex_integer(
+    fn lex_leading_dot_decimal(&mut self, start: usize) -> TokenKind<'a> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut p = self.pos + 1; // skip '.'
+        while p < len && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        self.col += p - self.pos;
+        self.pos = p;
+        TokenKind::DecLit(&self.src[start..self.pos])
+    }
+
+    fn lex_number(
         &mut self,
         start: usize,
         line: usize,
@@ -612,6 +638,19 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+
+        // Decimal literal (`12.34`): requires a digit immediately after `.` so table/column
+        // dot tokens are never misread.
+        if bytes.get(p) == Some(&b'.') && bytes.get(p + 1).is_some_and(u8::is_ascii_digit) {
+            p += 1; // '.'
+            while p < len && bytes[p].is_ascii_digit() {
+                p += 1;
+            }
+            self.col += p - self.pos;
+            self.pos = p;
+            return Ok(TokenKind::DecLit(&self.src[start..self.pos]));
+        }
+
         self.col += p - self.pos;
         self.pos = p;
 
