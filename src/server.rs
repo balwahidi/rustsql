@@ -205,11 +205,20 @@ impl LoopbackServer {
         }
 
         let accounts = match &config.data_dir {
-            Some(dir) => AccountStore::open_or_init(
-                dir.join("rustsql.auth"),
-                &config.user,
-                &config.password,
-            )?,
+            Some(dir) => {
+                let auth_path = dir.join("rustsql.auth");
+                if auth_path.exists() {
+                    let store = AccountStore::open_existing(&auth_path)?;
+                    {
+                        let cat_guard = catalog.lock();
+                        store.validate_or_upgrade_legacy_table_grants(&cat_guard)?;
+                    }
+                    store.ensure_bootstrap_admin(&config.user, &config.password)?;
+                    store
+                } else {
+                    AccountStore::open_or_init(auth_path, &config.user, &config.password)?
+                }
+            }
             None => AccountStore::new_in_memory(&config.user, &config.password)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
         };

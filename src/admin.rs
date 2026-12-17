@@ -3968,6 +3968,39 @@ pub fn doctor_report_with_backup(
             }
         }
 
+        let auth_path = dir.join("rustsql.auth");
+        if auth_path.exists() {
+            match crate::auth::AccountStore::open_existing(&auth_path) {
+                Ok(store) => {
+                    for conflict in store.find_legacy_table_grant_conflicts(&catalog) {
+                        findings.push(DoctorFinding {
+                            severity: DiagnosticSeverity::Critical,
+                            code: "LEGACY_TABLE_GRANT_CONFLICT".to_owned(),
+                            message: conflict.to_string(),
+                            recommendation: format!(
+                                "Run `rustsql auth-upgrade --data-dir {} --clear-conflicting-grants` to remove conflicting legacy V1 table grants and upgrade rustsql.auth to v2, then reapply exact-case GRANT statements.",
+                                dir.display()
+                            ),
+                        });
+                    }
+                }
+                Err(err) => {
+                    findings.push(DoctorFinding {
+                        severity: DiagnosticSeverity::Critical,
+                        code: "CORRUPT_AUTH_FILE".to_owned(),
+                        message: format!(
+                            "Failed to read '{}': {}",
+                            auth_path.display(),
+                            redact_secrets(&err.to_string())
+                        ),
+                        recommendation:
+                            "Verify file permissions/integrity or restore `rustsql.auth` from a verified backup."
+                                .to_owned(),
+                    });
+                }
+            }
+        }
+
         if status.wal_pending_bytes > 0 {
             findings.push(DoctorFinding {
                 severity: DiagnosticSeverity::Info,

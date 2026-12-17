@@ -29,8 +29,9 @@ pub use admin::{
     verify_backup, verify_foreign_keys,
 };
 pub use auth::{
-    Account, AccountStore, AuthenticatedUser, CancelGuard, CancelRegistry, DEFAULT_ACCOUNT_HOST,
-    Privilege, ProcessInfo, compute_password_stage2, verify_stage2_scramble,
+    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Account, AccountStore, AuthenticatedUser, CancelGuard,
+    CancelRegistry, DEFAULT_ACCOUNT_HOST, LegacyTableGrantConflict, Privilege, ProcessInfo,
+    compute_password_stage2, verify_stage2_scramble,
 };
 pub use binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,

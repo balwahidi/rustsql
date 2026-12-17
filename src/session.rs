@@ -1998,7 +1998,7 @@ impl Session {
                     Privilege::CREATE,
                     "CREATE",
                 )?;
-                let check_fk_parent = |ref_table: &QualifiedTable<'_>| -> Result<(), SqlError> {
+                let check_fk_parent_db = |ref_table: &QualifiedTable<'_>| -> Result<(), SqlError> {
                     let parent_db = ref_table.schema_name().unwrap_or(tdb);
                     if is_reserved_database_name(parent_db) {
                         return Err(SqlError::db_access_denied(
@@ -2008,26 +2008,17 @@ impl Session {
                             Some(ref_table.span()),
                         ));
                     }
-                    if parent_db.eq_ignore_ascii_case(tdb)
-                        && ref_table.table_name() == c.table.table_name()
-                    {
-                        return Ok(());
-                    }
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(parent_db),
-                        Some(ref_table.table_name()),
-                        Privilege::SELECT,
-                        "REFERENCES",
-                    )
+                    // Table-level REFERENCES privilege is enforced in `validate_fk_against_schemas`
+                    // against the resolved parent table name (preventing duplicate grants on
+                    // case-variant spellings while still blocking unauthorized existence probes).
+                    Ok(())
                 };
                 for fk in &c.foreign_keys {
-                    check_fk_parent(&fk.ref_table)?;
+                    check_fk_parent_db(&fk.ref_table)?;
                 }
                 for col in &c.columns {
                     if let Some(ref inline_ref) = col.references {
-                        check_fk_parent(&inline_ref.ref_table)?;
+                        check_fk_parent_db(&inline_ref.ref_table)?;
                     }
                 }
                 Ok(())
@@ -2067,7 +2058,7 @@ impl Session {
                     Privilege::ALTER,
                     "ALTER",
                 )?;
-                let check_fk_parent = |ref_table: &QualifiedTable<'_>| -> Result<(), SqlError> {
+                let check_fk_parent_db = |ref_table: &QualifiedTable<'_>| -> Result<(), SqlError> {
                     let parent_db = ref_table.schema_name().unwrap_or(tdb);
                     if is_reserved_database_name(parent_db) {
                         return Err(SqlError::db_access_denied(
@@ -2077,19 +2068,9 @@ impl Session {
                             Some(ref_table.span()),
                         ));
                     }
-                    if parent_db.eq_ignore_ascii_case(tdb)
-                        && ref_table.table_name() == a.table.table_name()
-                    {
-                        return Ok(());
-                    }
-                    store.check_privilege(
-                        user,
-                        host,
-                        Some(parent_db),
-                        Some(ref_table.table_name()),
-                        Privilege::SELECT,
-                        "REFERENCES",
-                    )
+                    // Table-level REFERENCES privilege is enforced in `validate_fk_against_schemas`
+                    // against the resolved parent table name.
+                    Ok(())
                 };
                 match &a.action {
                     AlterTableAction::RenameTable(new_target) => {
@@ -2128,13 +2109,13 @@ impl Session {
                         )?;
                     }
                     AlterTableAction::AddForeignKey(fk) => {
-                        check_fk_parent(&fk.ref_table)?;
+                        check_fk_parent_db(&fk.ref_table)?;
                     }
                     AlterTableAction::AddColumn(col)
                     | AlterTableAction::ModifyColumn(col)
                     | AlterTableAction::ChangeColumn { new_col: col, .. } => {
                         if let Some(ref inline_ref) = col.references {
-                            check_fk_parent(&inline_ref.ref_table)?;
+                            check_fk_parent_db(&inline_ref.ref_table)?;
                         }
                     }
                     _ => {}
@@ -9449,13 +9430,29 @@ fn validate_fk_against_schemas(
     }
 
     let raw_parent_db = fk_ast.ref_table.schema_name().unwrap_or(child_db);
-    let canonical_parent_db = resolve_db(raw_parent_db).ok_or_else(|| {
-        SqlError::foreign_key_parent_missing(
-            &format!("{raw_parent_db}.{}", fk_ast.ref_table.table_name()),
-            Some(fk_ast.ref_table.span()),
-        )
-    })?;
     let ref_name = fk_ast.ref_table.table_name();
+    let check_refs_priv = |db: &str, tbl: &str| -> Result<(), SqlError> {
+        if let Some(uf) = user_filter
+            && let (Some(acct), Some(user)) = (uf.account_store, uf.user)
+        {
+            acct.check_privilege(
+                user,
+                uf.host,
+                Some(db),
+                Some(tbl),
+                Privilege::SELECT,
+                "REFERENCES",
+            )?;
+        }
+        Ok(())
+    };
+    let Some(canonical_parent_db) = resolve_db(raw_parent_db) else {
+        check_refs_priv(raw_parent_db, ref_name)?;
+        return Err(SqlError::foreign_key_parent_missing(
+            &format!("{raw_parent_db}.{ref_name}"),
+            Some(fk_ast.ref_table.span()),
+        ));
+    };
     let same_db = canonical_parent_db.eq_ignore_ascii_case(child_db);
     let exact_self_ref = same_db && ref_name == table_name;
     let (is_self_ref, looked_up_parent) = if exact_self_ref {
@@ -9473,24 +9470,22 @@ fn validate_fk_against_schemas(
     let parent_schema_opt = if is_self_ref {
         None
     } else {
-        Some(looked_up_parent.ok_or_else(|| {
-            SqlError::foreign_key_parent_missing(ref_name, Some(fk_ast.ref_table.span()))
-        })?)
+        match looked_up_parent {
+            Some(ps) => {
+                if !(canonical_parent_db.eq_ignore_ascii_case(child_db) && ps.name == table_name) {
+                    check_refs_priv(&canonical_parent_db, &ps.name)?;
+                }
+                Some(ps)
+            }
+            None => {
+                check_refs_priv(&canonical_parent_db, ref_name)?;
+                return Err(SqlError::foreign_key_parent_missing(
+                    ref_name,
+                    Some(fk_ast.ref_table.span()),
+                ));
+            }
+        }
     };
-    if let Some(ref ps) = parent_schema_opt
-        && !(canonical_parent_db.eq_ignore_ascii_case(child_db) && ps.name == table_name)
-        && let Some(uf) = user_filter
-        && let (Some(acct), Some(user)) = (uf.account_store, uf.user)
-    {
-        acct.check_privilege(
-            user,
-            uf.host,
-            Some(&canonical_parent_db),
-            Some(&ps.name),
-            Privilege::SELECT,
-            "REFERENCES",
-        )?;
-    }
     let parent_table_name = match &parent_schema_opt {
         Some(ps) => ps.name.clone(),
         None => table_name.to_owned(),

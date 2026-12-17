@@ -3877,3 +3877,588 @@ fn symmetric_case_variant_table_view_creation_dependencies_and_dump_roundtrip() 
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bug_0001_fk_case_variant_single_grant_on_actual_parent_and_no_existence_oracle() {
+    enum BackendKind {
+        OwnedMem,
+        OwnedPers,
+        SharedMem,
+        SharedPers,
+    }
+    for (idx, kind) in [
+        BackendKind::OwnedMem,
+        BackendKind::OwnedPers,
+        BackendKind::SharedMem,
+        BackendKind::SharedPers,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = matches!(kind, BackendKind::OwnedPers | BackendKind::SharedPers)
+            .then(|| temp_dir(&format!("fk_single_grant_{idx}")));
+        let accounts = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        let root_cfg = SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("root".to_owned()),
+            current_host: "127.0.0.1".to_owned(),
+            ..SessionConfig::default()
+        };
+        let mut s = match kind {
+            BackendKind::OwnedMem => Session::with_config(root_cfg),
+            BackendKind::OwnedPers => {
+                Session::open_with_config(root_cfg, dir.as_ref().unwrap()).unwrap()
+            }
+            BackendKind::SharedMem => Session::with_shared_catalog(root_cfg, SharedCatalog::new()),
+            BackendKind::SharedPers => Session::with_shared_catalog(
+                root_cfg,
+                SharedCatalog::open(dir.as_ref().unwrap()).unwrap(),
+            ),
+        }
+        .with_account_store(accounts.clone());
+
+        s.execute_one("CREATE TABLE SecretParent (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO SecretParent VALUES (1);")
+            .unwrap();
+
+        // Migration user has CREATE/ALTER on app.* and ONLY SELECT on the actual parent `app.SecretParent`
+        // (NO duplicate grant on lowercase `app.secretparent`!).
+        s.execute_one("CREATE USER 'migrator'@'%' IDENTIFIED BY 'mpw';")
+            .unwrap();
+        s.execute_one("GRANT CREATE, ALTER ON app.* TO 'migrator'@'%';")
+            .unwrap();
+        s.execute_one("GRANT SELECT ON app.SecretParent TO 'migrator'@'%';")
+            .unwrap();
+
+        // Unprivileged user has CREATE/ALTER on app.* and ZERO SELECT grants on any parent.
+        s.execute_one("CREATE USER 'probe_u'@'%' IDENTIFIED BY 'ppw';")
+            .unwrap();
+        s.execute_one("GRANT CREATE, ALTER ON app.* TO 'probe_u'@'%';")
+            .unwrap();
+
+        // 1. Migrator succeeds across ALL FK creation/alter forms using case-variant `app.secretparent`!
+        s.config_mut().current_user = Some("migrator".to_owned());
+        s.config_mut().current_host = "%".to_owned();
+        s.execute_one(
+            "CREATE TABLE app.mig_fk (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.secretparent(id));",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE app.mig_inline (id INT PRIMARY KEY, pid INT REFERENCES app.secretparent(id));",
+        )
+        .unwrap();
+        s.execute_one("CREATE TABLE app.mig_alter (id INT PRIMARY KEY, pid INT);")
+            .unwrap();
+        s.execute_one(
+            "ALTER TABLE app.mig_alter ADD FOREIGN KEY (pid) REFERENCES app.secretparent(id);",
+        )
+        .unwrap();
+        s.execute_one(
+            "ALTER TABLE app.mig_alter ADD COLUMN pid2 INT REFERENCES app.secretparent(id);",
+        )
+        .unwrap();
+        s.execute_one(
+            "ALTER TABLE app.mig_alter MODIFY COLUMN pid INT REFERENCES app.secretparent(id);",
+        )
+        .unwrap();
+        s.execute_one(
+            "ALTER TABLE app.mig_alter CHANGE COLUMN pid pid_new INT REFERENCES app.secretparent(id);",
+        )
+        .unwrap();
+
+        // 2. Unprivileged user gets 1142 (NOT 1824) on existing parent, case-variant parent,
+        //    nonexistent table, AND nonexistent database (zero existence oracle)!
+        s.config_mut().current_user = Some("probe_u".to_owned());
+        s.config_mut().current_host = "%".to_owned();
+        s.execute_one("CREATE TABLE app.probe_tbl (id INT PRIMARY KEY, pid INT);")
+            .unwrap();
+        for ref_target in [
+            "app.SecretParent(id)",
+            "app.secretparent(id)",
+            "app.no_such_parent(id)",
+            "ghost_db.no_such_parent(id)",
+        ] {
+            let create_sql = format!(
+                "CREATE TABLE app.probe_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES {ref_target});"
+            );
+            assert_eq!(
+                s.execute_one(&create_sql).unwrap_err().errno,
+                1142,
+                "expected 1142 for `{create_sql}`"
+            );
+            let alter_sql =
+                format!("ALTER TABLE app.probe_tbl ADD FOREIGN KEY (pid) REFERENCES {ref_target};");
+            assert_eq!(
+                s.execute_one(&alter_sql).unwrap_err().errno,
+                1142,
+                "expected 1142 for `{alter_sql}`"
+            );
+        }
+
+        if let Some(d) = dir {
+            s.flush().unwrap();
+            drop(s);
+            Catalog::open(&d).unwrap().verify_integrity().unwrap();
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
+
+#[test]
+fn bug_0002_v1_auth_upgrade_preflight_blocks_startup_doctor_and_upgrades_cleanly() {
+    use rustsql::admin::doctor_report_with_backup;
+    use rustsql::auth::{AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Privilege};
+
+    fn rewrite_auth_version_v1(auth_path: &std::path::Path) {
+        let mut bytes = fs::read(auth_path).unwrap();
+        assert_eq!(&bytes[0..8], b"RSQLAUTH");
+        bytes[8..12].copy_from_slice(&AUTH_FILE_VERSION_V1.to_le_bytes());
+        fs::write(auth_path, &bytes).unwrap();
+    }
+
+    // --- Case A: Legacy V1 with conflicting grants (case-distinct tables, table+view, case-mismatched) ---
+    {
+        let dir = temp_dir("v1_auth_conflict");
+        {
+            let mut s = Session::open(&dir).unwrap();
+            s.execute_one("CREATE DATABASE app;").unwrap();
+            s.execute_one("USE app;").unwrap();
+            s.execute_one("CREATE TABLE Items (id INT PRIMARY KEY);")
+                .unwrap();
+            s.execute_one("CREATE TABLE items (id INT PRIMARY KEY);")
+                .unwrap();
+            s.execute_one("CREATE TABLE CaseItems (id INT PRIMARY KEY);")
+                .unwrap();
+            s.execute_one("CREATE VIEW caseitems AS SELECT 1 AS id;")
+                .unwrap();
+            s.execute_one("CREATE TABLE onlylower (id INT PRIMARY KEY);")
+                .unwrap();
+            s.execute_one("CREATE TABLE orders (id INT PRIMARY KEY);")
+                .unwrap();
+            s.flush().unwrap();
+        }
+
+        let auth_path = dir.join("rustsql.auth");
+        {
+            let store = AccountStore::open_or_init(&auth_path, "root", "rootpw").unwrap();
+            store
+                .create_user("migrator", Some("%"), "mpw", false, None, None)
+                .unwrap();
+            store
+                .grant(
+                    "migrator",
+                    Some("%"),
+                    Some("app"),
+                    Some("Items"),
+                    Privilege::SELECT | Privilege::INSERT,
+                    None,
+                )
+                .unwrap();
+            store
+                .grant(
+                    "migrator",
+                    Some("%"),
+                    Some("app"),
+                    Some("orders"),
+                    Privilege::SELECT,
+                    None,
+                )
+                .unwrap();
+            store
+                .create_user("viewuser", Some("%"), "vpw", false, None, None)
+                .unwrap();
+            store
+                .grant(
+                    "viewuser",
+                    Some("%"),
+                    Some("app"),
+                    Some("CaseItems"),
+                    Privilege::SELECT,
+                    None,
+                )
+                .unwrap();
+            store
+                .create_user("casedrift", Some("%"), "cpw", false, None, None)
+                .unwrap();
+            store
+                .grant(
+                    "casedrift",
+                    Some("%"),
+                    Some("app"),
+                    Some("ONLYLOWER"),
+                    Privilege::SELECT,
+                    None,
+                )
+                .unwrap();
+        }
+        rewrite_auth_version_v1(&auth_path);
+        let v1_bytes_before = fs::read(&auth_path).unwrap();
+
+        // 1. LoopbackServer::bind MUST refuse to start with InvalidData and leave V1 file untouched!
+        let cfg = ServerConfig::new(0, "root", "rootpw", "app").with_data_dir(&dir);
+        let err = match LoopbackServer::bind(cfg) {
+            Ok(_) => panic!("expected LoopbackServer::bind to refuse conflicting V1 rustsql.auth"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("Items"),
+            "missing Items conflict: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("CaseItems"),
+            "missing CaseItems conflict: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("ONLYLOWER"),
+            "missing ONLYLOWER conflict: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("auth-upgrade"),
+            "missing remediation command: {err_msg}"
+        );
+        assert_eq!(
+            fs::read(&auth_path).unwrap(),
+            v1_bytes_before,
+            "refused startup must leave V1 rustsql.auth byte-for-byte intact"
+        );
+
+        // 2. doctor_report_with_backup flags all 3 conflicts as Critical without modifying disk!
+        let report = doctor_report_with_backup(&dir, None).unwrap();
+        assert!(!report.healthy);
+        let legacy_findings: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.code == "LEGACY_TABLE_GRANT_CONFLICT")
+            .collect();
+        assert_eq!(legacy_findings.len(), 3);
+        assert_eq!(fs::read(&auth_path).unwrap(), v1_bytes_before);
+
+        // 2b. CLI `rustsql auth-upgrade --data-dir <DIR>` fails preflight cleanly without mutating disk,
+        //     and `--clear-conflicting-grants` clears ONLY the 3 conflicts and upgrades to V2!
+        let bin = env!("CARGO_BIN_EXE_rustsql");
+        let dry_out = std::process::Command::new(bin)
+            .args(["auth-upgrade", "--data-dir"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            !dry_out.status.success(),
+            "auth-upgrade without --clear-conflicting-grants must fail on conflicting V1 auth"
+        );
+        assert_eq!(fs::read(&auth_path).unwrap(), v1_bytes_before);
+
+        let clear_out = std::process::Command::new(bin)
+            .args([
+                "auth-upgrade",
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--clear-conflicting-grants",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            clear_out.status.success(),
+            "auth-upgrade --clear-conflicting-grants failed: {}",
+            String::from_utf8_lossy(&clear_out.stderr)
+        );
+        let clear_stdout = String::from_utf8_lossy(&clear_out.stdout);
+        assert!(
+            clear_stdout.contains("Cleared 3 conflicting legacy V1 table grant(s)"),
+            "unexpected auth-upgrade stdout: {clear_stdout}"
+        );
+
+        // 3. Re-running `auth-upgrade` after upgrade succeeds as a clean V2 no-op!
+        let rerun_out = std::process::Command::new(bin)
+            .args(["auth-upgrade", "--data-dir"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            rerun_out.status.success(),
+            "auth-upgrade rerun on V2 failed: {}",
+            String::from_utf8_lossy(&rerun_out.stderr)
+        );
+        assert_eq!(
+            AccountStore::open_existing(&auth_path)
+                .unwrap()
+                .format_version(),
+            AUTH_FILE_VERSION
+        );
+
+        // 4. Doctor is now clean and LoopbackServer::bind succeeds!
+        let report_after = doctor_report_with_backup(&dir, None).unwrap();
+        assert!(
+            report_after.healthy,
+            "doctor should be healthy after upgrade, got {:?}",
+            report_after.findings
+        );
+        let server =
+            LoopbackServer::bind(ServerConfig::new(0, "root", "rootpw", "app").with_data_dir(&dir))
+                .unwrap();
+        drop(server);
+
+        // 5. Verify cleared users have NO copied privileges on conflicting objects, while `orders` survived!
+        let upgraded = AccountStore::open_existing(&auth_path).unwrap();
+        assert_eq!(upgraded.format_version(), AUTH_FILE_VERSION);
+        assert!(!upgraded.has_any_table_privilege("migrator", "%", "app", "Items"));
+        assert!(!upgraded.has_any_table_privilege("migrator", "%", "app", "items"));
+        assert!(!upgraded.has_any_table_privilege("viewuser", "%", "app", "CaseItems"));
+        assert!(!upgraded.has_any_table_privilege("viewuser", "%", "app", "caseitems"));
+        assert!(!upgraded.has_any_table_privilege("casedrift", "%", "app", "onlylower"));
+        assert!(
+            upgraded
+                .check_privilege(
+                    "migrator",
+                    "%",
+                    Some("app"),
+                    Some("orders"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+        // Admin can now reapply exact-case grants cleanly.
+        upgraded
+            .grant(
+                "migrator",
+                Some("%"),
+                Some("app"),
+                Some("Items"),
+                Privilege::SELECT,
+                None,
+            )
+            .unwrap();
+        assert!(
+            upgraded
+                .check_privilege(
+                    "migrator",
+                    "%",
+                    Some("app"),
+                    Some("Items"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+        assert!(!upgraded.has_any_table_privilege("migrator", "%", "app", "items"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Case B: Clean V1 (exact-case grants only) upgrades seamlessly on server start ---
+    {
+        let dir = temp_dir("v1_auth_clean");
+        {
+            let mut s = Session::open(&dir).unwrap();
+            s.execute_one("CREATE DATABASE app;").unwrap();
+            s.execute_one("USE app;").unwrap();
+            s.execute_one("CREATE TABLE orders (id INT PRIMARY KEY);")
+                .unwrap();
+            s.flush().unwrap();
+        }
+        let auth_path = dir.join("rustsql.auth");
+        {
+            let store = AccountStore::open_or_init(&auth_path, "root", "rootpw").unwrap();
+            store
+                .create_user("reader", Some("%"), "rpw", false, None, None)
+                .unwrap();
+            store
+                .grant(
+                    "reader",
+                    Some("%"),
+                    Some("app"),
+                    Some("orders"),
+                    Privilege::SELECT,
+                    None,
+                )
+                .unwrap();
+        }
+        rewrite_auth_version_v1(&auth_path);
+        assert_eq!(
+            AccountStore::open_existing(&auth_path)
+                .unwrap()
+                .format_version(),
+            AUTH_FILE_VERSION_V1
+        );
+
+        let server =
+            LoopbackServer::bind(ServerConfig::new(0, "root", "rootpw", "app").with_data_dir(&dir))
+                .unwrap();
+        drop(server);
+
+        let after = AccountStore::open_existing(&auth_path).unwrap();
+        assert_eq!(after.format_version(), AUTH_FILE_VERSION);
+        assert!(
+            after
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("orders"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Case C: Fresh V2 with distinct exact-case grants restarts with zero false positives ---
+    {
+        let dir = temp_dir("v2_auth_exact");
+        {
+            let mut s = Session::open(&dir).unwrap();
+            s.execute_one("CREATE DATABASE app;").unwrap();
+            s.execute_one("USE app;").unwrap();
+            s.execute_one("CREATE TABLE Items (id INT PRIMARY KEY);")
+                .unwrap();
+            s.execute_one("CREATE TABLE items (id INT PRIMARY KEY);")
+                .unwrap();
+            s.flush().unwrap();
+        }
+        let auth_path = dir.join("rustsql.auth");
+        {
+            let store = AccountStore::open_or_init(&auth_path, "root", "rootpw").unwrap();
+            assert_eq!(store.format_version(), AUTH_FILE_VERSION);
+            store
+                .create_user("u", Some("%"), "upw", false, None, None)
+                .unwrap();
+            store
+                .grant(
+                    "u",
+                    Some("%"),
+                    Some("app"),
+                    Some("Items"),
+                    Privilege::SELECT,
+                    None,
+                )
+                .unwrap();
+            store
+                .grant(
+                    "u",
+                    Some("%"),
+                    Some("app"),
+                    Some("items"),
+                    Privilege::INSERT,
+                    None,
+                )
+                .unwrap();
+        }
+
+        let report = doctor_report_with_backup(&dir, None).unwrap();
+        assert!(report.healthy);
+        let server =
+            LoopbackServer::bind(ServerConfig::new(0, "root", "rootpw", "app").with_data_dir(&dir))
+                .unwrap();
+        drop(server);
+
+        let reloaded = AccountStore::open_existing(&auth_path).unwrap();
+        assert!(
+            reloaded
+                .check_privilege(
+                    "u",
+                    "%",
+                    Some("app"),
+                    Some("Items"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            reloaded
+                .check_privilege(
+                    "u",
+                    "%",
+                    Some("app"),
+                    Some("Items"),
+                    Privilege::INSERT,
+                    "INSERT"
+                )
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert!(
+            reloaded
+                .check_privilege(
+                    "u",
+                    "%",
+                    Some("app"),
+                    Some("items"),
+                    Privilege::INSERT,
+                    "INSERT"
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            reloaded
+                .check_privilege(
+                    "u",
+                    "%",
+                    Some("app"),
+                    Some("items"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .unwrap_err()
+                .errno,
+            1142
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- Case D: Cross-DB case-variant tables (`app.Items` + `other.items`) do NOT false-conflict ---
+    {
+        let dir = temp_dir("v1_auth_cross_db_isolated");
+        {
+            let mut s = Session::open(&dir).unwrap();
+            s.execute_one("CREATE DATABASE app;").unwrap();
+            s.execute_one("CREATE DATABASE other;").unwrap();
+            s.execute_one("CREATE TABLE app.Items (id INT PRIMARY KEY);")
+                .unwrap();
+            s.execute_one("CREATE TABLE other.items (id INT PRIMARY KEY);")
+                .unwrap();
+            s.flush().unwrap();
+        }
+        let auth_path = dir.join("rustsql.auth");
+        {
+            let store = AccountStore::open_or_init(&auth_path, "root", "rootpw").unwrap();
+            store
+                .create_user("scoped", Some("%"), "spw", false, None, None)
+                .unwrap();
+            store
+                .grant(
+                    "scoped",
+                    Some("%"),
+                    Some("app"),
+                    Some("Items"),
+                    Privilege::SELECT,
+                    None,
+                )
+                .unwrap();
+        }
+        rewrite_auth_version_v1(&auth_path);
+        let report = doctor_report_with_backup(&dir, None).unwrap();
+        assert!(
+            report.healthy,
+            "cross-DB other.items must not conflict with app.Items grant, got {:?}",
+            report.findings
+        );
+        let server =
+            LoopbackServer::bind(ServerConfig::new(0, "root", "rootpw", "app").with_data_dir(&dir))
+                .unwrap();
+        drop(server);
+        assert_eq!(
+            AccountStore::open_existing(&auth_path)
+                .unwrap()
+                .format_version(),
+            AUTH_FILE_VERSION
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
