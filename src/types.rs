@@ -771,15 +771,30 @@ impl ColumnType {
 }
 
 /// Column metadata returned alongside row sets (preserved even on empty results).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct ColumnMeta {
     pub name: String,
     pub table: String,
+    /// Originating database/schema for table-backed columns (`Some("")` for expressions,
+    /// derived tables, and CTEs; `None` when unspecified by legacy/unit-test callers).
+    pub schema: Option<String>,
     pub col_type: ColumnType,
     pub mysql_type: u8,
     pub not_null: bool,
     pub primary_key: bool,
     pub decimals: u8,
+}
+
+impl PartialEq for ColumnMeta {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.table == other.table
+            && self.col_type == other.col_type
+            && self.mysql_type == other.mysql_type
+            && self.not_null == other.not_null
+            && self.primary_key == other.primary_key
+            && self.decimals == other.decimals
+    }
 }
 
 impl ColumnMeta {
@@ -793,12 +808,18 @@ impl ColumnMeta {
         Self {
             name: name.into(),
             table: table.into(),
+            schema: None,
             col_type,
             mysql_type: col_type.mysql_type(),
             not_null,
             primary_key,
             decimals: col_type.mysql_decimals(),
         }
+    }
+
+    pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
+        self.schema = Some(schema.into());
+        self
     }
 }
 
