@@ -1579,6 +1579,34 @@ impl SharedCatalog {
         start
     }
 
+    /// Atomically reserves `count` consecutive `AUTO_INCREMENT` IDs for `table_id`, ensuring the
+    /// allocated range starts at least at `floor.max(1)` and its last ID does not exceed
+    /// `max_allowed`. Returns `None` without mutating the tracked counter if the reservation would
+    /// overflow `max_allowed`.
+    pub fn try_reserve_auto_inc(
+        &self,
+        table_id: u32,
+        floor: u64,
+        count: u64,
+        max_allowed: u64,
+    ) -> Option<u64> {
+        let mut map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = map.entry(table_id).or_insert(1);
+        let start = (*entry).max(floor.max(1));
+        if count == 0 {
+            return Some(start);
+        }
+        let end = start.checked_add(count - 1)?;
+        if end > max_allowed {
+            return None;
+        }
+        *entry = end.saturating_add(1);
+        Some(start)
+    }
+
     /// Returns the currently tracked in-memory `AUTO_INCREMENT` high-water mark for `table_id`
     /// (`>= 1`), including IDs reserved by rolled-back transactions.
     pub fn current_auto_inc(&self, table_id: u32) -> u64 {

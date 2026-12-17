@@ -263,6 +263,20 @@ impl SqlError {
         )
     }
 
+    pub fn window_not_allowed(context: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            3593,
+            "HY000",
+            format!("You cannot use the window function in this context ('{context}')"),
+            span,
+        )
+    }
+
+    pub fn window_frame_error(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::Syntax, 3586, "HY000", message, span)
+    }
+
     pub fn derived_table_must_have_alias(span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Syntax,

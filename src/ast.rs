@@ -270,13 +270,16 @@ pub enum CastType {
 pub enum JoinType {
     Inner,
     Left,
+    Right,
+    Cross,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinClause<'a> {
     pub join_type: JoinType,
     pub table: TableRef<'a>,
-    pub on: Expr<'a>,
+    pub on: Option<Expr<'a>>,
+    pub is_comma: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,8 +407,17 @@ pub enum InsertSource<'a> {
     Query(Box<QueryBody<'a>>),
 }
 
+/// Conflict-handling mode for `INSERT` / `INSERT IGNORE` / `REPLACE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertMode {
+    Normal,
+    Ignore,
+    Replace,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsertStmt<'a> {
+    pub mode: InsertMode,
     pub table: Ident<'a>,
     pub columns: Vec<Ident<'a>>,
     pub source: InsertSource<'a>,
@@ -424,12 +436,16 @@ pub struct UpdateStmt<'a> {
     pub table: Ident<'a>,
     pub assignments: Vec<Assignment<'a>>,
     pub where_clause: Option<Expr<'a>>,
+    pub order_by: Vec<OrderByItem<'a>>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteStmt<'a> {
     pub table: Ident<'a>,
     pub where_clause: Option<Expr<'a>>,
+    pub order_by: Vec<OrderByItem<'a>>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,6 +473,52 @@ pub enum AggFunc {
     Min,
     Max,
     Avg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    CountStar,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameUnit {
+    Rows,
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(usize),
+    CurrentRow,
+    Following(usize),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub unit: WindowFrameUnit,
+    pub start: WindowFrameBound,
+    pub end: WindowFrameBound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSpec<'a> {
+    pub partition_by: Vec<Expr<'a>>,
+    pub order_by: Vec<OrderByItem<'a>>,
+    pub frame: Option<WindowFrame>,
 }
 
 /// Temporal interval unit for `DATE_ADD`, `DATE_SUB`, and `expr +/- INTERVAL n unit`.
@@ -535,7 +597,13 @@ pub enum ExprKind<'a> {
     },
     Aggregate {
         func: AggFunc,
+        distinct: bool,
         arg: Option<Box<Expr<'a>>>,
+    },
+    Window {
+        func: WindowFunc,
+        args: Vec<Expr<'a>>,
+        over: WindowSpec<'a>,
     },
     GroupConcat {
         distinct: bool,

@@ -3,10 +3,11 @@ use std::borrow::Cow;
 use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, AutocommitValue, BinaryOp, CastType,
     ColumnDefAst, CreateIndexStmt, CreateTableStmt, CteDef, DeleteStmt, DropIndexStmt, Expr,
-    ExprKind, ForeignKeyAst, GrantTarget, Ident, InlineForeignKeyAst, InsertSource, InsertStmt,
-    IntervalUnit, JoinClause, JoinType, LimitClause, OrderByItem, PrivilegeKind, QueryBody,
-    SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, SortDirection, Statement, SysVarScope,
-    TableIndexAst, TableRef, TableSource, UnionBranch, UpdateStmt, UserSpec,
+    ExprKind, ForeignKeyAst, GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource,
+    InsertStmt, IntervalUnit, JoinClause, JoinType, LimitClause, OrderByItem, PrivilegeKind,
+    QueryBody, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, SortDirection, Statement,
+    SysVarScope, TableIndexAst, TableRef, TableSource, UnionBranch, UpdateStmt, UserSpec,
+    WindowFrame, WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::OnDeleteAction;
 use crate::error::{Span, SqlError};
@@ -265,8 +266,11 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("ALTER") => self.parse_alter(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("DROP") => self.parse_drop(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("INSERT") => {
-                self.parse_insert().map(Statement::Insert)
+                self.parse_insert(InsertMode::Normal).map(Statement::Insert)
             }
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("REPLACE") => self
+                .parse_insert(InsertMode::Replace)
+                .map(Statement::Insert),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("UPDATE") => {
                 self.parse_update().map(Statement::Update)
             }
@@ -291,7 +295,7 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("REVOKE") => self.parse_revoke(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("KILL") => self.parse_kill(),
             _ => Err(self.unexpected_token(
-                "SQL statement (SELECT, WITH, EXPLAIN, DESCRIBE, CREATE, ALTER, DROP, TRUNCATE, GRANT, REVOKE, INSERT, UPDATE, DELETE, SET, SHOW, USE, KILL, BEGIN, START TRANSACTION, COMMIT, ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT)",
+                "SQL statement (SELECT, WITH, EXPLAIN, DESCRIBE, CREATE, ALTER, DROP, TRUNCATE, GRANT, REVOKE, INSERT, REPLACE, UPDATE, DELETE, SET, SHOW, USE, KILL, BEGIN, START TRANSACTION, COMMIT, ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT)",
             )),
         }
     }
@@ -1021,28 +1025,44 @@ impl<'a> Parser<'a> {
         let mut joins = Vec::new();
         if from.is_some() {
             loop {
-                let join_type = if self.consume_kw("INNER")? {
+                let (jt, is_comma) = if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                    (JoinType::Cross, true)
+                } else if self.consume_kw("INNER")? {
                     self.expect_kw("JOIN")?;
-                    Some(JoinType::Inner)
+                    (JoinType::Inner, false)
                 } else if self.consume_kw("LEFT")? {
                     let _ = self.consume_kw("OUTER")?;
                     self.expect_kw("JOIN")?;
-                    Some(JoinType::Left)
+                    (JoinType::Left, false)
+                } else if self.consume_kw("RIGHT")? {
+                    let _ = self.consume_kw("OUTER")?;
+                    self.expect_kw("JOIN")?;
+                    (JoinType::Right, false)
+                } else if self.consume_kw("CROSS")? {
+                    self.expect_kw("JOIN")?;
+                    (JoinType::Cross, false)
                 } else if self.consume_kw("JOIN")? {
-                    Some(JoinType::Inner)
+                    (JoinType::Inner, false)
                 } else {
-                    None
-                };
-                let Some(jt) = join_type else {
                     break;
                 };
                 let table = self.parse_table_ref()?;
-                self.expect_kw("ON")?;
-                let on = self.parse_expr()?;
+                let (join_type, on) = if is_comma {
+                    (JoinType::Cross, None)
+                } else if matches!(jt, JoinType::Left | JoinType::Right) {
+                    self.expect_kw("ON")?;
+                    (jt, Some(self.parse_expr()?))
+                } else if self.consume_kw("ON")? {
+                    (JoinType::Inner, Some(self.parse_expr()?))
+                } else {
+                    (JoinType::Cross, None)
+                };
                 joins.push(JoinClause {
-                    join_type: jt,
+                    join_type,
                     table,
                     on,
+                    is_comma,
                 });
             }
         }
@@ -1568,9 +1588,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_insert(&mut self) -> Result<InsertStmt<'a>, SqlError> {
-        self.expect_kw("INSERT")?;
-        self.expect_kw("INTO")?;
+    fn parse_insert(&mut self, initial_mode: InsertMode) -> Result<InsertStmt<'a>, SqlError> {
+        let mode = match initial_mode {
+            InsertMode::Replace => {
+                self.expect_kw("REPLACE")?;
+                let _ = self.consume_kw("INTO")?;
+                InsertMode::Replace
+            }
+            InsertMode::Normal | InsertMode::Ignore => {
+                self.expect_kw("INSERT")?;
+                let ignore = self.consume_kw("IGNORE")?;
+                let _ = self.consume_kw("INTO")?;
+                if ignore {
+                    InsertMode::Ignore
+                } else {
+                    InsertMode::Normal
+                }
+            }
+        };
         let table = self.parse_ident()?;
 
         let is_paren_query = if matches!(self.current.kind, TokenKind::LParen) {
@@ -1612,7 +1647,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let row_alias = if self.consume_kw("AS")? {
+            let row_alias = if mode != InsertMode::Replace && self.consume_kw("AS")? {
                 Some(self.parse_ident()?)
             } else {
                 None
@@ -1629,7 +1664,7 @@ impl<'a> Parser<'a> {
         };
 
         let mut on_duplicate = Vec::new();
-        if self.consume_kw("ON")? {
+        if mode != InsertMode::Replace && self.consume_kw("ON")? {
             self.expect_kw("DUPLICATE")?;
             self.expect_kw("KEY")?;
             self.expect_kw("UPDATE")?;
@@ -1647,6 +1682,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(InsertStmt {
+            mode,
             table,
             columns,
             source,
@@ -1679,11 +1715,19 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let order_by = self.parse_order_by_clause()?;
+        let limit = if self.consume_kw("LIMIT")? {
+            Some(self.parse_usize_lit("LIMIT")?)
+        } else {
+            None
+        };
 
         Ok(UpdateStmt {
             table,
             assignments,
             where_clause,
+            order_by,
+            limit,
         })
     }
 
@@ -1696,9 +1740,17 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let order_by = self.parse_order_by_clause()?;
+        let limit = if self.consume_kw("LIMIT")? {
+            Some(self.parse_usize_lit("LIMIT")?)
+        } else {
+            None
+        };
         Ok(DeleteStmt {
             table,
             where_clause,
+            order_by,
+            limit,
         })
     }
 
@@ -3052,7 +3104,74 @@ impl<'a> Parser<'a> {
                 ),
             });
         }
-        // Check for aggregate function calls: COUNT(*), COUNT(e), SUM(e), MIN(e), MAX(e), AVG(e).
+        // Dedicated window functions: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE.
+        if let TokenKind::Word(w) = self.current.kind
+            && matches!(self.peek()?.kind, TokenKind::LParen)
+        {
+            let dedicated_win = if w.eq_ignore_ascii_case("ROW_NUMBER") {
+                Some((WindowFunc::RowNumber, 0usize, 0usize, "ROW_NUMBER"))
+            } else if w.eq_ignore_ascii_case("RANK") {
+                Some((WindowFunc::Rank, 0, 0, "RANK"))
+            } else if w.eq_ignore_ascii_case("DENSE_RANK") {
+                Some((WindowFunc::DenseRank, 0, 0, "DENSE_RANK"))
+            } else if w.eq_ignore_ascii_case("LAG") {
+                Some((WindowFunc::Lag, 1, 3, "LAG"))
+            } else if w.eq_ignore_ascii_case("LEAD") {
+                Some((WindowFunc::Lead, 1, 3, "LEAD"))
+            } else if w.eq_ignore_ascii_case("FIRST_VALUE") {
+                Some((WindowFunc::FirstValue, 1, 1, "FIRST_VALUE"))
+            } else if w.eq_ignore_ascii_case("LAST_VALUE") {
+                Some((WindowFunc::LastValue, 1, 1, "LAST_VALUE"))
+            } else {
+                None
+            };
+            if let Some((wfunc, min_args, max_args, label)) = dedicated_win {
+                let fn_tok = self.advance()?;
+                let open = self.advance()?; // '('
+                self.enter_nesting(open.span)?;
+                let args_res: Result<Vec<Expr<'a>>, SqlError> = (|| {
+                    let mut args = Vec::new();
+                    if !matches!(self.current.kind, TokenKind::RParen) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if matches!(self.current.kind, TokenKind::Comma) {
+                                self.advance()?;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(args)
+                })();
+                self.leave_nesting();
+                let args = args_res?;
+                let _close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                if args.len() < min_args || args.len() > max_args {
+                    return Err(SqlError::syntax(
+                        format!(
+                            "Incorrect parameter count in the call to window function '{label}'"
+                        ),
+                        Some(fn_tok.span),
+                    ));
+                }
+                let (over, end_span) = self.parse_over_clause(label, fn_tok.span)?;
+                return Ok(Expr {
+                    kind: ExprKind::Window {
+                        func: wfunc,
+                        args,
+                        over,
+                    },
+                    span: Span::new(
+                        fn_tok.span.start,
+                        end_span.end,
+                        fn_tok.span.line,
+                        fn_tok.span.column,
+                    ),
+                });
+            }
+        }
+        // Check for aggregate function calls (and windowed aggregates when followed by OVER (...)):
+        // COUNT(*), COUNT([DISTINCT] e), SUM([DISTINCT] e), MIN([DISTINCT] e), MAX([DISTINCT] e), AVG([DISTINCT] e).
         if let TokenKind::Word(w) = self.current.kind
             && matches!(self.peek()?.kind, TokenKind::LParen)
         {
@@ -3073,11 +3192,12 @@ impl<'a> Parser<'a> {
                 let fn_tok = self.advance()?;
                 let open = self.advance()?; // '('
                 self.enter_nesting(open.span)?;
-                let res: Result<(AggFunc, Option<Box<Expr<'a>>>), SqlError> =
+                let res: Result<(AggFunc, bool, Option<Box<Expr<'a>>>), SqlError> =
                     if fname == "COUNT" && matches!(self.current.kind, TokenKind::Star) {
                         self.advance()?;
-                        Ok((AggFunc::CountStar, None))
+                        Ok((AggFunc::CountStar, false, None))
                     } else {
+                        let distinct = self.consume_kw("DISTINCT")?;
                         let arg = self.parse_expr()?;
                         let func = match fname {
                             "COUNT" => AggFunc::Count,
@@ -3087,13 +3207,53 @@ impl<'a> Parser<'a> {
                             "AVG" => AggFunc::Avg,
                             _ => unreachable!(),
                         };
-                        Ok((func, Some(Box::new(arg))))
+                        Ok((func, distinct, Some(Box::new(arg))))
                     };
                 self.leave_nesting();
-                let (func, arg) = res?;
+                let (func, distinct, arg) = res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                if self.is_kw("OVER") && matches!(self.peek()?.kind, TokenKind::LParen) {
+                    if distinct {
+                        return Err(SqlError::unsupported(
+                            format!(
+                                "This version of RustSQL doesn't yet support '{fname}(DISTINCT ...) OVER (...)'"
+                            ),
+                            Some(fn_tok.span),
+                        ));
+                    }
+                    let (over, end_span) = self.parse_over_clause(fname, fn_tok.span)?;
+                    let wfunc = match func {
+                        AggFunc::CountStar => WindowFunc::CountStar,
+                        AggFunc::Count => WindowFunc::Count,
+                        AggFunc::Sum => WindowFunc::Sum,
+                        AggFunc::Avg => WindowFunc::Avg,
+                        AggFunc::Min => WindowFunc::Min,
+                        AggFunc::Max => WindowFunc::Max,
+                    };
+                    let args = match arg {
+                        Some(e) => vec![*e],
+                        None => Vec::new(),
+                    };
+                    return Ok(Expr {
+                        kind: ExprKind::Window {
+                            func: wfunc,
+                            args,
+                            over,
+                        },
+                        span: Span::new(
+                            fn_tok.span.start,
+                            end_span.end,
+                            fn_tok.span.line,
+                            fn_tok.span.column,
+                        ),
+                    });
+                }
                 return Ok(Expr {
-                    kind: ExprKind::Aggregate { func, arg },
+                    kind: ExprKind::Aggregate {
+                        func,
+                        distinct,
+                        arg,
+                    },
                     span: Span::new(
                         fn_tok.span.start,
                         close.span.end,
@@ -3330,6 +3490,130 @@ impl<'a> Parser<'a> {
             }
             _ => Err(self.unexpected_token("expression")),
         }
+    }
+
+    fn parse_window_frame_bound(&mut self) -> Result<(WindowFrameBound, Span), SqlError> {
+        let start = self.current.span;
+        if self.consume_kw("UNBOUNDED")? {
+            if self.consume_kw("PRECEDING")? {
+                Ok((WindowFrameBound::UnboundedPreceding, start))
+            } else if self.consume_kw("FOLLOWING")? {
+                Ok((WindowFrameBound::UnboundedFollowing, start))
+            } else {
+                Err(self.unexpected_token("PRECEDING or FOLLOWING"))
+            }
+        } else if self.consume_kw("CURRENT")? {
+            self.expect_kw("ROW")?;
+            Ok((WindowFrameBound::CurrentRow, start))
+        } else {
+            let n = self.parse_usize_lit("window frame offset")?;
+            if self.consume_kw("PRECEDING")? {
+                Ok((WindowFrameBound::Preceding(n), start))
+            } else if self.consume_kw("FOLLOWING")? {
+                Ok((WindowFrameBound::Following(n), start))
+            } else {
+                Err(self.unexpected_token("PRECEDING or FOLLOWING"))
+            }
+        }
+    }
+
+    fn parse_over_clause(
+        &mut self,
+        func_name: &str,
+        fn_span: Span,
+    ) -> Result<(WindowSpec<'a>, Span), SqlError> {
+        if !self.consume_kw("OVER")? {
+            return Err(SqlError::syntax(
+                format!("Window function '{func_name}' requires an OVER (...) clause"),
+                Some(fn_span),
+            ));
+        }
+        let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+        self.enter_nesting(open.span)?;
+        let spec_res: Result<WindowSpec<'a>, SqlError> = (|| {
+            let mut partition_by = Vec::new();
+            if self.consume_kw("PARTITION")? {
+                self.expect_kw("BY")?;
+                loop {
+                    partition_by.push(self.parse_expr()?);
+                    if matches!(self.current.kind, TokenKind::Comma) {
+                        self.advance()?;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let order_by = self.parse_order_by_clause()?;
+            let frame = if self.is_kw("ROWS") || self.is_kw("RANGE") {
+                let unit_span = self.current.span;
+                let unit = if self.consume_kw("ROWS")? {
+                    WindowFrameUnit::Rows
+                } else {
+                    self.expect_kw("RANGE")?;
+                    WindowFrameUnit::Range
+                };
+                let (start, start_span, end, end_span) = if self.consume_kw("BETWEEN")? {
+                    let (s, ss) = self.parse_window_frame_bound()?;
+                    self.expect_kw("AND")?;
+                    let (e, es) = self.parse_window_frame_bound()?;
+                    (s, ss, e, es)
+                } else {
+                    let (s, ss) = self.parse_window_frame_bound()?;
+                    (s, ss, WindowFrameBound::CurrentRow, ss)
+                };
+                if matches!(start, WindowFrameBound::UnboundedFollowing) {
+                    return Err(SqlError::window_frame_error(
+                        "Window frame start cannot be UNBOUNDED FOLLOWING",
+                        Some(start_span),
+                    ));
+                }
+                if matches!(end, WindowFrameBound::UnboundedPreceding) {
+                    return Err(SqlError::window_frame_error(
+                        "Window frame end cannot be UNBOUNDED PRECEDING",
+                        Some(end_span),
+                    ));
+                }
+                if (matches!(start, WindowFrameBound::CurrentRow)
+                    && matches!(end, WindowFrameBound::Preceding(_)))
+                    || (matches!(start, WindowFrameBound::Following(_))
+                        && matches!(
+                            end,
+                            WindowFrameBound::Preceding(_) | WindowFrameBound::CurrentRow
+                        ))
+                {
+                    return Err(SqlError::window_frame_error(
+                        "Window frame start cannot be after window frame end",
+                        Some(start_span),
+                    ));
+                }
+                if unit == WindowFrameUnit::Range
+                    && (matches!(
+                        start,
+                        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+                    ) || matches!(
+                        end,
+                        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+                    ))
+                {
+                    return Err(SqlError::unsupported(
+                        "RANGE window frame with numeric offset bounds is not supported; use ROWS",
+                        Some(unit_span),
+                    ));
+                }
+                Some(WindowFrame { unit, start, end })
+            } else {
+                None
+            };
+            Ok(WindowSpec {
+                partition_by,
+                order_by,
+                frame,
+            })
+        })();
+        self.leave_nesting();
+        let spec = spec_res?;
+        let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        Ok((spec, close.span))
     }
 
     fn parse_cast_type(&mut self) -> Result<CastType, SqlError> {
