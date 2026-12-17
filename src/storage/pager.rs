@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -248,7 +248,8 @@ impl PageStore for MemPageStore {
     }
 }
 
-struct CachedPage {
+struct CachedFrame {
+    page_id: u32,
     data: Box<[u8; PAGE_SIZE]>,
     dirty: bool,
     ref_bit: bool,
@@ -259,8 +260,10 @@ pub struct Pager {
     store: Box<dyn PageStore>,
     superblock: Superblock,
     superblock_dirty: bool,
-    cache: HashMap<u32, CachedPage>,
-    clock_ring: Vec<u32>,
+    frames: Vec<CachedFrame>,
+    /// Direct-indexed `page_id -> frame_index + 1` lookup table (`0` = not cached).
+    /// Eliminates `HashMap` hashing on every B+ tree page read while remaining bounded by `total_pages`.
+    page_slots: Vec<u32>,
     clock_hand: usize,
     max_cached_pages: usize,
     flush_on_drop: bool,
@@ -271,7 +274,7 @@ impl fmt::Debug for Pager {
         f.debug_struct("Pager")
             .field("superblock", &self.superblock)
             .field("superblock_dirty", &self.superblock_dirty)
-            .field("cached_pages", &self.cache.len())
+            .field("cached_pages", &self.frames.len())
             .field("max_cached_pages", &self.max_cached_pages)
             .finish()
     }
@@ -298,16 +301,36 @@ impl Pager {
             Superblock::decode_and_verify(&page0, page_count)?
         };
 
+        let init_slots = (superblock.total_pages as usize).min(capacity.saturating_mul(2).max(64));
         Ok(Self {
             store,
             superblock,
             superblock_dirty: false,
-            cache: HashMap::with_capacity(capacity.min(64)),
-            clock_ring: Vec::with_capacity(capacity.min(64)),
+            frames: Vec::with_capacity(capacity.min(64)),
+            page_slots: vec![0u32; init_slots],
             clock_hand: 0,
             max_cached_pages: capacity,
             flush_on_drop: true,
         })
+    }
+
+    #[inline]
+    fn slot_index(&self, page_id: u32) -> Option<usize> {
+        let raw = *self.page_slots.get(page_id as usize)?;
+        if raw == 0 {
+            None
+        } else {
+            Some((raw - 1) as usize)
+        }
+    }
+
+    #[inline]
+    fn set_slot(&mut self, page_id: u32, frame_idx: usize) {
+        let pid = page_id as usize;
+        if pid >= self.page_slots.len() {
+            self.page_slots.resize(pid + 1, 0);
+        }
+        self.page_slots[pid] = (frame_idx + 1) as u32;
     }
 
     /// Controls whether `Drop` automatically flushes dirty pages to `PageStore`.
@@ -322,11 +345,11 @@ impl Pager {
     }
 
     pub fn dirty_page_count(&self) -> usize {
-        self.cache.values().filter(|e| e.dirty).count()
+        self.frames.iter().filter(|e| e.dirty).count()
     }
 
     pub fn has_dirty_pages(&self) -> bool {
-        self.superblock_dirty || self.cache.values().any(|e| e.dirty)
+        self.superblock_dirty || self.frames.iter().any(|e| e.dirty)
     }
 
     pub fn superblock(&self) -> &Superblock {
@@ -339,47 +362,61 @@ impl Pager {
     }
 
     pub fn cached_page_count(&self) -> usize {
-        self.cache.len()
+        self.frames.len()
     }
 
     pub fn estimated_memory_bytes(&self) -> usize {
-        self.cache.len() * (PAGE_SIZE + std::mem::size_of::<CachedPage>() + 16)
+        self.frames.len() * (PAGE_SIZE + std::mem::size_of::<CachedFrame>())
+            + self.page_slots.len() * std::mem::size_of::<u32>()
     }
 
-    fn evict_one_if_full(&mut self) -> Result<(), StorageError> {
-        if self.cache.len() < self.max_cached_pages {
-            return Ok(());
+    /// Inserts a newly loaded or written page into a free frame or evicts a CLOCK victim in-place.
+    fn insert_frame(
+        &mut self,
+        page_id: u32,
+        data: Box<[u8; PAGE_SIZE]>,
+        dirty: bool,
+    ) -> Result<usize, StorageError> {
+        if self.frames.len() < self.max_cached_pages {
+            let idx = self.frames.len();
+            self.frames.push(CachedFrame {
+                page_id,
+                data,
+                dirty,
+                ref_bit: true,
+            });
+            self.set_slot(page_id, idx);
+            return Ok(idx);
         }
-        debug_assert!(!self.clock_ring.is_empty());
 
+        debug_assert!(!self.frames.is_empty());
         loop {
-            if self.clock_hand >= self.clock_ring.len() {
+            if self.clock_hand >= self.frames.len() {
                 self.clock_hand = 0;
             }
-            let pid = self.clock_ring[self.clock_hand];
-            let should_evict = match self.cache.get_mut(&pid) {
-                Some(entry) if entry.ref_bit => {
-                    entry.ref_bit = false;
-                    false
-                }
-                Some(_) => true,
-                None => true,
-            };
-
-            if should_evict {
-                self.clock_ring.swap_remove(self.clock_hand);
-                if self.clock_hand >= self.clock_ring.len() {
-                    self.clock_hand = 0;
-                }
-                if let Some(entry) = self.cache.remove(&pid)
-                    && entry.dirty
-                {
-                    self.store.write_page(pid, &entry.data)?;
-                }
-                return Ok(());
-            } else {
-                self.clock_hand = (self.clock_hand + 1) % self.clock_ring.len();
+            let h = self.clock_hand;
+            if self.frames[h].ref_bit {
+                self.frames[h].ref_bit = false;
+                self.clock_hand = (h + 1) % self.frames.len();
+                continue;
             }
+
+            let old_pid = self.frames[h].page_id;
+            if self.frames[h].dirty {
+                self.store.write_page(old_pid, &self.frames[h].data)?;
+            }
+            if (old_pid as usize) < self.page_slots.len() {
+                self.page_slots[old_pid as usize] = 0;
+            }
+            self.frames[h] = CachedFrame {
+                page_id,
+                data,
+                dirty,
+                ref_bit: true,
+            };
+            self.set_slot(page_id, h);
+            self.clock_hand = (h + 1) % self.frames.len();
+            return Ok(h);
         }
     }
 
@@ -395,33 +432,24 @@ impl Pager {
             });
         }
 
-        if self.cache.contains_key(&page_id) {
-            let entry = self.cache.get_mut(&page_id).expect("checked present");
+        if let Some(idx) = self.slot_index(page_id) {
+            let entry = &mut self.frames[idx];
             entry.ref_bit = true;
             return Ok(&entry.data);
         }
-
-        self.evict_one_if_full()?;
 
         let mut buf = Box::new([0u8; PAGE_SIZE]);
         self.store.read_page(page_id, &mut buf)?;
         verify_page(&buf, page_id)?;
 
-        self.cache.insert(
-            page_id,
-            CachedPage {
-                data: buf,
-                dirty: false,
-                ref_bit: true,
-            },
-        );
-        self.clock_ring.push(page_id);
-        Ok(&self.cache.get(&page_id).expect("just inserted").data)
+        let idx = self.insert_frame(page_id, buf, false)?;
+        Ok(&self.frames[idx].data)
     }
 
     /// Borrows a cached page image by `page_id` without performing disk I/O or mutating CLOCK state.
     pub fn peek_cached_page(&self, page_id: u32) -> Option<&[u8; PAGE_SIZE]> {
-        self.cache.get(&page_id).map(|entry| entry.data.as_ref())
+        self.slot_index(page_id)
+            .map(|idx| self.frames[idx].data.as_ref())
     }
 
     /// Reads a verified heap-allocated copy of an 8 KiB data page (avoids 8 KiB stack frames).
@@ -459,23 +487,15 @@ impl Pager {
         }
         stamp_page_checksum(&mut data);
 
-        if let Some(entry) = self.cache.get_mut(&page_id) {
+        if let Some(idx) = self.slot_index(page_id) {
+            let entry = &mut self.frames[idx];
             entry.data = data;
             entry.dirty = true;
             entry.ref_bit = true;
             return Ok(());
         }
 
-        self.evict_one_if_full()?;
-        self.cache.insert(
-            page_id,
-            CachedPage {
-                data,
-                dirty: true,
-                ref_bit: true,
-            },
-        );
-        self.clock_ring.push(page_id);
+        let _ = self.insert_frame(page_id, data, true)?;
         Ok(())
     }
 
@@ -574,9 +594,9 @@ impl Pager {
     /// dirty flags. Designed as the Stage 4 Redo WAL full-page-image hook.
     pub fn dirty_pages(&self) -> Vec<(u32, [u8; PAGE_SIZE])> {
         let mut out = Vec::new();
-        for (&pid, entry) in &self.cache {
+        for entry in &self.frames {
             if entry.dirty {
-                out.push((pid, *entry.data));
+                out.push((entry.page_id, *entry.data));
             }
         }
         if self.superblock_dirty {
@@ -589,9 +609,9 @@ impl Pager {
     /// Snapshots all dirty page images and clears dirty flags (for Stage 4 WAL capture).
     pub fn take_dirty_pages(&mut self) -> Vec<(u32, [u8; PAGE_SIZE])> {
         let mut out = Vec::new();
-        for (&pid, entry) in &mut self.cache {
+        for entry in &mut self.frames {
             if entry.dirty {
-                out.push((pid, *entry.data));
+                out.push((entry.page_id, *entry.data));
                 entry.dirty = false;
             }
         }
@@ -606,18 +626,18 @@ impl Pager {
 
     /// Writes all dirty data pages (in ascending page-ID order) and the Superblock to the store.
     pub fn flush_dirty_pages(&mut self) -> Result<(), StorageError> {
-        let mut dirty_ids: Vec<u32> = self
-            .cache
+        let mut dirty_slots: Vec<(u32, usize)> = self
+            .frames
             .iter()
-            .filter_map(|(&pid, entry)| entry.dirty.then_some(pid))
+            .enumerate()
+            .filter_map(|(idx, entry)| entry.dirty.then_some((entry.page_id, idx)))
             .collect();
-        dirty_ids.sort_unstable();
+        dirty_slots.sort_unstable_by_key(|(pid, _)| *pid);
 
-        for pid in dirty_ids {
-            if let Some(entry) = self.cache.get_mut(&pid) {
-                self.store.write_page(pid, &entry.data)?;
-                entry.dirty = false;
-            }
+        for (pid, idx) in dirty_slots {
+            let entry = &mut self.frames[idx];
+            self.store.write_page(pid, &entry.data)?;
+            entry.dirty = false;
         }
 
         if self.superblock_dirty {
@@ -630,7 +650,7 @@ impl Pager {
     }
 
     /// Publishes an already WAL-synced transaction's dirty pages and updated Superblock into
-    /// `Pager::cache`. Every page image must already be stamped with `commit_lsn` and CRC32.
+    /// `Pager` frames. Every page image must already be stamped with `commit_lsn` and CRC32.
     pub fn apply_committed_batch(
         &mut self,
         dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
@@ -654,21 +674,13 @@ impl Pager {
                     ),
                 });
             }
-            if let Some(entry) = self.cache.get_mut(&page_id) {
+            if let Some(idx) = self.slot_index(page_id) {
+                let entry = &mut self.frames[idx];
                 entry.data = data;
                 entry.dirty = true;
                 entry.ref_bit = true;
             } else {
-                self.evict_one_if_full()?;
-                self.cache.insert(
-                    page_id,
-                    CachedPage {
-                        data,
-                        dirty: true,
-                        ref_bit: true,
-                    },
-                );
-                self.clock_ring.push(page_id);
+                let _ = self.insert_frame(page_id, data, true)?;
             }
         }
         Ok(())
@@ -677,19 +689,19 @@ impl Pager {
     /// Flushes all committed dirty pages and updates Page 0 (`checkpoint_lsn`, `generation += 1`),
     /// then issues `PageStore::sync_all()` (Checkpoint Sync #1).
     pub fn checkpoint_flush(&mut self, checkpoint_lsn: u64) -> Result<(), StorageError> {
-        let mut dirty_ids: Vec<u32> = self
-            .cache
+        let mut dirty_slots: Vec<(u32, usize)> = self
+            .frames
             .iter()
-            .filter_map(|(&pid, entry)| entry.dirty.then_some(pid))
+            .enumerate()
+            .filter_map(|(idx, entry)| entry.dirty.then_some((entry.page_id, idx)))
             .collect();
-        dirty_ids.sort_unstable();
+        dirty_slots.sort_unstable_by_key(|(pid, _)| *pid);
 
-        let had_dirty_pages = !dirty_ids.is_empty();
-        for pid in dirty_ids {
-            if let Some(entry) = self.cache.get_mut(&pid) {
-                self.store.write_page(pid, &entry.data)?;
-                entry.dirty = false;
-            }
+        let had_dirty_pages = !dirty_slots.is_empty();
+        for (pid, idx) in dirty_slots {
+            let entry = &mut self.frames[idx];
+            self.store.write_page(pid, &entry.data)?;
+            entry.dirty = false;
         }
 
         let cp_advanced = checkpoint_lsn > self.superblock.checkpoint_lsn;
@@ -795,7 +807,7 @@ impl PageAccess for Pager {
 
 impl Drop for Pager {
     fn drop(&mut self) {
-        if self.flush_on_drop && (self.superblock_dirty || self.cache.values().any(|e| e.dirty)) {
+        if self.flush_on_drop && (self.superblock_dirty || self.frames.iter().any(|e| e.dirty)) {
             let _ = self.flush_and_sync();
         }
     }

@@ -30,7 +30,7 @@ Every major storage, durability, and concurrency choice was selected through iso
   - Lock-free `REPEATABLE READ` and `READ COMMITTED` snapshot reads traverse a bounded in-memory undo store (`64 MiB` default cap) without bloating on-disk B+ tree pages.
   - Early Lock Release hands off row locks right after FIFO WAL enqueue while keeping `visible_seq` strictly behind `synced_lsn`.
 - **Small Footprint & Fast Recovery:**
-  - **`3.94 MiB`** single release binary (`target/release/rustsql.exe`, `4,128,256 B`), **`5.93–10.36 MiB` resident RAM** (idle through 32 concurrent durable writers) vs. MySQL 8.4.9's **`440.5–522.9 MiB`** (`-98.0%` to `-98.7%`).
+  - **`4.08 MiB`** single release binary (`target/release/rustsql.exe`, `4,274,176 B`), **`5.93–10.36 MiB` resident RAM** (idle through 32 concurrent durable writers) vs. MySQL 8.4.9's **`440.5–522.9 MiB`** (`-98.0%` to `-98.7%`).
   - **`11.55 ms` abrupt-kill (`TerminateProcess`) crash recovery** to first authenticated `SELECT` vs. MySQL 8.4.9's **`1,240.19 ms`** (**`107.4x` faster**), with `0` lost acknowledged commits.
 
 ---
@@ -141,24 +141,24 @@ All measurements below were captured live on the **same machine**, using identic
 
 ### Wide-Key Disk Footprint (E05) & Query Suite
 
-*Source: verified quiet-CPU final Stage 9 differential run (`stage9-queries-vs-mysql84.json`): 10,000 rows `wide_items` (`VARCHAR(36)` UUID PK + 5 secondary indexes) + 2,000 rows `orders` (2 secondary indexes), 200 measured iterations/query, **5/5 canonical result SHA-256 hashes matched identically**.*
+*Source: verified post-optimization differential run (`stage10-q2-q5-vs-mysql84.json`): 10,000 rows `wide_items` (`VARCHAR(36)` UUID PK + 5 secondary indexes) + 2,000 rows `orders` (2 secondary indexes), 200 measured iterations/query, **5/5 canonical result SHA-256 hashes matched identically**.*
 
 | Metric / Query | RustSQL (`0.1.0-rc`) | MySQL 8.4.9 (InnoDB) | Comparison |
 |---|---:|---:|---|
 | 10k UUID + 5 sec-index disk file | **3.69 MiB** (`3,866,624 B`) | 17.00 MiB (`17,825,792 B`) | **-78.31%** |
-| Post-query resident memory (RSS) | **11.02 MiB** | 459.08 MiB | **-97.60%** |
-| `Q1_sec_eq` (secondary index `=` lookup) p50 / p99 | **0.053 / 0.166 ms** | 0.065 / 0.180 ms | **1.22x p50**, **1.08x p99** |
-| `Q2_range_500` (range + `ORDER BY LIMIT 500`) p50 / p99 | 0.529 / 0.699 ms | **0.204 / 0.467 ms** | 0.39x p50, 0.67x p99 |
-| `Q3_covering_count` (`COUNT(*)` covering idx) p50 / p99 | 0.256 / 0.354 ms | **0.116 / 0.206 ms** | 0.45x p50, 0.58x p99 |
-| `Q4_join_groupby` (`INNER JOIN` + `GROUP BY`) p50 / p99 | 4.673 / 5.143 ms | **2.229 / 2.677 ms** | 0.48x p50, 0.52x p99 |
-| `Q5_left_join_null` (`LEFT JOIN` + `IS NULL`) p50 / p99 | 0.532 / 0.693 ms | **0.177 / 0.389 ms** | 0.33x p50, 0.56x p99 |
+| Post-query resident memory (RSS) | **11.14 MiB** | 458.22 MiB | **-97.57%** |
+| `Q1_sec_eq` (secondary index `=` lookup) p50 / p99 | **0.146 / 0.216 ms** | 0.218 / 0.304 ms | **1.50x p50**, **1.41x p99** |
+| `Q2_range_500` (range + `ORDER BY LIMIT 500`) p50 / p99 | 0.630 / 0.822 ms | **0.430 / 0.729 ms** | 0.68x p50 *(0.73x in rehearsal)*, 0.89x p99 |
+| `Q3_covering_count` (`COUNT(*)` covering idx) p50 / p99 | **0.104 / 0.136 ms** | 0.321 / 0.374 ms | **3.08x p50**, **2.75x p99** |
+| `Q4_join_groupby` (`INNER JOIN` + `GROUP BY`) p50 / p99 | **2.718 / 3.465 ms** | 4.244 / 5.288 ms | **1.56x p50**, **1.53x p99** |
+| `Q5_left_join_null` (`LEFT JOIN` + `IS NULL`) p50 / p99 | **0.236 / 0.306 ms** | 0.377 / 0.479 ms | **1.59x p50**, **1.56x p99** |
 
 ### Honest Caveats & Measurement Scope
 
 - **Hardware & OS:** Unconstrained Windows 11 Pro (`10.0.26300`) desktop, Intel Core i7-14700KF (28 logical CPUs), 31.8 GiB RAM, NTFS on Kingston `SNV3S2000G` NVMe, Balanced power plan, loopback TCP (`127.0.0.1`).
 - **Verification Status:** `105/105` workspace unit + integration tests passing (`0` Clippy warnings under `-D warnings`, `#![forbid(unsafe_code)]`), live verified against Oracle `mysql.exe` `8.4.9`, Node.js `mysql2` `3.27.0`, and PHP `8.2.12` `PDO_MYSQL` (`mysqlnd`), plus full offline `backup` -> `verify` -> `restore` and `dump` -> `import` 3-way canonical SHA-256 digest rehearsal.
-- **What is not yet represented:** Constrained Linux VM runs (`2 vCPU / 2 GiB`, ext4/xfs), working sets larger than RAM (`1M–10M` rows), and physical power-cut durability drills.
-- **Where MySQL 8.4.9 leads:** Multi-row scans, covering counts, and multi-table joins (`Q2`–`Q5`) are currently `1.5x–3.0x` faster in MySQL 8.4.9, and `autocommit_durable c=32` peak throughput is `0.94x` of MySQL 8.4.9 (`28,136` vs. `30,049 TPS`, though RustSQL achieves lower p99 latency at `1.83 ms` vs. `1.90 ms`). RustSQL leads on explicit durable transactions (`1.12x–1.80x` across `c=1, 8, 32`), cold startup (`48.8x`), crash recovery (`107.4x`), wide-UUID storage footprint (`-78.3%`), and resident RAM (`-98.0%`).
+- **What is not yet represented:** Constrained Linux VM runs (`2 vCPU / 2 GiB`, ext4/xfs), macOS hardware benchmarks, working sets larger than RAM (`1M–10M` rows), and physical power-cut durability drills.
+- **Where MySQL 8.4.9 leads:** `Q2_range_500` (`0.68x–0.73x` p50, `0.89x` p99 — because InnoDB duplicates the 36-byte UUID PK inside `idx_price`, making `SELECT id, price` a covering index scan at 4.61× higher disk usage, whereas RustSQL's E05 `RowId` layout saves `-78.31%` disk space and resolves 500 primary rows) and `autocommit_durable c=32` peak throughput (`0.94x`, though RustSQL achieves lower p99 latency at `1.83 ms` vs. `1.90 ms`). RustSQL leads on `Q1`, `Q3`, `Q4`, `Q5` (`1.50x–3.08x`), explicit durable transactions (`1.12x–1.80x` across `c=1, 8, 32`), cold startup (`48.8x`), crash recovery (`107.4x`), wide-UUID storage footprint (`-78.3%`), and resident RAM (`-98.0%`).
 
 ---
 

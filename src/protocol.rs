@@ -843,18 +843,39 @@ pub fn encode_column_definition(col: &ColumnMeta, schema: &str) -> Vec<u8> {
     buf
 }
 
-fn encode_text_row(row: &[Value]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(row.len() * 16);
+fn write_lenenc_i64(buf: &mut Vec<u8>, value: i64) {
+    let mut digits = [0u8; 24];
+    let mut idx = digits.len();
+    let neg = value < 0;
+    let mut mag = value.unsigned_abs();
+    if mag == 0 {
+        idx -= 1;
+        digits[idx] = b'0';
+    } else {
+        while mag > 0 {
+            idx -= 1;
+            digits[idx] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        idx -= 1;
+        digits[idx] = b'-';
+    }
+    write_lenenc_str(buf, &digits[idx..]);
+}
+
+fn encode_text_row_into(buf: &mut Vec<u8>, row: &[Value]) {
+    buf.clear();
     for val in row {
         match val {
             Value::Null => buf.push(0xFB),
-            Value::Int(v) => write_lenenc_str(&mut buf, v.to_string().as_bytes()),
-            Value::BigInt(v) => write_lenenc_str(&mut buf, v.to_string().as_bytes()),
-            Value::Float(_) => write_lenenc_str(&mut buf, val.to_string().as_bytes()),
-            Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+            Value::Int(v) => write_lenenc_i64(buf, i64::from(*v)),
+            Value::BigInt(v) => write_lenenc_i64(buf, *v),
+            Value::Float(_) => write_lenenc_str(buf, val.to_string().as_bytes()),
+            Value::Text(s) => write_lenenc_str(buf, s.as_bytes()),
         }
     }
-    buf
 }
 
 fn session_status_flags(session: &Session) -> u16 {
@@ -891,8 +912,9 @@ fn write_text_resultset<W: Write>(
         seq = write_packet(writer, seq, &eof)?;
     }
 
+    let mut row_payload = Vec::with_capacity(columns.len().saturating_mul(24).max(64));
     for row in rows {
-        let row_payload = encode_text_row(row);
+        encode_text_row_into(&mut row_payload, row);
         seq = write_packet(writer, seq, &row_payload)?;
     }
 

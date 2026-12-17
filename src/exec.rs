@@ -13,13 +13,14 @@ use crate::catalog::{ColumnDef, IndexDef, Table, TableSchema};
 use crate::error::{Span, SqlError};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
 use crate::storage::format::{
-    INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, decode_u64_key, encode_index_col,
-    next_prefix_key,
+    INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, RowColFilter, decode_u64_key,
+    encode_f64_key, encode_i32_key, encode_i64_key, encode_index_col, next_prefix_key,
 };
 use crate::storage::mvcc::{MvccVersionStore, RowMutation, TxWriteBuffer, VersionLookup};
 use crate::storage::tx::TxOverlay;
 use crate::storage::{
-    PersistentStore, TableLayoutMode, build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
+    PersistentStore, ResolvedPkLookup, TableLayoutMode, build_secondary_index_key, encode_raw_pk,
+    encode_raw_pk_val,
 };
 use crate::types::{
     ColumnMeta, ColumnType, QueryOutput, TriBool, Value, normalize_f64, sql_cmp_values,
@@ -82,6 +83,97 @@ pub struct TablePlanInfo {
     pub has_pk_map: bool,
 }
 
+#[inline]
+fn row_matches_col_filter(row: &[Value], filter: Option<RowColFilter>) -> bool {
+    match filter {
+        None => true,
+        Some(RowColFilter::IsNull(c)) => matches!(row.get(c), Some(Value::Null)),
+        Some(RowColFilter::IsNotNull(c)) => !matches!(row.get(c), None | Some(Value::Null)),
+    }
+}
+
+enum RawPkBytes<'a> {
+    Stack([u8; 8], usize),
+    Slice(&'a [u8]),
+}
+
+impl RawPkBytes<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(buf, len) => &buf[..*len],
+            Self::Slice(s) => s,
+        }
+    }
+}
+
+#[inline]
+fn encode_raw_pk_zero_alloc<'a>(col_type: ColumnType, val: &'a Value) -> Option<RawPkBytes<'a>> {
+    match (col_type, val) {
+        (ColumnType::Int, Value::Int(k)) => {
+            let b = encode_i32_key(*k);
+            Some(RawPkBytes::Stack([b[0], b[1], b[2], b[3], 0, 0, 0, 0], 4))
+        }
+        (ColumnType::Int, Value::BigInt(k)) => {
+            let k32 = i32::try_from(*k).ok()?;
+            let b = encode_i32_key(k32);
+            Some(RawPkBytes::Stack([b[0], b[1], b[2], b[3], 0, 0, 0, 0], 4))
+        }
+        (ColumnType::BigInt, Value::BigInt(k)) => Some(RawPkBytes::Stack(encode_i64_key(*k), 8)),
+        (ColumnType::BigInt, Value::Int(k)) => {
+            Some(RawPkBytes::Stack(encode_i64_key(i64::from(*k)), 8))
+        }
+        (ColumnType::Double, Value::Float(k)) => Some(RawPkBytes::Stack(encode_f64_key(*k), 8)),
+        (ColumnType::Varchar(_), Value::Text(s)) if s.len() <= MAX_KEY_BYTES => {
+            Some(RawPkBytes::Slice(s.as_bytes()))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn same_pk_type_family(a: ColumnType, b: ColumnType) -> bool {
+    matches!(
+        (a, b),
+        (
+            ColumnType::Int | ColumnType::BigInt,
+            ColumnType::Int | ColumnType::BigInt
+        ) | (ColumnType::Double, ColumnType::Double)
+            | (ColumnType::Varchar(_), ColumnType::Varchar(_))
+    )
+}
+
+fn needed_cols_to_mask(cols: &HashSet<usize>, total_cols: usize) -> Option<u64> {
+    if total_cols > 64 {
+        return None;
+    }
+    let mut mask = 0u64;
+    for &c in cols {
+        if c < 64 {
+            mask |= 1u64 << c;
+        }
+    }
+    Some(mask)
+}
+
+fn extract_raw_col_filter(terms: &mut Vec<&Expr<'_>>, scope: &QueryScope) -> Option<RowColFilter> {
+    for idx in 0..terms.len() {
+        if let ExprKind::IsNull { expr, negated } = &terms[idx].kind
+            && let ExprKind::Column { table, column } = &expr.kind
+            && let Ok((0, local_idx, _)) =
+                scope.resolve_column(table.as_ref(), column, "where clause")
+        {
+            terms.remove(idx);
+            return Some(if *negated {
+                RowColFilter::IsNotNull(local_idx)
+            } else {
+                RowColFilter::IsNull(local_idx)
+            });
+        }
+    }
+    None
+}
+
 fn key_in_bounds(
     key: &[u8],
     start: Option<&[u8]>,
@@ -107,6 +199,41 @@ fn key_in_bounds(
 }
 
 impl<'a> QueryStore<'a> {
+    /// Zero-clone check returning `(table_id, has_local_writes, has_hist_changes, snap)` when a
+    /// snapshot context is active. Avoids cloning `TableSchema` on the steady-state clean read path.
+    fn snapshot_change_flags(
+        &self,
+        name: &str,
+    ) -> Result<Option<(u32, bool, bool, SnapshotReadCtx<'a>)>, SqlError> {
+        let (table_id, snap) = match self {
+            Self::Persistent {
+                store,
+                overlay,
+                snapshot: Some(snap),
+            } => {
+                let e = store
+                    .get_entry_in_tx(*overlay, name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                (e.table_id, *snap)
+            }
+            Self::InMemory {
+                tables,
+                snapshot: Some(snap),
+            } => {
+                let t = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                (t.table_id, *snap)
+            }
+            _ => return Ok(None),
+        };
+        let has_local = snap
+            .write_buf
+            .is_some_and(|wb| wb.has_table_writes(table_id));
+        let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
+        Ok(Some((table_id, has_local, has_hist, snap)))
+    }
+
     fn snapshot_table_meta(
         &self,
         name: &str,
@@ -133,6 +260,50 @@ impl<'a> QueryStore<'a> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Resolves a fast zero-clone persistent PK lookup handle when the table has no active MVCC
+    /// delta or local uncommitted writes. Returns `None` when the general `pk_get` path is needed.
+    fn resolve_fast_pk_lookup(&self, name: &str) -> Result<Option<ResolvedPkLookup>, SqlError> {
+        let Self::Persistent {
+            store,
+            overlay,
+            snapshot,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let roots = store
+            .resolve_pk_lookup(*overlay, name)
+            .map_err(SqlError::from)?;
+        if let Some(snap) = snapshot {
+            let has_local = snap
+                .write_buf
+                .is_some_and(|wb| wb.has_table_writes(roots.table_id));
+            if has_local
+                || snap
+                    .mvcc
+                    .table_has_changes_after(roots.table_id, snap.snap_seq)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(roots))
+    }
+
+    fn pk_get_by_roots_projected(
+        &mut self,
+        roots: ResolvedPkLookup,
+        columns: &[ColumnDef],
+        raw_pk: &[u8],
+        needed_mask: Option<u64>,
+    ) -> Result<Option<Vec<Value>>, SqlError> {
+        let Self::Persistent { store, overlay, .. } = self else {
+            unreachable!("ResolvedPkLookup is only created for Persistent QueryStore");
+        };
+        store
+            .get_row_projected_by_roots(*overlay, roots, columns, raw_pk, needed_mask)
+            .map_err(SqlError::from)
     }
 
     pub fn get_table_info(&self, name: &str) -> Option<TablePlanInfo> {
@@ -168,8 +339,18 @@ impl<'a> QueryStore<'a> {
     }
 
     pub fn pk_get(&mut self, name: &str, raw_pk: &[u8]) -> Result<Option<Vec<Value>>, SqlError> {
-        if let Some((table_id, _, _, snap)) = self.snapshot_table_meta(name)? {
-            if let Some(wb) = snap.write_buf
+        self.pk_get_projected(name, raw_pk, None)
+    }
+
+    pub fn pk_get_projected(
+        &mut self,
+        name: &str,
+        raw_pk: &[u8],
+        needed_mask: Option<u64>,
+    ) -> Result<Option<Vec<Value>>, SqlError> {
+        if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)? {
+            if has_local
+                && let Some(wb) = snap.write_buf
                 && let Some(m) = wb.get_mutation(table_id, raw_pk)
             {
                 return Ok(match m {
@@ -177,7 +358,7 @@ impl<'a> QueryStore<'a> {
                     RowMutation::Delete => None,
                 });
             }
-            if snap.mvcc.table_has_changes_after(table_id, snap.snap_seq)
+            if has_hist
                 && let VersionLookup::Historical(opt) =
                     snap.mvcc.resolve_version(table_id, raw_pk, snap.snap_seq)
             {
@@ -186,7 +367,7 @@ impl<'a> QueryStore<'a> {
         }
         match self {
             Self::Persistent { store, overlay, .. } => store
-                .get_row_in_tx(*overlay, name, raw_pk)
+                .get_row_projected_in_tx(*overlay, name, raw_pk, needed_mask)
                 .map_err(SqlError::from),
             Self::InMemory { tables, .. } => {
                 Ok(tables.get(name).and_then(|t| t.get_by_pk(raw_pk)).cloned())
@@ -276,25 +457,50 @@ impl<'a> QueryStore<'a> {
         covering_only: bool,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
-        if let Some((table_id, _, _, snap)) = self.snapshot_table_meta(name)? {
-            let has_local = snap
-                .write_buf
-                .is_some_and(|wb| wb.has_table_writes(table_id));
-            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
-            if has_local || has_hist {
-                let map = self.pk_range_merged(
-                    name, table_id, snap, has_local, has_hist, start, start_inc, end, end_inc,
-                )?;
-                let mut rows: Vec<Vec<Value>> = map.into_values().collect();
-                if let Some(lim) = limit {
-                    rows.truncate(lim);
-                }
-                return Ok(rows);
+        self.pk_range_projected(
+            name,
+            start,
+            start_inc,
+            end,
+            end_inc,
+            covering_only,
+            None,
+            None,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pk_range_projected(
+        &mut self,
+        name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+        needed_mask: Option<u64>,
+        filter: Option<RowColFilter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
+            && (has_local || has_hist)
+        {
+            let map = self.pk_range_merged(
+                name, table_id, snap, has_local, has_hist, start, start_inc, end, end_inc,
+            )?;
+            let mut rows: Vec<Vec<Value>> = map
+                .into_values()
+                .filter(|row| row_matches_col_filter(row, filter))
+                .collect();
+            if let Some(lim) = limit {
+                rows.truncate(lim);
             }
+            return Ok(rows);
         }
         match self {
             Self::Persistent { store, overlay, .. } => store
-                .scan_pk_range_limit_in_tx(
+                .scan_pk_range_projected_in_tx(
                     *overlay,
                     name,
                     start,
@@ -302,6 +508,8 @@ impl<'a> QueryStore<'a> {
                     end,
                     end_inc,
                     covering_only,
+                    needed_mask,
+                    filter,
                     limit,
                 )
                 .map_err(SqlError::from),
@@ -309,9 +517,18 @@ impl<'a> QueryStore<'a> {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                let mut rows = tbl
-                    .scan_pk_range(start, start_inc, end, end_inc, covering_only)
-                    .map_err(SqlError::from)?;
+                let mut rows: Vec<Vec<Value>> = tbl
+                    .scan_pk_range(
+                        start,
+                        start_inc,
+                        end,
+                        end_inc,
+                        covering_only && filter.is_none(),
+                    )
+                    .map_err(SqlError::from)?
+                    .into_iter()
+                    .filter(|row| row_matches_col_filter(row, filter))
+                    .collect();
                 if let Some(lim) = limit {
                     rows.truncate(lim);
                 }
@@ -468,13 +685,40 @@ impl<'a> QueryStore<'a> {
         covering_only: bool,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
-        if let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)? {
-            let has_local = snap
-                .write_buf
-                .is_some_and(|wb| wb.has_table_writes(table_id));
-            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
-            if has_local || has_hist {
-                let mut rows = self.sec_range_merged(
+        self.sec_range_projected(
+            name,
+            idx_pos,
+            start,
+            start_inc,
+            end,
+            end_inc,
+            covering_only,
+            None,
+            None,
+            limit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sec_range_projected(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+        covering_only: bool,
+        needed_mask: Option<u64>,
+        filter: Option<RowColFilter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
+            && (has_local || has_hist)
+            && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
+        {
+            let mut rows: Vec<Vec<Value>> = self
+                .sec_range_merged(
                     name,
                     table_id,
                     &schema,
@@ -487,16 +731,18 @@ impl<'a> QueryStore<'a> {
                     start_inc,
                     end,
                     end_inc,
-                )?;
-                if let Some(lim) = limit {
-                    rows.truncate(lim);
-                }
-                return Ok(rows);
+                )?
+                .into_iter()
+                .filter(|row| row_matches_col_filter(row, filter))
+                .collect();
+            if let Some(lim) = limit {
+                rows.truncate(lim);
             }
+            return Ok(rows);
         }
         match self {
             Self::Persistent { store, overlay, .. } => store
-                .scan_secondary_index_limit_in_tx(
+                .scan_secondary_projected_in_tx(
                     *overlay,
                     name,
                     idx_pos,
@@ -505,6 +751,8 @@ impl<'a> QueryStore<'a> {
                     end,
                     end_inc,
                     covering_only,
+                    needed_mask,
+                    filter,
                     limit,
                 )
                 .map_err(SqlError::from),
@@ -512,9 +760,19 @@ impl<'a> QueryStore<'a> {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                let mut rows = tbl
-                    .scan_secondary_index(idx_pos, start, start_inc, end, end_inc, covering_only)
-                    .map_err(SqlError::from)?;
+                let mut rows: Vec<Vec<Value>> = tbl
+                    .scan_secondary_index(
+                        idx_pos,
+                        start,
+                        start_inc,
+                        end,
+                        end_inc,
+                        covering_only && filter.is_none(),
+                    )
+                    .map_err(SqlError::from)?
+                    .into_iter()
+                    .filter(|row| row_matches_col_filter(row, filter))
+                    .collect();
                 if let Some(lim) = limit {
                     rows.truncate(lim);
                 }
@@ -533,28 +791,25 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<u64, SqlError> {
-        if let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)? {
-            let has_local = snap
-                .write_buf
-                .is_some_and(|wb| wb.has_table_writes(table_id));
-            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
-            if has_local || has_hist {
-                let rows = self.sec_range_merged(
-                    name,
-                    table_id,
-                    &schema,
-                    layout_mode,
-                    snap,
-                    has_local,
-                    has_hist,
-                    idx_pos,
-                    start,
-                    start_inc,
-                    end,
-                    end_inc,
-                )?;
-                return Ok(rows.len() as u64);
-            }
+        if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
+            && (has_local || has_hist)
+            && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
+        {
+            let rows = self.sec_range_merged(
+                name,
+                table_id,
+                &schema,
+                layout_mode,
+                snap,
+                has_local,
+                has_hist,
+                idx_pos,
+                start,
+                start_inc,
+                end,
+                end_inc,
+            )?;
+            return Ok(rows.len() as u64);
         }
         match self {
             Self::Persistent { store, overlay, .. } => store
@@ -582,17 +837,13 @@ impl<'a> QueryStore<'a> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<u64, SqlError> {
-        if let Some((table_id, _, _, snap)) = self.snapshot_table_meta(name)? {
-            let has_local = snap
-                .write_buf
-                .is_some_and(|wb| wb.has_table_writes(table_id));
-            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
-            if has_local || has_hist {
-                let map = self.pk_range_merged(
-                    name, table_id, snap, has_local, has_hist, start, start_inc, end, end_inc,
-                )?;
-                return Ok(map.len() as u64);
-            }
+        if let Some((table_id, has_local, has_hist, snap)) = self.snapshot_change_flags(name)?
+            && (has_local || has_hist)
+        {
+            let map = self.pk_range_merged(
+                name, table_id, snap, has_local, has_hist, start, start_inc, end, end_inc,
+            )?;
+            return Ok(map.len() as u64);
         }
         match self {
             Self::Persistent { store, overlay, .. } => store
@@ -611,82 +862,108 @@ impl<'a> QueryStore<'a> {
     }
 
     pub fn full_scan(&mut self, name: &str) -> Result<Vec<Vec<Value>>, SqlError> {
-        if let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)? {
-            let has_local = snap
-                .write_buf
-                .is_some_and(|wb| wb.has_table_writes(table_id));
-            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
-            if has_local || has_hist {
-                let raw_keyed = match self {
-                    Self::Persistent { store, .. } => {
-                        store.scan_rows_in_tx(None, name).map_err(SqlError::from)?
-                    }
-                    Self::InMemory { tables, .. } => {
-                        let tbl = tables
-                            .get(name)
-                            .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                        tbl.scan_all_keyed()
-                    }
+        self.full_scan_projected(name, None, None, None)
+    }
+
+    fn full_scan_projected(
+        &mut self,
+        name: &str,
+        needed_mask: Option<u64>,
+        filter: Option<RowColFilter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some((_, has_local, has_hist, _)) = self.snapshot_change_flags(name)?
+            && (has_local || has_hist)
+            && let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)?
+        {
+            let raw_keyed = match self {
+                Self::Persistent { store, .. } => {
+                    store.scan_rows_in_tx(None, name).map_err(SqlError::from)?
+                }
+                Self::InMemory { tables, .. } => {
+                    let tbl = tables
+                        .get(name)
+                        .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                    tbl.scan_all_keyed()
+                }
+            };
+            let needs_pk_rekey = schema.pk_index.is_some() && layout_mode == TableLayoutMode::RowId;
+            let mut map: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+            for (k, row) in raw_keyed {
+                let ck = if needs_pk_rekey {
+                    encode_raw_pk(&schema, &row)
+                        .map_err(SqlError::from)?
+                        .unwrap_or(k)
+                } else {
+                    k
                 };
-                let needs_pk_rekey =
-                    schema.pk_index.is_some() && layout_mode == TableLayoutMode::RowId;
-                let mut map: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
-                for (k, row) in raw_keyed {
-                    let ck = if needs_pk_rekey {
-                        encode_raw_pk(&schema, &row)
-                            .map_err(SqlError::from)?
-                            .unwrap_or(k)
-                    } else {
-                        k
-                    };
-                    map.insert(ck, row);
-                }
-                if has_hist {
-                    for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
-                        match opt_row {
-                            Some(r) => {
-                                map.insert(k, r);
-                            }
-                            None => {
-                                map.remove(&k);
-                            }
-                        }
-                    }
-                }
-                if has_local
-                    && let Some(wb) = snap.write_buf
-                    && let Some(muts) = wb.table_mutations(table_id)
-                {
-                    for (k, m) in muts {
-                        match m {
-                            RowMutation::Upsert { row, .. } => {
-                                map.insert(k.clone(), row.clone());
-                            }
-                            RowMutation::Delete => {
-                                map.remove(k);
-                            }
-                        }
-                    }
-                }
-                return Ok(map.into_values().collect());
+                map.insert(ck, row);
             }
+            if has_hist {
+                for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                    match opt_row {
+                        Some(r) => {
+                            map.insert(k, r);
+                        }
+                        None => {
+                            map.remove(&k);
+                        }
+                    }
+                }
+            }
+            if has_local
+                && let Some(wb) = snap.write_buf
+                && let Some(muts) = wb.table_mutations(table_id)
+            {
+                for (k, m) in muts {
+                    match m {
+                        RowMutation::Upsert { row, .. } => {
+                            map.insert(k.clone(), row.clone());
+                        }
+                        RowMutation::Delete => {
+                            map.remove(k);
+                        }
+                    }
+                }
+            }
+            let mut rows: Vec<Vec<Value>> = map
+                .into_values()
+                .filter(|row| row_matches_col_filter(row, filter))
+                .collect();
+            if let Some(lim) = limit {
+                rows.truncate(lim);
+            }
+            return Ok(rows);
         }
         match self {
-            Self::Persistent { store, overlay, .. } => Ok(store
-                .scan_rows_in_tx(*overlay, name)
-                .map_err(SqlError::from)?
-                .into_iter()
-                .map(|(_, row)| row)
-                .collect()),
+            Self::Persistent { store, overlay, .. } => store
+                .scan_pk_range_projected_in_tx(
+                    *overlay,
+                    name,
+                    None,
+                    true,
+                    None,
+                    true,
+                    false,
+                    needed_mask,
+                    filter,
+                    limit,
+                )
+                .map_err(SqlError::from),
             Self::InMemory { tables, .. } => {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                Ok(tbl
+                let mut rows: Vec<Vec<Value>> = tbl
                     .scan_all_keyed()
                     .into_iter()
                     .map(|(_, row)| row)
-                    .collect())
+                    .filter(|row| row_matches_col_filter(row, filter))
+                    .collect();
+                if let Some(lim) = limit {
+                    rows.truncate(lim);
+                }
+                Ok(rows)
             }
         }
     }
@@ -2372,6 +2649,8 @@ enum JoinKeySource<'a> {
 enum JoinAccessMethod<'a> {
     PrimaryEqRef {
         outer_expr: &'a Expr<'a>,
+        outer_col_global: Option<usize>,
+        exact_on: bool,
         ref_label: String,
         covering: bool,
     },
@@ -2403,6 +2682,7 @@ struct QueryPlan<'a> {
     scope: QueryScope,
     base: BaseTablePlan,
     joins: Vec<JoinStepPlan<'a>>,
+    needed: Vec<HashSet<usize>>,
     has_group_or_agg: bool,
     has_order_by: bool,
     has_distinct: bool,
@@ -3201,6 +3481,7 @@ fn plan_join_step<'a>(
     let bt = &scope.tables[target_table_idx];
     let mut terms = Vec::new();
     flatten_and_terms(on_expr, &mut terms);
+    let single_on_term = terms.len() == 1;
 
     // Map `local_col_idx -> (JoinKeySource, ref_label)` from top-level `AND` equalities in `ON`.
     let mut eq_sources: BTreeMap<usize, (JoinKeySource<'a>, String)> = BTreeMap::new();
@@ -3288,11 +3569,26 @@ fn plan_join_step<'a>(
         && let Some((JoinKeySource::OuterExpr(outer_expr), ref_label)) = eq_sources.get(&pk_col)
     {
         possible_keys.push("PRIMARY".to_owned());
+        let pk_type = bt.schema.columns[pk_col].col_type;
+        let (outer_col_global, exact_on) = if let ExprKind::Column { table, column } =
+            &outer_expr.kind
+            && let Ok((ot, ol, og)) = scope.resolve_column(table.as_ref(), column, "on clause")
+        {
+            let outer_type = scope.tables[ot].schema.columns[ol].col_type;
+            (
+                Some(og),
+                single_on_term && same_pk_type_family(outer_type, pk_type),
+            )
+        } else {
+            (None, false)
+        };
         best = Some((
             1,
             1000,
             JoinAccessMethod::PrimaryEqRef {
                 outer_expr,
+                outer_col_global,
+                exact_on,
                 ref_label: ref_label.clone(),
                 covering: is_pk_map_covering(bt, needed_cols),
             },
@@ -3583,13 +3879,12 @@ fn collect_all_needed_cols(
 }
 
 fn build_plan<'a>(
-    store: &QueryStore<'_>,
+    scope: QueryScope,
     stmt: &'a SelectStmt<'a>,
     expanded: &[ExpandedSelectItem<'a>],
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryPlan<'a>, SqlError> {
-    let scope = build_query_scope(store, stmt)?;
     let aliases = AliasMap { items: expanded };
 
     // Validate all clauses upfront before executing any I/O.
@@ -3670,6 +3965,7 @@ fn build_plan<'a>(
         scope,
         base,
         joins,
+        needed,
         has_group_or_agg,
         has_order_by: !stmt.order_by.is_empty(),
         has_distinct: stmt.distinct,
@@ -3788,9 +4084,9 @@ pub fn execute_select(
         return Ok(QueryOutput::Rows { columns, rows });
     }
 
-    let scope_preview = build_query_scope(store, stmt)?;
-    let expanded = expand_select_projection(stmt, Some(&scope_preview), ctx, params)?;
-    let plan = build_plan(store, stmt, &expanded, ctx, params)?;
+    let scope = build_query_scope(store, stmt)?;
+    let expanded = expand_select_projection(stmt, Some(&scope), ctx, params)?;
+    let plan = build_plan(scope, stmt, &expanded, ctx, params)?;
     let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
     let aliases = AliasMap { items: &expanded };
 
@@ -3805,7 +4101,7 @@ pub fn execute_select(
             expanded[0].kind,
             ExpandedSelectKind::Expr(Expr {
                 kind: ExprKind::Aggregate {
-                    func: AggFunc::Count,
+                    func: AggFunc::CountStar,
                     arg: None,
                 },
                 ..
@@ -3843,24 +4139,15 @@ pub fn execute_select(
             ctx,
             params,
         )?;
-    let base_pushdown_limit = if single_table_exact_order_and_where {
-        stmt.limit.map(|l| l.offset.saturating_add(l.count))
-    } else {
-        None
-    };
 
-    // 1. Scan base table using chosen access method!
-    let mut combined_rows: Vec<Vec<Value>> =
-        execute_base_access(store, base_bt, &plan.base.method, base_pushdown_limit)?;
-
-    // Split top-level AND conjuncts of WHERE so base-table-only predicates push down
-    // BEFORE joins (valid for both INNER JOIN and LEFT JOIN!).
+    // Split top-level AND conjuncts of WHERE BEFORE scanning so simple `IS [NOT] NULL` filters
+    // and base-table-only predicates push straight down into the B+ tree scan.
     let mut base_only_terms: Vec<&Expr<'_>> = Vec::new();
     let mut post_join_terms: Vec<&Expr<'_>> = Vec::new();
     if let Some(ref w) = stmt.where_clause {
         if stmt.joins.is_empty() {
             if !single_table_exact_order_and_where {
-                base_only_terms.push(w);
+                flatten_and_terms(w, &mut base_only_terms);
             }
         } else {
             let mut terms = Vec::new();
@@ -3878,6 +4165,63 @@ pub fn execute_select(
             }
         }
     }
+
+    // Push a single `col IS NULL` / `col IS NOT NULL` base filter directly into raw-byte row scan.
+    let pushed_base_filter = extract_raw_col_filter(&mut base_only_terms, &plan.scope);
+
+    // Check if a 1-to-0/1 PK-ordered join can early-stop once LIMIT rows are produced!
+    let join_early_limit: Option<usize> = if stmt.joins.len() == 1
+        && post_join_terms.is_empty()
+        && !plan.has_group_or_agg
+        && !stmt.distinct
+        && stmt.having.is_none()
+        && matches!(plan.joins[0].method, JoinAccessMethod::PrimaryEqRef { .. })
+        && base_scan_is_pk_asc(base_bt, &plan.base.method)
+        && order_by_matches_base_col(&stmt.order_by, base_bt.schema.pk_index, &plan.scope)
+    {
+        stmt.limit.map(|l| l.offset.saturating_add(l.count))
+    } else {
+        None
+    };
+
+    // For a single-table exact query OR a LEFT JOIN with PrimaryEqRef where all base WHERE terms
+    // were pushed into the scan filter, each surviving base row produces exactly 1 output row!
+    let base_pushdown_limit = if single_table_exact_order_and_where {
+        stmt.limit.map(|l| l.offset.saturating_add(l.count))
+    } else if join_early_limit.is_some()
+        && base_only_terms.is_empty()
+        && stmt.joins[0].join_type == JoinType::Left
+    {
+        join_early_limit
+    } else {
+        None
+    };
+
+    // Compute exact projected column mask for base table scan (excluding a pushed IS [NOT] NULL
+    // filter column if it is not referenced anywhere else in the query!).
+    let base_needed_mask = if pushed_base_filter.is_some() {
+        let needed_post_filter = collect_table_needed_without_where_filter(
+            stmt,
+            &expanded,
+            &plan.scope,
+            &base_only_terms,
+            &post_join_terms,
+            0,
+        );
+        needed_cols_to_mask(&needed_post_filter, base_bt.schema.columns.len())
+    } else {
+        needed_cols_to_mask(&plan.needed[0], base_bt.schema.columns.len())
+    };
+
+    // 1. Scan base table using chosen access method, projection mask, pushed filter, and limit!
+    let mut combined_rows: Vec<Vec<Value>> = execute_base_access(
+        store,
+        base_bt,
+        &plan.base.method,
+        base_needed_mask,
+        pushed_base_filter,
+        base_pushdown_limit,
+    )?;
 
     if !base_only_terms.is_empty() {
         let mut filtered = Vec::with_capacity(combined_rows.len());
@@ -3910,31 +4254,170 @@ pub fn execute_select(
         combined_rows = filtered;
     }
 
-    // Check if a 1-to-0/1 PK-ordered join can early-stop once LIMIT rows are produced!
-    let join_early_limit: Option<usize> = if stmt.joins.len() == 1
-        && post_join_terms.is_empty()
-        && !plan.has_group_or_agg
-        && !stmt.distinct
-        && stmt.having.is_none()
-        && matches!(plan.joins[0].method, JoinAccessMethod::PrimaryEqRef { .. })
-        && base_scan_is_pk_asc(base_bt, &plan.base.method)
-        && order_by_matches_base_col(&stmt.order_by, base_bt.schema.pk_index, &plan.scope)
-    {
-        stmt.limit.map(|l| l.offset.saturating_add(l.count))
-    } else {
-        None
-    };
-
-    // 2. Execute each JOIN left-to-right (using indexed probes or nested-loop scan).
+    // 2. Execute each JOIN left-to-right (using hoisted zero-clone PK probes or indexed probes).
     for (step, join_clause) in plan.joins.iter().zip(stmt.joins.iter()) {
         let target_idx = step.join_idx + 1;
         let inner_bt = &plan.scope.tables[target_idx];
         let inner_width = inner_bt.schema.columns.len();
 
+        // Fast hoisted path for PrimaryEqRef joins (1-to-0/1): resolves B+ tree roots & MVCC
+        // cleanliness ONCE before the loop, projects only needed inner columns, moves `outer`,
+        // and skips redundant ON re-evaluation when `exact_on` holds.
+        if let JoinAccessMethod::PrimaryEqRef {
+            outer_expr,
+            outer_col_global,
+            exact_on,
+            covering,
+            ..
+        } = &step.method
+        {
+            let pk_col = inner_bt.schema.pk_index.expect("PrimaryEqRef has PK");
+            let pk_type = inner_bt.schema.columns[pk_col].col_type;
+            let fast_roots = if !*covering {
+                store.resolve_fast_pk_lookup(&inner_bt.table_name)?
+            } else {
+                None
+            };
+            let inner_needed_mask = if *exact_on {
+                let needed_no_on = collect_inner_needed_without_this_on(
+                    stmt,
+                    &expanded,
+                    &plan.scope,
+                    step.join_idx,
+                    target_idx,
+                );
+                needed_cols_to_mask(&needed_no_on, inner_width)
+            } else {
+                needed_cols_to_mask(&plan.needed[target_idx], inner_width)
+            };
+
+            let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(
+                join_early_limit.map_or(combined_rows.len(), |l| l.min(combined_rows.len())),
+            );
+            let mut join_checks: usize = 0;
+
+            for mut outer in combined_rows {
+                join_checks = join_checks.wrapping_add(1);
+                if (join_checks & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                if let Some(lim) = join_early_limit
+                    && next_rows.len() >= lim
+                {
+                    break;
+                }
+
+                let inner_row_opt: Option<Vec<Value>> = if let Some(og) = *outer_col_global
+                    && *exact_on
+                    && !*covering
+                {
+                    if let Some(pk_bytes) = encode_raw_pk_zero_alloc(pk_type, &outer[og]) {
+                        if let Some(roots) = fast_roots {
+                            store.pk_get_by_roots_projected(
+                                roots,
+                                &inner_bt.schema.columns,
+                                pk_bytes.as_slice(),
+                                inner_needed_mask,
+                            )?
+                        } else {
+                            store.pk_get_projected(
+                                &inner_bt.table_name,
+                                pk_bytes.as_slice(),
+                                inner_needed_mask,
+                            )?
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    let ev = eval_expr_inner(
+                        outer_expr,
+                        Some(&plan.scope),
+                        EvalSource::Row(&outer),
+                        None,
+                        ctx,
+                        params,
+                        "on clause",
+                    )?;
+                    match classify_bound_const(pk_type, &ev, outer_expr.span)? {
+                        BoundConst::Exact(v) => {
+                            if let Ok(raw_pk) = encode_raw_pk_val(pk_type, &v) {
+                                if *covering {
+                                    store
+                                        .pk_range(
+                                            &inner_bt.table_name,
+                                            Some(&raw_pk),
+                                            true,
+                                            Some(&raw_pk),
+                                            true,
+                                            true,
+                                        )?
+                                        .into_iter()
+                                        .next()
+                                } else if let Some(roots) = fast_roots {
+                                    store.pk_get_by_roots_projected(
+                                        roots,
+                                        &inner_bt.schema.columns,
+                                        &raw_pk,
+                                        inner_needed_mask,
+                                    )?
+                                } else {
+                                    store.pk_get_projected(
+                                        &inner_bt.table_name,
+                                        &raw_pk,
+                                        inner_needed_mask,
+                                    )?
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+
+                if let Some(cand) = inner_row_opt {
+                    let outer_len = outer.len();
+                    outer.extend(cand);
+                    let passed = if *exact_on {
+                        true
+                    } else {
+                        eval_bool_inner(
+                            &join_clause.on,
+                            Some(&plan.scope),
+                            EvalSource::Row(&outer),
+                            None,
+                            ctx,
+                            params,
+                            "on clause",
+                        )?
+                        .is_true()
+                    };
+                    if passed {
+                        next_rows.push(outer);
+                        continue;
+                    }
+                    outer.truncate(outer_len);
+                }
+                if join_clause.join_type == JoinType::Left {
+                    outer.resize(outer.len() + inner_width, Value::Null);
+                    next_rows.push(outer);
+                }
+            }
+            combined_rows = next_rows;
+            continue;
+        }
+
         // For nested-loop full scan, read the inner table ONCE and reuse across all outer rows!
+        let inner_needed_mask = needed_cols_to_mask(&plan.needed[target_idx], inner_width);
         let cached_inner: Option<Vec<Vec<Value>>> =
             if matches!(step.method, JoinAccessMethod::NestedLoopScan) {
-                Some(store.full_scan(&inner_bt.table_name)?)
+                Some(store.full_scan_projected(
+                    &inner_bt.table_name,
+                    inner_needed_mask,
+                    None,
+                    None,
+                )?)
             } else {
                 None
             };
@@ -3958,48 +4441,7 @@ pub fn execute_select(
                 JoinAccessMethod::NestedLoopScan => {
                     Cow::Borrowed(cached_inner.as_deref().unwrap_or(&[]))
                 }
-                JoinAccessMethod::PrimaryEqRef {
-                    outer_expr,
-                    covering,
-                    ..
-                } => {
-                    let pk_col = inner_bt.schema.pk_index.expect("PrimaryEqRef has PK");
-                    let pk_type = inner_bt.schema.columns[pk_col].col_type;
-                    let ev = eval_expr_inner(
-                        outer_expr,
-                        Some(&plan.scope),
-                        EvalSource::Row(outer),
-                        None,
-                        ctx,
-                        params,
-                        "on clause",
-                    )?;
-                    let hits = match classify_bound_const(pk_type, &ev, outer_expr.span)? {
-                        BoundConst::Exact(v) => {
-                            if let Ok(raw_pk) = encode_raw_pk_val(pk_type, &v) {
-                                if *covering {
-                                    store.pk_range(
-                                        &inner_bt.table_name,
-                                        Some(&raw_pk),
-                                        true,
-                                        Some(&raw_pk),
-                                        true,
-                                        true,
-                                    )?
-                                } else {
-                                    store
-                                        .pk_get(&inner_bt.table_name, &raw_pk)?
-                                        .into_iter()
-                                        .collect()
-                                }
-                            } else {
-                                Vec::new()
-                            }
-                        }
-                        _ => Vec::new(),
-                    };
-                    Cow::Owned(hits)
-                }
+                JoinAccessMethod::PrimaryEqRef { .. } => unreachable!(),
                 JoinAccessMethod::SecondaryRef {
                     idx_pos,
                     key_sources,
@@ -4040,7 +4482,7 @@ pub fn execute_select(
                     }
                     let hits = if valid {
                         let end = next_prefix_key(&prefix);
-                        store.sec_range(
+                        store.sec_range_projected(
                             &inner_bt.table_name,
                             *idx_pos,
                             Some(&prefix),
@@ -4048,6 +4490,9 @@ pub fn execute_select(
                             end.as_deref(),
                             false,
                             *covering,
+                            inner_needed_mask,
+                            None,
+                            None,
                         )?
                     } else {
                         Vec::new()
@@ -4124,6 +4569,66 @@ pub fn execute_select(
     }
 
     // 3. Grouping / Aggregation / HAVING / Projection / ORDER BY!
+    // Fast single-pass streaming GROUP BY accumulator (avoids materializing per-group row lists).
+    if plan.has_group_or_agg
+        && let Some(mut rows) = try_execute_streaming_group_by(
+            stmt,
+            &expanded,
+            &plan.scope,
+            &aliases,
+            &combined_rows,
+            ctx,
+        )?
+    {
+        if let Some(lim) = stmt.limit {
+            rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
+        }
+        return Ok(QueryOutput::Rows { columns, rows });
+    }
+
+    // Skip re-sorting when base scan or PK-ordered join already emitted rows in exact order.
+    let already_ordered = (single_table_exact_order_and_where && !plan.has_group_or_agg)
+        || join_early_limit.is_some();
+
+    // Fast zero-clone move projection when no grouping, no HAVING, already ordered (or no ORDER BY),
+    // and every SELECT item is a distinct direct column reference!
+    if !plan.has_group_or_agg
+        && stmt.having.is_none()
+        && (already_ordered || stmt.order_by.is_empty())
+        && let Some(proj_cols) = distinct_column_projection(&expanded)
+    {
+        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(combined_rows.len());
+        for (row_idx, mut row) in combined_rows.into_iter().enumerate() {
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
+            let mut out = Vec::with_capacity(proj_cols.len());
+            for &g_idx in &proj_cols {
+                out.push(std::mem::replace(&mut row[g_idx], Value::Null));
+            }
+            rows.push(out);
+        }
+        if stmt.distinct {
+            let mut seen: BTreeMap<Vec<GroupKey>, ()> = BTreeMap::new();
+            let mut unique_rows = Vec::with_capacity(rows.len());
+            for (row_idx, row) in rows.into_iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+                if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
+                    e.insert(());
+                    unique_rows.push(row);
+                }
+            }
+            rows = unique_rows;
+        }
+        if let Some(lim) = stmt.limit {
+            rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
+        }
+        return Ok(QueryOutput::Rows { columns, rows });
+    }
+
     let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
 
     if plan.has_group_or_agg {
@@ -4181,6 +4686,7 @@ pub fn execute_select(
             rows_with_keys.push((proj, sort_keys));
         }
     } else {
+        let need_sort_keys = !already_ordered && !stmt.order_by.is_empty();
         for (row_idx, row) in combined_rows.iter().enumerate() {
             // Stage 7:
             if (row_idx & 0xFF) == 0 {
@@ -4202,14 +4708,16 @@ pub fn execute_select(
                 continue;
             }
             let proj = eval_expanded_row(&expanded, &plan.scope, src, ctx, params)?;
-            let sort_keys = eval_order_keys(stmt, &plan.scope, src, &aliases, ctx, params)?;
+            let sort_keys = if need_sort_keys {
+                eval_order_keys(stmt, &plan.scope, src, &aliases, ctx, params)?
+            } else {
+                Vec::new()
+            };
             rows_with_keys.push((proj, sort_keys));
         }
     }
 
     // 4. ORDER BY (MySQL NULL ordering: NULL sorts FIRST in ASC, LAST in DESC!).
-    // Skip re-sorting when base scan or PK-ordered join already emitted rows in exact order.
-    let already_ordered = base_pushdown_limit.is_some() || join_early_limit.is_some();
     if !already_ordered && !stmt.order_by.is_empty() && rows_with_keys.len() > 1 {
         let dirs: Vec<SortDirection> = stmt.order_by.iter().map(|o| o.direction).collect();
         rows_with_keys.sort_by(|a, b| {
@@ -4570,27 +5078,472 @@ fn try_fast_covering_count(
     }
 }
 
+fn record_expr_cols_for_table(
+    expr: &Expr<'_>,
+    scope: &QueryScope,
+    target_table_idx: usize,
+    out: &mut HashSet<usize>,
+) {
+    let mut trefs = HashSet::new();
+    let mut cols = Vec::new();
+    if collect_expr_table_refs(expr, scope, &mut trefs, &mut cols).is_ok() {
+        for (t_idx, local_idx) in cols {
+            if t_idx == target_table_idx {
+                out.insert(local_idx);
+            }
+        }
+    }
+}
+
+fn collect_table_needed_without_where_filter(
+    stmt: &SelectStmt<'_>,
+    expanded: &[ExpandedSelectItem<'_>],
+    scope: &QueryScope,
+    remaining_base_terms: &[&Expr<'_>],
+    post_join_terms: &[&Expr<'_>],
+    target_table_idx: usize,
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let bt = &scope.tables[target_table_idx];
+    for item in expanded {
+        match item.kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => {
+                if g_idx >= bt.col_offset && g_idx < bt.col_offset + bt.schema.columns.len() {
+                    out.insert(g_idx - bt.col_offset);
+                }
+            }
+            ExpandedSelectKind::Expr(e) => {
+                record_expr_cols_for_table(e, scope, target_table_idx, &mut out);
+            }
+        }
+    }
+    for j in &stmt.joins {
+        record_expr_cols_for_table(&j.on, scope, target_table_idx, &mut out);
+    }
+    for term in remaining_base_terms {
+        record_expr_cols_for_table(term, scope, target_table_idx, &mut out);
+    }
+    for term in post_join_terms {
+        record_expr_cols_for_table(term, scope, target_table_idx, &mut out);
+    }
+    for g in &stmt.group_by {
+        record_expr_cols_for_table(g, scope, target_table_idx, &mut out);
+    }
+    if let Some(ref h) = stmt.having {
+        record_expr_cols_for_table(h, scope, target_table_idx, &mut out);
+    }
+    for ob in &stmt.order_by {
+        record_expr_cols_for_table(&ob.expr, scope, target_table_idx, &mut out);
+    }
+    out
+}
+
+fn collect_inner_needed_without_this_on(
+    stmt: &SelectStmt<'_>,
+    expanded: &[ExpandedSelectItem<'_>],
+    scope: &QueryScope,
+    skip_join_idx: usize,
+    target_table_idx: usize,
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let bt = &scope.tables[target_table_idx];
+    for item in expanded {
+        match item.kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => {
+                if g_idx >= bt.col_offset && g_idx < bt.col_offset + bt.schema.columns.len() {
+                    out.insert(g_idx - bt.col_offset);
+                }
+            }
+            ExpandedSelectKind::Expr(e) => {
+                record_expr_cols_for_table(e, scope, target_table_idx, &mut out);
+            }
+        }
+    }
+    for (j_idx, j) in stmt.joins.iter().enumerate() {
+        if j_idx != skip_join_idx {
+            record_expr_cols_for_table(&j.on, scope, target_table_idx, &mut out);
+        }
+    }
+    if let Some(ref w) = stmt.where_clause {
+        record_expr_cols_for_table(w, scope, target_table_idx, &mut out);
+    }
+    for g in &stmt.group_by {
+        record_expr_cols_for_table(g, scope, target_table_idx, &mut out);
+    }
+    if let Some(ref h) = stmt.having {
+        record_expr_cols_for_table(h, scope, target_table_idx, &mut out);
+    }
+    for ob in &stmt.order_by {
+        record_expr_cols_for_table(&ob.expr, scope, target_table_idx, &mut out);
+    }
+    out
+}
+
+fn distinct_column_projection(expanded: &[ExpandedSelectItem<'_>]) -> Option<Vec<usize>> {
+    let mut cols = Vec::with_capacity(expanded.len());
+    for item in expanded {
+        let ExpandedSelectKind::ColumnGlobal(g_idx) = item.kind else {
+            return None;
+        };
+        if cols.contains(&g_idx) {
+            return None;
+        }
+        cols.push(g_idx);
+    }
+    Some(cols)
+}
+
+#[derive(Clone, Copy)]
+enum StreamProjSpec {
+    FirstCol(usize),
+    CountStar,
+    CountCol(usize),
+    SumCol(usize, Span),
+    AvgCol(usize, Span),
+    MinCol(usize),
+    MaxCol(usize),
+}
+
+enum StreamProjAcc {
+    FirstVal(Option<Value>),
+    Count(i64),
+    Sum {
+        int_sum: i128,
+        float_sum: f64,
+        is_float: bool,
+        seen: bool,
+        span: Span,
+    },
+    Avg {
+        sum: f64,
+        count: u64,
+        span: Span,
+    },
+    Min(Option<Value>),
+    Max(Option<Value>),
+}
+
+impl StreamProjAcc {
+    fn from_spec(spec: &StreamProjSpec) -> Self {
+        match *spec {
+            StreamProjSpec::FirstCol(_) => Self::FirstVal(None),
+            StreamProjSpec::CountStar | StreamProjSpec::CountCol(_) => Self::Count(0),
+            StreamProjSpec::SumCol(_, span) => Self::Sum {
+                int_sum: 0,
+                float_sum: 0.0,
+                is_float: false,
+                seen: false,
+                span,
+            },
+            StreamProjSpec::AvgCol(_, span) => Self::Avg {
+                sum: 0.0,
+                count: 0,
+                span,
+            },
+            StreamProjSpec::MinCol(_) => Self::Min(None),
+            StreamProjSpec::MaxCol(_) => Self::Max(None),
+        }
+    }
+
+    fn update(&mut self, spec: &StreamProjSpec, row: &[Value]) -> Result<(), SqlError> {
+        match (self, *spec) {
+            (Self::FirstVal(slot), StreamProjSpec::FirstCol(col)) => {
+                if slot.is_none() {
+                    *slot = Some(row[col].clone());
+                }
+            }
+            (Self::Count(c), StreamProjSpec::CountStar) => {
+                *c += 1;
+            }
+            (Self::Count(c), StreamProjSpec::CountCol(col)) => {
+                if !matches!(row[col], Value::Null) {
+                    *c += 1;
+                }
+            }
+            (
+                Self::Sum {
+                    int_sum,
+                    float_sum,
+                    is_float,
+                    seen,
+                    span,
+                },
+                StreamProjSpec::SumCol(col, _),
+            ) => match &row[col] {
+                Value::Null => {}
+                Value::Int(n) => {
+                    *seen = true;
+                    if *is_float {
+                        *float_sum += f64::from(*n);
+                    } else {
+                        *int_sum = int_sum.checked_add(i128::from(*n)).ok_or_else(|| {
+                            SqlError::scalar_out_of_range("SUM overflow", Some(*span))
+                        })?;
+                    }
+                }
+                Value::BigInt(n) => {
+                    *seen = true;
+                    if *is_float {
+                        *float_sum += *n as f64;
+                    } else {
+                        *int_sum = int_sum.checked_add(i128::from(*n)).ok_or_else(|| {
+                            SqlError::scalar_out_of_range("SUM overflow", Some(*span))
+                        })?;
+                    }
+                }
+                Value::Float(f) => {
+                    if !*is_float {
+                        *float_sum = *int_sum as f64;
+                        *is_float = true;
+                    }
+                    *seen = true;
+                    *float_sum += *f;
+                }
+                Value::Text(_) => {
+                    return Err(SqlError::type_error(
+                        "SUM requires numeric argument",
+                        Some(*span),
+                    ));
+                }
+            },
+            (Self::Avg { sum, count, span }, StreamProjSpec::AvgCol(col, _)) => match &row[col] {
+                Value::Null => {}
+                Value::Int(n) => {
+                    *sum += f64::from(*n);
+                    *count += 1;
+                }
+                Value::BigInt(n) => {
+                    *sum += *n as f64;
+                    *count += 1;
+                }
+                Value::Float(f) => {
+                    *sum += *f;
+                    *count += 1;
+                }
+                Value::Text(_) => {
+                    return Err(SqlError::type_error(
+                        "AVG requires numeric argument",
+                        Some(*span),
+                    ));
+                }
+            },
+            (Self::Min(best), StreamProjSpec::MinCol(col)) => {
+                let v = &row[col];
+                if !matches!(v, Value::Null)
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Less)
+                {
+                    *best = Some(v.clone());
+                }
+            }
+            (Self::Max(best), StreamProjSpec::MaxCol(col)) => {
+                let v = &row[col];
+                if !matches!(v, Value::Null)
+                    && best
+                        .as_ref()
+                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Greater)
+                {
+                    *best = Some(v.clone());
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn finalize(self) -> Result<Value, SqlError> {
+        match self {
+            Self::FirstVal(v) => Ok(v.unwrap_or(Value::Null)),
+            Self::Count(c) => Ok(Value::BigInt(c)),
+            Self::Sum {
+                int_sum,
+                float_sum,
+                is_float,
+                seen,
+                span,
+            } => {
+                if !seen {
+                    Ok(Value::Null)
+                } else if is_float {
+                    Ok(Value::float(normalize_f64(float_sum)))
+                } else {
+                    let v = i64::try_from(int_sum)
+                        .map_err(|_| SqlError::scalar_out_of_range("SUM overflow", Some(span)))?;
+                    Ok(Value::BigInt(v))
+                }
+            }
+            Self::Avg { sum, count, .. } => {
+                if count == 0 {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::float(normalize_f64(sum / (count as f64))))
+                }
+            }
+            Self::Min(v) | Self::Max(v) => Ok(v.unwrap_or(Value::Null)),
+        }
+    }
+}
+
+fn resolve_col_or_alias_global(
+    expr: &Expr<'_>,
+    scope: &QueryScope,
+    aliases: &AliasMap<'_>,
+    context: &str,
+) -> Option<usize> {
+    let ExprKind::Column { table, column } = &expr.kind else {
+        return None;
+    };
+    if table.is_none()
+        && let Some(item) = aliases.find(column.name.as_ref())
+    {
+        return match item.kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
+            ExpandedSelectKind::Expr(_) => None,
+        };
+    }
+    scope
+        .resolve_column(table.as_ref(), column, context)
+        .ok()
+        .map(|(_, _, g)| g)
+}
+
+fn try_execute_streaming_group_by(
+    stmt: &SelectStmt<'_>,
+    expanded: &[ExpandedSelectItem<'_>],
+    scope: &QueryScope,
+    aliases: &AliasMap<'_>,
+    combined_rows: &[Vec<Value>],
+    ctx: EvalCtx<'_>,
+) -> Result<Option<Vec<Vec<Value>>>, SqlError> {
+    if stmt.group_by.len() != 1 || stmt.having.is_some() || stmt.distinct {
+        return Ok(None);
+    }
+    let Some(group_col) =
+        resolve_col_or_alias_global(&stmt.group_by[0], scope, aliases, "group statement")
+    else {
+        return Ok(None);
+    };
+
+    // Order by must either be empty or order by the single GROUP BY column (ASC or DESC).
+    let reverse_order = match stmt.order_by.as_slice() {
+        [] => false,
+        [ob] => {
+            let Some(ob_col) =
+                resolve_col_or_alias_global(&ob.expr, scope, aliases, "order clause")
+            else {
+                return Ok(None);
+            };
+            if ob_col != group_col {
+                return Ok(None);
+            }
+            ob.direction == SortDirection::Desc
+        }
+        _ => return Ok(None),
+    };
+
+    let mut specs = Vec::with_capacity(expanded.len());
+    for item in expanded {
+        match item.kind {
+            ExpandedSelectKind::ColumnGlobal(g_idx) => {
+                specs.push(StreamProjSpec::FirstCol(g_idx));
+            }
+            ExpandedSelectKind::Expr(e) => match &e.kind {
+                ExprKind::Aggregate {
+                    func: AggFunc::CountStar,
+                    arg: None,
+                } => specs.push(StreamProjSpec::CountStar),
+                ExprKind::Aggregate {
+                    func,
+                    arg: Some(arg_expr),
+                } => {
+                    let ExprKind::Column { table, column } = &arg_expr.kind else {
+                        return Ok(None);
+                    };
+                    let Ok((_, _, arg_g)) =
+                        scope.resolve_column(table.as_ref(), column, "field list")
+                    else {
+                        return Ok(None);
+                    };
+                    let spec = match func {
+                        AggFunc::Count => StreamProjSpec::CountCol(arg_g),
+                        AggFunc::Sum => StreamProjSpec::SumCol(arg_g, e.span),
+                        AggFunc::Avg => StreamProjSpec::AvgCol(arg_g, e.span),
+                        AggFunc::Min => StreamProjSpec::MinCol(arg_g),
+                        AggFunc::Max => StreamProjSpec::MaxCol(arg_g),
+                        AggFunc::CountStar => StreamProjSpec::CountStar,
+                    };
+                    specs.push(spec);
+                }
+                _ => return Ok(None),
+            },
+        }
+    }
+
+    let mut groups: BTreeMap<GroupKey, Vec<StreamProjAcc>> = BTreeMap::new();
+    for (row_idx, row) in combined_rows.iter().enumerate() {
+        if (row_idx & 0xFF) == 0 {
+            ctx.check_cancelled()?;
+        }
+        let gkey = GroupKey(row[group_col].clone());
+        let accs = groups
+            .entry(gkey)
+            .or_insert_with(|| specs.iter().map(StreamProjAcc::from_spec).collect());
+        for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
+            acc.update(spec, row)?;
+        }
+    }
+
+    let mut rows = Vec::with_capacity(groups.len());
+    if reverse_order {
+        for (_, accs) in groups.into_iter().rev() {
+            let mut out = Vec::with_capacity(accs.len());
+            for acc in accs {
+                out.push(acc.finalize()?);
+            }
+            rows.push(out);
+        }
+    } else {
+        for (_, accs) in groups {
+            let mut out = Vec::with_capacity(accs.len());
+            for acc in accs {
+                out.push(acc.finalize()?);
+            }
+            rows.push(out);
+        }
+    }
+    Ok(Some(rows))
+}
+
 fn execute_base_access(
     store: &mut QueryStore<'_>,
     bt: &BoundTable,
     method: &AccessMethod,
+    needed_mask: Option<u64>,
+    filter: Option<RowColFilter>,
     limit: Option<usize>,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     match method {
         AccessMethod::Impossible => Ok(Vec::new()),
         AccessMethod::PrimaryConst { raw_pk, covering } => {
-            if *covering {
-                store.pk_range_limit(
+            if *covering && filter.is_none() {
+                store.pk_range_projected(
                     &bt.table_name,
                     Some(raw_pk),
                     true,
                     Some(raw_pk),
                     true,
                     true,
+                    needed_mask,
+                    None,
                     limit,
                 )
             } else {
-                Ok(store.pk_get(&bt.table_name, raw_pk)?.into_iter().collect())
+                Ok(store
+                    .pk_get_projected(&bt.table_name, raw_pk, needed_mask)?
+                    .into_iter()
+                    .filter(|r| row_matches_col_filter(r, filter))
+                    .collect())
             }
         }
         AccessMethod::UniqueIndexConst {
@@ -4606,14 +5559,16 @@ fn execute_base_access(
             ..
         } => {
             let end = next_prefix_key(prefix);
-            store.sec_range_limit(
+            store.sec_range_projected(
                 &bt.table_name,
                 *idx_pos,
                 Some(prefix),
                 true,
                 end.as_deref(),
                 false,
-                *covering,
+                *covering && filter.is_none(),
+                needed_mask,
+                filter,
                 limit,
             )
         }
@@ -4624,13 +5579,15 @@ fn execute_base_access(
                 if rem == Some(0) {
                     break;
                 }
-                let mut part = store.pk_range_limit(
+                let mut part = store.pk_range_projected(
                     &bt.table_name,
                     r.start.as_deref(),
                     r.start_inc,
                     r.end.as_deref(),
                     r.end_inc,
-                    *covering,
+                    *covering && filter.is_none(),
+                    needed_mask,
+                    filter,
                     rem,
                 )?;
                 out.append(&mut part);
@@ -4649,39 +5606,47 @@ fn execute_base_access(
                 if rem == Some(0) {
                     break;
                 }
-                let mut part = store.sec_range_limit(
+                let mut part = store.sec_range_projected(
                     &bt.table_name,
                     *idx_pos,
                     r.start.as_deref(),
                     r.start_inc,
                     r.end.as_deref(),
                     r.end_inc,
-                    *covering,
+                    *covering && filter.is_none(),
+                    needed_mask,
+                    filter,
                     rem,
                 )?;
                 out.append(&mut part);
             }
             Ok(out)
         }
-        AccessMethod::CoveringIndexScan { idx_pos } => store.sec_range_limit(
+        AccessMethod::CoveringIndexScan { idx_pos } => store.sec_range_projected(
             &bt.table_name,
             *idx_pos,
             None,
             true,
             None,
             true,
-            true,
+            filter.is_none(),
+            needed_mask,
+            filter,
             limit,
         ),
-        AccessMethod::CoveringPkScan => {
-            store.pk_range_limit(&bt.table_name, None, true, None, true, true, limit)
-        }
+        AccessMethod::CoveringPkScan => store.pk_range_projected(
+            &bt.table_name,
+            None,
+            true,
+            None,
+            true,
+            filter.is_none(),
+            needed_mask,
+            filter,
+            limit,
+        ),
         AccessMethod::FullScan => {
-            if let Some(lim) = limit {
-                store.pk_range_limit(&bt.table_name, None, true, None, true, false, Some(lim))
-            } else {
-                store.full_scan(&bt.table_name)
-            }
+            store.full_scan_projected(&bt.table_name, needed_mask, filter, limit)
         }
     }
 }
@@ -4742,9 +5707,9 @@ pub fn execute_explain(
         });
     }
 
-    let scope_preview = build_query_scope(store, stmt)?;
-    let expanded = expand_select_projection(stmt, Some(&scope_preview), ctx, params)?;
-    let plan = build_plan(store, stmt, &expanded, ctx, params)?;
+    let scope = build_query_scope(store, stmt)?;
+    let expanded = expand_select_projection(stmt, Some(&scope), ctx, params)?;
+    let plan = build_plan(scope, stmt, &expanded, ctx, params)?;
 
     let mut out_rows = Vec::with_capacity(plan.scope.tables.len());
 
