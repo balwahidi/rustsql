@@ -419,6 +419,11 @@ impl Pager {
         Ok(&self.cache.get(&page_id).expect("just inserted").data)
     }
 
+    /// Borrows a cached page image by `page_id` without performing disk I/O or mutating CLOCK state.
+    pub fn peek_cached_page(&self, page_id: u32) -> Option<&[u8; PAGE_SIZE]> {
+        self.cache.get(&page_id).map(|entry| entry.data.as_ref())
+    }
+
     /// Reads a verified heap-allocated copy of an 8 KiB data page (avoids 8 KiB stack frames).
     pub fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
         let slice = self.read_page(page_id)?;

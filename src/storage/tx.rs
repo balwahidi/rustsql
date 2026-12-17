@@ -12,7 +12,7 @@ use crate::storage::format::{
 use crate::storage::pager::{PageAccess, Pager};
 use crate::storage::wal::{
     WAL_HEADER_SIZE, WalHeader, WalStore, encode_checkpoint_frame, encode_commit_frame,
-    encode_fpi_frame,
+    encode_fpi_frame, encode_page_delta, encode_page_delta_frame,
 };
 
 /// Default per-transaction dirty page limit (`1024 * 8 KiB = 8 MiB`).
@@ -597,6 +597,8 @@ pub struct WalMetrics {
     pub sync_calls: u64,
     pub group_batches: u64,
     pub wal_bytes_written: u64,
+    pub wal_fpi_frames: u64,
+    pub wal_delta_frames: u64,
     pub checkpoints: u64,
     pub wal_generation: u64,
     pub wal_len: u64,
@@ -642,6 +644,8 @@ struct PendingCommit {
     ticket_id: u64,
     commit_lsn: u64,
     wal_bytes: Vec<u8>,
+    fpi_frames: u64,
+    delta_frames: u64,
 }
 
 struct GroupState {
@@ -651,6 +655,7 @@ struct GroupState {
     next_ticket_id: u64,
     synced_lsn: u64,
     wal_len: u64,
+    uncheckpointed_page_frames: u64,
     flushing: bool,
     halted_error: Option<String>,
     pending: Vec<PendingCommit>,
@@ -680,6 +685,7 @@ pub struct EnqueuedCommit {
     pub tx_id: u64,
     pub commit_lsn: u64,
     pub stamped_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+    pub logged_page0: Option<Box<[u8; PAGE_SIZE]>>,
 }
 
 /// RAII guard preventing overlapping concurrent auto-checkpoints.
@@ -758,6 +764,7 @@ impl WalCoordinator {
                 next_ticket_id: 1,
                 synced_lsn,
                 wal_len,
+                uncheckpointed_page_frames: 0,
                 flushing: false,
                 halted_error: None,
                 pending: Vec::new(),
@@ -849,15 +856,25 @@ impl WalCoordinator {
     }
 
     /// Assigns monotonic `tx_id` and LSNs, stamps every dirty page with `commit_lsn` + CRC32,
-    /// encodes WAL `FpiPage* + Commit` frames salted with `wal_generation`, and enqueues the
-    /// commit into the group-commit queue.
+    /// encodes WAL `FpiPage`/`PageDelta` + `Commit` frames salted with `wal_generation`, and
+    /// enqueues the commit into the group-commit queue.
+    ///
+    /// First-touch pages (where `prev_image_for(pid)` returns `None`) ALWAYS emit a full 8 KiB
+    /// `FpiPage` to guarantee torn-page healing. Subsequent touches in the same WAL generation
+    /// diff `prev_img` against the LSN+CRC32-stamped `new_img` and emit `PageDelta` whenever
+    /// `delta.len() < PAGE_SIZE / 2`, falling back to `FpiPage` otherwise.
     ///
     /// Called under `StoreState` lock (L2 -> L3). Does NO disk I/O!
-    pub fn enqueue_commit(
+    pub fn enqueue_commit<'a, F>(
         self: &Arc<Self>,
         mut dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
         superblock_to_log: Option<Superblock>,
-    ) -> Result<EnqueuedCommit, StorageError> {
+        prev_page0: Option<&'a [u8; PAGE_SIZE]>,
+        prev_image_for: F,
+    ) -> Result<EnqueuedCommit, StorageError>
+    where
+        F: Fn(u32) -> Option<&'a [u8; PAGE_SIZE]>,
+    {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ref halted) = st.halted_error {
             return Err(StorageError::WalHalted(halted.clone()));
@@ -870,27 +887,56 @@ impl WalCoordinator {
         let tx_id = st.next_tx_id;
         st.next_tx_id += 1;
 
-        let fpi_count = dirty_pages.len() + usize::from(superblock_to_log.is_some());
+        let page_frame_count = dirty_pages.len() + usize::from(superblock_to_log.is_some());
         let first_lsn = st.next_lsn;
-        let commit_lsn = first_lsn + fpi_count as u64;
+        let commit_lsn = first_lsn + page_frame_count as u64;
         st.next_lsn = commit_lsn + 1;
         let wal_gen = st.wal_generation;
 
-        let approx_bytes = fpi_count * (PAGE_SIZE + 36) + 36;
+        let approx_bytes = page_frame_count * 256 + 64;
         let mut wal_bytes = Vec::with_capacity(approx_bytes);
         let mut cur_lsn = first_lsn;
+        let mut fpi_frames = 0u64;
+        let mut delta_frames = 0u64;
 
         // Emit Page 0 first if superblock changed (or first commit of fresh WAL generation).
-        if let Some(sb) = superblock_to_log {
-            let page0 = sb.encode_page_with_lsn(commit_lsn);
-            encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, &page0);
+        let logged_page0 = if let Some(sb) = superblock_to_log {
+            let page0 = Box::new(sb.encode_page_with_lsn(commit_lsn));
+            if let Some(prev_p0) = prev_page0 {
+                let delta = encode_page_delta(prev_p0, page0.as_ref());
+                if delta.len() < PAGE_SIZE / 2 {
+                    encode_page_delta_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, &delta);
+                    delta_frames += 1;
+                } else {
+                    encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, page0.as_ref());
+                    fpi_frames += 1;
+                }
+            } else {
+                encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, page0.as_ref());
+                fpi_frames += 1;
+            }
             cur_lsn += 1;
-        }
+            Some(page0)
+        } else {
+            None
+        };
 
-        // Stamp commit_lsn + CRC32 on every dirty data/catalog/free page and emit FpiPage frame.
+        // Stamp commit_lsn + CRC32 FIRST on every dirty page, then diff against prior WAL image!
         for (pid, page) in &mut dirty_pages {
             stamp_page_lsn_and_checksum(page.as_mut(), commit_lsn);
-            encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
+            if let Some(prev_img) = prev_image_for(*pid) {
+                let delta = encode_page_delta(prev_img, page.as_ref());
+                if delta.len() < PAGE_SIZE / 2 {
+                    encode_page_delta_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, &delta);
+                    delta_frames += 1;
+                } else {
+                    encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
+                    fpi_frames += 1;
+                }
+            } else {
+                encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, *pid, page.as_ref());
+                fpi_frames += 1;
+            }
             cur_lsn += 1;
         }
 
@@ -903,6 +949,8 @@ impl WalCoordinator {
             ticket_id,
             commit_lsn,
             wal_bytes,
+            fpi_frames,
+            delta_frames,
         });
         self.pending_len.store(st.pending.len(), Ordering::Release);
         self.pending_bytes_atomic
@@ -918,6 +966,7 @@ impl WalCoordinator {
             tx_id,
             commit_lsn,
             stamped_pages: dirty_pages,
+            logged_page0,
         })
     }
 
@@ -1021,6 +1070,8 @@ impl WalCoordinator {
                 let batch_max_lsn = batch[batch_len - 1].commit_lsn;
                 let ticket_ids: Vec<u64> = batch.iter().map(|c| c.ticket_id).collect();
                 let commit_lsns: Vec<u64> = batch.iter().map(|c| c.commit_lsn).collect();
+                let batch_fpi_frames: u64 = batch.iter().map(|c| c.fpi_frames).sum();
+                let batch_delta_frames: u64 = batch.iter().map(|c| c.delta_frames).sum();
                 let total_wal_bytes: usize = batch.iter().map(|c| c.wal_bytes.len()).sum();
                 drop(st); // Release L3 BEFORE WAL I/O (L4).
 
@@ -1070,8 +1121,17 @@ impl WalCoordinator {
                             st.metrics.sync_calls += 1;
                             st.metrics.group_batches += 1;
                             st.metrics.wal_bytes_written += written_bytes;
-                            let needs_cp = new_wal_len
-                                >= self.checkpoint_wal_bytes.load(Ordering::Acquire)
+                            st.metrics.wal_fpi_frames += batch_fpi_frames;
+                            st.metrics.wal_delta_frames += batch_delta_frames;
+                            st.uncheckpointed_page_frames = st
+                                .uncheckpointed_page_frames
+                                .saturating_add(batch_fpi_frames + batch_delta_frames);
+                            let cp_threshold = self.checkpoint_wal_bytes.load(Ordering::Acquire);
+                            let logical_recovery_bytes = st
+                                .uncheckpointed_page_frames
+                                .saturating_mul(PAGE_SIZE as u64);
+                            let needs_cp = new_wal_len >= cp_threshold
+                                || logical_recovery_bytes >= cp_threshold
                                 || dirty_pressure;
                             for (idx, tid) in ticket_ids.into_iter().enumerate() {
                                 let trigger_cp = needs_cp && idx == 0;
@@ -1189,6 +1249,7 @@ impl WalCoordinator {
         st.wal_generation = new_gen;
         st.synced_lsn = cp_frame_lsn;
         st.wal_len = WAL_HEADER_SIZE as u64;
+        st.uncheckpointed_page_frames = 0;
         st.metrics.sync_calls += 1;
         st.metrics.wal_bytes_written += cp_bytes.len() as u64;
         st.metrics.checkpoints += 1;

@@ -251,6 +251,8 @@ pub struct PersistentStore {
     halted_error: Option<String>,
     max_tx_dirty_pages: usize,
     needs_page0_in_wal: bool,
+    fpi_logged_pages: HashSet<u32>,
+    last_wal_page0: Option<Box<[u8; PAGE_SIZE]>>,
 }
 
 impl PersistentStore {
@@ -343,6 +345,8 @@ impl PersistentStore {
             halted_error: None,
             max_tx_dirty_pages: config.max_tx_dirty_pages.max(1),
             needs_page0_in_wal: wal_len <= WAL_HEADER_SIZE as u64,
+            fpi_logged_pages: HashSet::new(),
+            last_wal_page0: None,
         };
         Ok((store, report))
     }
@@ -387,6 +391,8 @@ impl PersistentStore {
             halted_error: None,
             max_tx_dirty_pages: DEFAULT_MAX_TX_DIRTY_PAGES,
             needs_page0_in_wal: true,
+            fpi_logged_pages: HashSet::new(),
+            last_wal_page0: None,
         })
     }
 
@@ -1852,12 +1858,47 @@ impl PersistentStore {
 
         let dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)> =
             overlay.dirty_pages.into_iter().collect();
-        let enq = self.wal.enqueue_commit(dirty_pages, superblock_to_log)?;
-        if superblock_to_log.is_some() {
+
+        // Warm any evicted previously-FPI-logged pages back into `Pager::cache` so we can borrow
+        // their exact prior WAL-stamped image zero-copy for compact `PageDelta` encoding.
+        if dirty_pages.len() <= self.pager.max_cached_pages() {
+            for &(pid, _) in &dirty_pages {
+                if self.fpi_logged_pages.contains(&pid)
+                    && !self.staged_pages.contains_key(&pid)
+                    && self.pager.peek_cached_page(pid).is_none()
+                {
+                    let _ = self.pager.read_page(pid);
+                }
+            }
+        }
+
+        let staged_pages = &self.staged_pages;
+        let pager = &self.pager;
+        let fpi_logged = &self.fpi_logged_pages;
+        let prev_page0 = if fpi_logged.contains(&0) {
+            self.last_wal_page0.as_deref()
+        } else {
+            None
+        };
+        let enq = self
+            .wal
+            .enqueue_commit(dirty_pages, superblock_to_log, prev_page0, |pid| {
+                if !fpi_logged.contains(&pid) {
+                    return None;
+                }
+                if let Some(p) = staged_pages.get(&pid) {
+                    return Some(p.as_ref());
+                }
+                pager.peek_cached_page(pid)
+            })?;
+        if let Some(p0) = enq.logged_page0 {
             self.needs_page0_in_wal = false;
+            self.fpi_logged_pages.insert(0);
+            self.last_wal_page0 = Some(p0);
         }
 
         for (pid, img) in &enq.stamped_pages {
+            self.fpi_logged_pages.insert(*pid);
             self.staged_pages.insert(*pid, img.clone());
         }
         self.staged.push_back(StagedTx {
@@ -1910,6 +1951,10 @@ impl PersistentStore {
             WalPublishAction::AbortDiskFull { ticket_ids, reason } => {
                 self.staged.clear();
                 self.staged_pages.clear();
+                // Conservatively clear first-touch FPI tracking so any page whose FPI was in an
+                // aborted staged commit emits a fresh full-page image on its next write.
+                self.fpi_logged_pages.clear();
+                self.last_wal_page0 = None;
                 self.staged_epoch = self.staged_epoch.wrapping_add(1);
                 if self.wal.wal_len() <= WAL_HEADER_SIZE as u64 {
                     self.needs_page0_in_wal = true;
@@ -1922,6 +1967,8 @@ impl PersistentStore {
                 self.halted_error = Some(reason.clone());
                 self.staged.clear();
                 self.staged_pages.clear();
+                self.fpi_logged_pages.clear();
+                self.last_wal_page0 = None;
                 self.staged_epoch = self.staged_epoch.wrapping_add(1);
                 // L2 -> L3 atomic halt of GroupState!
                 self.wal.complete_halt(ticket_ids, reason);
@@ -1959,9 +2006,12 @@ impl PersistentStore {
         Ok(true)
     }
 
-    /// Marks that the next commit in the newly recycled WAL generation should include Page 0.
+    /// Marks that the next commit in the newly recycled WAL generation should include Page 0
+    /// and emit fresh first-touch `FpiPage` frames for every modified page.
     pub fn mark_wal_recycled(&mut self) {
         self.needs_page0_in_wal = true;
+        self.fpi_logged_pages.clear();
+        self.last_wal_page0 = None;
     }
 
     /// Performs a complete 2-sync checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint` frame +
@@ -1975,7 +2025,7 @@ impl PersistentStore {
             return Ok(());
         }
         self.wal.record_checkpoint_and_recycle(synced_lsn)?;
-        self.needs_page0_in_wal = true;
+        self.mark_wal_recycled();
         Ok(())
     }
 
@@ -2772,8 +2822,8 @@ fn read_catalog_pages<P: PageAccess + ?Sized>(
                 reason: "cycle detected in catalog page chain".to_owned(),
             });
         }
-        let page = pager.read_page_box(cur)?;
-        let header = PageHeader::decode(page.as_ref(), cur)?;
+        let page = pager.read_page(cur)?;
+        let header = PageHeader::decode(page, cur)?;
         if header.page_type != PageType::CatalogPage {
             return Err(StorageError::CorruptPage {
                 page_id: cur,

@@ -1408,6 +1408,20 @@ impl BTree {
         let max_leaves = pager.superblock().total_pages;
         let mut visited_leaves = 0u32;
 
+        enum FastLeafOutcome {
+            Done,
+            NextLeaf(u32),
+            OverflowAt {
+                key: Vec<u8>,
+                inline_prefix: Vec<u8>,
+                total_len: u32,
+                head: u32,
+                next_slot: usize,
+                next_leaf: u32,
+                count: usize,
+            },
+        }
+
         while cur != INVALID_PAGE_ID {
             if visited_leaves >= max_leaves {
                 return Err(StorageError::CorruptPage {
@@ -1417,47 +1431,124 @@ impl BTree {
             }
             visited_leaves += 1;
 
-            let leaf = pager.read_page_box(cur)?;
-            let header = PageHeader::decode(leaf.as_ref(), cur)?;
-            if header.page_type != PageType::BTreeLeaf {
-                return Err(StorageError::CorruptPage {
-                    page_id: cur,
-                    reason: format!(
-                        "expected BTreeLeaf in sibling scan, got {:?}",
-                        header.page_type
-                    ),
-                });
-            }
-            let (cc, fe) = unpack_aux0(header.aux0);
-            let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
-            let next_leaf = header.aux2;
+            // Zero-copy inline fast path: borrow the leaf page directly via `pager.read_page(cur)`
+            // without any 8 KiB heap allocation or memcpy. Only if a cell spills into overflow pages
+            // (requiring `&mut pager` to walk overflow chains) do we release the borrow, materialize
+            // that overflow value, and fall back to `read_page_box` for any remaining slots on this
+            // single leaf.
+            let outcome = {
+                let page = pager.read_page(cur)?;
+                let header = PageHeader::decode(page, cur)?;
+                if header.page_type != PageType::BTreeLeaf {
+                    return Err(StorageError::CorruptPage {
+                        page_id: cur,
+                        reason: format!(
+                            "expected BTreeLeaf in sibling scan, got {:?}",
+                            header.page_type
+                        ),
+                    });
+                }
+                let (cc, fe) = unpack_aux0(header.aux0);
+                let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
+                let next_leaf = header.aux2;
 
-            for idx in start_slot..count {
-                let (off, len) = read_slot(leaf.as_ref(), cur, count, free_end, idx)?;
-                let cell = parse_leaf_cell(&leaf[off..off + len], cur)?;
-                if let Some(ek) = end_key {
-                    match cell.key.cmp(ek) {
-                        Ordering::Greater => return Ok(results),
-                        Ordering::Equal if !end_inclusive => return Ok(results),
-                        _ => {}
+                let mut step = FastLeafOutcome::NextLeaf(next_leaf);
+                for idx in start_slot..count {
+                    let (off, len) = read_slot(page, cur, count, free_end, idx)?;
+                    let cell = parse_leaf_cell(&page[off..off + len], cur)?;
+                    if let Some(ek) = end_key {
+                        match cell.key.cmp(ek) {
+                            Ordering::Greater => {
+                                step = FastLeafOutcome::Done;
+                                break;
+                            }
+                            Ordering::Equal if !end_inclusive => {
+                                step = FastLeafOutcome::Done;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some((total_len, head)) = cell.overflow {
+                        step = FastLeafOutcome::OverflowAt {
+                            key: cell.key.to_vec(),
+                            inline_prefix: cell.inline_val.to_vec(),
+                            total_len,
+                            head,
+                            next_slot: idx + 1,
+                            next_leaf,
+                            count,
+                        };
+                        break;
+                    }
+                    results.push((cell.key.to_vec(), cell.inline_val.to_vec()));
+                    if let Some(lim) = limit
+                        && results.len() >= lim
+                    {
+                        step = FastLeafOutcome::Done;
+                        break;
                     }
                 }
-                let key = cell.key.to_vec();
-                let value = match cell.overflow {
-                    None => cell.inline_val.to_vec(),
-                    Some((total_len, head)) => {
-                        read_overflow_value(pager, cell.inline_val, total_len, head)?
+                step
+            };
+
+            match outcome {
+                FastLeafOutcome::Done => return Ok(results),
+                FastLeafOutcome::NextLeaf(next_leaf) => {
+                    cur = next_leaf;
+                    start_slot = 0;
+                }
+                FastLeafOutcome::OverflowAt {
+                    key,
+                    inline_prefix,
+                    total_len,
+                    head,
+                    next_slot,
+                    next_leaf,
+                    count,
+                } => {
+                    let value = read_overflow_value(pager, &inline_prefix, total_len, head)?;
+                    results.push((key, value));
+                    if let Some(lim) = limit
+                        && results.len() >= lim
+                    {
+                        return Ok(results);
                     }
-                };
-                results.push((key, value));
-                if let Some(lim) = limit
-                    && results.len() >= lim
-                {
-                    return Ok(results);
+                    if next_slot < count {
+                        let leaf = pager.read_page_box(cur)?;
+                        let header = PageHeader::decode(leaf.as_ref(), cur)?;
+                        let (cc, fe) = unpack_aux0(header.aux0);
+                        let (leaf_count, free_end) = validate_slotted_layout(cur, cc, fe)?;
+                        for idx in next_slot..leaf_count {
+                            let (off, len) =
+                                read_slot(leaf.as_ref(), cur, leaf_count, free_end, idx)?;
+                            let cell = parse_leaf_cell(&leaf[off..off + len], cur)?;
+                            if let Some(ek) = end_key {
+                                match cell.key.cmp(ek) {
+                                    Ordering::Greater => return Ok(results),
+                                    Ordering::Equal if !end_inclusive => return Ok(results),
+                                    _ => {}
+                                }
+                            }
+                            let k = cell.key.to_vec();
+                            let v = match cell.overflow {
+                                None => cell.inline_val.to_vec(),
+                                Some((tlen, ov_head)) => {
+                                    read_overflow_value(pager, cell.inline_val, tlen, ov_head)?
+                                }
+                            };
+                            results.push((k, v));
+                            if let Some(lim) = limit
+                                && results.len() >= lim
+                            {
+                                return Ok(results);
+                            }
+                        }
+                    }
+                    cur = next_leaf;
+                    start_slot = 0;
                 }
             }
-            cur = next_leaf;
-            start_slot = 0;
         }
 
         Ok(results)
@@ -2102,5 +2193,131 @@ mod tests {
         let empty_eq =
             BTree::scan_range(&mut pager, root, Some(&lo), false, Some(&lo), true).unwrap();
         assert!(empty_eq.is_empty());
+    }
+
+    #[test]
+    fn btree_scan_inline_is_zero_copy_and_overflow_fallback_is_exact() {
+        struct CountingPager<'a> {
+            inner: &'a mut Pager,
+            read_page_calls: usize,
+            read_page_box_calls: usize,
+        }
+
+        impl PageAccess for CountingPager<'_> {
+            fn superblock(&self) -> &crate::storage::format::Superblock {
+                self.inner.superblock()
+            }
+
+            fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError> {
+                self.read_page_calls += 1;
+                self.inner.read_page(page_id)
+            }
+
+            fn read_page_box(
+                &mut self,
+                page_id: u32,
+            ) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+                self.read_page_box_calls += 1;
+                self.inner.read_page_box(page_id)
+            }
+
+            fn write_page(
+                &mut self,
+                page_id: u32,
+                data: Box<[u8; PAGE_SIZE]>,
+            ) -> Result<(), StorageError> {
+                self.inner.write_page(page_id, data)
+            }
+
+            fn alloc_page(&mut self) -> Result<u32, StorageError> {
+                self.inner.alloc_page()
+            }
+
+            fn free_page(&mut self, page_id: u32) -> Result<(), StorageError> {
+                self.inner.free_page(page_id)
+            }
+        }
+
+        let mut pager = Pager::open(Box::new(MemPageStore::new()), 128).unwrap();
+        let mut root = BTree::create(&mut pager).unwrap();
+        let mut oracle = BTreeMap::new();
+
+        // Insert 600 inline rows spanning multiple leaves.
+        for i in 0..600i32 {
+            let k = encode_i32_key(i).to_vec();
+            let v = format!("inline-row-{i:04}-{}", "a".repeat(60)).into_bytes();
+            let (r, _) = BTree::insert(&mut pager, root, &k, &v, false).unwrap();
+            root = r;
+            oracle.insert(k, v);
+        }
+
+        let (stats, _) = BTree::verify_integrity(&mut pager, root).unwrap();
+        assert!(stats.leaf_pages >= 5, "expected multi-leaf inline tree");
+
+        // Full scan of inline tree MUST make ZERO `read_page_box` calls!
+        {
+            let mut cp = CountingPager {
+                inner: &mut pager,
+                read_page_calls: 0,
+                read_page_box_calls: 0,
+            };
+            let got = BTree::scan_all(&mut cp, root).unwrap();
+            assert_eq!(got.len(), oracle.len());
+            for ((gk, gv), (ok, ov)) in got.iter().zip(oracle.iter()) {
+                assert_eq!(gk, ok);
+                assert_eq!(gv, ov);
+            }
+            assert_eq!(
+                cp.read_page_box_calls, 0,
+                "inline scan must never call read_page_box"
+            );
+            assert!(cp.read_page_calls >= stats.leaf_pages as usize);
+        }
+
+        // Now insert 5 overflow rows scattered across the tree and verify mixed scans + limits.
+        for &i in &[5i32, 150, 300, 301, 599] {
+            let k = encode_i32_key(i).to_vec();
+            let v = vec![(i & 0xFF) as u8; 10_500];
+            let (r, _) = BTree::insert(&mut pager, root, &k, &v, true).unwrap();
+            root = r;
+            oracle.insert(k, v);
+        }
+
+        let got_all = BTree::scan_all(&mut pager, root).unwrap();
+        assert_eq!(got_all.len(), oracle.len());
+        for ((gk, gv), (ok, ov)) in got_all.iter().zip(oracle.iter()) {
+            assert_eq!(gk, ok);
+            assert_eq!(gv, ov);
+        }
+
+        // Range scan hitting overflow row with tight limit = 2 (keys 300, 301 both overflow!)
+        let lo = encode_i32_key(300);
+        let hi = encode_i32_key(305);
+        let lim2 =
+            BTree::scan_range_limit(&mut pager, root, Some(&lo), true, Some(&hi), true, Some(2))
+                .unwrap();
+        assert_eq!(lim2.len(), 2);
+        assert_eq!(lim2[0].0, encode_i32_key(300).to_vec());
+        assert_eq!(lim2[0].1, oracle[&encode_i32_key(300).to_vec()]);
+        assert_eq!(lim2[1].0, encode_i32_key(301).to_vec());
+        assert_eq!(lim2[1].1, oracle[&encode_i32_key(301).to_vec()]);
+
+        // Range scan on purely inline middle range [10..140] STILL uses ZERO read_page_box!
+        {
+            let mut cp = CountingPager {
+                inner: &mut pager,
+                read_page_calls: 0,
+                read_page_box_calls: 0,
+            };
+            let lo_in = encode_i32_key(10);
+            let hi_in = encode_i32_key(140);
+            let sub =
+                BTree::scan_range(&mut cp, root, Some(&lo_in), true, Some(&hi_in), true).unwrap();
+            assert_eq!(sub.len(), 131);
+            assert_eq!(
+                cp.read_page_box_calls, 0,
+                "inline sub-range scan must never call read_page_box"
+            );
+        }
     }
 }

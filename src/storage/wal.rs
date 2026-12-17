@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -32,6 +32,15 @@ pub const WAL_FRAME_TRAILER_SIZE: usize = 4;
 /// Total non-payload overhead per WAL frame (`32 + 4 = 36 bytes`).
 pub const WAL_FRAME_OVERHEAD: usize = WAL_FRAME_HEADER_SIZE + WAL_FRAME_TRAILER_SIZE;
 
+/// Discriminant byte for compact page-delta WAL frames (backwards-compatible with `RSQLWAL1` v1).
+pub const WAL_KIND_PAGE_DELTA: u8 = 5;
+
+/// Maximum accepted `PageDelta` payload length (prevents OOM on corrupt frame headers).
+pub const MAX_PAGE_DELTA_PAYLOAD_LEN: usize = PAGE_SIZE * 2;
+
+/// Unchanged-byte gap threshold bridged inside `encode_page_delta` to avoid 4-byte run headers.
+const DELTA_COALESCE_GAP: usize = 4;
+
 /// Discriminant stored at byte 20 of every WAL frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -40,6 +49,7 @@ pub enum WalFrameKind {
     Commit = 2,
     Rollback = 3,
     Checkpoint = 4,
+    PageDelta = WAL_KIND_PAGE_DELTA,
 }
 
 impl WalFrameKind {
@@ -49,17 +59,157 @@ impl WalFrameKind {
             2 => Some(Self::Commit),
             3 => Some(Self::Rollback),
             4 => Some(Self::Checkpoint),
+            WAL_KIND_PAGE_DELTA => Some(Self::PageDelta),
             _ => None,
         }
     }
 
-    pub const fn expected_payload_len(self) -> usize {
+    pub const fn expected_payload_len(self) -> Option<usize> {
         match self {
-            Self::FpiPage => PAGE_SIZE,
-            Self::Commit | Self::Rollback => 0,
-            Self::Checkpoint => 8,
+            Self::FpiPage => Some(PAGE_SIZE),
+            Self::Commit | Self::Rollback => Some(0),
+            Self::Checkpoint => Some(8),
+            Self::PageDelta => None,
         }
     }
+
+    pub const fn is_valid_payload_len(self, len: usize) -> bool {
+        match self.expected_payload_len() {
+            Some(expected) => len == expected,
+            None => len >= 2 && len <= MAX_PAGE_DELTA_PAYLOAD_LEN,
+        }
+    }
+}
+
+/// Encodes contiguous byte differences from `prev` to `next` as:
+/// `[run_count: u16 LE]` followed by `run_count` entries of `[offset: u16 LE, len: u16 LE, bytes[len]]`.
+///
+/// Adjacent differing runs separated by `<= 4` unchanged bytes are coalesced into a single run to
+/// avoid paying an extra 4-byte run header.
+pub fn encode_page_delta(prev: &[u8; PAGE_SIZE], next: &[u8; PAGE_SIZE]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&0u16.to_le_bytes()); // placeholder for run_count
+    let mut run_count: u16 = 0;
+
+    let mut i = 0usize;
+    while i < PAGE_SIZE {
+        // Fast-skip identical 64-byte and 8-byte blocks across unchanged page regions.
+        while i + 64 <= PAGE_SIZE && prev[i..i + 64] == next[i..i + 64] {
+            i += 64;
+        }
+        while i + 8 <= PAGE_SIZE && prev[i..i + 8] == next[i..i + 8] {
+            i += 8;
+        }
+        while i < PAGE_SIZE && prev[i] == next[i] {
+            i += 1;
+        }
+        if i >= PAGE_SIZE {
+            break;
+        }
+
+        let run_start = i;
+        let mut run_end = i + 1;
+        i += 1;
+
+        // Extend run, coalescing unchanged gaps of <= DELTA_COALESCE_GAP (4) bytes.
+        while i < PAGE_SIZE {
+            if prev[i] != next[i] {
+                run_end = i + 1;
+                i += 1;
+            } else {
+                let gap_start = i;
+                while i < PAGE_SIZE && prev[i] == next[i] && (i - gap_start) <= DELTA_COALESCE_GAP {
+                    i += 1;
+                }
+                if i < PAGE_SIZE && prev[i] != next[i] && (i - gap_start) <= DELTA_COALESCE_GAP {
+                    run_end = i + 1;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let run_len = run_end - run_start;
+        out.extend_from_slice(&(run_start as u16).to_le_bytes());
+        out.extend_from_slice(&(run_len as u16).to_le_bytes());
+        out.extend_from_slice(&next[run_start..run_end]);
+        run_count += 1;
+    }
+
+    out[0..2].copy_from_slice(&run_count.to_le_bytes());
+    out
+}
+
+/// Applies a compact byte-run `PageDelta` payload onto `base` in place, bounds-checking every run
+/// against `PAGE_SIZE`, and verifies the resulting page's `page_id` and CRC32 checksum.
+pub fn apply_page_delta(
+    base: &mut [u8; PAGE_SIZE],
+    payload: &[u8],
+    page_id: u32,
+) -> Result<(), StorageError> {
+    if payload.len() < 2 {
+        return Err(StorageError::CorruptWal(format!(
+            "PageDelta payload for page {page_id} truncated ({} bytes)",
+            payload.len()
+        )));
+    }
+    let run_count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let mut pos = 2usize;
+
+    for run_idx in 0..run_count {
+        let hdr_end = pos.checked_add(4).ok_or_else(|| {
+            StorageError::CorruptWal(format!(
+                "PageDelta header offset overflow for page {page_id} at run {run_idx}"
+            ))
+        })?;
+        if hdr_end > payload.len() {
+            return Err(StorageError::CorruptWal(format!(
+                "PageDelta truncated in run {run_idx} header for page {page_id}"
+            )));
+        }
+        let offset = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as usize;
+        let len = u16::from_le_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
+        pos = hdr_end;
+
+        let data_end = pos.checked_add(len).ok_or_else(|| {
+            StorageError::CorruptWal(format!(
+                "PageDelta data offset overflow for page {page_id} at run {run_idx}"
+            ))
+        })?;
+        if data_end > payload.len() {
+            return Err(StorageError::CorruptWal(format!(
+                "PageDelta truncated in run {run_idx} bytes (need {len}) for page {page_id}"
+            )));
+        }
+        let page_end = offset.checked_add(len).ok_or_else(|| {
+            StorageError::CorruptWal(format!(
+                "PageDelta target offset overflow for page {page_id} at run {run_idx}"
+            ))
+        })?;
+        if page_end > PAGE_SIZE {
+            return Err(StorageError::CorruptWal(format!(
+                "PageDelta run {run_idx} [{offset}..{page_end}) exceeds PAGE_SIZE ({PAGE_SIZE}) for page {page_id}"
+            )));
+        }
+
+        base[offset..page_end].copy_from_slice(&payload[pos..data_end]);
+        pos = data_end;
+    }
+
+    if pos != payload.len() {
+        return Err(StorageError::CorruptWal(format!(
+            "PageDelta for page {page_id} has {} trailing bytes",
+            payload.len() - pos
+        )));
+    }
+
+    if page_id == 0 {
+        Superblock::decode_without_size_check(base)?;
+    } else {
+        verify_page(base, page_id)?;
+    }
+    Ok(())
 }
 
 /// Fixed 32-byte WAL file header stored at offset `0..32` of `rustsql.wal`.
@@ -178,7 +328,7 @@ fn encode_frame(
     page_id: u32,
     payload: &[u8],
 ) {
-    debug_assert_eq!(payload.len(), kind.expected_payload_len());
+    debug_assert!(kind.is_valid_payload_len(payload.len()));
     let start = out.len();
     out.reserve(WAL_FRAME_OVERHEAD + payload.len());
     out.extend_from_slice(&WAL_FRAME_MAGIC.to_le_bytes());
@@ -210,6 +360,26 @@ pub fn encode_fpi_frame(
         WalFrameKind::FpiPage,
         page_id,
         page,
+    );
+}
+
+/// Appends one `PageDelta` WAL frame (`36 + delta_payload.len()` bytes) into `out`.
+pub fn encode_page_delta_frame(
+    out: &mut Vec<u8>,
+    wal_generation: u64,
+    lsn: u64,
+    tx_id: u64,
+    page_id: u32,
+    delta_payload: &[u8],
+) {
+    encode_frame(
+        out,
+        wal_generation,
+        lsn,
+        tx_id,
+        WalFrameKind::PageDelta,
+        page_id,
+        delta_payload,
     );
 }
 
@@ -557,11 +727,10 @@ fn try_parse_frame(wal: &[u8], pos: usize, wal_generation: u64) -> FrameParse {
     let page_id = u32::from_le_bytes([wal[pos + 24], wal[pos + 25], wal[pos + 26], wal[pos + 27]]);
     let payload_len =
         u32::from_le_bytes([wal[pos + 28], wal[pos + 29], wal[pos + 30], wal[pos + 31]]) as usize;
-    if payload_len != kind.expected_payload_len() {
+    if !kind.is_valid_payload_len(payload_len) {
         return FrameParse::InvalidHeader(format!(
-            "WAL frame {:?} payload_len {payload_len} != expected {} at offset {pos}",
-            kind,
-            kind.expected_payload_len()
+            "WAL frame {:?} invalid payload_len {payload_len} at offset {pos}",
+            kind
         ));
     }
 
@@ -708,9 +877,20 @@ pub fn recover(
     let mut max_wal_cp_lsn = 0u64;
     let mut last_valid_commit_end = WAL_HEADER_SIZE;
 
-    type FpiEntry = (u64, u32, Box<[u8; PAGE_SIZE]>);
-    let mut pending_fpi: BTreeMap<u64, Vec<FpiEntry>> = BTreeMap::new();
-    let mut committed_fpi: Vec<FpiEntry> = Vec::new();
+    enum CommittedPageOp {
+        Fpi {
+            lsn: u64,
+            page_id: u32,
+            page: Box<[u8; PAGE_SIZE]>,
+        },
+        Delta {
+            lsn: u64,
+            page_id: u32,
+            payload: Vec<u8>,
+        },
+    }
+    let mut pending_ops: BTreeMap<u64, Vec<CommittedPageOp>> = BTreeMap::new();
+    let mut committed_ops: Vec<CommittedPageOp> = Vec::new();
     let mut replayed_txs = 0u64;
 
     while pos < wal_bytes.len() {
@@ -743,11 +923,33 @@ pub fn recover(
                             verify_page(&page, frame.page_id)?;
                         }
                         max_tx_id = max_tx_id.max(frame.tx_id);
-                        pending_fpi.entry(frame.tx_id).or_default().push((
-                            frame.lsn,
-                            frame.page_id,
-                            page,
-                        ));
+                        pending_ops
+                            .entry(frame.tx_id)
+                            .or_default()
+                            .push(CommittedPageOp::Fpi {
+                                lsn: frame.lsn,
+                                page_id: frame.page_id,
+                                page,
+                            });
+                    }
+                    WalFrameKind::PageDelta => {
+                        if frame.tx_id == 0 {
+                            return Err(StorageError::CorruptWal(format!(
+                                "PageDelta frame has tx_id=0 at offset {pos}"
+                            )));
+                        }
+                        let payload = wal_bytes
+                            [frame.payload_start..frame.payload_start + frame.payload_len]
+                            .to_vec();
+                        max_tx_id = max_tx_id.max(frame.tx_id);
+                        pending_ops
+                            .entry(frame.tx_id)
+                            .or_default()
+                            .push(CommittedPageOp::Delta {
+                                lsn: frame.lsn,
+                                page_id: frame.page_id,
+                                payload,
+                            });
                     }
                     WalFrameKind::Commit => {
                         if frame.tx_id == 0 || frame.page_id != 0 {
@@ -757,8 +959,8 @@ pub fn recover(
                             )));
                         }
                         max_tx_id = max_tx_id.max(frame.tx_id);
-                        if let Some(pages) = pending_fpi.remove(&frame.tx_id) {
-                            committed_fpi.extend(pages);
+                        if let Some(ops) = pending_ops.remove(&frame.tx_id) {
+                            committed_ops.extend(ops);
                             replayed_txs += 1;
                         }
                         last_committed_lsn = frame.lsn;
@@ -771,7 +973,7 @@ pub fn recover(
                             )));
                         }
                         max_tx_id = max_tx_id.max(frame.tx_id);
-                        pending_fpi.remove(&frame.tx_id);
+                        pending_ops.remove(&frame.tx_id);
                         last_committed_lsn = frame.lsn;
                         last_valid_commit_end = pos + frame.total_len;
                     }
@@ -855,9 +1057,9 @@ pub fn recover(
                     } => {
                         let is_final_bytes = pos + frame_len == wal_bytes.len();
                         let is_uncommitted_tail = match kind {
-                            WalFrameKind::FpiPage => is_final_bytes,
+                            WalFrameKind::FpiPage | WalFrameKind::PageDelta => is_final_bytes,
                             WalFrameKind::Commit => {
-                                is_final_bytes && pending_fpi.contains_key(&tx_id)
+                                is_final_bytes && pending_ops.contains_key(&tx_id)
                             }
                             WalFrameKind::Rollback | WalFrameKind::Checkpoint => false,
                         };
@@ -879,17 +1081,47 @@ pub fn recover(
         }
     }
 
-    let discarded_uncommitted_txs = pending_fpi.len() as u64;
+    let discarded_uncommitted_txs = pending_ops.len() as u64;
     let effective_cp_lsn = db_checkpoint_lsn.unwrap_or(0).max(max_wal_cp_lsn);
 
-    // Step 3.1: Replay committed FPIs in strict LSN order.
+    // Step 3.1: Replay committed FpiPage and PageDelta ops in strict monotonic LSN order.
+    // `in_flight_pages` tracks the exact reconstructed 8 KiB page image across FPI -> Delta chains
+    // so repeated crashes mid-replay ALWAYS restart cleanly from the first-touch FPI base!
+    let mut in_flight_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>> = HashMap::new();
     let mut replayed_pages = 0u64;
-    for (frame_lsn, page_id, page_img) in &committed_fpi {
-        let can_skip = db_checkpoint_lsn.is_some_and(|db_cp| *frame_lsn <= db_cp)
-            && existing_page_is_up_to_date(page_store, *page_id, *frame_lsn);
-        if !can_skip {
-            page_store.write_page(*page_id, page_img)?;
-            replayed_pages += 1;
+    for op in committed_ops {
+        match op {
+            CommittedPageOp::Fpi { lsn, page_id, page } => {
+                let can_skip = db_checkpoint_lsn.is_some_and(|db_cp| lsn <= db_cp)
+                    && existing_page_is_up_to_date(page_store, page_id, lsn);
+                if !can_skip {
+                    page_store.write_page(page_id, &page)?;
+                    replayed_pages += 1;
+                }
+                in_flight_pages.insert(page_id, page);
+            }
+            CommittedPageOp::Delta {
+                lsn,
+                page_id,
+                payload,
+            } => {
+                let can_skip = db_checkpoint_lsn.is_some_and(|db_cp| lsn <= db_cp)
+                    && existing_page_is_up_to_date(page_store, page_id, lsn);
+                if let Some(base) = in_flight_pages.get_mut(&page_id) {
+                    apply_page_delta(base, &payload, page_id)?;
+                    if !can_skip {
+                        page_store.write_page(page_id, base)?;
+                        replayed_pages += 1;
+                    }
+                } else if !can_skip {
+                    let mut base = Box::new([0u8; PAGE_SIZE]);
+                    page_store.read_page(page_id, &mut base)?;
+                    apply_page_delta(&mut base, &payload, page_id)?;
+                    page_store.write_page(page_id, &base)?;
+                    in_flight_pages.insert(page_id, base);
+                    replayed_pages += 1;
+                }
+            }
         }
     }
 
@@ -1541,5 +1773,68 @@ mod tests {
         let mut ps2 = MemPageStore::new();
         let err = recover(&mut ps2, &mut corrupt_wal).unwrap_err();
         assert!(matches!(err, StorageError::CorruptChecksum { .. }));
+    }
+
+    #[test]
+    fn page_delta_codec_coalesces_small_gaps_and_rejects_corruption() {
+        let p1 = make_valid_leaf(3, 10, 0x11);
+        let mut p2 = p1;
+        // Two single-byte edits separated by 4 unchanged bytes -> coalesced into 1 run!
+        p2[500] = 0xAA;
+        p2[505] = 0xBB;
+        // Another edit separated by 5 unchanged bytes -> separate run!
+        p2[511] = 0xCC;
+        // Final byte edit at PAGE_SIZE - 1
+        p2[PAGE_SIZE - 1] = 0xDD;
+        stamp_page_lsn_and_checksum(&mut p2, 11);
+
+        let delta = encode_page_delta(&p1, &p2);
+        // Header run [8..20], coalesced run [500..506], separate run [511..512], tail run [8191..8192] = 4 runs
+        let run_count = u16::from_le_bytes([delta[0], delta[1]]);
+        assert_eq!(run_count, 4);
+        assert!(
+            delta.len() < 80,
+            "expected tiny delta, got {} bytes",
+            delta.len()
+        );
+
+        let mut patched = p1;
+        apply_page_delta(&mut patched, &delta, 3).unwrap();
+        assert_eq!(patched, p2);
+
+        // Wrong page_id fails closed
+        let mut patched_wrong_pid = p1;
+        assert!(matches!(
+            apply_page_delta(&mut patched_wrong_pid, &delta, 4),
+            Err(StorageError::CorruptPage { page_id: 4, .. })
+        ));
+
+        // Corrupt delta byte fails CRC32 verification
+        let mut bad_delta = delta.clone();
+        let last = bad_delta.len() - 1;
+        bad_delta[last] ^= 0x01;
+        let mut patched_bad = p1;
+        assert!(matches!(
+            apply_page_delta(&mut patched_bad, &bad_delta, 3),
+            Err(StorageError::CorruptChecksum { page_id: 3, .. })
+        ));
+
+        // Out-of-bounds offset fails closed without panicking
+        let mut oob = Vec::new();
+        oob.extend_from_slice(&1u16.to_le_bytes());
+        oob.extend_from_slice(&(PAGE_SIZE as u16 - 2).to_le_bytes());
+        oob.extend_from_slice(&4u16.to_le_bytes());
+        oob.extend_from_slice(&[1, 2, 3, 4]);
+        let mut patched_oob = p1;
+        assert!(matches!(
+            apply_page_delta(&mut patched_oob, &oob, 3),
+            Err(StorageError::CorruptWal(_))
+        ));
+
+        // Truncated payload fails closed
+        for cut in 0..delta.len() {
+            let mut tmp = p1;
+            assert!(apply_page_delta(&mut tmp, &delta[..cut], 3).is_err());
+        }
     }
 }
