@@ -147,6 +147,7 @@ struct StatementSavepoint {
     prev_entries: Arc<BTreeMap<String, CatalogEntry>>,
     prev_databases: Arc<BTreeSet<String>>,
     prev_default_db: Option<String>,
+    prev_databases_explicit: bool,
     prev_pending_drops: Vec<u32>,
     prev_catalog_dirty: bool,
     prev_has_writes: bool,
@@ -166,6 +167,7 @@ pub struct OverlaySavepoint {
     staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
     staged_databases: Arc<BTreeSet<String>>,
     staged_default_db: Option<String>,
+    staged_databases_explicit: bool,
     staged_pending_drops: Vec<u32>,
     catalog_dirty: bool,
     has_writes: bool,
@@ -182,6 +184,7 @@ pub struct TxOverlay {
     pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
     pub staged_databases: Arc<BTreeSet<String>>,
     pub staged_default_db: Option<String>,
+    pub staged_databases_explicit: bool,
     pub staged_pending_drops: Vec<u32>,
     pub catalog_dirty: bool,
     pub max_dirty_pages: usize,
@@ -191,11 +194,13 @@ pub struct TxOverlay {
 }
 
 impl TxOverlay {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         base_superblock: Superblock,
         base_entries: Arc<BTreeMap<String, CatalogEntry>>,
         base_databases: Arc<BTreeSet<String>>,
         base_default_db: Option<String>,
+        base_databases_explicit: bool,
         base_pending_drops: Vec<u32>,
         base_epoch: u64,
         max_dirty_pages: usize,
@@ -207,6 +212,7 @@ impl TxOverlay {
             staged_entries: base_entries,
             staged_databases: base_databases,
             staged_default_db: base_default_db,
+            staged_databases_explicit: base_databases_explicit,
             staged_pending_drops: base_pending_drops,
             catalog_dirty: false,
             max_dirty_pages: max_dirty_pages.max(1),
@@ -231,6 +237,7 @@ impl TxOverlay {
             prev_entries: Arc::clone(&self.staged_entries),
             prev_databases: Arc::clone(&self.staged_databases),
             prev_default_db: self.staged_default_db.clone(),
+            prev_databases_explicit: self.staged_databases_explicit,
             prev_pending_drops: self.staged_pending_drops.clone(),
             prev_catalog_dirty: self.catalog_dirty,
             prev_has_writes: self.has_writes,
@@ -264,6 +271,7 @@ impl TxOverlay {
         self.staged_entries = sp.prev_entries;
         self.staged_databases = sp.prev_databases;
         self.staged_default_db = sp.prev_default_db;
+        self.staged_databases_explicit = sp.prev_databases_explicit;
         self.staged_pending_drops = sp.prev_pending_drops;
         self.catalog_dirty = sp.prev_catalog_dirty;
         self.has_writes = sp.prev_has_writes;
@@ -287,6 +295,7 @@ impl TxOverlay {
             staged_entries: Arc::clone(&self.staged_entries),
             staged_databases: Arc::clone(&self.staged_databases),
             staged_default_db: self.staged_default_db.clone(),
+            staged_databases_explicit: self.staged_databases_explicit,
             staged_pending_drops: self.staged_pending_drops.clone(),
             catalog_dirty: self.catalog_dirty,
             has_writes: self.has_writes,
@@ -302,6 +311,7 @@ impl TxOverlay {
         self.staged_entries = Arc::clone(&sp.staged_entries);
         self.staged_databases = Arc::clone(&sp.staged_databases);
         self.staged_default_db = sp.staged_default_db.clone();
+        self.staged_databases_explicit = sp.staged_databases_explicit;
         self.staged_pending_drops = sp.staged_pending_drops.clone();
         self.catalog_dirty = sp.catalog_dirty;
         self.has_writes = sp.has_writes;

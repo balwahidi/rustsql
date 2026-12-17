@@ -21,7 +21,7 @@ use crate::catalog::{
     Catalog, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction, SharedCatalog,
     Table, TableSchema, encode_storage_table_key, is_reserved_database_name,
     resolve_database_in_set, resolve_table_key_ci_in_map, split_storage_table_key,
-    validate_database_name, validate_drop_database_fk_safety,
+    validate_database_name, validate_drop_database_fk_safety, validate_table_name,
 };
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
@@ -671,7 +671,7 @@ fn fk_targets_table(
     target_display: &str,
 ) -> bool {
     let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-    parent_db.eq_ignore_ascii_case(target_db) && fk.ref_table.eq_ignore_ascii_case(target_display)
+    parent_db.eq_ignore_ascii_case(target_db) && fk.ref_table == target_display
 }
 
 #[derive(Debug, Clone)]
@@ -933,6 +933,9 @@ pub struct Session {
     cancel_flag: Option<Arc<AtomicBool>>,
     cancel_registry: Option<CancelRegistry>,
     schema_cache: SessionSchemaCache,
+    /// Temporarily holds the live session database when executing a prepared statement whose
+    /// prepare-time database differs from the current session database.
+    live_database_override: Option<Option<String>>,
 }
 
 impl Default for Session {
@@ -964,12 +967,22 @@ impl Session {
             cancel_flag: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
+            live_database_override: None,
         }
     }
 
-    pub fn with_owned_catalog(config: SessionConfig, mut catalog: Catalog) -> Self {
+    pub fn with_owned_catalog(mut config: SessionConfig, mut catalog: Catalog) -> Self {
         if let Some(ref db) = config.database {
-            let _ = catalog.ensure_startup_database(db, false);
+            if !catalog.databases_explicit() {
+                let _ = catalog.ensure_startup_database(db, false);
+            } else if db.eq_ignore_ascii_case(DEFAULT_DATABASE) && !catalog.has_database(db) {
+                let eff_def = catalog.effective_default_db().to_owned();
+                config.database = if catalog.has_database(&eff_def) {
+                    Some(eff_def)
+                } else {
+                    catalog.databases().first().cloned()
+                };
+            }
         }
         Self {
             config,
@@ -984,6 +997,7 @@ impl Session {
             cancel_flag: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
+            live_database_override: None,
         }
     }
 
@@ -1010,9 +1024,20 @@ impl Session {
         Ok(Self::with_owned_catalog(config, catalog))
     }
 
-    pub fn with_shared_catalog(config: SessionConfig, catalog: SharedCatalog) -> Self {
+    pub fn with_shared_catalog(mut config: SessionConfig, catalog: SharedCatalog) -> Self {
         if let Some(ref db) = config.database {
             let _ = catalog.ensure_startup_database(db, false);
+            if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
+                let cat = catalog.lock();
+                if cat.databases_explicit() && !cat.has_database(db) {
+                    let eff_def = cat.effective_default_db().to_owned();
+                    config.database = if cat.has_database(&eff_def) {
+                        Some(eff_def)
+                    } else {
+                        cat.databases().first().cloned()
+                    };
+                }
+            }
         }
         Self {
             config,
@@ -1027,6 +1052,7 @@ impl Session {
             cancel_flag: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
+            live_database_override: None,
         }
     }
 
@@ -1062,6 +1088,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         }
     }
 
@@ -1420,6 +1447,39 @@ impl Session {
         self.execute_statement(&stmt, params)
     }
 
+    /// Executes a prepared statement resolving unqualified table names and privileges against
+    /// `prepare_db` (captured at `COM_STMT_PREPARE`), while keeping `DATABASE()` / `SCHEMA()` and
+    /// the post-execution session database bound to the live selected database.
+    pub fn execute_with_params_in_db(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        prepare_db: Option<&str>,
+    ) -> Result<QueryOutput, SqlError> {
+        if self.config.database.as_deref() == prepare_db {
+            return self.execute_with_params(sql, params);
+        }
+        let saved_db = std::mem::replace(&mut self.config.database, prepare_db.map(str::to_owned));
+        let saved_existed = saved_db
+            .as_deref()
+            .is_some_and(|d| is_reserved_database_name(d) || self.catalog().has_database(d));
+        self.live_database_override = Some(saved_db.clone());
+        let res = self.execute_with_params(sql, params);
+        self.live_database_override = None;
+        if self.config.database.as_deref() != prepare_db && self.config.database.is_some() {
+            // Keep explicit database switch (e.g. `USE other_db`).
+        } else if saved_existed
+            && let Some(ref d) = saved_db
+            && !is_reserved_database_name(d)
+            && !self.catalog().has_database(d)
+        {
+            self.config.database = None;
+        } else {
+            self.config.database = saved_db;
+        }
+        res
+    }
+
     // Stage 7: prepares a SQL statement for `COM_STMT_PREPARE`, performing syntax parsing,
     // privilege checks, and prepare-time table/column validation (returning `1054 / 42S22` on
     // unknown columns), and returning `(num_params, result_columns)`.
@@ -1662,7 +1722,40 @@ impl Session {
                     Some(c.table.table_name()),
                     Privilege::CREATE,
                     "CREATE",
-                )
+                )?;
+                let check_fk_parent = |ref_table: &QualifiedTable<'_>| -> Result<(), SqlError> {
+                    let parent_db = ref_table.schema_name().unwrap_or(tdb);
+                    if is_reserved_database_name(parent_db) {
+                        return Err(SqlError::db_access_denied(
+                            user,
+                            host,
+                            parent_db,
+                            Some(ref_table.span()),
+                        ));
+                    }
+                    if parent_db.eq_ignore_ascii_case(tdb)
+                        && ref_table.table_name() == c.table.table_name()
+                    {
+                        return Ok(());
+                    }
+                    store.check_privilege(
+                        user,
+                        host,
+                        Some(parent_db),
+                        Some(ref_table.table_name()),
+                        Privilege::SELECT,
+                        "REFERENCES",
+                    )
+                };
+                for fk in &c.foreign_keys {
+                    check_fk_parent(&fk.ref_table)?;
+                }
+                for col in &c.columns {
+                    if let Some(ref inline_ref) = col.references {
+                        check_fk_parent(&inline_ref.ref_table)?;
+                    }
+                }
+                Ok(())
             }
             Statement::DropTable { tables, .. } => {
                 for t in tables {
@@ -1699,17 +1792,49 @@ impl Session {
                     Privilege::ALTER,
                     "ALTER",
                 )?;
-                if let AlterTableAction::RenameTable(new_target) = &a.action {
-                    let ndb = new_target.schema_name().unwrap_or(tdb);
-                    if is_reserved_database_name(ndb) {
+                let check_fk_parent = |ref_table: &QualifiedTable<'_>| -> Result<(), SqlError> {
+                    let parent_db = ref_table.schema_name().unwrap_or(tdb);
+                    if is_reserved_database_name(parent_db) {
                         return Err(SqlError::db_access_denied(
                             user,
                             host,
-                            ndb,
-                            Some(new_target.span()),
+                            parent_db,
+                            Some(ref_table.span()),
                         ));
                     }
-                    if !ndb.eq_ignore_ascii_case(tdb) {
+                    if parent_db.eq_ignore_ascii_case(tdb)
+                        && ref_table.table_name() == a.table.table_name()
+                    {
+                        return Ok(());
+                    }
+                    store.check_privilege(
+                        user,
+                        host,
+                        Some(parent_db),
+                        Some(ref_table.table_name()),
+                        Privilege::SELECT,
+                        "REFERENCES",
+                    )
+                };
+                match &a.action {
+                    AlterTableAction::RenameTable(new_target) => {
+                        store.check_privilege(
+                            user,
+                            host,
+                            Some(tdb),
+                            Some(a.table.table_name()),
+                            Privilege::DROP,
+                            "DROP",
+                        )?;
+                        let ndb = new_target.schema_name().unwrap_or(tdb);
+                        if is_reserved_database_name(ndb) {
+                            return Err(SqlError::db_access_denied(
+                                user,
+                                host,
+                                ndb,
+                                Some(new_target.span()),
+                            ));
+                        }
                         store.check_privilege(
                             user,
                             host,
@@ -1718,7 +1843,24 @@ impl Session {
                             Privilege::CREATE,
                             "CREATE",
                         )?;
+                        store.check_privilege(
+                            user,
+                            host,
+                            Some(ndb),
+                            Some(new_target.table_name()),
+                            Privilege::INSERT,
+                            "INSERT",
+                        )?;
                     }
+                    AlterTableAction::AddForeignKey(fk) => {
+                        check_fk_parent(&fk.ref_table)?;
+                    }
+                    AlterTableAction::AddColumn(col) => {
+                        if let Some(ref inline_ref) = col.references {
+                            check_fk_parent(&inline_ref.ref_table)?;
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -2258,6 +2400,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
@@ -2383,6 +2526,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: Some(target_db),
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
         let needs_is = expr_references_info_schema(w, self.config.database.as_deref());
         let user_filter = UserTableFilter {
@@ -3756,6 +3900,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
@@ -3920,6 +4065,7 @@ impl Session {
                 last_insert_id: self.last_insert_id,
                 now_utc_us: current_utc_datetime_us(),
                 dml_target_db: None,
+                live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             };
             validate_create_table_local(stmt, ctx)?
         };
@@ -4483,6 +4629,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
 
         let affected = match &mut self.catalog {
@@ -5058,6 +5205,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: Some(meta.db_name.as_str()),
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
 
         let mut target_cols = Vec::with_capacity(stmt.assignments.len());
@@ -5258,6 +5406,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
 
         // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
@@ -5343,6 +5492,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
         let CatalogBackend::Owned(cat) = &mut self.catalog else {
             unreachable!();
@@ -5390,6 +5540,7 @@ impl Session {
             last_insert_id: self.last_insert_id,
             now_utc_us: current_utc_datetime_us(),
             dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
         let res = match &mut self.active_tx.as_mut().expect("active tx").state {
             ActiveTxState::Persistent { overlay } => {
@@ -6541,10 +6692,7 @@ fn validate_fk_against_schemas(
         )
     })?;
     let is_self_ref = canonical_parent_db.eq_ignore_ascii_case(child_db)
-        && fk_ast
-            .ref_table
-            .table_name()
-            .eq_ignore_ascii_case(table_name);
+        && fk_ast.ref_table.table_name() == table_name;
 
     let (parent_table_name, parent_col_name, parent_col_type) = if is_self_ref {
         let pcol = columns
@@ -6610,6 +6758,7 @@ fn validate_create_table_local<'a>(
     stmt: &CreateTableStmt<'a>,
     ctx: EvalCtx<'_>,
 ) -> Result<(TableSchema, Vec<ForeignKeyAst<'a>>), SqlError> {
+    validate_table_name(stmt.table.table_name(), Some(stmt.table.span()))?;
     let mut seen_cols: Vec<String> = Vec::with_capacity(stmt.columns.len());
     let mut columns: Vec<ColumnDef> = Vec::with_capacity(stmt.columns.len());
     let mut column_defaults: Vec<Option<Value>> = Vec::with_capacity(stmt.columns.len());
@@ -7364,6 +7513,7 @@ fn exec_alter_table_persistent(
                 .map(str::to_owned)
                 .ok_or_else(|| SqlError::unknown_database(raw_new_db, Some(new_target.span())))?;
             let new_name = new_target.table_name();
+            validate_table_name(new_name, Some(new_target.span()))?;
             let new_key = encode_storage_table_key(&new_db, new_name, &eff_default);
             if new_key == storage_key {
                 return Ok(0);
@@ -7689,6 +7839,7 @@ fn exec_alter_table_in_memory(
                 .map(str::to_owned)
                 .ok_or_else(|| SqlError::unknown_database(raw_new_db, Some(new_target.span())))?;
             let new_name = new_target.table_name();
+            validate_table_name(new_name, Some(new_target.span()))?;
             let new_key = encode_storage_table_key(&new_db, new_name, eff_default);
             if new_key == storage_key {
                 return Ok(0);
@@ -7707,9 +7858,7 @@ fn exec_alter_table_in_memory(
             if cross_db_move {
                 for fk in &mut tbl.schema.foreign_keys {
                     let parent_db = fk.ref_db.as_deref().unwrap_or(&target_db);
-                    if parent_db.eq_ignore_ascii_case(&target_db)
-                        && fk.ref_table.eq_ignore_ascii_case(&schema.name)
-                    {
+                    if parent_db.eq_ignore_ascii_case(&target_db) && fk.ref_table == schema.name {
                         fk.ref_db = None;
                         fk.ref_table = new_name.to_owned();
                     } else if parent_db.eq_ignore_ascii_case(&new_db) {
@@ -7853,8 +8002,7 @@ fn check_insert_fks_in_memory(
     }
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db)
-            && fk.ref_table.eq_ignore_ascii_case(&schema.name);
+        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db) && fk.ref_table == schema.name;
         let self_ref_col = if is_self_ref {
             schema.find_column(&fk.ref_column).map(|(i, _)| i)
         } else {
@@ -7903,8 +8051,7 @@ fn check_insert_fks_persistent(
     }
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db)
-            && fk.ref_table.eq_ignore_ascii_case(&schema.name);
+        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db) && fk.ref_table == schema.name;
         let self_ref_col = if is_self_ref {
             schema.find_column(&fk.ref_column).map(|(i, _)| i)
         } else {
@@ -7957,8 +8104,7 @@ fn check_update_fks_in_memory(
     // 1. Child-side FK checks on modified rows.
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(target_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(target_db)
-            && fk.ref_table.eq_ignore_ascii_case(&schema.name);
+        let is_self_ref = parent_db.eq_ignore_ascii_case(target_db) && fk.ref_table == schema.name;
         let self_ref_col = if is_self_ref {
             schema.find_column(&fk.ref_column).map(|(i, _)| i)
         } else {
@@ -8098,8 +8244,7 @@ fn check_update_fks_persistent(
     // 1. Child-side FK checks.
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(target_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(target_db)
-            && fk.ref_table.eq_ignore_ascii_case(&schema.name);
+        let is_self_ref = parent_db.eq_ignore_ascii_case(target_db) && fk.ref_table == schema.name;
         let self_ref_col = if is_self_ref {
             schema.find_column(&fk.ref_column).map(|(i, _)| i)
         } else {
@@ -14615,8 +14760,7 @@ fn check_insert_fks_concurrent(
 ) -> Result<(), SqlError> {
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db)
-            && fk.ref_table.eq_ignore_ascii_case(&schema.name);
+        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db) && fk.ref_table == schema.name;
         let self_ref_col = if is_self_ref {
             schema.find_column(&fk.ref_column).map(|(i, _)| i)
         } else {
@@ -14667,8 +14811,7 @@ fn check_update_fks_concurrent(
     // 1. Child-side FK checks.
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(target_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(target_db)
-            && fk.ref_table.eq_ignore_ascii_case(&schema.name);
+        let is_self_ref = parent_db.eq_ignore_ascii_case(target_db) && fk.ref_table == schema.name;
         let self_ref_col = if is_self_ref {
             schema.find_column(&fk.ref_column).map(|(i, _)| i)
         } else {

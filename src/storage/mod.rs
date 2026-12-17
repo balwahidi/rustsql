@@ -352,6 +352,7 @@ struct StagedTx {
     entries: Option<Arc<BTreeMap<String, CatalogEntry>>>,
     databases: Option<Arc<BTreeSet<String>>>,
     default_db: Option<Option<String>>,
+    databases_explicit: Option<bool>,
     pending_drop_roots: Option<Vec<u32>>,
 }
 
@@ -688,6 +689,15 @@ impl PersistentStore {
         self.default_db.clone()
     }
 
+    fn latest_databases_explicit_for_writer(&self) -> bool {
+        for tx in self.staged.iter().rev() {
+            if let Some(explicit) = tx.databases_explicit {
+                return explicit;
+            }
+        }
+        self.databases_explicit
+    }
+
     fn latest_pending_drops_for_writer(&self) -> &[u32] {
         for tx in self.staged.iter().rev() {
             if let Some(ref pending) = tx.pending_drop_roots {
@@ -713,6 +723,7 @@ impl PersistentStore {
             Arc::clone(self.latest_entries_for_writer()),
             Arc::clone(self.latest_databases_for_writer()),
             self.latest_default_db_for_writer(),
+            self.latest_databases_explicit_for_writer(),
             self.latest_pending_drops_for_writer().to_vec(),
             self.staged_epoch,
             self.max_tx_dirty_pages,
@@ -2251,6 +2262,7 @@ impl PersistentStore {
         db: &str,
     ) -> Result<(), StorageError> {
         Arc::make_mut(&mut overlay.staged_databases).insert(db.to_owned());
+        overlay.staged_databases_explicit = true;
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)
     }
@@ -2287,6 +2299,7 @@ impl PersistentStore {
             }
         }
         Arc::make_mut(&mut overlay.staged_databases).remove(canonical_db);
+        overlay.staged_databases_explicit = true;
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(dropped_tids)
@@ -2320,6 +2333,7 @@ impl PersistentStore {
                 dbs.clear();
                 dbs.insert(db.to_owned());
                 overlay.staged_default_db = Some(db.to_owned());
+                overlay.staged_databases_explicit = true;
                 overlay.catalog_dirty = true;
                 self.persist_catalog_in_tx(&mut overlay)?;
                 self.commit_overlay_owned(overlay)?;
@@ -2360,6 +2374,7 @@ impl PersistentStore {
                 dbs.clear();
                 dbs.insert(db.to_owned());
                 overlay.staged_default_db = Some(db.to_owned());
+                overlay.staged_databases_explicit = true;
                 overlay.catalog_dirty = true;
                 self.persist_catalog_in_tx(&mut overlay)?;
                 let ticket = self.stage_commit(overlay)?;
@@ -2871,9 +2886,7 @@ impl PersistentStore {
         if !old_db.eq_ignore_ascii_case(&new_db) {
             for fk in &mut entry.schema.foreign_keys {
                 let parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
-                if parent_db.eq_ignore_ascii_case(&old_db)
-                    && fk.ref_table.eq_ignore_ascii_case(&old_display)
-                {
+                if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
                     // Self-referencing FK moves with the table.
                     fk.ref_db = None;
                     fk.ref_table = new_display_name.to_owned();
@@ -2892,9 +2905,7 @@ impl PersistentStore {
             let (child_db, _) = split_storage_table_key(child_key, &eff_default);
             for fk in &mut e.schema.foreign_keys {
                 let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-                if parent_db.eq_ignore_ascii_case(&old_db)
-                    && fk.ref_table.eq_ignore_ascii_case(&old_display)
-                {
+                if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
                     fk.ref_table = new_display_name.to_owned();
                     fk.ref_db = if new_db.eq_ignore_ascii_case(child_db) {
                         None
@@ -3321,6 +3332,7 @@ impl PersistentStore {
         dbs.clear();
         dbs.insert(DEFAULT_DATABASE.to_owned());
         overlay.staged_default_db = None;
+        overlay.staged_databases_explicit = false;
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3349,6 +3361,7 @@ impl PersistentStore {
                 &overlay.staged_pending_drops,
                 overlay.staged_default_db.as_deref(),
                 &overlay.staged_databases,
+                overlay.staged_databases_explicit,
             );
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             write_catalog_pages(&mut op, &payload)?
@@ -3452,6 +3465,9 @@ impl PersistentStore {
             entries: overlay.catalog_dirty.then_some(overlay.staged_entries),
             databases: overlay.catalog_dirty.then_some(overlay.staged_databases),
             default_db: overlay.catalog_dirty.then_some(overlay.staged_default_db),
+            databases_explicit: overlay
+                .catalog_dirty
+                .then_some(overlay.staged_databases_explicit),
             pending_drop_roots: overlay
                 .catalog_dirty
                 .then_some(overlay.staged_pending_drops),
@@ -3484,10 +3500,12 @@ impl PersistentStore {
                     }
                     if let Some(new_dbs) = tx.databases {
                         self.databases = new_dbs;
-                        self.databases_explicit = true;
                     }
                     if let Some(new_default_db) = tx.default_db {
                         self.default_db = new_default_db;
+                    }
+                    if let Some(explicit) = tx.databases_explicit {
+                        self.databases_explicit = explicit;
                     }
                     if let Some(new_pending) = tx.pending_drop_roots {
                         self.pending_drop_roots = new_pending;
@@ -4483,6 +4501,7 @@ fn encode_catalog(
     pending_drop_roots: &[u32],
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
+    databases_explicit: bool,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + pending_drop_roots.len() * 4 + databases.len() * 16);
     out.extend_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
@@ -4640,6 +4659,7 @@ fn encode_catalog(
         out.extend_from_slice(&(db_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(db_bytes);
     }
+    out.push(u8::from(databases_explicit));
 
     out
 }
@@ -5171,7 +5191,20 @@ fn decode_catalog(
             }
             dbs.insert(db_name);
         }
-        (default_db, dbs, true)
+        let explicit = if pos < bytes.len() {
+            match read_exact_slice(&mut pos, 1)?[0] {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(corrupt(format!(
+                        "invalid databases_explicit flag {other} in catalog payload"
+                    )));
+                }
+            }
+        } else {
+            true
+        };
+        (default_db, dbs, explicit)
     } else {
         let mut dbs = BTreeSet::new();
         dbs.insert(DEFAULT_DATABASE.to_owned());
@@ -5577,7 +5610,7 @@ mod tests {
         let mut default_dbs = BTreeSet::new();
         default_dbs.insert(DEFAULT_DATABASE.to_owned());
         default_dbs.insert("analytics".to_owned());
-        let encoded_v6 = encode_catalog(&v5_entries, &[], None, &default_dbs);
+        let encoded_v6 = encode_catalog(&v5_entries, &[], None, &default_dbs, true);
         let decoded_v6 = decode_catalog(&encoded_v6, 8, 1).expect("v6 catalog decodes cleanly");
         assert_eq!(decoded_v6.entries, v5_entries);
         assert!(decoded_v6.pending_drop_roots.is_empty());
@@ -5623,7 +5656,8 @@ mod tests {
         assert!(!decoded_v5_p.databases_explicit);
 
         // V6 with non-empty pending_drop_roots + 0 tables + multi-DB tables.
-        let encoded_v6_pending = encode_catalog(&v5_entries, &[6, 7], Some("appdb"), &default_dbs);
+        let encoded_v6_pending =
+            encode_catalog(&v5_entries, &[6, 7], Some("appdb"), &default_dbs, true);
         let decoded_v6_p =
             decode_catalog(&encoded_v6_pending, 8, 1).expect("v6 with pending drops");
         assert_eq!(decoded_v6_p.entries, v5_entries);
@@ -5631,7 +5665,8 @@ mod tests {
         assert_eq!(decoded_v6_p.default_db.as_deref(), Some("appdb"));
 
         let empty_entries = BTreeMap::new();
-        let encoded_v6_only_pending = encode_catalog(&empty_entries, &[2, 5], None, &default_dbs);
+        let encoded_v6_only_pending =
+            encode_catalog(&empty_entries, &[2, 5], None, &default_dbs, true);
         let decoded_empty =
             decode_catalog(&encoded_v6_only_pending, 8, 1).expect("v6 with 0 tables + pending");
         assert!(decoded_empty.entries.is_empty());
@@ -6157,6 +6192,7 @@ mod tests {
                     &store.pending_drop_roots,
                     store.default_db.as_deref(),
                     store.databases.as_ref(),
+                    store.databases_explicit,
                 )
                 .len();
                 if payload_len + 200 >= CATALOG_PAGE_CAPACITY {

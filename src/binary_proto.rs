@@ -65,6 +65,9 @@ pub const DEFAULT_MAX_PREPARED_STMTS: usize = 256;
 pub struct PreparedStatement {
     pub stmt_id: u32,
     pub sql: String,
+    /// Active database at `COM_STMT_PREPARE` time, used to resolve unqualified table references
+    /// during `COM_STMT_EXECUTE` even after the session switches databases via `USE`/`COM_INIT_DB`.
+    pub prepare_db: Option<String>,
     pub num_params: usize,
     pub num_cols: usize,
     /// Cached `(field_type, unsigned_flag)` pairs from the most recent `new_params_bind_flag == 1`.
@@ -108,6 +111,16 @@ impl PreparedStmtStore {
         num_params: usize,
         num_cols: usize,
     ) -> Result<u32, SqlError> {
+        self.insert_with_db(sql, None, num_params, num_cols)
+    }
+
+    pub fn insert_with_db(
+        &mut self,
+        sql: String,
+        prepare_db: Option<String>,
+        num_params: usize,
+        num_cols: usize,
+    ) -> Result<u32, SqlError> {
         if self.stmts.len() >= self.max_stmts {
             return Err(SqlError::max_prepared_stmts_exceeded(self.max_stmts));
         }
@@ -118,6 +131,7 @@ impl PreparedStmtStore {
             PreparedStatement {
                 stmt_id,
                 sql,
+                prepare_db,
                 num_params,
                 num_cols,
                 cached_param_types: None,
@@ -238,6 +252,15 @@ pub fn decode_stmt_execute(
     body: &[u8],
     store: &mut PreparedStmtStore,
 ) -> Result<(String, Vec<Value>), SqlError> {
+    let (sql, _, params) = decode_stmt_execute_with_db(body, store)?;
+    Ok((sql, params))
+}
+
+/// Like `decode_stmt_execute`, also returning the database that was active at `COM_STMT_PREPARE`.
+pub fn decode_stmt_execute_with_db(
+    body: &[u8],
+    store: &mut PreparedStmtStore,
+) -> Result<(String, Option<String>, Vec<Value>), SqlError> {
     if body.len() < 9 {
         return Err(SqlError::invalid_stmt_args(
             "Truncated COM_STMT_EXECUTE packet (expected at least 9 bytes)",
@@ -253,9 +276,10 @@ pub fn decode_stmt_execute(
         .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
 
     let sql = stmt.sql.clone();
+    let prepare_db = stmt.prepare_db.clone();
     let num_params = stmt.num_params;
     if num_params == 0 {
-        return Ok((sql, Vec::new()));
+        return Ok((sql, prepare_db, Vec::new()));
     }
 
     let mut pos = 9usize;
@@ -315,7 +339,7 @@ pub fn decode_stmt_execute(
         params.push(val);
     }
 
-    Ok((sql, params))
+    Ok((sql, prepare_db, params))
 }
 
 fn decode_binary_param(

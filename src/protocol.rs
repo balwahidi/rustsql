@@ -11,8 +11,8 @@ use subtle::ConstantTimeEq;
 use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
-    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute, write_binary_resultset,
-    write_stmt_prepare_response,
+    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute_with_db,
+    write_binary_resultset, write_stmt_prepare_response,
 };
 use crate::catalog::SharedCatalog;
 use crate::error::SqlError;
@@ -986,7 +986,16 @@ pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
 
 fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &str) {
     write_lenenc_str(buf, b"def");
-    let db = if col.table.is_empty() { "" } else { schema };
+    let db = match col.schema.as_deref() {
+        Some(s) => s,
+        None => {
+            if col.table.is_empty() {
+                ""
+            } else {
+                schema
+            }
+        }
+    };
     write_lenenc_str(buf, db.as_bytes());
     write_lenenc_str(buf, col.table.as_bytes());
     write_lenenc_str(buf, col.table.as_bytes());
@@ -1910,8 +1919,13 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     } else {
                         match session.prepare_statement(sql) {
                             Ok((num_params, cols)) => {
-                                match prepared_stmts.insert(sql.to_owned(), num_params, cols.len())
-                                {
+                                let prepare_db = session.config().database.clone();
+                                match prepared_stmts.insert_with_db(
+                                    sql.to_owned(),
+                                    prepare_db,
+                                    num_params,
+                                    cols.len(),
+                                ) {
                                     Ok(stmt_id) => {
                                         let status = session_status_flags(&session);
                                         let current_db =
@@ -1967,9 +1981,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     Ok(())
                 }
             },
-            COM_STMT_EXECUTE => match decode_stmt_execute(body, &mut prepared_stmts) {
-                Ok((sql, params)) => {
-                    let exec_res = session.execute_with_params(&sql, &params);
+            COM_STMT_EXECUTE => match decode_stmt_execute_with_db(body, &mut prepared_stmts) {
+                Ok((sql, prepare_db, params)) => {
+                    let exec_res =
+                        session.execute_with_params_in_db(&sql, &params, prepare_db.as_deref());
                     cancel_guard.clear();
                     match exec_res {
                         Ok(QueryOutput::Exec { affected_rows, .. }) => {

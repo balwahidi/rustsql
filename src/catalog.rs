@@ -120,12 +120,35 @@ pub fn split_storage_table_key<'a>(
     }
 }
 
-/// Formats an internal storage key for stats, diagnostics, and backup manifest keys:
-/// unqualified (`"users"`) for the default database, `"db.users"` for non-default databases.
+/// Validates a user-supplied table name (non-empty and free of internal NUL separators).
+pub fn validate_table_name(table: &str, span: Option<Span>) -> Result<(), SqlError> {
+    if table.is_empty() || table.contains(TABLE_KEY_SEP) {
+        return Err(SqlError::new(
+            crate::error::ErrorCategory::Syntax,
+            1103,
+            "42000",
+            format!("Incorrect table name '{table}'"),
+            span,
+        ));
+    }
+    Ok(())
+}
+
+/// Formats an internal storage key into a reversible, collision-free key for stats,
+/// integrity reports, and V3 backup manifests:
+/// - Default-DB table without a leading backtick: `"users"` or `"sales.orders"`
+/// - Default-DB table starting with a backtick: `` "`name`" `` (internal backticks doubled)
+/// - Non-default DB table `(db, tbl)`: `` "`db`.`tbl`" `` (internal backticks doubled)
 pub fn format_storage_key_for_stats(storage_key: &str) -> String {
     match storage_key.split_once(TABLE_KEY_SEP) {
-        Some((db, tbl)) => format!("{db}.{tbl}"),
-        None => storage_key.to_owned(),
+        Some((db, tbl)) => format!("`{}`.`{}`", db.replace('`', "``"), tbl.replace('`', "``")),
+        None => {
+            if storage_key.starts_with('`') {
+                format!("`{}`", storage_key.replace('`', "``"))
+            } else {
+                storage_key.to_owned()
+            }
+        }
     }
 }
 
@@ -2321,12 +2344,10 @@ pub fn validate_drop_database_fk_safety<'a>(
 ) -> Result<(), SqlError> {
     let all: Vec<(&'a str, &'a TableSchema)> = tables.into_iter().collect();
     let mut dropped_exact: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
-    let mut dropped_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
     for &(storage_key, schema) in &all {
         let (db, _) = split_storage_table_key(storage_key, effective_default_db);
         if db.eq_ignore_ascii_case(target_db) {
             dropped_exact.insert(schema.name.as_str());
-            dropped_lower.insert(schema.name.to_ascii_lowercase());
         }
     }
     if dropped_exact.is_empty() {
@@ -2340,8 +2361,7 @@ pub fn validate_drop_database_fk_safety<'a>(
         for fk in &child_schema.foreign_keys {
             let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
             if parent_db.eq_ignore_ascii_case(target_db)
-                && (dropped_exact.contains(fk.ref_table.as_str())
-                    || dropped_lower.contains(&fk.ref_table.to_ascii_lowercase()))
+                && dropped_exact.contains(fk.ref_table.as_str())
             {
                 return Err(SqlError::cannot_drop_fk_parent(
                     &fk.ref_table,

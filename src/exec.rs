@@ -46,6 +46,9 @@ pub struct EvalCtx<'a> {
     pub now_utc_us: i64,
     /// Optional target database of the active single-table DML statement (for `db.table.col`).
     pub dml_target_db: Option<&'a str>,
+    /// Live session database override for `DATABASE()` / `SCHEMA()` during prepared statement
+    /// execution (when `config.database` is temporarily switched to the prepare-time database).
+    pub live_database: Option<Option<&'a str>>,
 }
 
 impl EvalCtx<'_> {
@@ -7969,10 +7972,13 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Int(i128::from(d1) - i128::from(d2)))
         }
         ScalarFunc::LastInsertId => Ok(EvalValue::Int(i128::from(ctx.last_insert_id))),
-        ScalarFunc::Database => match &ctx.config.database {
-            Some(db) => Ok(EvalValue::Text(Cow::Owned(db.clone()))),
-            None => Ok(EvalValue::Null),
-        },
+        ScalarFunc::Database => {
+            let db_opt = ctx.live_database.unwrap_or(ctx.config.database.as_deref());
+            match db_opt {
+                Some(db) => Ok(EvalValue::Text(Cow::Owned(db.to_owned()))),
+                None => Ok(EvalValue::Null),
+            }
+        }
     }
 }
 
@@ -11363,7 +11369,8 @@ fn expand_select_projection<'a>(
                             col.col_type,
                             col.not_null && !bt.nullable_from_join,
                             col.primary_key && !bt.nullable_from_join,
-                        );
+                        )
+                        .with_schema(bt.db_name.as_deref().unwrap_or(""));
                         items.push(ExpandedSelectItem {
                             alias_name: col.name.clone(),
                             meta,
@@ -11372,26 +11379,34 @@ fn expand_select_projection<'a>(
                         });
                     }
                 } else if let Some(t_ident) = table {
-                    let Some((_, bt)) = sc.find_table_by_alias(t_ident.name.as_ref()) else {
+                    let (start, end) = sc.visible_bounds();
+                    let matching: Vec<&BoundTable> = sc.tables[start..end]
+                        .iter()
+                        .filter(|t| t.alias.eq_ignore_ascii_case(t_ident.name.as_ref()))
+                        .collect();
+                    if matching.is_empty() {
                         return Err(SqlError::unknown_table(
                             t_ident.name.as_ref(),
                             Some(t_ident.span),
                         ));
-                    };
-                    for (local_idx, col) in bt.schema.columns.iter().enumerate() {
-                        let meta = ColumnMeta::new(
-                            col.name.clone(),
-                            bt.alias.clone(),
-                            col.col_type,
-                            col.not_null && !bt.nullable_from_join,
-                            col.primary_key && !bt.nullable_from_join,
-                        );
-                        items.push(ExpandedSelectItem {
-                            alias_name: col.name.clone(),
-                            meta,
-                            kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
-                            is_untyped_null: false,
-                        });
+                    }
+                    for bt in matching {
+                        for (local_idx, col) in bt.schema.columns.iter().enumerate() {
+                            let meta = ColumnMeta::new(
+                                col.name.clone(),
+                                bt.alias.clone(),
+                                col.col_type,
+                                col.not_null && !bt.nullable_from_join,
+                                col.primary_key && !bt.nullable_from_join,
+                            )
+                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                            items.push(ExpandedSelectItem {
+                                alias_name: col.name.clone(),
+                                meta,
+                                kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
+                                is_untyped_null: false,
+                            });
+                        }
                     }
                 } else {
                     for bt in &sc.tables {
@@ -11402,7 +11417,8 @@ fn expand_select_projection<'a>(
                                 col.col_type,
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
-                            );
+                            )
+                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             items.push(ExpandedSelectItem {
                                 alias_name: col.name.clone(),
                                 meta,
@@ -11511,7 +11527,8 @@ fn expand_select_projection<'a>(
                                         col.col_type,
                                         col.not_null && !bt.nullable_from_join,
                                         col.primary_key && !bt.nullable_from_join,
-                                    );
+                                    )
+                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
                                     (
                                         meta,
                                         out_name,
@@ -12099,28 +12116,37 @@ fn infer_select_columns(
                                 col.col_type,
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
-                            ),
+                            )
+                            .with_schema(bt.db_name.as_deref().unwrap_or("")),
                             is_untyped_null: false,
                         });
                     }
                 } else if let Some(t_ident) = table {
-                    let Some((_, bt)) = sc.find_table_by_alias(t_ident.name.as_ref()) else {
+                    let (start, end) = sc.visible_bounds();
+                    let matching: Vec<&BoundTable> = sc.tables[start..end]
+                        .iter()
+                        .filter(|t| t.alias.eq_ignore_ascii_case(t_ident.name.as_ref()))
+                        .collect();
+                    if matching.is_empty() {
                         return Err(SqlError::unknown_table(
                             t_ident.name.as_ref(),
                             Some(t_ident.span),
                         ));
-                    };
-                    for col in &bt.schema.columns {
-                        cols.push(TypedCol {
-                            meta: ColumnMeta::new(
-                                col.name.clone(),
-                                bt.alias.clone(),
-                                col.col_type,
-                                col.not_null && !bt.nullable_from_join,
-                                col.primary_key && !bt.nullable_from_join,
-                            ),
-                            is_untyped_null: false,
-                        });
+                    }
+                    for bt in matching {
+                        for col in &bt.schema.columns {
+                            cols.push(TypedCol {
+                                meta: ColumnMeta::new(
+                                    col.name.clone(),
+                                    bt.alias.clone(),
+                                    col.col_type,
+                                    col.not_null && !bt.nullable_from_join,
+                                    col.primary_key && !bt.nullable_from_join,
+                                )
+                                .with_schema(bt.db_name.as_deref().unwrap_or("")),
+                                is_untyped_null: false,
+                            });
+                        }
                     }
                 } else {
                     for bt in &sc.tables {
@@ -12132,7 +12158,8 @@ fn infer_select_columns(
                                     col.col_type,
                                     col.not_null && !bt.nullable_from_join,
                                     col.primary_key && !bt.nullable_from_join,
-                                ),
+                                )
+                                .with_schema(bt.db_name.as_deref().unwrap_or("")),
                                 is_untyped_null: false,
                             });
                         }
@@ -12164,13 +12191,16 @@ fn infer_select_columns(
                                         || col.name.clone(),
                                         |a| a.name.as_ref().to_owned(),
                                     );
-                                    Some(ColumnMeta::new(
-                                        out_name,
-                                        bt.alias.clone(),
-                                        col.col_type,
-                                        col.not_null && !bt.nullable_from_join,
-                                        col.primary_key && !bt.nullable_from_join,
-                                    ))
+                                    Some(
+                                        ColumnMeta::new(
+                                            out_name,
+                                            bt.alias.clone(),
+                                            col.col_type,
+                                            col.not_null && !bt.nullable_from_join,
+                                            col.primary_key && !bt.nullable_from_join,
+                                        )
+                                        .with_schema(bt.db_name.as_deref().unwrap_or("")),
+                                    )
                                 }
                                 Err(e) if e.errno == 1052 => return Err(e),
                                 Err(_) => None,

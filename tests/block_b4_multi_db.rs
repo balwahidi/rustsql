@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -18,13 +19,13 @@ use rustsql::protocol::{
     read_lenenc_int, read_packet, write_lenenc_int, write_packet,
 };
 use rustsql::storage::format::{
-    PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, Superblock, stamp_page_checksum,
+    PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, PageType, Superblock, stamp_page_checksum,
 };
 use rustsql::storage::pager::DB_FILE_NAME;
 use rustsql::{
     Catalog, LoopbackServer, MYSQL_TYPE_LONG, QueryOutput, ServerConfig, Session, SessionConfig,
     SharedCatalog, Value, backup_data_dir, export_logical_sql, import_logical_sql, integrity_check,
-    restore_backup, status_report, verify_backup,
+    preview_alter, restore_backup, status_report, verify_backup,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1433,17 +1434,18 @@ fn block_b4_admin_backup_dump_and_v5_legacy_compat() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len, "single-page catalog expected");
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        // Verify it is currently V6 (version=6) and ends with V6 default_db(0) + 1 db("default") = 15 bytes
+        // Verify it is currently V6 (version=6) and ends with V6 default_db(0) + 1 db("default") + explicit_flag = 16 bytes
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 6);
-        let v6_tail = &payload[old_len - 15..old_len];
+        let v6_tail = &payload[old_len - 16..old_len];
         assert_eq!(&v6_tail[0..2], &0u16.to_le_bytes()); // default_db len = 0
         assert_eq!(&v6_tail[2..6], &1u32.to_le_bytes()); // 1 database
         assert_eq!(&v6_tail[6..8], &7u16.to_le_bytes()); // len("default") = 7
         assert_eq!(&v6_tail[8..15], b"default");
+        assert_eq!(v6_tail[15], 0); // implicit default namespace
 
         // Downgrade in-place to authentic V5 catalog payload!
         payload[0..4].copy_from_slice(&5u32.to_le_bytes());
-        let new_len = old_len - 15;
+        let new_len = old_len - 16;
         cat_page[PAGE_HEADER_SIZE + new_len..PAGE_HEADER_SIZE + old_len].fill(0);
         hdr.aux0 = new_len as u32;
         hdr.aux2 = new_len as u32;
@@ -1500,4 +1502,911 @@ fn block_b4_admin_backup_dump_and_v5_legacy_compat() {
                 .is_some()
         );
     }
+}
+
+// ============================================================================
+// 6. PR #9 Devin Review Regressions (All 10 Findings)
+// ============================================================================
+
+fn parse_col_def_schema_and_name(col_pkt: &[u8]) -> (String, String) {
+    let mut cpos = 0usize;
+    let mut schema = String::new();
+    let mut name = String::new();
+    for field_idx in 0..5 {
+        let len = read_lenenc_int(col_pkt, &mut cpos).unwrap() as usize;
+        if field_idx == 1 {
+            schema = String::from_utf8_lossy(&col_pkt[cpos..cpos + len]).into_owned();
+        } else if field_idx == 4 {
+            name = String::from_utf8_lossy(&col_pkt[cpos..cpos + len]).into_owned();
+        }
+        cpos += len;
+    }
+    (schema, name)
+}
+
+type WireSchemaQueryResult = (Vec<(String, String)>, Vec<Vec<Option<String>>>);
+
+fn wire_query_col_schemas(client: &mut WireClient, sql: &str) -> WireSchemaQueryResult {
+    let mut payload = Vec::with_capacity(1 + sql.len());
+    payload.push(COM_QUERY);
+    payload.extend_from_slice(sql.as_bytes());
+    write_packet(&mut client.stream, 0, &payload).expect("write query");
+    client.stream.flush().expect("flush");
+    let (_, pkt) = read_packet(&mut client.stream, 1024 * 1024)
+        .expect("io")
+        .expect("reply");
+    assert_ne!(pkt[0], 0xFF, "query failed: {pkt:?}");
+    let mut pos = 0;
+    let col_count = read_lenenc_int(&pkt, &mut pos).unwrap() as usize;
+    let mut cols = Vec::with_capacity(col_count);
+    for _ in 0..col_count {
+        let (_, col_pkt) = read_packet(&mut client.stream, 1024 * 1024)
+            .expect("io")
+            .expect("col def");
+        cols.push(parse_col_def_schema_and_name(&col_pkt));
+    }
+    let mut rows = Vec::new();
+    loop {
+        let (_, rpkt) = read_packet(&mut client.stream, 1024 * 1024)
+            .expect("io")
+            .expect("row");
+        if rpkt[0] == 0xFE && rpkt.len() < 9 {
+            return (cols, rows);
+        }
+        let mut rpos = 0;
+        let mut row = Vec::with_capacity(col_count);
+        for _ in 0..col_count {
+            if rpkt[rpos] == 0xFB {
+                rpos += 1;
+                row.push(None);
+            } else {
+                let len = read_lenenc_int(&rpkt, &mut rpos).unwrap() as usize;
+                row.push(Some(
+                    String::from_utf8_lossy(&rpkt[rpos..rpos + len]).into_owned(),
+                ));
+                rpos += len;
+            }
+        }
+        rows.push(row);
+    }
+}
+
+#[test]
+fn block_b4_pr9_prepared_db_pinning_and_wire_column_schemas() {
+    // Covers Finding #1 (prepared statement targets prepare-time DB after USE / COM_INIT_DB)
+    // and Finding #5 (wire results report per-column originating database across text,
+    // direct-to-wire, COM_STMT_PREPARE, and COM_STMT_EXECUTE).
+    let dir = TempDirGuard::new("pr9_prep_wire");
+    let cfg = ServerConfig::new(0, "admin", "AdminSecret#9", "other_db").with_data_dir(dir.path());
+    let mut srv = LoopbackServer::bind(cfg).expect("bind server");
+    let port = srv.port();
+
+    let mut admin = WireClient::connect(port, "admin", "AdminSecret#9", Some("other_db"))
+        .expect("connect admin");
+    for sql in [
+        "CREATE DATABASE sales",
+        "CREATE DATABASE archive",
+        "CREATE DATABASE audit",
+        "CREATE TABLE sales.invoices (id INT PRIMARY KEY, paid INT NOT NULL)",
+        "CREATE TABLE archive.invoices (id INT PRIMARY KEY, paid INT NOT NULL)",
+        "CREATE TABLE sales.orders (id INT PRIMARY KEY, tag VARCHAR(16))",
+        "CREATE TABLE audit.events (eid INT PRIMARY KEY, oid INT NOT NULL, msg VARCHAR(32))",
+        "INSERT INTO sales.invoices VALUES (1, 0), (2, 0)",
+        "INSERT INTO archive.invoices VALUES (1, 0), (2, 0)",
+        "INSERT INTO sales.orders VALUES (10, 'ord10')",
+        "INSERT INTO audit.events VALUES (100, 10, 'created')",
+        "CREATE USER 'prep_u'@'127.0.0.1' IDENTIFIED BY 'PrepSecret#9'",
+        "GRANT SELECT, UPDATE ON sales.* TO 'prep_u'@'127.0.0.1'",
+        "GRANT SELECT, UPDATE ON archive.* TO 'prep_u'@'127.0.0.1'",
+    ] {
+        assert!(
+            matches!(admin.query(sql), WireReply::Ok { .. }),
+            "setup failed: {sql}"
+        );
+    }
+
+    // --- Finding #5: Wire column schemas across text, direct-to-wire, prepare, and execute ---
+    // Active DB is `other_db`, NOT `sales` or `audit`!
+    let join_sql = "SELECT sales.orders.id, audit.events.msg, 1 + 1 AS two \
+                    FROM sales.orders JOIN audit.events ON sales.orders.id = audit.events.oid";
+    let (text_cols, text_rows) = wire_query_col_schemas(&mut admin, join_sql);
+    assert_eq!(
+        text_cols,
+        vec![
+            ("sales".into(), "id".into()),
+            ("audit".into(), "msg".into()),
+            ("".into(), "two".into()),
+        ],
+        "text COM_QUERY must report per-column originating database"
+    );
+    assert_eq!(
+        text_rows,
+        vec![vec![
+            Some("10".into()),
+            Some("created".into()),
+            Some("2".into())
+        ]]
+    );
+
+    // Direct-to-wire single-table fast path while active DB is `other_db`
+    let (fast_cols, fast_rows) =
+        wire_query_col_schemas(&mut admin, "SELECT id, tag FROM sales.orders WHERE id = 10");
+    assert_eq!(
+        fast_cols,
+        vec![
+            ("sales".into(), "id".into()),
+            ("sales".into(), "tag".into()),
+        ],
+        "direct-to-wire fast path must report sales, not active DB other_db"
+    );
+    assert_eq!(
+        fast_rows,
+        vec![vec![Some("10".into()), Some("ord10".into())]]
+    );
+
+    // COM_STMT_PREPARE + COM_STMT_EXECUTE column schemas for cross-DB JOIN
+    let mut prep_join = vec![COM_STMT_PREPARE];
+    prep_join.extend_from_slice(
+        b"SELECT sales.orders.id, audit.events.msg, 1 + 1 AS two \
+          FROM sales.orders JOIN audit.events ON sales.orders.id = audit.events.oid \
+          WHERE sales.orders.id = ?",
+    );
+    write_packet(&mut admin.stream, 0, &prep_join).expect("prep join");
+    admin.stream.flush().expect("flush");
+    let (_, pp) = read_packet(&mut admin.stream, 1024 * 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pp[0], 0x00);
+    let join_stmt_id = u32::from_le_bytes(pp[1..5].try_into().unwrap());
+    let num_cols = u16::from_le_bytes(pp[5..7].try_into().unwrap());
+    let num_params = u16::from_le_bytes(pp[7..9].try_into().unwrap());
+    assert_eq!((num_cols, num_params), (3, 1));
+    // Skip param def
+    let _ = read_packet(&mut admin.stream, 1024 * 1024)
+        .unwrap()
+        .unwrap();
+    let mut prep_col_schemas = Vec::new();
+    for _ in 0..num_cols {
+        let (_, cp) = read_packet(&mut admin.stream, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        prep_col_schemas.push(parse_col_def_schema_and_name(&cp));
+    }
+    assert_eq!(
+        prep_col_schemas,
+        vec![
+            ("sales".into(), "id".into()),
+            ("audit".into(), "msg".into()),
+            ("".into(), "two".into()),
+        ],
+        "COM_STMT_PREPARE must report per-column originating database"
+    );
+    let mut exec_join = vec![COM_STMT_EXECUTE];
+    exec_join.extend_from_slice(&join_stmt_id.to_le_bytes());
+    exec_join.push(0);
+    exec_join.extend_from_slice(&1u32.to_le_bytes());
+    exec_join.push(0);
+    exec_join.push(1);
+    exec_join.push(MYSQL_TYPE_LONG);
+    exec_join.push(0);
+    exec_join.extend_from_slice(&10i32.to_le_bytes());
+    write_packet(&mut admin.stream, 0, &exec_join).expect("exec join");
+    admin.stream.flush().expect("flush");
+    let (_, hdr) = read_packet(&mut admin.stream, 1024 * 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hdr[0], 3);
+    let mut bin_col_schemas = Vec::new();
+    for _ in 0..3 {
+        let (_, cp) = read_packet(&mut admin.stream, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        bin_col_schemas.push(parse_col_def_schema_and_name(&cp));
+    }
+    assert_eq!(
+        bin_col_schemas,
+        vec![
+            ("sales".into(), "id".into()),
+            ("audit".into(), "msg".into()),
+            ("".into(), "two".into()),
+        ],
+        "COM_STMT_EXECUTE binary resultset must report per-column originating database"
+    );
+    let _ = read_packet(&mut admin.stream, 1024 * 1024)
+        .unwrap()
+        .unwrap(); // row
+    let _ = read_packet(&mut admin.stream, 1024 * 1024)
+        .unwrap()
+        .unwrap(); // eof
+
+    // --- Finding #1: Prepared write targets prepare-time DB after USE & COM_INIT_DB ---
+    let mut u =
+        WireClient::connect(port, "prep_u", "PrepSecret#9", Some("sales")).expect("connect prep_u");
+
+    // Prepare unqualified UPDATE and SELECT in `sales`
+    let mut prep_upd = vec![COM_STMT_PREPARE];
+    prep_upd.extend_from_slice(b"UPDATE invoices SET paid = 1 WHERE id = ?");
+    write_packet(&mut u.stream, 0, &prep_upd).expect("prep upd");
+    u.stream.flush().expect("flush");
+    let (_, pup) = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap();
+    assert_eq!(pup[0], 0x00);
+    let upd_stmt_id = u32::from_le_bytes(pup[1..5].try_into().unwrap());
+    let _ = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap(); // param def
+
+    let mut prep_sel = vec![COM_STMT_PREPARE];
+    prep_sel.extend_from_slice(b"SELECT DATABASE(), id, paid FROM invoices WHERE id = ?");
+    write_packet(&mut u.stream, 0, &prep_sel).expect("prep sel");
+    u.stream.flush().expect("flush");
+    let (_, psp) = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap();
+    assert_eq!(psp[0], 0x00);
+    let sel_stmt_id = u32::from_le_bytes(psp[1..5].try_into().unwrap());
+    // 1 param + 3 cols
+    for _ in 0..4 {
+        let _ = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap();
+    }
+
+    // Switch active DB to `archive` via COM_INIT_DB!
+    assert!(matches!(u.init_db("archive"), WireReply::Ok { .. }));
+    let WireReply::Rows { rows, .. } = u.query("SELECT DATABASE()") else {
+        panic!("DATABASE()");
+    };
+    assert_eq!(rows, vec![vec![Some("archive".into())]]);
+
+    // Execute prepared UPDATE (id = 1) -> MUST update `sales.invoices`, NOT `archive.invoices`!
+    let mut exec_upd = vec![COM_STMT_EXECUTE];
+    exec_upd.extend_from_slice(&upd_stmt_id.to_le_bytes());
+    exec_upd.push(0);
+    exec_upd.extend_from_slice(&1u32.to_le_bytes());
+    exec_upd.push(0);
+    exec_upd.push(1);
+    exec_upd.push(MYSQL_TYPE_LONG);
+    exec_upd.push(0);
+    exec_upd.extend_from_slice(&1i32.to_le_bytes());
+    write_packet(&mut u.stream, 0, &exec_upd).expect("exec upd");
+    u.stream.flush().expect("flush");
+    let (_, ok_pkt) = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap();
+    assert_eq!(ok_pkt[0], 0x00, "prepared UPDATE failed: {ok_pkt:?}");
+
+    // Active DB must remain `archive`!
+    let WireReply::Rows { rows, .. } = u.query("SELECT DATABASE()") else {
+        panic!("DATABASE() after exec");
+    };
+    assert_eq!(rows, vec![vec![Some("archive".into())]]);
+
+    // Verify sales.invoices was updated and archive.invoices is untouched!
+    let WireReply::Rows { rows, .. } =
+        admin.query("SELECT id, paid FROM sales.invoices ORDER BY id")
+    else {
+        panic!("sales.invoices");
+    };
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1".into()), Some("1".into())],
+            vec![Some("2".into()), Some("0".into())],
+        ]
+    );
+    let WireReply::Rows { rows, .. } =
+        admin.query("SELECT id, paid FROM archive.invoices ORDER BY id")
+    else {
+        panic!("archive.invoices");
+    };
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1".into()), Some("0".into())],
+            vec![Some("2".into()), Some("0".into())],
+        ]
+    );
+
+    // Execute prepared SELECT (id = 1): DATABASE() must return live DB `archive`, while table
+    // columns resolve from `sales.invoices` with schema `"sales"`!
+    let mut exec_sel = vec![COM_STMT_EXECUTE];
+    exec_sel.extend_from_slice(&sel_stmt_id.to_le_bytes());
+    exec_sel.push(0);
+    exec_sel.extend_from_slice(&1u32.to_le_bytes());
+    exec_sel.push(0);
+    exec_sel.push(1);
+    exec_sel.push(MYSQL_TYPE_LONG);
+    exec_sel.push(0);
+    exec_sel.extend_from_slice(&1i32.to_le_bytes());
+    write_packet(&mut u.stream, 0, &exec_sel).expect("exec sel");
+    u.stream.flush().expect("flush");
+    let (_, shdr) = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap();
+    assert_eq!(shdr[0], 3);
+    let mut sel_schemas = Vec::new();
+    for _ in 0..3 {
+        let (_, cp) = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap();
+        sel_schemas.push(parse_col_def_schema_and_name(&cp));
+    }
+    assert_eq!(
+        sel_schemas,
+        vec![
+            ("".into(), "DATABASE()".into()),
+            ("sales".into(), "id".into()),
+            ("sales".into(), "paid".into()),
+        ]
+    );
+    let (_, row_pkt) = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap();
+    assert_eq!(row_pkt[0], 0x00);
+    let mut rpos = 2;
+    let dlen = read_lenenc_int(&row_pkt, &mut rpos).unwrap() as usize;
+    let db_val = String::from_utf8_lossy(&row_pkt[rpos..rpos + dlen]).into_owned();
+    rpos += dlen;
+    let id_val = i32::from_le_bytes(row_pkt[rpos..rpos + 4].try_into().unwrap());
+    rpos += 4;
+    let paid_val = i32::from_le_bytes(row_pkt[rpos..rpos + 4].try_into().unwrap());
+    assert_eq!((db_val.as_str(), id_val, paid_val), ("archive", 1, 1));
+    let _ = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap(); // eof
+
+    // Revoking UPDATE on sales.* MUST deny re-executing the prepared UPDATE on `sales.invoices`
+    // even while the session is currently in `archive` (where it still has UPDATE)!
+    assert!(matches!(
+        admin.query("REVOKE UPDATE ON sales.* FROM 'prep_u'@'127.0.0.1'"),
+        WireReply::Ok { .. }
+    ));
+    write_packet(&mut u.stream, 0, &exec_upd).expect("exec upd after revoke");
+    u.stream.flush().expect("flush");
+    let (_, err_pkt) = read_packet(&mut u.stream, 1024 * 1024).unwrap().unwrap();
+    assert_eq!(err_pkt[0], 0xFF, "revoked sales UPDATE must fail 1142");
+    assert_eq!(u16::from_le_bytes([err_pkt[1], err_pkt[2]]), 1142);
+
+    u.quit();
+    admin.quit();
+    srv.shutdown();
+}
+
+#[test]
+fn block_b4_pr9_v5_pending_drops_recovery_and_script_runner_db_adoption() {
+    // Covers Finding #2 (V5 recovery pending-drop drain must not strand surviving tables under
+    // "default" when server starts with `--database app`) and Finding #7 (`Session::with_owned_catalog`,
+    // `open_with_config`, and `rustsql --data-dir` script runner adopt catalog's default_db).
+    let dir = TempDirGuard::new("pr9_v5_pending");
+    {
+        let mut s = Session::open(dir.path()).expect("seed v5");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE orders (id INT PRIMARY KEY, item VARCHAR(32) NOT NULL)",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO orders VALUES (1, 'survives-v5'), (2, 'in-app-db')",
+        );
+        s.with_catalog_mut(|c| c.flush()).expect("flush");
+    }
+
+    // Rewrite rustsql.db to a genuine V5 catalog with BOTH surviving `orders` AND a real allocated
+    // BTreeLeaf page in `pending_drop_roots`!
+    let db_path = dir.path().join(DB_FILE_NAME);
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .expect("open db");
+        let old_total_pages = (f.metadata().expect("meta").len() / (PAGE_SIZE as u64)) as u32;
+        let mut sb_buf = [0u8; PAGE_SIZE];
+        f.read_exact(&mut sb_buf).expect("read sb");
+        let mut sb = Superblock::decode_and_verify(&sb_buf, old_total_pages).expect("decode sb");
+        let cat_pid = sb.catalog_root_page;
+        let pending_pid = sb.total_pages;
+        sb.total_pages += 1;
+
+        // Append a valid empty BTreeLeaf page at `pending_pid`.
+        let mut leaf = [0u8; PAGE_SIZE];
+        let mut lhdr = PageHeader::new(PageType::BTreeLeaf, pending_pid);
+        lhdr.aux0 = (PAGE_SIZE as u32) << 16; // cell_count=0, free_end=PAGE_SIZE
+        lhdr.aux1 = 0; // next_leaf = INVALID_PAGE_ID (0)
+        lhdr.aux2 = 0;
+        lhdr.encode(&mut leaf);
+        stamp_page_checksum(&mut leaf);
+        f.seek(SeekFrom::Start(u64::from(pending_pid) * (PAGE_SIZE as u64)))
+            .expect("seek new leaf");
+        f.write_all(&leaf).expect("write pending leaf");
+
+        // Re-encode Superblock with bumped total_pages.
+        let new_sb_page = sb.encode_page();
+        f.seek(SeekFrom::Start(0)).expect("seek sb");
+        f.write_all(&new_sb_page).expect("write sb");
+
+        // Downgrade catalog page from V6 (0 pending drops + 16-byte V6 tail) to V5 with
+        // pending_drop_roots = [pending_pid]!
+        let cat_off = u64::from(cat_pid) * (PAGE_SIZE as u64);
+        f.seek(SeekFrom::Start(cat_off)).expect("seek cat");
+        let mut cat_page = [0u8; PAGE_SIZE];
+        f.read_exact(&mut cat_page).expect("read cat");
+        let mut chdr = PageHeader::decode(&cat_page, cat_pid).expect("decode cat hdr");
+        let old_len = chdr.aux0 as usize;
+        let mut v5_payload = cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len - 16].to_vec();
+        assert_eq!(u32::from_le_bytes(v5_payload[0..4].try_into().unwrap()), 6);
+        v5_payload[0..4].copy_from_slice(&5u32.to_le_bytes());
+        // Last 4 bytes of v5_payload are pending_drop_roots count (currently 0u32).
+        let pd_off = v5_payload.len() - 4;
+        assert_eq!(
+            u32::from_le_bytes(v5_payload[pd_off..].try_into().unwrap()),
+            0
+        );
+        v5_payload[pd_off..].copy_from_slice(&1u32.to_le_bytes());
+        v5_payload.extend_from_slice(&pending_pid.to_le_bytes());
+
+        cat_page[PAGE_HEADER_SIZE..].fill(0);
+        cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + v5_payload.len()]
+            .copy_from_slice(&v5_payload);
+        chdr.aux0 = v5_payload.len() as u32;
+        chdr.aux2 = v5_payload.len() as u32;
+        chdr.encode(&mut cat_page);
+        stamp_page_checksum(&mut cat_page);
+        f.seek(SeekFrom::Start(cat_off)).expect("seek cat write");
+        f.write_all(&cat_page).expect("write v5 cat");
+        f.sync_all().expect("sync");
+    }
+
+    // Start LoopbackServer with `--database app`: open_with_stores drains `pending_pid` AND
+    // must STILL adopt surviving `orders` into `app` (NOT strand it in `default`!).
+    {
+        let cfg = ServerConfig::new(0, "admin", "AdminSecret#9", "app").with_data_dir(dir.path());
+        let mut srv = LoopbackServer::bind(cfg).expect("bind server on V5+pending");
+        let mut c = WireClient::connect(srv.port(), "admin", "AdminSecret#9", Some("app"))
+            .expect("connect to app");
+        let WireReply::Rows { rows, .. } = c.query("SELECT id, item FROM orders ORDER BY id")
+        else {
+            panic!("orders must be visible inside app");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("1".into()), Some("survives-v5".into())],
+                vec![Some("2".into()), Some("in-app-db".into())],
+            ]
+        );
+        let WireReply::Rows { rows, .. } = c.query("SHOW DATABASES") else {
+            panic!("SHOW DATABASES");
+        };
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("information_schema".into())],
+                vec![Some("app".into())],
+            ],
+            "no phantom default database must remain after V5 pending-drop recovery"
+        );
+        c.quit();
+        srv.shutdown();
+    }
+
+    // Finding #7: Session::open_with_config(SessionConfig::default(), dir) AND CLI script runner
+    // must automatically adopt catalog's `default_db` ("app") instead of failing in `"default"`!
+    {
+        let mut s = Session::open_with_config(SessionConfig::default(), dir.path())
+            .expect("open_with_config");
+        assert_eq!(
+            query_rows(&mut s, "SELECT DATABASE()"),
+            vec![vec![Value::Text("app".into())]]
+        );
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, item FROM orders ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Text("survives-v5".into())],
+                vec![Value::Int(2), Value::Text("in-app-db".into())],
+            ]
+        );
+        assert!(
+            s.with_catalog_mut(|c| c.verify_integrity())
+                .expect("verify integrity after V5 pending drain")
+                .is_some()
+        );
+    }
+
+    // Real CLI script mode (`rustsql --data-dir <dir>`)
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustsql"))
+        .args(["--data-dir", dir.path().to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rustsql cli");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"SELECT DATABASE();\nSELECT id, item FROM orders ORDER BY id;\n")
+        .unwrap();
+    let out = child.wait_with_output().expect("wait cli");
+    assert!(
+        out.status.success(),
+        "CLI script failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("app"), "expected DATABASE()=app: {stdout}");
+    assert!(
+        stdout.contains("survives-v5") && stdout.contains("in-app-db"),
+        "expected orders rows in CLI output: {stdout}"
+    );
+}
+
+#[test]
+fn block_b4_pr9_preview_alter_and_colliding_dotted_backup_names() {
+    // Covers Finding #3 (`preview_alter` cross-DB FK checks & canonical keys) and Finding #4
+    // (collision-free backup digests & integrity stats for dotted/backtick table names).
+    let src_dir = TempDirGuard::new("pr9_admin_src");
+    let bak_dir = TempDirGuard::new("pr9_admin_bak");
+    let rest_dir = TempDirGuard::new("pr9_admin_rest");
+
+    {
+        let mut s = Session::open(src_dir.path()).expect("open");
+        exec_ok(&mut s, "CREATE DATABASE sales");
+        exec_ok(&mut s, "CREATE DATABASE audit");
+
+        // Conflicting default-DB `orders` has row (999), while `sales.orders` has row (10)!
+        exec_ok(
+            &mut s,
+            "CREATE TABLE orders (id INT PRIMARY KEY, v VARCHAR(16))",
+        );
+        exec_ok(&mut s, "INSERT INTO orders VALUES (999, 'default-only')");
+
+        // Literal dotted table name `` `sales.orders` `` in default DB AND `orders` in DB `sales`
+        // AND a table starting with a literal backtick in default DB!
+        exec_ok(
+            &mut s,
+            "CREATE TABLE `sales.orders` (id INT PRIMARY KEY, tag VARCHAR(32))",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO `sales.orders` VALUES (1, 'dotted-in-default')",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ```sales``.``orders``` (id INT PRIMARY KEY, tag VARCHAR(32))",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO ```sales``.``orders``` VALUES (2, 'backtick-in-default')",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE sales.orders (id INT PRIMARY KEY, tag VARCHAR(32))",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO sales.orders VALUES (10, 'in-sales-db')",
+        );
+
+        exec_ok(
+            &mut s,
+            "CREATE TABLE audit.events (eid INT PRIMARY KEY, oid INT NOT NULL)",
+        );
+        exec_ok(&mut s, "INSERT INTO audit.events VALUES (1, 10)");
+
+        // Finding #3: preview_alter ADD FOREIGN KEY referencing `sales.orders(id)` must validate
+        // against `sales.orders` (has 10), NOT default `orders` (has 999)!
+        let preview_ok = s
+            .with_catalog_mut(|c| {
+                preview_alter(
+                    c,
+                    "ALTER TABLE audit.events ADD CONSTRAINT fk_ev_ord FOREIGN KEY (oid) REFERENCES sales.orders(id)",
+                )
+            })
+            .expect("preview valid cross-db fk");
+        assert!(
+            preview_ok.safe_to_execute,
+            "preview_alter must resolve sales.orders(10), got errors: {:?}",
+            preview_ok.precheck_errors
+        );
+
+        // Inline ADD COLUMN ... REFERENCES sales.orders(id) with DEFAULT 10 -> safe!
+        let preview_inline_ok = s
+            .with_catalog_mut(|c| {
+                preview_alter(
+                    c,
+                    "ALTER TABLE audit.events ADD COLUMN oid2 INT DEFAULT 10 REFERENCES sales.orders(id)",
+                )
+            })
+            .expect("preview inline cross-db fk");
+        assert!(
+            preview_inline_ok.safe_to_execute,
+            "inline backfill 10 must validate against sales.orders: {:?}",
+            preview_inline_ok.precheck_errors
+        );
+
+        // Attach the real FK, then check DROP COLUMN incoming-FK preview:
+        // - Dropping `orders.id` (default DB) must NOT claim `audit.events` references it!
+        // - Dropping `sales.orders.id` MUST report incoming FK from `events`!
+        exec_ok(
+            &mut s,
+            "ALTER TABLE audit.events ADD CONSTRAINT fk_ev_ord FOREIGN KEY (oid) REFERENCES sales.orders(id)",
+        );
+        let drop_default_preview = s
+            .with_catalog_mut(|c| preview_alter(c, "ALTER TABLE orders DROP COLUMN id"))
+            .expect("preview drop default orders.id");
+        assert!(
+            !drop_default_preview
+                .precheck_errors
+                .iter()
+                .any(|e| e.contains("fk_ev_ord")),
+            "default.orders must NOT report incoming FK targeting sales.orders: {:?}",
+            drop_default_preview.precheck_errors
+        );
+        let drop_sales_preview = s
+            .with_catalog_mut(|c| preview_alter(c, "ALTER TABLE sales.orders DROP COLUMN id"))
+            .expect("preview drop sales.orders.id");
+        assert!(
+            drop_sales_preview
+                .precheck_errors
+                .iter()
+                .any(|e| e.contains("fk_ev_ord")),
+            "sales.orders MUST report incoming FK fk_ev_ord: {:?}",
+            drop_sales_preview.precheck_errors
+        );
+
+        // Orphan check: default `orders` has 999, `sales.orders` does NOT -> preview ADD FK with
+        // an orphan 999 in a second child table MUST fail!
+        exec_ok(
+            &mut s,
+            "CREATE TABLE audit.bad_events (eid INT PRIMARY KEY, oid INT NOT NULL)",
+        );
+        exec_ok(&mut s, "INSERT INTO audit.bad_events VALUES (1, 999)");
+        let preview_orphan = s
+            .with_catalog_mut(|c| {
+                preview_alter(
+                    c,
+                    "ALTER TABLE audit.bad_events ADD FOREIGN KEY (oid) REFERENCES sales.orders(id)",
+                )
+            })
+            .expect("preview orphan");
+        assert!(
+            !preview_orphan.safe_to_execute,
+            "default.orders(999) must NOT mask orphan 999 against sales.orders"
+        );
+
+        // Finding #4: verify_integrity() stats.tables must keep ALL 6 tables distinct (zero collisions!)
+        let stats = s
+            .with_catalog_mut(|c| c.verify_integrity())
+            .expect("verify")
+            .expect("persistent stats");
+        assert_eq!(
+            stats.tables.len(),
+            6,
+            "all 6 tables including colliding dotted & backtick names must appear distinctly: {:?}",
+            stats.tables.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Backup -> verify -> restore must preserve ALL 6 tables with zero digest key collisions!
+    let bak_target = bak_dir.path().join("bak");
+    let rest_target = rest_dir.path().join("rest");
+    let manifest = backup_data_dir(src_dir.path(), &bak_target).expect("backup colliding names");
+    assert_eq!(
+        manifest.table_digests.len(),
+        6,
+        "manifest must contain all 6 tables without key collision: {:?}",
+        manifest.table_digests.keys().collect::<Vec<_>>()
+    );
+    let ver = verify_backup(&bak_target).expect("verify backup");
+    assert!(ver.verified);
+    assert_eq!(ver.tables_verified, 6);
+    restore_backup(&bak_target, &rest_target).expect("restore backup");
+    {
+        let mut r = Session::open(&rest_target).expect("open restored");
+        assert_eq!(
+            query_rows(&mut r, "SELECT id, tag FROM `sales.orders`"),
+            vec![vec![Value::Int(1), Value::Text("dotted-in-default".into())]]
+        );
+        assert_eq!(
+            query_rows(&mut r, "SELECT id, tag FROM ```sales``.``orders```"),
+            vec![vec![
+                Value::Int(2),
+                Value::Text("backtick-in-default".into())
+            ]]
+        );
+        assert_eq!(
+            query_rows(&mut r, "SELECT id, tag FROM sales.orders"),
+            vec![vec![Value::Int(10), Value::Text("in-sales-db".into())]]
+        );
+    }
+}
+
+#[test]
+fn block_b4_pr9_case_variant_fk_cascades_wildcards_and_security_privs() {
+    // Covers Finding #6 (case-variant parent tables in cascades & renames),
+    // Finding #8 (multi-DB unqualified wildcard `SELECT users.*` matching MySQL 8.4),
+    // Finding #9 (SEC_0001 FK parent privilege enforcement), and
+    // Finding #10 (SEC_0002 ALTER TABLE RENAME privilege enforcement).
+
+    // --- Finding #6: Case-variant parent tables across InMemory, Persistent, SharedCatalog ---
+    fn run_case_fk_test(s: &mut Session, label: &str) {
+        exec_ok(s, "CREATE TABLE parent (id INT PRIMARY KEY)");
+        exec_ok(s, "CREATE TABLE Parent (id INT PRIMARY KEY)");
+        exec_ok(
+            s,
+            "CREATE TABLE child (\
+                id INT PRIMARY KEY, \
+                pid INT NOT NULL, \
+                CONSTRAINT fk_lower FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE\
+            )",
+        );
+        exec_ok(s, "INSERT INTO parent VALUES (1)");
+        exec_ok(s, "INSERT INTO Parent VALUES (1)");
+        exec_ok(s, "INSERT INTO child VALUES (10, 1)");
+
+        // Deleting from `Parent` MUST NOT cascade into `child` (which references `parent`)!
+        exec_ok(s, "DELETE FROM Parent WHERE id = 1");
+        assert_eq!(
+            query_rows(s, "SELECT id, pid FROM child"),
+            vec![vec![Value::Int(10), Value::Int(1)]],
+            "{label}: DELETE FROM Parent must not cascade into FK referencing lowercase parent"
+        );
+
+        // Renaming `Parent` MUST NOT retarget `child`'s FK away from `parent`!
+        exec_ok(s, "ALTER TABLE Parent RENAME TO ParentMoved");
+        let ddl = match &query_rows(s, "SHOW CREATE TABLE child")[0][1] {
+            Value::Text(t) => t.clone(),
+            _ => panic!("expected text ddl"),
+        };
+        assert!(
+            ddl.contains("REFERENCES `parent`") && !ddl.contains("ParentMoved"),
+            "{label}: renaming Parent must not retarget child FK: {ddl}"
+        );
+
+        // Deleting from `parent` DOES cascade and delete `child` row (10, 1)!
+        exec_ok(s, "DELETE FROM parent WHERE id = 1");
+        assert!(
+            query_rows(s, "SELECT id FROM child").is_empty(),
+            "{label}: DELETE FROM parent must still cascade"
+        );
+    }
+
+    let mut mem = Session::new();
+    run_case_fk_test(&mut mem, "in_memory");
+
+    let pdir = TempDirGuard::new("pr9_case_fk_p");
+    {
+        let mut p = Session::open(pdir.path()).expect("open");
+        run_case_fk_test(&mut p, "persistent");
+    }
+    let sdir = TempDirGuard::new("pr9_case_fk_s");
+    {
+        let sc = SharedCatalog::open(sdir.path()).expect("open shared");
+        let mut s = Session::with_shared_catalog(SessionConfig::default(), sc);
+        run_case_fk_test(&mut s, "shared");
+    }
+
+    // --- Finding #8: Unqualified table wildcard `SELECT users.*` across two DBs (MySQL 8.4) ---
+    let mut w = Session::new();
+    exec_ok(&mut w, "CREATE DATABASE d1");
+    exec_ok(&mut w, "CREATE DATABASE d2");
+    exec_ok(
+        &mut w,
+        "CREATE TABLE d1.users (id INT PRIMARY KEY, name VARCHAR(16))",
+    );
+    exec_ok(
+        &mut w,
+        "CREATE TABLE d2.users (id INT PRIMARY KEY, role VARCHAR(16))",
+    );
+    exec_ok(&mut w, "INSERT INTO d1.users VALUES (1, 'alice')");
+    exec_ok(&mut w, "INSERT INTO d2.users VALUES (1, 'admin')");
+
+    let wc_sql = "SELECT users.* FROM d1.users JOIN d2.users ON d1.users.id = d2.users.id";
+    let QueryOutput::Rows { columns, rows } = w.execute_one(wc_sql).expect("users.* query") else {
+        panic!("expected rows");
+    };
+    let col_info: Vec<(Option<&str>, &str)> = columns
+        .iter()
+        .map(|c| (c.schema.as_deref(), c.name.as_str()))
+        .collect();
+    assert_eq!(
+        col_info,
+        vec![
+            (Some("d1"), "id"),
+            (Some("d1"), "name"),
+            (Some("d2"), "id"),
+            (Some("d2"), "role"),
+        ],
+        "SELECT users.* must expand all matching tables in FROM order (MySQL 8.4 parity)"
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Int(1),
+            Value::Text("alice".into()),
+            Value::Int(1),
+            Value::Text("admin".into()),
+        ]]
+    );
+    // Prepared column inference MUST return the exact same 4 columns + schemas!
+    let (_, prep_cols) = w.prepare_statement(wc_sql).expect("prepare users.*");
+    let prep_info: Vec<(Option<&str>, &str)> = prep_cols
+        .iter()
+        .map(|c| (c.schema.as_deref(), c.name.as_str()))
+        .collect();
+    assert_eq!(prep_info, col_info);
+
+    // --- Findings #9 (SEC_0001) & #10 (SEC_0002): FK & RENAME privilege boundaries ---
+    let sc = SharedCatalog::new();
+    let acct = AccountStore::new_in_memory("root", "rootpw").expect("acct");
+    let mut root = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("default".into()),
+            current_user: Some("root".into()),
+            ..Default::default()
+        },
+        sc.clone(),
+    )
+    .with_account_store(acct.clone());
+
+    for sql in [
+        "CREATE DATABASE own_db",
+        "CREATE DATABASE secret_db",
+        "CREATE DATABASE dest_db",
+        "CREATE TABLE secret_db.vault (id INT PRIMARY KEY)",
+        "CREATE TABLE own_db.existing (id INT PRIMARY KEY, vid INT)",
+        "CREATE TABLE own_db.movable (id INT PRIMARY KEY)",
+        "CREATE USER 'limited'@'127.0.0.1' IDENTIFIED BY 'LimSecret#9'",
+        "GRANT CREATE, ALTER, SELECT ON own_db.* TO 'limited'@'127.0.0.1'",
+        "GRANT CREATE ON dest_db.* TO 'limited'@'127.0.0.1'",
+    ] {
+        exec_ok(&mut root, sql);
+    }
+
+    let mut lim = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("own_db".into()),
+            current_user: Some("limited".into()),
+            ..Default::default()
+        },
+        sc.clone(),
+    )
+    .with_account_store(acct);
+
+    // SEC_0001: ALL 4 forms of attaching an FK to unauthorized `secret_db.vault` MUST fail 1142!
+    for fk_sql in [
+        "CREATE TABLE own_db.c1 (id INT PRIMARY KEY, vid INT, FOREIGN KEY (vid) REFERENCES secret_db.vault(id))",
+        "CREATE TABLE own_db.c2 (id INT PRIMARY KEY, vid INT REFERENCES secret_db.vault(id))",
+        "ALTER TABLE own_db.existing ADD COLUMN vid2 INT REFERENCES secret_db.vault(id)",
+        "ALTER TABLE own_db.existing ADD FOREIGN KEY (vid) REFERENCES secret_db.vault(id)",
+    ] {
+        assert_err_code(&mut lim, fk_sql, 1142, "42000");
+    }
+    // Grant SELECT on secret_db.vault -> now attaching FK succeeds!
+    exec_ok(
+        &mut root,
+        "GRANT SELECT ON secret_db.vault TO 'limited'@'127.0.0.1'",
+    );
+    exec_ok(
+        &mut lim,
+        "CREATE TABLE own_db.c_ok (id INT PRIMARY KEY, vid INT, FOREIGN KEY (vid) REFERENCES secret_db.vault(id))",
+    );
+
+    // SEC_0002: ALTER TABLE ... RENAME TO requires ALTER+DROP on source AND CREATE+INSERT on dest!
+    // Currently `limited` has ALTER (missing DROP) on own_db.* and CREATE (missing INSERT) on dest_db.*
+    assert_err_code(
+        &mut lim,
+        "ALTER TABLE own_db.movable RENAME TO dest_db.moved",
+        1142,
+        "42000",
+    );
+    // Same-DB rename also fails without DROP + INSERT!
+    assert_err_code(
+        &mut lim,
+        "ALTER TABLE own_db.movable RENAME TO own_db.moved_same",
+        1142,
+        "42000",
+    );
+    // Grant DROP on own_db.* -> still missing INSERT on dest_db.* -> MUST fail 1142!
+    exec_ok(&mut root, "GRANT DROP ON own_db.* TO 'limited'@'127.0.0.1'");
+    assert_err_code(
+        &mut lim,
+        "ALTER TABLE own_db.movable RENAME TO dest_db.moved",
+        1142,
+        "42000",
+    );
+    // Grant INSERT on dest_db.* -> now has ALTER+DROP on own_db and CREATE+INSERT on dest_db -> succeeds!
+    exec_ok(
+        &mut root,
+        "GRANT INSERT ON dest_db.* TO 'limited'@'127.0.0.1'",
+    );
+    exec_ok(
+        &mut lim,
+        "ALTER TABLE own_db.movable RENAME TO dest_db.moved",
+    );
 }
