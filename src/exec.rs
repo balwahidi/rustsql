@@ -16559,7 +16559,6 @@ fn validate_union_order_by(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reject_locking_read_on_views(
     store: &QueryStore<'_>,
     stmt: &SelectStmt<'_>,
@@ -16570,24 +16569,13 @@ fn reject_locking_read_on_views(
         return Ok(());
     };
     let check_ref = |tr: &TableRef<'_>| -> Result<(), SqlError> {
-        if let TableSource::Named { schema, name } = &tr.source {
-            if schema.is_none() && active_ctes.is_some_and(|c| c.find(name.name.as_ref()).is_some())
-            {
-                return Ok(());
-            }
-            let target_db = schema
-                .as_ref()
-                .map(|s| s.name.as_ref())
-                .or(ctx.config.database.as_deref());
-            if let Some(db) = target_db
-                && !db.eq_ignore_ascii_case("INFORMATION_SCHEMA")
-                && store.get_view_in_db(db, name.name.as_ref()).is_some()
-            {
-                return Err(SqlError::unsupported(
-                    "Locking reads on views are not supported",
-                    Some(lock_clause.span),
-                ));
-            }
+        if let TableSource::Named { schema, name } = &tr.source
+            && lookup_named_view(store, active_ctes, schema.as_ref(), name, ctx).is_some()
+        {
+            return Err(SqlError::unsupported(
+                "Locking reads on views are not supported",
+                Some(lock_clause.span),
+            ));
         }
         Ok(())
     };

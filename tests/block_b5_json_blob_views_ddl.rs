@@ -3173,6 +3173,24 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             vec![vec![Value::BigInt(1)]],
             "backend={backend}"
         );
+        // Case-variant table `CaseItems` + view `caseitems`: exact table lock succeeds, view lock fails 1235!
+        s.execute_one("CREATE TABLE CaseItems (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO CaseItems VALUES (42);").unwrap();
+        s.execute_one("CREATE VIEW caseitems AS SELECT 99 AS id;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id FROM CaseItems FOR UPDATE;"),
+            vec![vec![Value::Int(42)]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("SELECT id FROM caseitems FOR UPDATE;")
+                .unwrap_err()
+                .errno,
+            1235,
+            "backend={backend}"
+        );
         // Multi-UPDATE joining read-only view succeeds; attempting to mutate view fails 1288
         s.execute_one(
             "UPDATE m_par p JOIN v_src v ON p.id = v.id SET p.score = p.score + v.bonus;",
