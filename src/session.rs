@@ -6501,7 +6501,10 @@ fn exec_insert_concurrent(
                 let new_pk =
                     encode_raw_pk(&schema, &staged[row_idx].row).map_err(SqlError::from)?;
                 let intra_dup = new_pk.as_ref().is_some_and(|pk| {
-                    staged
+                    matches!(
+                        tx.write_buf.get_mutation(table_id, pk),
+                        Some(RowMutation::Upsert { .. })
+                    ) || staged
                         .iter()
                         .enumerate()
                         .any(|(j, other)| j != row_idx && other.raw_pk.as_ref() == Some(pk))
@@ -6706,7 +6709,10 @@ fn exec_insert_concurrent(
                         auto_generated_id = Some(new_id);
                         maybe_pk = encode_raw_pk(&schema, &proposed_row).map_err(SqlError::from)?;
                         let intra_dup = maybe_pk.as_ref().is_some_and(|pk| {
-                            remaining
+                            matches!(
+                                tx.write_buf.get_mutation(table_id, pk),
+                                Some(RowMutation::Upsert { .. })
+                            ) || remaining
                                 .iter()
                                 .any(|other| other.raw_pk.as_ref() == Some(pk))
                         });
