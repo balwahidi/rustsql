@@ -1640,10 +1640,14 @@ impl Catalog {
     pub fn get_view_in_db(&self, db: &str, name: &str) -> Option<&ViewDef> {
         match &self.inner {
             CatalogInner::InMemory {
-                views, default_db, ..
+                views,
+                databases,
+                default_db,
+                ..
             } => {
+                let canonical_db = resolve_database_in_set(databases, db)?;
                 let eff = default_db.as_deref().unwrap_or(DEFAULT_DATABASE);
-                let key = resolve_table_key_ci_in_map(views, db, name, eff)?;
+                let key = resolve_table_key_in_map(views, canonical_db, name, eff)?;
                 views.get(key)
             }
             CatalogInner::Persistent(store) => store.get_view_in_db(db, name),
@@ -1655,11 +1659,10 @@ impl Catalog {
         let eff_default = self.effective_default_db();
         match &self.inner {
             CatalogInner::InMemory { views, .. } => {
-                resolve_table_key_ci_in_map(views, canonical_db, name, eff_default)
-                    .map(str::to_owned)
+                resolve_table_key_in_map(views, canonical_db, name, eff_default).map(str::to_owned)
             }
             CatalogInner::Persistent(store) => {
-                resolve_table_key_ci_in_map(store.views(), canonical_db, name, eff_default)
+                resolve_table_key_in_map(store.views(), canonical_db, name, eff_default)
                     .map(str::to_owned)
             }
         }
@@ -1714,7 +1717,7 @@ impl Catalog {
                 ..
             } => {
                 if let Some(existing_key) =
-                    resolve_table_key_ci_in_map(views, &canonical_db, &view.name, &eff_default)
+                    resolve_table_key_in_map(views, &canonical_db, &view.name, &eff_default)
                         .map(str::to_owned)
                 {
                     views.remove(&existing_key);
@@ -1746,7 +1749,7 @@ impl Catalog {
         match &mut self.inner {
             CatalogInner::InMemory { views, .. } => {
                 if let Some(existing_key) =
-                    resolve_table_key_ci_in_map(views, &canonical_db, name, &eff_default)
+                    resolve_table_key_in_map(views, &canonical_db, name, &eff_default)
                         .map(str::to_owned)
                 {
                     views.remove(&existing_key);

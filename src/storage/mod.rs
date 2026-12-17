@@ -15,7 +15,7 @@ use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction,
     TABLE_KEY_SEP, TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
     is_empty_default_catalog_state, is_reserved_database_name, resolve_database_in_set,
-    resolve_table_key_ci_in_map, split_storage_table_key,
+    resolve_table_key_in_map, split_storage_table_key,
 };
 use crate::storage::btree::{BTree, BTreeStats};
 use crate::storage::format::{
@@ -668,9 +668,10 @@ impl PersistentStore {
     }
 
     pub fn get_view_in_db(&self, db: &str, name: &str) -> Option<&ViewDef> {
-        let key = resolve_table_key_ci_in_map(
+        let canonical_db = resolve_database_in_set(&self.databases, db)?;
+        let key = resolve_table_key_in_map(
             self.views.as_ref(),
-            db,
+            canonical_db,
             name,
             self.effective_default_db(),
         )?;
@@ -692,12 +693,13 @@ impl PersistentStore {
         db: &str,
         name: &str,
     ) -> Option<&'a ViewDef> {
-        let map = match overlay {
-            Some(ov) => ov.staged_views.as_ref(),
-            None => self.views.as_ref(),
+        let (map, dbs) = match overlay {
+            Some(ov) => (ov.staged_views.as_ref(), &ov.staged_databases),
+            None => (self.views.as_ref(), &self.databases),
         };
+        let canonical_db = resolve_database_in_set(dbs, db)?;
         let eff = self.effective_default_db_in_tx(overlay);
-        let key = resolve_table_key_ci_in_map(map, db, name, eff)?;
+        let key = resolve_table_key_in_map(map, canonical_db, name, eff)?;
         map.get(key)
     }
 
@@ -3397,18 +3399,21 @@ impl PersistentStore {
     pub fn create_or_replace_view_in_db_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
-        canonical_db: &str,
+        db: &str,
         view: ViewDef,
     ) -> Result<(), StorageError> {
+        let canonical_db = resolve_database_in_set(&overlay.staged_databases, db)
+            .unwrap_or(db)
+            .to_owned();
         let eff_default = overlay
             .staged_default_db
             .as_deref()
             .unwrap_or(DEFAULT_DATABASE)
             .to_owned();
-        let storage_key = encode_storage_table_key(canonical_db, &view.name, &eff_default);
+        let storage_key = encode_storage_table_key(&canonical_db, &view.name, &eff_default);
         let views_mut = Arc::make_mut(&mut overlay.staged_views);
         if let Some(existing_key) =
-            resolve_table_key_ci_in_map(views_mut, canonical_db, &view.name, &eff_default)
+            resolve_table_key_in_map(views_mut, &canonical_db, &view.name, &eff_default)
                 .map(str::to_owned)
         {
             views_mut.remove(&existing_key);
@@ -3438,9 +3443,12 @@ impl PersistentStore {
     pub fn drop_view_in_db_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
-        canonical_db: &str,
+        db: &str,
         view_name: &str,
     ) -> Result<(), StorageError> {
+        let canonical_db = resolve_database_in_set(&overlay.staged_databases, db)
+            .unwrap_or(db)
+            .to_owned();
         let eff_default = overlay
             .staged_default_db
             .as_deref()
@@ -3448,7 +3456,7 @@ impl PersistentStore {
             .to_owned();
         let views_mut = Arc::make_mut(&mut overlay.staged_views);
         if let Some(existing_key) =
-            resolve_table_key_ci_in_map(views_mut, canonical_db, view_name, &eff_default)
+            resolve_table_key_in_map(views_mut, &canonical_db, view_name, &eff_default)
                 .map(str::to_owned)
         {
             views_mut.remove(&existing_key);

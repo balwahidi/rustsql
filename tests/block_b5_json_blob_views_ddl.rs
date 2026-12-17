@@ -3343,3 +3343,537 @@ fn round3_review_regressions_preview_view_collision_case_fk_and_cross_db_view_du
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sec_0001_exact_case_grants_views_and_locking_isolation_shared_and_owned() {
+    // 1. SharedCatalog (both Persistent and InMemory): exact Devin Review SEC_0001 scenario
+    //    plus concurrent writer session verifying no row lock is ever acquired on CaseItems.
+    for is_persistent in [false, true] {
+        let dir = is_persistent.then(|| temp_dir("sec0001_shared_pers"));
+        let shared = match &dir {
+            Some(d) => SharedCatalog::open(d).unwrap(),
+            None => SharedCatalog::new(),
+        };
+        let accounts = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        let make_session = |user: &str, host: &str| {
+            Session::with_shared_catalog(
+                SessionConfig {
+                    database: Some("app".to_owned()),
+                    current_user: Some(user.to_owned()),
+                    current_host: host.to_owned(),
+                    lock_wait_timeout_ms: 1000,
+                    ..SessionConfig::default()
+                },
+                shared.clone(),
+            )
+            .with_account_store(accounts.clone())
+        };
+
+        let mut root = make_session("root", "127.0.0.1");
+        root.execute_one("CREATE TABLE CaseItems (id INT PRIMARY KEY, val INT);")
+            .unwrap();
+        root.execute_one("INSERT INTO CaseItems VALUES (1, 10);")
+            .unwrap();
+        root.execute_one("CREATE VIEW caseitems AS SELECT 99 AS id;")
+            .unwrap();
+        root.execute_one("CREATE TABLE Secret (id INT PRIMARY KEY, s VARCHAR(16));")
+            .unwrap();
+        root.execute_one("INSERT INTO Secret VALUES (1, 'top');")
+            .unwrap();
+        root.execute_one("CREATE TABLE secret (id INT PRIMARY KEY, s VARCHAR(16));")
+            .unwrap();
+        root.execute_one("INSERT INTO secret VALUES (2, 'pub');")
+            .unwrap();
+        root.execute_one("CREATE VIEW SecretView AS SELECT 7 AS v;")
+            .unwrap();
+
+        root.execute_one("CREATE USER 'reader'@'%' IDENTIFIED BY 'rpw';")
+            .unwrap();
+        root.execute_one("GRANT SELECT ON app.caseitems TO 'reader'@'%';")
+            .unwrap();
+        root.execute_one("GRANT SELECT ON app.secret TO 'reader'@'%';")
+            .unwrap();
+        root.execute_one("GRANT SELECT, DROP ON app.secretview TO 'reader'@'%';")
+            .unwrap();
+
+        let mut reader = make_session("reader", "%");
+        let mut writer = make_session("root", "127.0.0.1");
+
+        // Reader CAN read view `caseitems`, gets 1235 on FOR SHARE against view `caseitems`,
+        // and 1142 on FOR UPDATE (lacks UPDATE/DELETE privilege). Root gets 1235 on view FOR UPDATE.
+        assert_eq!(
+            select_rows(&mut reader, "SELECT id FROM caseitems;"),
+            vec![vec![Value::BigInt(99)]]
+        );
+        assert_eq!(
+            reader
+                .execute_one("SELECT id FROM caseitems FOR SHARE;")
+                .unwrap_err()
+                .errno,
+            1235
+        );
+        assert_eq!(
+            reader
+                .execute_one("SELECT id FROM caseitems FOR UPDATE;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert_eq!(
+            root.execute_one("SELECT id FROM caseitems FOR UPDATE;")
+                .unwrap_err()
+                .errno,
+            1235
+        );
+
+        // Reader CANNOT read or lock base table `CaseItems` (1142) even inside an explicit tx!
+        reader.execute_one("BEGIN;").unwrap();
+        assert_eq!(
+            reader
+                .execute_one("SELECT id, val FROM CaseItems;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert_eq!(
+            reader
+                .execute_one("SELECT id, val FROM CaseItems FOR SHARE;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert_eq!(
+            reader
+                .execute_one("SELECT id, val FROM CaseItems FOR UPDATE;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+
+        // Separate writer session updates CaseItems immediately without blocking on any lock!
+        writer
+            .execute_one("UPDATE CaseItems SET val = 20 WHERE id = 1;")
+            .unwrap();
+        assert_eq!(
+            select_rows(&mut writer, "SELECT id, val FROM CaseItems;"),
+            vec![vec![Value::Int(1), Value::Int(20)]]
+        );
+        reader.execute_one("ROLLBACK;").unwrap();
+
+        // SHOW TABLES and INFORMATION_SCHEMA.TABLES MUST NOT leak `CaseItems`, `Secret`, or `SecretView`!
+        let shown: Vec<String> = select_rows(&mut reader, "SHOW TABLES;")
+            .into_iter()
+            .map(|r| match &r[0] {
+                Value::Text(s) => s.clone(),
+                other => panic!("unexpected SHOW TABLES cell {other:?}"),
+            })
+            .collect();
+        assert_eq!(shown, vec!["caseitems".to_owned(), "secret".to_owned()]);
+        let info_tables: Vec<String> = select_rows(
+            &mut reader,
+            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'app' ORDER BY TABLE_NAME;",
+        )
+        .into_iter()
+        .map(|r| match &r[0] {
+            Value::Text(s) => s.clone(),
+            other => panic!("unexpected INFORMATION_SCHEMA.TABLES cell {other:?}"),
+        })
+        .collect();
+        assert_eq!(
+            info_tables,
+            vec!["caseitems".to_owned(), "secret".to_owned()]
+        );
+
+        // Two case-variant base tables `Secret` and `secret`: grant on `secret` does not unlock `Secret`.
+        assert_eq!(
+            select_rows(&mut reader, "SELECT id, s FROM secret;"),
+            vec![vec![Value::Int(2), Value::Text("pub".into())]]
+        );
+        assert_eq!(
+            select_rows(&mut reader, "SELECT id, s FROM secret FOR SHARE;"),
+            vec![vec![Value::Int(2), Value::Text("pub".into())]]
+        );
+        assert_eq!(
+            reader
+                .execute_one("SELECT id, s FROM Secret;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert_eq!(
+            reader
+                .execute_one("SELECT id, s FROM Secret FOR SHARE;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+
+        // View exact-case isolation: grant on `secretview` cannot read/inspect/drop `SecretView`!
+        assert_eq!(
+            reader
+                .execute_one("SELECT v FROM secretview;")
+                .unwrap_err()
+                .errno,
+            1146
+        );
+        assert_eq!(
+            reader
+                .execute_one("SHOW CREATE VIEW secretview;")
+                .unwrap_err()
+                .errno,
+            1146
+        );
+        assert_eq!(
+            reader
+                .execute_one("DROP VIEW secretview;")
+                .unwrap_err()
+                .errno,
+            1051
+        );
+        assert_eq!(
+            reader
+                .execute_one("SELECT v FROM SecretView;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert_eq!(
+            reader
+                .execute_one("SHOW CREATE VIEW SecretView;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert_eq!(
+            reader
+                .execute_one("DROP VIEW SecretView;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        // `SecretView` is untouched and still readable by root.
+        assert_eq!(
+            select_rows(&mut root, "SELECT v FROM SecretView;"),
+            vec![vec![Value::BigInt(7)]]
+        );
+
+        if let Some(d) = dir {
+            shared.lock().verify_integrity().unwrap();
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    // 2. Owned backend (Persistent & InMemory): verify identical exact-case isolation!
+    for is_persistent in [false, true] {
+        let dir = is_persistent.then(|| temp_dir("sec0001_owned_pers"));
+        let accounts = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        let mut s = match &dir {
+            Some(d) => Session::open_with_config(
+                SessionConfig {
+                    database: Some("app".to_owned()),
+                    current_user: Some("root".to_owned()),
+                    current_host: "127.0.0.1".to_owned(),
+                    ..SessionConfig::default()
+                },
+                d,
+            )
+            .unwrap(),
+            None => Session::with_config(SessionConfig {
+                database: Some("app".to_owned()),
+                current_user: Some("root".to_owned()),
+                current_host: "127.0.0.1".to_owned(),
+                ..SessionConfig::default()
+            }),
+        }
+        .with_account_store(accounts.clone());
+
+        s.execute_one("CREATE TABLE CaseItems (id INT PRIMARY KEY, val INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO CaseItems VALUES (1, 10);")
+            .unwrap();
+        s.execute_one("CREATE VIEW caseitems AS SELECT 99 AS id;")
+            .unwrap();
+        s.execute_one("CREATE VIEW SecretView AS SELECT 7 AS v;")
+            .unwrap();
+        s.execute_one("CREATE USER 'reader'@'%' IDENTIFIED BY 'rpw';")
+            .unwrap();
+        s.execute_one("GRANT SELECT ON app.caseitems TO 'reader'@'%';")
+            .unwrap();
+        s.execute_one("GRANT SELECT, DROP ON app.secretview TO 'reader'@'%';")
+            .unwrap();
+
+        s.config_mut().current_user = Some("reader".to_owned());
+        s.config_mut().current_host = "%".to_owned();
+        assert_eq!(
+            select_rows(&mut s, "SELECT id FROM caseitems;"),
+            vec![vec![Value::BigInt(99)]]
+        );
+        assert_eq!(
+            s.execute_one("SELECT id FROM caseitems FOR SHARE;")
+                .unwrap_err()
+                .errno,
+            1235
+        );
+        assert_eq!(
+            s.execute_one("SELECT id FROM CaseItems FOR SHARE;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert_eq!(
+            s.execute_one("SELECT id FROM CaseItems FOR UPDATE;")
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert_eq!(
+            s.execute_one("SELECT v FROM secretview;")
+                .unwrap_err()
+                .errno,
+            1146
+        );
+        assert_eq!(
+            s.execute_one("SHOW CREATE VIEW secretview;")
+                .unwrap_err()
+                .errno,
+            1146
+        );
+        assert_eq!(
+            s.execute_one("DROP VIEW secretview;").unwrap_err().errno,
+            1051
+        );
+
+        s.config_mut().current_user = Some("root".to_owned());
+        s.config_mut().current_host = "127.0.0.1".to_owned();
+        assert_eq!(
+            select_rows(&mut s, "SELECT v FROM SecretView;"),
+            vec![vec![Value::BigInt(7)]]
+        );
+        if let Some(d) = dir {
+            s.flush().unwrap();
+            drop(s);
+            Catalog::open(&d).unwrap().verify_integrity().unwrap();
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
+
+#[test]
+fn case_variant_fk_references_privilege_bypass_is_blocked() {
+    // Verify across InMemory Owned, Persistent Owned, Shared InMemory, and Shared Persistent!
+    enum BackendKind {
+        OwnedMem,
+        OwnedPers,
+        SharedMem,
+        SharedPers,
+    }
+    for (idx, kind) in [
+        BackendKind::OwnedMem,
+        BackendKind::OwnedPers,
+        BackendKind::SharedMem,
+        BackendKind::SharedPers,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = matches!(kind, BackendKind::OwnedPers | BackendKind::SharedPers)
+            .then(|| temp_dir(&format!("fk_case_priv_{idx}")));
+        let accounts = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        let root_cfg = SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("root".to_owned()),
+            current_host: "127.0.0.1".to_owned(),
+            ..SessionConfig::default()
+        };
+        let mut s = match kind {
+            BackendKind::OwnedMem => Session::with_config(root_cfg),
+            BackendKind::OwnedPers => {
+                Session::open_with_config(root_cfg, dir.as_ref().unwrap()).unwrap()
+            }
+            BackendKind::SharedMem => Session::with_shared_catalog(root_cfg, SharedCatalog::new()),
+            BackendKind::SharedPers => Session::with_shared_catalog(
+                root_cfg,
+                SharedCatalog::open(dir.as_ref().unwrap()).unwrap(),
+            ),
+        }
+        .with_account_store(accounts.clone());
+
+        s.execute_one("CREATE TABLE SecretParent (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO SecretParent VALUES (1);")
+            .unwrap();
+        s.execute_one("CREATE USER 'attacker'@'%' IDENTIFIED BY 'apw';")
+            .unwrap();
+        s.execute_one("GRANT CREATE, ALTER ON app.* TO 'attacker'@'%';")
+            .unwrap();
+        // Attacker only has SELECT on lowercase `secretparent`, NOT `SecretParent`!
+        s.execute_one("GRANT SELECT ON app.secretparent TO 'attacker'@'%';")
+            .unwrap();
+
+        s.config_mut().current_user = Some("attacker".to_owned());
+        s.config_mut().current_host = "%".to_owned();
+        // 1. CREATE TABLE with table-level FOREIGN KEY referencing case-variant `secretparent` -> 1142!
+        assert_eq!(
+            s.execute_one(
+                "CREATE TABLE app.probe (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.secretparent(id));"
+            )
+            .unwrap_err()
+            .errno,
+            1142
+        );
+        // 2. CREATE TABLE with inline REFERENCES referencing case-variant `secretparent` -> 1142!
+        assert_eq!(
+            s.execute_one(
+                "CREATE TABLE app.probe_inline (id INT PRIMARY KEY, pid INT REFERENCES app.secretparent(id));"
+            )
+            .unwrap_err()
+            .errno,
+            1142
+        );
+
+        // 3. Create base table `app.probe`, then verify all ALTER TABLE FK forms are rejected with 1142!
+        s.execute_one("CREATE TABLE app.probe (id INT PRIMARY KEY, pid INT);")
+            .unwrap();
+        assert_eq!(
+            s.execute_one(
+                "ALTER TABLE app.probe ADD FOREIGN KEY (pid) REFERENCES app.secretparent(id);"
+            )
+            .unwrap_err()
+            .errno,
+            1142
+        );
+        assert_eq!(
+            s.execute_one(
+                "ALTER TABLE app.probe ADD COLUMN pid2 INT REFERENCES app.secretparent(id);"
+            )
+            .unwrap_err()
+            .errno,
+            1142
+        );
+        assert_eq!(
+            s.execute_one(
+                "ALTER TABLE app.probe MODIFY COLUMN pid INT REFERENCES app.secretparent(id);"
+            )
+            .unwrap_err()
+            .errno,
+            1142
+        );
+        assert_eq!(
+            s.execute_one(
+                "ALTER TABLE app.probe CHANGE COLUMN pid pid_new INT REFERENCES app.secretparent(id);"
+            )
+            .unwrap_err()
+            .errno,
+            1142
+        );
+
+        // 4. Granting SELECT on the exact parent `app.SecretParent` allows attaching the FK cleanly.
+        s.config_mut().current_user = Some("root".to_owned());
+        s.config_mut().current_host = "127.0.0.1".to_owned();
+        s.execute_one("GRANT SELECT ON app.SecretParent TO 'attacker'@'%';")
+            .unwrap();
+        s.config_mut().current_user = Some("attacker".to_owned());
+        s.config_mut().current_host = "%".to_owned();
+        s.execute_one(
+            "ALTER TABLE app.probe ADD FOREIGN KEY (pid) REFERENCES app.SecretParent(id);",
+        )
+        .unwrap();
+
+        if let Some(d) = dir {
+            s.flush().unwrap();
+            drop(s);
+            Catalog::open(&d).unwrap().verify_integrity().unwrap();
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
+
+#[test]
+fn symmetric_case_variant_table_view_creation_dependencies_and_dump_roundtrip() {
+    run_on_all_backends("sym_case_views", |s, backend| {
+        // Symmetric creation order: create view `caseitems` FIRST, then base table `CaseItems`!
+        s.execute_one("CREATE VIEW caseitems AS SELECT 1 AS id;")
+            .unwrap();
+        s.execute_one("CREATE TABLE CaseItems (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO CaseItems VALUES (42);").unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id FROM caseitems;"),
+            vec![vec![Value::BigInt(1)]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id FROM CaseItems;"),
+            vec![vec![Value::Int(42)]],
+            "backend={backend}"
+        );
+
+        // Case-variant view dependency: `Foo` referencing `foo` MUST NOT false-cycle (1356)!
+        s.execute_one("CREATE VIEW foo AS SELECT 1 AS x;").unwrap();
+        s.execute_one("CREATE VIEW Foo AS SELECT x FROM foo;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT x FROM foo;"),
+            vec![vec![Value::BigInt(1)]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT x FROM Foo;"),
+            vec![vec![Value::BigInt(1)]],
+            "backend={backend}"
+        );
+
+        // DROP VIEW Foo, foo drops BOTH distinct case-variant views!
+        s.execute_one("DROP VIEW Foo, foo;").unwrap();
+        assert_eq!(
+            s.execute_one("SELECT x FROM Foo;").unwrap_err().errno,
+            1146,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("SELECT x FROM foo;").unwrap_err().errno,
+            1146,
+            "backend={backend}"
+        );
+    });
+
+    // Logical dump/import round-trip with case-variant dependent views (`Foo` depends on `foo`)
+    // plus symmetric `caseitems` view + `CaseItems` table!
+    let dir = temp_dir("case_view_dump_rt");
+    {
+        let mut s = Session::open(&dir).unwrap();
+        s.execute_one("CREATE VIEW caseitems AS SELECT 1 AS id;")
+            .unwrap();
+        s.execute_one("CREATE TABLE CaseItems (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO CaseItems VALUES (42);").unwrap();
+        s.execute_one("CREATE VIEW foo AS SELECT 7 AS x;").unwrap();
+        s.execute_one("CREATE VIEW Foo AS SELECT x FROM foo;")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    {
+        let mut cat = Catalog::open(&dir).unwrap();
+        cat.verify_integrity().unwrap();
+        let dump = export_logical_sql(&mut cat).unwrap();
+        let mut fresh = Session::new();
+        import_logical_sql(&mut fresh, &dump).unwrap();
+        assert_eq!(
+            select_rows(&mut fresh, "SELECT id FROM caseitems;"),
+            vec![vec![Value::BigInt(1)]]
+        );
+        assert_eq!(
+            select_rows(&mut fresh, "SELECT id FROM CaseItems;"),
+            vec![vec![Value::Int(42)]]
+        );
+        assert_eq!(
+            select_rows(&mut fresh, "SELECT x FROM foo;"),
+            vec![vec![Value::BigInt(7)]]
+        );
+        assert_eq!(
+            select_rows(&mut fresh, "SELECT x FROM Foo;"),
+            vec![vec![Value::BigInt(7)]]
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

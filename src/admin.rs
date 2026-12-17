@@ -1360,7 +1360,10 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             && k_db.eq_ignore_ascii_case(new_db)
                             && k_tbl.eq_ignore_ascii_case(new_name)
                     });
-                let collides_view = catalog.has_view_in_db(new_db, new_name);
+                let collides_view = catalog.views_entries_cloned().iter().any(|(k, _)| {
+                    let (vdb, vname) = split_storage_table_key(k, &eff_default);
+                    vdb.eq_ignore_ascii_case(new_db) && vname.eq_ignore_ascii_case(new_name)
+                });
                 if collides_table || collides_view {
                     precheck_errors.push(format!("Table '{new_name}' already exists"));
                 }
@@ -1645,6 +1648,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 existing_rows,
                 0,
                 eval_ctx,
+                None,
             ) {
                 Ok((new_schema, new_rows, _, _)) => {
                     if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
@@ -1696,6 +1700,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 existing_rows,
                 0,
                 eval_ctx,
+                None,
             ) {
                 Ok((new_schema, new_rows, _, _)) => {
                     if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
@@ -2936,13 +2941,13 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
         let view_key_set: HashSet<(String, String)> = remaining
             .iter()
-            .map(|(vdb, v)| (vdb.to_ascii_lowercase(), v.name.to_ascii_lowercase()))
+            .map(|(vdb, v)| (vdb.to_ascii_lowercase(), v.name.clone()))
             .collect();
 
         let mut deps_by_view: HashMap<(String, String), HashSet<(String, String)>> =
             HashMap::with_capacity(remaining.len());
         for (vdb, v) in &remaining {
-            let self_key = (vdb.to_ascii_lowercase(), v.name.to_ascii_lowercase());
+            let self_key = (vdb.to_ascii_lowercase(), v.name.clone());
             let parse_cfg = SessionConfig {
                 max_sql_bytes: v
                     .definition_sql
@@ -2959,7 +2964,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                 for (schema_opt, tbl_name) in refs {
                     let dep_key = (
                         schema_opt.unwrap_or(vdb).to_ascii_lowercase(),
-                        tbl_name.to_ascii_lowercase(),
+                        tbl_name.to_owned(),
                     );
                     if dep_key != self_key && view_key_set.contains(&dep_key) {
                         deps.insert(dep_key);
@@ -2976,7 +2981,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             let before = remaining.len();
             let mut next_remaining = Vec::new();
             for (vdb, v) in remaining {
-                let key = (vdb.to_ascii_lowercase(), v.name.to_ascii_lowercase());
+                let key = (vdb.to_ascii_lowercase(), v.name.clone());
                 let deps_satisfied = deps_by_view
                     .get(&key)
                     .is_none_or(|deps| deps.iter().all(|d| emitted.contains(d)));
@@ -2990,7 +2995,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             if next_remaining.len() == before {
                 // Break any cycle deterministically.
                 if let Some((fdb, first)) = next_remaining.first().copied() {
-                    emitted.insert((fdb.to_ascii_lowercase(), first.name.to_ascii_lowercase()));
+                    emitted.insert((fdb.to_ascii_lowercase(), first.name.clone()));
                     ordered_views.push((fdb, first));
                     next_remaining.remove(0);
                 }

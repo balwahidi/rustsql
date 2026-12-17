@@ -24,8 +24,8 @@ use crate::catalog::{
     Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
     OnDeleteAction, SharedCatalog, Table, TableSchema, ViewDef, encode_storage_table_key,
     is_reserved_database_name, resolve_database_in_set, resolve_table_key_ci_in_map,
-    split_storage_table_key, validate_database_name, validate_drop_database_fk_safety,
-    validate_table_name,
+    resolve_table_key_in_map, split_storage_table_key, validate_database_name,
+    validate_drop_database_fk_safety, validate_table_name,
 };
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
@@ -2485,8 +2485,7 @@ impl Session {
                     .staged_default_db
                     .as_deref()
                     .unwrap_or(DEFAULT_DATABASE);
-                let key =
-                    resolve_table_key_ci_in_map(&overlay.staged_views, cdb, name, eff_default)?;
+                let key = resolve_table_key_in_map(&overlay.staged_views, cdb, name, eff_default)?;
                 overlay
                     .staged_views
                     .get(key)
@@ -5269,6 +5268,12 @@ impl Session {
             self.commit_active_tx()?;
         }
 
+        let user_filter = UserTableFilter {
+            account_store: self.account_store.as_ref(),
+            user: self.config.current_user.as_deref(),
+            host: self.config.current_host.as_str(),
+        };
+
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 let target = resolve_qualified_table_in_set(
@@ -5301,6 +5306,7 @@ impl Session {
                     &all_fks,
                     |req_db| cat.resolve_database(req_db),
                     |parent_db, name| find_schema_case_insensitive_catalog(cat, parent_db, name),
+                    Some(user_filter),
                 )?;
                 cat.create_table_in_db_with_auto_inc(&target.db, schema, initial_auto_inc)?;
                 Ok(QueryOutput::Exec {
@@ -5332,7 +5338,7 @@ impl Session {
                             true,
                         )?;
                         if overlay.staged_entries.contains_key(&target.storage_key)
-                            || resolve_table_key_ci_in_map(
+                            || resolve_table_key_in_map(
                                 &overlay.staged_views,
                                 &target.db,
                                 &base_schema.name,
@@ -5368,6 +5374,7 @@ impl Session {
                                 .and_then(|k| overlay.staged_entries.get(k))
                                 .map(|e| e.schema.clone())
                             },
+                            Some(user_filter),
                         )?;
                         let tid = store
                             .create_table_keyed_with_auto_inc_in_tx(
@@ -5411,6 +5418,7 @@ impl Session {
                             |parent_db, name| {
                                 find_schema_case_insensitive_catalog(&cat, parent_db, name)
                             },
+                            Some(user_filter),
                         )?;
                         let tid = cat.create_table_in_db_with_auto_inc(
                             &target.db,
@@ -5882,11 +5890,7 @@ impl Session {
                     Some(stmt.name.span()),
                 ));
             }
-            let active_views = vec![format!(
-                "{}\0{}",
-                target.db.to_ascii_lowercase(),
-                view_name.to_ascii_lowercase()
-            )];
+            let active_views = vec![format!("{}\0{view_name}", target.db.to_ascii_lowercase())];
             let ctx = EvalCtx {
                 config: &self.config,
                 autocommit: self.autocommit,
@@ -6043,10 +6047,7 @@ impl Session {
                     return Err(SqlError::wrong_object_type(name, "VIEW", Some(v.span())));
                 }
                 if let Some(existing) = cat.get_view_in_db(canonical_db, name) {
-                    if seen.insert((
-                        canonical_db.to_ascii_lowercase(),
-                        existing.name.to_ascii_lowercase(),
-                    )) {
+                    if seen.insert((canonical_db.to_ascii_lowercase(), existing.name.clone())) {
                         to_drop.push((canonical_db.to_owned(), existing.name.clone()));
                     }
                 } else if !if_exists {
@@ -6171,8 +6172,7 @@ impl Session {
                 let Some(pos) = working_tables.iter().position(|t| t == &old_key) else {
                     if working_views.iter().any(|v| {
                         let (vdb, vname) = split_storage_table_key(v, &eff_default);
-                        vdb.eq_ignore_ascii_case(&old_t.db)
-                            && vname.eq_ignore_ascii_case(old_qt.table_name())
+                        vdb.eq_ignore_ascii_case(&old_t.db) && vname == old_qt.table_name()
                     }) {
                         return Err(SqlError::wrong_object_type(
                             old_qt.table_name(),
@@ -6362,12 +6362,23 @@ impl Session {
             .unwrap_or("root")
             .to_owned();
         let host = self.config.current_host.clone();
+        let user_filter = UserTableFilter {
+            account_store: self.account_store.as_ref(),
+            user: self.config.current_user.as_deref(),
+            host: self.config.current_host.as_str(),
+        };
         let affected = match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 check_target_not_view(cat, &stmt.table, session_db.as_deref())?;
                 if let Some(store) = cat.persistent_store_mut() {
                     let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
-                    let affected = exec_alter_table_persistent(store, &mut overlay, stmt, ctx)?;
+                    let affected = exec_alter_table_persistent(
+                        store,
+                        &mut overlay,
+                        stmt,
+                        ctx,
+                        Some(user_filter),
+                    )?;
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
@@ -6383,6 +6394,7 @@ impl Session {
                         eff_default,
                         stmt,
                         ctx,
+                        Some(user_filter),
                     )?
                 }
             }
@@ -6395,7 +6407,13 @@ impl Session {
                     check_target_not_view(&cat, &stmt.table, session_db.as_deref())?;
                     if let Some(store) = cat.persistent_store_mut() {
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
-                        let affected = exec_alter_table_persistent(store, &mut overlay, stmt, ctx)?;
+                        let affected = exec_alter_table_persistent(
+                            store,
+                            &mut overlay,
+                            stmt,
+                            ctx,
+                            Some(user_filter),
+                        )?;
                         let eff_default = overlay
                             .staged_default_db
                             .as_deref()
@@ -6430,6 +6448,7 @@ impl Session {
                             eff_default,
                             stmt,
                             ctx,
+                            Some(user_filter),
                         )?;
                         let target_qt = match &stmt.action {
                             AlterTableAction::RenameTable(new_qt) => new_qt,
@@ -7933,7 +7952,7 @@ impl Session {
 // ============================================================================
 
 #[derive(Clone, Copy)]
-struct UserTableFilter<'a> {
+pub(crate) struct UserTableFilter<'a> {
     account_store: Option<&'a AccountStore>,
     user: Option<&'a str>,
     host: &'a str,
@@ -9366,6 +9385,7 @@ fn find_schema_case_insensitive_catalog(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_fk_against_schemas(
     child_db: &str,
     table_name: &str,
@@ -9374,6 +9394,7 @@ fn validate_fk_against_schemas(
     fk_ast: &ForeignKeyAst<'_>,
     resolve_db: &mut impl FnMut(&str) -> Option<String>,
     lookup_schema: &mut impl FnMut(&str, &str) -> Option<TableSchema>,
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<ForeignKeyDef, SqlError> {
     if fk_ast.columns.is_empty() || fk_ast.columns.len() != fk_ast.ref_columns.len() {
         return Err(SqlError::new(
@@ -9456,6 +9477,20 @@ fn validate_fk_against_schemas(
             SqlError::foreign_key_parent_missing(ref_name, Some(fk_ast.ref_table.span()))
         })?)
     };
+    if let Some(ref ps) = parent_schema_opt
+        && !(canonical_parent_db.eq_ignore_ascii_case(child_db) && ps.name == table_name)
+        && let Some(uf) = user_filter
+        && let (Some(acct), Some(user)) = (uf.account_store, uf.user)
+    {
+        acct.check_privilege(
+            user,
+            uf.host,
+            Some(&canonical_parent_db),
+            Some(&ps.name),
+            Privilege::SELECT,
+            "REFERENCES",
+        )?;
+    }
     let parent_table_name = match &parent_schema_opt {
         Some(ps) => ps.name.clone(),
         None => table_name.to_owned(),
@@ -9790,6 +9825,7 @@ fn finalize_create_table_fks(
     all_fks: &[ForeignKeyAst<'_>],
     mut resolve_db: impl FnMut(&str) -> Option<String>,
     mut lookup_schema: impl FnMut(&str, &str) -> Option<TableSchema>,
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<TableSchema, SqlError> {
     for fk_ast in all_fks {
         let fk = validate_fk_against_schemas(
@@ -9800,6 +9836,7 @@ fn finalize_create_table_fks(
             fk_ast,
             &mut resolve_db,
             &mut lookup_schema,
+            user_filter,
         )?;
         schema.foreign_keys.push(fk);
     }
@@ -10282,6 +10319,7 @@ pub(crate) fn plan_modify_or_change_column(
     existing_rows: Vec<Vec<Value>>,
     existing_next_auto_inc: u64,
     ctx: EvalCtx<'_>,
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<ModifyPlanResult, SqlError> {
     let old_name = old_name_ident.name.as_ref();
     let (col_idx, old_col) = schema.find_column(old_name).ok_or_else(|| {
@@ -10541,6 +10579,7 @@ pub(crate) fn plan_modify_or_change_column(
                     None
                 }
             },
+            user_filter,
         )?;
         new_schema.foreign_keys.push(fk);
     }
@@ -10913,6 +10952,7 @@ fn exec_alter_table_persistent(
     overlay: &mut TxOverlay,
     stmt: &AlterTableStmt<'_>,
     ctx: EvalCtx<'_>,
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<u64, SqlError> {
     let eff_default = overlay
         .staged_default_db
@@ -11063,6 +11103,7 @@ fn exec_alter_table_persistent(
                         .and_then(|k| overlay.staged_entries.get(k))
                         .map(|e| e.schema.clone())
                     },
+                    user_filter,
                 )?;
                 if row_count > 0 && !matches!(backfill, Value::Null) {
                     let parent_db = fk.ref_db.as_deref().unwrap_or(&target_db);
@@ -11263,6 +11304,7 @@ fn exec_alter_table_persistent(
                     .and_then(|k| overlay.staged_entries.get(k))
                     .map(|e| e.schema.clone())
                 },
+                user_filter,
             )?;
             let existing = store
                 .scan_rows_in_tx(Some(&*overlay), &storage_key)
@@ -11328,6 +11370,7 @@ fn exec_alter_table_persistent(
                 existing_rows,
                 existing_next_auto_inc,
                 ctx,
+                user_filter,
             )?;
             validate_alter_modify_fk_integrity(
                 &schema,
@@ -11380,6 +11423,7 @@ fn exec_alter_table_persistent(
                 existing_rows,
                 existing_next_auto_inc,
                 ctx,
+                user_filter,
             )?;
             validate_alter_modify_fk_integrity(
                 &schema,
@@ -11541,6 +11585,7 @@ fn exec_alter_table_persistent(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_alter_table_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
@@ -11548,6 +11593,7 @@ fn exec_alter_table_in_memory(
     eff_default: &str,
     stmt: &AlterTableStmt<'_>,
     ctx: EvalCtx<'_>,
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<u64, SqlError> {
     let user = ctx.config.current_user.as_deref().unwrap_or("root");
     let host = ctx.config.current_host.as_str();
@@ -11682,6 +11728,7 @@ fn exec_alter_table_in_memory(
                             .and_then(|k| tables.get(k))
                             .map(|t| t.schema.clone())
                     },
+                    user_filter,
                 )?;
                 let parent_db = fk.ref_db.as_deref().unwrap_or(&target_db);
                 if row_count > 0
@@ -11906,6 +11953,7 @@ fn exec_alter_table_in_memory(
                         .and_then(|k| tables.get(k))
                         .map(|t| t.schema.clone())
                 },
+                user_filter,
             )?;
             let existing: Vec<Vec<Value>> = tables
                 .get(&storage_key)
@@ -11981,6 +12029,7 @@ fn exec_alter_table_in_memory(
                 existing_rows,
                 existing_next_auto_inc,
                 ctx,
+                user_filter,
             )?;
             validate_alter_modify_fk_integrity(
                 &schema,
@@ -12028,6 +12077,7 @@ fn exec_alter_table_in_memory(
                 existing_rows,
                 existing_next_auto_inc,
                 ctx,
+                user_filter,
             )?;
             validate_alter_modify_fk_integrity(
                 &schema,
@@ -14433,7 +14483,7 @@ fn exec_insert_in_memory(
     let (schema, layout_mode, next_ai) = {
         let Some(table) = tables.get(&storage_key) else {
             if views.is_some_and(|vs| {
-                resolve_table_key_ci_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
+                resolve_table_key_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
                     .is_some()
             }) {
                 return Err(SqlError::non_updatable_view(
@@ -15286,7 +15336,7 @@ fn exec_insert_persistent(
     {
         Some(v) => v,
         None => {
-            if resolve_table_key_ci_in_map(
+            if resolve_table_key_in_map(
                 &overlay.staged_views,
                 &target_db,
                 stmt.table.table_name(),
@@ -16950,7 +17000,7 @@ fn exec_update_in_memory(
     let (schema, layout_mode) = {
         let Some(table) = tables.get(&storage_key) else {
             if views.is_some_and(|vs| {
-                resolve_table_key_ci_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
+                resolve_table_key_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
                     .is_some()
             }) {
                 return Err(SqlError::non_updatable_view(
@@ -17137,7 +17187,7 @@ fn exec_update_persistent(
     {
         Some(v) => v,
         None => {
-            if resolve_table_key_ci_in_map(
+            if resolve_table_key_in_map(
                 &overlay.staged_views,
                 &target_db,
                 stmt.table.table_name(),
@@ -17329,7 +17379,7 @@ fn exec_delete_in_memory(
         Some(t) => t.schema.clone(),
         None => {
             if views.is_some_and(|vs| {
-                resolve_table_key_ci_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
+                resolve_table_key_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
                     .is_some()
             }) {
                 return Err(SqlError::non_updatable_view(
@@ -17457,7 +17507,7 @@ fn exec_delete_persistent(
     {
         Some(s) => s,
         None => {
-            if resolve_table_key_ci_in_map(
+            if resolve_table_key_in_map(
                 &overlay.staged_views,
                 &target_db,
                 stmt.table.table_name(),

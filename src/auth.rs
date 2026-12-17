@@ -282,7 +282,7 @@ impl Account {
             }
             if let Some(t) = table {
                 for ((k_db, k_tbl), &p) in &self.table_privs {
-                    if k_db.eq_ignore_ascii_case(d) && k_tbl.eq_ignore_ascii_case(t) {
+                    if k_db.eq_ignore_ascii_case(d) && k_tbl == t {
                         mask |= p;
                     }
                 }
@@ -775,7 +775,7 @@ impl AccountStore {
                     let existing_key = acct
                         .table_privs
                         .keys()
-                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt.eq_ignore_ascii_case(t))
+                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt == t)
                         .cloned()
                         .unwrap_or_else(|| (d.to_owned(), t.to_owned()));
                     let entry = acct.table_privs.entry(existing_key).or_default();
@@ -843,7 +843,7 @@ impl AccountStore {
                     if let Some(existing_key) = acct
                         .table_privs
                         .keys()
-                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt.eq_ignore_ascii_case(t))
+                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt == t)
                         .cloned()
                         && let Some(entry) = acct.table_privs.get_mut(&existing_key)
                     {
@@ -1742,5 +1742,141 @@ mod tests {
         let info = snap[0].info.as_deref().unwrap_or("");
         assert!(!info.contains("LiveWireSecret99!"), "leaked info: {info:?}");
         assert!(info.contains("<redacted>"), "missing redaction: {info:?}");
+    }
+
+    #[test]
+    fn table_grants_and_revokes_are_exact_case_while_db_is_case_insensitive() {
+        let store = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        store
+            .create_user("reader", Some("%"), "rpw", false, None, None)
+            .unwrap();
+
+        // Grant SELECT on app.caseitems and INSERT on APP.CaseItems (DB is case-insensitive,
+        // table name is exact-case matching RustSQL's lower_case_table_names = 0 tables/views).
+        store
+            .grant(
+                "reader",
+                Some("%"),
+                Some("app"),
+                Some("caseitems"),
+                Privilege::SELECT,
+                None,
+            )
+            .unwrap();
+        store
+            .grant(
+                "reader",
+                Some("%"),
+                Some("APP"),
+                Some("CaseItems"),
+                Privilege::INSERT,
+                None,
+            )
+            .unwrap();
+
+        assert!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("APP"),
+                    Some("caseitems"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("CaseItems"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("CaseItems"),
+                    Privilege::INSERT,
+                    "INSERT"
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("caseitems"),
+                    Privilege::INSERT,
+                    "INSERT"
+                )
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert!(store.has_any_table_privilege("reader", "%", "app", "caseitems"));
+        assert!(store.has_any_table_privilege("reader", "%", "app", "CaseItems"));
+        assert!(!store.has_any_table_privilege("reader", "%", "app", "CASEITEMS"));
+
+        // Revoking SELECT on CaseItems does NOT affect caseitems.
+        store
+            .revoke(
+                "reader",
+                Some("%"),
+                Some("app"),
+                Some("CaseItems"),
+                Privilege::SELECT,
+                None,
+            )
+            .unwrap();
+        assert!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("caseitems"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+
+        // Revoking SELECT on APP.caseitems revokes caseitems (DB case-insensitive) while leaving CaseItems INSERT intact.
+        store
+            .revoke(
+                "reader",
+                Some("%"),
+                Some("APP"),
+                Some("caseitems"),
+                Privilege::SELECT,
+                None,
+            )
+            .unwrap();
+        assert!(!store.has_any_table_privilege("reader", "%", "app", "caseitems"));
+        assert!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("CaseItems"),
+                    Privilege::INSERT,
+                    "INSERT"
+                )
+                .is_ok()
+        );
     }
 }

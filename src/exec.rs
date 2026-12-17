@@ -14,7 +14,7 @@ use crate::ast::{
 };
 use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, Table, TableSchema, ViewDef, encode_storage_table_key,
-    resolve_database_in_set, resolve_table_key_ci_in_map,
+    resolve_database_in_set, resolve_table_key_in_map,
 };
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::json::{
@@ -581,11 +581,15 @@ impl<'a> QueryStore<'a> {
                 store.get_view_in_db_in_tx(*overlay, db, name).cloned()
             }
             Self::InMemory {
-                views, default_db, ..
+                views,
+                databases,
+                default_db,
+                ..
             } => {
                 let vs = (*views)?;
+                let canonical_db = resolve_database_in_set(databases, db)?;
                 let eff = default_db.unwrap_or(DEFAULT_DATABASE);
-                let key = resolve_table_key_ci_in_map(vs, db, name, eff)?;
+                let key = resolve_table_key_in_map(vs, canonical_db, name, eff)?;
                 vs.get(key).cloned()
             }
         }
@@ -14734,11 +14738,7 @@ fn resolve_named_table(
 }
 
 fn view_cycle_key(view_db: &str, view_name: &str) -> String {
-    format!(
-        "{}\0{}",
-        view_db.to_ascii_lowercase(),
-        view_name.to_ascii_lowercase()
-    )
+    format!("{}\0{view_name}", view_db.to_ascii_lowercase())
 }
 
 fn lookup_named_view(
