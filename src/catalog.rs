@@ -868,31 +868,42 @@ impl Table {
         Ok(())
     }
 
-    /// Drops column `col_idx` from this in-memory table atomically, rewriting all rows and
-    /// remapping/rebuilding affected secondary indexes and foreign key column indices.
+    /// Drops column `col_idx` from this in-memory table atomically without cloning the table rows
+    /// or unaffected secondary indexes: stages only the remapped schema and any affected index
+    /// trees using a reusable scratch row, then commits the column removal in place on success.
     pub fn drop_column(&mut self, col_idx: usize) -> Result<(), StorageError> {
-        let mut staged = self.clone();
-        staged.schema.columns.remove(col_idx);
-        if col_idx < staged.schema.column_defaults.len() {
-            staged.schema.column_defaults.remove(col_idx);
+        enum IndexPlan {
+            Keep {
+                old_pos: usize,
+                def: IndexDef,
+            },
+            Rebuilt {
+                def: IndexDef,
+                tree: BTreeMap<Vec<u8>, ()>,
+            },
         }
-        if let Some(ref mut pk) = staged.schema.pk_index
+
+        let mut new_schema = self.schema.clone();
+        new_schema.columns.remove(col_idx);
+        if col_idx < new_schema.column_defaults.len() {
+            new_schema.column_defaults.remove(col_idx);
+        }
+        if let Some(ref mut pk) = new_schema.pk_index
             && *pk > col_idx
         {
             *pk -= 1;
         }
-        for fk in &mut staged.schema.foreign_keys {
+        for fk in &mut new_schema.foreign_keys {
             if fk.column > col_idx {
                 fk.column -= 1;
             }
         }
-        for row in staged.rows.values_mut() {
-            row.remove(col_idx);
-        }
+        new_schema.indexes.clear();
 
-        let old_indexes = std::mem::take(&mut staged.schema.indexes);
-        let old_trees = std::mem::take(&mut staged.secondary_indexes);
-        for (mut idx, tree) in old_indexes.into_iter().zip(old_trees) {
+        let mut plans: Vec<IndexPlan> = Vec::with_capacity(self.schema.indexes.len());
+        let mut scratch_row: Vec<Value> = Vec::new();
+        for (old_pos, orig_idx) in self.schema.indexes.iter().enumerate() {
+            let mut idx = orig_idx.clone();
             let contained = idx.columns.contains(&col_idx);
             if !contained {
                 for c in &mut idx.columns {
@@ -900,8 +911,7 @@ impl Table {
                         *c -= 1;
                     }
                 }
-                staged.schema.indexes.push(idx);
-                staged.secondary_indexes.push(tree);
+                plans.push(IndexPlan::Keep { old_pos, def: idx });
             } else {
                 idx.columns.retain(|&c| c != col_idx);
                 for c in &mut idx.columns {
@@ -910,11 +920,54 @@ impl Table {
                     }
                 }
                 if !idx.columns.is_empty() {
-                    staged.add_index(idx)?;
+                    let mut tree = BTreeMap::new();
+                    for (primary_key, row) in &self.rows {
+                        let row_id = if self.layout_mode == TableLayoutMode::RowId {
+                            Some(crate::storage::format::decode_u64_key(primary_key)?)
+                        } else {
+                            None
+                        };
+                        scratch_row.clear();
+                        for (i, val) in row.iter().enumerate() {
+                            if i != col_idx {
+                                scratch_row.push(val.clone());
+                            }
+                        }
+                        let (sk, _, _) = build_secondary_index_key(
+                            self.layout_mode,
+                            &new_schema,
+                            &idx.columns,
+                            &scratch_row,
+                            row_id,
+                        )?;
+                        tree.insert(sk, ());
+                    }
+                    plans.push(IndexPlan::Rebuilt { def: idx, tree });
                 }
             }
         }
-        *self = staged;
+
+        // Infallible commit phase: remove column in place and install kept/rebuilt index trees.
+        for row in self.rows.values_mut() {
+            row.remove(col_idx);
+        }
+        let mut old_trees: Vec<Option<BTreeMap<Vec<u8>, ()>>> =
+            self.secondary_indexes.drain(..).map(Some).collect();
+        let mut new_trees: Vec<BTreeMap<Vec<u8>, ()>> = Vec::with_capacity(plans.len());
+        for plan in plans {
+            match plan {
+                IndexPlan::Keep { old_pos, def } => {
+                    new_schema.indexes.push(def);
+                    new_trees.push(old_trees[old_pos].take().expect("index tree present"));
+                }
+                IndexPlan::Rebuilt { def, tree } => {
+                    new_schema.indexes.push(def);
+                    new_trees.push(tree);
+                }
+            }
+        }
+        self.schema = new_schema;
+        self.secondary_indexes = new_trees;
         Ok(())
     }
 

@@ -3395,6 +3395,7 @@ fn exec_alter_table_in_memory(
             let row_count = existing_rows.len() as u64;
             let col_idx =
                 validate_drop_column_safety(&schema, col_ident, &all_schemas, &existing_rows)?;
+            drop(existing_rows);
             tables
                 .get_mut(table_name)
                 .expect("table exists")
