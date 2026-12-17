@@ -1130,3 +1130,51 @@ INSERT INTO ledger (id, acct_id, tag) VALUES (10, 1, 'pay'), (11, 2, 'fee');\n";
     assert!(st.healthy);
     assert_eq!(st.table_count, 2);
 }
+
+#[test]
+fn shared_in_memory_failed_alter_add_unique_column_stays_atomic_and_cache_consistent() {
+    let sc = SharedCatalog::new();
+    let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    let mut s2 = Session::with_shared_catalog(SessionConfig::default(), sc);
+
+    s1.execute_one("CREATE TABLE t (id INT PRIMARY KEY);")
+        .unwrap();
+    // Warm both sessions' schema caches.
+    s1.execute_one("INSERT INTO t VALUES (1);").unwrap();
+    s2.execute_one("INSERT INTO t VALUES (2);").unwrap();
+
+    // Oversized UNIQUE default exceeds the 1,536-byte secondary index key limit and must fail
+    // atomically without leaving a half-added column behind or desyncing SessionSchemaCache.
+    let long_default = "a".repeat(1600);
+    let alter_sql =
+        format!("ALTER TABLE t ADD COLUMN new_col VARCHAR(2000) UNIQUE DEFAULT '{long_default}';");
+    let err = s1.execute_one(&alter_sql).unwrap_err();
+    assert!(
+        err.message.contains("too large") || err.message.contains("key"),
+        "unexpected error: {err:?}"
+    );
+
+    // Both sessions still see the exact original 1-column schema and can insert/select cleanly.
+    s1.execute_one("INSERT INTO t VALUES (3);").unwrap();
+    s2.execute_one("INSERT INTO t VALUES (4);").unwrap();
+    assert_eq!(
+        select_rows(&mut s1, "SELECT * FROM t ORDER BY id;"),
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)],
+            vec![Value::Int(4)],
+        ]
+    );
+    assert_eq!(
+        select_rows(&mut s2, "SELECT id FROM t WHERE id = 3;"),
+        vec![vec![Value::Int(3)]]
+    );
+    // The failed column must NOT exist in the live schema.
+    assert_eq!(
+        s1.execute_one("SELECT new_col FROM t WHERE id = 3;")
+            .unwrap_err()
+            .errno,
+        1054
+    );
+}

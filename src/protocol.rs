@@ -418,6 +418,8 @@ pub fn read_packet<R: Read>(
 }
 
 const PACKET_READER_INITIAL_BUF: usize = 8192;
+const PACKET_READER_MAX_RETAINED_BUF: usize = 16 * 1024;
+const OUT_BUF_MAX_RETAINED_CAP: usize = 64 * 1024;
 
 /// Buffered MySQL packet reader for the post-handshake command loop.
 ///
@@ -464,11 +466,30 @@ impl PacketReader {
         }
     }
 
+    /// Releases oversized receive buffer capacity after a large command finishes so idle
+    /// pooled connections do not retain multi-hundred-KiB buffers, preserving any unread
+    /// bytes belonging to a pipelined next packet.
+    fn shrink_if_oversized(&mut self) {
+        if self.buf.capacity() > PACKET_READER_MAX_RETAINED_BUF {
+            let unread = self.filled - self.pos;
+            if unread <= PACKET_READER_INITIAL_BUF {
+                let mut fresh = vec![0u8; PACKET_READER_INITIAL_BUF];
+                if unread > 0 {
+                    fresh[..unread].copy_from_slice(&self.buf[self.pos..self.filled]);
+                }
+                self.buf = fresh;
+                self.pos = 0;
+                self.filled = unread;
+            }
+        }
+    }
+
     fn read_packet<R: Read>(
         &mut self,
         reader: &mut R,
         max_packet_bytes: usize,
     ) -> Result<Option<(u8, &[u8])>, PacketReadError> {
+        self.shrink_if_oversized();
         if self.filled - self.pos < 4 {
             self.compact();
             while self.filled < 4 {
@@ -1216,6 +1237,9 @@ fn flush_wire_buf(conn: &mut ConnStream, out_buf: &mut Vec<u8>) -> io::Result<()
         conn.write_all(out_buf)?;
         conn.flush()?;
         out_buf.clear();
+        if out_buf.capacity() > OUT_BUF_MAX_RETAINED_CAP {
+            *out_buf = Vec::with_capacity(4096);
+        }
     }
     Ok(())
 }
@@ -2262,5 +2286,73 @@ mod tests {
             );
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn packet_reader_shrinks_after_large_packet_preserving_pipelined_bytes() {
+        let large_a = vec![0xABu8; 64 * 1024];
+        let small = b"\x03SELECT 1".to_vec();
+        let large_b = vec![0xCDu8; 40 * 1024];
+
+        // 1. Large packet followed by pipelined small packet: shrinks to initial buf while
+        // preserving the small packet's unread bytes intact.
+        let mut wire = Vec::new();
+        write_packet(&mut wire, 0, &large_a).unwrap();
+        write_packet(&mut wire, 1, &small).unwrap();
+        let mut cursor = io::Cursor::new(wire);
+        let mut pr = PacketReader::new();
+        {
+            let (s0, p0) = pr
+                .read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .unwrap();
+            assert_eq!(s0, 0);
+            assert_eq!(p0, large_a.as_slice());
+        }
+        assert!(pr.buf.capacity() >= 4 + large_a.len());
+        {
+            let (s1, p1) = pr
+                .read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .unwrap();
+            assert_eq!(s1, 1);
+            assert_eq!(p1, small.as_slice());
+        }
+        assert_eq!(pr.buf.capacity(), PACKET_READER_INITIAL_BUF);
+        assert!(
+            pr.read_packet(&mut cursor, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Two back-to-back pipelined large packets: both read cleanly, then shrink on next
+        // read before going idle/EOF.
+        let mut wire2 = Vec::new();
+        write_packet(&mut wire2, 2, &large_a).unwrap();
+        write_packet(&mut wire2, 3, &large_b).unwrap();
+        let mut cursor2 = io::Cursor::new(wire2);
+        let mut pr2 = PacketReader::new();
+        {
+            let (s2, p2) = pr2
+                .read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .unwrap();
+            assert_eq!(s2, 2);
+            assert_eq!(p2, large_a.as_slice());
+        }
+        {
+            let (s3, p3) = pr2
+                .read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .unwrap();
+            assert_eq!(s3, 3);
+            assert_eq!(p3, large_b.as_slice());
+        }
+        assert!(
+            pr2.read_packet(&mut cursor2, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pr2.buf.capacity(), PACKET_READER_INITIAL_BUF);
     }
 }

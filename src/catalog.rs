@@ -813,7 +813,8 @@ impl Table {
     }
 
     /// Appends a new column to this in-memory table, backfilling existing rows with `backfill`,
-    /// and optionally attaching a unique secondary index and/or foreign key.
+    /// and optionally attaching a unique secondary index and/or foreign key atomically (leaving
+    /// `self` untouched if index construction fails).
     pub fn add_column(
         &mut self,
         col: ColumnDef,
@@ -822,43 +823,75 @@ impl Table {
         unique_index: Option<IndexDef>,
         foreign_key: Option<ForeignKeyDef>,
     ) -> Result<(), StorageError> {
-        self.schema.columns.push(col);
-        self.schema.column_defaults.push(default_val);
+        let mut new_schema = self.schema.clone();
+        new_schema.columns.push(col);
+        new_schema.column_defaults.push(default_val);
+        if let Some(fk) = foreign_key {
+            new_schema.foreign_keys.push(fk);
+        }
+
+        let built_index = if let Some(idx) = unique_index {
+            let mut tree = BTreeMap::new();
+            let mut scratch_row: Vec<Value> = Vec::new();
+            for (primary_key, row) in &self.rows {
+                let row_id = if self.layout_mode == TableLayoutMode::RowId {
+                    Some(crate::storage::format::decode_u64_key(primary_key)?)
+                } else {
+                    None
+                };
+                scratch_row.clear();
+                scratch_row.extend(row.iter().cloned());
+                scratch_row.push(backfill.clone());
+                let (sk, _, _) = build_secondary_index_key(
+                    self.layout_mode,
+                    &new_schema,
+                    &idx.columns,
+                    &scratch_row,
+                    row_id,
+                )?;
+                tree.insert(sk, ());
+            }
+            Some((idx, tree))
+        } else {
+            None
+        };
+
+        // Infallible commit phase: all validation and index building already succeeded.
         for row in self.rows.values_mut() {
             row.push(backfill.clone());
         }
-        if let Some(idx) = unique_index {
-            self.add_index(idx)?;
+        if let Some((idx, tree)) = built_index {
+            new_schema.indexes.push(idx);
+            self.secondary_indexes.push(tree);
         }
-        if let Some(fk) = foreign_key {
-            self.schema.foreign_keys.push(fk);
-        }
+        self.schema = new_schema;
         Ok(())
     }
 
-    /// Drops column `col_idx` from this in-memory table, rewriting all rows and remapping/rebuilding
-    /// affected secondary indexes and foreign key column indices.
+    /// Drops column `col_idx` from this in-memory table atomically, rewriting all rows and
+    /// remapping/rebuilding affected secondary indexes and foreign key column indices.
     pub fn drop_column(&mut self, col_idx: usize) -> Result<(), StorageError> {
-        self.schema.columns.remove(col_idx);
-        if col_idx < self.schema.column_defaults.len() {
-            self.schema.column_defaults.remove(col_idx);
+        let mut staged = self.clone();
+        staged.schema.columns.remove(col_idx);
+        if col_idx < staged.schema.column_defaults.len() {
+            staged.schema.column_defaults.remove(col_idx);
         }
-        if let Some(ref mut pk) = self.schema.pk_index
+        if let Some(ref mut pk) = staged.schema.pk_index
             && *pk > col_idx
         {
             *pk -= 1;
         }
-        for fk in &mut self.schema.foreign_keys {
+        for fk in &mut staged.schema.foreign_keys {
             if fk.column > col_idx {
                 fk.column -= 1;
             }
         }
-        for row in self.rows.values_mut() {
+        for row in staged.rows.values_mut() {
             row.remove(col_idx);
         }
 
-        let old_indexes = std::mem::take(&mut self.schema.indexes);
-        let old_trees = std::mem::take(&mut self.secondary_indexes);
+        let old_indexes = std::mem::take(&mut staged.schema.indexes);
+        let old_trees = std::mem::take(&mut staged.secondary_indexes);
         for (mut idx, tree) in old_indexes.into_iter().zip(old_trees) {
             let contained = idx.columns.contains(&col_idx);
             if !contained {
@@ -867,8 +900,8 @@ impl Table {
                         *c -= 1;
                     }
                 }
-                self.schema.indexes.push(idx);
-                self.secondary_indexes.push(tree);
+                staged.schema.indexes.push(idx);
+                staged.secondary_indexes.push(tree);
             } else {
                 idx.columns.retain(|&c| c != col_idx);
                 for c in &mut idx.columns {
@@ -877,10 +910,11 @@ impl Table {
                     }
                 }
                 if !idx.columns.is_empty() {
-                    self.add_index(idx)?;
+                    staged.add_index(idx)?;
                 }
             }
         }
+        *self = staged;
         Ok(())
     }
 
