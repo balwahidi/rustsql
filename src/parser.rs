@@ -914,6 +914,46 @@ impl<'a> Parser<'a> {
                 value,
                 span: val_span,
             })
+        } else if var_name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
+            let val_span = self.current.span;
+            let value = match &self.current.kind {
+                TokenKind::IntLit(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::IntLit(n) = tok.kind else {
+                        unreachable!();
+                    };
+                    let n = i128::try_from(n).unwrap_or(i128::MAX);
+                    AutocommitValue::Int(n)
+                }
+                TokenKind::Minus => {
+                    self.advance()?;
+                    let tok = self.expect_kind("integer", |k| matches!(k, TokenKind::IntLit(_)))?;
+                    let TokenKind::IntLit(n) = tok.kind else {
+                        unreachable!();
+                    };
+                    let n = i128::try_from(n).unwrap_or(i128::MAX).saturating_neg();
+                    AutocommitValue::Int(n)
+                }
+                TokenKind::Word(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::Word(w) = tok.kind else {
+                        unreachable!();
+                    };
+                    AutocommitValue::Ident(w)
+                }
+                TokenKind::StrLit(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    AutocommitValue::Str(s)
+                }
+                _ => return Err(self.unexpected_token("positive integer seconds")),
+            };
+            Ok(SetStmt::LockWaitTimeout {
+                value,
+                span: val_span,
+            })
         } else {
             let _ = set_span;
             Err(SqlError::unsupported(

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -35,22 +35,32 @@ pub const MAX_GROUP_BATCH_BYTES: usize = 4 * 1024 * 1024;
 // Level 1 Lock: Fair FIFO WriteGate (serialized writers, released BEFORE WAL sync!)
 // ============================================================================
 
+#[derive(Debug)]
+struct GateWaiter {
+    granted: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl GateWaiter {
+    fn new() -> Self {
+        Self {
+            granted: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct WriteGateState {
     locked: bool,
-    next_ticket: u64,
-    serving_ticket: u64,
+    waiters: VecDeque<Arc<GateWaiter>>,
 }
 
-/// Fair FIFO writer serialization gate shared across concurrent sessions on a `SharedCatalog`.
-///
-/// Acquired lazily on the first mutating statement of a transaction and released IMMEDIATELY
-/// after staging the commit into `WalCoordinator` (BEFORE waiting on `wal.sync_data()`), allowing
-/// 8-32 concurrent writers to pipeline cleanly into a single `0.25 ms` group-commit sync!
+/// Fair FIFO writer serialization gate with targeted per-waiter `Condvar::notify_one()` handoff
+/// (zero thundering herd). Used to serialize checkpoints and legacy single-writer paths.
 #[derive(Debug, Default)]
 pub struct WriteGate {
     state: Mutex<WriteGateState>,
-    cvar: Condvar,
     queued_or_active: AtomicUsize,
 }
 
@@ -59,29 +69,38 @@ impl WriteGate {
         Self::default()
     }
 
-    /// Acquires exclusive logical-writer access in strict FIFO order.
+    /// Acquires exclusive access in strict FIFO order with direct lock handoff.
     pub fn acquire(self: &Arc<Self>) -> WriteLockGuard {
         self.queued_or_active.fetch_add(1, Ordering::AcqRel);
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let my_ticket = st.next_ticket;
-        st.next_ticket = st.next_ticket.wrapping_add(1);
-        while st.locked || st.serving_ticket != my_ticket {
-            st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
+        let waiter = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !st.locked {
+                st.locked = true;
+                None
+            } else {
+                let w = Arc::new(GateWaiter::new());
+                st.waiters.push_back(Arc::clone(&w));
+                Some(w)
+            }
+        };
+        if let Some(w) = waiter {
+            let mut granted = w.granted.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*granted {
+                granted = w.cvar.wait(granted).unwrap_or_else(PoisonError::into_inner);
+            }
         }
-        st.locked = true;
         WriteLockGuard {
             gate: Arc::clone(self),
         }
     }
 
-    /// Returns the number of writers currently holding or queued on the gate.
+    /// Returns the number of callers currently holding or queued on the gate.
     pub fn queued_or_active(&self) -> usize {
         self.queued_or_active.load(Ordering::Acquire)
     }
 }
 
-/// Owned RAII guard holding `WriteGate`. Automatically releases the gate on commit, rollback,
-/// or abrupt connection disconnect (`Drop`).
+/// Owned RAII guard holding `WriteGate`. Automatically hands off to the next FIFO waiter on drop.
 #[derive(Debug)]
 pub struct WriteLockGuard {
     gate: Arc<WriteGate>,
@@ -89,15 +108,26 @@ pub struct WriteLockGuard {
 
 impl Drop for WriteLockGuard {
     fn drop(&mut self) {
-        let mut st = self
-            .gate
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        st.locked = false;
-        st.serving_ticket = st.serving_ticket.wrapping_add(1);
+        let next = {
+            let mut st = self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let next_waiter = st.waiters.pop_front();
+            if let Some(ref w) = next_waiter {
+                // Direct FIFO handoff: keep `st.locked = true` so no new arrival can barge in!
+                let mut g = w.granted.lock().unwrap_or_else(PoisonError::into_inner);
+                *g = true;
+            } else {
+                st.locked = false;
+            }
+            next_waiter
+        };
         self.gate.queued_or_active.fetch_sub(1, Ordering::AcqRel);
-        self.gate.cvar.notify_all();
+        if let Some(w) = next {
+            w.cvar.notify_one();
+        }
     }
 }
 
@@ -479,6 +509,83 @@ impl PageAccess for ReadOverlayPager<'_> {
     }
 }
 
+/// Read-only `PageAccess` view overlaying in-flight ELR `staged_pages` on top of `Pager`
+/// (used by Stage 6 locking current reads so dependent writers after Early Lock Release see the
+/// exact latest staged row state without lost updates).
+pub struct ReadStagedPager<'a> {
+    pager: &'a mut Pager,
+    staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    superblock: Superblock,
+}
+
+impl<'a> ReadStagedPager<'a> {
+    pub fn new(
+        pager: &'a mut Pager,
+        staged_pages: &'a HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+        superblock: Superblock,
+    ) -> Self {
+        Self {
+            pager,
+            staged_pages,
+            superblock,
+        }
+    }
+}
+
+impl PageAccess for ReadStagedPager<'_> {
+    fn superblock(&self) -> &Superblock {
+        &self.superblock
+    }
+
+    fn read_page(&mut self, page_id: u32) -> Result<&[u8; PAGE_SIZE], StorageError> {
+        if page_id == INVALID_PAGE_ID || page_id >= self.superblock.total_pages {
+            return Err(StorageError::CorruptPage {
+                page_id,
+                reason: format!(
+                    "page_id {page_id} out of valid range 1..{}",
+                    self.superblock.total_pages
+                ),
+            });
+        }
+        if let Some(p) = self.staged_pages.get(&page_id) {
+            return Ok(p.as_ref());
+        }
+        self.pager.read_page(page_id)
+    }
+
+    fn read_page_box(&mut self, page_id: u32) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+        let slice = self.read_page(page_id)?;
+        let mut boxed = Box::new([0u8; PAGE_SIZE]);
+        boxed.copy_from_slice(slice);
+        Ok(boxed)
+    }
+
+    fn write_page(
+        &mut self,
+        page_id: u32,
+        _data: Box<[u8; PAGE_SIZE]>,
+    ) -> Result<(), StorageError> {
+        Err(StorageError::CorruptPage {
+            page_id,
+            reason: "attempted write on read-only staged pager".to_owned(),
+        })
+    }
+
+    fn alloc_page(&mut self) -> Result<u32, StorageError> {
+        Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: "attempted alloc on read-only staged pager".to_owned(),
+        })
+    }
+
+    fn free_page(&mut self, page_id: u32) -> Result<(), StorageError> {
+        Err(StorageError::CorruptPage {
+            page_id,
+            reason: "attempted free on read-only staged pager".to_owned(),
+        })
+    }
+}
+
 // ============================================================================
 // Adaptive Bounded Group Commit Coordinator (`WalCoordinator`)
 // ============================================================================
@@ -605,6 +712,7 @@ pub struct WalCoordinator {
     io: Mutex<Box<dyn WalStore>>,
     write_gate: Arc<WriteGate>,
     in_flight_committers: AtomicUsize,
+    active_tx_writers: AtomicUsize,
     pending_len: AtomicUsize,
     pending_bytes_atomic: AtomicUsize,
     checkpoint_wal_bytes: AtomicU64,
@@ -662,6 +770,7 @@ impl WalCoordinator {
             io: Mutex::new(wal_store),
             write_gate,
             in_flight_committers: AtomicUsize::new(0),
+            active_tx_writers: AtomicUsize::new(0),
             pending_len: AtomicUsize::new(0),
             pending_bytes_atomic: AtomicUsize::new(0),
             checkpoint_wal_bytes: AtomicU64::new(checkpoint_wal_bytes.max(1)),
@@ -724,9 +833,19 @@ impl WalCoordinator {
         }
     }
 
+    pub fn inc_active_tx_writers(&self) {
+        self.active_tx_writers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn dec_active_tx_writers(&self) {
+        self.active_tx_writers.fetch_sub(1, Ordering::AcqRel);
+    }
+
     #[inline]
     fn total_active_writers(&self) -> usize {
-        self.in_flight_committers.load(Ordering::Acquire) + self.write_gate.queued_or_active()
+        self.in_flight_committers.load(Ordering::Acquire)
+            + self.active_tx_writers.load(Ordering::Acquire)
+            + self.write_gate.queued_or_active()
     }
 
     /// Assigns monotonic `tx_id` and LSNs, stamps every dirty page with `commit_lsn` + CRC32,

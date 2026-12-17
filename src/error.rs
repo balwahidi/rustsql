@@ -38,6 +38,8 @@ pub enum ErrorCategory {
     Unsupported,
     LimitExceeded,
     Storage,
+    Deadlock,
+    LockTimeout,
 }
 
 /// Structured SQL error carrying MySQL-compatible `errno` and `SQLSTATE`.
@@ -323,6 +325,48 @@ impl SqlError {
 
     pub fn storage(message: impl Into<String>) -> Self {
         Self::new(ErrorCategory::Storage, 1030, "HY000", message, None)
+    }
+
+    pub fn deadlock() -> Self {
+        Self::new(
+            ErrorCategory::Deadlock,
+            1213,
+            "40001",
+            "Deadlock found when trying to get lock; try restarting transaction",
+            None,
+        )
+    }
+
+    pub fn lock_wait_timeout() -> Self {
+        Self::new(
+            ErrorCategory::LockTimeout,
+            1205,
+            "HY000",
+            "Lock wait timeout exceeded; try restarting transaction",
+            None,
+        )
+    }
+
+    pub fn lock_table_full() -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            1206,
+            "HY000",
+            "The total number of locks exceeds the lock table size",
+            None,
+        )
+    }
+
+    pub fn undo_budget_exceeded(retained_bytes: usize, max_bytes: usize) -> Self {
+        Self::new(
+            ErrorCategory::Storage,
+            1197,
+            "HY000",
+            format!(
+                "MVCC undo version store exceeded memory budget ({retained_bytes} bytes > {max_bytes} bytes); commit or roll back old transactions"
+            ),
+            None,
+        )
     }
 }
 

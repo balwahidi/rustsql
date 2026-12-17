@@ -62,6 +62,10 @@ pub enum SetStmt<'a> {
         value: AutocommitValue<'a>,
         span: Span,
     },
+    LockWaitTimeout {
+        value: AutocommitValue<'a>,
+        span: Span,
+    },
 }
 
 /// Value provided to `SET [SESSION] autocommit = ...`.

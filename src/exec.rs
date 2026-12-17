@@ -10,10 +10,14 @@ use crate::catalog::{ColumnDef, IndexDef, Table, TableSchema};
 use crate::error::{Span, SqlError};
 use crate::session::{SERVER_VERSION, SERVER_VERSION_COMMENT, SessionConfig};
 use crate::storage::format::{
-    INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, encode_index_col, next_prefix_key,
+    INDEX_NON_NULL_PREFIX, INDEX_NULL_PREFIX, MAX_KEY_BYTES, decode_u64_key, encode_index_col,
+    next_prefix_key,
 };
+use crate::storage::mvcc::{MvccVersionStore, RowMutation, TxWriteBuffer, VersionLookup};
 use crate::storage::tx::TxOverlay;
-use crate::storage::{PersistentStore, TableLayoutMode, encode_raw_pk_val};
+use crate::storage::{
+    PersistentStore, TableLayoutMode, build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
+};
 use crate::types::{
     ColumnMeta, ColumnType, QueryOutput, TriBool, Value, normalize_f64, sql_cmp_values,
 };
@@ -25,14 +29,24 @@ pub struct EvalCtx<'a> {
     pub autocommit: bool,
 }
 
+/// Optional Stage 6 MVCC snapshot & transaction write-buffer overlay for `QueryStore` reads.
+#[derive(Clone, Copy)]
+pub struct SnapshotReadCtx<'a> {
+    pub mvcc: &'a MvccVersionStore,
+    pub snap_seq: u64,
+    pub write_buf: Option<&'a TxWriteBuffer>,
+}
+
 /// Unified table access facade across persistent (committed or in-tx) and in-memory catalogs.
 pub enum QueryStore<'a> {
     Persistent {
         store: &'a mut PersistentStore,
         overlay: Option<&'a TxOverlay>,
+        snapshot: Option<SnapshotReadCtx<'a>>,
     },
     InMemory {
         tables: &'a BTreeMap<String, Table>,
+        snapshot: Option<SnapshotReadCtx<'a>>,
     },
 }
 
@@ -44,10 +58,62 @@ pub struct TablePlanInfo {
     pub has_pk_map: bool,
 }
 
-impl QueryStore<'_> {
+fn key_in_bounds(
+    key: &[u8],
+    start: Option<&[u8]>,
+    start_inc: bool,
+    end: Option<&[u8]>,
+    end_inc: bool,
+) -> bool {
+    if let Some(s) = start {
+        match key.cmp(s) {
+            Ordering::Less => return false,
+            Ordering::Equal if !start_inc => return false,
+            _ => {}
+        }
+    }
+    if let Some(e) = end {
+        match key.cmp(e) {
+            Ordering::Greater => return false,
+            Ordering::Equal if !end_inc => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+impl<'a> QueryStore<'a> {
+    fn snapshot_table_meta(
+        &self,
+        name: &str,
+    ) -> Result<Option<(u32, TableSchema, TableLayoutMode, SnapshotReadCtx<'a>)>, SqlError> {
+        match self {
+            Self::Persistent {
+                store,
+                overlay,
+                snapshot: Some(snap),
+            } => {
+                let e = store
+                    .get_entry_in_tx(*overlay, name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                Ok(Some((e.table_id, e.schema.clone(), e.layout_mode, *snap)))
+            }
+            Self::InMemory {
+                tables,
+                snapshot: Some(snap),
+            } => {
+                let t = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                Ok(Some((t.table_id, t.schema.clone(), t.layout_mode, *snap)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn get_table_info(&self, name: &str) -> Option<TablePlanInfo> {
         match self {
-            Self::Persistent { store, overlay } => {
+            Self::Persistent { store, overlay, .. } => {
                 let entry = store.get_entry_in_tx(*overlay, name)?;
                 Some(TablePlanInfo {
                     schema: entry.schema.clone(),
@@ -55,7 +121,7 @@ impl QueryStore<'_> {
                     has_pk_map: entry.pk_index_root_page != crate::storage::format::INVALID_PAGE_ID,
                 })
             }
-            Self::InMemory { tables } => {
+            Self::InMemory { tables, .. } => {
                 let tbl = tables.get(name)?;
                 Some(TablePlanInfo {
                     schema: tbl.schema.clone(),
@@ -68,19 +134,37 @@ impl QueryStore<'_> {
 
     pub fn table_row_count(&mut self, name: &str) -> Result<u64, SqlError> {
         match self {
-            Self::Persistent { store, overlay } => store
+            Self::Persistent { store, overlay, .. } => store
                 .table_entry_count_in_tx(*overlay, name)
                 .map_err(SqlError::from),
-            Self::InMemory { tables } => Ok(tables.get(name).map_or(0, |t| t.row_count() as u64)),
+            Self::InMemory { tables, .. } => {
+                Ok(tables.get(name).map_or(0, |t| t.row_count() as u64))
+            }
         }
     }
 
     pub fn pk_get(&mut self, name: &str, raw_pk: &[u8]) -> Result<Option<Vec<Value>>, SqlError> {
+        if let Some((table_id, _, _, snap)) = self.snapshot_table_meta(name)? {
+            if let Some(wb) = snap.write_buf
+                && let Some(m) = wb.get_mutation(table_id, raw_pk)
+            {
+                return Ok(match m {
+                    RowMutation::Upsert { row, .. } => Some(row.clone()),
+                    RowMutation::Delete => None,
+                });
+            }
+            if snap.mvcc.table_has_changes_after(table_id, snap.snap_seq)
+                && let VersionLookup::Historical(opt) =
+                    snap.mvcc.resolve_version(table_id, raw_pk, snap.snap_seq)
+            {
+                return Ok(opt);
+            }
+        }
         match self {
-            Self::Persistent { store, overlay } => store
+            Self::Persistent { store, overlay, .. } => store
                 .get_row_in_tx(*overlay, name, raw_pk)
                 .map_err(SqlError::from),
-            Self::InMemory { tables } => {
+            Self::InMemory { tables, .. } => {
                 Ok(tables.get(name).and_then(|t| t.get_by_pk(raw_pk)).cloned())
             }
         }
@@ -99,6 +183,65 @@ impl QueryStore<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn pk_range_merged(
+        &mut self,
+        name: &str,
+        table_id: u32,
+        snap: SnapshotReadCtx<'_>,
+        has_local: bool,
+        has_hist: bool,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<Value>>, SqlError> {
+        let base_rows = match self {
+            Self::Persistent { store, .. } => store
+                .scan_committed_pk_range_keyed(name, start, start_inc, end, end_inc)
+                .map_err(SqlError::from)?,
+            Self::InMemory { tables, .. } => {
+                let tbl = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                tbl.scan_pk_range_keyed(start, start_inc, end, end_inc)
+            }
+        };
+        let mut map: BTreeMap<Vec<u8>, Vec<Value>> = base_rows.into_iter().collect();
+        if has_hist {
+            for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                if key_in_bounds(&k, start, start_inc, end, end_inc) {
+                    match opt_row {
+                        Some(r) => {
+                            map.insert(k, r);
+                        }
+                        None => {
+                            map.remove(&k);
+                        }
+                    }
+                }
+            }
+        }
+        if has_local
+            && let Some(wb) = snap.write_buf
+            && let Some(muts) = wb.table_mutations(table_id)
+        {
+            for (k, m) in muts {
+                if key_in_bounds(k, start, start_inc, end, end_inc) {
+                    match m {
+                        RowMutation::Upsert { row, .. } => {
+                            map.insert(k.clone(), row.clone());
+                        }
+                        RowMutation::Delete => {
+                            map.remove(k);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn pk_range_limit(
         &mut self,
         name: &str,
@@ -109,8 +252,24 @@ impl QueryStore<'_> {
         covering_only: bool,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some((table_id, _, _, snap)) = self.snapshot_table_meta(name)? {
+            let has_local = snap
+                .write_buf
+                .is_some_and(|wb| wb.has_table_writes(table_id));
+            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
+            if has_local || has_hist {
+                let map = self.pk_range_merged(
+                    name, table_id, snap, has_local, has_hist, start, start_inc, end, end_inc,
+                )?;
+                let mut rows: Vec<Vec<Value>> = map.into_values().collect();
+                if let Some(lim) = limit {
+                    rows.truncate(lim);
+                }
+                return Ok(rows);
+            }
+        }
         match self {
-            Self::Persistent { store, overlay } => store
+            Self::Persistent { store, overlay, .. } => store
                 .scan_pk_range_limit_in_tx(
                     *overlay,
                     name,
@@ -122,7 +281,7 @@ impl QueryStore<'_> {
                     limit,
                 )
                 .map_err(SqlError::from),
-            Self::InMemory { tables } => {
+            Self::InMemory { tables, .. } => {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
@@ -161,6 +320,119 @@ impl QueryStore<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn sec_range_merged(
+        &mut self,
+        name: &str,
+        table_id: u32,
+        schema: &TableSchema,
+        layout_mode: TableLayoutMode,
+        snap: SnapshotReadCtx<'_>,
+        has_local: bool,
+        has_hist: bool,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        let base_rows = match self {
+            Self::Persistent { store, .. } => store
+                .scan_committed_secondary_keyed(name, idx_pos, start, start_inc, end, end_inc)
+                .map_err(SqlError::from)?,
+            Self::InMemory { tables, .. } => {
+                let tbl = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                tbl.scan_secondary_keyed(idx_pos, start, start_inc, end, end_inc)
+                    .map_err(SqlError::from)?
+            }
+        };
+
+        let mut candidates: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+        // Source A: committed secondary index scan resolved through write_buf & MVCC snapshot.
+        for (ck, committed_row) in base_rows {
+            if has_local
+                && let Some(wb) = snap.write_buf
+                && let Some(m) = wb.get_mutation(table_id, &ck)
+            {
+                if let RowMutation::Upsert { row, .. } = m {
+                    candidates.insert(ck, row.clone());
+                }
+                continue;
+            }
+            if has_hist {
+                match snap.mvcc.resolve_version(table_id, &ck, snap.snap_seq) {
+                    VersionLookup::Historical(Some(r)) => {
+                        candidates.insert(ck, r);
+                    }
+                    VersionLookup::Historical(None) => {}
+                    VersionLookup::UseCurrent => {
+                        candidates.insert(ck, committed_row);
+                    }
+                }
+            } else {
+                candidates.insert(ck, committed_row);
+            }
+        }
+
+        // Source B: historical rows whose indexed column was modified/deleted after `snap_seq`.
+        if has_hist {
+            for (ck, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                if has_local
+                    && snap
+                        .write_buf
+                        .is_some_and(|wb| wb.get_mutation(table_id, &ck).is_some())
+                {
+                    continue;
+                }
+                if let Some(old_row) = opt_row {
+                    candidates.insert(ck, old_row);
+                }
+            }
+        }
+
+        // Source C: transaction's own uncommitted local mutations.
+        if has_local
+            && let Some(wb) = snap.write_buf
+            && let Some(muts) = wb.table_mutations(table_id)
+        {
+            for (ck, m) in muts {
+                match m {
+                    RowMutation::Upsert { row, .. } => {
+                        candidates.insert(ck.clone(), row.clone());
+                    }
+                    RowMutation::Delete => {
+                        candidates.remove(ck);
+                    }
+                }
+            }
+        }
+
+        // Filter candidates by exact secondary index key bounds and restore secondary-index order!
+        let idx_cols = &schema.indexes[idx_pos].columns;
+        let mut matched: Vec<(Vec<u8>, Vec<u8>, Vec<Value>)> = Vec::with_capacity(candidates.len());
+        for (ck, row) in candidates {
+            let row_id = if layout_mode == TableLayoutMode::RowId {
+                if ck.len() == 8 {
+                    Some(decode_u64_key(&ck).unwrap_or(0))
+                } else {
+                    Some(0)
+                }
+            } else {
+                None
+            };
+            let (sec_key, _, _) =
+                build_secondary_index_key(layout_mode, schema, idx_cols, &row, row_id)
+                    .map_err(SqlError::from)?;
+            if key_in_bounds(&sec_key, start, start_inc, end, end_inc) {
+                matched.push((sec_key, ck, row));
+            }
+        }
+        matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(matched.into_iter().map(|(_, _, row)| row).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn sec_range_limit(
         &mut self,
         name: &str,
@@ -172,8 +444,34 @@ impl QueryStore<'_> {
         covering_only: bool,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)? {
+            let has_local = snap
+                .write_buf
+                .is_some_and(|wb| wb.has_table_writes(table_id));
+            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
+            if has_local || has_hist {
+                let mut rows = self.sec_range_merged(
+                    name,
+                    table_id,
+                    &schema,
+                    layout_mode,
+                    snap,
+                    has_local,
+                    has_hist,
+                    idx_pos,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                )?;
+                if let Some(lim) = limit {
+                    rows.truncate(lim);
+                }
+                return Ok(rows);
+            }
+        }
         match self {
-            Self::Persistent { store, overlay } => store
+            Self::Persistent { store, overlay, .. } => store
                 .scan_secondary_index_limit_in_tx(
                     *overlay,
                     name,
@@ -186,7 +484,7 @@ impl QueryStore<'_> {
                     limit,
                 )
                 .map_err(SqlError::from),
-            Self::InMemory { tables } => {
+            Self::InMemory { tables, .. } => {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
@@ -211,13 +509,36 @@ impl QueryStore<'_> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<u64, SqlError> {
+        if let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)? {
+            let has_local = snap
+                .write_buf
+                .is_some_and(|wb| wb.has_table_writes(table_id));
+            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
+            if has_local || has_hist {
+                let rows = self.sec_range_merged(
+                    name,
+                    table_id,
+                    &schema,
+                    layout_mode,
+                    snap,
+                    has_local,
+                    has_hist,
+                    idx_pos,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                )?;
+                return Ok(rows.len() as u64);
+            }
+        }
         match self {
-            Self::Persistent { store, overlay } => store
+            Self::Persistent { store, overlay, .. } => store
                 .count_secondary_index_in_tx(
                     *overlay, name, idx_pos, start, start_inc, end, end_inc,
                 )
                 .map_err(SqlError::from),
-            Self::InMemory { tables } => {
+            Self::InMemory { tables, .. } => {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
@@ -237,11 +558,23 @@ impl QueryStore<'_> {
         end: Option<&[u8]>,
         end_inc: bool,
     ) -> Result<u64, SqlError> {
+        if let Some((table_id, _, _, snap)) = self.snapshot_table_meta(name)? {
+            let has_local = snap
+                .write_buf
+                .is_some_and(|wb| wb.has_table_writes(table_id));
+            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
+            if has_local || has_hist {
+                let map = self.pk_range_merged(
+                    name, table_id, snap, has_local, has_hist, start, start_inc, end, end_inc,
+                )?;
+                return Ok(map.len() as u64);
+            }
+        }
         match self {
-            Self::Persistent { store, overlay } => store
+            Self::Persistent { store, overlay, .. } => store
                 .count_pk_range_in_tx(*overlay, name, start, start_inc, end, end_inc)
                 .map_err(SqlError::from),
-            Self::InMemory { tables } => {
+            Self::InMemory { tables, .. } => {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
@@ -254,14 +587,74 @@ impl QueryStore<'_> {
     }
 
     pub fn full_scan(&mut self, name: &str) -> Result<Vec<Vec<Value>>, SqlError> {
+        if let Some((table_id, schema, layout_mode, snap)) = self.snapshot_table_meta(name)? {
+            let has_local = snap
+                .write_buf
+                .is_some_and(|wb| wb.has_table_writes(table_id));
+            let has_hist = snap.mvcc.table_has_changes_after(table_id, snap.snap_seq);
+            if has_local || has_hist {
+                let raw_keyed = match self {
+                    Self::Persistent { store, .. } => {
+                        store.scan_rows_in_tx(None, name).map_err(SqlError::from)?
+                    }
+                    Self::InMemory { tables, .. } => {
+                        let tbl = tables
+                            .get(name)
+                            .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                        tbl.scan_all_keyed()
+                    }
+                };
+                let needs_pk_rekey =
+                    schema.pk_index.is_some() && layout_mode == TableLayoutMode::RowId;
+                let mut map: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+                for (k, row) in raw_keyed {
+                    let ck = if needs_pk_rekey {
+                        encode_raw_pk(&schema, &row)
+                            .map_err(SqlError::from)?
+                            .unwrap_or(k)
+                    } else {
+                        k
+                    };
+                    map.insert(ck, row);
+                }
+                if has_hist {
+                    for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                        match opt_row {
+                            Some(r) => {
+                                map.insert(k, r);
+                            }
+                            None => {
+                                map.remove(&k);
+                            }
+                        }
+                    }
+                }
+                if has_local
+                    && let Some(wb) = snap.write_buf
+                    && let Some(muts) = wb.table_mutations(table_id)
+                {
+                    for (k, m) in muts {
+                        match m {
+                            RowMutation::Upsert { row, .. } => {
+                                map.insert(k.clone(), row.clone());
+                            }
+                            RowMutation::Delete => {
+                                map.remove(k);
+                            }
+                        }
+                    }
+                }
+                return Ok(map.into_values().collect());
+            }
+        }
         match self {
-            Self::Persistent { store, overlay } => Ok(store
+            Self::Persistent { store, overlay, .. } => Ok(store
                 .scan_rows_in_tx(*overlay, name)
                 .map_err(SqlError::from)?
                 .into_iter()
                 .map(|(_, row)| row)
                 .collect()),
-            Self::InMemory { tables } => {
+            Self::InMemory { tables, .. } => {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
@@ -513,8 +906,11 @@ pub fn resolve_sysvar(
     } else if name.eq_ignore_ascii_case("transaction_isolation") {
         Ok((
             ColumnType::Varchar(32),
-            EvalValue::Text(Cow::Borrowed("REPEATABLE-READ")),
+            EvalValue::Text(Cow::Borrowed(ctx.config.isolation_level.sysvar_str())),
         ))
+    } else if name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
+        let secs = ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1);
+        Ok((ColumnType::BigInt, EvalValue::Int(i128::from(secs))))
     } else if name.eq_ignore_ascii_case("autocommit") {
         Ok((
             ColumnType::BigInt,

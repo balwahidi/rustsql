@@ -9,10 +9,16 @@ use crate::storage::format::{
     DecodedLocator, StorageError, decode_secondary_index_key, encode_u64_key, next_prefix_key,
     pack_row_id,
 };
-use crate::storage::tx::{StagedCommitTicket, WalCoordinator, WalMetrics, WriteGate};
+use crate::storage::lock_mgr::{LockManagerMetrics, RowLockManager, SchemaLock};
+use crate::storage::mvcc::{
+    BeforeImage, MvccMetrics, MvccVersionStore, RowMutation, TxWriteBuffer,
+};
+use crate::storage::tx::{
+    StagedCommitTicket, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
+};
 use crate::storage::{
-    CatalogEntry, PersistentStore, StoreStats, TableLayoutMode, build_secondary_index_key,
-    encode_raw_pk, select_layout_mode,
+    CatalogEntry, KeyedRow, PersistentStore, StoreStats, TableLayoutMode,
+    build_secondary_index_key, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{ColumnMeta, ColumnType, Value};
 
@@ -131,6 +137,7 @@ type PkInsertOp = (Vec<u8>, Vec<Value>, Option<[u8; 8]>);
 /// Clustered vs RowID + PK-map layout used by `PersistentStore`.
 #[derive(Debug, Clone)]
 pub struct Table {
+    pub table_id: u32,
     pub schema: TableSchema,
     pub layout_mode: TableLayoutMode,
     /// Primary rows keyed by encoded PK (`Clustered`) or 8-byte generation-tagged RowID (`RowId`).
@@ -145,6 +152,10 @@ pub struct Table {
 
 impl Table {
     pub fn new(schema: TableSchema) -> Self {
+        Self::with_id(0, schema)
+    }
+
+    pub fn with_id(table_id: u32, schema: TableSchema) -> Self {
         let layout_mode = select_layout_mode(&schema);
         let pk_map = if layout_mode == TableLayoutMode::RowId && schema.pk_index.is_some() {
             Some(BTreeMap::new())
@@ -153,6 +164,7 @@ impl Table {
         };
         let secondary_indexes = vec![BTreeMap::new(); schema.indexes.len()];
         Self {
+            table_id,
             schema,
             layout_mode,
             rows: BTreeMap::new(),
@@ -343,6 +355,155 @@ impl Table {
         tree.range::<[u8], _>((lo, hi))
             .next()
             .map(|(k, ())| k[prefix.len()..].to_vec())
+    }
+
+    /// Probes secondary index `idx_pos` for `prefix` and returns the matching row's canonical key
+    /// (`raw_pk` if table has PK, else 8-byte `row_id`).
+    pub fn unique_prefix_canonical_key(
+        &self,
+        idx_pos: usize,
+        prefix: &[u8],
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let hi_owned = next_prefix_key(prefix);
+        let lo = Bound::Included(prefix);
+        let hi = match hi_owned.as_deref() {
+            Some(k) => Bound::Excluded(k),
+            None => Bound::Unbounded,
+        };
+        let Some((sec_key, ())) = self.secondary_indexes[idx_pos]
+            .range::<[u8], _>((lo, hi))
+            .next()
+        else {
+            return Ok(None);
+        };
+        let idx_def = &self.schema.indexes[idx_pos];
+        let clustered_pk_type = if self.layout_mode == TableLayoutMode::Clustered {
+            self.schema
+                .pk_index
+                .map(|c| self.schema.columns[c].col_type)
+        } else {
+            None
+        };
+        let (_, loc) = decode_secondary_index_key(
+            sec_key,
+            &self.schema.columns,
+            &idx_def.columns,
+            clustered_pk_type,
+        )?;
+        match loc {
+            DecodedLocator::Clustered { raw_pk, .. } => Ok(Some(raw_pk)),
+            DecodedLocator::RowId { raw_key, .. } => {
+                if self.schema.pk_index.is_some() {
+                    let Some(row) = self.rows.get(raw_key.as_slice()) else {
+                        return Ok(None);
+                    };
+                    encode_raw_pk(&self.schema, row)
+                } else {
+                    Ok(Some(raw_key.to_vec()))
+                }
+            }
+        }
+    }
+
+    /// Range-scans PK returning `(raw_pk, row)` pairs for MVCC snapshot merging.
+    pub fn scan_pk_range_keyed(
+        &self,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Vec<(Vec<u8>, Vec<Value>)> {
+        let lo = match start {
+            None => Bound::Unbounded,
+            Some(k) if start_inc => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+        };
+        let hi = match end {
+            None => Bound::Unbounded,
+            Some(k) if end_inc => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+        };
+        if let (Some(s), Some(e)) = (start, end)
+            && (s > e || (s == e && (!start_inc || !end_inc)))
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(ref map) = self.pk_map {
+            for (raw_pk, rid) in map.range::<[u8], _>((lo, hi)) {
+                if let Some(row) = self.rows.get(rid.as_slice()) {
+                    out.push((raw_pk.clone(), row.clone()));
+                }
+            }
+        } else {
+            for (k, row) in self.rows.range::<[u8], _>((lo, hi)) {
+                out.push((k.clone(), row.clone()));
+            }
+        }
+        out
+    }
+
+    /// Range-scans secondary index `idx_pos` returning `(canonical_key, full_row)` pairs for MVCC
+    /// snapshot merging.
+    pub fn scan_secondary_keyed(
+        &self,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<Vec<KeyedRow>, StorageError> {
+        let lo = match start {
+            None => Bound::Unbounded,
+            Some(k) if start_inc => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+        };
+        let hi = match end {
+            None => Bound::Unbounded,
+            Some(k) if end_inc => Bound::Included(k),
+            Some(k) => Bound::Excluded(k),
+        };
+        if let (Some(s), Some(e)) = (start, end)
+            && (s > e || (s == e && (!start_inc || !end_inc)))
+        {
+            return Ok(Vec::new());
+        }
+        let idx_def = &self.schema.indexes[idx_pos];
+        let tree = &self.secondary_indexes[idx_pos];
+        let clustered_pk_type = if self.layout_mode == TableLayoutMode::Clustered {
+            self.schema
+                .pk_index
+                .map(|c| self.schema.columns[c].col_type)
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        for (key, ()) in tree.range::<[u8], _>((lo, hi)) {
+            let (_, loc) = decode_secondary_index_key(
+                key,
+                &self.schema.columns,
+                &idx_def.columns,
+                clustered_pk_type,
+            )?;
+            let primary_key: &[u8] = match &loc {
+                DecodedLocator::Clustered { raw_pk, .. } => raw_pk.as_slice(),
+                DecodedLocator::RowId { raw_key, .. } => raw_key.as_slice(),
+            };
+            if let Some(row) = self.rows.get(primary_key) {
+                let canonical_key = match loc {
+                    DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
+                    DecodedLocator::RowId { raw_key, .. } => {
+                        if self.schema.pk_index.is_some() {
+                            encode_raw_pk(&self.schema, row)?.unwrap_or_else(|| raw_key.to_vec())
+                        } else {
+                            raw_key.to_vec()
+                        }
+                    }
+                };
+                out.push((canonical_key, row.clone()));
+            }
+        }
+        Ok(out)
     }
 
     /// Inserts a pre-validated row into primary storage, optional PK map, and all secondary indexes.
@@ -574,7 +735,10 @@ impl Table {
 
 #[derive(Debug)]
 enum CatalogInner {
-    InMemory { tables: BTreeMap<String, Table> },
+    InMemory {
+        tables: BTreeMap<String, Table>,
+        next_table_id: u32,
+    },
     Persistent(Box<PersistentStore>),
 }
 
@@ -619,6 +783,7 @@ impl Catalog {
         Self {
             inner: CatalogInner::InMemory {
                 tables: BTreeMap::new(),
+                next_table_id: 1,
             },
         }
     }
@@ -663,14 +828,14 @@ impl Catalog {
 
     pub fn in_memory_tables(&self) -> Option<&BTreeMap<String, Table>> {
         match &self.inner {
-            CatalogInner::InMemory { tables } => Some(tables),
+            CatalogInner::InMemory { tables, .. } => Some(tables),
             CatalogInner::Persistent(_) => None,
         }
     }
 
     pub fn in_memory_tables_mut(&mut self) -> Option<&mut BTreeMap<String, Table>> {
         match &mut self.inner {
-            CatalogInner::InMemory { tables } => Some(tables),
+            CatalogInner::InMemory { tables, .. } => Some(tables),
             CatalogInner::Persistent(_) => None,
         }
     }
@@ -693,7 +858,7 @@ impl Catalog {
 
     pub fn clear(&mut self) {
         match &mut self.inner {
-            CatalogInner::InMemory { tables } => tables.clear(),
+            CatalogInner::InMemory { tables, .. } => tables.clear(),
             CatalogInner::Persistent(store) => {
                 let _ = store.clear_all_tables();
             }
@@ -702,14 +867,14 @@ impl Catalog {
 
     pub fn table_count(&self) -> usize {
         match &self.inner {
-            CatalogInner::InMemory { tables } => tables.len(),
+            CatalogInner::InMemory { tables, .. } => tables.len(),
             CatalogInner::Persistent(store) => store.table_count(),
         }
     }
 
     pub fn table_names(&self) -> impl Iterator<Item = &str> {
         match &self.inner {
-            CatalogInner::InMemory { tables } => TableNamesIter::InMemory(tables.keys()),
+            CatalogInner::InMemory { tables, .. } => TableNamesIter::InMemory(tables.keys()),
             CatalogInner::Persistent(store) => {
                 TableNamesIter::Persistent(store.table_names().collect(), 0)
             }
@@ -718,14 +883,14 @@ impl Catalog {
 
     pub fn has_table(&self, name: &str) -> bool {
         match &self.inner {
-            CatalogInner::InMemory { tables } => tables.contains_key(name),
+            CatalogInner::InMemory { tables, .. } => tables.contains_key(name),
             CatalogInner::Persistent(store) => store.get_entry(name).is_some(),
         }
     }
 
     pub fn get_schema(&self, name: &str) -> Result<&TableSchema, SqlError> {
         match &self.inner {
-            CatalogInner::InMemory { tables } => tables
+            CatalogInner::InMemory { tables, .. } => tables
                 .get(name)
                 .map(|t| &t.schema)
                 .ok_or_else(|| SqlError::unknown_table(name, None)),
@@ -748,9 +913,14 @@ impl Catalog {
             return Err(SqlError::duplicate_table(&schema.name, None));
         }
         match &mut self.inner {
-            CatalogInner::InMemory { tables } => {
+            CatalogInner::InMemory {
+                tables,
+                next_table_id,
+            } => {
+                let tid = *next_table_id;
+                *next_table_id = next_table_id.saturating_add(1);
                 let name = schema.name.clone();
-                tables.insert(name, Table::new(schema));
+                tables.insert(name, Table::with_id(tid, schema));
                 Ok(())
             }
             CatalogInner::Persistent(store) => {
@@ -760,9 +930,133 @@ impl Catalog {
         }
     }
 
+    /// Materializes a Stage 6 logical `TxWriteBuffer` into in-memory tables, capturing exact
+    /// pre-mutation `BeforeImage`s for `MvccVersionStore`.
+    pub fn apply_logical_write_buffer_in_memory(
+        &mut self,
+        write_buf: &TxWriteBuffer,
+    ) -> Result<Vec<BeforeImage>, StorageError> {
+        let CatalogInner::InMemory { tables, .. } = &mut self.inner else {
+            return Err(StorageError::CorruptPage {
+                page_id: 0,
+                reason: "in-memory write buffer apply called on persistent catalog".to_owned(),
+            });
+        };
+        let mut before_images = Vec::new();
+        for (&table_id, key_muts) in write_buf.tables() {
+            if key_muts.is_empty() {
+                continue;
+            }
+            let Some(table) = tables.values_mut().find(|t| t.table_id == table_id) else {
+                return Err(StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("missing in-memory table for table_id {table_id}"),
+                });
+            };
+            let has_pk = table.schema.pk_index.is_some();
+
+            let mut deletes: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+            let mut updates: Vec<TableUpdateOp> = Vec::new();
+            let mut inserts: Vec<Vec<Value>> = Vec::new();
+            let mut heap_inserts: Vec<Vec<Value>> = Vec::new();
+
+            for (canonical_key, mutation) in key_muts {
+                if has_pk {
+                    let existing = table.get_keyed_by_pk(canonical_key);
+                    match (mutation, existing) {
+                        (RowMutation::Delete, Some((primary_key, old_row))) => {
+                            before_images.push(BeforeImage {
+                                table_id,
+                                key: canonical_key.clone(),
+                                prev_row: Some(old_row.clone()),
+                            });
+                            deletes.push((primary_key, old_row));
+                        }
+                        (RowMutation::Delete, None) => {}
+                        (RowMutation::Upsert { row, .. }, Some((primary_key, old_row))) => {
+                            if old_row != *row {
+                                before_images.push(BeforeImage {
+                                    table_id,
+                                    key: canonical_key.clone(),
+                                    prev_row: Some(old_row.clone()),
+                                });
+                                updates.push((primary_key, old_row, row.clone(), true));
+                            }
+                        }
+                        (RowMutation::Upsert { row, .. }, None) => {
+                            before_images.push(BeforeImage {
+                                table_id,
+                                key: canonical_key.clone(),
+                                prev_row: None,
+                            });
+                            inserts.push(row.clone());
+                        }
+                    }
+                } else {
+                    match mutation {
+                        RowMutation::Upsert {
+                            row,
+                            is_synthetic_heap: true,
+                        } => {
+                            heap_inserts.push(row.clone());
+                        }
+                        RowMutation::Upsert {
+                            row,
+                            is_synthetic_heap: false,
+                        } => {
+                            if let Some(old_row) = table.rows.get(canonical_key).cloned()
+                                && old_row != *row
+                            {
+                                before_images.push(BeforeImage {
+                                    table_id,
+                                    key: canonical_key.clone(),
+                                    prev_row: Some(old_row.clone()),
+                                });
+                                updates.push((canonical_key.clone(), old_row, row.clone(), true));
+                            }
+                        }
+                        RowMutation::Delete => {
+                            if let Some(old_row) = table.rows.get(canonical_key).cloned() {
+                                before_images.push(BeforeImage {
+                                    table_id,
+                                    key: canonical_key.clone(),
+                                    prev_row: Some(old_row.clone()),
+                                });
+                                deletes.push((canonical_key.clone(), old_row));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !deletes.is_empty() {
+                table.delete_rows(&deletes)?;
+            }
+            if !updates.is_empty() {
+                table.apply_updates(updates)?;
+            }
+            for row in inserts {
+                table.insert_row(row)?;
+            }
+            if !heap_inserts.is_empty() {
+                let start_slot = table.next_row_id;
+                for (i, row) in heap_inserts.into_iter().enumerate() {
+                    let rid = pack_row_id(1, start_slot + i as u64);
+                    before_images.push(BeforeImage {
+                        table_id,
+                        key: encode_u64_key(rid).to_vec(),
+                        prev_row: None,
+                    });
+                    table.insert_row(row)?;
+                }
+            }
+        }
+        Ok(before_images)
+    }
+
     pub fn get_table(&self, name: &str) -> Result<&Table, SqlError> {
         match &self.inner {
-            CatalogInner::InMemory { tables } => tables
+            CatalogInner::InMemory { tables, .. } => tables
                 .get(name)
                 .ok_or_else(|| SqlError::unknown_table(name, None)),
             CatalogInner::Persistent(_) => Err(SqlError::unsupported(
@@ -774,7 +1068,7 @@ impl Catalog {
 
     pub fn get_table_mut(&mut self, name: &str) -> Result<&mut Table, SqlError> {
         match &mut self.inner {
-            CatalogInner::InMemory { tables } => tables
+            CatalogInner::InMemory { tables, .. } => tables
                 .get_mut(name)
                 .ok_or_else(|| SqlError::unknown_table(name, None)),
             CatalogInner::Persistent(_) => Err(SqlError::unsupported(
@@ -786,7 +1080,7 @@ impl Catalog {
 
     pub fn estimated_memory_bytes(&self) -> usize {
         match &self.inner {
-            CatalogInner::InMemory { tables } => {
+            CatalogInner::InMemory { tables, .. } => {
                 tables.values().map(Table::estimated_memory_bytes).sum()
             }
             CatalogInner::Persistent(store) => store.estimated_memory_bytes(),
@@ -794,11 +1088,35 @@ impl Catalog {
     }
 }
 
+/// Combined live MVCC + RowLockManager concurrency diagnostics exposed by `SharedCatalog::mvcc_metrics()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConcurrencyMetrics {
+    pub visible_seq: u64,
+    pub next_commit_seq: u64,
+    pub active_snapshots: usize,
+    pub retained_chains: usize,
+    pub retained_undo_entries: usize,
+    pub retained_undo_bytes: usize,
+    pub staged_commits: usize,
+    pub active_locks: usize,
+    pub active_waiters: usize,
+    pub deadlocks_detected: u64,
+    pub lock_timeouts: u64,
+    pub total_lock_waits: u64,
+}
+
 /// Thread-safe handle to a shared `Catalog` (in-memory or persistent) across concurrent sessions.
+///
+/// Obeys the strict Stage 6 global lock hierarchy:
+/// `L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> L2 (inner) -> L2.5 (mvcc) / L3 (wal::state) -> L4 (wal::io standalone)`.
 #[derive(Debug, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,
+    schema_lock: Arc<SchemaLock>,
+    checkpoint_gate: Arc<SchemaLock>,
     write_gate: Arc<WriteGate>,
+    lock_mgr: Arc<RowLockManager>,
+    mvcc: Arc<MvccVersionStore>,
     wal: Option<Arc<WalCoordinator>>,
 }
 
@@ -825,7 +1143,11 @@ impl SharedCatalog {
         };
         Self {
             inner: Arc::new(Mutex::new(catalog)),
+            schema_lock: Arc::new(SchemaLock::new()),
+            checkpoint_gate: Arc::new(SchemaLock::new()),
             write_gate,
+            lock_mgr: Arc::new(RowLockManager::new()),
+            mvcc: Arc::new(MvccVersionStore::new()),
             wal,
         }
     }
@@ -836,8 +1158,24 @@ impl SharedCatalog {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub fn schema_lock(&self) -> &Arc<SchemaLock> {
+        &self.schema_lock
+    }
+
+    pub fn checkpoint_gate(&self) -> &Arc<SchemaLock> {
+        &self.checkpoint_gate
+    }
+
     pub fn write_gate(&self) -> &Arc<WriteGate> {
         &self.write_gate
+    }
+
+    pub fn lock_mgr(&self) -> &Arc<RowLockManager> {
+        &self.lock_mgr
+    }
+
+    pub fn mvcc(&self) -> &Arc<MvccVersionStore> {
+        &self.mvcc
     }
 
     pub fn wal_coordinator(&self) -> Option<&Arc<WalCoordinator>> {
@@ -848,17 +1186,78 @@ impl SharedCatalog {
         self.wal.as_ref().map(|w| w.metrics())
     }
 
-    /// Completes a staged commit through `WalCoordinator` WITHOUT holding `SharedCatalog::lock()`
-    /// or `WriteGate` during `wal.sync_data()`, enabling full multi-writer group-commit batching.
-    pub fn commit_staged_ticket(&self, ticket: StagedCommitTicket) -> Result<(), StorageError> {
+    pub fn lock_metrics(&self) -> LockManagerMetrics {
+        self.lock_mgr.metrics()
+    }
+
+    pub fn mvcc_store_metrics(&self) -> MvccMetrics {
+        self.mvcc.metrics()
+    }
+
+    /// Returns unified MVCC undo-retention and row-lock diagnostics for observability & tests.
+    pub fn mvcc_metrics(&self) -> ConcurrencyMetrics {
+        let m = self.mvcc.metrics();
+        let l = self.lock_mgr.metrics();
+        ConcurrencyMetrics {
+            visible_seq: m.visible_seq,
+            next_commit_seq: m.next_commit_seq,
+            active_snapshots: m.active_snapshots,
+            retained_chains: m.retained_chains,
+            retained_undo_entries: m.retained_undo_entries,
+            retained_undo_bytes: m.retained_undo_bytes,
+            staged_commits: m.staged_commits,
+            active_locks: l.active_locks,
+            active_waiters: l.active_waiters,
+            deadlocks_detected: l.deadlocks_detected,
+            lock_timeouts: l.lock_wait_timeouts,
+            total_lock_waits: l.total_lock_waits,
+        }
+    }
+
+    /// Completes a staged commit through `WalCoordinator` WITHOUT holding `SharedCatalog::lock()`,
+    /// `CheckpointGate`, or row locks during `wal.sync_data()`, atomically advancing
+    /// `MvccVersionStore::visible_seq` (or unwinding staged undo on `AbortDiskFull`/`Halt`) under
+    /// `L2 -> L2.5`. Returns `Ok(needs_checkpoint)` so callers can drop `L0` before checkpointing.
+    pub fn commit_staged_ticket_no_checkpoint(
+        &self,
+        ticket: StagedCommitTicket,
+    ) -> Result<bool, StorageError> {
         let wal = Arc::clone(&ticket.wal);
         let res = wal.wait_or_lead(ticket, |action| {
             let mut cat = self.lock();
-            cat.persistent_store_mut()
-                .expect("staged ticket implies persistent catalog")
-                .apply_wal_action(action)
+            let store = cat
+                .persistent_store_mut()
+                .expect("staged ticket implies persistent catalog");
+            match action {
+                WalPublishAction::Publish { commit_lsns } => {
+                    let dirty = store.apply_wal_action(WalPublishAction::Publish {
+                        commit_lsns: commit_lsns.clone(),
+                    })?;
+                    self.mvcc.publish_synced_lsns(&commit_lsns);
+                    Ok(dirty)
+                }
+                WalPublishAction::AbortDiskFull { ticket_ids, reason } => {
+                    let r = store
+                        .apply_wal_action(WalPublishAction::AbortDiskFull { ticket_ids, reason })?;
+                    self.mvcc.rollback_all_staged();
+                    Ok(r)
+                }
+                WalPublishAction::Halt { ticket_ids, reason } => {
+                    let r =
+                        store.apply_wal_action(WalPublishAction::Halt { ticket_ids, reason })?;
+                    self.mvcc.rollback_all_staged();
+                    Ok(r)
+                }
+            }
         })?;
-        if res.needs_checkpoint {
+        Ok(res.needs_checkpoint)
+    }
+
+    /// Completes a staged commit through `WalCoordinator` WITHOUT holding `SharedCatalog::lock()`
+    /// or `WriteGate` during `wal.sync_data()`, enabling full multi-writer group-commit batching.
+    pub fn commit_staged_ticket(&self, ticket: StagedCommitTicket) -> Result<(), StorageError> {
+        let needs_checkpoint = self.commit_staged_ticket_no_checkpoint(ticket)?;
+        if needs_checkpoint {
             self.try_checkpoint()?;
         }
         Ok(())
@@ -877,7 +1276,7 @@ impl SharedCatalog {
     }
 
     /// Runs a synchronized 2-sync checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint` +
-    /// recycle) obeying the strict global lock order `L1 (WriteGate) -> L2 (Catalog) -> L3 -> L4`.
+    /// recycle) obeying the strict global lock order `L1.5 (CheckpointGate) -> L2 (Catalog) -> L3 -> L4`.
     pub fn checkpoint(&self) -> Result<(), StorageError> {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
@@ -887,6 +1286,7 @@ impl SharedCatalog {
     }
 
     fn run_checkpoint_inner(&self, wal: &Arc<WalCoordinator>) -> Result<(), StorageError> {
+        let _cp_write = self.checkpoint_gate.write();
         let _write_guard = self.write_gate.acquire();
         wal.wait_until_quiescent()?;
 
@@ -921,8 +1321,11 @@ impl SharedCatalog {
     }
 
     pub fn clear(&self) {
+        let _schema_guard = self.schema_lock.write();
+        let _cp_read = self.checkpoint_gate.read();
         let _guard = self.write_gate.acquire();
         self.lock().clear();
+        self.mvcc.clear();
     }
 
     pub fn table_count(&self) -> usize {

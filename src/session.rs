@@ -1,21 +1,29 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
+use std::time::Duration;
 
 use crate::ast::{
     AutocommitValue, CreateIndexStmt, CreateTableStmt, DeleteStmt, DropIndexStmt, Expr, Ident,
     InsertStmt, SelectStmt, SetStmt, Statement, UpdateStmt,
 };
 use crate::catalog::{Catalog, ColumnDef, IndexDef, SharedCatalog, Table, TableSchema};
-use crate::error::{Span, SqlError};
+use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
-    EvalCtx, QueryStore, coerce_for_column, eval_single_table_expr, eval_single_table_where,
-    execute_explain, execute_select, try_extract_dml_point_pk, validate_single_table_expr,
+    EvalCtx, QueryStore, SnapshotReadCtx, coerce_for_column, eval_single_table_expr,
+    eval_single_table_where, execute_explain, execute_select, try_extract_dml_point_pk,
+    validate_single_table_expr,
 };
 use crate::parser::parse_statement;
-use crate::storage::format::{decode_u64_key, encode_index_prefix};
-use crate::storage::tx::{TxOverlay, WriteLockGuard};
+use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix};
+use crate::storage::lock_mgr::{
+    DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, SchemaReadGuard, TxLockToken,
+};
+use crate::storage::mvcc::{
+    IsolationLevel, ReadViewGuard, RowMutation, TxWriteBuffer, is_synthetic_heap_key,
+};
+use crate::storage::tx::{TxOverlay, WalCoordinator};
 use crate::storage::{
     KeyedRow, PersistentStore, RowUpdateOp, TableLayoutMode, build_secondary_index_key,
     encode_raw_pk, encode_row_locator,
@@ -62,6 +70,10 @@ pub struct SessionConfig {
     /// Correctness oracle switch: when `true`, disables all index access paths and indexed joins,
     /// forcing full table scans (`ALL`) for differential comparison against indexed plans.
     pub force_full_scan: bool,
+    /// Bounded row-lock wait timeout in milliseconds (default: `5000` ms -> `1205 / HY000`).
+    pub lock_wait_timeout_ms: u64,
+    /// Session transaction isolation level (default: `IsolationLevel::RepeatableRead`).
+    pub isolation_level: IsolationLevel,
 }
 
 impl SessionConfig {
@@ -88,6 +100,8 @@ impl Default for SessionConfig {
             port: 0,
             collation_connection: "utf8mb4_bin".to_owned(),
             force_full_scan: false,
+            lock_wait_timeout_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
+            isolation_level: IsolationLevel::RepeatableRead,
         }
     }
 }
@@ -117,17 +131,115 @@ impl Deref for CatalogGuard<'_> {
 }
 
 #[derive(Debug)]
+struct ConcurrentTx {
+    tx_id: u64,
+    lock_token: TxLockToken,
+    schema_read_guard: Option<SchemaReadGuard>,
+    read_view: Option<ReadViewGuard>,
+    write_buf: TxWriteBuffer,
+    base_staged_epoch: Option<u64>,
+    counted_as_writer: bool,
+    wal: Option<Arc<WalCoordinator>>,
+    schema_cache: HashMap<String, (u32, TableSchema, TableLayoutMode)>,
+}
+
+impl ConcurrentTx {
+    fn new(sc: &SharedCatalog) -> Self {
+        let tx_id = sc.lock_mgr().alloc_tx_id();
+        Self {
+            tx_id,
+            lock_token: TxLockToken::new(tx_id, Arc::clone(sc.lock_mgr())),
+            schema_read_guard: None,
+            read_view: None,
+            write_buf: TxWriteBuffer::default(),
+            base_staged_epoch: None,
+            counted_as_writer: false,
+            wal: sc.wal_coordinator().cloned(),
+            schema_cache: HashMap::new(),
+        }
+    }
+
+    fn ensure_schema_read(&mut self, sc: &SharedCatalog) {
+        if self.schema_read_guard.is_none() {
+            self.schema_read_guard = Some(sc.schema_lock().read());
+        }
+    }
+
+    fn mark_writer(&mut self) {
+        if !self.counted_as_writer {
+            self.counted_as_writer = true;
+            if let Some(ref wal) = self.wal {
+                wal.inc_active_tx_writers();
+            }
+        }
+    }
+
+    fn release_writer_slot(&mut self) {
+        if self.counted_as_writer {
+            self.counted_as_writer = false;
+            if let Some(ref wal) = self.wal {
+                wal.dec_active_tx_writers();
+            }
+        }
+    }
+
+    fn observe_staged_epoch(&mut self, cat: &Catalog) {
+        if let Some(store) = cat.persistent_store()
+            && store.has_staged_commits()
+        {
+            self.base_staged_epoch.get_or_insert(store.staged_epoch());
+        }
+    }
+
+    fn get_or_load_table_meta(
+        &mut self,
+        sc: &SharedCatalog,
+        table_name: &str,
+        span: Option<Span>,
+    ) -> Result<(u32, TableSchema, TableLayoutMode), SqlError> {
+        if let Some(cached) = self.schema_cache.get(table_name) {
+            return Ok(cached.clone());
+        }
+        let meta = {
+            let cat = sc.lock();
+            if let Some(store) = cat.persistent_store() {
+                let e = store
+                    .get_latest_entry(table_name)
+                    .ok_or_else(|| SqlError::unknown_table(table_name, span))?;
+                (e.table_id, e.schema.clone(), e.layout_mode)
+            } else {
+                let tbl = cat
+                    .in_memory_tables()
+                    .expect("in-memory catalog")
+                    .get(table_name)
+                    .ok_or_else(|| SqlError::unknown_table(table_name, span))?;
+                (tbl.table_id, tbl.schema.clone(), tbl.layout_mode)
+            }
+        };
+        self.schema_cache
+            .insert(table_name.to_owned(), meta.clone());
+        Ok(meta)
+    }
+}
+
+impl Drop for ConcurrentTx {
+    fn drop(&mut self) {
+        self.lock_token.release_now();
+        self.release_writer_slot();
+    }
+}
+
+#[derive(Debug)]
 enum ActiveTxState {
     ReadOnly,
     Persistent {
-        write_guard: Option<WriteLockGuard>,
         overlay: Box<TxOverlay>,
     },
     InMemory {
-        write_guard: Option<WriteLockGuard>,
         tables: BTreeMap<String, Table>,
         has_writes: bool,
     },
+    Concurrent(Box<ConcurrentTx>),
 }
 
 #[derive(Debug)]
@@ -142,11 +254,9 @@ impl ActiveTx {
         }
     }
 
-    fn holds_write_guard(&self) -> bool {
-        match &self.state {
-            ActiveTxState::ReadOnly => false,
-            ActiveTxState::Persistent { write_guard, .. }
-            | ActiveTxState::InMemory { write_guard, .. } => write_guard.is_some(),
+    fn concurrent(sc: &SharedCatalog) -> Self {
+        Self {
+            state: ActiveTxState::Concurrent(Box::new(ConcurrentTx::new(sc))),
         }
     }
 }
@@ -236,13 +346,6 @@ impl Session {
         self.active_tx.is_some()
     }
 
-    fn acquire_write_guard(&self) -> Option<WriteLockGuard> {
-        match &self.catalog {
-            CatalogBackend::Owned(_) => None,
-            CatalogBackend::Shared(sc) => Some(sc.write_gate().acquire()),
-        }
-    }
-
     pub fn with_catalog<R>(&self, f: impl FnOnce(&Catalog) -> R) -> R {
         match &self.catalog {
             CatalogBackend::Owned(c) => f(c),
@@ -267,11 +370,7 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Owned(c) => c.flush(),
             CatalogBackend::Shared(sc) => {
-                if self
-                    .active_tx
-                    .as_ref()
-                    .is_some_and(ActiveTx::holds_write_guard)
-                {
+                if self.active_tx.is_some() {
                     return Ok(());
                 }
                 sc.flush()
@@ -318,53 +417,30 @@ impl Session {
         };
         match tx.state {
             ActiveTxState::ReadOnly => Ok(()),
-            ActiveTxState::InMemory {
-                write_guard,
-                tables,
-                has_writes,
-            } => {
-                if has_writes {
-                    match &mut self.catalog {
-                        CatalogBackend::Owned(c) => {
-                            if let Some(dst) = c.in_memory_tables_mut() {
-                                *dst = tables;
-                            }
-                        }
-                        CatalogBackend::Shared(sc) => {
-                            let mut cat = sc.lock();
-                            if let Some(dst) = cat.in_memory_tables_mut() {
-                                *dst = tables;
-                            }
-                        }
-                    }
+            ActiveTxState::InMemory { tables, has_writes } => {
+                if has_writes
+                    && let CatalogBackend::Owned(c) = &mut self.catalog
+                    && let Some(dst) = c.in_memory_tables_mut()
+                {
+                    *dst = tables;
                 }
-                drop(write_guard);
                 Ok(())
             }
-            ActiveTxState::Persistent {
-                write_guard,
-                overlay,
-            } => match &mut self.catalog {
-                CatalogBackend::Owned(cat) => cat
-                    .persistent_store_mut()
+            ActiveTxState::Persistent { overlay } => {
+                let CatalogBackend::Owned(cat) = &mut self.catalog else {
+                    unreachable!("ActiveTxState::Persistent is used only for Owned catalogs");
+                };
+                cat.persistent_store_mut()
                     .expect("persistent tx implies persistent catalog")
                     .commit_overlay_owned(*overlay)
-                    .map_err(SqlError::from),
-                CatalogBackend::Shared(sc) => {
-                    let ticket = {
-                        let mut cat = sc.lock();
-                        cat.persistent_store_mut()
-                            .expect("persistent tx implies persistent catalog")
-                            .stage_commit(*overlay)
-                            .map_err(SqlError::from)?
-                    };
-                    drop(write_guard);
-                    if let Some(ticket) = ticket {
-                        sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
-                    }
-                    Ok(())
-                }
-            },
+                    .map_err(SqlError::from)
+            }
+            ActiveTxState::Concurrent(ctx) => {
+                let CatalogBackend::Shared(sc) = &self.catalog else {
+                    unreachable!("ActiveTxState::Concurrent implies SharedCatalog");
+                };
+                commit_concurrent_tx(*ctx, sc)
+            }
         }
     }
 
@@ -377,40 +453,19 @@ impl Session {
             return Ok(());
         }
 
-        let write_guard = self.acquire_write_guard();
-        let new_state = match &self.catalog {
-            CatalogBackend::Owned(cat) => {
-                if let Some(store) = cat.persistent_store() {
-                    let overlay = store.begin_overlay().map_err(SqlError::from)?;
-                    ActiveTxState::Persistent {
-                        write_guard,
-                        overlay: Box::new(overlay),
-                    }
-                } else {
-                    let tables = cat.in_memory_tables().expect("in-memory catalog").clone();
-                    ActiveTxState::InMemory {
-                        write_guard,
-                        tables,
-                        has_writes: false,
-                    }
-                }
+        let CatalogBackend::Owned(cat) = &self.catalog else {
+            unreachable!("ensure_tx_overlay is only used for Owned catalogs");
+        };
+        let new_state = if let Some(store) = cat.persistent_store() {
+            let overlay = store.begin_overlay().map_err(SqlError::from)?;
+            ActiveTxState::Persistent {
+                overlay: Box::new(overlay),
             }
-            CatalogBackend::Shared(sc) => {
-                let cat = sc.lock();
-                if let Some(store) = cat.persistent_store() {
-                    let overlay = store.begin_overlay().map_err(SqlError::from)?;
-                    ActiveTxState::Persistent {
-                        write_guard,
-                        overlay: Box::new(overlay),
-                    }
-                } else {
-                    let tables = cat.in_memory_tables().expect("in-memory catalog").clone();
-                    ActiveTxState::InMemory {
-                        write_guard,
-                        tables,
-                        has_writes: false,
-                    }
-                }
+        } else {
+            let tables = cat.in_memory_tables().expect("in-memory catalog").clone();
+            ActiveTxState::InMemory {
+                tables,
+                has_writes: false,
             }
         };
 
@@ -507,7 +562,10 @@ impl Session {
                 if self.active_tx.is_some() {
                     self.commit_active_tx()?;
                 }
-                self.active_tx = Some(ActiveTx::read_only());
+                self.active_tx = Some(match &self.catalog {
+                    CatalogBackend::Owned(_) => ActiveTx::read_only(),
+                    CatalogBackend::Shared(sc) => ActiveTx::concurrent(sc),
+                });
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
                     changed_rows: 0,
@@ -650,16 +708,40 @@ impl Session {
                     }
                 }
             }
-            SetStmt::TransactionIsolation { level, span } => {
-                if level != "REPEATABLE READ" {
+            SetStmt::TransactionIsolation { level, span } => match level.as_str() {
+                "REPEATABLE READ" => {
+                    self.config.isolation_level = IsolationLevel::RepeatableRead;
+                }
+                "READ COMMITTED" => {
+                    self.config.isolation_level = IsolationLevel::ReadCommitted;
+                }
+                _ => {
                     return Err(SqlError::invalid_setting(
                         "transaction_isolation",
                         level,
-                        "only REPEATABLE READ is supported",
+                        "supported isolation levels: REPEATABLE READ, READ COMMITTED",
                         Some(*span),
                     ));
                 }
-            }
+            },
+            SetStmt::LockWaitTimeout { value, span } => match value {
+                AutocommitValue::Int(n) if *n >= 1 && *n <= 1_073_741_824 => {
+                    self.config.lock_wait_timeout_ms = (*n as u64).saturating_mul(1000);
+                }
+                _ => {
+                    let display = match value {
+                        AutocommitValue::Int(n) => n.to_string(),
+                        AutocommitValue::Ident(w) => (*w).to_owned(),
+                        AutocommitValue::Str(s) => s.as_ref().to_owned(),
+                    };
+                    return Err(SqlError::invalid_setting(
+                        "innodb_lock_wait_timeout",
+                        &display,
+                        "expected integer seconds between 1 and 1073741824",
+                        Some(*span),
+                    ));
+                }
+            },
             SetStmt::Autocommit { value, span } => {
                 let parsed = match value {
                     AutocommitValue::Int(1) => Some(true),
@@ -742,59 +824,135 @@ impl Session {
             }
         };
 
+        // SharedCatalog path: non-locking consistent MVCC ReadView snapshot + TxWriteBuffer overlay!
+        if let CatalogBackend::Shared(sc) = &self.catalog {
+            let sc = sc.clone();
+            if stmt.from.is_none() {
+                // Table-less expression/sysvar query (`SELECT 1`, `SELECT @@version`): zero locks!
+                let empty = BTreeMap::new();
+                let mut qs = QueryStore::InMemory {
+                    tables: &empty,
+                    snapshot: None,
+                };
+                return run(&mut qs);
+            }
+
+            // If autocommit=0 and no active tx yet, start an implicit transaction on first read
+            // (MySQL 8.4 parity for consistent reads under autocommit=0).
+            if self.active_tx.is_none() && !self.autocommit && !is_explain {
+                self.active_tx = Some(ActiveTx::concurrent(&sc));
+            }
+
+            if let Some(ActiveTx {
+                state: ActiveTxState::Concurrent(tx),
+            }) = self.active_tx.as_mut()
+            {
+                tx.ensure_schema_read(&sc);
+                let stmt_rv: Option<ReadViewGuard> = if is_explain {
+                    None
+                } else if self.config.isolation_level == IsolationLevel::RepeatableRead {
+                    if tx.read_view.is_none() {
+                        tx.read_view = Some(sc.mvcc().register_snapshot());
+                    }
+                    None
+                } else {
+                    Some(sc.mvcc().register_snapshot())
+                };
+                let snap_seq = stmt_rv
+                    .as_ref()
+                    .or(tx.read_view.as_ref())
+                    .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
+                let snap_ctx = SnapshotReadCtx {
+                    mvcc: sc.mvcc(),
+                    snap_seq,
+                    write_buf: Some(&tx.write_buf),
+                };
+
+                let mut cat = sc.lock();
+                return if let Some(store) = cat.persistent_store_mut() {
+                    let mut qs = QueryStore::Persistent {
+                        store,
+                        overlay: None,
+                        snapshot: Some(snap_ctx),
+                    };
+                    run(&mut qs)
+                } else {
+                    let tables = cat.in_memory_tables().expect("in-memory catalog");
+                    let mut qs = QueryStore::InMemory {
+                        tables,
+                        snapshot: Some(snap_ctx),
+                    };
+                    run(&mut qs)
+                };
+            }
+
+            // Autocommit SELECT / EXPLAIN on SharedCatalog: statement-scoped SchemaLock::read + ReadView!
+            let _schema_guard = sc.schema_lock().read();
+            let stmt_rv = sc.mvcc().register_snapshot();
+            let snap_ctx = SnapshotReadCtx {
+                mvcc: sc.mvcc(),
+                snap_seq: stmt_rv.snap_seq(),
+                write_buf: None,
+            };
+            let mut cat = sc.lock();
+            return if let Some(store) = cat.persistent_store_mut() {
+                let mut qs = QueryStore::Persistent {
+                    store,
+                    overlay: None,
+                    snapshot: Some(snap_ctx),
+                };
+                run(&mut qs)
+            } else {
+                let tables = cat.in_memory_tables().expect("in-memory catalog");
+                let mut qs = QueryStore::InMemory {
+                    tables,
+                    snapshot: Some(snap_ctx),
+                };
+                run(&mut qs)
+            };
+        }
+
+        // Owned single-session catalog path (Stage 1-5 single-owner CLI / FaultDisk tests).
         match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::InMemory { tables, .. }) => {
-                let mut qs = QueryStore::InMemory { tables };
+                let mut qs = QueryStore::InMemory {
+                    tables,
+                    snapshot: None,
+                };
                 run(&mut qs)
             }
-            Some(ActiveTxState::Persistent { overlay, .. }) => match &mut self.catalog {
-                CatalogBackend::Owned(cat) => {
-                    let store = cat.persistent_store_mut().expect("persistent catalog");
+            Some(ActiveTxState::Persistent { overlay }) => {
+                let CatalogBackend::Owned(cat) = &mut self.catalog else {
+                    unreachable!();
+                };
+                let store = cat.persistent_store_mut().expect("persistent catalog");
+                let mut qs = QueryStore::Persistent {
+                    store,
+                    overlay: Some(overlay),
+                    snapshot: None,
+                };
+                run(&mut qs)
+            }
+            _ => {
+                let CatalogBackend::Owned(cat) = &mut self.catalog else {
+                    unreachable!();
+                };
+                if let Some(store) = cat.persistent_store_mut() {
                     let mut qs = QueryStore::Persistent {
                         store,
-                        overlay: Some(overlay),
+                        overlay: None,
+                        snapshot: None,
+                    };
+                    run(&mut qs)
+                } else {
+                    let tables = cat.in_memory_tables().expect("in-memory catalog");
+                    let mut qs = QueryStore::InMemory {
+                        tables,
+                        snapshot: None,
                     };
                     run(&mut qs)
                 }
-                CatalogBackend::Shared(sc) => {
-                    let mut cat = sc.lock();
-                    let store = cat.persistent_store_mut().expect("persistent catalog");
-                    let mut qs = QueryStore::Persistent {
-                        store,
-                        overlay: Some(overlay),
-                    };
-                    run(&mut qs)
-                }
-            },
-            _ => match &mut self.catalog {
-                CatalogBackend::Owned(cat) => {
-                    if let Some(store) = cat.persistent_store_mut() {
-                        let mut qs = QueryStore::Persistent {
-                            store,
-                            overlay: None,
-                        };
-                        run(&mut qs)
-                    } else {
-                        let tables = cat.in_memory_tables().expect("in-memory catalog");
-                        let mut qs = QueryStore::InMemory { tables };
-                        run(&mut qs)
-                    }
-                }
-                CatalogBackend::Shared(sc) => {
-                    let mut cat = sc.lock();
-                    if let Some(store) = cat.persistent_store_mut() {
-                        let mut qs = QueryStore::Persistent {
-                            store,
-                            overlay: None,
-                        };
-                        run(&mut qs)
-                    } else {
-                        let tables = cat.in_memory_tables().expect("in-memory catalog");
-                        let mut qs = QueryStore::InMemory { tables };
-                        run(&mut qs)
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -809,7 +967,6 @@ impl Session {
             self.commit_active_tx()?;
         }
 
-        let write_guard = self.acquire_write_guard();
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 if cat.has_table(&schema.name) {
@@ -826,7 +983,10 @@ impl Session {
                 })
             }
             CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let schema_write = sc.schema_lock().write();
                 let maybe_ticket = {
+                    let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     if let Some(store) = cat.persistent_store_mut() {
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
@@ -851,9 +1011,15 @@ impl Session {
                         None
                     }
                 };
-                drop(write_guard);
-                if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
+                let needs_cp = if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket_no_checkpoint(ticket)
+                        .map_err(SqlError::from)?
+                } else {
+                    false
+                };
+                drop(schema_write);
+                if needs_cp {
+                    sc.try_checkpoint().map_err(SqlError::from)?;
                 }
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
@@ -873,7 +1039,6 @@ impl Session {
             self.commit_active_tx()?;
         }
 
-        let write_guard = self.acquire_write_guard();
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 if let Some(store) = cat.persistent_store_mut() {
@@ -896,7 +1061,10 @@ impl Session {
                 })
             }
             CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let schema_write = sc.schema_lock().write();
                 let maybe_ticket = {
+                    let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     if let Some(store) = cat.persistent_store_mut() {
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
@@ -912,9 +1080,15 @@ impl Session {
                         None
                     }
                 };
-                drop(write_guard);
-                if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
+                let needs_cp = if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket_no_checkpoint(ticket)
+                        .map_err(SqlError::from)?
+                } else {
+                    false
+                };
+                drop(schema_write);
+                if needs_cp {
+                    sc.try_checkpoint().map_err(SqlError::from)?;
                 }
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
@@ -930,7 +1104,6 @@ impl Session {
             self.commit_active_tx()?;
         }
 
-        let write_guard = self.acquire_write_guard();
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 if let Some(store) = cat.persistent_store_mut() {
@@ -966,7 +1139,10 @@ impl Session {
                 })
             }
             CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let schema_write = sc.schema_lock().write();
                 let maybe_ticket = {
+                    let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     if let Some(store) = cat.persistent_store_mut() {
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
@@ -994,9 +1170,15 @@ impl Session {
                         None
                     }
                 };
-                drop(write_guard);
-                if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
+                let needs_cp = if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket_no_checkpoint(ticket)
+                        .map_err(SqlError::from)?
+                } else {
+                    false
+                };
+                drop(schema_write);
+                if needs_cp {
+                    sc.try_checkpoint().map_err(SqlError::from)?;
                 }
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
@@ -1014,8 +1196,14 @@ impl Session {
     ) -> Result<QueryOutput, SqlError> {
         let strict_mode = self.config.strict_mode;
 
+        if matches!(self.catalog, CatalogBackend::Shared(_)) {
+            return self.exec_shared_dml(|tx, sc, ctx| {
+                exec_insert_concurrent(tx, sc, ctx, strict_mode, stmt, params)
+            });
+        }
+
         if self.active_tx.is_none() && self.autocommit {
-            return self.exec_autocommit_dml(
+            return self.exec_autocommit_dml_owned(
                 |tables, ctx| exec_insert_in_memory(tables, ctx, strict_mode, stmt, params),
                 |store, overlay, ctx| {
                     exec_insert_persistent(store, overlay, ctx, strict_mode, stmt, params)
@@ -1023,7 +1211,7 @@ impl Session {
             );
         }
 
-        self.exec_tx_dml(
+        self.exec_tx_dml_owned(
             |tables, ctx| exec_insert_in_memory(tables, ctx, strict_mode, stmt, params),
             |store, overlay, ctx| {
                 exec_insert_persistent(store, overlay, ctx, strict_mode, stmt, params)
@@ -1036,14 +1224,19 @@ impl Session {
         stmt: &UpdateStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        if matches!(self.catalog, CatalogBackend::Shared(_)) {
+            return self
+                .exec_shared_dml(|tx, sc, ctx| exec_update_concurrent(tx, sc, ctx, stmt, params));
+        }
+
         if self.active_tx.is_none() && self.autocommit {
-            return self.exec_autocommit_dml(
+            return self.exec_autocommit_dml_owned(
                 |tables, ctx| exec_update_in_memory(tables, ctx, stmt, params),
                 |store, overlay, ctx| exec_update_persistent(store, overlay, ctx, stmt, params),
             );
         }
 
-        self.exec_tx_dml(
+        self.exec_tx_dml_owned(
             |tables, ctx| exec_update_in_memory(tables, ctx, stmt, params),
             |store, overlay, ctx| exec_update_persistent(store, overlay, ctx, stmt, params),
         )
@@ -1054,20 +1247,96 @@ impl Session {
         stmt: &DeleteStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        if matches!(self.catalog, CatalogBackend::Shared(_)) {
+            return self
+                .exec_shared_dml(|tx, sc, ctx| exec_delete_concurrent(tx, sc, ctx, stmt, params));
+        }
+
         if self.active_tx.is_none() && self.autocommit {
-            return self.exec_autocommit_dml(
+            return self.exec_autocommit_dml_owned(
                 |tables, ctx| exec_delete_in_memory(tables, ctx, stmt, params),
                 |store, overlay, ctx| exec_delete_persistent(store, overlay, ctx, stmt, params),
             );
         }
 
-        self.exec_tx_dml(
+        self.exec_tx_dml_owned(
             |tables, ctx| exec_delete_in_memory(tables, ctx, stmt, params),
             |store, overlay, ctx| exec_delete_persistent(store, overlay, ctx, stmt, params),
         )
     }
 
-    fn exec_autocommit_dml<FMem, FPers>(
+    fn exec_shared_dml<F>(&mut self, f: F) -> Result<QueryOutput, SqlError>
+    where
+        F: FnOnce(&mut ConcurrentTx, &SharedCatalog, EvalCtx<'_>) -> Result<QueryOutput, SqlError>,
+    {
+        let CatalogBackend::Shared(sc_ref) = &self.catalog else {
+            unreachable!("exec_shared_dml requires SharedCatalog");
+        };
+        let sc = sc_ref.clone();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+        };
+
+        // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
+        if self.active_tx.is_none() && self.autocommit {
+            let mut tx = ConcurrentTx::new(&sc);
+            tx.ensure_schema_read(&sc);
+            tx.mark_writer();
+            tx.write_buf.begin_statement();
+            let output = match f(&mut tx, &sc, ctx) {
+                Ok(out) => {
+                    tx.write_buf.commit_statement();
+                    out
+                }
+                Err(err) => {
+                    drop(tx);
+                    return Err(err);
+                }
+            };
+            commit_concurrent_tx(tx, &sc)?;
+            return Ok(output);
+        }
+
+        // Explicit transaction (`BEGIN`) or `autocommit = 0`.
+        if self.active_tx.is_none() {
+            self.active_tx = Some(ActiveTx::concurrent(&sc));
+        }
+
+        let res = {
+            let Some(ActiveTx {
+                state: ActiveTxState::Concurrent(tx),
+            }) = self.active_tx.as_mut()
+            else {
+                unreachable!("SharedCatalog active_tx is always Concurrent");
+            };
+            tx.ensure_schema_read(&sc);
+            tx.mark_writer();
+            tx.write_buf.begin_statement();
+            match f(tx, &sc, ctx) {
+                Ok(out) => {
+                    tx.write_buf.commit_statement();
+                    Ok(out)
+                }
+                Err(err) => {
+                    if err.category != ErrorCategory::Deadlock {
+                        tx.write_buf.rollback_statement(tx.tx_id, sc.lock_mgr());
+                    }
+                    Err(err)
+                }
+            }
+        };
+
+        // MySQL InnoDB parity: Deadlock (1213/40001) rolls back the ENTIRE transaction!
+        if let Err(ref err) = res
+            && err.category == ErrorCategory::Deadlock
+        {
+            self.active_tx = None;
+        }
+        res
+    }
+
+    fn exec_autocommit_dml_owned<FMem, FPers>(
         &mut self,
         f_mem: FMem,
         f_pers: FPers,
@@ -1080,49 +1349,27 @@ impl Session {
             EvalCtx<'_>,
         ) -> Result<QueryOutput, SqlError>,
     {
-        let write_guard = self.acquire_write_guard();
         let ctx = EvalCtx {
             config: &self.config,
             autocommit: self.autocommit,
         };
-        match &mut self.catalog {
-            CatalogBackend::Owned(cat) => {
-                if let Some(store) = cat.persistent_store_mut() {
-                    let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
-                    let output = f_pers(store, &mut overlay, ctx)?;
-                    store
-                        .commit_overlay_owned(overlay)
-                        .map_err(SqlError::from)?;
-                    Ok(output)
-                } else {
-                    let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
-                    f_mem(tables, ctx)
-                }
-            }
-            CatalogBackend::Shared(sc) => {
-                let (output, maybe_ticket) = {
-                    let mut cat = sc.lock();
-                    if let Some(store) = cat.persistent_store_mut() {
-                        let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
-                        let output = f_pers(store, &mut overlay, ctx)?;
-                        let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
-                        (output, ticket)
-                    } else {
-                        let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
-                        let output = f_mem(tables, ctx)?;
-                        (output, None)
-                    }
-                };
-                drop(write_guard);
-                if let Some(ticket) = maybe_ticket {
-                    sc.commit_staged_ticket(ticket).map_err(SqlError::from)?;
-                }
-                Ok(output)
-            }
+        let CatalogBackend::Owned(cat) = &mut self.catalog else {
+            unreachable!();
+        };
+        if let Some(store) = cat.persistent_store_mut() {
+            let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+            let output = f_pers(store, &mut overlay, ctx)?;
+            store
+                .commit_overlay_owned(overlay)
+                .map_err(SqlError::from)?;
+            Ok(output)
+        } else {
+            let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
+            f_mem(tables, ctx)
         }
     }
 
-    fn exec_tx_dml<FMem, FPers>(
+    fn exec_tx_dml_owned<FMem, FPers>(
         &mut self,
         f_mem: FMem,
         f_pers: FPers,
@@ -1145,20 +1392,13 @@ impl Session {
             autocommit: self.autocommit,
         };
         let res = match &mut self.active_tx.as_mut().expect("active tx").state {
-            ActiveTxState::Persistent { overlay, .. } => {
+            ActiveTxState::Persistent { overlay } => {
                 overlay.begin_statement();
-                let exec_res = match &mut self.catalog {
-                    CatalogBackend::Owned(cat) => {
-                        let store = cat.persistent_store_mut().expect("persistent catalog");
-                        f_pers(store, overlay, ctx)
-                    }
-                    CatalogBackend::Shared(sc) => {
-                        let mut cat = sc.lock();
-                        let store = cat.persistent_store_mut().expect("persistent catalog");
-                        f_pers(store, overlay, ctx)
-                    }
+                let CatalogBackend::Owned(cat) = &mut self.catalog else {
+                    unreachable!();
                 };
-                match exec_res {
+                let store = cat.persistent_store_mut().expect("persistent catalog");
+                match f_pers(store, overlay, ctx) {
                     Ok(out) => {
                         overlay.commit_statement();
                         Ok(out)
@@ -1169,9 +1409,7 @@ impl Session {
                     }
                 }
             }
-            ActiveTxState::InMemory {
-                tables, has_writes, ..
-            } => {
+            ActiveTxState::InMemory { tables, has_writes } => {
                 let backup = tables.clone();
                 match f_mem(tables, ctx) {
                     Ok(out) => {
@@ -1184,12 +1422,14 @@ impl Session {
                     }
                 }
             }
-            ActiveTxState::ReadOnly => unreachable!("ensure_tx_overlay initialized state"),
+            ActiveTxState::ReadOnly | ActiveTxState::Concurrent(_) => {
+                unreachable!("ensure_tx_overlay initialized owned state")
+            }
         };
 
         if res.is_err() {
             let should_downgrade = match self.active_tx.as_ref().map(|t| &t.state) {
-                Some(ActiveTxState::Persistent { overlay, .. }) => overlay.is_clean(),
+                Some(ActiveTxState::Persistent { overlay }) => overlay.is_clean(),
                 Some(ActiveTxState::InMemory { has_writes, .. }) => !*has_writes,
                 _ => false,
             };
@@ -2141,6 +2381,770 @@ fn exec_delete_persistent(
             .delete_rows_in_tx(overlay, &schema.name, &matched)
             .map_err(SqlError::from)?;
     }
+    Ok(QueryOutput::Exec {
+        matched_rows: count,
+        changed_rows: count,
+        affected_rows: count,
+    })
+}
+
+// ============================================================================
+// Stage 6 Concurrent Execution (Per-Row Locking, Logical Write Buffer, ELR Commit)
+// ============================================================================
+
+fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), SqlError> {
+    if tx.write_buf.is_empty() {
+        tx.lock_token.release_now();
+        tx.release_writer_slot();
+        drop(tx);
+        return Ok(());
+    }
+
+    let maybe_ticket = {
+        let _cp_read = sc.checkpoint_gate().read();
+        let mut cat = sc.lock();
+        if let Some(store) = cat.persistent_store_mut() {
+            sc.mvcc()
+                .check_undo_budget(tx.write_buf.approx_bytes)
+                .map_err(SqlError::from)?;
+            if let Some(expected_epoch) = tx.base_staged_epoch
+                && store.staged_epoch() != expected_epoch
+            {
+                return Err(SqlError::from(StorageError::DiskFull(
+                    "transaction aborted because an earlier staged WAL batch failed".to_owned(),
+                )));
+            }
+            let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+            let before_images = store
+                .apply_logical_write_buffer_in_tx(&mut overlay, &tx.write_buf)
+                .map_err(SqlError::from)?;
+            let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
+            if let Some(ref t) = ticket {
+                sc.mvcc().stage_commit(t.commit_lsn, before_images);
+            }
+            ticket
+        } else {
+            sc.mvcc()
+                .check_undo_budget(tx.write_buf.approx_bytes)
+                .map_err(SqlError::from)?;
+            let before_images = cat
+                .apply_logical_write_buffer_in_memory(&tx.write_buf)
+                .map_err(SqlError::from)?;
+            if !before_images.is_empty() {
+                sc.mvcc().commit_immediate(before_images);
+            }
+            None
+        }
+    }; // L2 and L1.5 released!
+
+    // Early Lock Release (ELR): release per-row locks right after FIFO WAL enqueue and BEFORE
+    // blocking on `wal.sync_data()`!
+    tx.lock_token.release_now();
+    tx.release_writer_slot();
+
+    let needs_cp = if let Some(ticket) = maybe_ticket {
+        sc.commit_staged_ticket_no_checkpoint(ticket)
+            .map_err(SqlError::from)?
+    } else {
+        false
+    };
+
+    // Unregister ReadView (reclaiming undo) and drop SchemaLock::read BEFORE auto-checkpoint.
+    drop(tx);
+    if needs_cp {
+        sc.try_checkpoint().map_err(SqlError::from)?;
+    }
+    Ok(())
+}
+
+fn acquire_tx_lock(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    key: LockKey,
+    timeout: Duration,
+) -> Result<(), SqlError> {
+    let newly_acquired = sc.lock_mgr().acquire(tx.tx_id, key.clone(), timeout)?;
+    if newly_acquired {
+        tx.write_buf.record_stmt_lock(key);
+    }
+    Ok(())
+}
+
+fn get_latest_row_by_canonical_key(
+    cat: &mut Catalog,
+    schema: &TableSchema,
+    ck: &[u8],
+) -> Result<Option<Vec<Value>>, SqlError> {
+    if is_synthetic_heap_key(ck) {
+        return Ok(None);
+    }
+    if schema.pk_index.is_some() {
+        if let Some(store) = cat.persistent_store_mut() {
+            Ok(store
+                .get_latest_keyed_row_by_pk(&schema.name, ck)
+                .map_err(SqlError::from)?
+                .map(|(_, row)| row))
+        } else {
+            Ok(cat
+                .in_memory_tables()
+                .expect("in-memory catalog")
+                .get(&schema.name)
+                .and_then(|t| t.get_by_pk(ck))
+                .cloned())
+        }
+    } else if let Some(store) = cat.persistent_store_mut() {
+        store
+            .get_latest_row_by_primary_key(&schema.name, ck)
+            .map_err(SqlError::from)
+    } else {
+        Ok(cat
+            .in_memory_tables()
+            .expect("in-memory catalog")
+            .get(&schema.name)
+            .and_then(|t| t.rows.get(ck))
+            .cloned())
+    }
+}
+
+fn get_latest_row_overlaid(
+    cat: &mut Catalog,
+    tx: &ConcurrentTx,
+    table_id: u32,
+    schema: &TableSchema,
+    ck: &[u8],
+) -> Result<Option<Vec<Value>>, SqlError> {
+    if let Some(m) = tx.write_buf.get_mutation(table_id, ck) {
+        return Ok(match m {
+            RowMutation::Upsert { row, .. } => Some(row.clone()),
+            RowMutation::Delete => None,
+        });
+    }
+    get_latest_row_by_canonical_key(cat, schema, ck)
+}
+
+fn scan_latest_canonical_rows(
+    cat: &mut Catalog,
+    schema: &TableSchema,
+    layout_mode: TableLayoutMode,
+    table_id: u32,
+    write_buf: &TxWriteBuffer,
+) -> Result<Vec<KeyedRow>, SqlError> {
+    let raw = if let Some(store) = cat.persistent_store_mut() {
+        store
+            .scan_latest_rows(&schema.name)
+            .map_err(SqlError::from)?
+    } else {
+        cat.in_memory_tables()
+            .expect("in-memory catalog")
+            .get(&schema.name)
+            .ok_or_else(|| SqlError::unknown_table(&schema.name, None))?
+            .scan_all_keyed()
+    };
+    let needs_pk_rekey = schema.pk_index.is_some() && layout_mode == TableLayoutMode::RowId;
+    let mut map: BTreeMap<Vec<u8>, Vec<Value>> = BTreeMap::new();
+    for (k, row) in raw {
+        let ck = if needs_pk_rekey {
+            encode_raw_pk(schema, &row)
+                .map_err(SqlError::from)?
+                .unwrap_or(k)
+        } else {
+            k
+        };
+        map.insert(ck, row);
+    }
+    if let Some(muts) = write_buf.table_mutations(table_id) {
+        for (k, m) in muts {
+            match m {
+                RowMutation::Upsert { row, .. } => {
+                    map.insert(k.clone(), row.clone());
+                }
+                RowMutation::Delete => {
+                    map.remove(k);
+                }
+            }
+        }
+    }
+    Ok(map.into_iter().collect())
+}
+
+fn pk_exists_in_concurrent_tx(
+    cat: &mut Catalog,
+    tx: &ConcurrentTx,
+    table_id: u32,
+    schema: &TableSchema,
+    raw_pk: &[u8],
+    excluded_cks: &HashSet<&[u8]>,
+) -> Result<bool, SqlError> {
+    if excluded_cks.contains(raw_pk) {
+        return Ok(false);
+    }
+    if let Some(m) = tx.write_buf.get_mutation(table_id, raw_pk) {
+        return Ok(matches!(m, RowMutation::Upsert { .. }));
+    }
+    if let Some(store) = cat.persistent_store_mut() {
+        store
+            .latest_contains_key(&schema.name, raw_pk)
+            .map_err(SqlError::from)
+    } else {
+        Ok(cat
+            .in_memory_tables()
+            .expect("in-memory catalog")
+            .get(&schema.name)
+            .is_some_and(|t| t.contains_pk(raw_pk)))
+    }
+}
+
+fn unique_key_exists_in_concurrent_tx(
+    cat: &mut Catalog,
+    tx: &ConcurrentTx,
+    table_id: u32,
+    schema: &TableSchema,
+    idx_pos: usize,
+    prefix: &[u8],
+    excluded_cks: &HashSet<&[u8]>,
+) -> Result<bool, SqlError> {
+    let idx = &schema.indexes[idx_pos];
+    if let Some(muts) = tx.write_buf.table_mutations(table_id) {
+        for (buf_ck, m) in muts {
+            if excluded_cks.contains(buf_ck.as_slice()) {
+                continue;
+            }
+            if let RowMutation::Upsert { row: buf_row, .. } = m {
+                let (buf_prefix, buf_null) =
+                    encode_index_prefix(buf_row, &schema.columns, &idx.columns)
+                        .map_err(SqlError::from)?;
+                if !buf_null && buf_prefix == prefix {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    let owner_ck = if let Some(store) = cat.persistent_store_mut() {
+        store
+            .latest_unique_prefix_canonical_key(&schema.name, idx_pos, prefix)
+            .map_err(SqlError::from)?
+    } else {
+        cat.in_memory_tables()
+            .expect("in-memory catalog")
+            .get(&schema.name)
+            .map(|t| t.unique_prefix_canonical_key(idx_pos, prefix))
+            .transpose()
+            .map_err(SqlError::from)?
+            .flatten()
+    };
+
+    if let Some(ck) = owner_ck {
+        if excluded_cks.contains(ck.as_slice()) {
+            return Ok(false);
+        }
+        // If this tx deleted or updated `ck`, its current state was already checked in write_buf!
+        if tx.write_buf.get_mutation(table_id, &ck).is_some() {
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn exec_insert_concurrent(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    ctx: EvalCtx<'_>,
+    strict_mode: bool,
+    stmt: &InsertStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let (table_id, schema, layout_mode) =
+        tx.get_or_load_table_meta(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+
+    let staged =
+        stage_and_validate_insert_rows(&schema, layout_mode, ctx, strict_mode, stmt, params)?;
+
+    // Collect all primary-row & unique-key locks required by this INSERT batch (with L2 NOT held!).
+    let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
+    let mut lock_keys: Vec<LockKey> = Vec::with_capacity(staged.len());
+    for (maybe_pk, row) in &staged {
+        if let Some(raw_pk) = maybe_pk {
+            lock_keys.push(LockKey::PrimaryRow {
+                table_id,
+                key: raw_pk.clone(),
+            });
+        }
+        for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+            if !idx.unique {
+                continue;
+            }
+            let (prefix, has_null) =
+                encode_index_prefix(row, &schema.columns, &idx.columns).map_err(SqlError::from)?;
+            if !has_null {
+                lock_keys.push(LockKey::UniqueKey {
+                    table_id,
+                    index_id: idx_pos as u32,
+                    key: prefix,
+                });
+            }
+        }
+    }
+
+    for lk in lock_keys {
+        acquire_tx_lock(tx, sc, lk, lock_timeout)?;
+    }
+
+    // Brief L2 locking check for PK & UNIQUE conflicts against latest committed/staged + write_buf.
+    {
+        let mut cat = sc.lock();
+        tx.observe_staged_epoch(&cat);
+        let empty_excl: HashSet<&[u8]> = HashSet::new();
+        for (maybe_pk, row) in &staged {
+            if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, maybe_pk.as_ref())
+                && pk_exists_in_concurrent_tx(
+                    &mut cat,
+                    tx,
+                    table_id,
+                    &schema,
+                    pk_bytes,
+                    &empty_excl,
+                )?
+            {
+                return Err(SqlError::duplicate_primary_key(
+                    &schema.name,
+                    &row[pk_col].to_string(),
+                ));
+            }
+            for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                if !idx.unique {
+                    continue;
+                }
+                let (prefix, has_null) = encode_index_prefix(row, &schema.columns, &idx.columns)
+                    .map_err(SqlError::from)?;
+                if !has_null
+                    && unique_key_exists_in_concurrent_tx(
+                        &mut cat,
+                        tx,
+                        table_id,
+                        &schema,
+                        idx_pos,
+                        &prefix,
+                        &empty_excl,
+                    )?
+                {
+                    return Err(SqlError::duplicate_key(
+                        &schema.name,
+                        &idx.name,
+                        &format_index_tuple_display(row, &idx.columns),
+                    ));
+                }
+            }
+        }
+    } // Release L2!
+
+    let inserted = staged.len() as u64;
+    for (maybe_pk, row) in staged {
+        match maybe_pk {
+            Some(raw_pk) => {
+                tx.write_buf.record_upsert(table_id, raw_pk, row, false)?;
+            }
+            None => {
+                tx.write_buf.record_synthetic_heap_insert(table_id, row)?;
+            }
+        }
+    }
+
+    Ok(QueryOutput::Exec {
+        matched_rows: inserted,
+        changed_rows: inserted,
+        affected_rows: inserted,
+    })
+}
+
+struct PreparedConcurrentUpdate {
+    old_ck: Vec<u8>,
+    new_ck: Vec<u8>,
+    new_row: Vec<Value>,
+    changed: bool,
+    pk_changed: bool,
+}
+
+fn exec_update_concurrent(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    ctx: EvalCtx<'_>,
+    stmt: &UpdateStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let (table_id, schema, layout_mode) =
+        tx.get_or_load_table_meta(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+
+    // Validate SET columns & expressions and WHERE upfront (zero locks needed).
+    let mut target_cols = Vec::with_capacity(stmt.assignments.len());
+    for assign in &stmt.assignments {
+        let (idx, _) = schema
+            .find_column(assign.column.name.as_ref())
+            .ok_or_else(|| {
+                SqlError::unknown_column(
+                    assign.column.name.as_ref(),
+                    "field list",
+                    Some(assign.column.span),
+                )
+            })?;
+        validate_single_table_expr(&assign.value, Some(&schema), ctx, params, "field list")?;
+        target_cols.push(idx);
+    }
+    if let Some(ref w) = stmt.where_clause {
+        validate_single_table_expr(w, Some(&schema), ctx, params, "where clause")?;
+    }
+
+    // 1. Identify candidate canonical keys (O(1) point-PK fast path skips pre-scan completely!).
+    let (candidates, is_point_pk): (Vec<Vec<u8>>, bool) = if let Some(ref w) = stmt.where_clause
+        && let Some(opt_pk) = try_extract_dml_point_pk(w, &schema, ctx, params)?
+    {
+        match opt_pk {
+            None => {
+                return Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                });
+            }
+            Some(raw_pk) => (vec![raw_pk], true),
+        }
+    } else {
+        let all = {
+            let mut cat = sc.lock();
+            scan_latest_canonical_rows(&mut cat, &schema, layout_mode, table_id, &tx.write_buf)?
+        };
+        let mut cands = Vec::new();
+        for (ck, row) in all {
+            let keep = match stmt.where_clause.as_ref() {
+                Some(w) => eval_single_table_where(w, &schema, &row, ctx, params)?,
+                None => true,
+            };
+            if keep {
+                cands.push(ck);
+            }
+        }
+        (cands, false)
+    };
+
+    // 2. Acquire per-row exclusive write locks in L1 (with L2 NOT held!).
+    let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
+    for ck in &candidates {
+        if !is_synthetic_heap_key(ck) {
+            acquire_tx_lock(
+                tx,
+                sc,
+                LockKey::PrimaryRow {
+                    table_id,
+                    key: ck.clone(),
+                },
+                lock_timeout,
+            )?;
+        }
+    }
+
+    // 3. Brief L2 locking current re-read (seeing ELR staged writes -> 0 lost updates!).
+    let matched: Vec<(Vec<u8>, Vec<Value>)> = {
+        let mut cat = sc.lock();
+        tx.observe_staged_epoch(&cat);
+        let mut out = Vec::with_capacity(candidates.len());
+        for ck in candidates {
+            if let Some(latest_row) = get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
+            {
+                let still_matches = match stmt.where_clause.as_ref() {
+                    Some(w) if !is_point_pk => {
+                        eval_single_table_where(w, &schema, &latest_row, ctx, params)?
+                    }
+                    _ => true,
+                };
+                if still_matches {
+                    out.push((ck, latest_row));
+                }
+            }
+        }
+        out
+    }; // Release L2!
+
+    // 4. Evaluate SET assignments & coerce values (zero locks held).
+    let strict_mode = ctx.config.strict_mode;
+    let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
+    let mut prepared: Vec<PreparedConcurrentUpdate> = Vec::with_capacity(matched.len());
+    let mut pk_changed_any = false;
+    let mut unique_changed_any = false;
+
+    for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
+        let mut new_row = old_row.clone();
+        for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
+            let eval_val = eval_single_table_expr(
+                &assign.value,
+                Some(&schema),
+                Some(old_row.as_slice()),
+                ctx,
+                params,
+                "field list",
+            )?;
+            new_row[col_idx] =
+                coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?;
+        }
+
+        let new_ck = if schema.pk_index.is_some() {
+            encode_raw_pk(&schema, &new_row)
+                .map_err(SqlError::from)?
+                .expect("table with PK encodes PK")
+        } else {
+            old_ck.clone()
+        };
+        let pk_changed = new_ck != old_ck;
+        if pk_changed {
+            pk_changed_any = true;
+        }
+
+        // Validate secondary key sizes up front and detect UNIQUE column changes.
+        let changed = new_row != old_row;
+        for idx in &schema.indexes {
+            let (_, new_prefix, new_null) =
+                build_secondary_index_key(layout_mode, &schema, &idx.columns, &new_row, dummy_rid)
+                    .map_err(SqlError::from)?;
+            if changed && idx.unique {
+                let (old_prefix, old_null) =
+                    encode_index_prefix(&old_row, &schema.columns, &idx.columns)
+                        .map_err(SqlError::from)?;
+                if new_null != old_null || new_prefix != old_prefix {
+                    unique_changed_any = true;
+                }
+            }
+        }
+
+        prepared.push(PreparedConcurrentUpdate {
+            old_ck,
+            new_ck,
+            new_row,
+            changed,
+            pk_changed,
+        });
+    }
+
+    let matched_rows = prepared.len() as u64;
+    let changed_rows = prepared.iter().filter(|u| u.changed).count() as u64;
+    let affected_rows = if ctx.config.found_rows {
+        matched_rows
+    } else {
+        changed_rows
+    };
+
+    // 5. If PK or any UNIQUE column changed, lock new keys in L1 and validate under brief L2!
+    if changed_rows > 0 && (pk_changed_any || unique_changed_any) {
+        let mut extra_locks: Vec<LockKey> = Vec::new();
+        for u in &prepared {
+            if !u.changed {
+                continue;
+            }
+            if u.pk_changed {
+                extra_locks.push(LockKey::PrimaryRow {
+                    table_id,
+                    key: u.new_ck.clone(),
+                });
+            }
+            if unique_changed_any {
+                for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                    if !idx.unique {
+                        continue;
+                    }
+                    let (new_prefix, new_null) =
+                        encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
+                            .map_err(SqlError::from)?;
+                    if !new_null {
+                        extra_locks.push(LockKey::UniqueKey {
+                            table_id,
+                            index_id: idx_pos as u32,
+                            key: new_prefix,
+                        });
+                    }
+                }
+            }
+        }
+        for lk in extra_locks {
+            acquire_tx_lock(tx, sc, lk, lock_timeout)?;
+        }
+
+        let mut cat = sc.lock();
+        tx.observe_staged_epoch(&cat);
+        let removed_cks: HashSet<&[u8]> = prepared.iter().map(|u| u.old_ck.as_slice()).collect();
+
+        if pk_changed_any {
+            let pk_col = schema.pk_index.expect("pk_changed_any implies pk_index");
+            let mut new_pk_set: HashSet<&[u8]> = HashSet::with_capacity(prepared.len());
+            for u in &prepared {
+                if !new_pk_set.insert(u.new_ck.as_slice())
+                    || (!removed_cks.contains(u.new_ck.as_slice())
+                        && pk_exists_in_concurrent_tx(
+                            &mut cat,
+                            tx,
+                            table_id,
+                            &schema,
+                            &u.new_ck,
+                            &removed_cks,
+                        )?)
+                {
+                    return Err(SqlError::duplicate_primary_key(
+                        &schema.name,
+                        &u.new_row[pk_col].to_string(),
+                    ));
+                }
+            }
+        }
+
+        if unique_changed_any {
+            for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                if !idx.unique {
+                    continue;
+                }
+                let mut batch_seen: HashSet<Vec<u8>> = HashSet::with_capacity(prepared.len());
+                for u in &prepared {
+                    let (new_prefix, has_null) =
+                        encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
+                            .map_err(SqlError::from)?;
+                    if has_null {
+                        continue;
+                    }
+                    if !batch_seen.insert(new_prefix.clone())
+                        || unique_key_exists_in_concurrent_tx(
+                            &mut cat,
+                            tx,
+                            table_id,
+                            &schema,
+                            idx_pos,
+                            &new_prefix,
+                            &removed_cks,
+                        )?
+                    {
+                        return Err(SqlError::duplicate_key(
+                            &schema.name,
+                            &idx.name,
+                            &format_index_tuple_display(&u.new_row, &idx.columns),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Buffer validated row changes into private `TxWriteBuffer`!
+    if changed_rows > 0 {
+        if pk_changed_any {
+            let new_ck_set: HashSet<Vec<u8>> = prepared
+                .iter()
+                .filter(|u| u.changed)
+                .map(|u| u.new_ck.clone())
+                .collect();
+            for u in &prepared {
+                if u.changed && u.pk_changed && !new_ck_set.contains(&u.old_ck) {
+                    tx.write_buf.record_delete(table_id, u.old_ck.clone())?;
+                }
+            }
+        }
+        for u in prepared {
+            if u.changed {
+                let is_synth = is_synthetic_heap_key(&u.new_ck);
+                tx.write_buf
+                    .record_upsert(table_id, u.new_ck, u.new_row, is_synth)?;
+            }
+        }
+    }
+
+    Ok(QueryOutput::Exec {
+        matched_rows,
+        changed_rows,
+        affected_rows,
+    })
+}
+
+fn exec_delete_concurrent(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    ctx: EvalCtx<'_>,
+    stmt: &DeleteStmt<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let (table_id, schema, layout_mode) =
+        tx.get_or_load_table_meta(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+
+    if let Some(ref w) = stmt.where_clause {
+        validate_single_table_expr(w, Some(&schema), ctx, params, "where clause")?;
+    }
+
+    let (candidates, is_point_pk): (Vec<Vec<u8>>, bool) = if let Some(ref w) = stmt.where_clause
+        && let Some(opt_pk) = try_extract_dml_point_pk(w, &schema, ctx, params)?
+    {
+        match opt_pk {
+            None => {
+                return Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                });
+            }
+            Some(raw_pk) => (vec![raw_pk], true),
+        }
+    } else {
+        let all = {
+            let mut cat = sc.lock();
+            scan_latest_canonical_rows(&mut cat, &schema, layout_mode, table_id, &tx.write_buf)?
+        };
+        let mut cands = Vec::new();
+        for (ck, row) in all {
+            let keep = match stmt.where_clause.as_ref() {
+                Some(w) => eval_single_table_where(w, &schema, &row, ctx, params)?,
+                None => true,
+            };
+            if keep {
+                cands.push(ck);
+            }
+        }
+        (cands, false)
+    };
+
+    let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
+    for ck in &candidates {
+        if !is_synthetic_heap_key(ck) {
+            acquire_tx_lock(
+                tx,
+                sc,
+                LockKey::PrimaryRow {
+                    table_id,
+                    key: ck.clone(),
+                },
+                lock_timeout,
+            )?;
+        }
+    }
+
+    let to_delete: Vec<Vec<u8>> = {
+        let mut cat = sc.lock();
+        tx.observe_staged_epoch(&cat);
+        let mut out = Vec::with_capacity(candidates.len());
+        for ck in candidates {
+            if let Some(latest_row) = get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
+            {
+                let still_matches = match stmt.where_clause.as_ref() {
+                    Some(w) if !is_point_pk => {
+                        eval_single_table_where(w, &schema, &latest_row, ctx, params)?
+                    }
+                    _ => true,
+                };
+                if still_matches {
+                    out.push(ck);
+                }
+            }
+        }
+        out
+    };
+
+    let count = to_delete.len() as u64;
+    for ck in to_delete {
+        tx.write_buf.record_delete(table_id, ck)?;
+    }
+
     Ok(QueryOutput::Exec {
         matched_rows: count,
         changed_rows: count,

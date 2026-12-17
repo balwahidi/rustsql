@@ -12,7 +12,9 @@ pub mod session;
 pub mod storage;
 pub mod types;
 
-pub use catalog::{Catalog, ColumnDef, IndexDef, SharedCatalog, Table, TableSchema};
+pub use catalog::{
+    Catalog, ColumnDef, ConcurrencyMetrics, IndexDef, SharedCatalog, Table, TableSchema,
+};
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;
 pub use parser::parse_statement;
@@ -26,6 +28,11 @@ pub use session::{
 };
 pub use storage::btree::BTreeStats;
 pub use storage::format::StorageError;
+pub use storage::lock_mgr::{
+    DEFAULT_LOCK_WAIT_TIMEOUT_MS, DEFAULT_MAX_LOCKS_PER_TX, LockKey, LockManagerMetrics,
+    RowLockManager,
+};
+pub use storage::mvcc::{DEFAULT_MAX_UNDO_BYTES, IsolationLevel, MvccMetrics, MvccVersionStore};
 pub use storage::tx::WalMetrics;
 pub use storage::wal::{FaultDiskBackend, FaultPageStore, FaultWalStore, RecoveryReport};
 pub use storage::{

@@ -103,6 +103,10 @@ pub enum StorageError {
     },
     WalHalted(String),
     DiskFull(String),
+    UndoBudgetExceeded {
+        retained_bytes: usize,
+        max_bytes: usize,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -177,6 +181,13 @@ impl fmt::Display for StorageError {
                 )
             }
             Self::DiskFull(reason) => write!(f, "storage disk full: {reason}"),
+            Self::UndoBudgetExceeded {
+                retained_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "MVCC undo version store exceeded memory budget ({retained_bytes} bytes > {max_bytes} bytes)"
+            ),
         }
     }
 }
@@ -202,6 +213,10 @@ impl From<StorageError> for SqlError {
             StorageError::TransactionTooLarge { .. } => {
                 SqlError::new(ErrorCategory::Storage, 1197, "HY000", err.to_string(), None)
             }
+            StorageError::UndoBudgetExceeded {
+                retained_bytes,
+                max_bytes,
+            } => SqlError::undo_budget_exceeded(retained_bytes, max_bytes),
             other => SqlError::storage(other.to_string()),
         }
     }

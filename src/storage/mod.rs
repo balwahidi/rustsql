@@ -1,5 +1,7 @@
 pub mod btree;
 pub mod format;
+pub mod lock_mgr;
+pub mod mvcc;
 pub mod pager;
 pub mod tx;
 pub mod wal;
@@ -17,12 +19,14 @@ use crate::storage::format::{
     encode_index_prefix, encode_pk_locator, encode_row, encode_u64_key, next_prefix_key,
     pack_row_id,
 };
+use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
     DEFAULT_MAX_CACHED_PAGES, FilePageStore, PageAccess, PageStore, Pager,
 };
 use crate::storage::tx::{
     DEFAULT_CHECKPOINT_WAL_BYTES, DEFAULT_MAX_TX_DIRTY_PAGES, OverlayPager, ReadOverlayPager,
-    StagedCommitTicket, TxOverlay, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
+    ReadStagedPager, StagedCommitTicket, TxOverlay, WalCoordinator, WalMetrics, WalPublishAction,
+    WriteGate,
 };
 use crate::storage::wal::{
     FileWalStore, MemWalStore, RecoveryReport, WAL_HEADER_SIZE, WalHeader, WalStore,
@@ -410,6 +414,18 @@ impl PersistentStore {
         self.halted_error.is_some() || self.wal.is_halted()
     }
 
+    pub fn staged_epoch(&self) -> u64 {
+        self.staged_epoch
+    }
+
+    pub fn has_staged_commits(&self) -> bool {
+        !self.staged.is_empty()
+    }
+
+    pub fn get_latest_entry(&self, name: &str) -> Option<&CatalogEntry> {
+        self.latest_entries_for_writer().get(name)
+    }
+
     pub fn set_checkpoint_wal_bytes(&self, bytes: u64) {
         self.wal.set_checkpoint_wal_bytes(bytes);
     }
@@ -553,6 +569,424 @@ impl PersistentStore {
             }
             None => BTree::contains_key(&mut self.pager, lookup_root, raw_pk),
         }
+    }
+
+    /// Locking current-read: looks up the latest (committed + in-flight ELR staged) row by `raw_pk`.
+    pub fn get_latest_keyed_row_by_pk(
+        &mut self,
+        table_name: &str,
+        raw_pk: &[u8],
+    ) -> Result<Option<KeyedRow>, StorageError> {
+        let entry = self
+            .latest_entries_for_writer()
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        if self.staged_pages.is_empty() {
+            get_keyed_row_by_pk_with_pager(&mut self.pager, &entry, raw_pk)
+        } else {
+            let sb = self.latest_superblock_for_writer();
+            let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
+            get_keyed_row_by_pk_with_pager(&mut reader, &entry, raw_pk)
+        }
+    }
+
+    /// Locking current-read: looks up a row directly by its primary B+ tree key (`raw_pk` for
+    /// Clustered, 8-byte `row_id` for RowId/heap) across committed + ELR staged pages.
+    pub fn get_latest_row_by_primary_key(
+        &mut self,
+        table_name: &str,
+        primary_key: &[u8],
+    ) -> Result<Option<Vec<Value>>, StorageError> {
+        let entry = self
+            .latest_entries_for_writer()
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        let raw = if self.staged_pages.is_empty() {
+            BTree::get(&mut self.pager, entry.root_page_id, primary_key)?
+        } else {
+            let sb = self.latest_superblock_for_writer();
+            let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
+            BTree::get(&mut reader, entry.root_page_id, primary_key)?
+        };
+        raw.map(|b| decode_row(&b, &entry.schema.columns))
+            .transpose()
+    }
+
+    /// Locking current-read: checks whether `raw_pk` exists in latest committed + ELR staged state.
+    pub fn latest_contains_key(
+        &mut self,
+        table_name: &str,
+        raw_pk: &[u8],
+    ) -> Result<bool, StorageError> {
+        let entry = self
+            .latest_entries_for_writer()
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?;
+        let lookup_root = if entry.pk_index_root_page != INVALID_PAGE_ID {
+            entry.pk_index_root_page
+        } else {
+            entry.root_page_id
+        };
+        if self.staged_pages.is_empty() {
+            BTree::contains_key(&mut self.pager, lookup_root, raw_pk)
+        } else {
+            let sb = self.latest_superblock_for_writer();
+            let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
+            BTree::contains_key(&mut reader, lookup_root, raw_pk)
+        }
+    }
+
+    /// Locking current-read: scans all rows across latest committed + ELR staged state.
+    pub fn scan_latest_rows(&mut self, table_name: &str) -> Result<Vec<KeyedRow>, StorageError> {
+        let entry = self
+            .latest_entries_for_writer()
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        if self.staged_pages.is_empty() {
+            scan_rows_with_pager(&mut self.pager, &entry)
+        } else {
+            let sb = self.latest_superblock_for_writer();
+            let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
+            scan_rows_with_pager(&mut reader, &entry)
+        }
+    }
+
+    /// Locking current-read: probes secondary unique index `idx_pos` for `prefix` across latest
+    /// committed + ELR staged state and returns the owning row's canonical key (`raw_pk` if the
+    /// table has a PK, else 8-byte `row_id`).
+    pub fn latest_unique_prefix_canonical_key(
+        &mut self,
+        table_name: &str,
+        idx_pos: usize,
+        prefix: &[u8],
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let entry = self
+            .latest_entries_for_writer()
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        if self.staged_pages.is_empty() {
+            unique_prefix_canonical_key_with_pager(&mut self.pager, &entry, idx_pos, prefix)
+        } else {
+            let sb = self.latest_superblock_for_writer();
+            let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
+            unique_prefix_canonical_key_with_pager(&mut reader, &entry, idx_pos, prefix)
+        }
+    }
+
+    /// Scans committed `Pager` (at `visible_seq`) PK range returning `(raw_pk, row)` pairs for
+    /// exact MVCC snapshot merging.
+    pub fn scan_committed_pk_range_keyed(
+        &mut self,
+        table_name: &str,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<Vec<KeyedRow>, StorageError> {
+        let entry = self
+            .entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        if entry.pk_index_root_page != INVALID_PAGE_ID {
+            let pk_entries = BTree::scan_range_limit(
+                &mut self.pager,
+                entry.pk_index_root_page,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                None,
+            )?;
+            let mut out = Vec::with_capacity(pk_entries.len());
+            for (raw_pk, rid_bytes) in pk_entries {
+                let Some(val_bytes) = BTree::get(&mut self.pager, entry.root_page_id, &rid_bytes)?
+                else {
+                    return Err(StorageError::CorruptPage {
+                        page_id: entry.root_page_id,
+                        reason: format!(
+                            "PK map points to missing RowID in table '{}'",
+                            entry.schema.name
+                        ),
+                    });
+                };
+                out.push((raw_pk, decode_row(&val_bytes, &entry.schema.columns)?));
+            }
+            Ok(out)
+        } else {
+            let raw_entries = BTree::scan_range_limit(
+                &mut self.pager,
+                entry.root_page_id,
+                start,
+                start_inc,
+                end,
+                end_inc,
+                None,
+            )?;
+            let mut out = Vec::with_capacity(raw_entries.len());
+            for (k, val_bytes) in raw_entries {
+                out.push((k, decode_row(&val_bytes, &entry.schema.columns)?));
+            }
+            Ok(out)
+        }
+    }
+
+    /// Scans committed `Pager` (at `visible_seq`) secondary index `idx_pos` returning
+    /// `(canonical_key, full_row)` pairs for exact MVCC snapshot merging.
+    pub fn scan_committed_secondary_keyed(
+        &mut self,
+        table_name: &str,
+        idx_pos: usize,
+        start: Option<&[u8]>,
+        start_inc: bool,
+        end: Option<&[u8]>,
+        end_inc: bool,
+    ) -> Result<Vec<KeyedRow>, StorageError> {
+        let entry = self
+            .entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        let idx_def = &entry.schema.indexes[idx_pos];
+        let clustered_pk_type = if entry.layout_mode == TableLayoutMode::Clustered {
+            entry
+                .schema
+                .pk_index
+                .map(|c| entry.schema.columns[c].col_type)
+        } else {
+            None
+        };
+        let raw_entries = BTree::scan_range_limit(
+            &mut self.pager,
+            idx_def.root_page_id,
+            start,
+            start_inc,
+            end,
+            end_inc,
+            None,
+        )?;
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for (sec_key, _) in raw_entries {
+            let (_, loc) = decode_secondary_index_key(
+                &sec_key,
+                &entry.schema.columns,
+                &idx_def.columns,
+                clustered_pk_type,
+            )?;
+            let primary_key: &[u8] = match &loc {
+                DecodedLocator::Clustered { raw_pk, .. } => raw_pk.as_slice(),
+                DecodedLocator::RowId { raw_key, .. } => raw_key.as_slice(),
+            };
+            let Some(val_bytes) = BTree::get(&mut self.pager, entry.root_page_id, primary_key)?
+            else {
+                return Err(StorageError::CorruptPage {
+                    page_id: entry.root_page_id,
+                    reason: format!(
+                        "secondary index '{}.{}' points to missing primary row",
+                        entry.schema.name, idx_def.name
+                    ),
+                });
+            };
+            let row = decode_row(&val_bytes, &entry.schema.columns)?;
+            let canonical_key = match loc {
+                DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
+                DecodedLocator::RowId { raw_key, .. } => {
+                    if entry.schema.pk_index.is_some() {
+                        encode_raw_pk(&entry.schema, &row)?.unwrap_or_else(|| raw_key.to_vec())
+                    } else {
+                        raw_key.to_vec()
+                    }
+                }
+            };
+            out.push((canonical_key, row));
+        }
+        Ok(out)
+    }
+
+    /// Materializes a Stage 6 logical `TxWriteBuffer` into a fresh `TxOverlay` during the brief
+    /// `L2` commit critical section, updating primary B+ trees, PK maps, and secondary indexes
+    /// while capturing exact pre-mutation `BeforeImage`s for `MvccVersionStore`.
+    pub fn apply_logical_write_buffer_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        write_buf: &TxWriteBuffer,
+    ) -> Result<Vec<BeforeImage>, StorageError> {
+        let mut before_images = Vec::new();
+
+        for (&table_id, key_muts) in write_buf.tables() {
+            if key_muts.is_empty() {
+                continue;
+            }
+            let entry = overlay
+                .staged_entries
+                .values()
+                .find(|e| e.table_id == table_id)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("missing catalog entry for table_id {table_id}"),
+                })?
+                .clone();
+            let table_name = entry.schema.name.clone();
+            let has_pk = entry.schema.pk_index.is_some();
+
+            let mut deletes: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+            let mut updates: Vec<RowUpdateOp> = Vec::new();
+            let mut inserts: Vec<(Option<Vec<u8>>, Vec<Value>)> = Vec::new();
+            let mut heap_inserts: Vec<Vec<Value>> = Vec::new();
+
+            for (canonical_key, mutation) in key_muts {
+                if has_pk {
+                    let existing =
+                        self.get_keyed_row_by_pk_in_tx(Some(overlay), &table_name, canonical_key)?;
+                    match (mutation, existing) {
+                        (RowMutation::Delete, Some((primary_key, old_row))) => {
+                            before_images.push(BeforeImage {
+                                table_id,
+                                key: canonical_key.clone(),
+                                prev_row: Some(old_row.clone()),
+                            });
+                            deletes.push((primary_key, old_row));
+                        }
+                        (RowMutation::Delete, None) => {}
+                        (RowMutation::Upsert { row, .. }, Some((primary_key, old_row))) => {
+                            if old_row != *row {
+                                before_images.push(BeforeImage {
+                                    table_id,
+                                    key: canonical_key.clone(),
+                                    prev_row: Some(old_row.clone()),
+                                });
+                                updates.push(RowUpdateOp {
+                                    old_primary_key: primary_key,
+                                    old_row,
+                                    new_row: row.clone(),
+                                    changed: true,
+                                });
+                            }
+                        }
+                        (RowMutation::Upsert { row, .. }, None) => {
+                            before_images.push(BeforeImage {
+                                table_id,
+                                key: canonical_key.clone(),
+                                prev_row: None,
+                            });
+                            inserts.push((Some(canonical_key.clone()), row.clone()));
+                        }
+                    }
+                } else {
+                    match mutation {
+                        RowMutation::Upsert {
+                            row,
+                            is_synthetic_heap: true,
+                        } => {
+                            heap_inserts.push(row.clone());
+                        }
+                        RowMutation::Upsert {
+                            row,
+                            is_synthetic_heap: false,
+                        } => {
+                            let old_raw = {
+                                let mut reader = ReadOverlayPager::new(
+                                    &mut self.pager,
+                                    &self.staged_pages,
+                                    overlay,
+                                );
+                                BTree::get(&mut reader, entry.root_page_id, canonical_key)?
+                            };
+                            if let Some(bytes) = old_raw {
+                                let old_row = decode_row(&bytes, &entry.schema.columns)?;
+                                if old_row != *row {
+                                    before_images.push(BeforeImage {
+                                        table_id,
+                                        key: canonical_key.clone(),
+                                        prev_row: Some(old_row.clone()),
+                                    });
+                                    updates.push(RowUpdateOp {
+                                        old_primary_key: canonical_key.clone(),
+                                        old_row,
+                                        new_row: row.clone(),
+                                        changed: true,
+                                    });
+                                }
+                            }
+                        }
+                        RowMutation::Delete => {
+                            let old_raw = {
+                                let mut reader = ReadOverlayPager::new(
+                                    &mut self.pager,
+                                    &self.staged_pages,
+                                    overlay,
+                                );
+                                BTree::get(&mut reader, entry.root_page_id, canonical_key)?
+                            };
+                            if let Some(bytes) = old_raw {
+                                let old_row = decode_row(&bytes, &entry.schema.columns)?;
+                                before_images.push(BeforeImage {
+                                    table_id,
+                                    key: canonical_key.clone(),
+                                    prev_row: Some(old_row.clone()),
+                                });
+                                deletes.push((canonical_key.clone(), old_row));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !deletes.is_empty() {
+                self.delete_rows_in_tx(overlay, &table_name, &deletes)?;
+            }
+            if !updates.is_empty() {
+                self.apply_row_updates_in_tx(overlay, &table_name, updates)?;
+            }
+            if !inserts.is_empty() {
+                self.insert_rows_in_tx(overlay, &table_name, inserts)?;
+            }
+            if !heap_inserts.is_empty() {
+                let start_slot = overlay
+                    .staged_entries
+                    .get(&table_name)
+                    .expect("validated table")
+                    .next_row_id;
+                for i in 0..heap_inserts.len() {
+                    let rid = pack_row_id(1, start_slot + i as u64);
+                    before_images.push(BeforeImage {
+                        table_id,
+                        key: encode_u64_key(rid).to_vec(),
+                        prev_row: None,
+                    });
+                }
+                let rows: Vec<(Option<Vec<u8>>, Vec<Value>)> =
+                    heap_inserts.into_iter().map(|r| (None, r)).collect();
+                self.insert_rows_in_tx(overlay, &table_name, rows)?;
+            }
+        }
+
+        Ok(before_images)
     }
 
     /// Scans all `(primary_tree_key, decoded_row)` entries. For `RowId` wide-PK tables, walks
@@ -1768,6 +2202,56 @@ fn get_keyed_row_by_pk_with_pager<P: PageAccess + ?Sized>(
         primary_key_bytes,
         decode_row(&raw, &entry.schema.columns)?,
     )))
+}
+
+fn unique_prefix_canonical_key_with_pager<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    idx_pos: usize,
+    prefix: &[u8],
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let idx_def = &entry.schema.indexes[idx_pos];
+    let hi = next_prefix_key(prefix);
+    let found = BTree::scan_range_limit(
+        pager,
+        idx_def.root_page_id,
+        Some(prefix),
+        true,
+        hi.as_deref(),
+        false,
+        Some(1),
+    )?;
+    let Some((sec_key, _)) = found.into_iter().next() else {
+        return Ok(None);
+    };
+    let clustered_pk_type = if entry.layout_mode == TableLayoutMode::Clustered {
+        entry
+            .schema
+            .pk_index
+            .map(|c| entry.schema.columns[c].col_type)
+    } else {
+        None
+    };
+    let (_, loc) = decode_secondary_index_key(
+        &sec_key,
+        &entry.schema.columns,
+        &idx_def.columns,
+        clustered_pk_type,
+    )?;
+    match loc {
+        DecodedLocator::Clustered { raw_pk, .. } => Ok(Some(raw_pk)),
+        DecodedLocator::RowId { raw_key, .. } => {
+            if entry.schema.pk_index.is_some() {
+                let Some(val_bytes) = BTree::get(pager, entry.root_page_id, &raw_key)? else {
+                    return Ok(None);
+                };
+                let row = decode_row(&val_bytes, &entry.schema.columns)?;
+                Ok(encode_raw_pk(&entry.schema, &row)?)
+            } else {
+                Ok(Some(raw_key.to_vec()))
+            }
+        }
+    }
 }
 
 fn scan_rows_with_pager<P: PageAccess + ?Sized>(
