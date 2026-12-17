@@ -24,7 +24,8 @@ use crate::types::{
     parse_date_str, parse_datetime_str, ymd_to_days, ymdhms_us_to_datetime,
 };
 pub use crate::types::{
-    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_VAR_STRING,
+    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_JSON, MYSQL_TYPE_TIMESTAMP,
+    MYSQL_TYPE_VAR_STRING,
 };
 
 // MySQL binary prepared statement & connection-reset command bytes.
@@ -47,7 +48,6 @@ pub const MYSQL_TYPE_INT24: u8 = 0x09;
 pub const MYSQL_TYPE_YEAR: u8 = 0x0D;
 pub const MYSQL_TYPE_VARCHAR: u8 = 0x0F;
 pub const MYSQL_TYPE_BIT: u8 = 0x10;
-pub const MYSQL_TYPE_JSON: u8 = 0xF5;
 pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xF6;
 pub const MYSQL_TYPE_ENUM: u8 = 0xF7;
 pub const MYSQL_TYPE_SET: u8 = 0xF8;
@@ -501,17 +501,29 @@ fn decode_binary_param(
                 })?;
             Ok(Value::DateTime(us))
         }
-        MYSQL_TYPE_VAR_STRING
-        | MYSQL_TYPE_STRING
-        | MYSQL_TYPE_VARCHAR
-        | MYSQL_TYPE_TINY_BLOB
+        MYSQL_TYPE_JSON => {
+            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let raw = take_bytes(pos, len)?;
+            let s = std::str::from_utf8(raw).map_err(|_| {
+                SqlError::invalid_json_text("Invalid UTF-8 in JSON parameter", None)
+            })?;
+            let canonical = crate::json::parse_and_canonicalize(s, None)?;
+            Ok(Value::Json(canonical.into_boxed_str()))
+        }
+        MYSQL_TYPE_TINY_BLOB
         | MYSQL_TYPE_MEDIUM_BLOB
         | MYSQL_TYPE_LONG_BLOB
         | MYSQL_TYPE_BLOB
-        | MYSQL_TYPE_JSON
-        | MYSQL_TYPE_ENUM
-        | MYSQL_TYPE_SET
         | MYSQL_TYPE_BIT => {
+            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let raw = take_bytes(pos, len)?;
+            Ok(Value::Bytes(raw.to_vec().into_boxed_slice()))
+        }
+        MYSQL_TYPE_VAR_STRING
+        | MYSQL_TYPE_STRING
+        | MYSQL_TYPE_VARCHAR
+        | MYSQL_TYPE_ENUM
+        | MYSQL_TYPE_SET => {
             let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
             let raw = take_bytes(pos, len)?;
             let s = std::str::from_utf8(raw)
@@ -557,6 +569,8 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     Value::Date(d) => d as i8,
                     Value::DateTime(us) => us as i8,
                     Value::Text(ref s) => s.parse::<i8>().unwrap_or(0),
+                    Value::Json(ref s) => s.parse::<i8>().unwrap_or(0),
+                    Value::Bytes(_) => 0,
                     Value::Null => unreachable!(),
                 };
                 buf.push(v as u8);
@@ -571,6 +585,8 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     Value::Date(d) => d,
                     Value::DateTime(us) => us as i32,
                     Value::Text(ref s) => s.parse::<i32>().unwrap_or(0),
+                    Value::Json(ref s) => s.parse::<i32>().unwrap_or(0),
+                    Value::Bytes(_) => 0,
                     Value::Null => unreachable!(),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -585,6 +601,8 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     Value::Date(d) => i64::from(d),
                     Value::DateTime(us) => us,
                     Value::Text(ref s) => s.parse::<i64>().unwrap_or(0),
+                    Value::Json(ref s) => s.parse::<i64>().unwrap_or(0),
+                    Value::Bytes(_) => 0,
                     Value::Null => unreachable!(),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -599,6 +617,8 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     Value::Date(d) => f64::from(d),
                     Value::DateTime(us) => us as f64,
                     Value::Text(ref s) => s.parse::<f64>().unwrap_or(0.0),
+                    Value::Json(ref s) => s.parse::<f64>().unwrap_or(0.0),
+                    Value::Bytes(_) => 0.0,
                     Value::Null => unreachable!(),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -640,6 +660,19 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
             }
             ColumnType::Varchar(_) | ColumnType::Text => match val {
                 Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Json(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Bytes(b) => write_lenenc_str(&mut buf, b),
+                other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
+            },
+            ColumnType::Json => match val {
+                Value::Json(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
+            },
+            ColumnType::Blob | ColumnType::VarBinary(_) | ColumnType::Binary(_) => match val {
+                Value::Bytes(b) => write_lenenc_str(&mut buf, b),
+                Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Json(s) => write_lenenc_str(&mut buf, s.as_bytes()),
                 other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
             },
         }

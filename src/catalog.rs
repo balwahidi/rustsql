@@ -23,6 +23,12 @@ use crate::storage::{
 };
 use crate::types::{ColumnMeta, ColumnType, Value, format_date, format_datetime};
 
+/// Mutable borrows of an in-memory catalog's table and view maps.
+pub type InMemoryTablesAndViewsMut<'a> = (
+    &'a mut BTreeMap<String, Table>,
+    &'a mut BTreeMap<String, ViewDef>,
+);
+
 /// Definition of one column in a table schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDef {
@@ -45,13 +51,14 @@ pub struct IndexDef {
     pub root_page_id: u32,
 }
 
-/// Referential action executed when a referenced parent row is deleted.
+/// Referential action executed when a referenced parent row is deleted or updated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum OnDeleteAction {
     Restrict = 1,
     Cascade = 2,
     NoAction = 3,
+    SetNull = 4,
 }
 
 impl OnDeleteAction {
@@ -60,6 +67,7 @@ impl OnDeleteAction {
             1 => Some(Self::Restrict),
             2 => Some(Self::Cascade),
             3 => Some(Self::NoAction),
+            4 => Some(Self::SetNull),
             _ => None,
         }
     }
@@ -69,25 +77,103 @@ impl OnDeleteAction {
             Self::Restrict => "RESTRICT",
             Self::Cascade => "CASCADE",
             Self::NoAction => "NO ACTION",
+            Self::SetNull => "SET NULL",
         }
     }
 }
 
-/// Definition of a single-column foreign key constraint on a child table.
+/// Definition of a single-column or composite foreign key constraint on a child table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyDef {
     pub name: String,
-    /// Column index into the child table's `TableSchema::columns`.
-    pub column: usize,
+    /// Ordered child column indices into the child table's `TableSchema::columns` (non-empty).
+    pub columns: Vec<usize>,
     /// Referenced parent table name.
     pub ref_table: String,
-    /// Referenced column name in the parent table.
-    pub ref_column: String,
+    /// Ordered referenced parent column names (same length as `columns`).
+    pub ref_columns: Vec<String>,
     pub on_delete: OnDeleteAction,
+    pub on_update: OnDeleteAction,
+}
+
+impl ForeignKeyDef {
+    pub fn format_col_list(&self, schema: &TableSchema) -> String {
+        self.columns
+            .iter()
+            .map(|&c| schema.columns[c].name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn format_ref_col_list(&self) -> String {
+        self.ref_columns.join(", ")
+    }
+}
+
+/// Definition of a `CHECK (expr)` constraint persisted on a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckConstraintDef {
+    pub name: String,
+    /// Raw SQL predicate expression validated on DDL and evaluated on DML.
+    pub expr_sql: String,
+}
+
+/// Definition of a SQL `VIEW` persisted in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDef {
+    pub name: String,
+    /// Raw SQL query body (`SELECT ...` / `WITH ...` / `UNION ...`).
+    pub definition_sql: String,
+    /// Optional explicit output column names from `CREATE VIEW v (c1, c2) AS ...`.
+    pub columns: Vec<String>,
+}
+
+impl ViewDef {
+    pub fn render_create_view_ddl(&self) -> String {
+        fn quote_ident(name: &str) -> String {
+            format!("`{}`", name.replace('`', "``"))
+        }
+        if self.columns.is_empty() {
+            format!(
+                "CREATE VIEW {} AS {}",
+                quote_ident(&self.name),
+                self.definition_sql
+            )
+        } else {
+            let cols = self
+                .columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "CREATE VIEW {} ({cols}) AS {}",
+                quote_ident(&self.name),
+                self.definition_sql
+            )
+        }
+    }
 }
 
 /// Formats a SQL `Value` as a MySQL-compatible literal string for DDL/DML export.
 pub fn format_sql_literal(val: &Value) -> String {
+    fn escape_sql_str(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for ch in s.chars() {
+            match ch {
+                '\'' => out.push_str("''"),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\0' => out.push_str("\\0"),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        out
+    }
     match val {
         Value::Null => "NULL".to_owned(),
         Value::TinyInt(v) => v.to_string(),
@@ -97,19 +183,14 @@ pub fn format_sql_literal(val: &Value) -> String {
         Value::Decimal(d) => d.to_string(),
         Value::Date(d) => format!("'{}'", format_date(*d)),
         Value::DateTime(us) => format!("'{}'", format_datetime(*us)),
-        Value::Text(s) => {
-            let mut out = String::with_capacity(s.len() + 2);
-            out.push('\'');
-            for ch in s.chars() {
-                match ch {
-                    '\'' => out.push_str("''"),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    '\0' => out.push_str("\\0"),
-                    c => out.push(c),
-                }
+        Value::Text(s) => escape_sql_str(s),
+        Value::Json(s) => escape_sql_str(s),
+        Value::Bytes(b) => {
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(b.len() * 2 + 3);
+            out.push_str("X'");
+            for byte in b.iter() {
+                let _ = write!(out, "{byte:02X}");
             }
             out.push('\'');
             out
@@ -133,6 +214,8 @@ pub struct TableSchema {
     pub column_defaults: Vec<Option<Value>>,
     /// Foreign key constraints referencing parent tables.
     pub foreign_keys: Vec<ForeignKeyDef>,
+    /// Enforced `CHECK (expr)` constraints on this table.
+    pub check_constraints: Vec<CheckConstraintDef>,
 }
 
 impl TableSchema {
@@ -175,6 +258,14 @@ impl TableSchema {
             .iter()
             .enumerate()
             .find(|(_, fk)| fk.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Finds a `CHECK` constraint position and definition using ASCII case-insensitive matching.
+    pub fn find_check_constraint(&self, name: &str) -> Option<(usize, &CheckConstraintDef)> {
+        self.check_constraints
+            .iter()
+            .enumerate()
+            .find(|(_, chk)| chk.name.eq_ignore_ascii_case(name))
     }
 
     /// Returns the explicit literal DEFAULT value for column `idx`, if defined.
@@ -222,7 +313,11 @@ impl TableSchema {
         }
 
         let mut lines: Vec<String> = Vec::with_capacity(
-            self.columns.len() + self.indexes.len() + self.foreign_keys.len() + 1,
+            self.columns.len()
+                + self.indexes.len()
+                + self.foreign_keys.len()
+                + self.check_constraints.len()
+                + 1,
         );
         for (idx, col) in self.columns.iter().enumerate() {
             let type_sql = match col.col_type {
@@ -236,6 +331,10 @@ impl TableSchema {
                 ColumnType::Timestamp => "timestamp".to_owned(),
                 ColumnType::Varchar(n) => format!("varchar({n})"),
                 ColumnType::Text => "text".to_owned(),
+                ColumnType::Json => "json".to_owned(),
+                ColumnType::Blob => "blob".to_owned(),
+                ColumnType::VarBinary(n) => format!("varbinary({n})"),
+                ColumnType::Binary(n) => format!("binary({n})"),
             };
             let null_sql = if col.not_null { " NOT NULL" } else { "" };
             let default_sql = if col.default_current_timestamp {
@@ -284,13 +383,35 @@ impl TableSchema {
             }
         }
         for fk in &self.foreign_keys {
+            let fk_cols = fk
+                .columns
+                .iter()
+                .map(|&c| quote_ident(&self.columns[c].name))
+                .collect::<Vec<_>>()
+                .join(",");
+            let ref_cols = fk
+                .ref_columns
+                .iter()
+                .map(|c| quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(",");
+            let on_update_sql = if fk.on_update != OnDeleteAction::Restrict {
+                format!(" ON UPDATE {}", fk.on_update.as_sql())
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {}",
+                "  CONSTRAINT {} FOREIGN KEY ({fk_cols}) REFERENCES {} ({ref_cols}) ON DELETE {}{on_update_sql}",
                 quote_ident(&fk.name),
-                quote_ident(&self.columns[fk.column].name),
                 quote_ident(&fk.ref_table),
-                quote_ident(&fk.ref_column),
-                fk.on_delete.as_sql()
+                fk.on_delete.as_sql(),
+            ));
+        }
+        for chk in &self.check_constraints {
+            lines.push(format!(
+                "  CONSTRAINT {} CHECK ({})",
+                quote_ident(&chk.name),
+                chk.expr_sql
             ));
         }
         let auto_inc_tail = if self.auto_increment_index().is_some()
@@ -1008,8 +1129,10 @@ impl Table {
             }
         }
         for fk in &mut new_schema.foreign_keys {
-            if fk.column > col_idx {
-                fk.column -= 1;
+            for c in &mut fk.columns {
+                if *c > col_idx {
+                    *c -= 1;
+                }
             }
         }
         new_schema.indexes.clear();
@@ -1085,6 +1208,25 @@ impl Table {
         Ok(())
     }
 
+    /// Atomically replaces this table's schema and rows (used by `ALTER TABLE MODIFY/CHANGE COLUMN`
+    /// and `ALTER TABLE DROP PRIMARY KEY`), rebuilding primary storage, optional PK map, and all
+    /// secondary indexes in a staged `Table` before committing.
+    pub fn rebuild_with_schema(
+        &mut self,
+        new_schema: TableSchema,
+        rows: Vec<Vec<Value>>,
+        new_next_auto_inc: u64,
+    ) -> Result<(), StorageError> {
+        let mut rebuilt =
+            Table::with_id_and_auto_inc(self.table_id, new_schema, new_next_auto_inc.max(1));
+        for row in rows {
+            rebuilt.insert_row(row)?;
+        }
+        rebuilt.next_auto_inc = rebuilt.next_auto_inc.max(new_next_auto_inc.max(1));
+        *self = rebuilt;
+        Ok(())
+    }
+
     /// Estimates heap bytes owned by this table's schema, rows, PK map, and secondary indexes.
     pub fn estimated_memory_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>() + self.schema.name.capacity();
@@ -1095,8 +1237,11 @@ impl Table {
         let add_row = |row: &Vec<Value>| -> usize {
             let mut b = row.capacity() * std::mem::size_of::<Value>();
             for v in row {
-                if let Value::Text(s) = v {
-                    b += s.capacity();
+                match v {
+                    Value::Text(s) => b += s.capacity(),
+                    Value::Json(s) => b += s.len(),
+                    Value::Bytes(bs) => b += bs.len(),
+                    _ => {}
                 }
             }
             b
@@ -1122,6 +1267,7 @@ impl Table {
 enum CatalogInner {
     InMemory {
         tables: BTreeMap<String, Table>,
+        views: BTreeMap<String, ViewDef>,
         next_table_id: u32,
     },
     Persistent(Box<PersistentStore>),
@@ -1168,6 +1314,7 @@ impl Catalog {
         Self {
             inner: CatalogInner::InMemory {
                 tables: BTreeMap::new(),
+                views: BTreeMap::new(),
                 next_table_id: 1,
             },
         }
@@ -1225,6 +1372,105 @@ impl Catalog {
         }
     }
 
+    pub fn in_memory_views(&self) -> Option<&BTreeMap<String, ViewDef>> {
+        match &self.inner {
+            CatalogInner::InMemory { views, .. } => Some(views),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    pub fn in_memory_views_mut(&mut self) -> Option<&mut BTreeMap<String, ViewDef>> {
+        match &mut self.inner {
+            CatalogInner::InMemory { views, .. } => Some(views),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    pub fn in_memory_tables_and_views_mut(&mut self) -> Option<InMemoryTablesAndViewsMut<'_>> {
+        match &mut self.inner {
+            CatalogInner::InMemory { tables, views, .. } => Some((tables, views)),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    pub fn has_view(&self, name: &str) -> bool {
+        match &self.inner {
+            CatalogInner::InMemory { views, .. } => {
+                views.keys().any(|k| k.eq_ignore_ascii_case(name))
+            }
+            CatalogInner::Persistent(store) => store.get_view(name).is_some(),
+        }
+    }
+
+    pub fn get_view(&self, name: &str) -> Option<&ViewDef> {
+        match &self.inner {
+            CatalogInner::InMemory { views, .. } => views.get(name).or_else(|| {
+                views
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            }),
+            CatalogInner::Persistent(store) => store.get_view(name),
+        }
+    }
+
+    pub fn views_cloned(&self) -> Vec<ViewDef> {
+        match &self.inner {
+            CatalogInner::InMemory { views, .. } => views.values().cloned().collect(),
+            CatalogInner::Persistent(store) => store.views().values().cloned().collect(),
+        }
+    }
+
+    pub fn view_names(&self) -> Vec<String> {
+        match &self.inner {
+            CatalogInner::InMemory { views, .. } => views.keys().cloned().collect(),
+            CatalogInner::Persistent(store) => store.views().keys().cloned().collect(),
+        }
+    }
+
+    pub fn create_or_replace_view(&mut self, view: ViewDef) -> Result<(), SqlError> {
+        match &mut self.inner {
+            CatalogInner::InMemory { views, .. } => {
+                if let Some(existing_key) = views
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(&view.name))
+                    .cloned()
+                {
+                    views.remove(&existing_key);
+                }
+                views.insert(view.name.clone(), view);
+                Ok(())
+            }
+            CatalogInner::Persistent(store) => {
+                let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                store
+                    .create_or_replace_view_in_tx(&mut overlay, view)
+                    .map_err(SqlError::from)?;
+                store.commit_overlay_owned(overlay).map_err(SqlError::from)
+            }
+        }
+    }
+
+    pub fn drop_view(&mut self, name: &str) -> Result<(), SqlError> {
+        match &mut self.inner {
+            CatalogInner::InMemory { views, .. } => {
+                if let Some(existing_key) =
+                    views.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned()
+                {
+                    views.remove(&existing_key);
+                }
+                Ok(())
+            }
+            CatalogInner::Persistent(store) => {
+                let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                store
+                    .drop_view_in_tx(&mut overlay, name)
+                    .map_err(SqlError::from)?;
+                store.commit_overlay_owned(overlay).map_err(SqlError::from)
+            }
+        }
+    }
+
     /// Flushes and durably syncs all dirty pages if this catalog is persistent.
     pub fn flush(&mut self) -> Result<(), SqlError> {
         match &mut self.inner {
@@ -1243,7 +1489,10 @@ impl Catalog {
 
     pub fn clear(&mut self) {
         match &mut self.inner {
-            CatalogInner::InMemory { tables, .. } => tables.clear(),
+            CatalogInner::InMemory { tables, views, .. } => {
+                tables.clear();
+                views.clear();
+            }
             CatalogInner::Persistent(store) => {
                 let _ = store.clear_all_tables();
             }
@@ -1324,6 +1573,7 @@ impl Catalog {
             CatalogInner::InMemory {
                 tables,
                 next_table_id,
+                ..
             } => {
                 let tid = *next_table_id;
                 *next_table_id = next_table_id.saturating_add(1);

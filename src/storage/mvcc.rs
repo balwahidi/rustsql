@@ -148,8 +148,11 @@ impl MvccState {
 pub fn estimate_row_bytes(row: &[Value]) -> usize {
     let mut total = std::mem::size_of_val(row);
     for v in row {
-        if let Value::Text(s) = v {
-            total += s.len();
+        match v {
+            Value::Text(s) => total += s.len(),
+            Value::Json(s) => total += s.len(),
+            Value::Bytes(b) => total += b.len(),
+            _ => {}
         }
     }
     total

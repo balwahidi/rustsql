@@ -10,6 +10,7 @@ pub enum TokenKind<'a> {
     IntLit(u128),
     DecLit(&'a str),
     StrLit(Cow<'a, str>),
+    HexLit(Box<[u8]>),
     LParen,
     RParen,
     Comma,
@@ -20,6 +21,8 @@ pub enum TokenKind<'a> {
     LtEq,
     Gt,
     GtEq,
+    Arrow,
+    ArrowGt,
     Plus,
     Minus,
     Star,
@@ -232,6 +235,19 @@ impl<'a> Lexer<'a> {
         self.src
     }
 
+    pub fn tokenize(mut self) -> Result<Vec<Token<'a>>, SqlError> {
+        let mut out = Vec::new();
+        loop {
+            let tok = self.next_token()?;
+            let is_eof = matches!(tok.kind, TokenKind::Eof);
+            out.push(tok);
+            if is_eof {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
@@ -414,6 +430,16 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::Plus
             }
+            b'-' if self.peek_at(1) == Some(b'>') => {
+                self.bump();
+                self.bump();
+                if self.peek() == Some(b'>') {
+                    self.bump();
+                    TokenKind::ArrowGt
+                } else {
+                    TokenKind::Arrow
+                }
+            }
             b'-' => {
                 self.bump();
                 TokenKind::Minus
@@ -453,7 +479,15 @@ impl<'a> Lexer<'a> {
             }
             b'\'' => self.lex_string(start, line, col)?,
             b'`' => self.lex_quoted_ident(start, line, col)?,
+            b'0' if self.peek_at(1) == Some(b'x')
+                && self.peek_at(2).is_some_and(|c| c.is_ascii_hexdigit()) =>
+            {
+                self.lex_0x_hex(start, line, col)?
+            }
             b'0'..=b'9' => self.lex_number(start, line, col)?,
+            b'X' | b'x' if self.peek_at(1) == Some(b'\'') => {
+                self.lex_x_quoted_hex(start, line, col)?
+            }
             _ if is_ident_start_byte(b, &self.src[self.pos..]) => self.lex_word(),
             _ => {
                 let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
@@ -667,6 +701,77 @@ impl<'a> Lexer<'a> {
         Ok(TokenKind::IntLit(value))
     }
 
+    fn lex_0x_hex(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        self.bump(); // '0'
+        self.bump(); // 'x'
+        let digits_start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+            self.bump();
+        }
+        // Reject invalid hex identifier suffix like `0x1g`.
+        if self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(SqlError::syntax(
+                format!(
+                    "Invalid hexadecimal literal near '{}'",
+                    &self.src[start..self.pos + 1]
+                ),
+                Some(Span::new(start, self.pos + 1, line, col)),
+            ));
+        }
+        let hex_bytes = &self.bytes[digits_start..self.pos];
+        let decoded = decode_hex_digits(hex_bytes, true).ok_or_else(|| {
+            SqlError::syntax(
+                "Invalid hexadecimal literal",
+                Some(Span::new(start, self.pos, line, col)),
+            )
+        })?;
+        Ok(TokenKind::HexLit(decoded.into_boxed_slice()))
+    }
+
+    fn lex_x_quoted_hex(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        self.bump(); // 'X' / 'x'
+        self.bump(); // '\''
+        let digits_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b'\'' {
+                let digits_end = self.pos;
+                self.bump(); // closing '\''
+                let hex_bytes = &self.bytes[digits_start..digits_end];
+                if !hex_bytes.len().is_multiple_of(2) {
+                    return Err(SqlError::syntax(
+                        "X'...' hexadecimal literal must contain an even number of hex digits",
+                        Some(Span::new(start, self.pos, line, col)),
+                    ));
+                }
+                let decoded = decode_hex_digits(hex_bytes, false).ok_or_else(|| {
+                    SqlError::syntax(
+                        "Invalid hexadecimal digit inside X'...' literal",
+                        Some(Span::new(start, self.pos, line, col)),
+                    )
+                })?;
+                return Ok(TokenKind::HexLit(decoded.into_boxed_slice()));
+            }
+            self.bump();
+        }
+        Err(SqlError::syntax(
+            "Unterminated hexadecimal literal",
+            Some(Span::new(start, self.pos, line, col)),
+        ))
+    }
+
     fn lex_word(&mut self) -> TokenKind<'a> {
         let start = self.pos;
         let bytes = self.bytes;
@@ -696,6 +801,35 @@ impl<'a> Lexer<'a> {
         self.pos = p;
         TokenKind::Word(&self.src[start..self.pos])
     }
+}
+
+#[inline]
+pub fn decode_hex_digits(hex: &[u8], allow_odd: bool) -> Option<Vec<u8>> {
+    #[inline]
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    if !allow_odd && !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len().div_ceil(2));
+    let mut i = 0usize;
+    if !hex.len().is_multiple_of(2) {
+        out.push(nibble(hex[0])?);
+        i = 1;
+    }
+    while i < hex.len() {
+        let hi = nibble(hex[i])?;
+        let lo = nibble(hex[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
 }
 
 #[inline]

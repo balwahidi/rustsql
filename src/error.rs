@@ -694,6 +694,199 @@ impl SqlError {
             None,
         )
     }
+
+    // Block B5: JSON, BLOB/VARBINARY, CHECK constraints, extended FKs, Views, and ORM DDL errors.
+    pub fn invalid_json_text(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::TypeError, 3140, "22032", message, span)
+    }
+
+    pub fn invalid_json_text_in_param(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::TypeError, 3141, "22032", message, span)
+    }
+
+    pub fn invalid_json_path(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::TypeError, 3143, "42000", message, span)
+    }
+
+    pub fn invalid_json_data_type(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3146,
+            "22032",
+            "Invalid data type for JSON data in argument to JSON function; a JSON string or JSON type is required.",
+            span,
+        )
+    }
+
+    pub fn json_column_in_key(column: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3152,
+            "42000",
+            format!("JSON column '{column}' cannot be used in key specification."),
+            span,
+        )
+    }
+
+    pub fn blob_column_in_key(column: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1170,
+            "42000",
+            format!("BLOB/TEXT column '{column}' used in key specification without a key length"),
+            span,
+        )
+    }
+
+    pub fn check_constraint_violated(name: &str) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3819,
+            "HY000",
+            format!("Check constraint '{name}' is violated."),
+            None,
+        )
+    }
+
+    pub fn duplicate_check_constraint(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3822,
+            "HY000",
+            format!("Duplicate check constraint name '{name}'."),
+            span,
+        )
+    }
+
+    pub fn constraint_does_not_exist(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3940,
+            "HY000",
+            format!("Constraint '{name}' does not exist."),
+            span,
+        )
+    }
+
+    pub fn check_constraint_uses_column(
+        check_name: &str,
+        column: &str,
+        span: Option<Span>,
+    ) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3959,
+            "HY000",
+            format!(
+                "Check constraint '{check_name}' uses column '{column}', hence column cannot be dropped or renamed."
+            ),
+            span,
+        )
+    }
+
+    pub fn check_constraint_disallowed(name: &str, reason: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3814,
+            "HY000",
+            format!("An expression of a check constraint '{name}' contains disallowed {reason}."),
+            span,
+        )
+    }
+
+    pub fn column_check_references_other(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3813,
+            "HY000",
+            format!("Column check constraint '{name}' references other column."),
+            span,
+        )
+    }
+
+    pub fn fk_set_null_not_null(column: &str, fk_name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1830,
+            "HY000",
+            format!(
+                "Column '{column}' cannot be NOT NULL: needed in a foreign key constraint '{fk_name}' SET NULL"
+            ),
+            span,
+        )
+    }
+
+    pub fn cannot_drop_index_needed_by_fk(index_name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1553,
+            "HY000",
+            format!("Cannot drop index '{index_name}': needed in a foreign key constraint"),
+            span,
+        )
+    }
+
+    pub fn pk_part_cannot_be_null(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1171,
+            "42000",
+            "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead",
+            span,
+        )
+    }
+
+    pub fn wrong_object_type(name: &str, expected: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1347,
+            "HY000",
+            format!("'{name}' is not {expected}"),
+            span,
+        )
+    }
+
+    pub fn view_invalid(view_name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1356,
+            "HY000",
+            format!(
+                "View '{view_name}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them"
+            ),
+            span,
+        )
+    }
+
+    pub fn view_select_variable(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1351,
+            "HY000",
+            "View's SELECT contains a variable or parameter",
+            span,
+        )
+    }
+
+    pub fn non_updatable_view(view_name: &str, op: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1288,
+            "HY000",
+            format!("The target table {view_name} of the {op} is not updatable"),
+            span,
+        )
+    }
+
+    pub fn incorrect_param_count(func: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1582,
+            "42000",
+            format!("Incorrect parameter count in the call to native function '{func}'"),
+            span,
+        )
+    }
 }
 
 impl fmt::Display for SqlError {

@@ -1,0 +1,1638 @@
+use std::fs;
+use std::io::Write;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+use rustsql::admin::{
+    backup_data_dir, export_logical_sql, import_logical_sql, preview_alter, restore_backup,
+    verify_backup,
+};
+use rustsql::auth::AccountStore;
+use rustsql::binary_proto::{
+    COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, MYSQL_TYPE_BLOB, MYSQL_TYPE_JSON,
+    MYSQL_TYPE_LONG, MYSQL_TYPE_VAR_STRING,
+};
+use rustsql::protocol::{
+    CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF, CLIENT_LONG_FLAG, CLIENT_LONG_PASSWORD,
+    CLIENT_PLUGIN_AUTH, CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41,
+    CLIENT_SECURE_CONNECTION, CLIENT_TRANSACTIONS, COM_QUERY, COM_QUIT, FIELD_FLAG_BINARY,
+    compute_caching_sha2_scramble, read_lenenc_int, read_packet, write_lenenc_int,
+    write_lenenc_str, write_packet,
+};
+use rustsql::{
+    Catalog, LoopbackServer, QueryOutput, ServerConfig, Session, SessionConfig, SharedCatalog,
+    Value,
+};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rustsql_b5_{tag}_{}_{}", std::process::id(), seq));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run_on_all_backends(tag: &str, mut f: impl FnMut(&mut Session, &str)) {
+    // 1. InMemory Owned
+    let mut s_mem = Session::new();
+    f(&mut s_mem, "in_memory");
+
+    // 2. Persistent Owned (+ verify_integrity at end)
+    let dir_pers = temp_dir(&format!("{tag}_pers"));
+    {
+        let mut s_pers = Session::open(&dir_pers).unwrap();
+        f(&mut s_pers, "persistent");
+        s_pers.flush().unwrap();
+    }
+    Catalog::open(&dir_pers)
+        .unwrap()
+        .verify_integrity()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir_pers);
+
+    // 3. Concurrent SharedCatalog (Persistent + verify_integrity)
+    let dir_conc = temp_dir(&format!("{tag}_conc_pers"));
+    {
+        let sc = SharedCatalog::open(&dir_conc).unwrap();
+        let mut s_conc = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+        f(&mut s_conc, "concurrent_persistent");
+        sc.lock().verify_integrity().unwrap();
+    }
+    let _ = fs::remove_dir_all(&dir_conc);
+
+    // 4. Concurrent SharedCatalog (InMemory)
+    {
+        let sc = SharedCatalog::new();
+        let mut s_conc_mem = Session::with_shared_catalog(SessionConfig::default(), sc);
+        f(&mut s_conc_mem, "concurrent_in_memory");
+    }
+}
+
+fn select_rows(s: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+    match s.execute_one(sql).unwrap() {
+        QueryOutput::Rows { rows, .. } => rows,
+        other => panic!("expected Rows for `{sql}`, got {other:?}"),
+    }
+}
+
+fn select_cols_and_rows(s: &mut Session, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
+    match s.execute_one(sql).unwrap() {
+        QueryOutput::Rows { columns, rows } => {
+            (columns.into_iter().map(|c| c.name).collect(), rows)
+        }
+        other => panic!("expected Rows for `{sql}`, got {other:?}"),
+    }
+}
+
+#[test]
+fn json_types_functions_operators_overflow_and_persistence_all_backends() {
+    run_on_all_backends("json", |s, backend| {
+        s.execute_one("CREATE TABLE docs (id INT PRIMARY KEY, doc JSON, note VARCHAR(32));")
+            .unwrap();
+
+        // Invalid JSON rejected with 3140 / 22032
+        let bad = s
+            .execute_one("INSERT INTO docs VALUES (1, '{bad', 'x');")
+            .unwrap_err();
+        assert_eq!(bad.errno, 3140, "backend={backend}");
+        assert_eq!(bad.sqlstate, "22032", "backend={backend}");
+
+        let bad_cast = s
+            .execute_one("SELECT CAST('{not json' AS JSON);")
+            .unwrap_err();
+        assert_eq!(bad_cast.errno, 3141, "backend={backend}");
+        assert_eq!(bad_cast.sqlstate, "22032", "backend={backend}");
+
+        // JSON column cannot be used in PK / UNIQUE / INDEX (3152 / 42000)
+        let bad_pk = s
+            .execute_one("CREATE TABLE bad_jpk (j JSON PRIMARY KEY);")
+            .unwrap_err();
+        assert_eq!(bad_pk.errno, 3152, "backend={backend}");
+        assert_eq!(bad_pk.sqlstate, "42000", "backend={backend}");
+
+        let bad_idx = s
+            .execute_one("CREATE INDEX idx_j ON docs (doc);")
+            .unwrap_err();
+        assert_eq!(bad_idx.errno, 3152, "backend={backend}");
+
+        // Canonicalization: object keys sorted by length then lexicographically; duplicate keys keep last
+        s.execute_one(
+            r#"INSERT INTO docs VALUES
+                (1, '{"name":"Alice","age":30,"tags":["rust","sql"],"meta":{"ok":true,"x":1},"a":1,"a":2}', 'user'),
+                (2, '{"name":"Bob","age":25,"tags":["db"]}', 'user'),
+                (3, NULL, 'empty');"#,
+        )
+        .unwrap();
+
+        let rows = select_rows(
+            s,
+            "SELECT id, doc->'$.name', doc->>'$.name', doc->'$.age', doc->'$.tags[last]', doc->>'$.tags[0]' FROM docs ORDER BY id;",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Int(1),
+                    Value::Json("\"Alice\"".into()),
+                    Value::Text("Alice".into()),
+                    Value::Json("30".into()),
+                    Value::Json("\"sql\"".into()),
+                    Value::Text("rust".into()),
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Json("\"Bob\"".into()),
+                    Value::Text("Bob".into()),
+                    Value::Json("25".into()),
+                    Value::Json("\"db\"".into()),
+                    Value::Text("db".into()),
+                ],
+                vec![
+                    Value::Int(3),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+            ],
+            "backend={backend}"
+        );
+
+        // JSON_VALID, JSON_TYPE, JSON_LENGTH, JSON_KEYS, JSON_UNQUOTE, CAST(... AS JSON)
+        let funcs = select_rows(
+            s,
+            r#"SELECT
+                JSON_VALID('{"a":1}'),
+                JSON_VALID('{bad'),
+                JSON_VALID(NULL),
+                JSON_TYPE(doc),
+                JSON_TYPE(doc->'$.age'),
+                JSON_TYPE(doc->'$.tags'),
+                JSON_TYPE(doc->'$.meta.ok'),
+                JSON_LENGTH(doc),
+                JSON_LENGTH(doc, '$.tags'),
+                JSON_KEYS(doc, '$.meta'),
+                JSON_UNQUOTE(doc->'$.name'),
+                CAST('{"b":2,"a":1}' AS JSON)
+               FROM docs WHERE id = 1;"#,
+        );
+        assert_eq!(
+            funcs,
+            vec![vec![
+                Value::BigInt(1),
+                Value::BigInt(0),
+                Value::Null,
+                Value::Text("OBJECT".into()),
+                Value::Text("INTEGER".into()),
+                Value::Text("ARRAY".into()),
+                Value::Text("BOOLEAN".into()),
+                Value::BigInt(5),
+                Value::BigInt(2),
+                Value::Json("[\"x\", \"ok\"]".into()),
+                Value::Text("Alice".into()),
+                Value::Json("{\"a\": 1, \"b\": 2}".into()),
+            ]],
+            "backend={backend}"
+        );
+
+        // JSON_OBJECT, JSON_ARRAY, JSON_SET, JSON_INSERT, JSON_REPLACE, JSON_REMOVE
+        let mods = select_rows(
+            s,
+            r#"SELECT
+                JSON_OBJECT('b', 2, 'a', true),
+                JSON_ARRAY(1, 'two', NULL, true),
+                JSON_SET('{"a":1}', '$.a', 10, '$.b', 20),
+                JSON_INSERT('{"a":1}', '$.a', 10, '$.b', 20),
+                JSON_REPLACE('{"a":1}', '$.a', 10, '$.b', 20),
+                JSON_REMOVE('{"a":1,"b":2,"c":[10,20,30]}', '$.b', '$.c[1]')
+            ;"#,
+        );
+        assert_eq!(
+            mods,
+            vec![vec![
+                Value::Json("{\"a\": true, \"b\": 2}".into()),
+                Value::Json("[1, \"two\", null, true]".into()),
+                Value::Json("{\"a\": 10, \"b\": 20}".into()),
+                Value::Json("{\"a\": 1, \"b\": 20}".into()),
+                Value::Json("{\"a\": 10}".into()),
+                Value::Json("{\"a\": 1, \"c\": [10, 30]}".into()),
+            ]],
+            "backend={backend}"
+        );
+
+        // JSON_CONTAINS, JSON_CONTAINS_PATH, wildcards, and JSON comparison / ORDER BY
+        let cont = select_rows(
+            s,
+            r#"SELECT
+                JSON_CONTAINS(doc, '"rust"', '$.tags'),
+                JSON_CONTAINS(doc, '{"ok": true}', '$.meta'),
+                JSON_CONTAINS(doc, '"missing"', '$.tags'),
+                JSON_CONTAINS_PATH(doc, 'one', '$.missing', '$.name'),
+                JSON_CONTAINS_PATH(doc, 'all', '$.missing', '$.name'),
+                JSON_CONTAINS_PATH(doc, 'all', '$.name', '$.age'),
+                JSON_EXTRACT(doc, '$.meta.*')
+               FROM docs WHERE id = 1;"#,
+        );
+        assert_eq!(
+            cont,
+            vec![vec![
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::BigInt(0),
+                Value::BigInt(1),
+                Value::BigInt(0),
+                Value::BigInt(1),
+                Value::Json("[1, true]".into()),
+            ]],
+            "backend={backend}"
+        );
+
+        // Invalid JSON on UPDATE fails with 3140 and preserves existing row
+        let bad_upd = s
+            .execute_one("UPDATE docs SET doc = 'nope' WHERE id = 1;")
+            .unwrap_err();
+        assert_eq!(bad_upd.errno, 3140, "backend={backend}");
+        assert_eq!(
+            select_rows(s, "SELECT doc->>'$.name' FROM docs WHERE id = 1;"),
+            vec![vec![Value::Text("Alice".into())]],
+            "backend={backend}"
+        );
+    });
+
+    // Overflow JSON (>6KB) persisted across reopen + verify_integrity
+    let dir = temp_dir("json_overflow");
+    let big_str = "x".repeat(6500);
+    let big_json = format!(r#"{{"payload": "{big_str}", "count": 42}}"#);
+    {
+        let mut s = Session::open(&dir).unwrap();
+        s.execute_one("CREATE TABLE bigj (id INT PRIMARY KEY, doc JSON NOT NULL);")
+            .unwrap();
+        s.execute_with_params("INSERT INTO bigj VALUES (1, ?);", &[Value::Text(big_json)])
+            .unwrap();
+        s.flush().unwrap();
+    }
+    {
+        let mut s = Session::open(&dir).unwrap();
+        let rows = select_rows(
+            &mut s,
+            "SELECT id, CHAR_LENGTH(doc->>'$.payload'), doc->'$.count' FROM bigj;",
+        );
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int(1),
+                Value::BigInt(6500),
+                Value::Json("42".into()),
+            ]]
+        );
+    }
+    Catalog::open(&dir).unwrap().verify_integrity().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn blob_varbinary_binary_boolean_hex_indexes_and_overflow_all_backends() {
+    run_on_all_backends("blob_bin", |s, backend| {
+        s.execute_one(
+            "CREATE TABLE bins (
+                k VARBINARY(16) PRIMARY KEY,
+                tag BINARY(4) UNIQUE,
+                payload BLOB,
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                flag BOOL
+            );",
+        )
+        .unwrap();
+
+        // BLOB cannot be in PK or INDEX without prefix length (1170 / 42000)
+        assert_eq!(
+            s.execute_one("CREATE TABLE bad_bpk (b BLOB PRIMARY KEY);")
+                .unwrap_err()
+                .errno,
+            1170,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("CREATE INDEX idx_payload ON bins (payload);")
+                .unwrap_err()
+                .errno,
+            1170,
+            "backend={backend}"
+        );
+
+        // Insert hex literals `0x...` and `X'...'`, including raw non-UTF-8 bytes & NUL bytes
+        s.execute_one(
+            "INSERT INTO bins VALUES
+                (0x0001, X'01020304', 0x48656c6c6f, TRUE, FALSE),
+                (0x0002, X'01020305', X'00FFFE01', FALSE, TRUE),
+                (X'0010', NULL, X'', 1, NULL);",
+        )
+        .unwrap();
+
+        // BINARY(4) right-pads shorter values with 0x00 bytes to fixed width 4 (MySQL 8.4 parity)
+        s.execute_one("INSERT INTO bins VALUES (0x0020, X'4142', X'01', TRUE, FALSE);")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT HEX(tag) FROM bins WHERE k = 0x0020;"),
+            vec![vec![Value::Text("41420000".into())]],
+            "backend={backend}"
+        );
+        s.execute_one("DELETE FROM bins WHERE k = 0x0020;").unwrap();
+
+        // Duplicate VARBINARY PK -> 1062
+        assert_eq!(
+            s.execute_one("INSERT INTO bins (k, tag, payload) VALUES (0x0001, X'AABBCCDD', X'');")
+                .unwrap_err()
+                .errno,
+            1062,
+            "backend={backend}"
+        );
+        // Duplicate BINARY UNIQUE -> 1062
+        assert_eq!(
+            s.execute_one("INSERT INTO bins (k, tag, payload) VALUES (0x0099, X'01020304', X'');")
+                .unwrap_err()
+                .errno,
+            1062,
+            "backend={backend}"
+        );
+
+        // Point lookup on VARBINARY PK and BINARY UNIQUE, ordered lexicographically by byte value
+        let rows = select_rows(
+            s,
+            "SELECT HEX(k), HEX(tag), HEX(payload), LENGTH(payload), OCTET_LENGTH(payload), BIT_LENGTH(payload), active, flag
+             FROM bins ORDER BY k;",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::Text("0001".into()),
+                    Value::Text("01020304".into()),
+                    Value::Text("48656C6C6F".into()),
+                    Value::BigInt(5),
+                    Value::BigInt(5),
+                    Value::BigInt(40),
+                    Value::TinyInt(1),
+                    Value::TinyInt(0),
+                ],
+                vec![
+                    Value::Text("0002".into()),
+                    Value::Text("01020305".into()),
+                    Value::Text("00FFFE01".into()),
+                    Value::BigInt(4),
+                    Value::BigInt(4),
+                    Value::BigInt(32),
+                    Value::TinyInt(0),
+                    Value::TinyInt(1),
+                ],
+                vec![
+                    Value::Text("0010".into()),
+                    Value::Null,
+                    Value::Text("".into()),
+                    Value::BigInt(0),
+                    Value::BigInt(0),
+                    Value::BigInt(0),
+                    Value::TinyInt(1),
+                    Value::Null,
+                ],
+            ],
+            "backend={backend}"
+        );
+
+        // Indexed lookup on VARBINARY PK & UNIQUE tag + HEX/UNHEX roundtrip
+        let pt = select_rows(
+            s,
+            "SELECT HEX(k), UNHEX('48656C6C6F'), UNHEX('ZZ') FROM bins WHERE tag = X'01020305';",
+        );
+        assert_eq!(
+            pt,
+            vec![vec![
+                Value::Text("0002".into()),
+                Value::Bytes(b"Hello".to_vec().into_boxed_slice()),
+                Value::Null,
+            ]],
+            "backend={backend}"
+        );
+
+        // Exact byte length vs char length on multibyte UTF-8
+        let len_row = select_rows(
+            s,
+            "SELECT LENGTH('é'), CHAR_LENGTH('é'), OCTET_LENGTH('é'), BIT_LENGTH('é');",
+        );
+        assert_eq!(
+            len_row,
+            vec![vec![
+                Value::BigInt(2),
+                Value::BigInt(1),
+                Value::BigInt(2),
+                Value::BigInt(16),
+            ]],
+            "backend={backend}"
+        );
+    });
+
+    // Large >6KB BLOB overflow page round-trip across reopen + verify_integrity
+    let dir = temp_dir("blob_overflow");
+    let raw_bytes: Vec<u8> = (0..6200).map(|i| (i % 256) as u8).collect();
+    {
+        let mut s = Session::open(&dir).unwrap();
+        s.execute_one("CREATE TABLE bigb (id INT PRIMARY KEY, data LONGBLOB NOT NULL);")
+            .unwrap();
+        s.execute_with_params(
+            "INSERT INTO bigb VALUES (1, ?);",
+            &[Value::Bytes(raw_bytes.clone().into_boxed_slice())],
+        )
+        .unwrap();
+        s.flush().unwrap();
+    }
+    {
+        let mut s = Session::open(&dir).unwrap();
+        let rows = select_rows(&mut s, "SELECT id, data, OCTET_LENGTH(data) FROM bigb;");
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::Int(1),
+                Value::Bytes(raw_bytes.into_boxed_slice()),
+                Value::BigInt(6200),
+            ]]
+        );
+    }
+    Catalog::open(&dir).unwrap().verify_integrity().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn alter_table_modify_change_rename_col_drop_pk_and_rename_table_all_backends() {
+    run_on_all_backends("orm_ddl", |s, backend| {
+        s.execute_one(
+            "CREATE TABLE users (
+                id INT PRIMARY KEY,
+                age INT,
+                code VARCHAR(8),
+                bio VARCHAR(64),
+                INDEX idx_code (code),
+                CONSTRAINT chk_age CHECK (age >= 0)
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE posts (
+                id INT PRIMARY KEY,
+                uid INT,
+                FOREIGN KEY (uid) REFERENCES users(id) ON DELETE CASCADE ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "INSERT INTO users VALUES (1, 25, 'a1', '{\"k\":1}'), (2, NULL, 'b2', '{\"k\":2}');",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO posts VALUES (10, 1);").unwrap();
+
+        // Atomic rollback on failed MODIFY: NULL -> NOT NULL fails with 1138, schema & data unchanged
+        let err_null = s
+            .execute_one("ALTER TABLE users MODIFY COLUMN age INT NOT NULL;")
+            .unwrap_err();
+        assert_eq!(err_null.errno, 1138, "backend={backend}");
+        assert_eq!(
+            select_rows(s, "SELECT id, age FROM users ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Int(25)],
+                vec![Value::Int(2), Value::Null],
+            ],
+            "backend={backend}"
+        );
+
+        // Atomic rollback on failed MODIFY: narrowing VARCHAR(8) -> VARCHAR(1) fails with 1406
+        let err_trunc = s
+            .execute_one("ALTER TABLE users MODIFY COLUMN code VARCHAR(1);")
+            .unwrap_err();
+        assert_eq!(err_trunc.errno, 1406, "backend={backend}");
+        assert_eq!(
+            select_rows(s, "SELECT code FROM users WHERE code = 'a1';"),
+            vec![vec![Value::Text("a1".into())]],
+            "backend={backend}"
+        );
+
+        // Successful MODIFY: VARCHAR(64) -> JSON converts existing valid JSON strings!
+        s.execute_one("ALTER TABLE users MODIFY COLUMN bio JSON;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT bio->'$.k' FROM users WHERE id = 1;"),
+            vec![vec![Value::Json("1".into())]],
+            "backend={backend}"
+        );
+
+        // Successful MODIFY widening VARCHAR(8) -> VARCHAR(32) rebuilding secondary index
+        s.execute_one("ALTER TABLE users MODIFY COLUMN code VARCHAR(32) DEFAULT 'init';")
+            .unwrap();
+        s.execute_one("INSERT INTO users (id, age, bio) VALUES (3, 40, '{\"k\":3}');")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, code FROM users WHERE code = 'init';"),
+            vec![vec![Value::Int(3), Value::Text("init".into())]],
+            "backend={backend}"
+        );
+
+        // ALTER TABLE RENAME COLUMN updates indexes, referencing FKs, and CHECK constraints!
+        s.execute_one("ALTER TABLE users RENAME COLUMN age TO years;")
+            .unwrap();
+        // CHECK constraint was rewritten to reference `years`!
+        assert_eq!(
+            s.execute_one("INSERT INTO users (id, years) VALUES (4, -5);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        // Renaming referenced parent PK column updates child FK automatically!
+        s.execute_one("ALTER TABLE users RENAME COLUMN id TO user_id;")
+            .unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO posts VALUES (11, 999);")
+                .unwrap_err()
+                .errno,
+            1452,
+            "backend={backend}"
+        );
+        // Cascade still works through renamed column
+        s.execute_one("UPDATE users SET user_id = 100 WHERE user_id = 1;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, uid FROM posts;"),
+            vec![vec![Value::Int(10), Value::Int(100)]],
+            "backend={backend}"
+        );
+
+        // ALTER TABLE CHANGE COLUMN (atomic rename + widen INT -> BIGINT)
+        s.execute_one("ALTER TABLE users CHANGE COLUMN years age_big BIGINT NOT NULL DEFAULT 0;")
+            .unwrap_err(); // row 2 has NULL!
+        s.execute_one("UPDATE users SET years = 18 WHERE years IS NULL;")
+            .unwrap();
+        s.execute_one("ALTER TABLE users CHANGE COLUMN years age_big BIGINT NOT NULL DEFAULT 0;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT user_id, age_big FROM users ORDER BY user_id;"),
+            vec![
+                vec![Value::Int(2), Value::BigInt(18)],
+                vec![Value::Int(3), Value::BigInt(40)],
+                vec![Value::Int(100), Value::BigInt(25)],
+            ],
+            "backend={backend}"
+        );
+
+        // ALTER TABLE DROP PRIMARY KEY:
+        // 1. Rejected with 1553 when referenced by FK!
+        assert_eq!(
+            s.execute_one("ALTER TABLE users DROP PRIMARY KEY;")
+                .unwrap_err()
+                .errno,
+            1553,
+            "backend={backend}"
+        );
+        // 2. Rejected with 1075 when AUTO_INCREMENT column has no other key!
+        s.execute_one("CREATE TABLE ai_tbl (id INT PRIMARY KEY AUTO_INCREMENT, v INT);")
+            .unwrap();
+        assert_eq!(
+            s.execute_one("ALTER TABLE ai_tbl DROP PRIMARY KEY;")
+                .unwrap_err()
+                .errno,
+            1075,
+            "backend={backend}"
+        );
+        // 3. Succeeds cleanly on table without FK/auto_inc, rebuilding Clustered -> RowId heap!
+        s.execute_one(
+            "CREATE TABLE drop_pk (id INT PRIMARY KEY, name VARCHAR(16), INDEX idx_n (name));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO drop_pk VALUES (1, 'one'), (2, 'two');")
+            .unwrap();
+        s.execute_one("ALTER TABLE drop_pk DROP PRIMARY KEY;")
+            .unwrap();
+        // Now duplicate `id` is allowed!
+        s.execute_one("INSERT INTO drop_pk VALUES (1, 'one_dup');")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, name FROM drop_pk WHERE name = 'two';"),
+            vec![vec![Value::Int(2), Value::Text("two".into())]],
+            "backend={backend}"
+        );
+
+        // Atomic multi-table RENAME TABLE swap (`a -> tmp, b -> a, tmp -> b`) + FK reference update!
+        s.execute_one("CREATE TABLE ta (id INT PRIMARY KEY, v VARCHAR(8));")
+            .unwrap();
+        s.execute_one("CREATE TABLE tb (id INT PRIMARY KEY, v VARCHAR(8));")
+            .unwrap();
+        s.execute_one("INSERT INTO ta VALUES (1, 'from_a');")
+            .unwrap();
+        s.execute_one("INSERT INTO tb VALUES (2, 'from_b');")
+            .unwrap();
+        s.execute_one("RENAME TABLE ta TO t_tmp, tb TO ta, t_tmp TO tb;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, v FROM ta;"),
+            vec![vec![Value::Int(2), Value::Text("from_b".into())]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, v FROM tb;"),
+            vec![vec![Value::Int(1), Value::Text("from_a".into())]],
+            "backend={backend}"
+        );
+        // Rename parent table `users` -> `accounts` and verify `posts` FK tracks the new name!
+        s.execute_one("RENAME TABLE users TO accounts;").unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO posts VALUES (12, 999);")
+                .unwrap_err()
+                .errno,
+            1452,
+            "backend={backend}"
+        );
+        s.execute_one("DELETE FROM accounts WHERE user_id = 100;")
+            .unwrap();
+        assert!(
+            select_rows(s, "SELECT id FROM posts;").is_empty(),
+            "backend={backend}"
+        );
+    });
+}
+
+#[test]
+fn extended_fks_composite_set_null_on_update_and_check_constraints_all_backends() {
+    run_on_all_backends("fks_checks", |s, backend| {
+        // 1. ON DELETE SET NULL DDL validation: NOT NULL rejected with 1830
+        s.execute_one("CREATE TABLE orgs (id INT PRIMARY KEY, name VARCHAR(16));")
+            .unwrap();
+        assert_eq!(
+            s.execute_one(
+                "CREATE TABLE bad_sn (
+                    id INT PRIMARY KEY,
+                    org_id INT NOT NULL,
+                    FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE SET NULL
+                );",
+            )
+            .unwrap_err()
+            .errno,
+            1830,
+            "backend={backend}"
+        );
+
+        // 2. ON DELETE SET NULL + ON UPDATE CASCADE + secondary index maintenance
+        s.execute_one(
+            "CREATE TABLE members (
+                id INT PRIMARY KEY,
+                org_id INT,
+                role VARCHAR(16),
+                INDEX idx_org (org_id),
+                FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE SET NULL ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO orgs VALUES (1, 'Alpha'), (2, 'Beta');")
+            .unwrap();
+        s.execute_one(
+            "INSERT INTO members VALUES (10, 1, 'lead'), (11, 1, 'dev'), (12, 2, 'ops');",
+        )
+        .unwrap();
+
+        // Parent UPDATE cascades to child AND updates secondary index!
+        s.execute_one("UPDATE orgs SET id = 100 WHERE id = 1;")
+            .unwrap();
+        assert_eq!(
+            select_rows(
+                s,
+                "SELECT id, org_id FROM members WHERE org_id = 100 ORDER BY id;"
+            ),
+            vec![
+                vec![Value::Int(10), Value::Int(100)],
+                vec![Value::Int(11), Value::Int(100)],
+            ],
+            "backend={backend}"
+        );
+        assert!(
+            select_rows(s, "SELECT id FROM members WHERE org_id = 1;").is_empty(),
+            "backend={backend}"
+        );
+
+        // Parent DELETE sets child org_id to NULL!
+        s.execute_one("DELETE FROM orgs WHERE id = 100;").unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, org_id FROM members ORDER BY id;"),
+            vec![
+                vec![Value::Int(10), Value::Null],
+                vec![Value::Int(11), Value::Null],
+                vec![Value::Int(12), Value::Int(2)],
+            ],
+            "backend={backend}"
+        );
+
+        // Parent REPLACE sets child org_id to NULL (because REPLACE deletes old row then inserts new)
+        s.execute_one("REPLACE INTO orgs VALUES (2, 'BetaV2');")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, org_id FROM members WHERE id = 12;"),
+            vec![vec![Value::Int(12), Value::Null]],
+            "backend={backend}"
+        );
+
+        // 3. Multi-level ON UPDATE CASCADE (lvl1 -> lvl2 -> lvl3) & ON UPDATE SET NULL
+        s.execute_one("CREATE TABLE lvl1 (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE lvl2 (
+                id INT PRIMARY KEY,
+                p1 INT,
+                FOREIGN KEY (p1) REFERENCES lvl1(id) ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE lvl3 (
+                id INT PRIMARY KEY,
+                p2 INT,
+                FOREIGN KEY (p2) REFERENCES lvl2(p1) ON UPDATE SET NULL
+            );",
+        )
+        .unwrap();
+        s.execute_one("CREATE INDEX idx_lvl2_p1 ON lvl2 (p1);")
+            .unwrap();
+        s.execute_one("INSERT INTO lvl1 VALUES (1);").unwrap();
+        s.execute_one("INSERT INTO lvl2 VALUES (10, 1);").unwrap();
+        s.execute_one("INSERT INTO lvl3 VALUES (100, 1);").unwrap();
+        s.execute_one("UPDATE lvl1 SET id = 9 WHERE id = 1;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, p1 FROM lvl2;"),
+            vec![vec![Value::Int(10), Value::Int(9)]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, p2 FROM lvl3;"),
+            vec![vec![Value::Int(100), Value::Null]],
+            "backend={backend}"
+        );
+
+        // 4. Composite Foreign Keys + SQL MATCH SIMPLE
+        s.execute_one("CREATE TABLE comp_p (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (a, b));")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE comp_c (
+                id INT PRIMARY KEY,
+                pa INT,
+                pb INT,
+                FOREIGN KEY (pa, pb) REFERENCES comp_p(a, b) ON DELETE SET NULL ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO comp_p VALUES (1, 10), (2, 20);")
+            .unwrap();
+        // MATCH SIMPLE: partial NULL skips FK check!
+        s.execute_one("INSERT INTO comp_c VALUES (1, 1, 10), (2, 1, NULL), (3, NULL, 999);")
+            .unwrap();
+        // Full non-NULL non-existent pair fails 1452
+        assert_eq!(
+            s.execute_one("INSERT INTO comp_c VALUES (4, 1, 20);")
+                .unwrap_err()
+                .errno,
+            1452,
+            "backend={backend}"
+        );
+        // Composite ON UPDATE CASCADE
+        s.execute_one("UPDATE comp_p SET a = 7, b = 70 WHERE a = 1 AND b = 10;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, pa, pb FROM comp_c ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Int(7), Value::Int(70)],
+                vec![Value::Int(2), Value::Int(1), Value::Null],
+                vec![Value::Int(3), Value::Null, Value::Int(999)],
+            ],
+            "backend={backend}"
+        );
+        // Composite ON DELETE SET NULL sets BOTH child columns to NULL!
+        s.execute_one("DELETE FROM comp_p WHERE a = 7 AND b = 70;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, pa, pb FROM comp_c WHERE id = 1;"),
+            vec![vec![Value::Int(1), Value::Null, Value::Null]],
+            "backend={backend}"
+        );
+
+        // 5. CHECK constraints (column-level, table-level, NULL passes, 3819, 3813, 3814, 3959, IGNORE)
+        assert_eq!(
+            s.execute_one("CREATE TABLE bad_c1 (a INT CHECK (a + b > 0), b INT);")
+                .unwrap_err()
+                .errno,
+            3813,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("CREATE TABLE bad_c2 (a INT, CHECK (NOW() IS NOT NULL));")
+                .unwrap_err()
+                .errno,
+            3814,
+            "backend={backend}"
+        );
+        s.execute_one(
+            "CREATE TABLE products (
+                id INT PRIMARY KEY,
+                price INT CHECK (price > 0),
+                discount INT DEFAULT 0,
+                CONSTRAINT chk_disc CHECK (discount >= 0 AND discount < price)
+            );",
+        )
+        .unwrap();
+        // Valid + NULL (UNKNOWN passes per SQL standard!)
+        s.execute_one("INSERT INTO products VALUES (1, 100, 10), (2, NULL, 5);")
+            .unwrap();
+        // Violation on INSERT -> 3819
+        let chk_err = s
+            .execute_one("INSERT INTO products VALUES (3, -1, 0);")
+            .unwrap_err();
+        assert_eq!(chk_err.errno, 3819, "backend={backend}");
+        assert_eq!(
+            s.execute_one("INSERT INTO products VALUES (3, 10, 10);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        // Violation on UPDATE -> 3819 and row stays intact
+        assert_eq!(
+            s.execute_one("UPDATE products SET discount = 150 WHERE id = 1;")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        // Violation on REPLACE -> 3819
+        assert_eq!(
+            s.execute_one("REPLACE INTO products VALUES (1, -5, 0);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        // INSERT IGNORE skips CHECK-violating row with warning 3819, inserts valid row!
+        let ig_out = s
+            .execute_one("INSERT IGNORE INTO products VALUES (10, -5, 0), (11, 50, 5);")
+            .unwrap();
+        assert_eq!(
+            ig_out,
+            QueryOutput::Exec {
+                matched_rows: 1,
+                changed_rows: 1,
+                affected_rows: 1,
+            },
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.last_warnings().iter().map(|w| w.code).collect::<Vec<_>>(),
+            vec![3819],
+            "backend={backend}"
+        );
+        // DROP COLUMN referenced by CHECK -> 3959
+        assert_eq!(
+            s.execute_one("ALTER TABLE products DROP COLUMN discount;")
+                .unwrap_err()
+                .errno,
+            3959,
+            "backend={backend}"
+        );
+        // ALTER TABLE ADD CHECK validates existing rows (3819 if existing row violates)
+        assert_eq!(
+            s.execute_one("ALTER TABLE products ADD CONSTRAINT chk_hi CHECK (price > 80);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        s.execute_one("ALTER TABLE products ADD CONSTRAINT chk_lo CHECK (price >= 10);")
+            .unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO products VALUES (12, 5, 0);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        // ALTER TABLE DROP CHECK allows previously blocked values
+        s.execute_one("ALTER TABLE products DROP CHECK chk_lo;")
+            .unwrap();
+        s.execute_one("INSERT INTO products VALUES (12, 5, 0);")
+            .unwrap();
+    });
+}
+
+#[test]
+fn views_ddl_expansion_info_schema_privileges_and_persistence_all_backends() {
+    run_on_all_backends("views", |s, backend| {
+        s.execute_one("CREATE TABLE emp (id INT PRIMARY KEY, dept VARCHAR(16), salary INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO emp VALUES (1, 'eng', 120), (2, 'eng', 150), (3, 'sales', 90);")
+            .unwrap();
+
+        // Create view + view with explicit column aliases + chained view (v_top -> v_eng)
+        s.execute_one("CREATE VIEW v_eng AS SELECT id, salary FROM emp WHERE dept = 'eng';")
+            .unwrap();
+        s.execute_one(
+            "CREATE VIEW v_eng_renamed (emp_id, comp) AS SELECT id, salary * 2 FROM v_eng;",
+        )
+        .unwrap();
+
+        // Duplicate view without OR REPLACE -> 1050; base table collision -> 1050 / 1347
+        assert_eq!(
+            s.execute_one("CREATE VIEW v_eng AS SELECT 1;")
+                .unwrap_err()
+                .errno,
+            1050,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("CREATE OR REPLACE VIEW emp AS SELECT 1;")
+                .unwrap_err()
+                .errno,
+            1347,
+            "backend={backend}"
+        );
+        // Column count mismatch -> 1353
+        assert_eq!(
+            s.execute_one("CREATE VIEW v_bad (a, b, c) AS SELECT id, salary FROM emp;")
+                .unwrap_err()
+                .errno,
+            1353,
+            "backend={backend}"
+        );
+        // Cyclic view rejected with 1356 (direct & indirect)
+        assert_eq!(
+            s.execute_one("CREATE OR REPLACE VIEW v_eng AS SELECT * FROM v_eng;")
+                .unwrap_err()
+                .errno,
+            1356,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("CREATE OR REPLACE VIEW v_eng AS SELECT emp_id AS id, comp AS salary FROM v_eng_renamed;")
+                .unwrap_err()
+                .errno,
+            1356,
+            "backend={backend}"
+        );
+        // `?` placeholder rejected with 1351
+        assert_eq!(
+            s.execute_one("CREATE VIEW v_param AS SELECT id FROM emp WHERE salary > ?;")
+                .unwrap_err()
+                .errno,
+            1351,
+            "backend={backend}"
+        );
+
+        // Read expansion: SELECT, JOIN, CTE, subquery, INSERT ... SELECT, EXPLAIN, prepared statement
+        let (cols, rows) =
+            select_cols_and_rows(s, "SELECT emp_id, comp FROM v_eng_renamed ORDER BY emp_id;");
+        assert_eq!(cols, vec!["emp_id", "comp"], "backend={backend}");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::BigInt(240)],
+                vec![Value::Int(2), Value::BigInt(300)],
+            ],
+            "backend={backend}"
+        );
+
+        // JOIN view with base table + CTE referencing view
+        let joined = select_rows(
+            s,
+            "WITH hi AS (SELECT emp_id, comp FROM v_eng_renamed WHERE comp >= 250)
+             SELECT e.dept, h.emp_id, h.comp FROM hi h JOIN emp e ON e.id = h.emp_id;",
+        );
+        assert_eq!(
+            joined,
+            vec![vec![
+                Value::Text("eng".into()),
+                Value::Int(2),
+                Value::BigInt(300),
+            ]],
+            "backend={backend}"
+        );
+
+        // INSERT ... SELECT from view
+        s.execute_one("CREATE TABLE snap (id INT PRIMARY KEY, pay BIGINT);")
+            .unwrap();
+        s.execute_one("INSERT INTO snap SELECT emp_id, comp FROM v_eng_renamed;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, pay FROM snap ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::BigInt(240)],
+                vec![Value::Int(2), Value::BigInt(300)],
+            ],
+            "backend={backend}"
+        );
+
+        // Prepared statement over view
+        let _prep = s
+            .prepare_statement("SELECT emp_id, comp FROM v_eng_renamed WHERE comp > ?;")
+            .unwrap();
+        let QueryOutput::Rows { rows: p_rows, .. } = s
+            .execute_with_params(
+                "SELECT emp_id, comp FROM v_eng_renamed WHERE comp > ?;",
+                &[Value::Int(250)],
+            )
+            .unwrap()
+        else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            p_rows,
+            vec![vec![Value::Int(2), Value::BigInt(300)]],
+            "backend={backend}"
+        );
+
+        // SHOW FULL TABLES, SHOW CREATE VIEW, SHOW CREATE TABLE (on view), DESCRIBE view, EXPLAIN
+        let full_tables = select_rows(s, "SHOW FULL TABLES;");
+        assert!(
+            full_tables.contains(&vec![
+                Value::Text("emp".into()),
+                Value::Text("BASE TABLE".into()),
+            ]) && full_tables.contains(&vec![
+                Value::Text("v_eng".into()),
+                Value::Text("VIEW".into()),
+            ]),
+            "backend={backend}, got={full_tables:?}"
+        );
+        let scv = select_rows(s, "SHOW CREATE VIEW v_eng_renamed;");
+        assert_eq!(scv[0][0], Value::Text("v_eng_renamed".into()));
+        assert!(
+            matches!(&scv[0][1], Value::Text(ddl) if ddl.contains("CREATE VIEW") && ddl.contains("emp_id")),
+            "backend={backend}, ddl={:?}",
+            scv[0][1]
+        );
+        let desc = select_rows(s, "DESCRIBE v_eng_renamed;");
+        assert_eq!(desc.len(), 2, "backend={backend}");
+        assert_eq!(desc[0][0], Value::Text("emp_id".into()));
+        assert_eq!(desc[1][0], Value::Text("comp".into()));
+        let exp = select_rows(s, "EXPLAIN SELECT * FROM v_eng;");
+        assert!(!exp.is_empty(), "backend={backend}");
+
+        // INFORMATION_SCHEMA.VIEWS & TABLES
+        let is_views = select_rows(
+            s,
+            "SELECT TABLE_NAME, IS_UPDATABLE FROM INFORMATION_SCHEMA.VIEWS ORDER BY TABLE_NAME;",
+        );
+        assert_eq!(
+            is_views,
+            vec![
+                vec![Value::Text("v_eng".into()), Value::Text("NO".into())],
+                vec![
+                    Value::Text("v_eng_renamed".into()),
+                    Value::Text("NO".into())
+                ],
+            ],
+            "backend={backend}"
+        );
+        let is_tbl_types = select_rows(
+            s,
+            "SELECT TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME IN ('emp', 'v_eng') ORDER BY TABLE_NAME;",
+        );
+        assert_eq!(
+            is_tbl_types,
+            vec![
+                vec![Value::Text("emp".into()), Value::Text("BASE TABLE".into())],
+                vec![Value::Text("v_eng".into()), Value::Text("VIEW".into())],
+            ],
+            "backend={backend}"
+        );
+
+        // DML on view rejected with 1288; table-DDL on view rejected with 1347
+        assert_eq!(
+            s.execute_one("INSERT INTO v_eng VALUES (9, 999);")
+                .unwrap_err()
+                .errno,
+            1288,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("UPDATE v_eng SET salary = 0;")
+                .unwrap_err()
+                .errno,
+            1288,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("DELETE FROM v_eng;").unwrap_err().errno,
+            1288,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("DROP TABLE v_eng;").unwrap_err().errno,
+            1347,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("TRUNCATE TABLE v_eng;").unwrap_err().errno,
+            1347,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("ALTER TABLE v_eng ADD COLUMN x INT;")
+                .unwrap_err()
+                .errno,
+            1347,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("DROP VIEW emp;").unwrap_err().errno,
+            1347,
+            "backend={backend}"
+        );
+
+        // CREATE OR REPLACE VIEW updates definition; DROP VIEW [IF EXISTS]
+        s.execute_one(
+            "CREATE OR REPLACE VIEW v_eng AS SELECT id, salary FROM emp WHERE salary >= 150;",
+        )
+        .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT emp_id, comp FROM v_eng_renamed;"),
+            vec![vec![Value::Int(2), Value::BigInt(300)]],
+            "backend={backend}"
+        );
+        s.execute_one("DROP VIEW v_eng_renamed, v_eng;").unwrap();
+        assert_eq!(
+            s.execute_one("DROP VIEW v_eng;").unwrap_err().errno,
+            1051,
+            "backend={backend}"
+        );
+        s.execute_one("DROP VIEW IF EXISTS v_eng;").unwrap();
+    });
+
+    // Privilege enforcement on views (`SELECT` on view)
+    let sc = SharedCatalog::new();
+    let accounts = AccountStore::new_in_memory("root", "pw").unwrap();
+    let root_cfg = SessionConfig {
+        database: Some("app".to_owned()),
+        current_user: Some("root".to_owned()),
+        ..SessionConfig::default()
+    };
+    let mut root =
+        Session::with_shared_catalog(root_cfg, sc.clone()).with_account_store(accounts.clone());
+    root.execute_one("CREATE TABLE secret (id INT PRIMARY KEY, pub_v INT, priv_v INT);")
+        .unwrap();
+    root.execute_one("INSERT INTO secret VALUES (1, 42, 999);")
+        .unwrap();
+    root.execute_one("CREATE VIEW v_pub AS SELECT id, pub_v FROM secret;")
+        .unwrap();
+    root.execute_one("CREATE USER 'reader'@'%' IDENTIFIED BY 'pw';")
+        .unwrap();
+
+    let reader_cfg = SessionConfig {
+        database: Some("app".to_owned()),
+        current_user: Some("reader".to_owned()),
+        ..SessionConfig::default()
+    };
+    let mut reader = Session::with_shared_catalog(reader_cfg, sc).with_account_store(accounts);
+    assert_eq!(
+        reader
+            .execute_one("SELECT * FROM v_pub;")
+            .unwrap_err()
+            .errno,
+        1142
+    );
+    root.execute_one("GRANT SELECT ON app.v_pub TO 'reader'@'%';")
+        .unwrap();
+    assert_eq!(
+        select_rows(&mut reader, "SELECT id, pub_v FROM v_pub;"),
+        vec![vec![Value::Int(1), Value::Int(42)]]
+    );
+    // Underlying table remains denied!
+    assert_eq!(
+        reader
+            .execute_one("SELECT * FROM secret;")
+            .unwrap_err()
+            .errno,
+        1142
+    );
+}
+
+#[test]
+fn catalog_v6_reopen_logical_export_import_backup_restore_and_preview_alter() {
+    let src_dir = temp_dir("v6_src");
+    let dst_dir = temp_dir("v6_imp");
+    let bak_dir = temp_dir("v6_bak");
+    let res_dir = temp_dir("v6_res");
+
+    {
+        let mut s = Session::open(&src_dir).unwrap();
+        s.execute_one(
+            "CREATE TABLE parent_k (
+                k1 INT NOT NULL,
+                k2 VARBINARY(8) NOT NULL,
+                meta JSON,
+                PRIMARY KEY (k1, k2)
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE child_k (
+                id INT PRIMARY KEY,
+                pk1 INT,
+                pk2 VARBINARY(8),
+                raw_bin BLOB,
+                score INT CHECK (score >= 0),
+                FOREIGN KEY (pk1, pk2) REFERENCES parent_k(k1, k2) ON DELETE SET NULL ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO parent_k VALUES (1, X'0A0B', '{\"env\":\"prod\"}');")
+            .unwrap();
+        s.execute_one("INSERT INTO child_k VALUES (10, 1, X'0A0B', X'00FFAA', 99);")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_base AS SELECT id, score FROM child_k;")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_top (cid, doubled) AS SELECT id, score * 2 FROM v_base;")
+            .unwrap();
+        s.flush().unwrap();
+    };
+    let sql_dump = {
+        let mut cat = Catalog::open(&src_dir).unwrap();
+        cat.verify_integrity().unwrap();
+        let preview_mod = preview_alter(
+            &mut cat,
+            "ALTER TABLE child_k MODIFY COLUMN score BIGINT NOT NULL;",
+        )
+        .unwrap();
+        assert!(preview_mod.requires_table_rewrite);
+        let preview_chk = preview_alter(
+            &mut cat,
+            "ALTER TABLE child_k ADD CONSTRAINT chk_s CHECK (score < 1000);",
+        )
+        .unwrap();
+        assert!(!preview_chk.requires_table_rewrite);
+        export_logical_sql(&mut cat).unwrap()
+    };
+
+    // Reopen original V6 DB and verify views, JSON, BLOB, composite FKs, CHECK survive!
+    {
+        let mut s = Session::open(&src_dir).unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT cid, doubled FROM v_top;"),
+            vec![vec![Value::Int(10), Value::BigInt(198)]]
+        );
+        assert_eq!(
+            s.execute_one("INSERT INTO child_k VALUES (11, 1, X'0A0B', X'01', -1);")
+                .unwrap_err()
+                .errno,
+            3819
+        );
+    }
+    Catalog::open(&src_dir).unwrap().verify_integrity().unwrap();
+
+    // Import logical SQL into fresh DB and verify exact equivalence!
+    {
+        let mut s = Session::open(&dst_dir).unwrap();
+        import_logical_sql(&mut s, &sql_dump).unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT cid, doubled FROM v_top;"),
+            vec![vec![Value::Int(10), Value::BigInt(198)]]
+        );
+        assert_eq!(
+            select_rows(
+                &mut s,
+                "SELECT HEX(pk2), HEX(raw_bin) FROM child_k WHERE id = 10;"
+            ),
+            vec![vec![
+                Value::Text("0A0B".into()),
+                Value::Text("00FFAA".into())
+            ]]
+        );
+        assert_eq!(
+            s.execute_one("INSERT INTO child_k VALUES (11, 1, X'0A0B', X'01', -5);")
+                .unwrap_err()
+                .errno,
+            3819
+        );
+        s.flush().unwrap();
+    }
+    Catalog::open(&dst_dir).unwrap().verify_integrity().unwrap();
+
+    // Physical backup + verify + restore round-trip
+    backup_data_dir(&src_dir, &bak_dir).unwrap();
+    verify_backup(&bak_dir).unwrap();
+    restore_backup(&bak_dir, &res_dir).unwrap();
+    {
+        let mut s = Session::open(&res_dir).unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT cid, doubled FROM v_top;"),
+            vec![vec![Value::Int(10), Value::BigInt(198)]]
+        );
+    }
+    Catalog::open(&res_dir).unwrap().verify_integrity().unwrap();
+
+    let _ = fs::remove_dir_all(&src_dir);
+    let _ = fs::remove_dir_all(&dst_dir);
+    let _ = fs::remove_dir_all(&bak_dir);
+    let _ = fs::remove_dir_all(&res_dir);
+}
+
+#[test]
+fn concurrent_shared_catalog_fk_cascades_preserve_lock_order_and_atomicity() {
+    let dir = temp_dir("conc_fk");
+    let sc = SharedCatalog::open(&dir).unwrap();
+    {
+        let mut init = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+        init.execute_one("CREATE TABLE parents (id INT PRIMARY KEY, name VARCHAR(16));")
+            .unwrap();
+        init.execute_one(
+            "CREATE TABLE children (
+                id INT PRIMARY KEY,
+                pid INT,
+                val INT CHECK (val >= 0),
+                FOREIGN KEY (pid) REFERENCES parents(id) ON DELETE SET NULL ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        for i in 1..=20 {
+            init.execute_one(&format!("INSERT INTO parents VALUES ({i}, 'p{i}');"))
+                .unwrap();
+            init.execute_one(&format!(
+                "INSERT INTO children VALUES ({}, {i}, 10), ({}, {i}, 20);",
+                i * 10,
+                i * 10 + 1
+            ))
+            .unwrap();
+        }
+    }
+
+    // Spawn 4 concurrent workers updating disjoint parents (ON UPDATE CASCADE) & deleting others (ON DELETE SET NULL)
+    let mut handles = Vec::new();
+    for worker in 0..4i32 {
+        let sc_w = sc.clone();
+        handles.push(thread::spawn(move || {
+            let mut s = Session::with_shared_catalog(SessionConfig::default(), sc_w);
+            let start = worker * 5 + 1;
+            // Shift first 3 parents by +1000 (ON UPDATE CASCADE)
+            for p in start..(start + 3) {
+                s.execute_one(&format!(
+                    "UPDATE parents SET id = {} WHERE id = {p};",
+                    p + 1000
+                ))
+                .unwrap();
+            }
+            // Delete last 2 parents (ON DELETE SET NULL)
+            for p in (start + 3)..(start + 5) {
+                s.execute_one(&format!("DELETE FROM parents WHERE id = {p};"))
+                    .unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let mut verify = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    assert_eq!(
+        select_rows(&mut verify, "SELECT COUNT(*) FROM parents;"),
+        vec![vec![Value::BigInt(12)]]
+    );
+    assert_eq!(
+        select_rows(
+            &mut verify,
+            "SELECT COUNT(*) FROM children WHERE pid >= 1000;"
+        ),
+        vec![vec![Value::BigInt(24)]]
+    );
+    assert_eq!(
+        select_rows(
+            &mut verify,
+            "SELECT COUNT(*) FROM children WHERE pid IS NULL;"
+        ),
+        vec![vec![Value::BigInt(16)]]
+    );
+    sc.lock().verify_integrity().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wire_protocol_text_and_binary_prepared_json_blob_views() {
+    const MAX_PKT: usize = 16 * 1024 * 1024;
+    let dir = temp_dir("wire_b5");
+    let mut server =
+        LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "b5db").with_data_dir(dir.clone()))
+            .unwrap();
+    let addr = server.local_addr();
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    // 1. Handshake
+    let (seq, greeting) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(seq, 0);
+    let mut off = 1;
+    while greeting[off] != 0 {
+        off += 1;
+    }
+    off += 1 + 4; // NUL + conn_id
+    let mut nonce = [0u8; 20];
+    nonce[..8].copy_from_slice(&greeting[off..off + 8]);
+    off += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+    nonce[8..20].copy_from_slice(&greeting[off..off + 12]);
+
+    let caps: u32 = CLIENT_LONG_PASSWORD
+        | CLIENT_LONG_FLAG
+        | CLIENT_CONNECT_WITH_DB
+        | CLIENT_PROTOCOL_41
+        | CLIENT_TRANSACTIONS
+        | CLIENT_SECURE_CONNECTION
+        | CLIENT_PLUGIN_AUTH
+        | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+        | CLIENT_DEPRECATE_EOF;
+    let scramble = compute_caching_sha2_scramble("pw", &nonce);
+    let mut hs = Vec::new();
+    hs.extend_from_slice(&caps.to_le_bytes());
+    hs.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+    hs.push(45); // utf8mb4
+    hs.extend_from_slice(&[0u8; 23]);
+    hs.extend_from_slice(b"root\0");
+    write_lenenc_int(&mut hs, scramble.len() as u64);
+    hs.extend_from_slice(&scramble);
+    hs.extend_from_slice(b"b5db\0");
+    hs.extend_from_slice(b"caching_sha2_password\0");
+    write_packet(&mut stream, 1, &hs).unwrap();
+    let (_, auth_resp) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    if auth_resp == [0x01, 0x03] {
+        // caching_sha2_password fast-auth success marker followed by OK packet
+        let (_, ok_resp) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+        assert_eq!(ok_resp[0], 0x00, "expected OK auth packet after fast-auth");
+    } else {
+        assert_eq!(auth_resp[0], 0x00, "expected OK auth packet");
+    }
+
+    // Helper for simple text query expecting OK
+    let exec_ok = |stream: &mut TcpStream, sql: &str| {
+        let mut p = Vec::with_capacity(1 + sql.len());
+        p.push(COM_QUERY);
+        p.extend_from_slice(sql.as_bytes());
+        write_packet(stream, 0, &p).unwrap();
+        let (_, resp) = read_packet(stream, MAX_PKT).unwrap().unwrap();
+        assert_eq!(resp[0], 0x00, "expected OK for `{sql}`, got {resp:?}");
+    };
+
+    exec_ok(
+        &mut stream,
+        "CREATE TABLE wire_t (id INT PRIMARY KEY, doc JSON, raw_b BLOB, vb VARBINARY(16));",
+    );
+    exec_ok(
+        &mut stream,
+        "CREATE VIEW wire_v AS SELECT id, doc, raw_b, vb FROM wire_t;",
+    );
+
+    // 2. Binary COM_STMT_PREPARE INSERT with JSON + raw non-UTF-8 BLOB + VARBINARY params!
+    let ins_sql = "INSERT INTO wire_t VALUES (?, ?, ?, ?)";
+    let mut prep_pkt = Vec::with_capacity(1 + ins_sql.len());
+    prep_pkt.push(COM_STMT_PREPARE);
+    prep_pkt.extend_from_slice(ins_sql.as_bytes());
+    write_packet(&mut stream, 0, &prep_pkt).unwrap();
+    let (_, prep_ok) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(prep_ok[0], 0x00);
+    let ins_stmt_id = u32::from_le_bytes([prep_ok[1], prep_ok[2], prep_ok[3], prep_ok[4]]);
+    let num_params = u16::from_le_bytes([prep_ok[7], prep_ok[8]]);
+    assert_eq!(num_params, 4);
+    for _ in 0..num_params {
+        let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    }
+
+    // COM_STMT_EXECUTE INSERT (1, '{"b":2,"a":1}', [0x00, 0xFF, 0xFE, 0x01], [0xDE, 0xAD])
+    let raw_blob: &[u8] = &[0x00, 0xFF, 0xFE, 0x01];
+    let raw_vb: &[u8] = &[0xDE, 0xAD];
+    let mut exec_pkt = Vec::new();
+    exec_pkt.push(COM_STMT_EXECUTE);
+    exec_pkt.extend_from_slice(&ins_stmt_id.to_le_bytes());
+    exec_pkt.push(0); // flags
+    exec_pkt.extend_from_slice(&1u32.to_le_bytes()); // iter count
+    exec_pkt.push(0); // null bitmap (4 params -> 1 byte, all non-null)
+    exec_pkt.push(1); // new_params_bind_flag = 1
+    exec_pkt.extend_from_slice(&[MYSQL_TYPE_LONG, 0]);
+    exec_pkt.extend_from_slice(&[MYSQL_TYPE_JSON, 0]);
+    exec_pkt.extend_from_slice(&[MYSQL_TYPE_BLOB, 0]);
+    exec_pkt.extend_from_slice(&[MYSQL_TYPE_VAR_STRING, 0]);
+    exec_pkt.extend_from_slice(&1i32.to_le_bytes());
+    write_lenenc_str(&mut exec_pkt, br#"{"b":2,"a":1}"#);
+    write_lenenc_str(&mut exec_pkt, raw_blob);
+    write_lenenc_str(&mut exec_pkt, raw_vb);
+    write_packet(&mut stream, 0, &exec_pkt).unwrap();
+    let (_, exec_resp) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(exec_resp[0], 0x00, "binary INSERT failed: {exec_resp:?}");
+
+    // 3. Binary COM_STMT_PREPARE + EXECUTE SELECT over VIEW!
+    let sel_sql = "SELECT id, doc, raw_b, vb FROM wire_v WHERE id = ?";
+    let mut sp = Vec::with_capacity(1 + sel_sql.len());
+    sp.push(COM_STMT_PREPARE);
+    sp.extend_from_slice(sel_sql.as_bytes());
+    write_packet(&mut stream, 0, &sp).unwrap();
+    let (_, sp_ok) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(sp_ok[0], 0x00);
+    let sel_stmt_id = u32::from_le_bytes([sp_ok[1], sp_ok[2], sp_ok[3], sp_ok[4]]);
+    let sel_cols = u16::from_le_bytes([sp_ok[5], sp_ok[6]]);
+    let sel_params = u16::from_le_bytes([sp_ok[7], sp_ok[8]]);
+    assert_eq!(sel_cols, 4);
+    assert_eq!(sel_params, 1);
+    let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap(); // 1 param def
+    for _ in 0..sel_cols {
+        let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap(); // 4 col defs
+    }
+
+    let mut ex_sel = Vec::new();
+    ex_sel.push(COM_STMT_EXECUTE);
+    ex_sel.extend_from_slice(&sel_stmt_id.to_le_bytes());
+    ex_sel.push(0);
+    ex_sel.extend_from_slice(&1u32.to_le_bytes());
+    ex_sel.push(0); // null bitmap
+    ex_sel.push(1); // new_params_bind_flag
+    ex_sel.extend_from_slice(&[MYSQL_TYPE_LONG, 0]);
+    ex_sel.extend_from_slice(&1i32.to_le_bytes());
+    write_packet(&mut stream, 0, &ex_sel).unwrap();
+
+    // Parse binary resultset: column count, 4 column defs (verify wire types + binary charset/flags!), 1 binary row, OK/EOF
+    let (_, col_cnt_pkt) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(col_cnt_pkt, vec![4]);
+    let mut wire_meta = Vec::new();
+    for _ in 0..4 {
+        let (_, cdef) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+        let mut pos = 0usize;
+        for _ in 0..6 {
+            let len = read_lenenc_int(&cdef, &mut pos).unwrap() as usize;
+            pos += len;
+        }
+        let fixed_len = read_lenenc_int(&cdef, &mut pos).unwrap();
+        assert_eq!(fixed_len, 0x0c);
+        let charset = u16::from_le_bytes([cdef[pos], cdef[pos + 1]]);
+        let col_type = cdef[pos + 6];
+        let flags = u16::from_le_bytes([cdef[pos + 7], cdef[pos + 8]]);
+        wire_meta.push((charset, col_type, flags));
+    }
+    // col 1 = JSON (0xF5), col 2 = BLOB (0xFC, charset 63, BINARY_FLAG), col 3 = VARBINARY (0xFD, charset 63, BINARY_FLAG)
+    assert_eq!(wire_meta[1].1, MYSQL_TYPE_JSON);
+    assert_eq!(wire_meta[2].0, 63);
+    assert_eq!(wire_meta[2].1, MYSQL_TYPE_BLOB);
+    assert_ne!(wire_meta[2].2 & FIELD_FLAG_BINARY, 0);
+    assert_eq!(wire_meta[3].0, 63);
+    assert_eq!(wire_meta[3].1, MYSQL_TYPE_VAR_STRING);
+    assert_ne!(wire_meta[3].2 & FIELD_FLAG_BINARY, 0);
+
+    // Decode binary row
+    let (_, row_pkt) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(row_pkt[0], 0x00); // binary row header
+    assert_eq!(row_pkt[1], 0x00); // null bitmap (no nulls)
+    let mut rpos = 2usize;
+    let id_val = i32::from_le_bytes(row_pkt[rpos..rpos + 4].try_into().unwrap());
+    rpos += 4;
+    assert_eq!(id_val, 1);
+    let read_bin_bytes = |data: &[u8], pos: &mut usize| -> Vec<u8> {
+        let len = read_lenenc_int(data, pos).unwrap() as usize;
+        let out = data[*pos..*pos + len].to_vec();
+        *pos += len;
+        out
+    };
+    assert_eq!(read_bin_bytes(&row_pkt, &mut rpos), br#"{"a": 1, "b": 2}"#);
+    assert_eq!(read_bin_bytes(&row_pkt, &mut rpos), raw_blob);
+    assert_eq!(read_bin_bytes(&row_pkt, &mut rpos), raw_vb);
+
+    let (_, eof_pkt) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(eof_pkt[0], 0xFE);
+
+    // 4. Text COM_QUERY SELECT over wire_v also delivers exact JSON + raw binary BLOB/VARBINARY bytes
+    let text_sel = "SELECT id, doc, raw_b, vb FROM wire_v WHERE id = 1;";
+    let mut tq = Vec::with_capacity(1 + text_sel.len());
+    tq.push(COM_QUERY);
+    tq.extend_from_slice(text_sel.as_bytes());
+    write_packet(&mut stream, 0, &tq).unwrap();
+    let (_, t_cnt) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(t_cnt, vec![4]);
+    for _ in 0..4 {
+        let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    }
+    let (_, t_row) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    let mut tpos = 0usize;
+    assert_eq!(read_bin_bytes(&t_row, &mut tpos), b"1");
+    assert_eq!(read_bin_bytes(&t_row, &mut tpos), br#"{"a": 1, "b": 2}"#);
+    assert_eq!(read_bin_bytes(&t_row, &mut tpos), raw_blob);
+    assert_eq!(read_bin_bytes(&t_row, &mut tpos), raw_vb);
+    let (_, t_eof) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(t_eof[0], 0xFE);
+
+    // Close prepared statements & QUIT cleanly
+    for sid in [ins_stmt_id, sel_stmt_id] {
+        let mut cl = Vec::with_capacity(5);
+        cl.push(COM_STMT_CLOSE);
+        cl.extend_from_slice(&sid.to_le_bytes());
+        write_packet(&mut stream, 0, &cl).unwrap();
+    }
+    write_packet(&mut stream, 0, &[COM_QUIT]).unwrap();
+    let _ = stream.flush();
+    drop(stream);
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -10,9 +10,11 @@ pub const MYSQL_TYPE_TIMESTAMP: u8 = 7;
 pub const MYSQL_TYPE_LONGLONG: u8 = 8;
 pub const MYSQL_TYPE_DATE: u8 = 10;
 pub const MYSQL_TYPE_DATETIME: u8 = 12;
+pub const MYSQL_TYPE_JSON: u8 = 245;
 pub const MYSQL_TYPE_NEWDECIMAL: u8 = 246;
 pub const MYSQL_TYPE_BLOB: u8 = 252;
 pub const MYSQL_TYPE_VAR_STRING: u8 = 253;
+pub const MYSQL_TYPE_STRING: u8 = 254;
 
 /// Maximum supported `DECIMAL(p, s)` precision (`1..=38`, exact `i128`).
 pub const MAX_DECIMAL_PRECISION: u8 = 38;
@@ -741,6 +743,10 @@ pub enum ColumnType {
     Timestamp,
     Varchar(u32),
     Text,
+    Json,
+    Blob,
+    VarBinary(u32),
+    Binary(u32),
 }
 
 impl ColumnType {
@@ -755,8 +761,10 @@ impl ColumnType {
             Self::Date => MYSQL_TYPE_DATE,
             Self::DateTime => MYSQL_TYPE_DATETIME,
             Self::Timestamp => MYSQL_TYPE_TIMESTAMP,
-            Self::Varchar(_) => MYSQL_TYPE_VAR_STRING,
-            Self::Text => MYSQL_TYPE_BLOB,
+            Self::Varchar(_) | Self::VarBinary(_) => MYSQL_TYPE_VAR_STRING,
+            Self::Binary(_) => MYSQL_TYPE_STRING,
+            Self::Text | Self::Blob => MYSQL_TYPE_BLOB,
+            Self::Json => MYSQL_TYPE_JSON,
         }
     }
 
@@ -807,7 +815,7 @@ pub fn normalize_f64(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// Strongly typed runtime cell value (`24` bytes on 64-bit targets).
+/// Strongly typed runtime cell value (`32` bytes on 64-bit targets).
 #[derive(Debug, Clone)]
 pub enum Value {
     Null,
@@ -819,6 +827,8 @@ pub enum Value {
     Date(i32),
     DateTime(i64),
     Text(String),
+    Json(Box<str>),
+    Bytes(Box<[u8]>),
 }
 
 impl PartialEq for Value {
@@ -841,6 +851,8 @@ impl PartialEq for Value {
             (Self::Date(a), Self::Date(b)) => a == b,
             (Self::DateTime(a), Self::DateTime(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Json(a), Self::Json(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a == b,
             _ => false,
         }
     }
@@ -867,6 +879,8 @@ impl Ord for Value {
                 Value::Date(_) => 6,
                 Value::DateTime(_) => 7,
                 Value::Text(_) => 8,
+                Value::Json(_) => 9,
+                Value::Bytes(_) => 10,
             }
         }
         match (self, other) {
@@ -879,6 +893,8 @@ impl Ord for Value {
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
             (Self::DateTime(a), Self::DateTime(b)) => a.cmp(b),
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (Self::Json(a), Self::Json(b)) => crate::json::json_compare_str(a, b),
+            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
             _ => rank(self).cmp(&rank(other)),
         }
     }
@@ -888,13 +904,17 @@ impl Ord for Value {
 /// - `NULL` equals `NULL` and sorts before all non-NULL values (`ASC` = first, `DESC` = last).
 /// - Numeric values (`TinyInt`, `Int`, `BigInt`, `Decimal`, `Float`) compare numerically.
 /// - Temporal values (`Date`, `DateTime`) compare chronologically.
-/// - Text values compare lexicographically (UTF-8 / `utf8mb4_bin`).
+/// - Text/Bytes values compare lexicographically; JSON values use MySQL 8.4 JSON precedence.
 pub fn sql_cmp_values(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
         (Value::Text(x), Value::Text(y)) => x.cmp(y),
+        (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
+        (Value::Bytes(x), Value::Text(y)) => x.as_ref().cmp(y.as_bytes()),
+        (Value::Text(x), Value::Bytes(y)) => x.as_bytes().cmp(y.as_ref()),
+        (Value::Json(x), Value::Json(y)) => crate::json::json_compare_str(x, y),
         (Value::Date(x), Value::Date(y)) => x.cmp(y),
         (Value::DateTime(x), Value::DateTime(y)) => x.cmp(y),
         (Value::Date(x), Value::DateTime(y)) => (i64::from(*x) * MICROS_PER_DAY).cmp(y),
@@ -1011,7 +1031,9 @@ impl Value {
             | Self::Decimal(_)
             | Self::Date(_)
             | Self::DateTime(_)
-            | Self::Text(_) => None,
+            | Self::Text(_)
+            | Self::Json(_)
+            | Self::Bytes(_) => None,
         }
     }
 
@@ -1025,7 +1047,9 @@ impl Value {
             | Self::Decimal(_)
             | Self::Date(_)
             | Self::DateTime(_)
-            | Self::Text(_) => None,
+            | Self::Text(_)
+            | Self::Json(_)
+            | Self::Bytes(_) => None,
         }
     }
 
@@ -1036,7 +1060,12 @@ impl Value {
             Self::BigInt(v) => Some(v as f64),
             Self::Float(v) => Some(v),
             Self::Decimal(d) => Some(d.to_f64()),
-            Self::Null | Self::Date(_) | Self::DateTime(_) | Self::Text(_) => None,
+            Self::Null
+            | Self::Date(_)
+            | Self::DateTime(_)
+            | Self::Text(_)
+            | Self::Json(_)
+            | Self::Bytes(_) => None,
         }
     }
 
@@ -1046,13 +1075,20 @@ impl Value {
             Self::Int(v) => Some(DecimalVal::from_i128(i128::from(v))),
             Self::BigInt(v) => Some(DecimalVal::from_i128(i128::from(v))),
             Self::Decimal(d) => Some(d),
-            Self::Null | Self::Float(_) | Self::Date(_) | Self::DateTime(_) | Self::Text(_) => None,
+            Self::Null
+            | Self::Float(_)
+            | Self::Date(_)
+            | Self::DateTime(_)
+            | Self::Text(_)
+            | Self::Json(_)
+            | Self::Bytes(_) => None,
         }
     }
 
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Text(s) => Some(s.as_str()),
+            Self::Json(s) => Some(s.as_ref()),
             Self::Null
             | Self::TinyInt(_)
             | Self::Int(_)
@@ -1060,7 +1096,15 @@ impl Value {
             | Self::Float(_)
             | Self::Decimal(_)
             | Self::Date(_)
-            | Self::DateTime(_) => None,
+            | Self::DateTime(_)
+            | Self::Bytes(_) => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(b) => Some(b.as_ref()),
+            _ => None,
         }
     }
 }
@@ -1077,6 +1121,14 @@ impl fmt::Display for Value {
             Self::Date(days) => f.write_str(&format_date(*days)),
             Self::DateTime(us) => f.write_str(&format_datetime(*us)),
             Self::Text(s) => f.write_str(s),
+            Self::Json(s) => f.write_str(s),
+            Self::Bytes(b) => {
+                f.write_str("0x")?;
+                for byte in b.iter() {
+                    write!(f, "{byte:02X}")?;
+                }
+                Ok(())
+            }
         }
     }
 }

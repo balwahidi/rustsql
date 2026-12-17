@@ -49,6 +49,8 @@ const VALUE_TAG_TINYINT: u8 = 5;
 const VALUE_TAG_DECIMAL: u8 = 6;
 const VALUE_TAG_DATE: u8 = 7;
 const VALUE_TAG_DATETIME: u8 = 8;
+const VALUE_TAG_JSON: u8 = 9;
+const VALUE_TAG_BYTES: u8 = 10;
 
 /// Bit layout for E05 generation-tagged 64-bit RowIDs: `(gen: u24 << 40) | slot: u40`.
 pub const ROWID_SLOT_BITS: u32 = 40;
@@ -687,10 +689,10 @@ pub fn decode_f64_key(bytes: &[u8]) -> Result<f64, StorageError> {
     Ok(f64::from_bits(bits))
 }
 
-/// Appends an order-preserving escaped UTF-8 string terminated by `0x00 0x00`
+/// Appends an order-preserving escaped arbitrary byte slice terminated by `0x00 0x00`
 /// (literal `0x00` bytes are escaped as `0x00 0x01`).
-pub fn encode_escaped_str(out: &mut Vec<u8>, s: &str) {
-    for &b in s.as_bytes() {
+pub fn encode_escaped_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    for &b in data {
         if b == 0x00 {
             out.push(0x00);
             out.push(0x01);
@@ -700,6 +702,42 @@ pub fn encode_escaped_str(out: &mut Vec<u8>, s: &str) {
     }
     out.push(0x00);
     out.push(0x00);
+}
+
+/// Decodes a `0x00 0x00`-terminated order-preserving escaped byte slice starting at `*pos`.
+pub fn decode_escaped_bytes(bytes: &[u8], pos: &mut usize) -> Result<Box<[u8]>, StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    let mut raw = Vec::new();
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        if b == 0x00 {
+            let next = *bytes
+                .get(*pos)
+                .ok_or_else(|| corrupt("truncated escape sequence in index bytes".to_owned()))?;
+            *pos += 1;
+            match next {
+                0x00 => return Ok(raw.into_boxed_slice()),
+                0x01 => raw.push(0x00),
+                other => {
+                    return Err(corrupt(format!(
+                        "invalid escape byte 0x{other:02x} in index bytes"
+                    )));
+                }
+            }
+        } else {
+            raw.push(b);
+        }
+    }
+    Err(corrupt(
+        "unterminated escaped byte slice in index key".to_owned(),
+    ))
+}
+
+/// Appends an order-preserving escaped UTF-8 string terminated by `0x00 0x00`
+/// (literal `0x00` bytes are escaped as `0x00 0x01`).
+pub fn encode_escaped_str(out: &mut Vec<u8>, s: &str) {
+    encode_escaped_bytes(out, s.as_bytes());
 }
 
 /// Decodes a `0x00 0x00`-terminated order-preserving escaped UTF-8 string starting at `*pos`.
@@ -796,6 +834,11 @@ pub fn encode_index_col(
         (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
             out.push(INDEX_NON_NULL_PREFIX);
             encode_escaped_str(out, s);
+            Ok(())
+        }
+        (ColumnType::VarBinary(_) | ColumnType::Binary(_), Value::Bytes(b)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            encode_escaped_bytes(out, b);
             Ok(())
         }
         (_, other) => Err(StorageError::CorruptPage {
@@ -897,6 +940,12 @@ pub fn decode_index_col(
             ColumnType::Varchar(_) | ColumnType::Text => {
                 Ok(Value::Text(decode_escaped_str(bytes, pos)?))
             }
+            ColumnType::VarBinary(_) | ColumnType::Binary(_) => {
+                Ok(Value::Bytes(decode_escaped_bytes(bytes, pos)?))
+            }
+            ColumnType::Json | ColumnType::Blob => Err(corrupt(format!(
+                "non-indexable column type {col_type:?} in index key"
+            ))),
         },
         other => Err(corrupt(format!(
             "invalid null-prefix tag 0x{other:02x} in index key"
@@ -929,7 +978,10 @@ pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u
             ColumnType::Decimal { .. } => bytes
                 .get(..17)
                 .ok_or_else(|| corrupt("truncated DECIMAL leading index column".to_owned())),
-            ColumnType::Varchar(_) | ColumnType::Text => {
+            ColumnType::Varchar(_)
+            | ColumnType::Text
+            | ColumnType::VarBinary(_)
+            | ColumnType::Binary(_) => {
                 let mut pos = 1usize;
                 while pos < bytes.len() {
                     if bytes[pos] == 0x00 {
@@ -951,6 +1003,9 @@ pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u
                 }
                 Err(corrupt("unterminated leading index string".to_owned()))
             }
+            ColumnType::Json | ColumnType::Blob => Err(corrupt(format!(
+                "non-indexable leading index column type {col_type:?}"
+            ))),
         },
         other => Err(corrupt(format!(
             "invalid null-prefix tag 0x{other:02x} in leading index key"
@@ -1007,6 +1062,10 @@ pub fn encode_pk_locator(
         }
         (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
             encode_escaped_str(out, s);
+            Ok(())
+        }
+        (ColumnType::VarBinary(_) | ColumnType::Binary(_), Value::Bytes(b)) => {
+            encode_escaped_bytes(out, b);
             Ok(())
         }
         _ => Err(StorageError::CorruptPage {
@@ -1102,6 +1161,14 @@ pub fn decode_pk_locator(
             let raw = s.as_bytes().to_vec();
             Ok((Value::Text(s), raw))
         }
+        ColumnType::VarBinary(_) | ColumnType::Binary(_) => {
+            let b = decode_escaped_bytes(bytes, pos)?;
+            let raw = b.to_vec();
+            Ok((Value::Bytes(b), raw))
+        }
+        ColumnType::Json | ColumnType::Blob => Err(corrupt(format!(
+            "non-indexable PK locator type {pk_type:?}"
+        ))),
     }
 }
 
@@ -1212,6 +1279,8 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
             Value::BigInt(_) | Value::Float(_) | Value::DateTime(_) => 9,
             Value::Decimal(_) => 18,
             Value::Text(s) => 5 + s.len(),
+            Value::Json(s) => 5 + s.len(),
+            Value::Bytes(b) => 5 + b.len(),
         };
     }
     let mut out = Vec::with_capacity(approx);
@@ -1256,6 +1325,18 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
                 let byte_len = u32::try_from(s.len()).expect("text length fits u32");
                 out.extend_from_slice(&byte_len.to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
+            }
+            Value::Json(s) => {
+                out.push(VALUE_TAG_JSON);
+                let byte_len = u32::try_from(s.len()).expect("json length fits u32");
+                out.extend_from_slice(&byte_len.to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            Value::Bytes(b) => {
+                out.push(VALUE_TAG_BYTES);
+                let byte_len = u32::try_from(b.len()).expect("bytes length fits u32");
+                out.extend_from_slice(&byte_len.to_le_bytes());
+                out.extend_from_slice(b);
             }
         }
     }
@@ -1458,6 +1539,71 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                     slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
                 ]))
             }
+            VALUE_TAG_JSON => {
+                if col.col_type != ColumnType::Json {
+                    return Err(corrupt(format!(
+                        "JSON value decoded for non-JSON column '{}'",
+                        col.name
+                    )));
+                }
+                let len_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading JSON length".to_owned()))?;
+                let len_slice = bytes
+                    .get(pos..len_end)
+                    .ok_or_else(|| corrupt(format!("truncated JSON length at column {idx}")))?;
+                pos = len_end;
+                let byte_len =
+                    u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])
+                        as usize;
+                let str_end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| corrupt("offset overflow reading JSON payload".to_owned()))?;
+                let str_slice = bytes.get(pos..str_end).ok_or_else(|| {
+                    corrupt(format!(
+                        "truncated JSON payload at column {idx}: need {byte_len} bytes"
+                    ))
+                })?;
+                pos = str_end;
+                let s = std::str::from_utf8(str_slice).map_err(|err| {
+                    corrupt(format!(
+                        "invalid UTF-8 in JSON column '{}': {err}",
+                        col.name
+                    ))
+                })?;
+                Value::Json(s.to_owned().into_boxed_str())
+            }
+            VALUE_TAG_BYTES => {
+                if !matches!(
+                    col.col_type,
+                    ColumnType::Blob | ColumnType::VarBinary(_) | ColumnType::Binary(_)
+                ) {
+                    return Err(corrupt(format!(
+                        "BYTES value decoded for non-BLOB/VARBINARY column '{}'",
+                        col.name
+                    )));
+                }
+                let len_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading BYTES length".to_owned()))?;
+                let len_slice = bytes
+                    .get(pos..len_end)
+                    .ok_or_else(|| corrupt(format!("truncated BYTES length at column {idx}")))?;
+                pos = len_end;
+                let byte_len =
+                    u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])
+                        as usize;
+                let data_end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| corrupt("offset overflow reading BYTES payload".to_owned()))?;
+                let data_slice = bytes.get(pos..data_end).ok_or_else(|| {
+                    corrupt(format!(
+                        "truncated BYTES payload at column {idx}: need {byte_len} bytes"
+                    ))
+                })?;
+                pos = data_end;
+                Value::Bytes(data_slice.to_vec().into_boxed_slice())
+            }
             other => {
                 return Err(corrupt(format!(
                     "unknown value tag 0x{other:02x} at column {idx}"
@@ -1557,22 +1703,22 @@ pub fn decode_row_projected(
                         .checked_add(17)
                         .ok_or_else(|| corrupt("offset overflow skipping DECIMAL".to_owned()))?;
                 }
-                VALUE_TAG_TEXT => {
+                VALUE_TAG_TEXT | VALUE_TAG_JSON | VALUE_TAG_BYTES => {
                     let len_end = scan_pos
                         .checked_add(4)
-                        .ok_or_else(|| corrupt("offset overflow skipping TEXT len".to_owned()))?;
-                    let len_slice = bytes
-                        .get(scan_pos..len_end)
-                        .ok_or_else(|| corrupt(format!("truncated TEXT length at column {idx}")))?;
+                        .ok_or_else(|| corrupt("offset overflow skipping varlen len".to_owned()))?;
+                    let len_slice = bytes.get(scan_pos..len_end).ok_or_else(|| {
+                        corrupt(format!("truncated varlen length at column {idx}"))
+                    })?;
                     let byte_len = u32::from_le_bytes([
                         len_slice[0],
                         len_slice[1],
                         len_slice[2],
                         len_slice[3],
                     ]) as usize;
-                    scan_pos = len_end
-                        .checked_add(byte_len)
-                        .ok_or_else(|| corrupt("offset overflow skipping TEXT body".to_owned()))?;
+                    scan_pos = len_end.checked_add(byte_len).ok_or_else(|| {
+                        corrupt("offset overflow skipping varlen body".to_owned())
+                    })?;
                 }
                 other => {
                     return Err(corrupt(format!(
@@ -1797,6 +1943,79 @@ pub fn decode_row_projected(
                     Value::Null
                 }
             }
+            VALUE_TAG_JSON => {
+                if col.col_type != ColumnType::Json {
+                    return Err(corrupt(format!(
+                        "JSON value decoded for non-JSON column '{}'",
+                        col.name
+                    )));
+                }
+                let len_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading JSON length".to_owned()))?;
+                let len_slice = bytes
+                    .get(pos..len_end)
+                    .ok_or_else(|| corrupt(format!("truncated JSON length at column {idx}")))?;
+                pos = len_end;
+                let byte_len =
+                    u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])
+                        as usize;
+                let str_end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| corrupt("offset overflow reading JSON payload".to_owned()))?;
+                let str_slice = bytes.get(pos..str_end).ok_or_else(|| {
+                    corrupt(format!(
+                        "truncated JSON payload at column {idx}: need {byte_len} bytes"
+                    ))
+                })?;
+                pos = str_end;
+                if want {
+                    let s = std::str::from_utf8(str_slice).map_err(|err| {
+                        corrupt(format!(
+                            "invalid UTF-8 in JSON column '{}': {err}",
+                            col.name
+                        ))
+                    })?;
+                    Value::Json(s.to_owned().into_boxed_str())
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_BYTES => {
+                if !matches!(
+                    col.col_type,
+                    ColumnType::Blob | ColumnType::VarBinary(_) | ColumnType::Binary(_)
+                ) {
+                    return Err(corrupt(format!(
+                        "BYTES value decoded for non-BLOB/VARBINARY column '{}'",
+                        col.name
+                    )));
+                }
+                let len_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading BYTES length".to_owned()))?;
+                let len_slice = bytes
+                    .get(pos..len_end)
+                    .ok_or_else(|| corrupt(format!("truncated BYTES length at column {idx}")))?;
+                pos = len_end;
+                let byte_len =
+                    u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])
+                        as usize;
+                let data_end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| corrupt("offset overflow reading BYTES payload".to_owned()))?;
+                let data_slice = bytes.get(pos..data_end).ok_or_else(|| {
+                    corrupt(format!(
+                        "truncated BYTES payload at column {idx}: need {byte_len} bytes"
+                    ))
+                })?;
+                pos = data_end;
+                if want {
+                    Value::Bytes(data_slice.to_vec().into_boxed_slice())
+                } else {
+                    Value::Null
+                }
+            }
             other => {
                 return Err(corrupt(format!(
                     "unknown value tag 0x{other:02x} at column {idx}"
@@ -2003,6 +2222,65 @@ pub fn scan_raw_row_spans(
                 pos = str_end;
                 (s, str_end)
             }
+            VALUE_TAG_JSON => {
+                if col.col_type != ColumnType::Json {
+                    return Err(corrupt(format!(
+                        "JSON value decoded for non-JSON column '{}'",
+                        col.name
+                    )));
+                }
+                let len_end = pos + 4;
+                if len_end > bytes.len() {
+                    return Err(corrupt(format!("truncated JSON length at column {idx}")));
+                }
+                let byte_len = u32::from_le_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]) as usize;
+                pos = len_end;
+                let str_end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| corrupt("offset overflow reading JSON payload".to_owned()))?;
+                if str_end > bytes.len() {
+                    return Err(corrupt(format!("truncated JSON payload at column {idx}")));
+                }
+                let s = pos;
+                pos = str_end;
+                (s, str_end)
+            }
+            VALUE_TAG_BYTES => {
+                if !matches!(
+                    col.col_type,
+                    ColumnType::Blob | ColumnType::VarBinary(_) | ColumnType::Binary(_)
+                ) {
+                    return Err(corrupt(format!(
+                        "BYTES value decoded for non-BLOB/VARBINARY column '{}'",
+                        col.name
+                    )));
+                }
+                let len_end = pos + 4;
+                if len_end > bytes.len() {
+                    return Err(corrupt(format!("truncated BYTES length at column {idx}")));
+                }
+                let byte_len = u32::from_le_bytes([
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ]) as usize;
+                pos = len_end;
+                let data_end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| corrupt("offset overflow reading BYTES payload".to_owned()))?;
+                if data_end > bytes.len() {
+                    return Err(corrupt(format!("truncated BYTES payload at column {idx}")));
+                }
+                let s = pos;
+                pos = data_end;
+                (s, data_end)
+            }
             other => {
                 return Err(corrupt(format!(
                     "unknown value tag 0x{other:02x} at column {idx}"
@@ -2145,13 +2423,16 @@ pub fn encode_raw_row_text_cells(
                 let len = cur.position() as usize;
                 write_mysql_lenenc_bytes(dst, &stack[..len]);
             }
-            VALUE_TAG_TEXT => {
+            VALUE_TAG_TEXT | VALUE_TAG_JSON => {
                 if std::str::from_utf8(slice).is_err() {
                     return Err(corrupt(format!(
                         "invalid UTF-8 in column '{}'",
                         columns[col_idx].name
                     )));
                 }
+                write_mysql_lenenc_bytes(dst, slice);
+            }
+            VALUE_TAG_BYTES => {
                 write_mysql_lenenc_bytes(dst, slice);
             }
             other => {
@@ -2209,7 +2490,10 @@ pub fn compare_raw_encoded_col(
             );
             da.cmp_numeric(db)
         }
-        (VALUE_TAG_TEXT, VALUE_TAG_TEXT) => bytes_a.cmp(bytes_b),
+        (VALUE_TAG_TEXT, VALUE_TAG_TEXT) | (VALUE_TAG_BYTES, VALUE_TAG_BYTES) => {
+            bytes_a.cmp(bytes_b)
+        }
+        (VALUE_TAG_JSON, VALUE_TAG_JSON) => crate::json::json_compare_bytes(bytes_a, bytes_b),
         _ => tag_a.cmp(&tag_b),
     }
 }

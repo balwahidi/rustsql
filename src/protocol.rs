@@ -95,6 +95,7 @@ pub const CHARSET_UTF8MB4_DEFAULT: u8 = 255;
 // MySQL column definition flags.
 pub const FIELD_FLAG_NOT_NULL: u16 = 0x0001;
 pub const FIELD_FLAG_PRI_KEY: u16 = 0x0002;
+pub const FIELD_FLAG_BLOB: u16 = 0x0010;
 pub const FIELD_FLAG_BINARY: u16 = 0x0080;
 pub const FIELD_FLAG_NUM: u16 = 0x8000;
 
@@ -1010,6 +1011,15 @@ fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &s
             FIELD_FLAG_BINARY,
         ),
         ColumnType::Text => (CHARSET_UTF8MB4_BIN, 65_535 * 4, FIELD_FLAG_BINARY),
+        ColumnType::Json => (
+            CHARSET_UTF8MB4_BIN,
+            u32::MAX,
+            FIELD_FLAG_BINARY | FIELD_FLAG_BLOB,
+        ),
+        ColumnType::Blob => (CHARSET_BINARY, 65_535, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
+        ColumnType::VarBinary(len) | ColumnType::Binary(len) => {
+            (CHARSET_BINARY, len, FIELD_FLAG_BINARY)
+        }
     };
     if col.not_null {
         flags |= FIELD_FLAG_NOT_NULL;
@@ -1083,6 +1093,8 @@ fn encode_text_row_into(buf: &mut Vec<u8>, row: &[Value]) {
                 write_lenenc_str(buf, s.as_bytes());
             }
             Value::Text(s) => write_lenenc_str(buf, s.as_bytes()),
+            Value::Json(s) => write_lenenc_str(buf, s.as_bytes()),
+            Value::Bytes(b) => write_lenenc_str(buf, b),
         }
     }
 }

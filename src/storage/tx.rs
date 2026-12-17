@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::catalog::ViewDef;
 use crate::storage::CatalogEntry;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
@@ -145,6 +146,7 @@ struct StatementSavepoint {
     prev_superblock: Superblock,
     prev_superblock_dirty: bool,
     prev_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    prev_views: Arc<BTreeMap<String, ViewDef>>,
     prev_pending_drops: Vec<u32>,
     prev_catalog_dirty: bool,
     prev_has_writes: bool,
@@ -162,6 +164,7 @@ pub struct OverlaySavepoint {
     staged_superblock: Superblock,
     superblock_dirty: bool,
     staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    staged_views: Arc<BTreeMap<String, ViewDef>>,
     staged_pending_drops: Vec<u32>,
     catalog_dirty: bool,
     has_writes: bool,
@@ -176,6 +179,7 @@ pub struct TxOverlay {
     pub staged_superblock: Superblock,
     pub superblock_dirty: bool,
     pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    pub staged_views: Arc<BTreeMap<String, ViewDef>>,
     pub staged_pending_drops: Vec<u32>,
     pub catalog_dirty: bool,
     pub max_dirty_pages: usize,
@@ -188,6 +192,7 @@ impl TxOverlay {
     pub fn new(
         base_superblock: Superblock,
         base_entries: Arc<BTreeMap<String, CatalogEntry>>,
+        base_views: Arc<BTreeMap<String, ViewDef>>,
         base_pending_drops: Vec<u32>,
         base_epoch: u64,
         max_dirty_pages: usize,
@@ -197,6 +202,7 @@ impl TxOverlay {
             staged_superblock: base_superblock,
             superblock_dirty: false,
             staged_entries: base_entries,
+            staged_views: base_views,
             staged_pending_drops: base_pending_drops,
             catalog_dirty: false,
             max_dirty_pages: max_dirty_pages.max(1),
@@ -219,6 +225,7 @@ impl TxOverlay {
             prev_superblock: self.staged_superblock,
             prev_superblock_dirty: self.superblock_dirty,
             prev_entries: Arc::clone(&self.staged_entries),
+            prev_views: Arc::clone(&self.staged_views),
             prev_pending_drops: self.staged_pending_drops.clone(),
             prev_catalog_dirty: self.catalog_dirty,
             prev_has_writes: self.has_writes,
@@ -250,6 +257,7 @@ impl TxOverlay {
         self.staged_superblock = sp.prev_superblock;
         self.superblock_dirty = sp.prev_superblock_dirty;
         self.staged_entries = sp.prev_entries;
+        self.staged_views = sp.prev_views;
         self.staged_pending_drops = sp.prev_pending_drops;
         self.catalog_dirty = sp.prev_catalog_dirty;
         self.has_writes = sp.prev_has_writes;
@@ -271,6 +279,7 @@ impl TxOverlay {
             staged_superblock: self.staged_superblock,
             superblock_dirty: self.superblock_dirty,
             staged_entries: Arc::clone(&self.staged_entries),
+            staged_views: Arc::clone(&self.staged_views),
             staged_pending_drops: self.staged_pending_drops.clone(),
             catalog_dirty: self.catalog_dirty,
             has_writes: self.has_writes,
@@ -284,6 +293,7 @@ impl TxOverlay {
         self.staged_superblock = sp.staged_superblock;
         self.superblock_dirty = sp.superblock_dirty;
         self.staged_entries = Arc::clone(&sp.staged_entries);
+        self.staged_views = Arc::clone(&sp.staged_views);
         self.staged_pending_drops = sp.staged_pending_drops.clone();
         self.catalog_dirty = sp.catalog_dirty;
         self.has_writes = sp.has_writes;

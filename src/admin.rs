@@ -624,6 +624,17 @@ fn hash_value(hasher: &mut Sha256, val: &Value) {
             hasher.update([8u8]);
             hasher.update(us.to_le_bytes());
         }
+        Value::Json(s) => {
+            hasher.update([9u8]);
+            let sb = s.as_bytes();
+            hasher.update((sb.len() as u32).to_le_bytes());
+            hasher.update(sb);
+        }
+        Value::Bytes(b) => {
+            hasher.update([10u8]);
+            hasher.update((b.len() as u32).to_le_bytes());
+            hasher.update(b);
+        }
     }
 }
 
@@ -653,6 +664,16 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
             ColumnType::DateTime => h.update([8u8, 0, 0, 0, 0]),
             ColumnType::Timestamp => h.update([9u8, 0, 0, 0, 0]),
             ColumnType::Text => h.update([10u8, 0, 0, 0, 0]),
+            ColumnType::Json => h.update([11u8, 0, 0, 0, 0]),
+            ColumnType::Blob => h.update([12u8, 0, 0, 0, 0]),
+            ColumnType::VarBinary(n) => {
+                h.update([13u8]);
+                h.update(n.to_le_bytes());
+            }
+            ColumnType::Binary(n) => {
+                h.update([14u8]);
+                h.update(n.to_le_bytes());
+            }
         }
         h.update([u8::from(col.not_null), u8::from(col.primary_key)]);
         match schema.column_default(idx) {
@@ -702,6 +723,16 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             ColumnType::DateTime => h.update([8u8, 0, 0, 0, 0]),
             ColumnType::Timestamp => h.update([9u8, 0, 0, 0, 0]),
             ColumnType::Text => h.update([10u8, 0, 0, 0, 0]),
+            ColumnType::Json => h.update([11u8, 0, 0, 0, 0]),
+            ColumnType::Blob => h.update([12u8, 0, 0, 0, 0]),
+            ColumnType::VarBinary(n) => {
+                h.update([13u8]);
+                h.update(n.to_le_bytes());
+            }
+            ColumnType::Binary(n) => {
+                h.update([14u8]);
+                h.update(n.to_le_bytes());
+            }
         }
         h.update([
             u8::from(col.not_null),
@@ -760,16 +791,49 @@ fn hash_schema_indexes_and_fks(h: &mut Sha256, schema: &TableSchema) {
         let fname = fk.name.as_bytes();
         h.update((fname.len() as u32).to_le_bytes());
         h.update(fname);
-        let cn = schema.columns[fk.column].name.as_bytes();
-        h.update((cn.len() as u32).to_le_bytes());
-        h.update(cn);
+        if let Some(&first_col) = fk.columns.first() {
+            let cn = schema.columns[first_col].name.as_bytes();
+            h.update((cn.len() as u32).to_le_bytes());
+            h.update(cn);
+        }
         let rt = fk.ref_table.as_bytes();
         h.update((rt.len() as u32).to_le_bytes());
         h.update(rt);
-        let rc = fk.ref_column.as_bytes();
-        h.update((rc.len() as u32).to_le_bytes());
-        h.update(rc);
+        if let Some(first_rc) = fk.ref_columns.first() {
+            let rc = first_rc.as_bytes();
+            h.update((rc.len() as u32).to_le_bytes());
+            h.update(rc);
+        }
         h.update([fk.on_delete as u8]);
+        // Preserve byte-for-byte V1/V2 manifest hash for single-column RESTRICT-update FKs;
+        // include extra columns / non-default ON UPDATE when present.
+        if fk.columns.len() > 1 || fk.on_update != crate::catalog::OnDeleteAction::Restrict {
+            h.update([fk.on_update as u8]);
+            h.update((fk.columns.len() as u32).to_le_bytes());
+            for (&c, rc) in fk.columns.iter().zip(fk.ref_columns.iter()).skip(1) {
+                let cn = schema.columns[c].name.as_bytes();
+                h.update((cn.len() as u32).to_le_bytes());
+                h.update(cn);
+                let rcb = rc.as_bytes();
+                h.update((rcb.len() as u32).to_le_bytes());
+                h.update(rcb);
+            }
+        }
+    }
+    if !schema.check_constraints.is_empty() {
+        h.update(b"RSQL_CHECKS_V1");
+        let mut chks: Vec<&crate::catalog::CheckConstraintDef> =
+            schema.check_constraints.iter().collect();
+        chks.sort_by(|a, b| a.name.cmp(&b.name));
+        h.update((chks.len() as u32).to_le_bytes());
+        for chk in chks {
+            let nb = chk.name.as_bytes();
+            h.update((nb.len() as u32).to_le_bytes());
+            h.update(nb);
+            let eb = chk.expr_sql.as_bytes();
+            h.update((eb.len() as u32).to_le_bytes());
+            h.update(eb);
+        }
     }
 }
 
@@ -843,7 +907,8 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
     }
 
     let mut violations = Vec::new();
-    let mut parent_val_cache: HashMap<(String, String), BTreeSet<Value>> = HashMap::new();
+    let mut parent_tuple_cache: HashMap<(String, Vec<String>), BTreeSet<Vec<Value>>> =
+        HashMap::new();
 
     for (child_name, child_schema) in &schemas {
         if child_schema.foreign_keys.is_empty() {
@@ -851,7 +916,13 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
         }
         let child_rows = scan_catalog_table_rows(catalog, child_name)?;
         for fk in &child_schema.foreign_keys {
-            let child_col_name = child_schema.columns[fk.column].name.clone();
+            let child_col_name = fk
+                .columns
+                .iter()
+                .map(|&c| child_schema.columns[c].name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let parent_col_disp = fk.ref_columns.join(", ");
             let Some((parent_canonical, parent_schema)) = schemas
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(&fk.ref_table))
@@ -861,49 +932,70 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
                     fk_name: fk.name.clone(),
                     child_column: child_col_name,
                     parent_table: fk.ref_table.clone(),
-                    parent_column: fk.ref_column.clone(),
+                    parent_column: parent_col_disp,
                     orphan_value: "<missing parent table>".to_owned(),
                 });
                 continue;
             };
 
-            let Some((pcol_idx, pcol)) = parent_schema.find_column(&fk.ref_column) else {
+            let mut pcol_indices = Vec::with_capacity(fk.ref_columns.len());
+            let mut pcol_names = Vec::with_capacity(fk.ref_columns.len());
+            let mut missing_col = None;
+            for rc in &fk.ref_columns {
+                if let Some((pidx, pcol)) = parent_schema.find_column(rc) {
+                    pcol_indices.push(pidx);
+                    pcol_names.push(pcol.name.clone());
+                } else {
+                    missing_col = Some(rc.clone());
+                    break;
+                }
+            }
+            if let Some(mc) = missing_col {
                 violations.push(ForeignKeyViolation {
                     child_table: child_name.clone(),
                     fk_name: fk.name.clone(),
                     child_column: child_col_name,
                     parent_table: parent_canonical.clone(),
-                    parent_column: fk.ref_column.clone(),
+                    parent_column: mc,
                     orphan_value: "<missing parent column>".to_owned(),
                 });
                 continue;
-            };
-
-            let cache_key = (parent_canonical.clone(), pcol.name.clone());
-            if !parent_val_cache.contains_key(&cache_key) {
-                let parent_rows = scan_catalog_table_rows(catalog, parent_canonical)?;
-                let vals: BTreeSet<Value> = parent_rows
-                    .into_iter()
-                    .map(|mut r| std::mem::replace(&mut r[pcol_idx], Value::Null))
-                    .filter(|v| !matches!(v, Value::Null))
-                    .collect();
-                parent_val_cache.insert(cache_key.clone(), vals);
             }
-            let parent_vals = parent_val_cache.get(&cache_key).expect("cached");
 
+            let cache_key = (parent_canonical.clone(), pcol_names.clone());
+            if !parent_tuple_cache.contains_key(&cache_key) {
+                let parent_rows = scan_catalog_table_rows(catalog, parent_canonical)?;
+                let mut tuples = BTreeSet::new();
+                for r in parent_rows {
+                    let tuple: Vec<Value> = pcol_indices.iter().map(|&i| r[i].clone()).collect();
+                    if !tuple.iter().any(|v| matches!(v, Value::Null)) {
+                        tuples.insert(tuple);
+                    }
+                }
+                parent_tuple_cache.insert(cache_key.clone(), tuples);
+            }
+            let parent_tuples = parent_tuple_cache.get(&cache_key).expect("cached");
+
+            let pcol_joined = pcol_names.join(", ");
             for row in &child_rows {
-                let val = &row[fk.column];
-                if matches!(val, Value::Null) {
+                let tuple: Vec<Value> = fk.columns.iter().map(|&c| row[c].clone()).collect();
+                // SQL MATCH SIMPLE: NULL in any FK column skips FK verification.
+                if tuple.iter().any(|v| matches!(v, Value::Null)) {
                     continue;
                 }
-                if !parent_vals.contains(val) {
+                if !parent_tuples.contains(&tuple) {
+                    let orphan_val = tuple
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     violations.push(ForeignKeyViolation {
                         child_table: child_name.clone(),
                         fk_name: fk.name.clone(),
                         child_column: child_col_name.clone(),
                         parent_table: parent_canonical.clone(),
-                        parent_column: pcol.name.clone(),
-                        orphan_value: val.to_string(),
+                        parent_column: pcol_joined.clone(),
+                        orphan_value: orphan_val,
                     });
                 }
             }
@@ -946,6 +1038,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         deadline: None,
         last_insert_id: 0,
         now_utc_us: crate::types::current_utc_datetime_us(),
+        active_views: &[],
     };
 
     let mut warnings = Vec::new();
@@ -1050,10 +1143,11 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             if let Some(ref inline_ref) = col_ast.references {
                 let fk_ast = ForeignKeyAst {
                     name: None,
-                    column: col_ast.name.clone(),
+                    columns: vec![col_ast.name.clone()],
                     ref_table: inline_ref.ref_table.clone(),
-                    ref_column: inline_ref.ref_column.clone(),
+                    ref_columns: vec![inline_ref.ref_column.clone()],
                     on_delete: inline_ref.on_delete,
+                    on_update: inline_ref.on_update,
                     span: inline_ref.span,
                 };
                 preview_check_fk(
@@ -1106,7 +1200,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     precheck_errors.push(format!("Cannot drop PRIMARY KEY column '{col_name}'"));
                 }
                 for fk in &schema.foreign_keys {
-                    if fk.column == col_idx {
+                    if fk.columns.contains(&col_idx) {
                         precheck_errors.push(format!(
                             "Cannot drop column '{col_name}': needed in foreign key constraint '{}'",
                             fk.name
@@ -1116,13 +1210,25 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 for other in &all_schemas {
                     for fk in &other.foreign_keys {
                         if fk.ref_table.eq_ignore_ascii_case(&schema.name)
-                            && fk.ref_column.eq_ignore_ascii_case(&col_def.name)
+                            && fk
+                                .ref_columns
+                                .iter()
+                                .any(|rc| rc.eq_ignore_ascii_case(&col_def.name))
                         {
                             precheck_errors.push(format!(
                                 "Cannot drop column '{col_name}': referenced by foreign key '{}.{}'",
                                 other.name, fk.name
                             ));
                         }
+                    }
+                }
+                for chk in &schema.check_constraints {
+                    if crate::exec::check_constraint_references_column(&chk.expr_sql, &col_def.name)
+                    {
+                        precheck_errors.push(format!(
+                            "Cannot drop column '{col_name}': used in check constraint '{}'",
+                            chk.name
+                        ));
                     }
                 }
                 for idx in &schema.indexes {
@@ -1367,29 +1473,55 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 &mut precheck_errors,
             )?;
             if precheck_errors.is_empty()
-                && let Some((c_idx, _)) = schema.find_column(fk_ast.column.name.as_ref())
                 && let Some(parent_schema) = all_schemas
                     .iter()
                     .find(|s| s.name.eq_ignore_ascii_case(fk_ast.ref_table.name.as_ref()))
-                && let Some((p_idx, _)) = parent_schema.find_column(fk_ast.ref_column.name.as_ref())
             {
-                let parent_rows = scan_catalog_table_rows(catalog, &parent_schema.name)?;
-                let parent_vals: BTreeSet<Value> = parent_rows
-                    .into_iter()
-                    .map(|mut r| std::mem::replace(&mut r[p_idx], Value::Null))
-                    .filter(|v| !matches!(v, Value::Null))
+                let child_idxs: Option<Vec<usize>> = fk_ast
+                    .columns
+                    .iter()
+                    .map(|c| schema.find_column(c.name.as_ref()).map(|(i, _)| i))
                     .collect();
-                for row in &existing_rows {
-                    let v = &row[c_idx];
-                    if !matches!(v, Value::Null) && !parent_vals.contains(v) {
-                        precheck_errors.push(format!(
-                            "Existing child value '{v}' in '{}.{}' has no matching parent in '{}.{}'",
-                            schema.name,
-                            schema.columns[c_idx].name,
-                            parent_schema.name,
-                            fk_ast.ref_column.name
-                        ));
-                        break;
+                let parent_idxs: Option<Vec<usize>> = fk_ast
+                    .ref_columns
+                    .iter()
+                    .map(|c| parent_schema.find_column(c.name.as_ref()).map(|(i, _)| i))
+                    .collect();
+                if let (Some(c_idxs), Some(p_idxs)) = (child_idxs, parent_idxs) {
+                    let parent_rows = scan_catalog_table_rows(catalog, &parent_schema.name)?;
+                    let mut parent_tuples: BTreeSet<Vec<Value>> = BTreeSet::new();
+                    for r in parent_rows {
+                        let t: Vec<Value> = p_idxs.iter().map(|&i| r[i].clone()).collect();
+                        if !t.iter().any(|v| matches!(v, Value::Null)) {
+                            parent_tuples.insert(t);
+                        }
+                    }
+                    for row in &existing_rows {
+                        let t: Vec<Value> = c_idxs.iter().map(|&i| row[i].clone()).collect();
+                        if !t.iter().any(|v| matches!(v, Value::Null))
+                            && !parent_tuples.contains(&t)
+                        {
+                            let val_disp = t
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let col_disp = c_idxs
+                                .iter()
+                                .map(|&i| schema.columns[i].name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let pcol_disp = p_idxs
+                                .iter()
+                                .map(|&i| parent_schema.columns[i].name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            precheck_errors.push(format!(
+                                "Existing child value '{val_disp}' in '{}({col_disp})' has no matching parent in '{}({pcol_disp})'",
+                                schema.name, parent_schema.name
+                            ));
+                            break;
+                        }
                     }
                 }
             }
@@ -1425,6 +1557,165 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 precheck_errors,
             })
         }
+        AlterTableAction::ModifyColumn(col_ast) => {
+            let col_name = col_ast.name.name.as_ref();
+            let operation = format!("MODIFY COLUMN {col_name}");
+            if schema.find_column(col_name).is_none() {
+                precheck_errors.push(format!("Unknown column '{col_name}' in '{table_name}'"));
+            }
+            let est_bytes: u64 = existing_rows
+                .iter()
+                .map(|r| encode_row(r).len() as u64)
+                .sum();
+            let requires_table_rewrite = row_count > 0;
+            Ok(MigrationPreview {
+                table: table_name,
+                operation,
+                requires_table_rewrite,
+                affected_rows: row_count,
+                estimated_rewrite_bytes: est_bytes,
+                lock_risk: if requires_table_rewrite {
+                    LockRisk::ExclusiveTableRewrite
+                } else {
+                    LockRisk::MetadataOnly
+                },
+                warnings,
+                safe_to_execute: precheck_errors.is_empty(),
+                precheck_errors,
+            })
+        }
+        AlterTableAction::ChangeColumn { old_name, new_col } => {
+            let operation = format!("CHANGE COLUMN {} {}", old_name.name, new_col.name.name);
+            if schema.find_column(old_name.name.as_ref()).is_none() {
+                precheck_errors.push(format!(
+                    "Unknown column '{}' in '{table_name}'",
+                    old_name.name
+                ));
+            }
+            let est_bytes: u64 = existing_rows
+                .iter()
+                .map(|r| encode_row(r).len() as u64)
+                .sum();
+            let requires_table_rewrite = row_count > 0;
+            Ok(MigrationPreview {
+                table: table_name,
+                operation,
+                requires_table_rewrite,
+                affected_rows: row_count,
+                estimated_rewrite_bytes: est_bytes,
+                lock_risk: if requires_table_rewrite {
+                    LockRisk::ExclusiveTableRewrite
+                } else {
+                    LockRisk::MetadataOnly
+                },
+                warnings,
+                safe_to_execute: precheck_errors.is_empty(),
+                precheck_errors,
+            })
+        }
+        AlterTableAction::RenameColumn { old_name, new_name } => {
+            let operation = format!("RENAME COLUMN {} TO {}", old_name.name, new_name.name);
+            if schema.find_column(old_name.name.as_ref()).is_none() {
+                precheck_errors.push(format!(
+                    "Unknown column '{}' in '{table_name}'",
+                    old_name.name
+                ));
+            }
+            if !old_name.name.eq_ignore_ascii_case(new_name.name.as_ref())
+                && schema.find_column(new_name.name.as_ref()).is_some()
+            {
+                precheck_errors.push(format!("Duplicate column name '{}'", new_name.name));
+            }
+            Ok(MigrationPreview {
+                table: table_name,
+                operation,
+                requires_table_rewrite: false,
+                affected_rows: 0,
+                estimated_rewrite_bytes: 0,
+                lock_risk: LockRisk::MetadataOnly,
+                warnings,
+                safe_to_execute: precheck_errors.is_empty(),
+                precheck_errors,
+            })
+        }
+        AlterTableAction::DropPrimaryKey(_) => {
+            let operation = "DROP PRIMARY KEY".to_owned();
+            if !schema.has_pk() {
+                precheck_errors.push(format!(
+                    "Can't DROP 'PRIMARY'; check that column/key exists on '{table_name}'"
+                ));
+            }
+            let est_bytes: u64 = existing_rows
+                .iter()
+                .map(|r| encode_row(r).len() as u64)
+                .sum();
+            let requires_table_rewrite = row_count > 0;
+            Ok(MigrationPreview {
+                table: table_name,
+                operation,
+                requires_table_rewrite,
+                affected_rows: row_count,
+                estimated_rewrite_bytes: est_bytes,
+                lock_risk: if requires_table_rewrite {
+                    LockRisk::ExclusiveTableRewrite
+                } else {
+                    LockRisk::MetadataOnly
+                },
+                warnings,
+                safe_to_execute: precheck_errors.is_empty(),
+                precheck_errors,
+            })
+        }
+        AlterTableAction::AddCheck(chk_ast) => {
+            let name = chk_ast
+                .name
+                .as_ref()
+                .map(|i| i.name.as_ref().to_owned())
+                .unwrap_or_else(|| format!("{}_chk", schema.name));
+            let operation = format!("ADD CHECK {name}");
+            if let Err(err) = crate::exec::validate_check_constraint_expr(
+                &name,
+                chk_ast.expr_sql,
+                &schema,
+                eval_ctx,
+                None,
+            ) {
+                precheck_errors.push(err.message);
+            }
+            Ok(MigrationPreview {
+                table: table_name,
+                operation,
+                requires_table_rewrite: false,
+                affected_rows: row_count,
+                estimated_rewrite_bytes: 0,
+                lock_risk: LockRisk::MetadataOnly,
+                warnings,
+                safe_to_execute: precheck_errors.is_empty(),
+                precheck_errors,
+            })
+        }
+        AlterTableAction::DropCheck { name, .. } => {
+            let operation = format!("DROP CHECK {}", name.name);
+            if schema.find_check_constraint(name.name.as_ref()).is_none()
+                && schema.find_foreign_key(name.name.as_ref()).is_none()
+            {
+                precheck_errors.push(format!(
+                    "Check constraint '{}' is not found in the table",
+                    name.name
+                ));
+            }
+            Ok(MigrationPreview {
+                table: table_name,
+                operation,
+                requires_table_rewrite: false,
+                affected_rows: 0,
+                estimated_rewrite_bytes: 0,
+                lock_risk: LockRisk::MetadataOnly,
+                warnings,
+                safe_to_execute: precheck_errors.is_empty(),
+                precheck_errors,
+            })
+        }
     }
 }
 
@@ -1442,23 +1733,10 @@ fn preview_check_fk(
     {
         precheck_errors.push(format!("Duplicate foreign key name '{}'", ident.name));
     }
-    let child_col_type = if let Some(nc) = new_col
-        && nc.name.eq_ignore_ascii_case(fk_ast.column.name.as_ref())
-    {
-        Some(nc.col_type)
-    } else {
-        schema
-            .find_column(fk_ast.column.name.as_ref())
-            .map(|(_, c)| c.col_type)
-    };
-    let Some(ct) = child_col_type else {
-        precheck_errors.push(format!(
-            "Unknown foreign key column '{}'",
-            fk_ast.column.name
-        ));
+    if fk_ast.columns.is_empty() || fk_ast.columns.len() != fk_ast.ref_columns.len() {
+        precheck_errors.push("Foreign key column count mismatch".to_owned());
         return Ok(());
-    };
-
+    }
     let parent = all_schemas
         .iter()
         .find(|s| s.name.eq_ignore_ascii_case(fk_ast.ref_table.name.as_ref()));
@@ -1469,28 +1747,54 @@ fn preview_check_fk(
         ));
         return Ok(());
     };
-    let Some((pcol_idx, pcol)) = parent_schema.find_column(fk_ast.ref_column.name.as_ref()) else {
-        precheck_errors.push(format!(
-            "Referenced column '{}.{}' does not exist",
-            parent_schema.name, fk_ast.ref_column.name
-        ));
-        return Ok(());
-    };
-    if !fk_column_types_compatible(ct, pcol.col_type) {
-        precheck_errors.push(format!(
-            "Incompatible column types between '{}.{}' and '{}.{}'",
-            schema.name, fk_ast.column.name, parent_schema.name, pcol.name
-        ));
-        return Ok(());
+    let mut pcol_indices = Vec::with_capacity(fk_ast.ref_columns.len());
+    for (c_ident, rc_ident) in fk_ast.columns.iter().zip(fk_ast.ref_columns.iter()) {
+        let child_col = if let Some(nc) = new_col
+            && nc.name.eq_ignore_ascii_case(c_ident.name.as_ref())
+        {
+            Some(nc)
+        } else {
+            schema.find_column(c_ident.name.as_ref()).map(|(_, c)| c)
+        };
+        let Some(cc) = child_col else {
+            precheck_errors.push(format!("Unknown foreign key column '{}'", c_ident.name));
+            return Ok(());
+        };
+        if (fk_ast.on_delete == crate::catalog::OnDeleteAction::SetNull
+            || fk_ast.on_update == crate::catalog::OnDeleteAction::SetNull)
+            && cc.not_null
+        {
+            precheck_errors.push(format!(
+                "Column '{}' cannot be NOT NULL: needed in SET NULL foreign key",
+                cc.name
+            ));
+        }
+        let Some((pcol_idx, pcol)) = parent_schema.find_column(rc_ident.name.as_ref()) else {
+            precheck_errors.push(format!(
+                "Referenced column '{}.{}' does not exist",
+                parent_schema.name, rc_ident.name
+            ));
+            return Ok(());
+        };
+        if !fk_column_types_compatible(cc.col_type, pcol.col_type) {
+            precheck_errors.push(format!(
+                "Incompatible column types between '{}.{}' and '{}.{}'",
+                schema.name, c_ident.name, parent_schema.name, pcol.name
+            ));
+            return Ok(());
+        }
+        pcol_indices.push(pcol_idx);
     }
     if let Some(bf) = backfill_check
         && !matches!(bf, Value::Null)
+        && pcol_indices.len() == 1
     {
+        let pcol_idx = pcol_indices[0];
         let parent_rows = scan_catalog_table_rows(catalog, &parent_schema.name)?;
         if !parent_rows.iter().any(|r| r[pcol_idx] == *bf) {
             precheck_errors.push(format!(
                 "Backfill default value '{bf}' does not exist in parent '{}.{}'",
-                parent_schema.name, pcol.name
+                parent_schema.name, parent_schema.columns[pcol_idx].name
             ));
         }
     }
@@ -2363,8 +2667,8 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             .iter()
             .find(|fk| fk.ref_table.eq_ignore_ascii_case(&schema.name))
         {
-            let col = self_fk.column;
-            rows.sort_by_key(|r| u8::from(!matches!(r[col], Value::Null)));
+            let cols = self_fk.columns.clone();
+            rows.sort_by_key(|r| u8::from(!cols.iter().any(|&c| matches!(r[c], Value::Null))));
         }
 
         if !rows.is_empty() {
@@ -2391,16 +2695,85 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
     for (tname, fk) in &deferred_fks {
         let schema = &schemas[tname];
+        let local_cols = fk
+            .columns
+            .iter()
+            .map(|&c| quote_ident(&schema.columns[c].name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ref_cols = fk
+            .ref_columns
+            .iter()
+            .map(|c| quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let update_clause = if fk.on_update != crate::catalog::OnDeleteAction::Restrict {
+            format!(" ON UPDATE {}", fk.on_update.as_sql())
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "\nALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {};",
+            "\nALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({local_cols}) REFERENCES {} ({ref_cols}) ON DELETE {}{update_clause};",
             quote_ident(tname),
             quote_ident(&fk.name),
-            quote_ident(&schema.columns[fk.column].name),
             quote_ident(&fk.ref_table),
-            quote_ident(&fk.ref_column),
             fk.on_delete.as_sql()
         );
+    }
+
+    // Export views in dependency order so views referencing other views import cleanly.
+    let views: Vec<crate::catalog::ViewDef> = catalog.views_cloned();
+    if !views.is_empty() {
+        let mut remaining: Vec<&crate::catalog::ViewDef> = views.iter().collect();
+        remaining.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut emitted: HashSet<String> = HashSet::new();
+        let mut ordered_views: Vec<&crate::catalog::ViewDef> = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let before = remaining.len();
+            let mut next_remaining = Vec::new();
+            for v in remaining {
+                let deps_satisfied = views.iter().all(|other| {
+                    if other.name.eq_ignore_ascii_case(&v.name)
+                        || emitted.contains(&other.name.to_ascii_lowercase())
+                    {
+                        return true;
+                    }
+                    // Check if v.definition_sql references other.name as an identifier token.
+                    !crate::lexer::Lexer::new(&v.definition_sql, false)
+                        .tokenize()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|tok| match &tok.kind {
+                            crate::lexer::TokenKind::Word(w) => w.eq_ignore_ascii_case(&other.name),
+                            crate::lexer::TokenKind::QuotedIdent(w) => {
+                                w.eq_ignore_ascii_case(&other.name)
+                            }
+                            _ => false,
+                        })
+                });
+                if deps_satisfied {
+                    emitted.insert(v.name.to_ascii_lowercase());
+                    ordered_views.push(v);
+                } else {
+                    next_remaining.push(v);
+                }
+            }
+            if next_remaining.len() == before {
+                // Break any cycle deterministically.
+                if let Some(first) = next_remaining.first().copied() {
+                    emitted.insert(first.name.to_ascii_lowercase());
+                    ordered_views.push(first);
+                    next_remaining.remove(0);
+                }
+            }
+            remaining = next_remaining;
+        }
+        for v in ordered_views {
+            out.push('\n');
+            out.push_str(&v.render_create_view_ddl());
+            out.push_str(";\n");
+        }
     }
 
     Ok(out)
@@ -2603,7 +2976,7 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
         return;
     }
 
-    // Detect CREATE/DROP/ALTER TRIGGER | PROCEDURE | FUNCTION | VIEW | EVENT even with DEFINER/ALGORITHM/OR REPLACE.
+    // Detect CREATE/DROP/ALTER TRIGGER | PROCEDURE | FUNCTION | EVENT (and ALTER VIEW).
     if matches!(first, "CREATE" | "DROP" | "ALTER") {
         let mut paren_depth = 0usize;
         for tok in tokens.iter().skip(1) {
@@ -2617,7 +2990,7 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
             }
             if paren_depth == 0 {
                 match tok.word.as_str() {
-                    "TRIGGER" | "PROCEDURE" | "FUNCTION" | "VIEW" | "EVENT" => {
+                    "TRIGGER" | "PROCEDURE" | "FUNCTION" | "EVENT" => {
                         out.push(UnsupportedClause {
                             line: tok.line,
                             clause: tok.word.clone(),
@@ -2628,7 +3001,17 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
                         });
                         break;
                     }
-                    "TABLE" | "INDEX" => break,
+                    "VIEW" if first == "ALTER" => {
+                        out.push(UnsupportedClause {
+                            line: tok.line,
+                            clause: tok.word.clone(),
+                            detail:
+                                "ALTER VIEW is not supported in RustSQL; use CREATE OR REPLACE VIEW"
+                                    .to_owned(),
+                        });
+                        break;
+                    }
+                    "VIEW" | "TABLE" | "INDEX" => break,
                     _ => {}
                 }
             }
@@ -3297,24 +3680,40 @@ pub fn doctor_report_with_backup(
                 }
 
                 for fk in &schema.foreign_keys {
-                    let covered_by_pk = schema.pk_cols().first() == Some(&fk.column);
+                    let covered_by_pk = schema.pk_cols().starts_with(&fk.columns);
                     let covered_by_idx = schema
                         .indexes
                         .iter()
-                        .any(|idx| idx.columns.first() == Some(&fk.column));
+                        .any(|idx| idx.columns.starts_with(&fk.columns));
                     if !covered_by_pk && !covered_by_idx {
+                        let col_names = fk
+                            .columns
+                            .iter()
+                            .map(|&c| schema.columns[c].name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let idx_suffix = fk
+                            .columns
+                            .iter()
+                            .map(|&c| schema.columns[c].name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("_");
+                        let quoted_cols = fk
+                            .columns
+                            .iter()
+                            .map(|&c| quote_ident(&schema.columns[c].name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         findings.push(DoctorFinding {
                             severity: DiagnosticSeverity::Info,
                             code: "UNINDEXED_FOREIGN_KEY".to_owned(),
                             message: format!(
-                                "Foreign key '{}.{}' on column '{}' has no leading index",
-                                schema.name, fk.name, schema.columns[fk.column].name
+                                "Foreign key '{}.{}' on column(s) '{}' has no leading index",
+                                schema.name, fk.name, col_names
                             ),
                             recommendation: format!(
-                                "Consider adding an index: `ALTER TABLE {} ADD INDEX idx_{} ({});`",
+                                "Consider adding an index: `ALTER TABLE {} ADD INDEX idx_{idx_suffix} ({quoted_cols});`",
                                 quote_ident(&schema.name),
-                                schema.columns[fk.column].name,
-                                quote_ident(&schema.columns[fk.column].name)
                             ),
                         });
                     }
@@ -3404,6 +3803,7 @@ mod tests {
             indexes: Vec::new(),
             column_defaults: vec![None, None, None],
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         }
     }
 
