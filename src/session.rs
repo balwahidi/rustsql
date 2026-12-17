@@ -1622,6 +1622,37 @@ impl Session {
         }
     }
 
+    fn table_or_view_exists_in_db(&self, req_db: &str, name: &str) -> bool {
+        match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::Persistent { overlay }) => {
+                let Some(canonical_db) = resolve_database_in_set(&overlay.staged_databases, req_db)
+                else {
+                    return false;
+                };
+                let eff_default = overlay
+                    .staged_default_db
+                    .as_deref()
+                    .unwrap_or(DEFAULT_DATABASE);
+                let key = encode_storage_table_key(canonical_db, name, eff_default);
+                overlay.staged_entries.contains_key(&key)
+                    || resolve_table_key_in_map(
+                        &overlay.staged_views,
+                        canonical_db,
+                        name,
+                        eff_default,
+                    )
+                    .is_some()
+            }
+            _ => self.with_catalog(|cat| {
+                let Some(canonical_db) = cat.resolve_database(req_db) else {
+                    return false;
+                };
+                let key = encode_storage_table_key(&canonical_db, name, cat.effective_default_db());
+                cat.has_table(&key) || cat.has_view_in_db(&canonical_db, name)
+            }),
+        }
+    }
+
     fn check_fk_parent_privilege(
         &self,
         store: &AccountStore,
@@ -2088,6 +2119,9 @@ impl Session {
                     "CREATE",
                 )?;
                 let child_table = c.table.table_name();
+                if c.if_not_exists && self.table_or_view_exists_in_db(tdb, child_table) {
+                    return Ok(());
+                }
                 for fk in &c.foreign_keys {
                     self.check_fk_parent_privilege(
                         store,

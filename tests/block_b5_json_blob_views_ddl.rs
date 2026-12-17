@@ -4709,3 +4709,127 @@ fn round4_denied_fk_preserves_open_tx_for_rollback_and_hides_canonical_parent_na
         }
     }
 }
+
+#[test]
+fn round5_create_table_if_not_exists_skips_unused_fk_parent_privilege_check() {
+    enum BackendKind {
+        OwnedMem,
+        OwnedPers,
+        SharedMem,
+        SharedPers,
+    }
+    for (idx, kind) in [
+        BackendKind::OwnedMem,
+        BackendKind::OwnedPers,
+        BackendKind::SharedMem,
+        BackendKind::SharedPers,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = matches!(kind, BackendKind::OwnedPers | BackendKind::SharedPers)
+            .then(|| temp_dir(&format!("r5_if_not_exists_fk_{idx}")));
+        let accounts = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        let root_cfg = SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("root".to_owned()),
+            current_host: "127.0.0.1".to_owned(),
+            ..SessionConfig::default()
+        };
+        let mut s = match kind {
+            BackendKind::OwnedMem => Session::with_config(root_cfg),
+            BackendKind::OwnedPers => {
+                Session::open_with_config(root_cfg, dir.as_ref().unwrap()).unwrap()
+            }
+            BackendKind::SharedMem => Session::with_shared_catalog(root_cfg, SharedCatalog::new()),
+            BackendKind::SharedPers => Session::with_shared_catalog(
+                root_cfg,
+                SharedCatalog::open(dir.as_ref().unwrap()).unwrap(),
+            ),
+        }
+        .with_account_store(accounts.clone());
+
+        s.execute_one("CREATE TABLE app.SecretParent (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE app.existing_child (id INT PRIMARY KEY, pid INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO app.existing_child VALUES (10, 1);")
+            .unwrap();
+        s.execute_one("CREATE VIEW app.existing_view AS SELECT 77 AS id;")
+            .unwrap();
+        s.execute_one("CREATE TABLE app.tx_probe (id INT PRIMARY KEY);")
+            .unwrap();
+
+        // Migration user has CREATE on app.* (plus SELECT/INSERT on app.tx_probe for tx check),
+        // and NO SELECT on app.SecretParent.
+        s.execute_one("CREATE USER 'mig'@'%' IDENTIFIED BY 'mpw';")
+            .unwrap();
+        s.execute_one("GRANT CREATE ON app.* TO 'mig'@'%';")
+            .unwrap();
+        s.execute_one("GRANT SELECT, INSERT ON app.tx_probe TO 'mig'@'%';")
+            .unwrap();
+
+        s.config_mut().current_user = Some("mig".to_owned());
+        s.config_mut().current_host = "%".to_owned();
+
+        // 1. Idempotent `CREATE TABLE IF NOT EXISTS` on an existing table and an existing view
+        //    succeeds as a no-op even without SELECT on app.SecretParent!
+        s.execute_one(
+            "CREATE TABLE IF NOT EXISTS app.existing_child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.SecretParent(id));",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE IF NOT EXISTS app.existing_view (id INT PRIMARY KEY, pid INT REFERENCES app.SecretParent(id));",
+        )
+        .unwrap();
+
+        // 2. `CREATE TABLE IF NOT EXISTS` for a non-existent table STILL fails 1142 and preserves
+        //    an active transaction for ROLLBACK!
+        s.execute_one("BEGIN;").unwrap();
+        s.execute_one("INSERT INTO app.tx_probe VALUES (1);")
+            .unwrap();
+        assert_eq!(
+            s.execute_one(
+                "CREATE TABLE IF NOT EXISTS app.brand_new_child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.SecretParent(id));"
+            )
+            .unwrap_err()
+            .errno,
+            1142
+        );
+        assert!(s.in_transaction());
+        // Without IF NOT EXISTS on an existing table, FK privilege check STILL fails 1142!
+        assert_eq!(
+            s.execute_one(
+                "CREATE TABLE app.existing_child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.SecretParent(id));"
+            )
+            .unwrap_err()
+            .errno,
+            1142
+        );
+        assert!(s.in_transaction());
+        s.execute_one("ROLLBACK;").unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT id FROM app.tx_probe;"),
+            Vec::<Vec<Value>>::new()
+        );
+
+        // 3. Existing table data and existing view remain untouched.
+        s.config_mut().current_user = Some("root".to_owned());
+        s.config_mut().current_host = "127.0.0.1".to_owned();
+        assert_eq!(
+            select_rows(&mut s, "SELECT id, pid FROM app.existing_child;"),
+            vec![vec![Value::Int(10), Value::Int(1)]]
+        );
+        assert_eq!(
+            select_rows(&mut s, "SELECT id FROM app.existing_view;"),
+            vec![vec![Value::BigInt(77)]]
+        );
+
+        if let Some(d) = dir {
+            s.flush().unwrap();
+            drop(s);
+            Catalog::open(&d).unwrap().verify_integrity().unwrap();
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
