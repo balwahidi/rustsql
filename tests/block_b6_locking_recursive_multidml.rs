@@ -2356,5 +2356,74 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         "SELECT id FROM r_tbl WHERE id = 1 FOR UPDATE",
         1142,
     );
+
+    // 8. Multi-threaded lock-wait CTE freshness: when a concurrent writer commits a change to a
+    // table read by a CTE while FOR UPDATE waits on a row lock, the woken reader MUST re-evaluate
+    // the CTE against the newly committed state (and restore user_vars so `@n := @n + 1` still
+    // increments only once!).
+    exec_ok(
+        &mut s,
+        "CREATE TABLE cte_wait_t1 (id INT PRIMARY KEY, v INT NOT NULL)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE cte_wait_filter (id INT PRIMARY KEY, keep INT NOT NULL)",
+    );
+    exec_ok(&mut s, "INSERT INTO cte_wait_t1 VALUES (1, 10)");
+    exec_ok(&mut s, "INSERT INTO cte_wait_filter VALUES (1, 1)");
+    {
+        let mut tx1 = Session::with_shared_catalog(cfg.clone(), shared.clone());
+        exec_ok(&mut tx1, "BEGIN");
+        assert_eq!(
+            query_rows(
+                &mut tx1,
+                "SELECT id FROM cte_wait_t1 WHERE id = 1 FOR UPDATE"
+            ),
+            vec![vec![Value::Int(1)]]
+        );
+
+        let sc_w = shared.clone();
+        let cfg_w = cfg.clone();
+        let started = Arc::new(Barrier::new(2));
+        let b_start = Arc::clone(&started);
+        let handle = thread::spawn(move || {
+            let mut tx2 = Session::with_shared_catalog(
+                SessionConfig {
+                    lock_wait_timeout_ms: 5_000,
+                    ..cfg_w
+                },
+                sc_w,
+            );
+            exec_ok(&mut tx2, "SET @fresh_n = 0");
+            exec_ok(&mut tx2, "BEGIN");
+            b_start.wait();
+            // Blocks waiting on cte_wait_t1(1) held by tx1. While tx2 waits, tx1 updates
+            // cte_wait_filter SET keep = 0 and commits!
+            let rows = query_rows(
+                &mut tx2,
+                "WITH f AS (SELECT id, (@fresh_n := @fresh_n + 1) AS seen FROM cte_wait_filter WHERE keep = 1) \
+                 SELECT id FROM cte_wait_t1 WHERE id IN (SELECT id FROM f) FOR UPDATE",
+            );
+            let n_after = query_scalar(&mut tx2, "SELECT @fresh_n");
+            exec_ok(&mut tx2, "ROLLBACK");
+            (rows, n_after)
+        });
+
+        started.wait();
+        thread::sleep(Duration::from_millis(60));
+        // Update filter_t so row 1 no longer qualifies in CTE `f`, then COMMIT!
+        exec_ok(&mut tx1, "UPDATE cte_wait_filter SET keep = 0 WHERE id = 1");
+        exec_ok(&mut tx1, "COMMIT");
+
+        let (tx2_rows, n_after) = handle.join().expect("tx2 join");
+        assert!(
+            tx2_rows.is_empty(),
+            "FOR UPDATE woken after concurrent commit must re-evaluate CTE filter and return 0 rows, got {tx2_rows:?}"
+        );
+        // Because user_vars were restored to pre-statement snapshot before re-materializing the
+        // now-empty CTE, `@fresh_n` stays 0 (no stale side-effect left behind from pass 1!).
+        assert_eq!(n_after, Value::BigInt(0));
+    }
+
     assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
 }

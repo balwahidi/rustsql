@@ -14950,28 +14950,17 @@ fn exec_locking_select_general(
         );
     }
 
-    // Materialize CTEs ONCE before entering the lock-and-reverify loop so CTEs with side effects
-    // (e.g. `@n := @n + 1` user-variable assignments) never re-run across lock recheck passes.
-    let prematerialized_ctes = if stmt.ctes.is_empty() {
-        None
+    // Snapshot pre-statement user variables when CTEs are present so that if a concurrent writer
+    // commits while we wait on a row lock (`sc.mvcc().visible_seq()` advances), we can cleanly
+    // re-materialize CTEs against the freshly committed state without double-applying `@var :=`
+    // assignments; when no concurrent commit occurs, CTEs stay materialized once across passes.
+    let saved_user_vars: Option<HashMap<String, Value>> = if !stmt.ctes.is_empty() {
+        ctx.user_vars.map(|uv| uv.borrow().clone())
     } else {
-        let mut cat = sc.lock();
-        tx.observe_staged_epoch(&cat);
-        let snap_ctx = SnapshotReadCtx {
-            mvcc: sc.mvcc(),
-            snap_seq: sc.mvcc().visible_seq(),
-            write_buf: Some(&tx.write_buf),
-        };
-        with_catalog_query_store(
-            &mut cat,
-            Some(snap_ctx),
-            needs_is,
-            db_name,
-            user_filter,
-            |qs| materialize_ctes_for_select(qs, &stmt.ctes, ctx, params),
-        )?
+        None
     };
-    let active_ctes = prematerialized_ctes.as_ref();
+    let mut prematerialized_ctes: Option<crate::exec::CteScope> = None;
+    let mut cte_visible_seq: Option<u64> = None;
 
     let is_simple_row_level = !stmt.distinct
         && stmt.group_by.is_empty()
@@ -14998,7 +14987,8 @@ fn exec_locking_select_general(
     // - Never falls back to an unlocked read.
     // - Resolves projection aliases & positional ORDER BY via `sort_keyed_join_rows_for_select`.
     // - Applies ORDER BY + LIMIT before acquiring locks so NOWAIT/Wait lock only <= needed rows.
-    // - Re-verifies under L2 after locking so concurrent commits can never slip unlocked rows in.
+    // - Re-verifies under L2 after locking (refreshing CTEs whenever visible_seq advanced) so
+    //   concurrent commits can neither slip unlocked rows in nor leave stale CTE filters behind.
     let mut locked_keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
     let mut skipped_keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
 
@@ -15033,9 +15023,10 @@ fn exec_locking_select_general(
                     table_rows_by_slot.push(None);
                 }
             }
+            let cur_seq = sc.mvcc().visible_seq();
             let snap_ctx = SnapshotReadCtx {
                 mvcc: sc.mvcc(),
-                snap_seq: sc.mvcc().visible_seq(),
+                snap_seq: cur_seq,
                 write_buf: Some(&tx.write_buf),
             };
             with_catalog_query_store(
@@ -15045,6 +15036,18 @@ fn exec_locking_select_general(
                 db_name,
                 user_filter,
                 |qs| -> Result<LockingProbe, SqlError> {
+                    if !stmt.ctes.is_empty() && cte_visible_seq != Some(cur_seq) {
+                        if cte_visible_seq.is_some()
+                            && let (Some(uv_cell), Some(saved)) =
+                                (ctx.user_vars, saved_user_vars.as_ref())
+                        {
+                            *uv_cell.borrow_mut() = saved.clone();
+                        }
+                        prematerialized_ctes =
+                            materialize_ctes_for_select(qs, &stmt.ctes, ctx, params)?;
+                        cte_visible_seq = Some(cur_seq);
+                    }
+                    let active_ctes = prematerialized_ctes.as_ref();
                     let (scope, mut jrows) = eval_keyed_join_with_store(
                         qs,
                         active_ctes,
