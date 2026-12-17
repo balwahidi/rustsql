@@ -789,6 +789,51 @@ pub fn decode_index_col(
     }
 }
 
+/// Returns the leading encoded column byte slice (including its null-prefix byte) from a secondary
+/// index key without allocating or decoding `Value`s. Used for tie-group top-K pushdown.
+pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u8], StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    let tag = *bytes
+        .first()
+        .ok_or_else(|| corrupt("empty secondary index key".to_owned()))?;
+    match tag {
+        INDEX_NULL_PREFIX => Ok(&bytes[..1]),
+        INDEX_NON_NULL_PREFIX => match col_type {
+            ColumnType::Int => bytes
+                .get(..5)
+                .ok_or_else(|| corrupt("truncated INT leading index column".to_owned())),
+            ColumnType::BigInt | ColumnType::Double => bytes
+                .get(..9)
+                .ok_or_else(|| corrupt("truncated 8B leading index column".to_owned())),
+            ColumnType::Varchar(_) => {
+                let mut pos = 1usize;
+                while pos < bytes.len() {
+                    if bytes[pos] == 0x00 {
+                        let next = *bytes.get(pos + 1).ok_or_else(|| {
+                            corrupt("truncated escape in leading index string".to_owned())
+                        })?;
+                        pos += 2;
+                        if next == 0x00 {
+                            return Ok(&bytes[..pos]);
+                        }
+                        if next != 0x01 {
+                            return Err(corrupt(format!(
+                                "invalid escape byte 0x{next:02x} in leading index string"
+                            )));
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                }
+                Err(corrupt("unterminated leading index string".to_owned()))
+            }
+        },
+        other => Err(corrupt(format!(
+            "invalid null-prefix tag 0x{other:02x} in leading index key"
+        ))),
+    }
+}
+
 /// Encodes a non-null primary key value into a self-delimiting suffix for Clustered secondary indexes.
 pub fn encode_pk_locator(
     out: &mut Vec<u8>,
@@ -1145,6 +1190,248 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
         )));
     }
     Ok(values)
+}
+
+/// Simple raw-byte nullability filter pushed down directly into projected row decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowColFilter {
+    IsNull(usize),
+    IsNotNull(usize),
+}
+
+/// Decodes only columns enabled in `needed_mask` (leaving unrequested columns as `Value::Null`),
+/// optionally short-circuiting with zero heap allocations when `filter` does not match.
+pub fn decode_row_projected(
+    bytes: &[u8],
+    columns: &[ColumnDef],
+    needed_mask: Option<u64>,
+    filter: Option<RowColFilter>,
+) -> Result<Option<Vec<Value>>, StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    if bytes.len() < 3 {
+        return Err(corrupt(format!(
+            "encoded row truncated ({} bytes, need at least 3)",
+            bytes.len()
+        )));
+    }
+    if bytes[0] != ROW_FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "unsupported row encoding version {}",
+            bytes[0]
+        )));
+    }
+    let count = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
+    if count != columns.len() {
+        return Err(corrupt(format!(
+            "row column count {count} does not match schema column count {}",
+            columns.len()
+        )));
+    }
+
+    // Fast zero-allocation raw-byte pre-filter pass when filtering on a single column's nullability.
+    if let Some(filt) = filter {
+        let target_col = match filt {
+            RowColFilter::IsNull(c) | RowColFilter::IsNotNull(c) => c,
+        };
+        let mut scan_pos = 3usize;
+        for idx in 0..=target_col {
+            let tag = *bytes.get(scan_pos).ok_or_else(|| {
+                corrupt(format!(
+                    "unexpected EOF reading tag for column {idx} during filter"
+                ))
+            })?;
+            scan_pos += 1;
+            if idx == target_col {
+                let matched = match filt {
+                    RowColFilter::IsNull(_) => tag == VALUE_TAG_NULL,
+                    RowColFilter::IsNotNull(_) => tag != VALUE_TAG_NULL,
+                };
+                if !matched {
+                    return Ok(None);
+                }
+                break;
+            }
+            match tag {
+                VALUE_TAG_NULL => {}
+                VALUE_TAG_INT => {
+                    scan_pos = scan_pos
+                        .checked_add(4)
+                        .ok_or_else(|| corrupt("offset overflow skipping INT".to_owned()))?;
+                }
+                VALUE_TAG_BIGINT | VALUE_TAG_FLOAT => {
+                    scan_pos = scan_pos
+                        .checked_add(8)
+                        .ok_or_else(|| corrupt("offset overflow skipping 8B scalar".to_owned()))?;
+                }
+                VALUE_TAG_TEXT => {
+                    let len_end = scan_pos
+                        .checked_add(4)
+                        .ok_or_else(|| corrupt("offset overflow skipping TEXT len".to_owned()))?;
+                    let len_slice = bytes
+                        .get(scan_pos..len_end)
+                        .ok_or_else(|| corrupt(format!("truncated TEXT length at column {idx}")))?;
+                    let byte_len = u32::from_le_bytes([
+                        len_slice[0],
+                        len_slice[1],
+                        len_slice[2],
+                        len_slice[3],
+                    ]) as usize;
+                    scan_pos = len_end
+                        .checked_add(byte_len)
+                        .ok_or_else(|| corrupt("offset overflow skipping TEXT body".to_owned()))?;
+                }
+                other => {
+                    return Err(corrupt(format!(
+                        "unknown value tag 0x{other:02x} at column {idx}"
+                    )));
+                }
+            }
+            if scan_pos > bytes.len() {
+                return Err(corrupt(format!("truncated payload at column {idx}")));
+            }
+        }
+    }
+
+    let mut pos = 3usize;
+    let mut values = Vec::with_capacity(count);
+    for (idx, col) in columns.iter().enumerate() {
+        let want = match needed_mask {
+            None => true,
+            Some(mask) => idx < 64 && ((mask >> idx) & 1) != 0,
+        };
+        let tag = *bytes
+            .get(pos)
+            .ok_or_else(|| corrupt(format!("unexpected EOF reading tag for column {idx}")))?;
+        pos += 1;
+
+        let val = match tag {
+            VALUE_TAG_NULL => {
+                if col.not_null {
+                    return Err(corrupt(format!(
+                        "NULL value decoded for NOT NULL column '{}'",
+                        col.name
+                    )));
+                }
+                Value::Null
+            }
+            VALUE_TAG_INT => {
+                if col.col_type != ColumnType::Int {
+                    return Err(corrupt(format!(
+                        "INT value decoded for non-INT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading INT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated INT value at column {idx}")))?;
+                pos = end;
+                if want {
+                    Value::Int(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_BIGINT => {
+                if col.col_type != ColumnType::BigInt {
+                    return Err(corrupt(format!(
+                        "BIGINT value decoded for non-BIGINT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading BIGINT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated BIGINT value at column {idx}")))?;
+                pos = end;
+                if want {
+                    Value::BigInt(i64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_TEXT => {
+                if !matches!(col.col_type, ColumnType::Varchar(_)) {
+                    return Err(corrupt(format!(
+                        "TEXT value decoded for non-VARCHAR column '{}'",
+                        col.name
+                    )));
+                }
+                let len_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading TEXT length".to_owned()))?;
+                let len_slice = bytes
+                    .get(pos..len_end)
+                    .ok_or_else(|| corrupt(format!("truncated TEXT length at column {idx}")))?;
+                pos = len_end;
+                let byte_len =
+                    u32::from_le_bytes([len_slice[0], len_slice[1], len_slice[2], len_slice[3]])
+                        as usize;
+                let str_end = pos
+                    .checked_add(byte_len)
+                    .ok_or_else(|| corrupt("offset overflow reading TEXT payload".to_owned()))?;
+                let str_slice = bytes.get(pos..str_end).ok_or_else(|| {
+                    corrupt(format!(
+                        "truncated TEXT payload at column {idx}: need {byte_len} bytes"
+                    ))
+                })?;
+                pos = str_end;
+                if want {
+                    let s = std::str::from_utf8(str_slice).map_err(|err| {
+                        corrupt(format!("invalid UTF-8 in column '{}': {err}", col.name))
+                    })?;
+                    Value::Text(s.to_owned())
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_FLOAT => {
+                if col.col_type != ColumnType::Double {
+                    return Err(corrupt(format!(
+                        "FLOAT value decoded for non-DOUBLE column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading FLOAT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated FLOAT value at column {idx}")))?;
+                pos = end;
+                if want {
+                    let bits = u64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]);
+                    Value::float(f64::from_bits(bits))
+                } else {
+                    Value::Null
+                }
+            }
+            other => {
+                return Err(corrupt(format!(
+                    "unknown value tag 0x{other:02x} at column {idx}"
+                )));
+            }
+        };
+        values.push(val);
+    }
+
+    if pos != bytes.len() {
+        return Err(corrupt(format!(
+            "trailing {} bytes after encoded row",
+            bytes.len() - pos
+        )));
+    }
+    Ok(Some(values))
 }
 
 #[cfg(test)]

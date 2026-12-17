@@ -141,11 +141,16 @@ impl Drop for ActiveConnGuard {
 }
 
 fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
-    counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            if cur < limit { Some(cur + 1) } else { None }
-        })
-        .is_ok()
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
 }
 
 /// Loopback-only (`127.0.0.1`) MySQL 8.4 classic protocol server for Stage 2.

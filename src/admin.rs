@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1371,18 +1371,72 @@ fn ensure_empty_or_creatable_dir(dir: &Path, label: &str) -> Result<(), SqlError
     Ok(())
 }
 
+fn sync_dir_if_unix(dir: &Path) -> Result<(), SqlError> {
+    #[cfg(unix)]
+    {
+        let target = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let d = File::open(target).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to open directory '{}' for sync: {e}",
+                target.display()
+            ))
+        })?;
+        d.sync_all().map_err(|e| {
+            SqlError::storage(format!(
+                "failed to sync directory '{}': {e}",
+                target.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), SqlError> {
-    fs::copy(src, dst).map_err(|e| {
+    let mut src_file = File::open(src).map_err(|e| {
+        SqlError::storage(format!("failed to open '{}' for copy: {e}", src.display()))
+    })?;
+    let src_perms = src_file.metadata().ok().map(|m| m.permissions());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    // Restrict newly created files to owner-only (0600) before writing any bytes so
+    // secret files like `rustsql.auth` are never momentarily world-readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst_file = opts.open(dst).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to create '{}' for copy: {e}",
+            dst.display()
+        ))
+    })?;
+    std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
         SqlError::storage(format!(
             "failed to copy '{}' to '{}': {e}",
             src.display(),
             dst.display()
         ))
     })?;
-    let f = File::open(dst).map_err(|e| {
-        SqlError::storage(format!("failed to open '{}' for sync: {e}", dst.display()))
-    })?;
-    let _ = f.sync_all();
+    dst_file
+        .sync_all()
+        .map_err(|e| SqlError::storage(format!("failed to sync '{}': {e}", dst.display())))?;
+    // Preserve source permissions AFTER syncing so read-only files (e.g. mode 0400 rustsql.auth)
+    // can be backed up and restored cleanly without blocking `sync_all()`.
+    if let Some(perms) = src_perms {
+        dst_file.set_permissions(perms).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to preserve permissions on '{}': {e}",
+                dst.display()
+            ))
+        })?;
+    }
     Ok(())
 }
 
@@ -1873,15 +1927,25 @@ pub fn backup_data_dir(
 
     let manifest_path = dst.join(BACKUP_MANIFEST_FILE);
     let json = serialize_manifest_json(&manifest);
-    fs::write(&manifest_path, json.as_bytes()).map_err(|e| {
+    let mut manifest_file = File::create(&manifest_path).map_err(|e| {
         SqlError::storage(format!(
             "failed to write backup manifest '{}': {e}",
             manifest_path.display()
         ))
     })?;
-    if let Ok(f) = File::open(&manifest_path) {
-        let _ = f.sync_all();
-    }
+    manifest_file.write_all(json.as_bytes()).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to write backup manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    manifest_file.sync_all().map_err(|e| {
+        SqlError::storage(format!(
+            "failed to sync backup manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    sync_dir_if_unix(dst)?;
 
     Ok(manifest)
 }
@@ -1940,6 +2004,7 @@ pub fn restore_backup(
     for filename in manifest.file_sha256.keys() {
         copy_and_sync_file(&src.join(filename), &dst.join(filename))?;
     }
+    sync_dir_if_unix(dst)?;
 
     // 3. Open restored catalog (running full WAL recovery), verify page/B+tree/index integrity,
     //    verify FK referential integrity, and recompute & assert 100% digest match!
