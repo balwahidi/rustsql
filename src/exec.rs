@@ -2853,7 +2853,6 @@ pub fn validate_multi_table_join_scope(
     params: &[Value],
 ) -> Result<QueryScope, SqlError> {
     let mut tables = Vec::with_capacity(1 + joins.len());
-    let mut seen_aliases: Vec<String> = Vec::with_capacity(1 + joins.len());
     let mut offset = 0usize;
 
     let base_bt = bind_table_ref_readonly(
@@ -2866,7 +2865,6 @@ pub fn validate_multi_table_join_scope(
         params,
         0,
     )?;
-    seen_aliases.push(base_bt.alias.clone());
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
@@ -2882,16 +2880,14 @@ pub fn validate_multi_table_join_scope(
             params,
             0,
         )?;
-        if seen_aliases
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&bt.alias))
-        {
-            return Err(SqlError::non_unique_table_alias(
-                &bt.alias,
-                Some(join.table.span),
-            ));
+        if has_duplicate_table_alias(&tables, &bt) {
+            let span = join
+                .table
+                .alias
+                .as_ref()
+                .map_or(join.table.span, |a| a.span);
+            return Err(SqlError::non_unique_table_alias(&bt.alias, Some(span)));
         }
-        seen_aliases.push(bt.alias.clone());
         offset += bt.schema.columns.len();
         tables.push(bt);
     }
@@ -3064,7 +3060,6 @@ pub fn eval_keyed_join_with_store(
     params: &[Value],
 ) -> Result<(QueryScope, Vec<KeyedJoinRow>), SqlError> {
     let mut tables = Vec::with_capacity(1 + joins.len());
-    let mut seen_aliases: Vec<String> = Vec::with_capacity(1 + joins.len());
     let mut offset = 0usize;
 
     let base_bt = bind_table_ref_exec(
@@ -3077,7 +3072,6 @@ pub fn eval_keyed_join_with_store(
         params,
         0,
     )?;
-    seen_aliases.push(base_bt.alias.clone());
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
@@ -3093,16 +3087,14 @@ pub fn eval_keyed_join_with_store(
             params,
             0,
         )?;
-        if seen_aliases
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&bt.alias))
-        {
-            return Err(SqlError::non_unique_table_alias(
-                &bt.alias,
-                Some(join.table.span),
-            ));
+        if has_duplicate_table_alias(&tables, &bt) {
+            let span = join
+                .table
+                .alias
+                .as_ref()
+                .map_or(join.table.span, |a| a.span);
+            return Err(SqlError::non_unique_table_alias(&bt.alias, Some(span)));
         }
-        seen_aliases.push(bt.alias.clone());
         offset += bt.schema.columns.len();
         tables.push(bt);
     }

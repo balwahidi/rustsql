@@ -2357,10 +2357,12 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         1142,
     );
 
-    // 8. Multi-threaded lock-wait CTE freshness: when a concurrent writer commits a change to a
-    // table read by a CTE while FOR UPDATE waits on a row lock, the woken reader MUST re-evaluate
-    // the CTE against the newly committed state (and restore user_vars so `@n := @n + 1` still
-    // increments only once!).
+    // 8. Multi-threaded lock-wait CTE freshness + excluded-row lock release: when a concurrent
+    // writer commits a change to a table read by a CTE while FOR UPDATE waits on a row lock, the
+    // woken reader MUST re-evaluate the CTE against the newly committed state (restoring user_vars
+    // so `@fresh_n := @fresh_n + 1` doesn't leak), AND MUST release any newly-acquired-by-this-
+    // statement lock on rows excluded from the final result set while preserving locks held by the
+    // transaction prior to this statement!
     exec_ok(
         &mut s,
         "CREATE TABLE cte_wait_t1 (id INT PRIMARY KEY, v INT NOT NULL)",
@@ -2369,7 +2371,7 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         &mut s,
         "CREATE TABLE cte_wait_filter (id INT PRIMARY KEY, keep INT NOT NULL)",
     );
-    exec_ok(&mut s, "INSERT INTO cte_wait_t1 VALUES (1, 10)");
+    exec_ok(&mut s, "INSERT INTO cte_wait_t1 VALUES (1, 10), (2, 20)");
     exec_ok(&mut s, "INSERT INTO cte_wait_filter VALUES (1, 1)");
     {
         let mut tx1 = Session::with_shared_catalog(cfg.clone(), shared.clone());
@@ -2385,7 +2387,11 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         let sc_w = shared.clone();
         let cfg_w = cfg.clone();
         let started = Arc::new(Barrier::new(2));
+        let query_done = Arc::new(Barrier::new(2));
+        let release_tx2 = Arc::new(Barrier::new(2));
         let b_start = Arc::clone(&started);
+        let b_done = Arc::clone(&query_done);
+        let b_rel = Arc::clone(&release_tx2);
         let handle = thread::spawn(move || {
             let mut tx2 = Session::with_shared_catalog(
                 SessionConfig {
@@ -2396,6 +2402,15 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
             );
             exec_ok(&mut tx2, "SET @fresh_n = 0");
             exec_ok(&mut tx2, "BEGIN");
+            // Acquire a pre-existing lock on row 2 BEFORE the CTE-filtered FOR UPDATE so we verify
+            // pre-existing locks are NEVER dropped when excluded locks from this statement release.
+            assert_eq!(
+                query_rows(
+                    &mut tx2,
+                    "SELECT id FROM cte_wait_t1 WHERE id = 2 FOR UPDATE"
+                ),
+                vec![vec![Value::Int(2)]]
+            );
             b_start.wait();
             // Blocks waiting on cte_wait_t1(1) held by tx1. While tx2 waits, tx1 updates
             // cte_wait_filter SET keep = 0 and commits!
@@ -2405,6 +2420,10 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
                  SELECT id FROM cte_wait_t1 WHERE id IN (SELECT id FROM f) FOR UPDATE",
             );
             let n_after = query_scalar(&mut tx2, "SELECT @fresh_n");
+            // Pause with tx2's explicit transaction STILL OPEN so main thread's tx3 can verify
+            // row 1's lock was released immediately while row 2's pre-existing lock remains held!
+            b_done.wait();
+            b_rel.wait();
             exec_ok(&mut tx2, "ROLLBACK");
             (rows, n_after)
         });
@@ -2415,6 +2434,28 @@ fn block_b6_pr8_round2_seven_edge_case_regressions() {
         exec_ok(&mut tx1, "UPDATE cte_wait_filter SET keep = 0 WHERE id = 1");
         exec_ok(&mut tx1, "COMMIT");
 
+        query_done.wait();
+        // While tx2's BEGIN transaction is still open, tx3 MUST be able to immediately update
+        // excluded row 1 without blocking, while pre-existing lock on row 2 MUST still contend!
+        let mut tx3 = Session::with_shared_catalog(
+            SessionConfig {
+                lock_wait_timeout_ms: 500,
+                ..cfg.clone()
+            },
+            shared.clone(),
+        );
+        exec_ok(&mut tx3, "UPDATE cte_wait_t1 SET v = 99 WHERE id = 1");
+        assert_eq!(
+            query_scalar(&mut tx3, "SELECT v FROM cte_wait_t1 WHERE id = 1"),
+            Value::Int(99)
+        );
+        assert_err_code(
+            &mut tx3,
+            "SELECT id FROM cte_wait_t1 WHERE id = 2 FOR UPDATE NOWAIT",
+            3572,
+        );
+
+        release_tx2.wait();
         let (tx2_rows, n_after) = handle.join().expect("tx2 join");
         assert!(
             tx2_rows.is_empty(),
@@ -2485,6 +2526,30 @@ fn run_b4_b6_cross_db_suite(s: &mut Session) {
             vec![Value::Int(2)],
             vec![Value::Int(3)]
         ]
+    );
+
+    // Same-named unaliased cross-DB multi-table DELETE (prepare + execute) MUST succeed (no 1066)!
+    assert!(
+        s.prepare_statement(
+            "DELETE db_a.items FROM db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id WHERE db_a.items.id = ?"
+        )
+        .is_ok()
+    );
+    exec_ok(
+        s,
+        "DELETE db_a.items FROM db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id WHERE db_a.items.id = 3",
+    );
+    assert_eq!(
+        query_rows(s, "SELECT id FROM db_a.items ORDER BY id"),
+        vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+    );
+    // Re-insert row 3 so subsequent tests see (1, 2, 3) in db_a.items.
+    exec_ok(s, "INSERT INTO db_a.items VALUES (3, 30)");
+    // Same-DB unaliased self-join MUST still fail with 1066!
+    assert_err_code(
+        s,
+        "DELETE db_a.items FROM db_a.items JOIN db_a.items ON db_a.items.id = db_a.items.id",
+        1066,
     );
 
     // Cross-DB FK enforcement on multi-table UPDATE & DELETE CASCADE.
@@ -2615,6 +2680,38 @@ fn block_b6_b4_cross_db_integration_all_backends() {
     );
 
     exec_ok(&mut t2, "ROLLBACK");
+    exec_ok(&mut t1, "ROLLBACK");
+    assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+
+    // Same-named unaliased cross-DB locking join (`FROM db_a.items JOIN db_b.items ... FOR UPDATE`)
+    // MUST succeed (no 1066!) and lock rows in BOTH tables!
+    exec_ok(&mut t1, "BEGIN");
+    assert_eq!(
+        query_rows(
+            &mut t1,
+            "SELECT db_a.items.id, db_a.items.v, db_b.items.v \
+             FROM db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id \
+             WHERE db_a.items.id = 1 FOR UPDATE"
+        ),
+        vec![vec![Value::Int(1), Value::Int(110), Value::Int(101)]]
+    );
+    // Both db_a.items(1) and db_b.items(1) must be locked exclusively by t1!
+    assert_err_code(
+        &mut t2,
+        "SELECT id FROM db_a.items WHERE id = 1 FOR UPDATE NOWAIT",
+        3572,
+    );
+    assert_err_code(
+        &mut t2,
+        "SELECT id FROM db_b.items WHERE id = 1 FOR UPDATE NOWAIT",
+        3572,
+    );
+    // Same-DB unaliased locking self-join MUST still fail with 1066!
+    assert_err_code(
+        &mut t2,
+        "SELECT db_a.items.id FROM db_a.items JOIN db_a.items ON db_a.items.id = db_a.items.id FOR UPDATE",
+        1066,
+    );
     exec_ok(&mut t1, "ROLLBACK");
     assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
 }
