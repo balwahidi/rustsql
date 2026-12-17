@@ -1817,28 +1817,37 @@ impl Session {
                     collect_expr_table_refs(w, &mut refs);
                 }
                 check_select_refs(&refs)?;
-                // Check UPDATE on any explicitly qualified target tables here; unqualified targets
-                // are also verified once column-to-table resolution succeeds during execution.
+                // Check UPDATE on any unambiguously qualified target tables here; unqualified or
+                // cross-DB same-alias targets are verified after exact column resolution in
+                // `resolve_multi_update_targets`.
                 for assign in &mu.assignments {
-                    if let Some(ref qual) = assign.table
-                        && let Some(&(schema, tbl, _)) = alias_map.iter().find(|(_, _, exposed)| {
+                    if let Some(ref qual) = assign.table {
+                        let mut matching = alias_map.iter().filter(|(_, _, exposed)| {
                             exposed.eq_ignore_ascii_case(qual.name.as_ref())
-                        })
-                    {
-                        let eff_db = schema.or(db);
-                        if let Some(d) = eff_db
-                            && is_reserved_database_name(d)
+                        });
+                        if let Some(&(schema, tbl, _)) = matching.next()
+                            && matching.next().is_none()
                         {
-                            return Err(SqlError::db_access_denied(user, host, d, Some(qual.span)));
+                            let eff_db = schema.or(db);
+                            if let Some(d) = eff_db
+                                && is_reserved_database_name(d)
+                            {
+                                return Err(SqlError::db_access_denied(
+                                    user,
+                                    host,
+                                    d,
+                                    Some(qual.span),
+                                ));
+                            }
+                            store.check_privilege(
+                                user,
+                                host,
+                                eff_db,
+                                Some(tbl),
+                                Privilege::UPDATE,
+                                "UPDATE",
+                            )?;
                         }
-                        store.check_privilege(
-                            user,
-                            host,
-                            eff_db,
-                            Some(tbl),
-                            Privilege::UPDATE,
-                            "UPDATE",
-                        )?;
                     }
                 }
                 Ok(())
@@ -1864,17 +1873,31 @@ impl Session {
             }
             Statement::MultiDelete(md) => {
                 let mut refs = Vec::new();
-                let mut alias_map: Vec<(Option<&str>, &str, &str, bool)> = Vec::new();
+                let mut candidates: Vec<MultiDeleteCandidate<'_>> = Vec::new();
                 for tr in std::iter::once(&md.from).chain(md.joins.iter().map(|j| &j.table)) {
                     match &tr.source {
                         TableSource::Named { schema, name } => {
                             let s = schema.as_ref().map(|i| i.name.as_ref());
                             let n = name.name.as_ref();
                             let exposed = tr.alias.as_ref().map_or(n, |a| a.name.as_ref());
-                            alias_map.push((s, n, exposed, tr.alias.is_some()));
+                            candidates.push(MultiDeleteCandidate {
+                                db: s.or(db),
+                                table_name: n,
+                                exposed_alias: exposed,
+                                has_explicit_alias: tr.alias.is_some(),
+                                is_user_table: true,
+                            });
                             refs.push((s, n));
                         }
                         TableSource::Derived(body) => {
+                            let exposed = tr.alias.as_ref().map_or("", |a| a.name.as_ref());
+                            candidates.push(MultiDeleteCandidate {
+                                db: None,
+                                table_name: "",
+                                exposed_alias: exposed,
+                                has_explicit_alias: tr.alias.is_some(),
+                                is_user_table: false,
+                            });
                             collect_query_table_refs(body, &mut refs);
                         }
                     }
@@ -1888,26 +1911,11 @@ impl Session {
                     collect_expr_table_refs(w, &mut refs);
                 }
                 for tgt in &md.targets {
-                    let matched = if let Some(ref tgt_schema) = tgt.schema {
-                        alias_map.iter().find(|(s, tbl, _, has_alias)| {
-                            !*has_alias
-                                && s.or(db).is_some_and(|d| {
-                                    d.eq_ignore_ascii_case(tgt_schema.name.as_ref())
-                                })
-                                && tbl.eq_ignore_ascii_case(tgt.name.name.as_ref())
-                        })
-                    } else {
-                        alias_map.iter().find(|(_, _, exposed, _)| {
-                            exposed.eq_ignore_ascii_case(tgt.name.name.as_ref())
-                        })
-                    };
-                    if let Some(&(schema, tbl, _, _)) = matched {
-                        let eff_db = tgt
-                            .schema
-                            .as_ref()
-                            .map(|s| s.name.as_ref())
-                            .or(schema)
-                            .or(db);
+                    if let Some(slot) = match_multi_delete_target_slot(&candidates, tgt, db)
+                        && candidates[slot].is_user_table
+                    {
+                        let eff_db = candidates[slot].db;
+                        let tbl = candidates[slot].table_name;
                         if let Some(d) = eff_db
                             && is_reserved_database_name(d)
                         {
@@ -17195,15 +17203,22 @@ fn exec_locking_select_general(
                                 extract_row_keys(jr).iter().all(|k| locked_keys.contains(k))
                             });
                             if all_target_locked {
-                                let mut kept_jrows: Vec<_> =
-                                    jrows.into_iter().take(target_len).skip(offset).collect();
+                                // Retain locks for ALL matched rows in `0..target_len` (including
+                                // `OFFSET` rows `0..offset`), releasing only locks on rows excluded
+                                // by a lock-wait / concurrent commit / CTE refresh.
+                                let kept_keys: HashSet<(u32, Vec<u8>)> = jrows[..target_len]
+                                    .iter()
+                                    .flat_map(&extract_row_keys)
+                                    .collect();
+                                let mut final_rows: Vec<Vec<Value>> = jrows
+                                    .into_iter()
+                                    .take(target_len)
+                                    .skip(offset)
+                                    .map(|jr| jr.row)
+                                    .collect();
                                 if let Some(lim) = stmt.limit {
-                                    kept_jrows.truncate(lim.count);
+                                    final_rows.truncate(lim.count);
                                 }
-                                let kept_keys: HashSet<(u32, Vec<u8>)> =
-                                    kept_jrows.iter().flat_map(&extract_row_keys).collect();
-                                let final_rows: Vec<Vec<Value>> =
-                                    kept_jrows.into_iter().map(|jr| jr.row).collect();
                                 let out = project_locked_rows(
                                     qs,
                                     active_ctes,
@@ -17277,16 +17292,18 @@ fn exec_locking_select_general(
                     to_lock.dedup();
 
                     if to_lock.is_empty() {
-                        let (out, kept_keys) = if is_simple_row_level {
-                            let mut kept_jrows: Vec<_> = jrows.into_iter().skip(offset).collect();
+                        // `jrows` is already bounded to `0..(offset + count)` for row-level reads;
+                        // keep locks on all matched rows including `OFFSET` rows while releasing
+                        // locks on any rows excluded after a lock wait / CTE refresh.
+                        let kept_keys: HashSet<(u32, Vec<u8>)> =
+                            jrows.iter().flat_map(&extract_row_keys).collect();
+                        let out = if is_simple_row_level {
+                            let mut final_rows: Vec<Vec<Value>> =
+                                jrows.into_iter().skip(offset).map(|jr| jr.row).collect();
                             if let Some(lim) = stmt.limit {
-                                kept_jrows.truncate(lim.count);
+                                final_rows.truncate(lim.count);
                             }
-                            let kept_keys: HashSet<(u32, Vec<u8>)> =
-                                kept_jrows.iter().flat_map(&extract_row_keys).collect();
-                            let final_rows: Vec<Vec<Value>> =
-                                kept_jrows.into_iter().map(|jr| jr.row).collect();
-                            let out = project_locked_rows(
+                            project_locked_rows(
                                 qs,
                                 active_ctes,
                                 stmt,
@@ -17294,14 +17311,11 @@ fn exec_locking_select_general(
                                 final_rows,
                                 ctx,
                                 params,
-                            )?;
-                            (out, kept_keys)
+                            )?
                         } else {
-                            let kept_keys: HashSet<(u32, Vec<u8>)> =
-                                jrows.iter().flat_map(&extract_row_keys).collect();
                             let rows: Vec<Vec<Value>> =
                                 jrows.into_iter().map(|jr| jr.row).collect();
-                            let out = execute_select_from_locked_rows(
+                            execute_select_from_locked_rows(
                                 qs,
                                 active_ctes,
                                 stmt,
@@ -17309,8 +17323,7 @@ fn exec_locking_select_general(
                                 rows,
                                 ctx,
                                 params,
-                            )?;
-                            (out, kept_keys)
+                            )?
                         };
                         return Ok(LockingProbe::Done(out, kept_keys));
                     }
@@ -17724,51 +17737,8 @@ fn resolve_multi_update_targets(
             params,
             "field list",
         )?;
-        let (slot_idx, col_idx) = if let Some(ref tbl) = assign.table {
-            let slot = scope
-                .tables
-                .iter()
-                .position(|bt| bt.alias.eq_ignore_ascii_case(tbl.name.as_ref()))
-                .ok_or_else(|| {
-                    SqlError::unknown_column(
-                        &format!("{}.{}", tbl.name, assign.column.name),
-                        "field list",
-                        Some(tbl.span),
-                    )
-                })?;
-            let (col_idx, _) = scope.tables[slot]
-                .schema
-                .find_column(assign.column.name.as_ref())
-                .ok_or_else(|| {
-                    SqlError::unknown_column(
-                        &format!("{}.{}", tbl.name, assign.column.name),
-                        "field list",
-                        Some(assign.column.span),
-                    )
-                })?;
-            (slot, col_idx)
-        } else {
-            let mut found: Option<(usize, usize)> = None;
-            for (slot, bt) in scope.tables.iter().enumerate() {
-                if let Some((c_idx, _)) = bt.schema.find_column(assign.column.name.as_ref()) {
-                    if found.is_some() {
-                        return Err(SqlError::ambiguous_column(
-                            assign.column.name.as_ref(),
-                            "field list",
-                            Some(assign.column.span),
-                        ));
-                    }
-                    found = Some((slot, c_idx));
-                }
-            }
-            found.ok_or_else(|| {
-                SqlError::unknown_column(
-                    assign.column.name.as_ref(),
-                    "field list",
-                    Some(assign.column.span),
-                )
-            })?
-        };
+        let (slot_idx, col_idx, _) =
+            scope.resolve_column(None, assign.table.as_ref(), &assign.column, "field list")?;
         if !matches!(scope.tables[slot_idx].source, BoundTableSource::UserTable) {
             return Err(SqlError::target_table_not_updatable(
                 &scope.tables[slot_idx].alias,
@@ -17808,6 +17778,57 @@ fn resolve_multi_update_targets(
     Ok(targets)
 }
 
+struct MultiDeleteCandidate<'a> {
+    db: Option<&'a str>,
+    table_name: &'a str,
+    exposed_alias: &'a str,
+    has_explicit_alias: bool,
+    is_user_table: bool,
+}
+
+/// Shared multi-table `DELETE` target matcher used identically by BOTH `check_stmt_privileges`
+/// and `resolve_multi_delete_targets` so authorization and execution can never disagree on which
+/// `(db, table)` slot a target resolves to.
+fn match_multi_delete_target_slot(
+    candidates: &[MultiDeleteCandidate<'_>],
+    tgt: &MultiDeleteTarget<'_>,
+    active_db: Option<&str>,
+) -> Option<usize> {
+    if let Some(ref tgt_schema) = tgt.schema {
+        // Per MySQL 8.4: a schema-qualified target (`DELETE db.t FROM ...`) ONLY matches an
+        // unaliased table reference in FROM/JOIN whose canonical database and real table name
+        // match `tgt.schema` and `tgt.name` (`DELETE db.a FROM t AS a` and
+        // `DELETE db.t FROM t AS a` both fail with 1109!).
+        candidates.iter().position(|c| {
+            !c.has_explicit_alias
+                && c.db
+                    .is_some_and(|d| d.eq_ignore_ascii_case(tgt_schema.name.as_ref()))
+                && c.table_name.eq_ignore_ascii_case(tgt.name.name.as_ref())
+        })
+    } else {
+        let matching: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                c.exposed_alias
+                    .eq_ignore_ascii_case(tgt.name.name.as_ref())
+                    .then_some(idx)
+            })
+            .collect();
+        match matching.as_slice() {
+            [single] => Some(*single),
+            [] => None,
+            many => many.iter().copied().find(|&idx| {
+                active_db.is_some_and(|adb| {
+                    candidates[idx]
+                        .db
+                        .is_some_and(|d| d.eq_ignore_ascii_case(adb))
+                })
+            }),
+        }
+    }
+}
+
 fn resolve_multi_delete_targets(
     scope: &QueryScope,
     from: &TableRef<'_>,
@@ -17822,69 +17843,24 @@ fn resolve_multi_delete_targets(
             &joins[slot - 1].table
         }
     };
+    let candidates: Vec<MultiDeleteCandidate<'_>> = scope
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(idx, bt)| MultiDeleteCandidate {
+            db: bt.db_name.as_deref(),
+            table_name: bt.schema.name.as_str(),
+            exposed_alias: bt.alias.as_str(),
+            has_explicit_alias: table_ref_for_slot(idx).alias.is_some(),
+            is_user_table: matches!(bt.source, BoundTableSource::UserTable),
+        })
+        .collect();
     let mut slots = Vec::with_capacity(targets.len());
     for tgt in targets {
-        let slot = if let Some(ref tgt_schema) = tgt.schema {
-            // Per MySQL 8.4: a schema-qualified target (`DELETE db.t FROM ...`) ONLY matches an
-            // unaliased table reference in FROM/JOIN whose canonical database and real table name
-            // match `tgt.schema` and `tgt.name` (`DELETE db.a FROM t AS a` and
-            // `DELETE db.t FROM t AS a` both fail with 1109!).
-            scope
-                .tables
-                .iter()
-                .enumerate()
-                .position(|(idx, bt)| {
-                    table_ref_for_slot(idx).alias.is_none()
-                        && bt
-                            .db_name
-                            .as_deref()
-                            .is_some_and(|d| d.eq_ignore_ascii_case(tgt_schema.name.as_ref()))
-                        && bt.schema.name.eq_ignore_ascii_case(tgt.name.name.as_ref())
-                })
-                .ok_or_else(|| {
-                    SqlError::unknown_multi_delete_table(
-                        tgt.name.name.as_ref(),
-                        Some(tgt.name.span),
-                    )
-                })?
-        } else {
-            let matching: Vec<usize> = scope
-                .tables
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, bt)| {
-                    bt.alias
-                        .eq_ignore_ascii_case(tgt.name.name.as_ref())
-                        .then_some(idx)
-                })
-                .collect();
-            match matching.as_slice() {
-                [single] => *single,
-                [] => {
-                    return Err(SqlError::unknown_multi_delete_table(
-                        tgt.name.name.as_ref(),
-                        Some(tgt.name.span),
-                    ));
-                }
-                many => many
-                    .iter()
-                    .copied()
-                    .find(|&idx| {
-                        active_db.is_some_and(|adb| {
-                            scope.tables[idx]
-                                .db_name
-                                .as_deref()
-                                .is_some_and(|d| d.eq_ignore_ascii_case(adb))
-                        })
-                    })
-                    .ok_or_else(|| {
-                        SqlError::unknown_multi_delete_table(
-                            tgt.name.name.as_ref(),
-                            Some(tgt.name.span),
-                        )
-                    })?,
-            }
-        };
+        let slot =
+            match_multi_delete_target_slot(&candidates, tgt, active_db).ok_or_else(|| {
+                SqlError::unknown_multi_delete_table(tgt.name.name.as_ref(), Some(tgt.name.span))
+            })?;
         if !matches!(scope.tables[slot].source, BoundTableSource::UserTable) {
             return Err(SqlError::target_table_not_updatable(
                 &scope.tables[slot].alias,

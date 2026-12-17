@@ -2608,6 +2608,29 @@ fn run_b4_b6_cross_db_suite(s: &mut Session) {
             vec![Value::BigInt(3)],
         ]
     );
+
+    // Ambiguous multi-table UPDATE across same-named cross-DB tables MUST fail with 1052 (never
+    // silently writing to the first table!), both at prepare time and execution time!
+    for sql in [
+        "UPDATE db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id SET items.v = 999",
+        "UPDATE db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id SET v = 999",
+    ] {
+        assert_eq!(
+            s.prepare_statement(sql)
+                .expect_err("ambiguous multi-UPDATE prepare")
+                .errno,
+            1052
+        );
+        assert_err_code(s, sql, 1052);
+    }
+    assert_eq!(
+        query_scalar(s, "SELECT v FROM db_a.items WHERE id = 1"),
+        Value::Int(110)
+    );
+    assert_eq!(
+        query_scalar(s, "SELECT v FROM db_b.items WHERE id = 1"),
+        Value::Int(101)
+    );
 }
 
 #[test]
@@ -2713,5 +2736,113 @@ fn block_b6_b4_cross_db_integration_all_backends() {
         1066,
     );
     exec_ok(&mut t1, "ROLLBACK");
+    assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+
+    // Joined locking read with `LIMIT 1 OFFSET 1 FOR UPDATE` (and `SKIP LOCKED`) MUST retain
+    // locks on the skipped `OFFSET` row (id=1) as well as the returned row (id=3)!
+    for lock_suffix in ["FOR UPDATE", "FOR UPDATE SKIP LOCKED"] {
+        exec_ok(&mut t1, "BEGIN");
+        let sql = format!(
+            "SELECT db_a.items.id, db_b.items.v \
+             FROM db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id \
+             ORDER BY db_a.items.id LIMIT 1 OFFSET 1 {lock_suffix}"
+        );
+        assert_eq!(
+            query_rows(&mut t1, &sql),
+            vec![vec![Value::Int(3), Value::Int(300)]]
+        );
+        // OFFSET row (id=1) MUST remain locked in BOTH tables while t1's transaction is open!
+        assert_err_code(
+            &mut t2,
+            "SELECT id FROM db_a.items WHERE id = 1 FOR UPDATE NOWAIT",
+            3572,
+        );
+        assert_err_code(
+            &mut t2,
+            "SELECT id FROM db_b.items WHERE id = 1 FOR UPDATE NOWAIT",
+            3572,
+        );
+        // Returned row (id=3) MUST also remain locked in BOTH tables!
+        assert_err_code(
+            &mut t2,
+            "SELECT id FROM db_a.items WHERE id = 3 FOR UPDATE NOWAIT",
+            3572,
+        );
+        assert_err_code(
+            &mut t2,
+            "SELECT id FROM db_b.items WHERE id = 3 FOR UPDATE NOWAIT",
+            3572,
+        );
+        exec_ok(&mut t1, "ROLLBACK");
+        assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+    }
+
+    // SEC_0001: Multi-table DELETE privilege enforcement MUST check the EXACT same target table
+    // that execution deletes from! User has DELETE on db_a.items + SELECT-only on db_b.items;
+    // with active DB = db_b, `DELETE items FROM db_a.items JOIN db_b.items ...` resolves to
+    // db_b.items and MUST be denied 1142 (never bypassing privilege check via db_a.items!).
+    let acct = AccountStore::new_in_memory("root", "RootPass123!").expect("account store");
+    let mut root = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("db_a".into()),
+            current_user: Some("root".into()),
+            current_host: "127.0.0.1".into(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(acct.clone());
+    exec_ok(
+        &mut root,
+        "CREATE USER 'del_a_only'@'127.0.0.1' IDENTIFIED BY 'DelAPass123!'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT, DELETE ON db_a.items TO 'del_a_only'@'127.0.0.1'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT ON db_b.items TO 'del_a_only'@'127.0.0.1'",
+    );
+
+    let mut u_del_a = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("db_b".into()),
+            current_user: Some("del_a_only".into()),
+            current_host: "127.0.0.1".into(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(acct);
+
+    // Active DB = db_b -> unqualified `items` resolves to db_b.items -> DENIED 1142!
+    assert_err_code(
+        &mut u_del_a,
+        "DELETE items FROM db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id WHERE db_a.items.id = 1",
+        1142,
+    );
+    assert_err_code(
+        &mut u_del_a,
+        "DELETE db_b.items FROM db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id WHERE db_a.items.id = 1",
+        1142,
+    );
+    assert_eq!(
+        query_rows(&mut u_del_a, "SELECT id FROM db_b.items ORDER BY id"),
+        vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+    );
+    // Explicitly targeting authorized db_a.items SUCCEEDS and leaves db_b.items untouched!
+    exec_ok(
+        &mut u_del_a,
+        "DELETE db_a.items FROM db_a.items JOIN db_b.items ON db_a.items.id = db_b.items.id WHERE db_a.items.id = 1",
+    );
+    assert_eq!(
+        query_rows(&mut u_del_a, "SELECT id FROM db_a.items ORDER BY id"),
+        vec![vec![Value::Int(2)], vec![Value::Int(3)]]
+    );
+    assert_eq!(
+        query_rows(&mut u_del_a, "SELECT id FROM db_b.items ORDER BY id"),
+        vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+    );
     assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
 }
