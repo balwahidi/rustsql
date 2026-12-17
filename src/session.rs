@@ -6365,7 +6365,7 @@ fn exec_insert_concurrent(
 
     let local_auto_inc_floor = std::cell::Cell::new(auto_inc_floor);
     let max_explicit_auto_inc = std::cell::Cell::new(0u64);
-    let staged = stage_and_validate_insert_rows(
+    let mut staged = stage_and_validate_insert_rows(
         &schema,
         layout_mode,
         ctx,
@@ -6410,76 +6410,145 @@ fn exec_insert_concurrent(
     }
 
     if stmt.on_duplicate.is_empty() {
-        let insert_ids = compute_insert_ids(&schema, &staged);
-        let staged_pairs: Vec<StagedInsertRow> =
-            staged.into_iter().map(|s| (s.raw_pk, s.row)).collect();
-
+        let ai_col = schema.auto_increment_index();
         // Brief L2 locking check for PK & UNIQUE conflicts against latest committed/staged + write_buf.
-        {
-            let mut cat = sc.lock();
-            tx.observe_staged_epoch(&cat);
-            let empty_excl: HashSet<&[u8]> = HashSet::new();
-            for (maybe_pk, row) in &staged_pairs {
-                if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, maybe_pk.as_ref())
-                    && pk_exists_in_concurrent_tx(
-                        &mut cat,
-                        tx,
-                        table_id,
-                        &schema,
-                        pk_bytes,
-                        &empty_excl,
-                    )?
-                {
-                    return Err(SqlError::duplicate_primary_key(
-                        &schema.name,
-                        &row[pk_col].to_string(),
-                    ));
-                }
-                for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                    if !idx.unique {
-                        continue;
-                    }
-                    let (prefix, has_null) =
-                        encode_index_prefix(row, &schema.columns, &idx.columns)
-                            .map_err(SqlError::from)?;
-                    if !has_null
-                        && unique_key_exists_in_concurrent_tx(
+        // If a freshly auto-generated PK collides with a concurrent explicit insert that committed
+        // while we waited on locks, advance past the colliding ID and re-lock without failing 1062.
+        loop {
+            let mut retry_row_idx: Option<(usize, u64)> = None;
+            {
+                let mut cat = sc.lock();
+                tx.observe_staged_epoch(&cat);
+                let empty_excl: HashSet<&[u8]> = HashSet::new();
+                for (row_idx, entry) in staged.iter().enumerate() {
+                    if let (Some(pk_col), Some(pk_bytes)) = (schema.pk_index, entry.raw_pk.as_ref())
+                        && pk_exists_in_concurrent_tx(
                             &mut cat,
                             tx,
                             table_id,
                             &schema,
-                            idx_pos,
-                            &prefix,
+                            pk_bytes,
                             &empty_excl,
                         )?
                     {
-                        return Err(SqlError::duplicate_key(
+                        if let Some(old_id) = entry.auto_generated_id
+                            && ai_col.is_some()
+                        {
+                            retry_row_idx = Some((row_idx, old_id));
+                            break;
+                        }
+                        return Err(SqlError::duplicate_primary_key(
                             &schema.name,
-                            &idx.name,
-                            &format_index_tuple_display(row, &idx.columns),
+                            &entry.row[pk_col].to_string(),
                         ));
+                    }
+                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                        if !idx.unique {
+                            continue;
+                        }
+                        let (prefix, has_null) =
+                            encode_index_prefix(&entry.row, &schema.columns, &idx.columns)
+                                .map_err(SqlError::from)?;
+                        if !has_null
+                            && unique_key_exists_in_concurrent_tx(
+                                &mut cat,
+                                tx,
+                                table_id,
+                                &schema,
+                                idx_pos,
+                                &prefix,
+                                &empty_excl,
+                            )?
+                        {
+                            return Err(SqlError::duplicate_key(
+                                &schema.name,
+                                &idx.name,
+                                &format_index_tuple_display(&entry.row, &idx.columns),
+                            ));
+                        }
+                    }
+                }
+                if retry_row_idx.is_none() && !schema.foreign_keys.is_empty() {
+                    let staged_pairs: Vec<StagedInsertRow> = staged
+                        .iter()
+                        .map(|s| (s.raw_pk.clone(), s.row.clone()))
+                        .collect();
+                    check_insert_fks_concurrent(&mut cat, tx, &schema, &staged_pairs)?;
+                }
+                if retry_row_idx.is_none() {
+                    let max_explicit = max_explicit_auto_inc.get();
+                    if max_explicit > 0 {
+                        sc.observe_auto_inc(table_id, max_explicit);
+                    }
+                }
+            } // Release L2!
+
+            let Some((row_idx, old_id)) = retry_row_idx else {
+                break;
+            };
+            let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
+            let mut floor = old_id.max(max_explicit_auto_inc.get()).saturating_add(1);
+            let new_pk_bytes = loop {
+                let new_id = sc.reserve_auto_inc(table_id, floor, 1);
+                let new_val = auto_inc_id_to_value(new_id, &schema.columns[ai_idx], row_idx + 1)?;
+                staged[row_idx].row[ai_idx] = new_val;
+                staged[row_idx].auto_generated_id = Some(new_id);
+                let new_pk =
+                    encode_raw_pk(&schema, &staged[row_idx].row).map_err(SqlError::from)?;
+                let intra_dup = new_pk.as_ref().is_some_and(|pk| {
+                    staged
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| j != row_idx && other.raw_pk.as_ref() == Some(pk))
+                });
+                if !intra_dup {
+                    staged[row_idx].raw_pk = new_pk.clone();
+                    break new_pk;
+                }
+                floor = new_id.saturating_add(1);
+            };
+            if let Some(pk) = new_pk_bytes {
+                acquire_tx_lock(
+                    tx,
+                    sc,
+                    LockKey::PrimaryRow { table_id, key: pk },
+                    lock_timeout,
+                )?;
+            }
+            for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                if idx.unique && idx.columns.contains(&ai_idx) {
+                    let (prefix, has_null) =
+                        encode_index_prefix(&staged[row_idx].row, &schema.columns, &idx.columns)
+                            .map_err(SqlError::from)?;
+                    if !has_null {
+                        acquire_tx_lock(
+                            tx,
+                            sc,
+                            LockKey::UniqueKey {
+                                table_id,
+                                index_id: idx_pos as u32,
+                                key: prefix,
+                            },
+                            lock_timeout,
+                        )?;
                     }
                 }
             }
-            if !schema.foreign_keys.is_empty() {
-                check_insert_fks_concurrent(&mut cat, tx, &schema, &staged_pairs)?;
-            }
-        } // Release L2!
+        }
 
-        let inserted = staged_pairs.len() as u64;
-        for (maybe_pk, row) in staged_pairs {
-            match maybe_pk {
+        let insert_ids = compute_insert_ids(&schema, &staged);
+        let inserted = staged.len() as u64;
+        for entry in staged {
+            match entry.raw_pk {
                 Some(raw_pk) => {
-                    tx.write_buf.record_upsert(table_id, raw_pk, row, false)?;
+                    tx.write_buf
+                        .record_upsert(table_id, raw_pk, entry.row, false)?;
                 }
                 None => {
-                    tx.write_buf.record_synthetic_heap_insert(table_id, row)?;
+                    tx.write_buf
+                        .record_synthetic_heap_insert(table_id, entry.row)?;
                 }
             }
-        }
-        let max_explicit = max_explicit_auto_inc.get();
-        if max_explicit > 0 {
-            sc.observe_auto_inc(table_id, max_explicit);
         }
 
         return Ok((
@@ -6505,15 +6574,16 @@ fn exec_insert_concurrent(
     for (row_offset, entry) in staged.into_iter().enumerate() {
         let row_num = row_offset + 1;
         let StagedInsertEntry {
-            raw_pk: maybe_pk,
-            row: proposed_row,
-            auto_generated_id,
+            raw_pk: mut maybe_pk,
+            row: mut proposed_row,
+            mut auto_generated_id,
         } = entry;
 
         let mut locked_conflict_ck: Option<Vec<u8>> = None;
         loop {
             enum ProbeResult {
                 NoConflict,
+                RetryAutoInc(u64),
                 NeedLockPrimary(Vec<u8>),
                 Conflict {
                     existing_ck: Vec<u8>,
@@ -6541,62 +6611,69 @@ fn exec_insert_concurrent(
                     found_ck = Some(pk_bytes.clone());
                     via_pk = true;
                 }
-                if found_ck.is_none() {
-                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                        if !idx.unique {
-                            continue;
-                        }
-                        let (prefix, has_null) =
-                            encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
-                                .map_err(SqlError::from)?;
-                        if !has_null
-                            && let Some(owner_ck) = find_unique_owner_in_concurrent_tx(
-                                &mut cat,
-                                tx,
-                                table_id,
-                                &schema,
-                                idx_pos,
-                                &prefix,
-                                &empty_excl,
-                            )?
-                        {
-                            found_ck = Some(owner_ck);
-                            break;
+                if via_pk
+                    && let Some(old_id) = auto_generated_id
+                    && ai_col.is_some()
+                {
+                    ProbeResult::RetryAutoInc(old_id)
+                } else {
+                    if found_ck.is_none() {
+                        for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                            if !idx.unique {
+                                continue;
+                            }
+                            let (prefix, has_null) =
+                                encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                                    .map_err(SqlError::from)?;
+                            if !has_null
+                                && let Some(owner_ck) = find_unique_owner_in_concurrent_tx(
+                                    &mut cat,
+                                    tx,
+                                    table_id,
+                                    &schema,
+                                    idx_pos,
+                                    &prefix,
+                                    &empty_excl,
+                                )?
+                            {
+                                found_ck = Some(owner_ck);
+                                break;
+                            }
                         }
                     }
-                }
 
-                match found_ck {
-                    None => {
-                        if !schema.foreign_keys.is_empty() {
-                            let single = [(maybe_pk.clone(), proposed_row.clone())];
-                            check_insert_fks_concurrent(&mut cat, tx, &schema, &single)?;
+                    match found_ck {
+                        None => {
+                            if !schema.foreign_keys.is_empty() {
+                                let single = [(maybe_pk.clone(), proposed_row.clone())];
+                                check_insert_fks_concurrent(&mut cat, tx, &schema, &single)?;
+                            }
+                            ProbeResult::NoConflict
                         }
-                        ProbeResult::NoConflict
-                    }
-                    Some(existing_ck) => {
-                        let already_locked = via_pk
-                            || is_synthetic_heap_key(&existing_ck)
-                            || tx.write_buf.get_mutation(table_id, &existing_ck).is_some()
-                            || locked_conflict_ck.as_deref() == Some(existing_ck.as_slice());
-                        if !already_locked {
-                            ProbeResult::NeedLockPrimary(existing_ck)
-                        } else {
-                            let Some(existing_row) = get_latest_row_overlaid(
-                                &mut cat,
-                                tx,
-                                table_id,
-                                &schema,
-                                &existing_ck,
-                            )?
-                            else {
-                                return Err(SqlError::storage(
-                                    "conflicting row disappeared while holding lock",
-                                ));
-                            };
-                            ProbeResult::Conflict {
-                                existing_ck,
-                                existing_row,
+                        Some(existing_ck) => {
+                            let already_locked = via_pk
+                                || is_synthetic_heap_key(&existing_ck)
+                                || tx.write_buf.get_mutation(table_id, &existing_ck).is_some()
+                                || locked_conflict_ck.as_deref() == Some(existing_ck.as_slice());
+                            if !already_locked {
+                                ProbeResult::NeedLockPrimary(existing_ck)
+                            } else {
+                                let Some(existing_row) = get_latest_row_overlaid(
+                                    &mut cat,
+                                    tx,
+                                    table_id,
+                                    &schema,
+                                    &existing_ck,
+                                )?
+                                else {
+                                    return Err(SqlError::storage(
+                                        "conflicting row disappeared while holding lock",
+                                    ));
+                                };
+                                ProbeResult::Conflict {
+                                    existing_ck,
+                                    existing_row,
+                                }
                             }
                         }
                     }
@@ -6604,6 +6681,45 @@ fn exec_insert_concurrent(
             }; // Release L2!
 
             match probe {
+                ProbeResult::RetryAutoInc(old_id) => {
+                    let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
+                    let new_id = sc.reserve_auto_inc(table_id, old_id.saturating_add(1), 1);
+                    proposed_row[ai_idx] =
+                        auto_inc_id_to_value(new_id, &schema.columns[ai_idx], row_num)?;
+                    auto_generated_id = Some(new_id);
+                    maybe_pk = encode_raw_pk(&schema, &proposed_row).map_err(SqlError::from)?;
+                    if let Some(ref pk) = maybe_pk {
+                        acquire_tx_lock(
+                            tx,
+                            sc,
+                            LockKey::PrimaryRow {
+                                table_id,
+                                key: pk.clone(),
+                            },
+                            lock_timeout,
+                        )?;
+                    }
+                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                        if idx.unique && idx.columns.contains(&ai_idx) {
+                            let (prefix, has_null) =
+                                encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                                    .map_err(SqlError::from)?;
+                            if !has_null {
+                                acquire_tx_lock(
+                                    tx,
+                                    sc,
+                                    LockKey::UniqueKey {
+                                        table_id,
+                                        index_id: idx_pos as u32,
+                                        key: prefix,
+                                    },
+                                    lock_timeout,
+                                )?;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 ProbeResult::NoConflict => {
                     let explicit_ai = ai_col.and_then(|c| {
                         proposed_row

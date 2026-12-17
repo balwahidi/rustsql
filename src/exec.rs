@@ -6132,11 +6132,10 @@ fn is_join_probe_compatible(outer_type: ColumnType, inner_type: ColumnType) -> b
         ) | (
             ColumnType::Varchar(_) | ColumnType::Text,
             ColumnType::Varchar(_) | ColumnType::Text,
-        ) | (ColumnType::Date, ColumnType::Date)
-            | (
-                ColumnType::DateTime | ColumnType::Timestamp,
-                ColumnType::DateTime | ColumnType::Timestamp,
-            )
+        ) | (
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
+            ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
+        )
     )
 }
 

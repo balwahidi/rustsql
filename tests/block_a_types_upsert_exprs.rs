@@ -2294,6 +2294,32 @@ fn block_a_pr4_review_regressions() {
         ]
     );
 
+    // 1b. Mixed temporal join (DATE joined to indexed DATETIME) keeps index probe & exact match.
+    exec_ok(
+        &mut s,
+        "CREATE TABLE day_l (id INT PRIMARY KEY, d DATE NOT NULL)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE ts_r (id INT PRIMARY KEY, dt DATETIME NOT NULL, INDEX idx_dt (dt))",
+    );
+    exec_ok(&mut s, "INSERT INTO day_l VALUES (1, '2026-12-17')");
+    exec_ok(
+        &mut s,
+        "INSERT INTO ts_r VALUES (10, '2026-12-17 00:00:00'), (11, '2026-12-17 01:00:00')",
+    );
+    let temp_sql = "SELECT l.id, r.id FROM day_l l JOIN ts_r r ON r.dt = l.d";
+    let temp_plan = query_rows(&mut s, &format!("EXPLAIN {temp_sql}"));
+    assert_eq!(
+        temp_plan[1][5],
+        Value::Text("idx_dt".to_owned()),
+        "DATE -> indexed DATETIME join must keep index probe: {temp_plan:?}"
+    );
+    assert_eq!(
+        query_rows(&mut s, temp_sql),
+        vec![vec![Value::Int(1), Value::Int(10)]]
+    );
+
     // 2. Prepared ABS / ROUND on numeric strings infer DOUBLE so binary encoding keeps fractions.
     let (_, cols) = s
         .prepare_statement("SELECT ABS('-1.25'), ROUND('1.25', 1)")
