@@ -152,6 +152,21 @@ struct StatementSavepoint {
     prev_pages: HashMap<u32, Option<Box<[u8; PAGE_SIZE]>>>,
 }
 
+/// Reusable snapshot of a `TxOverlay`'s uncommitted state captured by a SQL `SAVEPOINT`.
+///
+/// Kept independent from `active_savepoint` (single-statement rollback) so multi-level named
+/// savepoints and repeated `ROLLBACK TO SAVEPOINT` work cleanly.
+#[derive(Debug, Clone)]
+pub struct OverlaySavepoint {
+    dirty_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    staged_superblock: Superblock,
+    superblock_dirty: bool,
+    staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    staged_pending_drops: Vec<u32>,
+    catalog_dirty: bool,
+    has_writes: bool,
+}
+
 /// Private per-transaction dirty page buffer and staged catalog metadata.
 ///
 /// Uncommitted pages live EXCLUSIVELY here and NEVER enter `Pager::cache` or touch `rustsql.db`.
@@ -247,6 +262,32 @@ impl TxOverlay {
             let prev = self.dirty_pages.get(&page_id).cloned();
             sp.prev_pages.insert(page_id, prev);
         }
+    }
+
+    /// Captures a reusable snapshot of the transaction overlay for SQL `SAVEPOINT`.
+    pub fn capture_savepoint(&self) -> OverlaySavepoint {
+        OverlaySavepoint {
+            dirty_pages: self.dirty_pages.clone(),
+            staged_superblock: self.staged_superblock,
+            superblock_dirty: self.superblock_dirty,
+            staged_entries: Arc::clone(&self.staged_entries),
+            staged_pending_drops: self.staged_pending_drops.clone(),
+            catalog_dirty: self.catalog_dirty,
+            has_writes: self.has_writes,
+        }
+    }
+
+    /// Restores the transaction overlay back to a previously captured SQL `SAVEPOINT`.
+    /// Does not consume `sp`, so subsequent `ROLLBACK TO SAVEPOINT` calls can restore it again.
+    pub fn restore_savepoint(&mut self, sp: &OverlaySavepoint) {
+        self.dirty_pages = sp.dirty_pages.clone();
+        self.staged_superblock = sp.staged_superblock;
+        self.superblock_dirty = sp.superblock_dirty;
+        self.staged_entries = Arc::clone(&sp.staged_entries);
+        self.staged_pending_drops = sp.staged_pending_drops.clone();
+        self.catalog_dirty = sp.catalog_dirty;
+        self.has_writes = sp.has_writes;
+        self.active_savepoint = None;
     }
 }
 

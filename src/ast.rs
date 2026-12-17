@@ -48,6 +48,9 @@ pub enum Statement<'a> {
     Begin,
     Commit,
     Rollback,
+    Savepoint(Ident<'a>),
+    RollbackToSavepoint(Ident<'a>),
+    ReleaseSavepoint(Ident<'a>),
     // Stage 7: accounts, grants, metadata, and query cancellation.
     CreateUser {
         if_not_exists: bool,
@@ -217,6 +220,15 @@ impl<'a> TableRef<'a> {
     }
 }
 
+/// One Common Table Expression (`name [(col1, col2, ...)] AS (query)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CteDef<'a> {
+    pub name: Ident<'a>,
+    pub columns: Vec<Ident<'a>>,
+    pub query: Box<QueryBody<'a>>,
+    pub span: Span,
+}
+
 /// One right-hand branch of a `UNION` / `UNION ALL` query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnionBranch<'a> {
@@ -228,6 +240,7 @@ pub struct UnionBranch<'a> {
 /// Compound `SELECT ... UNION [ALL|DISTINCT] SELECT ... [ORDER BY ...] [LIMIT ...]` query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetOpQuery<'a> {
+    pub ctes: Vec<CteDef<'a>>,
     pub first: SelectStmt<'a>,
     pub branches: Vec<UnionBranch<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
@@ -286,6 +299,7 @@ pub struct LimitClause {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectStmt<'a> {
+    pub ctes: Vec<CteDef<'a>>,
     pub distinct: bool,
     pub projection: Vec<SelectProjectionItem<'a>>,
     pub from: Option<TableRef<'a>>,
@@ -383,11 +397,18 @@ pub struct DropIndexStmt<'a> {
     pub table: Ident<'a>,
 }
 
+/// Source of rows for an `INSERT INTO` statement: `VALUES (...)` or a query (`SELECT`/`UNION`/`WITH`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertSource<'a> {
+    Values(Vec<Vec<Expr<'a>>>),
+    Query(Box<QueryBody<'a>>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsertStmt<'a> {
     pub table: Ident<'a>,
     pub columns: Vec<Ident<'a>>,
-    pub rows: Vec<Vec<Expr<'a>>>,
+    pub source: InsertSource<'a>,
     pub row_alias: Option<Ident<'a>>,
     pub on_duplicate: Vec<Assignment<'a>>,
 }
@@ -436,6 +457,20 @@ pub enum AggFunc {
     Min,
     Max,
     Avg,
+}
+
+/// Temporal interval unit for `DATE_ADD`, `DATE_SUB`, and `expr +/- INTERVAL n unit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntervalUnit {
+    Microsecond,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,6 +536,18 @@ pub enum ExprKind<'a> {
     Aggregate {
         func: AggFunc,
         arg: Option<Box<Expr<'a>>>,
+    },
+    GroupConcat {
+        distinct: bool,
+        exprs: Vec<Expr<'a>>,
+        order_by: Vec<OrderByItem<'a>>,
+        separator: Option<Cow<'a, str>>,
+    },
+    DateAddSub {
+        base: Box<Expr<'a>>,
+        amount: Box<Expr<'a>>,
+        unit: IntervalUnit,
+        add: bool,
     },
     Cast {
         expr: Box<Expr<'a>>,

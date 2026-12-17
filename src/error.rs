@@ -243,6 +243,26 @@ impl SqlError {
         )
     }
 
+    pub fn cte_column_count_mismatch(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1353,
+            "HY000",
+            "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+            span,
+        )
+    }
+
+    pub fn savepoint_does_not_exist(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1305,
+            "42000",
+            format!("SAVEPOINT {name} does not exist"),
+            span,
+        )
+    }
+
     pub fn derived_table_must_have_alias(span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Syntax,
