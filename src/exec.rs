@@ -3136,7 +3136,9 @@ fn infer_expr_type(
                 ScalarFunc::Abs => {
                     let (ct, nn) = infer_expr_type(&args[0], scope, ctx, params)?;
                     let out = match ct {
-                        ColumnType::Double => ColumnType::Double,
+                        ColumnType::Double | ColumnType::Varchar(_) | ColumnType::Text => {
+                            ColumnType::Double
+                        }
                         ColumnType::Decimal { precision, scale } => {
                             ColumnType::Decimal { precision, scale }
                         }
@@ -3151,7 +3153,9 @@ fn infer_expr_type(
                         nn = nn && dnn;
                     }
                     let out = match ct {
-                        ColumnType::Double => ColumnType::Double,
+                        ColumnType::Double | ColumnType::Varchar(_) | ColumnType::Text => {
+                            ColumnType::Double
+                        }
                         ColumnType::Decimal { precision, scale } => {
                             let out_scale = match args.get(1) {
                                 None
@@ -6101,6 +6105,41 @@ fn plan_base_table(
     })
 }
 
+/// Returns `true` iff every value of `outer_type` that can compare SQL-equal to a value of
+/// `inner_type` is guaranteed to map to `BoundConst::Exact` in `classify_bound_const` (never
+/// `BoundConst::NonIndexable`). Incompatible mixed-type joins (e.g. `DOUBLE` = `DECIMAL`,
+/// `DOUBLE` = `INT`, `VARCHAR` = `INT`, `DATETIME` = `DATE`) fall back to `NestedLoopScan` so
+/// index probes never miss valid SQL matches.
+fn is_join_probe_compatible(outer_type: ColumnType, inner_type: ColumnType) -> bool {
+    matches!(
+        (outer_type, inner_type),
+        (
+            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
+            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
+        ) | (
+            ColumnType::Decimal { .. },
+            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt,
+        ) | (
+            ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt | ColumnType::Decimal { .. },
+            ColumnType::Decimal { .. },
+        ) | (
+            ColumnType::TinyInt
+                | ColumnType::Int
+                | ColumnType::BigInt
+                | ColumnType::Decimal { .. }
+                | ColumnType::Double,
+            ColumnType::Double,
+        ) | (
+            ColumnType::Varchar(_) | ColumnType::Text,
+            ColumnType::Varchar(_) | ColumnType::Text,
+        ) | (ColumnType::Date, ColumnType::Date)
+            | (
+                ColumnType::DateTime | ColumnType::Timestamp,
+                ColumnType::DateTime | ColumnType::Timestamp,
+            )
+    )
+}
+
 fn plan_join_step<'a>(
     join_idx: usize,
     target_table_idx: usize,
@@ -6180,6 +6219,13 @@ fn plan_join_step<'a>(
                     .or_insert((JoinKeySource::ConstVal(v), "const".to_owned()));
             }
         } else if refs.iter().all(|&t| t < target_table_idx) {
+            let inner_type = bt.schema.columns[local_idx].col_type;
+            let outer_compatible = infer_expr_type(other_expr, Some(scope), ctx, params)
+                .ok()
+                .is_some_and(|(outer_type, _)| is_join_probe_compatible(outer_type, inner_type));
+            if !outer_compatible {
+                continue;
+            }
             let label = match &other_expr.kind {
                 ExprKind::Column { table, column } => {
                     if let Ok((ot, ol, _)) =

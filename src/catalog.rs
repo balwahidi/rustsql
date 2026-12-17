@@ -1251,6 +1251,13 @@ impl Catalog {
         }
     }
 
+    pub fn get_table_id(&self, name: &str) -> Option<u32> {
+        match &self.inner {
+            CatalogInner::InMemory { tables, .. } => tables.get(name).map(|t| t.table_id),
+            CatalogInner::Persistent(store) => store.get_entry(name).map(|e| e.table_id),
+        }
+    }
+
     pub fn get_table_next_auto_inc(&self, name: &str) -> Option<u64> {
         match &self.inner {
             CatalogInner::InMemory { tables, .. } => tables.get(name).map(|t| t.next_auto_inc),
@@ -1528,6 +1535,16 @@ impl SharedCatalog {
         let start = (*entry).max(floor.max(1));
         *entry = start.saturating_add(count);
         start
+    }
+
+    /// Returns the currently tracked in-memory `AUTO_INCREMENT` high-water mark for `table_id`
+    /// (`>= 1`), including IDs reserved by rolled-back transactions.
+    pub fn current_auto_inc(&self, table_id: u32) -> u64 {
+        let map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&table_id).copied().unwrap_or(1)
     }
 
     /// Advances the tracked `AUTO_INCREMENT` high-water mark for `table_id` past `val`.

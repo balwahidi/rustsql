@@ -2261,3 +2261,153 @@ fn block_a_wire_protocol_last_insert_id_and_prepared_types() {
     client.quit();
     drop(server);
 }
+
+#[test]
+fn block_a_pr4_review_regressions() {
+    // 1. Mixed numeric joins (DOUBLE joined against indexed DECIMAL and INT) must never miss matches.
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE dbl_left (id INT PRIMARY KEY, v DOUBLE NOT NULL)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE dec_right (id INT PRIMARY KEY, price DECIMAL(10, 2) NOT NULL, INDEX idx_price (price))",
+    );
+    exec_ok(&mut s, "INSERT INTO dbl_left VALUES (1, 10.5), (2, 20.0)");
+    exec_ok(
+        &mut s,
+        "INSERT INTO dec_right VALUES (10, 10.50), (20, 20.00), (30, 99.99)",
+    );
+    let sql_join =
+        "SELECT l.id, r.id FROM dbl_left l JOIN dec_right r ON r.price = l.v ORDER BY l.id";
+    let indexed_rows = query_rows(&mut s, sql_join);
+    s.config_mut().force_full_scan = true;
+    let oracle_rows = query_rows(&mut s, sql_join);
+    s.config_mut().force_full_scan = false;
+    assert_eq!(indexed_rows, oracle_rows);
+    assert_eq!(
+        indexed_rows,
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20)],
+        ]
+    );
+
+    // 2. Prepared ABS / ROUND on numeric strings infer DOUBLE so binary encoding keeps fractions.
+    let (_, cols) = s
+        .prepare_statement("SELECT ABS('-1.25'), ROUND('1.25', 1)")
+        .expect("prepare abs/round");
+    assert_eq!(cols[0].col_type, rustsql::types::ColumnType::Double);
+    assert_eq!(cols[1].col_type, rustsql::types::ColumnType::Double);
+    let rows = query_rows(&mut s, "SELECT ABS('-1.25'), ROUND('1.25', 1)");
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Decimal(DecimalVal::new(125, 2)),
+            Value::Decimal(DecimalVal::new(13, 1)),
+        ]]
+    );
+    let bin = rustsql::binary_proto::encode_binary_row(&cols, &rows[0]);
+    // Binary row: 0x00 header + 1-byte NULL bitmap + two IEEE-754 LE f64 values.
+    assert_eq!(bin.len(), 2 + 8 + 8);
+    assert_eq!(f64::from_le_bytes(bin[2..10].try_into().unwrap()), 1.25);
+    assert_eq!(f64::from_le_bytes(bin[10..18].try_into().unwrap()), 1.3);
+
+    // 3. Logical export/import preserves zero-valued AUTO_INCREMENT IDs without rewriting them.
+    let dump_dir = TempDirGuard::new("zero_ai_dump");
+    let restore_dir = TempDirGuard::new("zero_ai_restore");
+    let dump_sql = {
+        let mut src = Session::open(dump_dir.path()).expect("open src");
+        exec_ok(
+            &mut src,
+            "CREATE TABLE zt (id INT PRIMARY KEY AUTO_INCREMENT, tag VARCHAR(16) NOT NULL)",
+        );
+        exec_ok(&mut src, "INSERT INTO zt (tag) VALUES ('a'), ('b')");
+        exec_ok(&mut src, "UPDATE zt SET id = 0 WHERE id = 1");
+        src.flush().expect("flush src");
+        src.with_catalog_mut(export_logical_sql)
+            .expect("export logical sql")
+    };
+    let mut dst = Session::open(restore_dir.path()).expect("open dst");
+    assert!(!dst.config().no_auto_value_on_zero);
+    import_logical_sql(&mut dst, &dump_sql).expect("import logical sql");
+    assert!(
+        !dst.config().no_auto_value_on_zero,
+        "import must restore caller's sql_mode"
+    );
+    assert_eq!(
+        query_rows(&mut dst, "SELECT id, tag FROM zt ORDER BY id"),
+        vec![
+            vec![Value::Int(0), Value::Text("a".to_owned())],
+            vec![Value::Int(2), Value::Text("b".to_owned())],
+        ]
+    );
+
+    // 4. SharedCatalog: (a) insert-only account cannot run ON DUPLICATE KEY UPDATE (1142),
+    //    (b) rejected insert at i32::MAX does NOT exhaust AUTO_INCREMENT,
+    //    (c) rolled-back auto-generated ID is reflected in SHOW CREATE TABLE AUTO_INCREMENT=N.
+    let sc_dir = TempDirGuard::new("shared_review_regs");
+    let shared = SharedCatalog::open(sc_dir.path()).expect("open shared");
+    let acct = rustsql::auth::AccountStore::new_in_memory("root", "rootpw").expect("accounts");
+    let root_cfg = SessionConfig {
+        database: Some("appdb".to_owned()),
+        current_user: Some("root".to_owned()),
+        ..Default::default()
+    };
+    let mut root =
+        Session::with_shared_catalog(root_cfg, shared.clone()).with_account_store(acct.clone());
+    exec_ok(
+        &mut root,
+        "CREATE TABLE items (id INT PRIMARY KEY AUTO_INCREMENT, sku VARCHAR(16) NOT NULL UNIQUE)",
+    );
+    exec_ok(&mut root, "INSERT INTO items (sku) VALUES ('s1')");
+    exec_ok(
+        &mut root,
+        "CREATE USER 'inserter'@'127.0.0.1' IDENTIFIED BY 'pw'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT INSERT ON appdb.items TO 'inserter'@'127.0.0.1'",
+    );
+
+    // (a) Insert-only user blocked from ON DUPLICATE KEY UPDATE with 1142.
+    let ins_cfg = SessionConfig {
+        database: Some("appdb".to_owned()),
+        current_user: Some("inserter".to_owned()),
+        ..Default::default()
+    };
+    let mut inserter = Session::with_shared_catalog(ins_cfg, shared).with_account_store(acct);
+    let priv_err = inserter
+        .execute_one(
+            "INSERT INTO items (id, sku) VALUES (1, 's1') ON DUPLICATE KEY UPDATE sku = 'pwned'",
+        )
+        .expect_err("insert-only user must not execute upsert");
+    assert_eq!(priv_err.errno, 1142);
+
+    // (b) Rejected insert with explicit i32::MAX must NOT poison AUTO_INCREMENT.
+    let dup_err = root
+        .execute_one("INSERT INTO items (id, sku) VALUES (2147483647, 's1')")
+        .expect_err("duplicate sku must fail");
+    assert_eq!(dup_err.errno, 1062);
+    exec_ok(&mut root, "INSERT INTO items (sku) VALUES ('s2')");
+    assert_eq!(
+        query_scalar(&mut root, "SELECT MAX(id) FROM items"),
+        Value::Int(2)
+    );
+
+    // (c) Rolled-back auto-generated ID advances SharedCatalog allocator -> SHOW CREATE TABLE matches.
+    exec_ok(&mut root, "BEGIN");
+    exec_ok(&mut root, "INSERT INTO items (sku) VALUES ('rolled_back')");
+    assert_eq!(root.last_insert_id(), 3);
+    exec_ok(&mut root, "ROLLBACK");
+    let show = query_rows(&mut root, "SHOW CREATE TABLE items");
+    let ddl = match &show[0][1] {
+        Value::Text(t) => t.as_str(),
+        other => panic!("expected text DDL, got {other:?}"),
+    };
+    assert!(
+        ddl.contains("AUTO_INCREMENT=4"),
+        "SHOW CREATE TABLE must reflect SharedCatalog high-water mark AUTO_INCREMENT=4, got:\n{ddl}"
+    );
+}

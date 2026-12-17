@@ -99,6 +99,10 @@ pub struct SessionConfig {
     /// When `false` (MySQL default), `\` starts an escape sequence in single-quoted strings.
     /// When `true` (`NO_BACKSLASH_ESCAPES`), `\` is a literal character.
     pub no_backslash_escapes: bool,
+    /// When `false` (MySQL default), inserting literal `0` into an `AUTO_INCREMENT` column
+    /// generates the next sequence value. When `true` (`NO_AUTO_VALUE_ON_ZERO`), literal `0` is
+    /// stored as `0` verbatim (used by logical SQL dump/restore).
+    pub no_auto_value_on_zero: bool,
     /// Maximum allowed SQL statement length in bytes (default: `4096`).
     pub max_sql_bytes: usize,
     /// Maximum allowed expression nesting depth (default: `24`).
@@ -127,11 +131,14 @@ pub struct SessionConfig {
 impl SessionConfig {
     /// Returns the effective `@@sql_mode` string for this session.
     pub fn effective_sql_mode(&self) -> String {
+        let mut out = String::from("STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION");
         if self.no_backslash_escapes {
-            "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES".to_owned()
-        } else {
-            "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION".to_owned()
+            out.push_str(",NO_BACKSLASH_ESCAPES");
         }
+        if self.no_auto_value_on_zero {
+            out.push_str(",NO_AUTO_VALUE_ON_ZERO");
+        }
+        out
     }
 
     // Stage 7: formatted `CURRENT_USER()` identity (`user@host`).
@@ -149,6 +156,7 @@ impl Default for SessionConfig {
             strict_mode: true,
             found_rows: false,
             no_backslash_escapes: false,
+            no_auto_value_on_zero: false,
             max_sql_bytes: 4096,
             max_nesting: 24,
             database: None,
@@ -494,6 +502,7 @@ impl Session {
         self.autocommit = true;
         self.config.isolation_level = IsolationLevel::RepeatableRead;
         self.config.no_backslash_escapes = false;
+        self.config.no_auto_value_on_zero = false;
         self.config.collation_connection = "utf8mb4_bin".to_owned();
         self.config.lock_wait_timeout_ms = DEFAULT_LOCK_WAIT_TIMEOUT_MS;
         self.last_warnings.clear();
@@ -876,14 +885,27 @@ impl Session {
                 }
                 Ok(())
             }
-            Statement::Insert(i) => store.check_privilege(
-                user,
-                host,
-                db,
-                Some(i.table.name.as_ref()),
-                Privilege::INSERT,
-                "INSERT",
-            ),
+            Statement::Insert(i) => {
+                store.check_privilege(
+                    user,
+                    host,
+                    db,
+                    Some(i.table.name.as_ref()),
+                    Privilege::INSERT,
+                    "INSERT",
+                )?;
+                if !i.on_duplicate.is_empty() {
+                    store.check_privilege(
+                        user,
+                        host,
+                        db,
+                        Some(i.table.name.as_ref()),
+                        Privilege::UPDATE,
+                        "UPDATE",
+                    )?;
+                }
+                Ok(())
+            }
             Statement::Update(u) => store.check_privilege(
                 user,
                 host,
@@ -1410,6 +1432,7 @@ impl Session {
                 }
                 let mut has_strict = false;
                 let mut has_no_backslash_escapes = false;
+                let mut has_no_auto_value_on_zero = false;
                 for part in raw.split(',') {
                     let mode = part.trim();
                     if mode.eq_ignore_ascii_case("STRICT_ALL_TABLES") {
@@ -1418,6 +1441,8 @@ impl Session {
                         // Accepted default mode.
                     } else if mode.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES") {
                         has_no_backslash_escapes = true;
+                    } else if mode.eq_ignore_ascii_case("NO_AUTO_VALUE_ON_ZERO") {
+                        has_no_auto_value_on_zero = true;
                     } else {
                         return Err(SqlError::invalid_setting(
                             "sql_mode",
@@ -1437,6 +1462,7 @@ impl Session {
                 }
                 self.config.strict_mode = true;
                 self.config.no_backslash_escapes = has_no_backslash_escapes;
+                self.config.no_auto_value_on_zero = has_no_auto_value_on_zero;
             }
             SetStmt::TimeZone { value, span } => {
                 let tz = value.as_ref();
@@ -1825,12 +1851,22 @@ impl Session {
                 .staged_entries
                 .get(name)
                 .map(|e| (e.schema.clone(), e.next_auto_inc)),
-            _ => self.with_catalog(|cat| {
-                cat.get_schema(name).ok().cloned().map(|s| {
+            _ => match &self.catalog {
+                CatalogBackend::Owned(cat) => cat.get_schema(name).ok().cloned().map(|s| {
                     let next_ai = cat.get_table_next_auto_inc(name).unwrap_or(1);
                     (s, next_ai)
-                })
-            }),
+                }),
+                CatalogBackend::Shared(sc) => {
+                    let cat = sc.lock();
+                    cat.get_schema(name).ok().cloned().map(|s| {
+                        let next_ai = cat.get_table_next_auto_inc(name).unwrap_or(1);
+                        let shared_ai = cat
+                            .get_table_id(name)
+                            .map_or(1, |tid| sc.current_auto_inc(tid));
+                        (s, next_ai.max(shared_ai))
+                    })
+                }
+            },
         };
         let (schema, next_auto_inc) =
             found.ok_or_else(|| SqlError::unknown_table(name, Some(ident.span)))?;
@@ -4853,7 +4889,9 @@ fn stage_and_validate_insert_rows(
                     auto_generated_id = Some(id);
                 } else {
                     let val = coerce_for_column(eval_val, col, row_num, strict_mode)?;
-                    if matches!(val, Value::Int(0) | Value::BigInt(0)) {
+                    if !ctx.config.no_auto_value_on_zero
+                        && matches!(val, Value::TinyInt(0) | Value::Int(0) | Value::BigInt(0))
+                    {
                         let id = alloc_auto_inc();
                         row[col_idx] = auto_inc_id_to_value(id, col, row_num)?;
                         auto_generated_id = Some(id);
@@ -6325,6 +6363,8 @@ fn exec_insert_concurrent(
         validate_upsert_assignments(&schema, stmt, ctx, params)?
     };
 
+    let local_auto_inc_floor = std::cell::Cell::new(auto_inc_floor);
+    let max_explicit_auto_inc = std::cell::Cell::new(0u64);
     let staged = stage_and_validate_insert_rows(
         &schema,
         layout_mode,
@@ -6332,8 +6372,11 @@ fn exec_insert_concurrent(
         strict_mode,
         stmt,
         params,
-        || sc.reserve_auto_inc(table_id, auto_inc_floor, 1),
-        |val| sc.observe_auto_inc(table_id, val),
+        || sc.reserve_auto_inc(table_id, local_auto_inc_floor.get(), 1),
+        |val| {
+            max_explicit_auto_inc.set(max_explicit_auto_inc.get().max(val));
+            local_auto_inc_floor.set(local_auto_inc_floor.get().max(val.saturating_add(1)));
+        },
     )?;
 
     // Collect all primary-row & unique-key locks required by this INSERT batch (with L2 NOT held!).
@@ -6434,6 +6477,10 @@ fn exec_insert_concurrent(
                 }
             }
         }
+        let max_explicit = max_explicit_auto_inc.get();
+        if max_explicit > 0 {
+            sc.observe_auto_inc(table_id, max_explicit);
+        }
 
         return Ok((
             QueryOutput::Exec {
@@ -6452,6 +6499,7 @@ fn exec_insert_concurrent(
     let mut affected_rows = 0u64;
     let mut first_auto_id: Option<u64> = None;
     let mut last_explicit_ai: u64 = 0;
+    let mut upsert_max_explicit_ai: u64 = 0;
     let ai_col = schema.auto_increment_index();
 
     for (row_offset, entry) in staged.into_iter().enumerate() {
@@ -6578,6 +6626,7 @@ fn exec_insert_concurrent(
                         first_auto_id.get_or_insert(id);
                     } else if let Some(v) = explicit_ai {
                         last_explicit_ai = v;
+                        upsert_max_explicit_ai = upsert_max_explicit_ai.max(v);
                     }
                     inserted += 1;
                     affected_rows += 1;
@@ -6739,7 +6788,7 @@ fn exec_insert_concurrent(
                         && let Some(val) = updated_row.get(ai_col).and_then(Value::as_i64)
                         && val > 0
                     {
-                        sc.observe_auto_inc(table_id, val as u64);
+                        upsert_max_explicit_ai = upsert_max_explicit_ai.max(val as u64);
                     }
 
                     if pk_changed {
@@ -6759,6 +6808,10 @@ fn exec_insert_concurrent(
                 }
             }
         }
+    }
+
+    if upsert_max_explicit_ai > 0 {
+        sc.observe_auto_inc(table_id, upsert_max_explicit_ai);
     }
 
     Ok((

@@ -2313,6 +2313,9 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
     let mut out = String::with_capacity(1024);
     out.push_str("-- RustSQL logical SQL export\n");
+    out.push_str(
+        "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO';\n",
+    );
 
     for table_name in &order {
         let mut schema = schemas[table_name].clone();
@@ -2736,6 +2739,8 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
 
     let statements = split_statements(sql, session.config().no_backslash_escapes);
     let prev_max_bytes = session.config().max_sql_bytes;
+    let prev_no_backslash_escapes = session.config().no_backslash_escapes;
+    let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
     if prev_max_bytes < IMPORT_MAX_SQL_BYTES {
         session.config_mut().max_sql_bytes = IMPORT_MAX_SQL_BYTES;
     }
@@ -2768,6 +2773,8 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     })();
 
     session.config_mut().max_sql_bytes = prev_max_bytes;
+    session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
+    session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
     exec_res?;
     Ok(report)
 }
