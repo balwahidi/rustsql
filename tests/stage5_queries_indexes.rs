@@ -1746,3 +1746,95 @@ fn q5_anti_join_and_streaming_chunk_limit_matches_full_scan_oracle() {
     assert_eq!(b_idx, b_scan);
     assert_ne!(b_idx[0][0], Value::Text(first_unmatched_id));
 }
+
+// ============================================================================
+// 9. Edge Cases: PK NULL-Filter Projection, Alias Expr Deps, Leaf-Boundary COUNT
+// ============================================================================
+
+#[test]
+fn review_edge_cases_pk_null_filter_alias_projection_and_leaf_boundary_count() {
+    let dir = TempDir::new("review_edge_cases");
+    let mut s = Session::open(dir.path()).unwrap();
+
+    s.execute_one(
+        "CREATE TABLE items (\
+            id INT PRIMARY KEY, \
+            score INT NOT NULL, \
+            note VARCHAR(64), \
+            pad VARCHAR(128) NOT NULL\
+        );",
+    )
+    .unwrap();
+    s.execute_one("BEGIN;").unwrap();
+    // Insert 400 rows (~60 KiB) so the clustered B+ tree splits across multiple leaves!
+    let pad = "p".repeat(100);
+    for i in 1..=400i32 {
+        let score = (401 - i) * 3;
+        let note = if i % 2 == 0 {
+            Value::Null
+        } else {
+            Value::Text(format!("ready-{i}"))
+        };
+        s.execute_with_params(
+            "INSERT INTO items (id, score, note, pad) VALUES (?, ?, ?, ?);",
+            &[
+                Value::Int(i),
+                Value::Int(score),
+                note,
+                Value::Text(pad.clone()),
+            ],
+        )
+        .unwrap();
+    }
+    s.execute_one("COMMIT;").unwrap();
+
+    // 1. PrimaryConst + unselected NULL filter (`note` is omitted from SELECT list).
+    let edge_queries = [
+        "SELECT id FROM items WHERE id = 1 AND note IS NULL;",
+        "SELECT id FROM items WHERE id = 1 AND note IS NOT NULL;",
+        "SELECT id FROM items WHERE id = 2 AND note IS NULL;",
+        "SELECT id FROM items WHERE id = 2 AND note IS NOT NULL;",
+        // 2. Alias combined with unselected column in ORDER BY / GROUP BY / HAVING + shadowed alias.
+        "SELECT id AS n FROM items WHERE id <= 20 ORDER BY n + score;",
+        "SELECT id AS n FROM items WHERE id <= 20 ORDER BY score + n DESC;",
+        "SELECT -id AS id FROM items WHERE id <= 10 ORDER BY id;",
+        "SELECT id AS n FROM items WHERE id <= 20 GROUP BY n + score ORDER BY n + score;",
+    ];
+    for sql in &edge_queries {
+        s.config_mut().force_full_scan = false;
+        let idx_res = s.execute_one(sql).unwrap();
+        s.config_mut().force_full_scan = true;
+        let scan_res = s.execute_one(sql).unwrap();
+        s.config_mut().force_full_scan = false;
+        assert_eq!(idx_res, scan_res, "edge-case oracle mismatch on: {sql}");
+    }
+    assert!(
+        query_rows(
+            &mut s,
+            "SELECT id FROM items WHERE id = 1 AND note IS NULL;"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id FROM items WHERE id = 1 AND note IS NOT NULL;"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+
+    // 3. Leaf-boundary exclusive lower bound + upper bound COUNT(*) across all 400 rows!
+    // Every single `id > k AND id <= k + 2` hits leaf boundaries where `start_slot == count`.
+    for k in (1..=398).step_by(1) {
+        let sql = format!(
+            "SELECT COUNT(*) FROM items WHERE id > {k} AND id <= {};",
+            k + 2
+        );
+        let rows = query_rows(&mut s, &sql);
+        assert_eq!(
+            rows,
+            vec![vec![Value::BigInt(2)]],
+            "leaf-boundary COUNT(*) mismatch at k={k}"
+        );
+    }
+}

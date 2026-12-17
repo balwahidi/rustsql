@@ -1398,18 +1398,41 @@ fn sync_dir_if_unix(dir: &Path) -> Result<(), SqlError> {
 }
 
 fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), SqlError> {
-    fs::copy(src, dst).map_err(|e| {
+    let mut src_file = File::open(src).map_err(|e| {
+        SqlError::storage(format!("failed to open '{}' for copy: {e}", src.display()))
+    })?;
+    let src_perms = src_file.metadata().ok().map(|m| m.permissions());
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)
+        .map_err(|e| {
+            SqlError::storage(format!(
+                "failed to create '{}' for copy: {e}",
+                dst.display()
+            ))
+        })?;
+    std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
         SqlError::storage(format!(
             "failed to copy '{}' to '{}': {e}",
             src.display(),
             dst.display()
         ))
     })?;
-    let f = OpenOptions::new().write(true).open(dst).map_err(|e| {
-        SqlError::storage(format!("failed to open '{}' for sync: {e}", dst.display()))
-    })?;
-    f.sync_all()
+    dst_file
+        .sync_all()
         .map_err(|e| SqlError::storage(format!("failed to sync '{}': {e}", dst.display())))?;
+    // Preserve source permissions AFTER syncing so read-only files (e.g. mode 0400 rustsql.auth)
+    // can be backed up and restored cleanly without blocking `sync_all()`.
+    if let Some(perms) = src_perms {
+        dst_file.set_permissions(perms).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to preserve permissions on '{}': {e}",
+                dst.display()
+            ))
+        })?;
+    }
     Ok(())
 }
 

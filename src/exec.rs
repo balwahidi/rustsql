@@ -3969,49 +3969,116 @@ fn expand_select_projection<'a>(
     Ok(items)
 }
 
+fn record_global_col(g_idx: usize, scope: &QueryScope, needed: &mut [HashSet<usize>]) {
+    for (t_idx, bt) in scope.tables.iter().enumerate() {
+        if g_idx >= bt.col_offset && g_idx < bt.col_offset + bt.schema.columns.len() {
+            needed[t_idx].insert(g_idx - bt.col_offset);
+            break;
+        }
+    }
+}
+
+/// Alias-aware column dependency walker matching expression evaluation precedence so clauses like
+/// `SELECT id AS n FROM t ORDER BY n + score` record both `id` and `score` without dropping deps.
+fn record_expr_deps_with_aliases(
+    expr: &Expr<'_>,
+    scope: &QueryScope,
+    aliases: Option<&AliasMap<'_>>,
+    needed: &mut [HashSet<usize>],
+) {
+    match &expr.kind {
+        ExprKind::Column { table, column } => {
+            if table.is_none()
+                && let Some(am) = aliases
+                && let Some(item) = am.find(column.name.as_ref())
+            {
+                match item.kind {
+                    ExpandedSelectKind::ColumnGlobal(g_idx) => {
+                        record_global_col(g_idx, scope, needed);
+                    }
+                    ExpandedSelectKind::Expr(e) => {
+                        record_expr_deps_with_aliases(e, scope, None, needed);
+                    }
+                }
+                return;
+            }
+            if let Ok((t_idx, local_idx, _)) =
+                scope.resolve_column(table.as_ref(), column, "where clause")
+            {
+                needed[t_idx].insert(local_idx);
+            }
+        }
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::Placeholder(_)
+        | ExprKind::SysVar { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId => {}
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. } => {
+            record_expr_deps_with_aliases(e, scope, aliases, needed);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            record_expr_deps_with_aliases(left, scope, aliases, needed);
+            record_expr_deps_with_aliases(right, scope, aliases, needed);
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            record_expr_deps_with_aliases(expr, scope, aliases, needed);
+            record_expr_deps_with_aliases(low, scope, aliases, needed);
+            record_expr_deps_with_aliases(high, scope, aliases, needed);
+        }
+        ExprKind::InList { expr, list, .. } => {
+            record_expr_deps_with_aliases(expr, scope, aliases, needed);
+            for item in list {
+                record_expr_deps_with_aliases(item, scope, aliases, needed);
+            }
+        }
+        ExprKind::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                record_expr_deps_with_aliases(a, scope, None, needed);
+            }
+        }
+    }
+}
+
 fn collect_all_needed_cols(
     stmt: &SelectStmt<'_>,
     expanded: &[ExpandedSelectItem<'_>],
     scope: &QueryScope,
 ) -> Vec<HashSet<usize>> {
+    let aliases = AliasMap { items: expanded };
     let mut needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
-    fn record_expr(expr: &Expr<'_>, scope: &QueryScope, needed: &mut [HashSet<usize>]) {
-        let mut tset = HashSet::new();
-        let mut cols = Vec::new();
-        if collect_expr_table_refs(expr, scope, &mut tset, &mut cols).is_ok() {
-            for (t_idx, local_idx) in cols {
-                needed[t_idx].insert(local_idx);
-            }
-        }
-    }
 
     for item in expanded {
         match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
-                for (t_idx, bt) in scope.tables.iter().enumerate() {
-                    if g_idx >= bt.col_offset && g_idx < bt.col_offset + bt.schema.columns.len() {
-                        needed[t_idx].insert(g_idx - bt.col_offset);
-                        break;
-                    }
-                }
+                record_global_col(g_idx, scope, &mut needed);
             }
-            ExpandedSelectKind::Expr(e) => record_expr(e, scope, &mut needed),
+            ExpandedSelectKind::Expr(e) => {
+                record_expr_deps_with_aliases(e, scope, None, &mut needed);
+            }
         }
     }
     for j in &stmt.joins {
-        record_expr(&j.on, scope, &mut needed);
+        record_expr_deps_with_aliases(&j.on, scope, None, &mut needed);
     }
     if let Some(ref w) = stmt.where_clause {
-        record_expr(w, scope, &mut needed);
+        record_expr_deps_with_aliases(w, scope, None, &mut needed);
     }
     for g in &stmt.group_by {
-        record_expr(g, scope, &mut needed);
+        record_expr_deps_with_aliases(g, scope, Some(&aliases), &mut needed);
     }
     if let Some(ref h) = stmt.having {
-        record_expr(h, scope, &mut needed);
+        record_expr_deps_with_aliases(h, scope, Some(&aliases), &mut needed);
     }
     for ob in &stmt.order_by {
-        record_expr(&ob.expr, scope, &mut needed);
+        record_expr_deps_with_aliases(&ob.expr, scope, Some(&aliases), &mut needed);
     }
     needed
 }
@@ -4255,6 +4322,8 @@ pub fn execute_select(
             params,
         )?
     {
+        // Stage 7: ensure elapsed deadlines are honored even on fast covering counts.
+        ctx.check_cancelled()?;
         let mut rows = vec![vec![Value::BigInt(cnt as i64)]];
         if let Some(lim) = stmt.limit {
             rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
@@ -5833,8 +5902,16 @@ fn execute_streaming_single_join(
                         Vec::new()
                     };
 
+                    if !hits.is_empty() {
+                        ctx.check_cancelled()?;
+                    }
+
                     let mut matched_any = false;
                     for cand in hits {
+                        checks = checks.wrapping_add(1);
+                        if (checks & 0xFF) == 0 {
+                            ctx.check_cancelled()?;
+                        }
                         let mut joined = Vec::with_capacity(outer.len() + inner_width);
                         joined.extend_from_slice(&outer);
                         joined.extend(cand);
@@ -5891,6 +5968,7 @@ fn execute_streaming_single_join(
         }
     }
 
+    ctx.check_cancelled()?;
     Ok(out_rows)
 }
 
@@ -5973,23 +6051,6 @@ fn try_fast_covering_count(
     }
 }
 
-fn record_expr_cols_for_table(
-    expr: &Expr<'_>,
-    scope: &QueryScope,
-    target_table_idx: usize,
-    out: &mut HashSet<usize>,
-) {
-    let mut trefs = HashSet::new();
-    let mut cols = Vec::new();
-    if collect_expr_table_refs(expr, scope, &mut trefs, &mut cols).is_ok() {
-        for (t_idx, local_idx) in cols {
-            if t_idx == target_table_idx {
-                out.insert(local_idx);
-            }
-        }
-    }
-}
-
 fn collect_table_needed_without_where_filter(
     stmt: &SelectStmt<'_>,
     expanded: &[ExpandedSelectItem<'_>],
@@ -5998,39 +6059,37 @@ fn collect_table_needed_without_where_filter(
     post_join_terms: &[&Expr<'_>],
     target_table_idx: usize,
 ) -> HashSet<usize> {
-    let mut out = HashSet::new();
-    let bt = &scope.tables[target_table_idx];
+    let aliases = AliasMap { items: expanded };
+    let mut all_needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
     for item in expanded {
         match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
-                if g_idx >= bt.col_offset && g_idx < bt.col_offset + bt.schema.columns.len() {
-                    out.insert(g_idx - bt.col_offset);
-                }
+                record_global_col(g_idx, scope, &mut all_needed);
             }
             ExpandedSelectKind::Expr(e) => {
-                record_expr_cols_for_table(e, scope, target_table_idx, &mut out);
+                record_expr_deps_with_aliases(e, scope, None, &mut all_needed);
             }
         }
     }
     for j in &stmt.joins {
-        record_expr_cols_for_table(&j.on, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(&j.on, scope, None, &mut all_needed);
     }
     for term in remaining_base_terms {
-        record_expr_cols_for_table(term, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(term, scope, None, &mut all_needed);
     }
     for term in post_join_terms {
-        record_expr_cols_for_table(term, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(term, scope, None, &mut all_needed);
     }
     for g in &stmt.group_by {
-        record_expr_cols_for_table(g, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(g, scope, Some(&aliases), &mut all_needed);
     }
     if let Some(ref h) = stmt.having {
-        record_expr_cols_for_table(h, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(h, scope, Some(&aliases), &mut all_needed);
     }
     for ob in &stmt.order_by {
-        record_expr_cols_for_table(&ob.expr, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(&ob.expr, scope, Some(&aliases), &mut all_needed);
     }
-    out
+    std::mem::take(&mut all_needed[target_table_idx])
 }
 
 fn collect_inner_needed_without_this_on(
@@ -6040,38 +6099,36 @@ fn collect_inner_needed_without_this_on(
     skip_join_idx: usize,
     target_table_idx: usize,
 ) -> HashSet<usize> {
-    let mut out = HashSet::new();
-    let bt = &scope.tables[target_table_idx];
+    let aliases = AliasMap { items: expanded };
+    let mut all_needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
     for item in expanded {
         match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
-                if g_idx >= bt.col_offset && g_idx < bt.col_offset + bt.schema.columns.len() {
-                    out.insert(g_idx - bt.col_offset);
-                }
+                record_global_col(g_idx, scope, &mut all_needed);
             }
             ExpandedSelectKind::Expr(e) => {
-                record_expr_cols_for_table(e, scope, target_table_idx, &mut out);
+                record_expr_deps_with_aliases(e, scope, None, &mut all_needed);
             }
         }
     }
     for (j_idx, j) in stmt.joins.iter().enumerate() {
         if j_idx != skip_join_idx {
-            record_expr_cols_for_table(&j.on, scope, target_table_idx, &mut out);
+            record_expr_deps_with_aliases(&j.on, scope, None, &mut all_needed);
         }
     }
     if let Some(ref w) = stmt.where_clause {
-        record_expr_cols_for_table(w, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(w, scope, None, &mut all_needed);
     }
     for g in &stmt.group_by {
-        record_expr_cols_for_table(g, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(g, scope, Some(&aliases), &mut all_needed);
     }
     if let Some(ref h) = stmt.having {
-        record_expr_cols_for_table(h, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(h, scope, Some(&aliases), &mut all_needed);
     }
     for ob in &stmt.order_by {
-        record_expr_cols_for_table(&ob.expr, scope, target_table_idx, &mut out);
+        record_expr_deps_with_aliases(&ob.expr, scope, Some(&aliases), &mut all_needed);
     }
-    out
+    std::mem::take(&mut all_needed[target_table_idx])
 }
 
 fn distinct_column_projection(expanded: &[ExpandedSelectItem<'_>]) -> Option<Vec<usize>> {
@@ -6435,8 +6492,18 @@ fn execute_base_access(
                     limit,
                 )
             } else {
+                // Ensure any post-lookup NULL filter column is decoded before testing `row_matches_col_filter`.
+                let lookup_mask = match (needed_mask, filter) {
+                    (Some(m), Some(RowColFilter::IsNull(c) | RowColFilter::IsNotNull(c)))
+                        if c < 64 =>
+                    {
+                        Some(m | (1u64 << c))
+                    }
+                    (Some(_), Some(_)) => None,
+                    (m, _) => m,
+                };
                 Ok(store
-                    .pk_get_projected(&bt.table_name, raw_pk, needed_mask)?
+                    .pk_get_projected(&bt.table_name, raw_pk, lookup_mask)?
                     .into_iter()
                     .filter(|r| row_matches_col_filter(r, filter))
                     .collect())

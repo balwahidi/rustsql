@@ -133,6 +133,14 @@ impl FilePageStore {
     }
 }
 
+impl Drop for FilePageStore {
+    fn drop(&mut self) {
+        // Explicitly release the OS lock before closing the FD so a concurrent `fork()` in
+        // another thread on Unix cannot keep `flock()` held until child `exec()`.
+        let _ = self._lock_file.unlock();
+    }
+}
+
 impl PageStore for FilePageStore {
     fn page_count(&self) -> Result<u32, StorageError> {
         let len = self.db_file.metadata()?.len();

@@ -2092,21 +2092,25 @@ impl BTree {
             let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
             let next_leaf = header.aux2;
 
+            if start_slot >= count {
+                cur = next_leaf;
+                start_slot = 0;
+                continue;
+            }
+
             if let Some(ek) = end_key {
-                if start_slot < count {
-                    let (last_off, last_len) = read_slot(page, cur, count, free_end, count - 1)?;
-                    let last_cell = parse_leaf_cell(&page[last_off..last_off + last_len], cur)?;
-                    let all_fit = match last_cell.key.cmp(ek) {
-                        Ordering::Less => true,
-                        Ordering::Equal => end_inclusive,
-                        Ordering::Greater => false,
-                    };
-                    if all_fit {
-                        total += (count - start_slot) as u64;
-                        cur = next_leaf;
-                        start_slot = 0;
-                        continue;
-                    }
+                let (last_off, last_len) = read_slot(page, cur, count, free_end, count - 1)?;
+                let last_cell = parse_leaf_cell(&page[last_off..last_off + last_len], cur)?;
+                let all_fit = match last_cell.key.cmp(ek) {
+                    Ordering::Less => true,
+                    Ordering::Equal => end_inclusive,
+                    Ordering::Greater => false,
+                };
+                if all_fit {
+                    total += (count - start_slot) as u64;
+                    cur = next_leaf;
+                    start_slot = 0;
+                    continue;
                 }
                 let end_slot = match search_leaf(page, cur, ek)? {
                     Ok(idx) => {
@@ -2122,7 +2126,7 @@ impl BTree {
                     total += (end_slot - start_slot) as u64;
                 }
                 return Ok(total);
-            } else if start_slot < count {
+            } else {
                 total += (count - start_slot) as u64;
             }
 

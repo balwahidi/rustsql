@@ -1154,7 +1154,17 @@ pub fn recover(
                             WalFrameKind::Commit => {
                                 is_final_bytes && pending_ops.contains_key(&tx_id)
                             }
-                            WalFrameKind::Rollback | WalFrameKind::Checkpoint => false,
+                            WalFrameKind::Checkpoint => {
+                                // A Checkpoint frame is only appended at the end of a WAL cycle
+                                // after `rustsql.db` has already synced `checkpoint_lsn`. If a
+                                // crash tore it into preallocated trailing zeros (or `rustsql.db`
+                                // already synced through `prev_lsn`), truncating it is safe.
+                                is_final_bytes
+                                    && (pos + frame_len < wal_bytes.len()
+                                        || db_checkpoint_lsn
+                                            .is_some_and(|db_cp| db_cp > 0 && prev_lsn >= db_cp))
+                            }
+                            WalFrameKind::Rollback => false,
                         };
                         if is_uncommitted_tail {
                             break;
@@ -2036,7 +2046,26 @@ mod tests {
             assert_eq!(wal.len().unwrap(), committed_len, "cut={cut}");
         }
 
-        // 3. Interior bitflip inside committed tx1 in a preallocated zero-tailed file MUST still
+        // 3. Torn terminal Checkpoint frame written into a preallocated zero tail MUST also
+        //    recover cleanly at every cut 1..cp_frame.len() (including header-only / payload / CRC).
+        let mut cp_frame = Vec::new();
+        encode_checkpoint_frame(&mut cp_frame, 1, 4, 3);
+        for cut in 1..cp_frame.len() {
+            let mut ps = MemPageStore::new();
+            let mut wal = MemWalStore::new();
+            let mut img = base_prealloc.clone();
+            let start = WAL_HEADER_SIZE + tx1.len();
+            img[start..start + cut].copy_from_slice(&cp_frame[..cut]);
+            wal.raw_bytes_mut().extend_from_slice(&img);
+            let report = recover(&mut ps, &mut wal).unwrap_or_else(|e| {
+                panic!("torn checkpoint cut {cut} into prealloc zeros failed: {e:?}")
+            });
+            assert_eq!(report.replayed_txs, 1, "cp_cut={cut}");
+            assert_eq!(report.last_lsn, 3, "cp_cut={cut}");
+            assert_eq!(wal.len().unwrap(), committed_len, "cp_cut={cut}");
+        }
+
+        // 4. Interior bitflip inside committed tx1 in a preallocated zero-tailed file MUST still
         //    fail closed with CorruptChecksum!
         {
             let mut ps = MemPageStore::new();
