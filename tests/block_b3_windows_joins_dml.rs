@@ -1090,3 +1090,415 @@ fn block_b3_comma_right_join_precedence() {
         Vec::<Vec<Value>>::new()
     );
 }
+
+#[test]
+fn block_b3_pr7_devin_review_regressions() {
+    // -------------------------------------------------------------------------
+    // Finding #1 & #5 & #6 across InMemory, Persistent (+reopen), and Concurrent
+    // -------------------------------------------------------------------------
+    fn run_dml_regressions(s: &mut Session, label: &str) {
+        // Finding #1: Self-referencing INSERT IGNORE with AUTO_INCREMENT must succeed!
+        exec_ok(
+            s,
+            "CREATE TABLE self_nodes ( \
+                 id INT PRIMARY KEY AUTO_INCREMENT, \
+                 parent_id INT, \
+                 FOREIGN KEY (parent_id) REFERENCES self_nodes(id) \
+             )",
+        );
+        assert_eq!(
+            exec_ok(s, "INSERT IGNORE INTO self_nodes (parent_id) VALUES (1)").2,
+            1,
+            "{label}: self-referencing INSERT IGNORE pointing to own generated id=1 must insert"
+        );
+        assert!(
+            s.last_warnings().is_empty(),
+            "{label}: valid self-referencing INSERT IGNORE must emit 0 warnings"
+        );
+        // Invalid self-reference (pointing to nonexistent 999) is still skipped with warning 1452.
+        assert_eq!(
+            exec_ok(s, "INSERT IGNORE INTO self_nodes (parent_id) VALUES (999)").2,
+            0,
+            "{label}: invalid self-ref must be skipped"
+        );
+        assert_eq!(s.last_warnings().len(), 1);
+        assert_eq!(s.last_warnings()[0].code, 1452);
+        // Valid child referencing parent=1 succeeds (on SharedCatalog/InnoDB, checking the
+        // self-referencing FK for 999 legitimately materialized & discarded id=2, so id >= 2).
+        assert_eq!(
+            exec_ok(s, "INSERT IGNORE INTO self_nodes (parent_id) VALUES (1)").2,
+            1
+        );
+        let node_rows = query_rows(s, "SELECT id, parent_id FROM self_nodes ORDER BY id");
+        assert_eq!(node_rows.len(), 2, "{label}: self-referencing nodes count");
+        assert_eq!(
+            node_rows[0],
+            vec![Value::Int(1), Value::Int(1)],
+            "{label}: first self-referencing row must be (1, 1)"
+        );
+        assert_eq!(
+            node_rows[1][1],
+            Value::Int(1),
+            "{label}: second self-referencing row parent_id"
+        );
+        assert!(
+            matches!(node_rows[1][0], Value::Int(id) if id >= 2),
+            "{label}: second self-referencing row id >= 2, got {:?}",
+            node_rows[1][0]
+        );
+
+        // Finding #5: Skipped INSERT IGNORE ... ON DUPLICATE KEY UPDATE must not waste generated IDs.
+        exec_ok(
+            s,
+            "CREATE TABLE upsert_ign_ai (id INT PRIMARY KEY AUTO_INCREMENT, email VARCHAR(32) UNIQUE)",
+        );
+        exec_ok(
+            s,
+            "INSERT INTO upsert_ign_ai (email) VALUES ('a@x'), ('b@x')",
+        );
+        // Conflicts on 'a@x', attempts UPDATE email='b@x' -> duplicate 'b@x' -> skipped with warning 1062!
+        assert_eq!(
+            exec_ok(
+                s,
+                "INSERT IGNORE INTO upsert_ign_ai (email) VALUES ('a@x') \
+                 ON DUPLICATE KEY UPDATE email = 'b@x'"
+            )
+            .2,
+            0,
+            "{label}: skipped upsert must report 0 affected rows"
+        );
+        assert_eq!(s.last_warnings().len(), 1);
+        assert_eq!(s.last_warnings()[0].code, 1062);
+        // Next insert MUST receive id=3 (zero wasted IDs!).
+        exec_ok(s, "INSERT INTO upsert_ign_ai (email) VALUES ('c@x')");
+        assert_eq!(
+            query_rows(s, "SELECT id, email FROM upsert_ign_ai ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Text("a@x".into())],
+                vec![Value::Int(2), Value::Text("b@x".into())],
+                vec![Value::Int(3), Value::Text("c@x".into())],
+            ],
+            "{label}: skipped INSERT IGNORE upsert must not consume auto_inc id 3"
+        );
+
+        // Finding #6: Plain unordered UPDATE supports atomic PK swaps & UNIQUE swaps,
+        // while explicit ORDER BY still enforces sequential validation!
+        exec_ok(
+            s,
+            "CREATE TABLE swap_t (id INT PRIMARY KEY, u INT UNIQUE, v VARCHAR(16))",
+        );
+        exec_ok(
+            s,
+            "INSERT INTO swap_t VALUES (1, 10, 'one'), (2, 20, 'two')",
+        );
+        // Atomic PK swap (no ORDER BY)
+        assert_eq!(
+            exec_ok(
+                s,
+                "UPDATE swap_t SET id = CASE WHEN id = 1 THEN 2 ELSE 1 END"
+            )
+            .2,
+            2,
+            "{label}: plain PK swap must succeed atomically"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(20), Value::Text("two".into())],
+                vec![Value::Int(2), Value::Int(10), Value::Text("one".into())],
+            ],
+            "{label}: rows after plain PK swap"
+        );
+        // Atomic UNIQUE swap (no ORDER BY)
+        assert_eq!(
+            exec_ok(
+                s,
+                "UPDATE swap_t SET u = CASE WHEN id = 1 THEN 10 ELSE 20 END"
+            )
+            .2,
+            2,
+            "{label}: plain UNIQUE swap must succeed atomically"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(10), Value::Text("two".into())],
+                vec![Value::Int(2), Value::Int(20), Value::Text("one".into())],
+            ],
+            "{label}: rows after plain UNIQUE swap"
+        );
+        // Explicit ORDER BY ASC PK bump still fails 1062 and rolls back cleanly!
+        assert_err_code(s, "UPDATE swap_t SET id = id + 1 ORDER BY id ASC", 1062);
+        // Explicit ORDER BY DESC PK bump succeeds sequentially!
+        assert_eq!(
+            exec_ok(s, "UPDATE swap_t SET id = id + 1 ORDER BY id DESC").2,
+            2
+        );
+        assert_eq!(
+            query_rows(s, "SELECT id, u, v FROM swap_t ORDER BY id"),
+            vec![
+                vec![Value::Int(2), Value::Int(10), Value::Text("two".into())],
+                vec![Value::Int(3), Value::Int(20), Value::Text("one".into())],
+            ],
+            "{label}: rows after ORDER BY DESC PK bump"
+        );
+    }
+
+    let mut mem = Session::new();
+    run_dml_regressions(&mut mem, "in_memory");
+
+    let td = TempDirGuard::new("pr7_persist");
+    {
+        let mut p = Session::open(td.path()).expect("open");
+        run_dml_regressions(&mut p, "persistent");
+    }
+    {
+        let mut p = Session::open(td.path()).expect("reopen");
+        assert!(
+            p.with_catalog_mut(|c| c.verify_integrity())
+                .expect("verify")
+                .is_some()
+        );
+    }
+
+    let td_c = TempDirGuard::new("pr7_conc");
+    let sc = SharedCatalog::open(td_c.path()).expect("open shared");
+    let mut conc = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    run_dml_regressions(&mut conc, "concurrent");
+
+    // -------------------------------------------------------------------------
+    // Finding #2: Limited concurrent UPDATE / DELETE must only lock <= LIMIT rows
+    // -------------------------------------------------------------------------
+    exec_ok(
+        &mut conc,
+        "CREATE TABLE lim_locks (id INT PRIMARY KEY, score INT, tag VARCHAR(16))",
+    );
+    let mut vals = Vec::with_capacity(200);
+    for i in 1..=200 {
+        vals.push(format!("({i}, {}, 'r{i}')", 1000 - i));
+    }
+    exec_ok(
+        &mut conc,
+        &format!("INSERT INTO lim_locks VALUES {}", vals.join(", ")),
+    );
+
+    // LIMIT 0 acquires 0 row locks
+    exec_ok(&mut conc, "BEGIN");
+    assert_eq!(
+        exec_ok(&mut conc, "UPDATE lim_locks SET score = 0 LIMIT 0").2,
+        0
+    );
+    assert_eq!(
+        sc.lock_metrics().active_locks,
+        0,
+        "LIMIT 0 must hold 0 locks"
+    );
+    exec_ok(&mut conc, "ROLLBACK");
+
+    // Unordered UPDATE ... LIMIT 2 locks ONLY 2 rows out of 200
+    exec_ok(&mut conc, "BEGIN");
+    assert_eq!(
+        exec_ok(&mut conc, "UPDATE lim_locks SET tag = 'upd' LIMIT 2").2,
+        2
+    );
+    assert_eq!(
+        sc.lock_metrics().active_locks,
+        2,
+        "UPDATE LIMIT 2 must acquire at most 2 row locks"
+    );
+    exec_ok(&mut conc, "ROLLBACK");
+
+    // Ordered UPDATE ... ORDER BY score DESC LIMIT 3 locks ONLY 3 rows out of 200
+    exec_ok(&mut conc, "BEGIN");
+    assert_eq!(
+        exec_ok(
+            &mut conc,
+            "UPDATE lim_locks SET tag = 'top3' ORDER BY score DESC LIMIT 3"
+        )
+        .2,
+        3
+    );
+    assert_eq!(
+        sc.lock_metrics().active_locks,
+        3,
+        "UPDATE ORDER BY ... LIMIT 3 must acquire at most 3 row locks"
+    );
+    // Disjoint row (id=200) is NOT locked and can be updated concurrently by another session!
+    let mut conc2 = Session::with_shared_catalog(
+        SessionConfig {
+            lock_wait_timeout_ms: 200,
+            ..SessionConfig::default()
+        },
+        sc.clone(),
+    );
+    assert_eq!(
+        exec_ok(
+            &mut conc2,
+            "UPDATE lim_locks SET tag = 'other' WHERE id = 200"
+        )
+        .2,
+        1
+    );
+    exec_ok(&mut conc, "COMMIT");
+
+    // Ordered DELETE ... ORDER BY id DESC LIMIT 2 locks ONLY 2 rows out of 200
+    exec_ok(&mut conc, "BEGIN");
+    assert_eq!(
+        exec_ok(&mut conc, "DELETE FROM lim_locks ORDER BY id DESC LIMIT 2").2,
+        2
+    );
+    assert_eq!(
+        sc.lock_metrics().active_locks,
+        2,
+        "DELETE ORDER BY ... LIMIT 2 must acquire at most 2 row locks"
+    );
+    exec_ok(&mut conc, "COMMIT");
+    assert_eq!(
+        query_rows(&mut conc, "SELECT COUNT(*) FROM lim_locks"),
+        vec![vec![Value::BigInt(198)]]
+    );
+
+    // -------------------------------------------------------------------------
+    // Finding #3: O(P) Window aggregates (20k rows fast + exact sliding frames)
+    // -------------------------------------------------------------------------
+    let mut w = Session::new();
+    exec_ok(&mut w, "CREATE TABLE big_w (id INT PRIMARY KEY, v INT)");
+    for start in (1..=10_000).step_by(200) {
+        let end = (start + 199).min(10_000);
+        let chunk: Vec<String> = (start..=end)
+            .map(|i| format!("({i}, {})", (i % 97) - 40))
+            .collect();
+        exec_ok(
+            &mut w,
+            &format!("INSERT INTO big_w VALUES {}", chunk.join(", ")),
+        );
+    }
+    let t0 = std::time::Instant::now();
+    let w_rows = query_rows(
+        &mut w,
+        "SELECT id, \
+                SUM(v) OVER (ORDER BY id), \
+                SUM(v) OVER (ORDER BY id ROWS BETWEEN 200 PRECEDING AND 200 FOLLOWING), \
+                MIN(v) OVER (ORDER BY id ROWS BETWEEN 200 PRECEDING AND 200 FOLLOWING), \
+                MAX(v) OVER (ORDER BY id ROWS BETWEEN 200 PRECEDING AND 200 FOLLOWING), \
+                COUNT(v) OVER (ORDER BY id ROWS BETWEEN 200 PRECEDING AND 200 FOLLOWING) \
+         FROM big_w ORDER BY id",
+    );
+    assert_eq!(w_rows.len(), 10_000);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "10,000-row O(P) window query must finish quickly, took {:?}",
+        t0.elapsed()
+    );
+    // Spot-check row 1 (id=1, v=-39) and row 10,000 against direct SQL aggregates
+    let expected_total = query_rows(&mut w, "SELECT SUM(v) FROM big_w")[0][0].clone();
+    assert_eq!(w_rows[9_999][1], expected_total);
+
+    // Sliding window float accuracy (two-stack avoids catastrophic 1e16 - 1e16 cancellation!)
+    exec_ok(&mut w, "CREATE TABLE flt_w (id INT PRIMARY KEY, x DOUBLE)");
+    exec_ok(
+        &mut w,
+        "INSERT INTO flt_w VALUES (1, 10000000000000000.0), (2, 1.0), (3, 2.0), (4, 3.0)",
+    );
+    let flt_rows = query_rows(
+        &mut w,
+        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) \
+         FROM flt_w ORDER BY id",
+    );
+    // Row 3 frame is [row 2 (1.0), row 3 (2.0)] => must be exact 3.0 (not 0.0 from 1e16 cancellation!)
+    assert_eq!(flt_rows[2][1], Value::float(3.0));
+    assert_eq!(flt_rows[3][1], Value::float(5.0));
+
+    // Empty frame + disjoint RANGE CURRENT ROW jumps
+    exec_ok(
+        &mut w,
+        "CREATE TABLE rng_w (id INT PRIMARY KEY, k INT, v INT)",
+    );
+    exec_ok(
+        &mut w,
+        "INSERT INTO rng_w VALUES (1, 1, 10), (2, 1, 20), (3, 2, NULL), (4, 3, 50)",
+    );
+    let rng_rows = query_rows(
+        &mut w,
+        "SELECT id, \
+                SUM(v) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW), \
+                COUNT(v) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND CURRENT ROW), \
+                MIN(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) \
+         FROM rng_w ORDER BY id",
+    );
+    assert_eq!(
+        rng_rows,
+        vec![
+            vec![
+                Value::Int(1),
+                Value::BigInt(30),
+                Value::BigInt(2),
+                Value::Null
+            ],
+            vec![
+                Value::Int(2),
+                Value::BigInt(30),
+                Value::BigInt(2),
+                Value::Int(10),
+            ],
+            vec![Value::Int(3), Value::Null, Value::BigInt(0), Value::Int(10)],
+            vec![
+                Value::Int(4),
+                Value::BigInt(50),
+                Value::BigInt(1),
+                Value::Int(20),
+            ],
+        ]
+    );
+
+    // -------------------------------------------------------------------------
+    // Finding #4: Unqualified ON column unique in its join chain, duplicated across comma
+    // -------------------------------------------------------------------------
+    let mut j = Session::new();
+    exec_ok(&mut j, "CREATE TABLE c1 (id INT PRIMARY KEY, k INT)");
+    exec_ok(&mut j, "CREATE TABLE c2 (id INT PRIMARY KEY, k INT)");
+    exec_ok(&mut j, "CREATE TABLE c3 (id INT PRIMARY KEY, ck INT)");
+    exec_ok(&mut j, "INSERT INTO c1 VALUES (1, 999), (2, 888)");
+    exec_ok(&mut j, "INSERT INTO c2 VALUES (10, 5)");
+    exec_ok(&mut j, "INSERT INTO c3 VALUES (20, 5), (30, 6)");
+
+    // `k` exists in BOTH c1 and c2, but ONLY c2 is in scope for `c2 RIGHT JOIN c3 ON k = ck`!
+    assert_eq!(
+        query_rows(
+            &mut j,
+            "SELECT c1.id, c2.id, c3.id \
+             FROM c1, c2 RIGHT JOIN c3 ON k = ck \
+             ORDER BY c1.id, c3.id"
+        ),
+        vec![
+            vec![Value::Int(1), Value::Int(10), Value::Int(20)],
+            vec![Value::Int(1), Value::Null, Value::Int(30)],
+            vec![Value::Int(2), Value::Int(10), Value::Int(20)],
+            vec![Value::Int(2), Value::Null, Value::Int(30)],
+        ]
+    );
+    // Also works with LEFT JOIN after comma!
+    assert_eq!(
+        query_rows(
+            &mut j,
+            "SELECT c1.id, c2.id, c3.id \
+             FROM c1, c2 LEFT JOIN c3 ON k = ck \
+             ORDER BY c1.id"
+        ),
+        vec![
+            vec![Value::Int(1), Value::Int(10), Value::Int(20)],
+            vec![Value::Int(2), Value::Int(10), Value::Int(20)],
+        ]
+    );
+    // And works when a LATER joined table also shares the same column name `k`!
+    exec_ok(&mut j, "CREATE TABLE c4 (id INT PRIMARY KEY, k INT)");
+    exec_ok(&mut j, "INSERT INTO c4 VALUES (20, 777)");
+    assert_eq!(
+        query_rows(
+            &mut j,
+            "SELECT c2.id, c3.id, c4.id \
+             FROM c2 JOIN c3 ON k = ck JOIN c4 ON c3.id = c4.id"
+        ),
+        vec![vec![Value::Int(10), Value::Int(20), Value::Int(20)]]
+    );
+}

@@ -7113,6 +7113,143 @@ fn validate_upsert_assignments(
     Ok(target_cols)
 }
 
+fn expr_references_proposed_col(
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    row_alias: Option<&str>,
+    col_idx: usize,
+) -> bool {
+    match &expr.kind {
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::Placeholder(_)
+        | ExprKind::SysVar { .. }
+        | ExprKind::ScalarSubquery(_)
+        | ExprKind::Exists { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId => false,
+        ExprKind::Column { table, column } => row_alias.is_some_and(|alias| {
+            table
+                .as_ref()
+                .is_some_and(|t| t.name.eq_ignore_ascii_case(alias))
+                && schema
+                    .find_column(column.name.as_ref())
+                    .is_some_and(|(idx, _)| idx == col_idx)
+        }),
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::InSubquery { expr: e, .. } => {
+            expr_references_proposed_col(e, schema, row_alias, col_idx)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_references_proposed_col(left, schema, row_alias, col_idx)
+                || expr_references_proposed_col(right, schema, row_alias, col_idx)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_proposed_col(expr, schema, row_alias, col_idx)
+                || expr_references_proposed_col(low, schema, row_alias, col_idx)
+                || expr_references_proposed_col(high, schema, row_alias, col_idx)
+        }
+        ExprKind::InList { expr, list, .. } => {
+            expr_references_proposed_col(expr, schema, row_alias, col_idx)
+                || list
+                    .iter()
+                    .any(|e| expr_references_proposed_col(e, schema, row_alias, col_idx))
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_references_proposed_col(expr, schema, row_alias, col_idx)
+                || expr_references_proposed_col(pattern, schema, row_alias, col_idx)
+                || escape
+                    .as_deref()
+                    .is_some_and(|e| expr_references_proposed_col(e, schema, row_alias, col_idx))
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_proposed_col(e, schema, row_alias, col_idx))
+                || when_clauses.iter().any(|(w, t)| {
+                    expr_references_proposed_col(w, schema, row_alias, col_idx)
+                        || expr_references_proposed_col(t, schema, row_alias, col_idx)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_references_proposed_col(e, schema, row_alias, col_idx))
+        }
+        ExprKind::FuncCall { name, args } => {
+            if name.eq_ignore_ascii_case("VALUES") {
+                args.len() == 1
+                    && matches!(
+                        &args[0].kind,
+                        ExprKind::Column { column, .. }
+                            if schema
+                                .find_column(column.name.as_ref())
+                                .is_some_and(|(idx, _)| idx == col_idx)
+                    )
+            } else {
+                args.iter()
+                    .any(|a| expr_references_proposed_col(a, schema, row_alias, col_idx))
+            }
+        }
+        ExprKind::Aggregate { arg, .. } => arg
+            .as_deref()
+            .is_some_and(|e| expr_references_proposed_col(e, schema, row_alias, col_idx)),
+        ExprKind::Window { args, over, .. } => {
+            args.iter()
+                .any(|a| expr_references_proposed_col(a, schema, row_alias, col_idx))
+                || over
+                    .partition_by
+                    .iter()
+                    .any(|e| expr_references_proposed_col(e, schema, row_alias, col_idx))
+                || over
+                    .order_by
+                    .iter()
+                    .any(|o| expr_references_proposed_col(&o.expr, schema, row_alias, col_idx))
+        }
+        ExprKind::GroupConcat {
+            exprs, order_by, ..
+        } => {
+            exprs
+                .iter()
+                .any(|e| expr_references_proposed_col(e, schema, row_alias, col_idx))
+                || order_by
+                    .iter()
+                    .any(|o| expr_references_proposed_col(&o.expr, schema, row_alias, col_idx))
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            expr_references_proposed_col(base, schema, row_alias, col_idx)
+                || expr_references_proposed_col(amount, schema, row_alias, col_idx)
+        }
+    }
+}
+
+fn upsert_assignments_reference_proposed_col(
+    stmt: &InsertStmt<'_>,
+    schema: &TableSchema,
+    col_idx: usize,
+) -> bool {
+    let row_alias = stmt.row_alias.as_ref().map(|a| a.name.as_ref());
+    stmt.on_duplicate
+        .iter()
+        .any(|assign| expr_references_proposed_col(&assign.value, schema, row_alias, col_idx))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_upsert_updated_row(
     schema: &TableSchema,
@@ -7901,6 +8038,47 @@ fn exec_insert_upsert_in_memory(
     let mut last_explicit_ai: u64 = 0;
     let mut warnings: Vec<WarningEntry> = Vec::new();
     let ai_col = schema.auto_increment_index();
+    let ai_in_pk = ai_col.is_some_and(|c| schema.pk_cols().contains(&c));
+    let needs_proposed_ai = ai_col
+        .is_some_and(|ai_idx| upsert_assignments_reference_proposed_col(stmt, schema, ai_idx));
+
+    let probe_conflict = |tables: &BTreeMap<String, Table>,
+                          maybe_pk: Option<&[u8]>,
+                          proposed_row: &[Value],
+                          check_pk: bool,
+                          unique_pred: &dyn Fn(&IndexDef) -> bool|
+     -> Result<Option<KeyedRow>, SqlError> {
+        let table = tables.get(&schema.name).expect("validated table");
+        let mut found = None;
+        if check_pk && let Some(pk_bytes) = maybe_pk {
+            found = table.get_keyed_by_pk(pk_bytes);
+        }
+        if found.is_none() {
+            for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                if !idx.unique || !unique_pred(idx) {
+                    continue;
+                }
+                let (prefix, has_null) =
+                    encode_index_prefix(proposed_row, &schema.columns, &idx.columns)
+                        .map_err(SqlError::from)?;
+                if !has_null
+                    && let Some(ck) = table
+                        .unique_prefix_canonical_key(idx_pos, &prefix)
+                        .map_err(SqlError::from)?
+                {
+                    found = if schema.has_pk() {
+                        table.get_keyed_by_pk(&ck)
+                    } else {
+                        table.rows.get(&ck).map(|r| (ck, r.clone()))
+                    };
+                    if found.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(found)
+    };
 
     for (row_offset, entry) in staged.into_iter().enumerate() {
         let row_num = row_offset + 1;
@@ -7911,51 +8089,47 @@ fn exec_insert_upsert_in_memory(
             pending_auto_inc,
         } = entry;
 
-        if pending_auto_inc {
+        let conflict: Option<KeyedRow> = if pending_auto_inc {
             let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
-            materialize_pending_auto_inc_local(
-                schema,
-                layout_mode,
-                ai_idx,
-                next_ai,
-                row_num,
-                &mut proposed_row,
-                &mut auto_generated_id,
-                &mut maybe_pk,
-            )?;
-        }
-
-        let conflict: Option<(Vec<u8>, Vec<Value>)> = {
-            let table = tables.get(&schema.name).expect("validated table");
-            let mut found = None;
-            if let Some(ref pk_bytes) = maybe_pk {
-                found = table.get_keyed_by_pk(pk_bytes);
-            }
-            if found.is_none() {
-                for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                    if !idx.unique {
-                        continue;
-                    }
-                    let (prefix, has_null) =
-                        encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
-                            .map_err(SqlError::from)?;
-                    if !has_null
-                        && let Some(ck) = table
-                            .unique_prefix_canonical_key(idx_pos, &prefix)
-                            .map_err(SqlError::from)?
-                    {
-                        found = if schema.has_pk() {
-                            table.get_keyed_by_pk(&ck)
-                        } else {
-                            table.rows.get(&ck).map(|r| (ck, r.clone()))
-                        };
-                        if found.is_some() {
-                            break;
-                        }
-                    }
+            let mut found =
+                probe_conflict(tables, maybe_pk.as_deref(), &proposed_row, true, &|idx| {
+                    !idx.columns.contains(&ai_idx)
+                })?;
+            if found.is_some() {
+                if needs_proposed_ai {
+                    materialize_pending_auto_inc_local(
+                        schema,
+                        layout_mode,
+                        ai_idx,
+                        next_ai,
+                        row_num,
+                        &mut proposed_row,
+                        &mut auto_generated_id,
+                        &mut maybe_pk,
+                    )?;
                 }
+            } else {
+                materialize_pending_auto_inc_local(
+                    schema,
+                    layout_mode,
+                    ai_idx,
+                    next_ai,
+                    row_num,
+                    &mut proposed_row,
+                    &mut auto_generated_id,
+                    &mut maybe_pk,
+                )?;
+                found = probe_conflict(
+                    tables,
+                    maybe_pk.as_deref(),
+                    &proposed_row,
+                    ai_in_pk,
+                    &|idx| idx.columns.contains(&ai_idx),
+                )?;
             }
             found
+        } else {
+            probe_conflict(tables, maybe_pk.as_deref(), &proposed_row, true, &|_| true)?
         };
 
         match conflict {
@@ -8030,6 +8204,7 @@ fn exec_insert_upsert_in_memory(
                         schema,
                         &prepared_slice,
                         pk_changed,
+                        false,
                     )
                 }
                 .and_then(|()| check_update_fks_in_memory(tables, schema, &prepared_slice));
@@ -8561,58 +8736,40 @@ fn exec_insert_upsert_persistent(
     let mut last_explicit_ai: u64 = 0;
     let mut warnings: Vec<WarningEntry> = Vec::new();
     let ai_col = schema.auto_increment_index();
+    let ai_in_pk = ai_col.is_some_and(|c| schema.pk_cols().contains(&c));
+    let needs_proposed_ai = ai_col
+        .is_some_and(|ai_idx| upsert_assignments_reference_proposed_col(stmt, schema, ai_idx));
 
-    for (row_offset, entry) in staged.into_iter().enumerate() {
-        let row_num = row_offset + 1;
-        let StagedInsertEntry {
-            raw_pk: mut maybe_pk,
-            row: mut proposed_row,
-            mut auto_generated_id,
-            pending_auto_inc,
-        } = entry;
-
-        if pending_auto_inc {
-            let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
-            materialize_pending_auto_inc_local(
-                schema,
-                layout_mode,
-                ai_idx,
-                next_ai,
-                row_num,
-                &mut proposed_row,
-                &mut auto_generated_id,
-                &mut maybe_pk,
-            )?;
-        }
-
-        let mut conflict: Option<(Vec<u8>, Vec<Value>)> = None;
-        if let Some(ref pk_bytes) = maybe_pk {
-            conflict = store
-                .get_keyed_row_by_pk_in_tx(Some(&*overlay), &schema.name, pk_bytes)
+    let probe_conflict = |store: &mut PersistentStore,
+                          overlay: &TxOverlay,
+                          maybe_pk: Option<&[u8]>,
+                          proposed_row: &[Value],
+                          check_pk: bool,
+                          unique_pred: &dyn Fn(&IndexDef) -> bool|
+     -> Result<Option<KeyedRow>, SqlError> {
+        let mut found = None;
+        if check_pk && let Some(pk_bytes) = maybe_pk {
+            found = store
+                .get_keyed_row_by_pk_in_tx(Some(overlay), &schema.name, pk_bytes)
                 .map_err(SqlError::from)?;
         }
-        if conflict.is_none() {
+        if found.is_none() {
             for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                if !idx.unique {
+                if !idx.unique || !unique_pred(idx) {
                     continue;
                 }
                 let (prefix, has_null) =
-                    encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                    encode_index_prefix(proposed_row, &schema.columns, &idx.columns)
                         .map_err(SqlError::from)?;
                 if !has_null
                     && let Some(loc_bytes) = store
-                        .unique_prefix_locator_in_tx(
-                            Some(&*overlay),
-                            &schema.name,
-                            idx_pos,
-                            &prefix,
-                        )
+                        .unique_prefix_locator_in_tx(Some(overlay), &schema.name, idx_pos, &prefix)
                         .map_err(SqlError::from)?
                 {
                     let hi = next_prefix_key(&prefix);
                     let mut rows = store
                         .scan_secondary_index_limit_in_tx(
-                            Some(&*overlay),
+                            Some(overlay),
                             &schema.name,
                             idx_pos,
                             Some(&prefix),
@@ -8630,12 +8787,78 @@ fn exec_insert_upsert_persistent(
                                 .expect("clustered table has PK"),
                             TableLayoutMode::RowId => loc_bytes,
                         };
-                        conflict = Some((existing_primary_key, existing_row));
+                        found = Some((existing_primary_key, existing_row));
                         break;
                     }
                 }
             }
         }
+        Ok(found)
+    };
+
+    for (row_offset, entry) in staged.into_iter().enumerate() {
+        let row_num = row_offset + 1;
+        let StagedInsertEntry {
+            raw_pk: mut maybe_pk,
+            row: mut proposed_row,
+            mut auto_generated_id,
+            pending_auto_inc,
+        } = entry;
+
+        let conflict: Option<KeyedRow> = if pending_auto_inc {
+            let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
+            let mut found = probe_conflict(
+                store,
+                &*overlay,
+                maybe_pk.as_deref(),
+                &proposed_row,
+                true,
+                &|idx| !idx.columns.contains(&ai_idx),
+            )?;
+            if found.is_some() {
+                if needs_proposed_ai {
+                    materialize_pending_auto_inc_local(
+                        schema,
+                        layout_mode,
+                        ai_idx,
+                        next_ai,
+                        row_num,
+                        &mut proposed_row,
+                        &mut auto_generated_id,
+                        &mut maybe_pk,
+                    )?;
+                }
+            } else {
+                materialize_pending_auto_inc_local(
+                    schema,
+                    layout_mode,
+                    ai_idx,
+                    next_ai,
+                    row_num,
+                    &mut proposed_row,
+                    &mut auto_generated_id,
+                    &mut maybe_pk,
+                )?;
+                found = probe_conflict(
+                    store,
+                    &*overlay,
+                    maybe_pk.as_deref(),
+                    &proposed_row,
+                    ai_in_pk,
+                    &|idx| idx.columns.contains(&ai_idx),
+                )?;
+            }
+            found
+        } else {
+            probe_conflict(
+                store,
+                &*overlay,
+                maybe_pk.as_deref(),
+                &proposed_row,
+                true,
+                &|_| true,
+            )?
+        };
 
         match conflict {
             None => {
@@ -8706,6 +8929,7 @@ fn exec_insert_upsert_persistent(
                     schema,
                     &prepared_slice,
                     pk_changed,
+                    false,
                 )
                 .and_then(|()| {
                     check_update_fks_persistent(store, overlay, schema, &prepared_slice)
@@ -8826,6 +9050,7 @@ fn sort_and_limit_dml_rows(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct SeqUpdateCheckItem<'a> {
     old_pk: Option<&'a [u8]>,
     new_pk: Option<&'a [u8]>,
@@ -8931,20 +9156,148 @@ where
     Ok(())
 }
 
+fn validate_update_constraints_atomic<'a, F>(
+    schema: &TableSchema,
+    items: &[SeqUpdateCheckItem<'a>],
+    pk_changed_any: bool,
+    check_uniques: bool,
+    mut key_exists: F,
+) -> Result<(), SqlError>
+where
+    F: FnMut(UpdateKeyProbe<'_>) -> Result<bool, SqlError>,
+{
+    let has_unique = check_uniques && schema.indexes.iter().any(|ix| ix.unique);
+    if !pk_changed_any && !has_unique {
+        return Ok(());
+    }
+
+    if pk_changed_any {
+        let pk_cols = schema.pk_cols();
+        debug_assert!(!pk_cols.is_empty(), "pk_changed_any implies PK");
+        let vacated_pks: HashSet<&'a [u8]> = items
+            .iter()
+            .filter(|it| it.changed)
+            .filter_map(|it| match (it.old_pk, it.new_pk) {
+                (Some(old_pk), Some(new_pk)) if old_pk != new_pk => Some(old_pk),
+                _ => None,
+            })
+            .collect();
+        let mut new_pk_set: HashSet<&'a [u8]> = HashSet::with_capacity(vacated_pks.len());
+        for it in items {
+            if !it.changed {
+                continue;
+            }
+            let (Some(old_pk), Some(new_pk)) = (it.old_pk, it.new_pk) else {
+                continue;
+            };
+            if old_pk == new_pk {
+                continue;
+            }
+            if !new_pk_set.insert(new_pk)
+                || (!vacated_pks.contains(new_pk) && key_exists(UpdateKeyProbe::Pk(new_pk))?)
+            {
+                return Err(SqlError::duplicate_primary_key(
+                    &schema.name,
+                    &format_index_tuple_display(it.new_row, pk_cols),
+                ));
+            }
+        }
+    }
+
+    if has_unique {
+        for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+            if !idx.unique {
+                continue;
+            }
+            let mut vacated_prefixes: HashSet<Vec<u8>> = HashSet::new();
+            let mut new_entries: Vec<(Vec<u8>, &'a [Value])> = Vec::new();
+            for it in items {
+                if !it.changed {
+                    continue;
+                }
+                let (old_prefix, old_null) =
+                    encode_index_prefix(it.old_row, &schema.columns, &idx.columns)
+                        .map_err(SqlError::from)?;
+                let (new_prefix, new_null) =
+                    encode_index_prefix(it.new_row, &schema.columns, &idx.columns)
+                        .map_err(SqlError::from)?;
+                if old_null == new_null && old_prefix == new_prefix {
+                    continue;
+                }
+                if !old_null {
+                    vacated_prefixes.insert(old_prefix);
+                }
+                if !new_null {
+                    new_entries.push((new_prefix, it.new_row));
+                }
+            }
+            let mut batch_seen: HashSet<Vec<u8>> = HashSet::with_capacity(new_entries.len());
+            for (new_prefix, new_row) in new_entries {
+                if !batch_seen.insert(new_prefix.clone())
+                    || (!vacated_prefixes.contains(&new_prefix)
+                        && key_exists(UpdateKeyProbe::Unique {
+                            idx_pos,
+                            prefix: &new_prefix,
+                        })?)
+                {
+                    return Err(SqlError::duplicate_key(
+                        &schema.name,
+                        &idx.name,
+                        &format_index_tuple_display(new_row, &idx.columns),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_update_constraints<'a, F>(
+    schema: &TableSchema,
+    items: &[SeqUpdateCheckItem<'a>],
+    pk_changed_any: bool,
+    check_uniques: bool,
+    sequential: bool,
+    key_exists: F,
+) -> Result<(), SqlError>
+where
+    F: FnMut(UpdateKeyProbe<'_>) -> Result<bool, SqlError>,
+{
+    if sequential {
+        validate_update_constraints_sequential(
+            schema,
+            items.iter().copied(),
+            pk_changed_any,
+            check_uniques,
+            key_exists,
+        )
+    } else {
+        validate_update_constraints_atomic(schema, items, pk_changed_any, check_uniques, key_exists)
+    }
+}
+
 fn validate_in_memory_update_constraints(
     table: &Table,
     schema: &TableSchema,
     prepared: &[PreparedUpdate],
     pk_changed_any: bool,
+    sequential: bool,
 ) -> Result<(), SqlError> {
-    let items = prepared.iter().map(|u| SeqUpdateCheckItem {
-        old_pk: u.old_raw_pk.as_deref(),
-        new_pk: u.new_raw_pk.as_deref(),
-        old_row: u.old_row.as_slice(),
-        new_row: u.new_row.as_slice(),
-        changed: u.changed,
-    });
-    validate_update_constraints_sequential(schema, items, pk_changed_any, true, |probe| {
+    if !pk_changed_any && !schema.indexes.iter().any(|ix| ix.unique) {
+        return Ok(());
+    }
+    let items: Vec<SeqUpdateCheckItem<'_>> = prepared
+        .iter()
+        .map(|u| SeqUpdateCheckItem {
+            old_pk: u.old_raw_pk.as_deref(),
+            new_pk: u.new_raw_pk.as_deref(),
+            old_row: u.old_row.as_slice(),
+            new_row: u.new_row.as_slice(),
+            changed: u.changed,
+        })
+        .collect();
+    validate_update_constraints(schema, &items, pk_changed_any, true, sequential, |probe| {
         Ok(match probe {
             UpdateKeyProbe::Pk(pk) => table.contains_pk(pk),
             UpdateKeyProbe::Unique { idx_pos, prefix } => {
@@ -8960,23 +9313,31 @@ fn validate_persistent_update_constraints(
     schema: &TableSchema,
     prepared: &[PreparedUpdate],
     pk_changed_any: bool,
+    sequential: bool,
 ) -> Result<(), SqlError> {
-    let items = prepared.iter().map(|u| SeqUpdateCheckItem {
-        old_pk: u.old_raw_pk.as_deref(),
-        new_pk: u.new_raw_pk.as_deref(),
-        old_row: u.old_row.as_slice(),
-        new_row: u.new_row.as_slice(),
-        changed: u.changed,
-    });
-    validate_update_constraints_sequential(schema, items, pk_changed_any, true, |probe| match probe
-    {
-        UpdateKeyProbe::Pk(pk) => store
-            .contains_key_in_tx(Some(overlay), &schema.name, pk)
-            .map_err(SqlError::from),
-        UpdateKeyProbe::Unique { idx_pos, prefix } => Ok(store
-            .unique_prefix_locator_in_tx(Some(overlay), &schema.name, idx_pos, prefix)
-            .map_err(SqlError::from)?
-            .is_some()),
+    if !pk_changed_any && !schema.indexes.iter().any(|ix| ix.unique) {
+        return Ok(());
+    }
+    let items: Vec<SeqUpdateCheckItem<'_>> = prepared
+        .iter()
+        .map(|u| SeqUpdateCheckItem {
+            old_pk: u.old_raw_pk.as_deref(),
+            new_pk: u.new_raw_pk.as_deref(),
+            old_row: u.old_row.as_slice(),
+            new_row: u.new_row.as_slice(),
+            changed: u.changed,
+        })
+        .collect();
+    validate_update_constraints(schema, &items, pk_changed_any, true, sequential, |probe| {
+        match probe {
+            UpdateKeyProbe::Pk(pk) => store
+                .contains_key_in_tx(Some(overlay), &schema.name, pk)
+                .map_err(SqlError::from),
+            UpdateKeyProbe::Unique { idx_pos, prefix } => Ok(store
+                .unique_prefix_locator_in_tx(Some(overlay), &schema.name, idx_pos, prefix)
+                .map_err(SqlError::from)?
+                .is_some()),
+        }
     })
 }
 
@@ -9358,7 +9719,13 @@ fn exec_update_in_memory(
         let table = tables
             .get(stmt.table.name.as_ref())
             .expect("validated table");
-        validate_in_memory_update_constraints(table, &schema, &prepared, pk_changed_any)?;
+        validate_in_memory_update_constraints(
+            table,
+            &schema,
+            &prepared,
+            pk_changed_any,
+            !stmt.order_by.is_empty(),
+        )?;
     }
     check_update_fks_in_memory(tables, &schema, &prepared)?;
 
@@ -9455,8 +9822,15 @@ fn exec_update_persistent(
     let (prepared, pk_changed_any) =
         prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
 
-    // Pre-validate PK & UNIQUE constraints sequentially in sorted order before mutating any tree!
-    validate_persistent_update_constraints(store, overlay, &schema, &prepared, pk_changed_any)?;
+    // Pre-validate PK & UNIQUE constraints (sequential when ORDER BY is present, atomic otherwise).
+    validate_persistent_update_constraints(
+        store,
+        overlay,
+        &schema,
+        &prepared,
+        pk_changed_any,
+        !stmt.order_by.is_empty(),
+    )?;
 
     check_update_fks_persistent(store, overlay, &schema, &prepared)?;
 
@@ -10085,7 +10459,9 @@ fn exec_insert_ignore_concurrent(
                     if let Some(err) = pre_dup {
                         IgnoreProbe::SkipWithWarning(err)
                     } else if !schema.foreign_keys.is_empty()
-                        && !schema.foreign_keys.iter().any(|fk| fk.column == ai_idx)
+                        && !schema.foreign_keys.iter().any(|fk| {
+                            fk.column == ai_idx || fk.ref_table.eq_ignore_ascii_case(&schema.name)
+                        })
                     {
                         let single = [(maybe_pk.clone(), proposed_row.clone())];
                         match check_insert_fks_concurrent(&mut cat, tx, schema, &single) {
@@ -10881,6 +11257,8 @@ fn exec_insert_concurrent(
 
     // Sequential INSERT [IGNORE] ... ON DUPLICATE KEY UPDATE path obeying strict L0 -> L1 -> L2 ordering.
     let is_ignore = stmt.mode == InsertMode::Ignore;
+    let needs_proposed_ai = ai_col
+        .is_some_and(|ai_idx| upsert_assignments_reference_proposed_col(stmt, &schema, ai_idx));
     let mut inserted = 0u64;
     let mut matched = 0u64;
     let mut changed = 0u64;
@@ -10900,31 +11278,13 @@ fn exec_insert_concurrent(
             raw_pk: mut maybe_pk,
             row: mut proposed_row,
             mut auto_generated_id,
-            pending_auto_inc,
+            mut pending_auto_inc,
         } = entry;
-
-        if pending_auto_inc {
-            let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
-            allocate_and_lock_auto_inc_concurrent_row(
-                tx,
-                sc,
-                table_id,
-                &schema,
-                layout_mode,
-                ai_idx,
-                local_ai_floor,
-                row_num,
-                &mut proposed_row,
-                &mut auto_generated_id,
-                &mut maybe_pk,
-                &[],
-                lock_timeout,
-            )?;
-        }
 
         let mut locked_conflict_ck: Option<Vec<u8>> = None;
         loop {
             enum ProbeResult {
+                MaterializeAutoInc,
                 NoConflict,
                 RetryAutoInc(u64),
                 SkipWithWarning(SqlError),
@@ -10940,36 +11300,26 @@ fn exec_insert_concurrent(
                 tx.observe_staged_epoch(&cat);
                 let empty_excl: HashSet<&[u8]> = HashSet::new();
 
-                let mut found_ck: Option<Vec<u8>> = None;
-                let mut via_pk = false;
-                let mut pk_written_by_self = false;
-                if let Some(ref pk_bytes) = maybe_pk
-                    && pk_exists_in_concurrent_tx(
-                        &mut cat,
-                        tx,
-                        table_id,
-                        &schema,
-                        pk_bytes,
-                        &empty_excl,
-                    )?
-                {
-                    found_ck = Some(pk_bytes.clone());
-                    via_pk = true;
-                    pk_written_by_self = matches!(
-                        tx.write_buf.get_mutation(table_id, pk_bytes),
-                        Some(RowMutation::Upsert { .. })
-                    );
-                }
-                if via_pk
-                    && !pk_written_by_self
-                    && ai_in_pk
-                    && let Some(old_id) = auto_generated_id
-                {
-                    ProbeResult::RetryAutoInc(old_id)
-                } else {
+                if pending_auto_inc {
+                    let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
+                    let mut found_ck: Option<Vec<u8>> = None;
+                    let mut via_pk = false;
+                    if let Some(ref pk_bytes) = maybe_pk
+                        && pk_exists_in_concurrent_tx(
+                            &mut cat,
+                            tx,
+                            table_id,
+                            &schema,
+                            pk_bytes,
+                            &empty_excl,
+                        )?
+                    {
+                        found_ck = Some(pk_bytes.clone());
+                        via_pk = true;
+                    }
                     if found_ck.is_none() {
                         for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                            if !idx.unique {
+                            if !idx.unique || idx.columns.contains(&ai_idx) {
                                 continue;
                             }
                             let (prefix, has_null) =
@@ -10993,20 +11343,6 @@ fn exec_insert_concurrent(
                     }
 
                     match found_ck {
-                        None => {
-                            if !schema.foreign_keys.is_empty() {
-                                let single = [(maybe_pk.clone(), proposed_row.clone())];
-                                match check_insert_fks_concurrent(&mut cat, tx, &schema, &single) {
-                                    Ok(()) => ProbeResult::NoConflict,
-                                    Err(err) if is_ignore && is_ignorable_dml_constraint(&err) => {
-                                        ProbeResult::SkipWithWarning(err)
-                                    }
-                                    Err(err) => return Err(err),
-                                }
-                            } else {
-                                ProbeResult::NoConflict
-                            }
-                        }
                         Some(existing_ck) => {
                             let already_locked = via_pk
                                 || is_synthetic_heap_key(&existing_ck)
@@ -11014,6 +11350,8 @@ fn exec_insert_concurrent(
                                 || locked_conflict_ck.as_deref() == Some(existing_ck.as_slice());
                             if !already_locked {
                                 ProbeResult::NeedLockPrimary(existing_ck)
+                            } else if needs_proposed_ai {
+                                ProbeResult::MaterializeAutoInc
                             } else {
                                 let Some(existing_row) = get_latest_row_overlaid(
                                     &mut cat,
@@ -11033,11 +11371,154 @@ fn exec_insert_concurrent(
                                 }
                             }
                         }
+                        None => {
+                            if !schema.foreign_keys.is_empty()
+                                && !schema.foreign_keys.iter().any(|fk| {
+                                    fk.column == ai_idx
+                                        || fk.ref_table.eq_ignore_ascii_case(&schema.name)
+                                })
+                            {
+                                let single = [(maybe_pk.clone(), proposed_row.clone())];
+                                match check_insert_fks_concurrent(&mut cat, tx, &schema, &single) {
+                                    Ok(()) => ProbeResult::MaterializeAutoInc,
+                                    Err(err) if is_ignore && is_ignorable_dml_constraint(&err) => {
+                                        ProbeResult::SkipWithWarning(err)
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            } else {
+                                ProbeResult::MaterializeAutoInc
+                            }
+                        }
+                    }
+                } else {
+                    let mut found_ck: Option<Vec<u8>> = None;
+                    let mut via_pk = false;
+                    let mut pk_written_by_self = false;
+                    if let Some(ref pk_bytes) = maybe_pk
+                        && pk_exists_in_concurrent_tx(
+                            &mut cat,
+                            tx,
+                            table_id,
+                            &schema,
+                            pk_bytes,
+                            &empty_excl,
+                        )?
+                    {
+                        found_ck = Some(pk_bytes.clone());
+                        via_pk = true;
+                        pk_written_by_self = matches!(
+                            tx.write_buf.get_mutation(table_id, pk_bytes),
+                            Some(RowMutation::Upsert { .. })
+                        );
+                    }
+                    if via_pk
+                        && !pk_written_by_self
+                        && ai_in_pk
+                        && let Some(old_id) = auto_generated_id
+                    {
+                        ProbeResult::RetryAutoInc(old_id)
+                    } else {
+                        if found_ck.is_none() {
+                            for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                                if !idx.unique {
+                                    continue;
+                                }
+                                let (prefix, has_null) = encode_index_prefix(
+                                    &proposed_row,
+                                    &schema.columns,
+                                    &idx.columns,
+                                )
+                                .map_err(SqlError::from)?;
+                                if !has_null
+                                    && let Some(owner_ck) = find_unique_owner_in_concurrent_tx(
+                                        &mut cat,
+                                        tx,
+                                        table_id,
+                                        &schema,
+                                        idx_pos,
+                                        &prefix,
+                                        &empty_excl,
+                                    )?
+                                {
+                                    found_ck = Some(owner_ck);
+                                    break;
+                                }
+                            }
+                        }
+
+                        match found_ck {
+                            None => {
+                                if !schema.foreign_keys.is_empty() {
+                                    let single = [(maybe_pk.clone(), proposed_row.clone())];
+                                    match check_insert_fks_concurrent(
+                                        &mut cat, tx, &schema, &single,
+                                    ) {
+                                        Ok(()) => ProbeResult::NoConflict,
+                                        Err(err)
+                                            if is_ignore && is_ignorable_dml_constraint(&err) =>
+                                        {
+                                            ProbeResult::SkipWithWarning(err)
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                } else {
+                                    ProbeResult::NoConflict
+                                }
+                            }
+                            Some(existing_ck) => {
+                                let already_locked = via_pk
+                                    || is_synthetic_heap_key(&existing_ck)
+                                    || tx.write_buf.get_mutation(table_id, &existing_ck).is_some()
+                                    || locked_conflict_ck.as_deref()
+                                        == Some(existing_ck.as_slice());
+                                if !already_locked {
+                                    ProbeResult::NeedLockPrimary(existing_ck)
+                                } else {
+                                    let Some(existing_row) = get_latest_row_overlaid(
+                                        &mut cat,
+                                        tx,
+                                        table_id,
+                                        &schema,
+                                        &existing_ck,
+                                    )?
+                                    else {
+                                        return Err(SqlError::storage(
+                                            "conflicting row disappeared while holding lock",
+                                        ));
+                                    };
+                                    ProbeResult::Conflict {
+                                        existing_ck,
+                                        existing_row,
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }; // Release L2!
 
             match probe {
+                ProbeResult::MaterializeAutoInc => {
+                    let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
+                    allocate_and_lock_auto_inc_concurrent_row(
+                        tx,
+                        sc,
+                        table_id,
+                        &schema,
+                        layout_mode,
+                        ai_idx,
+                        local_ai_floor,
+                        row_num,
+                        &mut proposed_row,
+                        &mut auto_generated_id,
+                        &mut maybe_pk,
+                        &[],
+                        lock_timeout,
+                    )?;
+                    pending_auto_inc = false;
+                    continue;
+                }
                 ProbeResult::RetryAutoInc(old_id) => {
                     let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
                     allocate_and_lock_auto_inc_concurrent_row(
@@ -11298,6 +11779,503 @@ fn exec_insert_concurrent(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn select_and_lock_limited_dml_rows_concurrent(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    table_id: u32,
+    schema: &TableSchema,
+    layout_mode: TableLayoutMode,
+    where_clause: Option<&Expr<'_>>,
+    order_by: &[OrderByItem<'_>],
+    limit: usize,
+    has_subquery: bool,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
+    lock_timeout: Duration,
+) -> Result<Vec<KeyedRow>, SqlError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut locked_pks: HashSet<Vec<u8>> = HashSet::new();
+    let mut locked_candidates: Vec<Vec<u8>> = Vec::new();
+    let mut where_validated = false;
+
+    loop {
+        enum LimitedProbe {
+            Ready(Vec<KeyedRow>),
+            NeedLock(Vec<Vec<u8>>),
+        }
+
+        let probe = {
+            let mut cat = sc.lock();
+            tx.observe_staged_epoch(&cat);
+
+            if has_subquery && !where_validated {
+                let w = where_clause.expect("has_subquery implies where");
+                let db_name = ctx.config.database.as_deref().unwrap_or("default");
+                let needs_is = expr_references_info_schema(w);
+                let snap_ctx = SnapshotReadCtx {
+                    mvcc: sc.mvcc(),
+                    snap_seq: sc.mvcc().visible_seq(),
+                    write_buf: Some(&tx.write_buf),
+                };
+                with_catalog_query_store(
+                    &mut cat,
+                    Some(snap_ctx),
+                    needs_is,
+                    db_name,
+                    user_filter,
+                    |qs| validate_single_table_where_with_store(w, schema, qs, ctx, params),
+                )?;
+                where_validated = true;
+            }
+
+            let selected: Vec<KeyedRow> = if order_by.is_empty() {
+                let mut out: Vec<KeyedRow> = Vec::with_capacity(limit.min(64));
+
+                // 1. Re-verify already-locked rows first (O(limit) point lookups; avoids
+                //    re-scanning or locking additional rows if concurrent inserts arrive).
+                if !locked_candidates.is_empty() {
+                    let mut loaded = Vec::with_capacity(locked_candidates.len());
+                    for ck in &locked_candidates {
+                        if let Some(latest_row) =
+                            get_latest_row_overlaid(&mut cat, tx, table_id, schema, ck)?
+                        {
+                            loaded.push((ck.clone(), latest_row));
+                        }
+                    }
+                    if has_subquery {
+                        let w = where_clause.expect("has_subquery implies where");
+                        let db_name = ctx.config.database.as_deref().unwrap_or("default");
+                        let needs_is = expr_references_info_schema(w);
+                        let snap_ctx = SnapshotReadCtx {
+                            mvcc: sc.mvcc(),
+                            snap_seq: sc.mvcc().visible_seq(),
+                            write_buf: Some(&tx.write_buf),
+                        };
+                        with_catalog_query_store(
+                            &mut cat,
+                            Some(snap_ctx),
+                            needs_is,
+                            db_name,
+                            user_filter,
+                            |qs| {
+                                let mut sq_cache = DmlSubqueryCache::new();
+                                for (ck, row) in loaded {
+                                    if eval_single_table_where_with_cache(
+                                        qs,
+                                        w,
+                                        schema,
+                                        &row,
+                                        ctx,
+                                        params,
+                                        &mut sq_cache,
+                                    )? {
+                                        out.push((ck, row));
+                                        if out.len() >= limit {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    } else {
+                        for (ck, row) in loaded {
+                            let keep = match where_clause {
+                                Some(w) => eval_single_table_where(w, schema, &row, ctx, params)?,
+                                None => true,
+                            };
+                            if keep {
+                                out.push((ck, row));
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    locked_candidates = out.iter().map(|(ck, _)| ck.clone()).collect();
+                }
+
+                // 2. If fewer than `limit` already-locked rows match, scan for more up to `limit`.
+                if out.len() < limit {
+                    let all = scan_latest_canonical_rows(
+                        &mut cat,
+                        schema,
+                        layout_mode,
+                        table_id,
+                        &tx.write_buf,
+                    )?;
+                    if has_subquery {
+                        let w = where_clause.expect("has_subquery implies where");
+                        let db_name = ctx.config.database.as_deref().unwrap_or("default");
+                        let needs_is = expr_references_info_schema(w);
+                        let snap_ctx = SnapshotReadCtx {
+                            mvcc: sc.mvcc(),
+                            snap_seq: sc.mvcc().visible_seq(),
+                            write_buf: Some(&tx.write_buf),
+                        };
+                        with_catalog_query_store(
+                            &mut cat,
+                            Some(snap_ctx),
+                            needs_is,
+                            db_name,
+                            user_filter,
+                            |qs| {
+                                let mut sq_cache = DmlSubqueryCache::new();
+                                for (ck, row) in all {
+                                    if locked_pks.contains(&ck) {
+                                        continue;
+                                    }
+                                    if eval_single_table_where_with_cache(
+                                        qs,
+                                        w,
+                                        schema,
+                                        &row,
+                                        ctx,
+                                        params,
+                                        &mut sq_cache,
+                                    )? {
+                                        out.push((ck, row));
+                                        if out.len() >= limit {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    } else {
+                        for (ck, row) in all {
+                            if locked_pks.contains(&ck) {
+                                continue;
+                            }
+                            let keep = match where_clause {
+                                Some(w) => eval_single_table_where(w, schema, &row, ctx, params)?,
+                                None => true,
+                            };
+                            if keep {
+                                out.push((ck, row));
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            } else {
+                // ORDER BY present: evaluate WHERE across all rows, sort, and keep top `limit`.
+                let all = scan_latest_canonical_rows(
+                    &mut cat,
+                    schema,
+                    layout_mode,
+                    table_id,
+                    &tx.write_buf,
+                )?;
+                let mut matched = if has_subquery {
+                    let w = where_clause.expect("has_subquery implies where");
+                    let db_name = ctx.config.database.as_deref().unwrap_or("default");
+                    let needs_is = expr_references_info_schema(w);
+                    let snap_ctx = SnapshotReadCtx {
+                        mvcc: sc.mvcc(),
+                        snap_seq: sc.mvcc().visible_seq(),
+                        write_buf: Some(&tx.write_buf),
+                    };
+                    with_catalog_query_store(
+                        &mut cat,
+                        Some(snap_ctx),
+                        needs_is,
+                        db_name,
+                        user_filter,
+                        |qs| {
+                            let mut out = Vec::new();
+                            let mut sq_cache = DmlSubqueryCache::new();
+                            for (ck, row) in all {
+                                if eval_single_table_where_with_cache(
+                                    qs,
+                                    w,
+                                    schema,
+                                    &row,
+                                    ctx,
+                                    params,
+                                    &mut sq_cache,
+                                )? {
+                                    out.push((ck, row));
+                                }
+                            }
+                            Ok(out)
+                        },
+                    )?
+                } else {
+                    let mut out = Vec::new();
+                    for (ck, row) in all {
+                        let keep = match where_clause {
+                            Some(w) => eval_single_table_where(w, schema, &row, ctx, params)?,
+                            None => true,
+                        };
+                        if keep {
+                            out.push((ck, row));
+                        }
+                    }
+                    out
+                };
+                sort_and_limit_dml_rows(&mut matched, schema, order_by, Some(limit), ctx, params)?;
+                matched
+            };
+
+            let mut to_lock: Vec<Vec<u8>> = selected
+                .iter()
+                .map(|(ck, _)| ck)
+                .filter(|ck| {
+                    !is_synthetic_heap_key(ck)
+                        && !locked_pks.contains(*ck)
+                        && tx.write_buf.get_mutation(table_id, ck).is_none()
+                })
+                .cloned()
+                .collect();
+            if to_lock.is_empty() {
+                LimitedProbe::Ready(selected)
+            } else {
+                to_lock.sort();
+                LimitedProbe::NeedLock(to_lock)
+            }
+        }; // Release L2!
+
+        match probe {
+            LimitedProbe::Ready(rows) => return Ok(rows),
+            LimitedProbe::NeedLock(to_lock) => {
+                for ck in to_lock {
+                    acquire_tx_lock(
+                        tx,
+                        sc,
+                        LockKey::PrimaryRow {
+                            table_id,
+                            key: ck.clone(),
+                        },
+                        lock_timeout,
+                    )?;
+                    if locked_pks.insert(ck.clone()) {
+                        locked_candidates.push(ck);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_and_lock_dml_rows_concurrent(
+    tx: &mut ConcurrentTx,
+    sc: &SharedCatalog,
+    table_id: u32,
+    schema: &TableSchema,
+    layout_mode: TableLayoutMode,
+    where_clause: Option<&Expr<'_>>,
+    order_by: &[OrderByItem<'_>],
+    limit: Option<usize>,
+    has_subquery: bool,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
+    lock_timeout: Duration,
+) -> Result<Vec<KeyedRow>, SqlError> {
+    if !has_subquery
+        && let Some(w) = where_clause
+        && let Some(opt_pk) = try_extract_dml_point_pk(w, schema, ctx, params)?
+    {
+        let Some(raw_pk) = opt_pk else {
+            return Ok(Vec::new());
+        };
+        if !is_synthetic_heap_key(&raw_pk) {
+            acquire_tx_lock(
+                tx,
+                sc,
+                LockKey::PrimaryRow {
+                    table_id,
+                    key: raw_pk.clone(),
+                },
+                lock_timeout,
+            )?;
+        }
+        let mut cat = sc.lock();
+        tx.observe_staged_epoch(&cat);
+        return Ok(
+            if let Some(latest_row) =
+                get_latest_row_overlaid(&mut cat, tx, table_id, schema, &raw_pk)?
+            {
+                vec![(raw_pk, latest_row)]
+            } else {
+                Vec::new()
+            },
+        );
+    }
+
+    if let Some(lim) = limit {
+        return select_and_lock_limited_dml_rows_concurrent(
+            tx,
+            sc,
+            table_id,
+            schema,
+            layout_mode,
+            where_clause,
+            order_by,
+            lim,
+            has_subquery,
+            ctx,
+            params,
+            user_filter,
+            lock_timeout,
+        );
+    }
+
+    let candidates: Vec<Vec<u8>> = if has_subquery {
+        let w = where_clause.expect("has_subquery implies where");
+        let db_name = ctx.config.database.as_deref().unwrap_or("default");
+        let needs_is = expr_references_info_schema(w);
+        let mut cat = sc.lock();
+        let snap_ctx = SnapshotReadCtx {
+            mvcc: sc.mvcc(),
+            snap_seq: sc.mvcc().visible_seq(),
+            write_buf: Some(&tx.write_buf),
+        };
+        with_catalog_query_store(
+            &mut cat,
+            Some(snap_ctx),
+            needs_is,
+            db_name,
+            user_filter,
+            |qs| validate_single_table_where_with_store(w, schema, qs, ctx, params),
+        )?;
+        let all =
+            scan_latest_canonical_rows(&mut cat, schema, layout_mode, table_id, &tx.write_buf)?;
+        with_catalog_query_store(
+            &mut cat,
+            Some(snap_ctx),
+            needs_is,
+            db_name,
+            user_filter,
+            |qs| {
+                let mut out = Vec::new();
+                let mut sq_cache = DmlSubqueryCache::new();
+                for (ck, row) in all {
+                    if eval_single_table_where_with_cache(
+                        qs,
+                        w,
+                        schema,
+                        &row,
+                        ctx,
+                        params,
+                        &mut sq_cache,
+                    )? {
+                        out.push(ck);
+                    }
+                }
+                Ok(out)
+            },
+        )?
+    } else {
+        let all = {
+            let mut cat = sc.lock();
+            scan_latest_canonical_rows(&mut cat, schema, layout_mode, table_id, &tx.write_buf)?
+        };
+        let mut cands = Vec::new();
+        for (ck, row) in all {
+            let keep = match where_clause {
+                Some(w) => eval_single_table_where(w, schema, &row, ctx, params)?,
+                None => true,
+            };
+            if keep {
+                cands.push(ck);
+            }
+        }
+        cands
+    };
+
+    for ck in &candidates {
+        if !is_synthetic_heap_key(ck) {
+            acquire_tx_lock(
+                tx,
+                sc,
+                LockKey::PrimaryRow {
+                    table_id,
+                    key: ck.clone(),
+                },
+                lock_timeout,
+            )?;
+        }
+    }
+
+    let mut rows: Vec<KeyedRow> = {
+        let mut cat = sc.lock();
+        tx.observe_staged_epoch(&cat);
+        if has_subquery {
+            let w = where_clause.expect("has_subquery implies where");
+            let db_name = ctx.config.database.as_deref().unwrap_or("default");
+            let needs_is = expr_references_info_schema(w);
+            let mut loaded = Vec::with_capacity(candidates.len());
+            for ck in candidates {
+                if let Some(latest_row) =
+                    get_latest_row_overlaid(&mut cat, tx, table_id, schema, &ck)?
+                {
+                    loaded.push((ck, latest_row));
+                }
+            }
+            let snap_ctx = SnapshotReadCtx {
+                mvcc: sc.mvcc(),
+                snap_seq: sc.mvcc().visible_seq(),
+                write_buf: Some(&tx.write_buf),
+            };
+            with_catalog_query_store(
+                &mut cat,
+                Some(snap_ctx),
+                needs_is,
+                db_name,
+                user_filter,
+                |qs| {
+                    let mut out = Vec::with_capacity(loaded.len());
+                    let mut sq_cache = DmlSubqueryCache::new();
+                    for (ck, latest_row) in loaded {
+                        if eval_single_table_where_with_cache(
+                            qs,
+                            w,
+                            schema,
+                            &latest_row,
+                            ctx,
+                            params,
+                            &mut sq_cache,
+                        )? {
+                            out.push((ck, latest_row));
+                        }
+                    }
+                    Ok(out)
+                },
+            )?
+        } else {
+            let mut out = Vec::with_capacity(candidates.len());
+            for ck in candidates {
+                if let Some(latest_row) =
+                    get_latest_row_overlaid(&mut cat, tx, table_id, schema, &ck)?
+                {
+                    let still_matches = match where_clause {
+                        Some(w) => eval_single_table_where(w, schema, &latest_row, ctx, params)?,
+                        None => true,
+                    };
+                    if still_matches {
+                        out.push((ck, latest_row));
+                    }
+                }
+            }
+            out
+        }
+    }; // Release L2!
+
+    sort_and_limit_dml_rows(&mut rows, schema, order_by, None, ctx, params)?;
+    Ok(rows)
+}
+
 struct PreparedConcurrentUpdate {
     old_ck: Vec<u8>,
     new_ck: Vec<u8>,
@@ -11378,187 +12356,22 @@ fn exec_update_concurrent(
         });
     }
 
-    // 1. Identify candidate canonical keys (O(1) point-PK fast path skips pre-scan completely!).
-    let (candidates, is_point_pk): (Vec<Vec<u8>>, bool) = if has_subquery {
-        let w = stmt
-            .where_clause
-            .as_ref()
-            .expect("has_subquery implies where");
-        let db_name = ctx.config.database.as_deref().unwrap_or("default");
-        let needs_is = expr_references_info_schema(w);
-        let cands = {
-            let mut cat = sc.lock();
-            let snap_ctx = SnapshotReadCtx {
-                mvcc: sc.mvcc(),
-                snap_seq: sc.mvcc().visible_seq(),
-                write_buf: Some(&tx.write_buf),
-            };
-            with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs_is,
-                db_name,
-                user_filter,
-                |qs| validate_single_table_where_with_store(w, &schema, qs, ctx, params),
-            )?;
-            let all = scan_latest_canonical_rows(
-                &mut cat,
-                &schema,
-                layout_mode,
-                table_id,
-                &tx.write_buf,
-            )?;
-            with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs_is,
-                db_name,
-                user_filter,
-                |qs| {
-                    let mut out = Vec::new();
-                    let mut sq_cache = DmlSubqueryCache::new();
-                    for (ck, row) in all {
-                        if eval_single_table_where_with_cache(
-                            qs,
-                            w,
-                            &schema,
-                            &row,
-                            ctx,
-                            params,
-                            &mut sq_cache,
-                        )? {
-                            out.push(ck);
-                        }
-                    }
-                    Ok(out)
-                },
-            )?
-        };
-        (cands, false)
-    } else if let Some(ref w) = stmt.where_clause
-        && let Some(opt_pk) = try_extract_dml_point_pk(w, &schema, ctx, params)?
-    {
-        match opt_pk {
-            None => {
-                return Ok(QueryOutput::Exec {
-                    matched_rows: 0,
-                    changed_rows: 0,
-                    affected_rows: 0,
-                });
-            }
-            Some(raw_pk) => (vec![raw_pk], true),
-        }
-    } else {
-        let all = {
-            let mut cat = sc.lock();
-            scan_latest_canonical_rows(&mut cat, &schema, layout_mode, table_id, &tx.write_buf)?
-        };
-        let mut cands = Vec::new();
-        for (ck, row) in all {
-            let keep = match stmt.where_clause.as_ref() {
-                Some(w) => eval_single_table_where(w, &schema, &row, ctx, params)?,
-                None => true,
-            };
-            if keep {
-                cands.push(ck);
-            }
-        }
-        (cands, false)
-    };
-
-    // 2. Acquire per-row exclusive write locks in L1 (with L2 NOT held!).
+    // 1-3. Identify, lock in L1 (with L2 not held), and re-read target rows under L2.
     let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
-    for ck in &candidates {
-        if !is_synthetic_heap_key(ck) {
-            acquire_tx_lock(
-                tx,
-                sc,
-                LockKey::PrimaryRow {
-                    table_id,
-                    key: ck.clone(),
-                },
-                lock_timeout,
-            )?;
-        }
-    }
-
-    // 3. Brief L2 locking current re-read (seeing ELR staged writes -> 0 lost updates!).
-    let mut matched: Vec<(Vec<u8>, Vec<Value>)> = {
-        let mut cat = sc.lock();
-        tx.observe_staged_epoch(&cat);
-        if has_subquery {
-            let w = stmt
-                .where_clause
-                .as_ref()
-                .expect("has_subquery implies where");
-            let db_name = ctx.config.database.as_deref().unwrap_or("default");
-            let needs_is = expr_references_info_schema(w);
-            let mut loaded = Vec::with_capacity(candidates.len());
-            for ck in candidates {
-                if let Some(latest_row) =
-                    get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
-                {
-                    loaded.push((ck, latest_row));
-                }
-            }
-            let snap_ctx = SnapshotReadCtx {
-                mvcc: sc.mvcc(),
-                snap_seq: sc.mvcc().visible_seq(),
-                write_buf: Some(&tx.write_buf),
-            };
-            with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs_is,
-                db_name,
-                user_filter,
-                |qs| {
-                    let mut out = Vec::with_capacity(loaded.len());
-                    let mut sq_cache = DmlSubqueryCache::new();
-                    for (ck, latest_row) in loaded {
-                        if eval_single_table_where_with_cache(
-                            qs,
-                            w,
-                            &schema,
-                            &latest_row,
-                            ctx,
-                            params,
-                            &mut sq_cache,
-                        )? {
-                            out.push((ck, latest_row));
-                        }
-                    }
-                    Ok(out)
-                },
-            )?
-        } else {
-            let mut out = Vec::with_capacity(candidates.len());
-            for ck in candidates {
-                if let Some(latest_row) =
-                    get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
-                {
-                    let still_matches = match stmt.where_clause.as_ref() {
-                        Some(w) if !is_point_pk => {
-                            eval_single_table_where(w, &schema, &latest_row, ctx, params)?
-                        }
-                        _ => true,
-                    };
-                    if still_matches {
-                        out.push((ck, latest_row));
-                    }
-                }
-            }
-            out
-        }
-    }; // Release L2!
-
-    sort_and_limit_dml_rows(
-        &mut matched,
+    let matched = select_and_lock_dml_rows_concurrent(
+        tx,
+        sc,
+        table_id,
         &schema,
+        layout_mode,
+        stmt.where_clause.as_ref(),
         &stmt.order_by,
         stmt.limit,
+        has_subquery,
         ctx,
         params,
+        user_filter,
+        lock_timeout,
     )?;
 
     // 4. Evaluate SET assignments & coerce values (zero locks held).
@@ -11667,18 +12480,22 @@ fn exec_update_concurrent(
         let mut cat = sc.lock();
         tx.observe_staged_epoch(&cat);
         let empty_excl: HashSet<&[u8]> = HashSet::new();
-        let items = prepared.iter().map(|u| SeqUpdateCheckItem {
-            old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
-            new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
-            old_row: u.old_row.as_slice(),
-            new_row: u.new_row.as_slice(),
-            changed: u.changed,
-        });
-        validate_update_constraints_sequential(
+        let items: Vec<SeqUpdateCheckItem<'_>> = prepared
+            .iter()
+            .map(|u| SeqUpdateCheckItem {
+                old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
+                new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
+                old_row: u.old_row.as_slice(),
+                new_row: u.new_row.as_slice(),
+                changed: u.changed,
+            })
+            .collect();
+        validate_update_constraints(
             &schema,
-            items,
+            &items,
             pk_changed_any,
             unique_changed_any,
+            !stmt.order_by.is_empty(),
             |probe| match probe {
                 UpdateKeyProbe::Pk(pk) => {
                     pk_exists_in_concurrent_tx(&mut cat, tx, table_id, &schema, pk, &empty_excl)
@@ -11799,184 +12616,21 @@ fn exec_delete_concurrent(
         });
     }
 
-    let (candidates, is_point_pk): (Vec<Vec<u8>>, bool) = if has_subquery {
-        let w = stmt
-            .where_clause
-            .as_ref()
-            .expect("has_subquery implies where");
-        let db_name = ctx.config.database.as_deref().unwrap_or("default");
-        let needs_is = expr_references_info_schema(w);
-        let cands = {
-            let mut cat = sc.lock();
-            let snap_ctx = SnapshotReadCtx {
-                mvcc: sc.mvcc(),
-                snap_seq: sc.mvcc().visible_seq(),
-                write_buf: Some(&tx.write_buf),
-            };
-            with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs_is,
-                db_name,
-                user_filter,
-                |qs| validate_single_table_where_with_store(w, &schema, qs, ctx, params),
-            )?;
-            let all = scan_latest_canonical_rows(
-                &mut cat,
-                &schema,
-                layout_mode,
-                table_id,
-                &tx.write_buf,
-            )?;
-            with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs_is,
-                db_name,
-                user_filter,
-                |qs| {
-                    let mut out = Vec::new();
-                    let mut sq_cache = DmlSubqueryCache::new();
-                    for (ck, row) in all {
-                        if eval_single_table_where_with_cache(
-                            qs,
-                            w,
-                            &schema,
-                            &row,
-                            ctx,
-                            params,
-                            &mut sq_cache,
-                        )? {
-                            out.push(ck);
-                        }
-                    }
-                    Ok(out)
-                },
-            )?
-        };
-        (cands, false)
-    } else if let Some(ref w) = stmt.where_clause
-        && let Some(opt_pk) = try_extract_dml_point_pk(w, &schema, ctx, params)?
-    {
-        match opt_pk {
-            None => {
-                return Ok(QueryOutput::Exec {
-                    matched_rows: 0,
-                    changed_rows: 0,
-                    affected_rows: 0,
-                });
-            }
-            Some(raw_pk) => (vec![raw_pk], true),
-        }
-    } else {
-        let all = {
-            let mut cat = sc.lock();
-            scan_latest_canonical_rows(&mut cat, &schema, layout_mode, table_id, &tx.write_buf)?
-        };
-        let mut cands = Vec::new();
-        for (ck, row) in all {
-            let keep = match stmt.where_clause.as_ref() {
-                Some(w) => eval_single_table_where(w, &schema, &row, ctx, params)?,
-                None => true,
-            };
-            if keep {
-                cands.push(ck);
-            }
-        }
-        (cands, false)
-    };
-
     let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);
-    for ck in &candidates {
-        if !is_synthetic_heap_key(ck) {
-            acquire_tx_lock(
-                tx,
-                sc,
-                LockKey::PrimaryRow {
-                    table_id,
-                    key: ck.clone(),
-                },
-                lock_timeout,
-            )?;
-        }
-    }
-
-    let mut to_delete: Vec<(Vec<u8>, Vec<Value>)> = {
-        let mut cat = sc.lock();
-        tx.observe_staged_epoch(&cat);
-        if has_subquery {
-            let w = stmt
-                .where_clause
-                .as_ref()
-                .expect("has_subquery implies where");
-            let db_name = ctx.config.database.as_deref().unwrap_or("default");
-            let needs_is = expr_references_info_schema(w);
-            let mut loaded = Vec::with_capacity(candidates.len());
-            for ck in candidates {
-                if let Some(latest_row) =
-                    get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
-                {
-                    loaded.push((ck, latest_row));
-                }
-            }
-            let snap_ctx = SnapshotReadCtx {
-                mvcc: sc.mvcc(),
-                snap_seq: sc.mvcc().visible_seq(),
-                write_buf: Some(&tx.write_buf),
-            };
-            with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs_is,
-                db_name,
-                user_filter,
-                |qs| {
-                    let mut out = Vec::with_capacity(loaded.len());
-                    let mut sq_cache = DmlSubqueryCache::new();
-                    for (ck, latest_row) in loaded {
-                        if eval_single_table_where_with_cache(
-                            qs,
-                            w,
-                            &schema,
-                            &latest_row,
-                            ctx,
-                            params,
-                            &mut sq_cache,
-                        )? {
-                            out.push((ck, latest_row));
-                        }
-                    }
-                    Ok(out)
-                },
-            )?
-        } else {
-            let mut out = Vec::with_capacity(candidates.len());
-            for ck in candidates {
-                if let Some(latest_row) =
-                    get_latest_row_overlaid(&mut cat, tx, table_id, &schema, &ck)?
-                {
-                    let still_matches = match stmt.where_clause.as_ref() {
-                        Some(w) if !is_point_pk => {
-                            eval_single_table_where(w, &schema, &latest_row, ctx, params)?
-                        }
-                        _ => true,
-                    };
-                    if still_matches {
-                        out.push((ck, latest_row));
-                    }
-                }
-            }
-            out
-        }
-    };
-
-    sort_and_limit_dml_rows(
-        &mut to_delete,
+    let to_delete = select_and_lock_dml_rows_concurrent(
+        tx,
+        sc,
+        table_id,
         &schema,
+        layout_mode,
+        stmt.where_clause.as_ref(),
         &stmt.order_by,
         stmt.limit,
+        has_subquery,
         ctx,
         params,
+        user_filter,
+        lock_timeout,
     )?;
 
     let count = to_delete.len() as u64;

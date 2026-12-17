@@ -1279,6 +1279,25 @@ impl BoundTable {
 pub struct QueryScope {
     pub tables: Vec<BoundTable>,
     pub total_cols: usize,
+    /// Optional inclusive range limiting which entries in `tables` are visible to column and
+    /// table-alias resolution (used for join `ON` clauses so resolved table indices stay global).
+    visible_tables: Option<std::ops::RangeInclusive<usize>>,
+}
+
+/// Borrowed or scoped-owned handle to a `QueryScope` without cloning derived-table rows.
+enum ScopeRef<'a> {
+    Borrowed(&'a QueryScope),
+    Owned(QueryScope),
+}
+
+impl ScopeRef<'_> {
+    #[inline]
+    fn as_ref(&self) -> &QueryScope {
+        match self {
+            Self::Borrowed(scope) => scope,
+            Self::Owned(scope) => scope,
+        }
+    }
 }
 
 impl QueryScope {
@@ -1301,14 +1320,33 @@ impl QueryScope {
                 source: BoundTableSource::UserTable,
             }],
             total_cols,
+            visible_tables: None,
+        }
+    }
+
+    #[inline]
+    fn visible_bounds(&self) -> (usize, usize) {
+        match &self.visible_tables {
+            Some(range) => {
+                let start = (*range.start()).min(self.tables.len());
+                let end = range
+                    .end()
+                    .saturating_add(1)
+                    .min(self.tables.len())
+                    .max(start);
+                (start, end)
+            }
+            None => (0, self.tables.len()),
         }
     }
 
     pub fn find_table_by_alias(&self, alias: &str) -> Option<(usize, &BoundTable)> {
-        self.tables
+        let (start, end) = self.visible_bounds();
+        self.tables[start..end]
             .iter()
             .enumerate()
             .find(|(_, t)| t.alias.eq_ignore_ascii_case(alias))
+            .map(|(rel, t)| (start + rel, t))
     }
 
     /// Resolves `(table?, column)` into `(table_idx, local_col_idx, global_col_idx)`.
@@ -1335,8 +1373,9 @@ impl QueryScope {
             };
             Ok((t_idx, local_idx, bt.col_offset + local_idx))
         } else {
+            let (start, end) = self.visible_bounds();
             let mut found: Option<(usize, usize, usize)> = None;
-            for (t_idx, bt) in self.tables.iter().enumerate() {
+            for (rel, bt) in self.tables[start..end].iter().enumerate() {
                 if let Some((local_idx, _)) = bt.schema.find_column(column.name.as_ref()) {
                     if found.is_some() {
                         return Err(SqlError::ambiguous_column(
@@ -1345,7 +1384,7 @@ impl QueryScope {
                             Some(column.span),
                         ));
                     }
-                    found = Some((t_idx, local_idx, bt.col_offset + local_idx));
+                    found = Some((start + rel, local_idx, bt.col_offset + local_idx));
                 }
             }
             found.ok_or_else(|| {
@@ -8280,6 +8319,7 @@ fn eval_f64_arith(op: BinaryOp, a: f64, b: f64) -> f64 {
     })
 }
 
+#[derive(Clone, Copy)]
 enum SumAcc {
     Empty,
     Int(i128),
@@ -8288,6 +8328,42 @@ enum SumAcc {
 }
 
 impl SumAcc {
+    fn from_eval(
+        val: &EvalValue<'_>,
+        func_name: &str,
+        span: Span,
+    ) -> Result<(Self, u64), SqlError> {
+        match val {
+            EvalValue::Null => Ok((Self::Empty, 0)),
+            EvalValue::Int(n) => Ok((Self::Int(*n), 1)),
+            EvalValue::Bool(b) => Ok((Self::Int(i128::from(*b)), 1)),
+            EvalValue::Decimal(d) => Ok((Self::Decimal(*d), 1)),
+            EvalValue::Float(f) => Ok((Self::Float(*f), 1)),
+            EvalValue::Text(_) | EvalValue::Date(_) | EvalValue::DateTime(_) => Err(
+                SqlError::type_error(format!("{func_name} requires numeric argument"), Some(span)),
+            ),
+        }
+    }
+
+    fn combine_checked(self, rhs: Self) -> Option<Self> {
+        match (self, rhs) {
+            (Self::Empty, other) | (other, Self::Empty) => Some(other),
+            (Self::Int(a), Self::Int(b)) => a.checked_add(b).map(Self::Int),
+            (Self::Int(a), Self::Decimal(b)) => {
+                DecimalVal::from_i128(a).checked_add(b).map(Self::Decimal)
+            }
+            (Self::Decimal(a), Self::Int(b)) => {
+                a.checked_add(DecimalVal::from_i128(b)).map(Self::Decimal)
+            }
+            (Self::Decimal(a), Self::Decimal(b)) => a.checked_add(b).map(Self::Decimal),
+            (Self::Float(a), Self::Float(b)) => Some(Self::Float(a + b)),
+            (Self::Float(a), Self::Int(b)) => Some(Self::Float(a + (b as f64))),
+            (Self::Int(a), Self::Float(b)) => Some(Self::Float((a as f64) + b)),
+            (Self::Float(a), Self::Decimal(b)) => Some(Self::Float(a + b.to_f64())),
+            (Self::Decimal(a), Self::Float(b)) => Some(Self::Float(a.to_f64() + b)),
+        }
+    }
+
     fn add_value(&mut self, val: &Value, func_name: &str, span: Span) -> Result<bool, SqlError> {
         let ev = value_to_eval(val);
         self.add_eval(&ev, func_name, span)
@@ -8911,6 +8987,7 @@ struct BaseTablePlan {
 #[derive(Debug, Clone)]
 struct JoinStepPlan<'a> {
     join_idx: usize,
+    on_chain_start: usize,
     method: JoinAccessMethod<'a>,
     possible_keys: Vec<String>,
 }
@@ -10016,6 +10093,7 @@ fn is_join_probe_compatible(outer_type: ColumnType, inner_type: ColumnType) -> b
 #[allow(clippy::too_many_arguments)]
 fn plan_join_step<'a>(
     join_idx: usize,
+    on_chain_start: usize,
     target_table_idx: usize,
     join_type: JoinType,
     on_expr: Option<&'a Expr<'a>>,
@@ -10032,6 +10110,7 @@ fn plan_join_step<'a>(
     {
         return Ok(JoinStepPlan {
             join_idx,
+            on_chain_start,
             method: JoinAccessMethod::NestedLoopScan,
             possible_keys: Vec::new(),
         });
@@ -10223,6 +10302,7 @@ fn plan_join_step<'a>(
 
     Ok(JoinStepPlan {
         join_idx,
+        on_chain_start,
         method: best.map_or(JoinAccessMethod::NestedLoopScan, |(_, _, m)| m),
         possible_keys,
     })
@@ -10646,11 +10726,19 @@ fn bind_table_ref_exec(
     }
 }
 
-fn on_clause_validation_scope(
-    scope: &QueryScope,
+fn on_clause_scope<'a>(
+    scope: &'a QueryScope,
     range: std::ops::RangeInclusive<usize>,
-) -> QueryScope {
-    let tables = scope.tables[range]
+) -> ScopeRef<'a> {
+    if !scope.tables.is_empty()
+        && *range.start() == 0
+        && *range.end() + 1 == scope.tables.len()
+        && scope.visible_tables.is_none()
+    {
+        return ScopeRef::Borrowed(scope);
+    }
+    let tables = scope
+        .tables
         .iter()
         .map(|bt| BoundTable {
             table_name: bt.table_name.clone(),
@@ -10660,13 +10748,21 @@ fn on_clause_validation_scope(
             has_pk_map: bt.has_pk_map,
             col_offset: bt.col_offset,
             nullable_from_join: bt.nullable_from_join,
-            source: BoundTableSource::UserTable,
+            source: match &bt.source {
+                BoundTableSource::UserTable => BoundTableSource::UserTable,
+                BoundTableSource::VirtualTable => BoundTableSource::VirtualTable,
+                BoundTableSource::Derived { .. } => BoundTableSource::Derived { rows: Vec::new() },
+                BoundTableSource::Cte { rows } => BoundTableSource::Cte {
+                    rows: Arc::clone(rows),
+                },
+            },
         })
         .collect();
-    QueryScope {
+    ScopeRef::Owned(QueryScope {
         tables,
         total_cols: scope.total_cols,
-    }
+        visible_tables: Some(range),
+    })
 }
 
 /// Returns `true` if table `t_idx` in `FROM` + `joins` can be NULL-extended by a `LEFT` or
@@ -10745,6 +10841,7 @@ fn build_query_scope_readonly(
     Ok(QueryScope {
         tables,
         total_cols: offset,
+        visible_tables: None,
     })
 }
 
@@ -10810,6 +10907,7 @@ fn build_query_scope_infer(
     Ok(QueryScope {
         tables,
         total_cols: offset,
+        visible_tables: None,
     })
 }
 
@@ -10875,6 +10973,7 @@ fn build_query_scope_exec(
     Ok(QueryScope {
         tables,
         total_cols: offset,
+        visible_tables: None,
     })
 }
 
@@ -11293,9 +11392,16 @@ fn collect_all_needed_cols(
             }
         }
     }
-    for j in &stmt.joins {
+    let mut chain_t0 = 0usize;
+    for (j_idx, j) in stmt.joins.iter().enumerate() {
+        let t_idx = j_idx + 1;
+        if j.is_comma {
+            chain_t0 = t_idx;
+            continue;
+        }
         if let Some(ref on) = j.on {
-            record_expr_deps_with_aliases(on, scope, None, &mut needed);
+            let on_scope = on_clause_scope(scope, chain_t0..=t_idx);
+            record_expr_deps_with_aliases(on, on_scope.as_ref(), None, &mut needed);
         }
     }
     if let Some(ref w) = stmt.where_clause {
@@ -11338,10 +11444,10 @@ fn build_plan<'a>(
             continue;
         }
         if let Some(ref on) = j.on {
-            let on_scope = on_clause_validation_scope(&scope, chain_t0..=t_idx);
+            let on_scope = on_clause_scope(&scope, chain_t0..=t_idx);
             validate_expr_full(
                 on,
-                Some(&on_scope),
+                Some(on_scope.as_ref()),
                 None,
                 Some(store),
                 outer,
@@ -11442,14 +11548,24 @@ fn build_plan<'a>(
     )?;
 
     let mut joins = Vec::with_capacity(stmt.joins.len());
+    let mut plan_chain_t0 = 0usize;
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
+        if join.is_comma {
+            plan_chain_t0 = t_idx;
+        }
+        let on_scope = if join.on.is_some() {
+            on_clause_scope(&scope, plan_chain_t0..=t_idx)
+        } else {
+            ScopeRef::Borrowed(&scope)
+        };
         joins.push(plan_join_step(
             j_idx,
+            plan_chain_t0,
             t_idx,
             join.join_type,
             join.on.as_ref(),
-            &scope,
+            on_scope.as_ref(),
             &needed[t_idx],
             ctx,
             params,
@@ -11993,10 +12109,10 @@ fn validate_select_inner(
             continue;
         }
         if let Some(ref on) = j.on {
-            let on_scope = on_clause_validation_scope(&scope, chain_t0..=t_idx);
+            let on_scope = on_clause_scope(&scope, chain_t0..=t_idx);
             validate_expr_full(
                 on,
-                Some(&on_scope),
+                Some(on_scope.as_ref()),
                 None,
                 Some(store),
                 outer,
@@ -13573,6 +13689,11 @@ fn execute_select_inner(
                     let inner_bt = &plan.scope.tables[target_idx];
                     let left_width = inner_bt.col_offset;
                     let inner_width = inner_bt.schema.columns.len();
+                    let on_scope = if join_clause.on.is_some() {
+                        on_clause_scope(&plan.scope, chain_t0..=target_idx)
+                    } else {
+                        ScopeRef::Borrowed(&plan.scope)
+                    };
                     let inner_needed_mask =
                         needed_cols_to_mask(&plan.needed[target_idx], inner_width);
                     let right_rows: Vec<Vec<Value>> = match &inner_bt.source {
@@ -13614,7 +13735,7 @@ fn execute_select_inner(
                                 };
                                 eval_bool_with_upsert(
                                     on_expr,
-                                    Some(&plan.scope),
+                                    Some(on_scope.as_ref()),
                                     EvalSource::Row(&joined),
                                     None,
                                     ctx,
@@ -13679,6 +13800,11 @@ fn execute_select_inner(
                 let target_idx = step.join_idx + 1;
                 let inner_bt = &plan.scope.tables[target_idx];
                 let inner_width = inner_bt.schema.columns.len();
+                let on_scope = if join_clause.on.is_some() {
+                    on_clause_scope(&plan.scope, step.on_chain_start..=target_idx)
+                } else {
+                    ScopeRef::Borrowed(&plan.scope)
+                };
 
                 if join_clause.join_type == JoinType::Right {
                     let left_width = inner_bt.col_offset;
@@ -13722,7 +13848,7 @@ fn execute_select_inner(
                                 };
                                 eval_bool_with_upsert(
                                     on_expr,
-                                    Some(&plan.scope),
+                                    Some(on_scope.as_ref()),
                                     EvalSource::Row(&joined),
                                     None,
                                     ctx,
@@ -13876,7 +14002,7 @@ fn execute_select_inner(
                                 };
                                 let ev = eval_expr_with_upsert(
                                     outer_expr,
-                                    Some(&plan.scope),
+                                    Some(on_scope.as_ref()),
                                     EvalSource::Row(&outer),
                                     None,
                                     ctx,
@@ -13940,7 +14066,7 @@ fn execute_select_inner(
                                 };
                                 eval_bool_with_upsert(
                                     on_expr,
-                                    Some(&plan.scope),
+                                    Some(on_scope.as_ref()),
                                     EvalSource::Row(&outer),
                                     None,
                                     ctx,
@@ -14094,7 +14220,7 @@ fn execute_select_inner(
                                             };
                                             let ev = eval_expr_with_upsert(
                                                 oe,
-                                                Some(&plan.scope),
+                                                Some(on_scope.as_ref()),
                                                 EvalSource::Row(outer),
                                                 None,
                                                 ctx,
@@ -14163,7 +14289,7 @@ fn execute_select_inner(
                             };
                             eval_bool_with_upsert(
                                 on_expr,
-                                Some(&plan.scope),
+                                Some(on_scope.as_ref()),
                                 EvalSource::Row(&joined),
                                 None,
                                 ctx,
@@ -14951,6 +15077,119 @@ fn window_frame_bounds(
     }
 }
 
+/// Monotonic two-stack sliding-window aggregate queue (SWAG) supporting any associative binary
+/// combine operation without subtraction. Each element in a partition of length `P` is pushed at
+/// most once, moved from `in_stack` to `out_stack` at most once, and popped at most once (`O(P)`).
+struct SlidingWindowAgg<T> {
+    out_stack: Vec<T>,
+    in_stack: Vec<(T, T)>,
+    win_lo: usize,
+    win_hi: usize,
+}
+
+impl<T: Clone> SlidingWindowAgg<T> {
+    fn new() -> Self {
+        Self {
+            out_stack: Vec::new(),
+            in_stack: Vec::new(),
+            win_lo: 0,
+            win_hi: 0,
+        }
+    }
+
+    fn clear_at(&mut self, pos: usize) {
+        self.out_stack.clear();
+        self.in_stack.clear();
+        self.win_lo = pos;
+        self.win_hi = pos;
+    }
+
+    fn push(&mut self, elem: T, combine: &impl Fn(&T, &T) -> T) {
+        let agg = match self.in_stack.last() {
+            Some((_, prev_agg)) => combine(prev_agg, &elem),
+            None => elem.clone(),
+        };
+        self.in_stack.push((elem, agg));
+        self.win_hi += 1;
+    }
+
+    fn pop_front(&mut self, combine: &impl Fn(&T, &T) -> T) {
+        debug_assert!(self.win_lo < self.win_hi);
+        if self.out_stack.is_empty() {
+            while let Some((elem, _)) = self.in_stack.pop() {
+                if self.in_stack.is_empty() {
+                    self.win_lo += 1;
+                    return;
+                }
+                let agg = match self.out_stack.last() {
+                    Some(suffix_agg) => combine(&elem, suffix_agg),
+                    None => elem,
+                };
+                self.out_stack.push(agg);
+            }
+            unreachable!("SlidingWindowAgg::pop_front called on empty window");
+        }
+        self.out_stack.pop();
+        self.win_lo += 1;
+    }
+
+    fn query(&self, combine: &impl Fn(&T, &T) -> T) -> Option<T> {
+        match (self.out_stack.last(), self.in_stack.last()) {
+            (Some(left), Some((_, right))) => Some(combine(left, right)),
+            (Some(left), None) => Some(left.clone()),
+            (None, Some((_, right))) => Some(right.clone()),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SumWindowState {
+    acc: Option<SumAcc>,
+    count: u64,
+}
+
+impl SumWindowState {
+    fn from_eval(val: &EvalValue<'_>, func_name: &str, span: Span) -> Result<Self, SqlError> {
+        let (acc, count) = SumAcc::from_eval(val, func_name, span)?;
+        Ok(Self {
+            acc: Some(acc),
+            count,
+        })
+    }
+
+    fn combine(lhs: &Self, rhs: &Self) -> Self {
+        Self {
+            acc: lhs
+                .acc
+                .and_then(|a| rhs.acc.and_then(|b| a.combine_checked(b))),
+            count: lhs.count + rhs.count,
+        }
+    }
+}
+
+#[inline]
+fn combine_minmax_idx(
+    left: &Option<usize>,
+    right: &Option<usize>,
+    vals: &[Value],
+    is_max: bool,
+) -> Option<usize> {
+    match (*left, *right) {
+        (None, r) => r,
+        (l, None) => l,
+        (Some(li), Some(ri)) => {
+            let ord = sql_cmp_values(&vals[ri], &vals[li]);
+            let better = if is_max {
+                ord == Ordering::Greater
+            } else {
+                ord == Ordering::Less
+            };
+            if better { Some(ri) } else { Some(li) }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_windows<'a>(
     expanded: &[ExpandedSelectItem<'a>],
@@ -15257,9 +15496,18 @@ fn evaluate_windows<'a>(
                         }
                     }
 
+                    let is_full_partition = effective_frame.start
+                        == WindowFrameBound::UnboundedPreceding
+                        && effective_frame.end == WindowFrameBound::UnboundedFollowing;
+                    let is_prefix_frame =
+                        effective_frame.start == WindowFrameBound::UnboundedPreceding;
+
                     match func {
                         WindowFunc::CountStar => {
                             for i in 0..len {
+                                if (i & 0xFF) == 0 {
+                                    ctx.check_cancelled()?;
+                                }
                                 let cnt = window_frame_bounds(
                                     effective_frame,
                                     i,
@@ -15300,67 +15548,189 @@ fn evaluate_windows<'a>(
                                     Some(&mut sq),
                                 )?);
                             }
-                            for i in 0..len {
-                                if (i & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                let bounds = window_frame_bounds(
-                                    effective_frame,
-                                    i,
-                                    len,
-                                    &peer_lo,
-                                    &peer_hi,
-                                );
-                                let val =
-                                    match func {
-                                        WindowFunc::FirstValue => bounds
-                                            .map_or(Value::Null, |(lo, _)| part_vals[lo].clone()),
-                                        WindowFunc::LastValue => bounds
-                                            .map_or(Value::Null, |(_, hi)| part_vals[hi].clone()),
-                                        WindowFunc::Count => {
-                                            let cnt = bounds.map_or(0i64, |(lo, hi)| {
-                                                part_vals[lo..=hi]
-                                                    .iter()
-                                                    .filter(|v| !matches!(v, Value::Null))
-                                                    .count()
-                                                    as i64
-                                            });
-                                            Value::BigInt(cnt)
+                            match func {
+                                WindowFunc::FirstValue => {
+                                    for i in 0..len {
+                                        if (i & 0xFF) == 0 {
+                                            ctx.check_cancelled()?;
                                         }
-                                        WindowFunc::Min | WindowFunc::Max => {
-                                            if let Some((lo, hi)) = bounds {
-                                                let mut best: Option<&Value> = None;
-                                                for v in &part_vals[lo..=hi] {
-                                                    if matches!(v, Value::Null) {
-                                                        continue;
-                                                    }
-                                                    match best {
-                                                        None => best = Some(v),
-                                                        Some(cur) => {
-                                                            let ord = sql_cmp_values(v, cur);
-                                                            let better = match func {
-                                                                WindowFunc::Min => {
-                                                                    ord == Ordering::Less
-                                                                }
-                                                                WindowFunc::Max => {
-                                                                    ord == Ordering::Greater
-                                                                }
-                                                                _ => unreachable!(),
-                                                            };
-                                                            if better {
-                                                                best = Some(v);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                best.cloned().unwrap_or(Value::Null)
-                                            } else {
-                                                Value::Null
+                                        out_vals[items[i].0] = window_frame_bounds(
+                                            effective_frame,
+                                            i,
+                                            len,
+                                            &peer_lo,
+                                            &peer_hi,
+                                        )
+                                        .map_or(Value::Null, |(lo, _)| part_vals[lo].clone());
+                                    }
+                                }
+                                WindowFunc::LastValue => {
+                                    for i in 0..len {
+                                        if (i & 0xFF) == 0 {
+                                            ctx.check_cancelled()?;
+                                        }
+                                        out_vals[items[i].0] = window_frame_bounds(
+                                            effective_frame,
+                                            i,
+                                            len,
+                                            &peer_lo,
+                                            &peer_hi,
+                                        )
+                                        .map_or(Value::Null, |(_, hi)| part_vals[hi].clone());
+                                    }
+                                }
+                                WindowFunc::Count => {
+                                    let mut prefix_non_null = Vec::with_capacity(len + 1);
+                                    prefix_non_null.push(0i64);
+                                    let mut non_null_acc = 0i64;
+                                    for v in &part_vals {
+                                        if !matches!(v, Value::Null) {
+                                            non_null_acc += 1;
+                                        }
+                                        prefix_non_null.push(non_null_acc);
+                                    }
+                                    for i in 0..len {
+                                        if (i & 0xFF) == 0 {
+                                            ctx.check_cancelled()?;
+                                        }
+                                        let cnt = window_frame_bounds(
+                                            effective_frame,
+                                            i,
+                                            len,
+                                            &peer_lo,
+                                            &peer_hi,
+                                        )
+                                        .map_or(
+                                            0i64,
+                                            |(lo, hi)| {
+                                                prefix_non_null[hi + 1] - prefix_non_null[lo]
+                                            },
+                                        );
+                                        out_vals[items[i].0] = Value::BigInt(cnt);
+                                    }
+                                }
+                                WindowFunc::Min | WindowFunc::Max => {
+                                    let is_max = matches!(func, WindowFunc::Max);
+                                    if is_full_partition && len > 0 {
+                                        let mut best: Option<usize> = None;
+                                        for (k, v) in part_vals.iter().enumerate() {
+                                            if (k & 0xFF) == 0 {
+                                                ctx.check_cancelled()?;
+                                            }
+                                            if !matches!(v, Value::Null) {
+                                                best = combine_minmax_idx(
+                                                    &best,
+                                                    &Some(k),
+                                                    &part_vals,
+                                                    is_max,
+                                                );
                                             }
                                         }
-                                        _ => unreachable!(),
-                                    };
-                                out_vals[items[i].0] = val;
+                                        let val =
+                                            best.map_or(Value::Null, |idx| part_vals[idx].clone());
+                                        for &(row_idx, _) in &items {
+                                            out_vals[row_idx] = val.clone();
+                                        }
+                                    } else if is_prefix_frame {
+                                        let mut best: Option<usize> = None;
+                                        let mut next_idx = 0usize;
+                                        for i in 0..len {
+                                            if (i & 0xFF) == 0 {
+                                                ctx.check_cancelled()?;
+                                            }
+                                            if let Some((lo, hi)) = window_frame_bounds(
+                                                effective_frame,
+                                                i,
+                                                len,
+                                                &peer_lo,
+                                                &peer_hi,
+                                            ) {
+                                                debug_assert_eq!(lo, 0);
+                                                while next_idx <= hi {
+                                                    if (next_idx & 0xFF) == 0 {
+                                                        ctx.check_cancelled()?;
+                                                    }
+                                                    if !matches!(part_vals[next_idx], Value::Null) {
+                                                        best = combine_minmax_idx(
+                                                            &best,
+                                                            &Some(next_idx),
+                                                            &part_vals,
+                                                            is_max,
+                                                        );
+                                                    }
+                                                    next_idx += 1;
+                                                }
+                                                out_vals[items[i].0] = best
+                                                    .map_or(Value::Null, |idx| {
+                                                        part_vals[idx].clone()
+                                                    });
+                                            } else {
+                                                out_vals[items[i].0] = Value::Null;
+                                            }
+                                        }
+                                    } else {
+                                        let combine = |l: &Option<usize>, r: &Option<usize>| {
+                                            combine_minmax_idx(l, r, &part_vals, is_max)
+                                        };
+                                        let mut swag: SlidingWindowAgg<Option<usize>> =
+                                            SlidingWindowAgg::new();
+                                        let mut prev_bounds: Option<(usize, usize)> = None;
+                                        let mut prev_best: Option<usize> = None;
+                                        for i in 0..len {
+                                            if (i & 0xFF) == 0 {
+                                                ctx.check_cancelled()?;
+                                            }
+                                            if let Some((lo, hi)) = window_frame_bounds(
+                                                effective_frame,
+                                                i,
+                                                len,
+                                                &peer_lo,
+                                                &peer_hi,
+                                            ) {
+                                                let best = if prev_bounds == Some((lo, hi)) {
+                                                    prev_best
+                                                } else {
+                                                    let target_hi = hi + 1;
+                                                    if lo >= swag.win_hi {
+                                                        swag.clear_at(lo);
+                                                    } else {
+                                                        while swag.win_lo < lo {
+                                                            if (swag.win_lo & 0xFF) == 0 {
+                                                                ctx.check_cancelled()?;
+                                                            }
+                                                            swag.pop_front(&combine);
+                                                        }
+                                                    }
+                                                    while swag.win_hi < target_hi {
+                                                        if (swag.win_hi & 0xFF) == 0 {
+                                                            ctx.check_cancelled()?;
+                                                        }
+                                                        let elem = if matches!(
+                                                            part_vals[swag.win_hi],
+                                                            Value::Null
+                                                        ) {
+                                                            None
+                                                        } else {
+                                                            Some(swag.win_hi)
+                                                        };
+                                                        swag.push(elem, &combine);
+                                                    }
+                                                    let res = swag.query(&combine).flatten();
+                                                    prev_bounds = Some((lo, hi));
+                                                    prev_best = res;
+                                                    res
+                                                };
+                                                out_vals[items[i].0] = best
+                                                    .map_or(Value::Null, |idx| {
+                                                        part_vals[idx].clone()
+                                                    });
+                                            } else {
+                                                out_vals[items[i].0] = Value::Null;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => unreachable!(),
                             }
                         }
                         WindowFunc::Sum | WindowFunc::Avg => {
@@ -15390,43 +15760,154 @@ fn evaluate_windows<'a>(
                                 )?;
                                 part_evals.push(ev.into_owned());
                             }
-                            for i in 0..len {
-                                if (i & 0xFF) == 0 {
-                                    ctx.check_cancelled()?;
-                                }
-                                let bounds = window_frame_bounds(
-                                    effective_frame,
-                                    i,
-                                    len,
-                                    &peer_lo,
-                                    &peer_hi,
-                                );
-                                let val = if let Some((lo, hi)) = bounds {
+                            let func_name = match func {
+                                WindowFunc::Sum => "SUM",
+                                WindowFunc::Avg => "AVG",
+                                _ => unreachable!(),
+                            };
+                            let finalize_acc =
+                                |acc: SumAcc, count: u64| -> Result<Value, SqlError> {
                                     match func {
                                         WindowFunc::Sum => {
-                                            let mut acc = SumAcc::Empty;
-                                            for ev in &part_evals[lo..=hi] {
-                                                let _ = acc.add_eval(ev, "SUM", win_expr.span)?;
-                                            }
-                                            acc.finalize_sum_eval().to_sql_value(win_expr.span)?
+                                            acc.finalize_sum_eval().to_sql_value(win_expr.span)
                                         }
-                                        WindowFunc::Avg => {
-                                            let mut acc = SumAcc::Empty;
-                                            let mut count = 0u64;
-                                            for ev in &part_evals[lo..=hi] {
-                                                if acc.add_eval(ev, "AVG", win_expr.span)? {
-                                                    count += 1;
-                                                }
-                                            }
-                                            acc.finalize_avg_eval(count, win_expr.span)?
-                                                .to_sql_value(win_expr.span)?
-                                        }
+                                        WindowFunc::Avg => acc
+                                            .finalize_avg_eval(count, win_expr.span)?
+                                            .to_sql_value(win_expr.span),
                                         _ => unreachable!(),
                                     }
-                                } else {
-                                    Value::Null
                                 };
-                                out_vals[items[i].0] = val;
+                            if is_full_partition && len > 0 {
+                                let mut acc = SumAcc::Empty;
+                                let mut count = 0u64;
+                                for (k, ev) in part_evals.iter().enumerate() {
+                                    if (k & 0xFF) == 0 {
+                                        ctx.check_cancelled()?;
+                                    }
+                                    if acc.add_eval(ev, func_name, win_expr.span)? {
+                                        count += 1;
+                                    }
+                                }
+                                let val = finalize_acc(acc, count)?;
+                                for &(row_idx, _) in &items {
+                                    out_vals[row_idx] = val.clone();
+                                }
+                            } else if is_prefix_frame {
+                                let mut acc = SumAcc::Empty;
+                                let mut count = 0u64;
+                                let mut next_idx = 0usize;
+                                let mut prev_bounds: Option<(usize, usize)> = None;
+                                let mut prev_val = Value::Null;
+                                for i in 0..len {
+                                    if (i & 0xFF) == 0 {
+                                        ctx.check_cancelled()?;
+                                    }
+                                    let val = if let Some((lo, hi)) = window_frame_bounds(
+                                        effective_frame,
+                                        i,
+                                        len,
+                                        &peer_lo,
+                                        &peer_hi,
+                                    ) {
+                                        debug_assert_eq!(lo, 0);
+                                        if prev_bounds == Some((lo, hi)) {
+                                            prev_val.clone()
+                                        } else {
+                                            while next_idx <= hi {
+                                                if (next_idx & 0xFF) == 0 {
+                                                    ctx.check_cancelled()?;
+                                                }
+                                                if acc.add_eval(
+                                                    &part_evals[next_idx],
+                                                    func_name,
+                                                    win_expr.span,
+                                                )? {
+                                                    count += 1;
+                                                }
+                                                next_idx += 1;
+                                            }
+                                            let v = finalize_acc(acc, count)?;
+                                            prev_bounds = Some((lo, hi));
+                                            prev_val = v.clone();
+                                            v
+                                        }
+                                    } else {
+                                        Value::Null
+                                    };
+                                    out_vals[items[i].0] = val;
+                                }
+                            } else {
+                                let mut swag: SlidingWindowAgg<SumWindowState> =
+                                    SlidingWindowAgg::new();
+                                let mut prev_bounds: Option<(usize, usize)> = None;
+                                let mut prev_val = Value::Null;
+                                for i in 0..len {
+                                    if (i & 0xFF) == 0 {
+                                        ctx.check_cancelled()?;
+                                    }
+                                    let val = if let Some((lo, hi)) = window_frame_bounds(
+                                        effective_frame,
+                                        i,
+                                        len,
+                                        &peer_lo,
+                                        &peer_hi,
+                                    ) {
+                                        if prev_bounds == Some((lo, hi)) {
+                                            prev_val.clone()
+                                        } else {
+                                            let target_hi = hi + 1;
+                                            if lo >= swag.win_hi {
+                                                swag.clear_at(lo);
+                                            } else {
+                                                while swag.win_lo < lo {
+                                                    if (swag.win_lo & 0xFF) == 0 {
+                                                        ctx.check_cancelled()?;
+                                                    }
+                                                    swag.pop_front(&SumWindowState::combine);
+                                                }
+                                            }
+                                            while swag.win_hi < target_hi {
+                                                if (swag.win_hi & 0xFF) == 0 {
+                                                    ctx.check_cancelled()?;
+                                                }
+                                                let elem = SumWindowState::from_eval(
+                                                    &part_evals[swag.win_hi],
+                                                    func_name,
+                                                    win_expr.span,
+                                                )?;
+                                                swag.push(elem, &SumWindowState::combine);
+                                            }
+                                            let state = swag
+                                                .query(&SumWindowState::combine)
+                                                .expect("non-empty window frame");
+                                            let (acc, count) = if let Some(acc) = state.acc {
+                                                (acc, state.count)
+                                            } else {
+                                                // Rare intermediate overflow during associative combine:
+                                                // re-verify exact left-to-right accumulation for this frame.
+                                                let mut exact_acc = SumAcc::Empty;
+                                                let mut exact_count = 0u64;
+                                                for ev in &part_evals[lo..=hi] {
+                                                    if exact_acc.add_eval(
+                                                        ev,
+                                                        func_name,
+                                                        win_expr.span,
+                                                    )? {
+                                                        exact_count += 1;
+                                                    }
+                                                }
+                                                (exact_acc, exact_count)
+                                            };
+                                            let v = finalize_acc(acc, count)?;
+                                            prev_bounds = Some((lo, hi));
+                                            prev_val = v.clone();
+                                            v
+                                        }
+                                    } else {
+                                        Value::Null
+                                    };
+                                    out_vals[items[i].0] = val;
+                                }
                             }
                         }
                         _ => unreachable!(),
@@ -15858,6 +16339,11 @@ fn execute_streaming_single_join(
     let inner_bt = &plan.scope.tables[1];
     let inner_width = inner_bt.schema.columns.len();
     let is_anti_join = anti_join_term_idx.is_some();
+    let on_scope = if join_clause.on.is_some() {
+        on_clause_scope(&plan.scope, step.on_chain_start..=1)
+    } else {
+        ScopeRef::Borrowed(&plan.scope)
+    };
 
     let (fast_pk_roots, fast_sec_roots, inner_needed_mask) = match &step.method {
         JoinAccessMethod::PrimaryEqRef {
@@ -16030,7 +16516,7 @@ fn execute_streaming_single_join(
                     } else {
                         let ev = eval_expr_inner(
                             outer_expr,
-                            Some(&plan.scope),
+                            Some(on_scope.as_ref()),
                             EvalSource::Row(&outer),
                             None,
                             ctx,
@@ -16082,7 +16568,7 @@ fn execute_streaming_single_join(
                         } else if let Some(ref on_expr) = join_clause.on {
                             eval_bool_inner(
                                 on_expr,
-                                Some(&plan.scope),
+                                Some(on_scope.as_ref()),
                                 EvalSource::Row(&outer),
                                 None,
                                 ctx,
@@ -16170,7 +16656,7 @@ fn execute_streaming_single_join(
                                 JoinKeySource::OuterExpr(oe) => {
                                     let ev = eval_expr_inner(
                                         oe,
-                                        Some(&plan.scope),
+                                        Some(on_scope.as_ref()),
                                         EvalSource::Row(&outer),
                                         None,
                                         ctx,
@@ -16231,7 +16717,7 @@ fn execute_streaming_single_join(
                         } else if let Some(ref on_expr) = join_clause.on {
                             eval_bool_inner(
                                 on_expr,
-                                Some(&plan.scope),
+                                Some(on_scope.as_ref()),
                                 EvalSource::Row(&joined),
                                 None,
                                 ctx,
@@ -16387,9 +16873,16 @@ fn collect_table_needed_without_where_filter(
             }
         }
     }
-    for j in &stmt.joins {
+    let mut chain_t0 = 0usize;
+    for (j_idx, j) in stmt.joins.iter().enumerate() {
+        let t_idx = j_idx + 1;
+        if j.is_comma {
+            chain_t0 = t_idx;
+            continue;
+        }
         if let Some(ref on) = j.on {
-            record_expr_deps_with_aliases(on, scope, None, &mut all_needed);
+            let on_scope = on_clause_scope(scope, chain_t0..=t_idx);
+            record_expr_deps_with_aliases(on, on_scope.as_ref(), None, &mut all_needed);
         }
     }
     for term in remaining_base_terms {
@@ -16429,11 +16922,18 @@ fn collect_inner_needed_without_this_on(
             }
         }
     }
+    let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
+        let t_idx = j_idx + 1;
+        if j.is_comma {
+            chain_t0 = t_idx;
+            continue;
+        }
         if j_idx != skip_join_idx
             && let Some(ref on) = j.on
         {
-            record_expr_deps_with_aliases(on, scope, None, &mut all_needed);
+            let on_scope = on_clause_scope(scope, chain_t0..=t_idx);
+            record_expr_deps_with_aliases(on, on_scope.as_ref(), None, &mut all_needed);
         }
     }
     if let Some(ref w) = stmt.where_clause {
