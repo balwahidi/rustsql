@@ -1716,6 +1716,7 @@ impl Session {
         if matches!(stmt, Statement::ShowWarnings) {
             return Ok(self.exec_show_warnings());
         }
+        self.last_warnings.clear();
 
         // Stage 7: check cancellation & privileges BEFORE executing DML/DDL/queries.
         if let Err(err) = self
@@ -1826,12 +1827,9 @@ impl Session {
             Statement::KillQuery { connection_id, .. } => self.exec_kill_query(*connection_id),
         };
 
-        match &result {
-            Ok(_) => self.last_warnings.clear(),
-            Err(err) => {
-                self.last_info = None;
-                self.record_error_warning(err);
-            }
+        if let Err(err) = &result {
+            self.last_info = None;
+            self.record_error_warning(err);
         }
         result
     }
