@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq;
 use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
-    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute_with_meta,
+    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute_full,
     write_binary_resultset, write_stmt_prepare_response,
 };
 use crate::catalog::SharedCatalog;
@@ -987,7 +987,16 @@ pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
 
 fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &str) {
     write_lenenc_str(buf, b"def");
-    let db = if col.table.is_empty() { "" } else { schema };
+    let db = match col.schema.as_deref() {
+        Some(s) => s,
+        None => {
+            if col.table.is_empty() {
+                ""
+            } else {
+                schema
+            }
+        }
+    };
     write_lenenc_str(buf, db.as_bytes());
     write_lenenc_str(buf, col.table.as_bytes());
     write_lenenc_str(buf, col.table.as_bytes());
@@ -1647,29 +1656,60 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         return;
     };
 
-    // Validate requested initial database (if non-empty).
-    if let Some(ref db) = resp.database
-        && db != &ctx.database
-    {
-        // Flush fast-auth success before sending terminal ERR on next_seq.
-        let _ = flush_wire_buf(&mut conn, &mut out_buf);
-        let err = SqlError::unknown_database(db, None);
-        ctx.telemetry.record_connection(ConnectionTelemetry {
-            connection_id: ctx.connection_id,
-            username: resp.username.clone(),
-            auth_plugin_sent: resp.auth_plugin_name.clone(),
-            database_requested: resp.database.clone(),
-            offered_capabilities: offered_caps,
-            client_capabilities: resp.client_capabilities,
-            negotiated_capabilities: negotiated,
-            authenticated: false,
-            tls_active,
-            rejection_reason: Some(err.message.clone()),
-            startup_queries: Vec::new(),
-        });
-        send_terminal_err(&mut conn, next_seq, err.errno, err.sqlstate, &err.message);
-        return;
-    }
+    // Validate requested initial database (if non-empty) against real catalog databases & privileges.
+    let initial_database: Option<String> = if let Some(ref db) = resp.database {
+        if crate::catalog::is_reserved_database_name(db) {
+            Some("information_schema".to_owned())
+        } else if !db.eq_ignore_ascii_case(&ctx.database)
+            && !ctx.accounts.has_any_database_privilege(
+                &authed_user.username,
+                &authed_user.host,
+                db,
+            )
+        {
+            let _ = flush_wire_buf(&mut conn, &mut out_buf);
+            let err =
+                SqlError::db_access_denied(&authed_user.username, &authed_user.host, db, None);
+            ctx.telemetry.record_connection(ConnectionTelemetry {
+                connection_id: ctx.connection_id,
+                username: resp.username.clone(),
+                auth_plugin_sent: resp.auth_plugin_name.clone(),
+                database_requested: resp.database.clone(),
+                offered_capabilities: offered_caps,
+                client_capabilities: resp.client_capabilities,
+                negotiated_capabilities: negotiated,
+                authenticated: false,
+                tls_active,
+                rejection_reason: Some(err.message.clone()),
+                startup_queries: Vec::new(),
+            });
+            send_terminal_err(&mut conn, next_seq, err.errno, err.sqlstate, &err.message);
+            return;
+        } else if let Some(canonical_db) = ctx.catalog.resolve_database(db) {
+            Some(canonical_db)
+        } else {
+            // Flush fast-auth success before sending terminal ERR on next_seq.
+            let _ = flush_wire_buf(&mut conn, &mut out_buf);
+            let err = SqlError::unknown_database(db, None);
+            ctx.telemetry.record_connection(ConnectionTelemetry {
+                connection_id: ctx.connection_id,
+                username: resp.username.clone(),
+                auth_plugin_sent: resp.auth_plugin_name.clone(),
+                database_requested: resp.database.clone(),
+                offered_capabilities: offered_caps,
+                client_capabilities: resp.client_capabilities,
+                negotiated_capabilities: negotiated,
+                authenticated: false,
+                tls_active,
+                rejection_reason: Some(err.message.clone()),
+                startup_queries: Vec::new(),
+            });
+            send_terminal_err(&mut conn, next_seq, err.errno, err.sqlstate, &err.message);
+            return;
+        }
+    } else {
+        None
+    };
 
     ctx.telemetry.record_connection(ConnectionTelemetry {
         connection_id: ctx.connection_id,
@@ -1699,7 +1739,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         .register(ctx.connection_id, authed_user.username.clone());
     let session_cfg = SessionConfig {
         found_rows,
-        database: Some(ctx.database.clone()),
+        database: initial_database,
         connection_id: ctx.connection_id,
         port: ctx.server_port,
         current_user: Some(authed_user.username),
@@ -1831,24 +1871,26 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             }
                             Ok(WireQueryOutput::Rows { columns, rows }) => {
                                 let status = session_status_flags(&session);
+                                let current_db = session.config().database.as_deref().unwrap_or("");
                                 write_text_resultset_into(
                                     &mut out_buf,
                                     reply_seq,
                                     &columns,
                                     &rows,
-                                    &ctx.database,
+                                    current_db,
                                     deprecate_eof,
                                     status,
                                 );
                             }
                             Ok(WireQueryOutput::WireTextRows { columns, batch }) => {
                                 let status = session_status_flags(&session);
+                                let current_db = session.config().database.as_deref().unwrap_or("");
                                 write_text_resultset_from_wire_batch_into(
                                     &mut out_buf,
                                     reply_seq,
                                     &columns,
                                     &batch,
-                                    &ctx.database,
+                                    current_db,
                                     deprecate_eof,
                                     status,
                                 );
@@ -1889,17 +1931,24 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     } else {
                         match session.prepare_statement(sql) {
                             Ok((num_params, cols)) => {
-                                match prepared_stmts.insert(sql.to_owned(), num_params, cols.len())
-                                {
+                                let prepare_db = session.config().database.clone();
+                                match prepared_stmts.insert_with_db(
+                                    sql.to_owned(),
+                                    prepare_db,
+                                    num_params,
+                                    cols.len(),
+                                ) {
                                     Ok(stmt_id) => {
                                         let status = session_status_flags(&session);
+                                        let current_db =
+                                            session.config().database.as_deref().unwrap_or("");
                                         write_stmt_prepare_response(
                                             &mut out_buf,
                                             reply_seq,
                                             stmt_id,
                                             num_params,
                                             &cols,
-                                            &ctx.database,
+                                            current_db,
                                             deprecate_eof,
                                             status,
                                         )
@@ -1944,10 +1993,14 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     Ok(())
                 }
             },
-            COM_STMT_EXECUTE => match decode_stmt_execute_with_meta(body, &mut prepared_stmts) {
-                Ok((sql, params, string_wire_raw)) => {
-                    let exec_res =
-                        session.execute_with_params_and_meta(&sql, &params, &string_wire_raw);
+            COM_STMT_EXECUTE => match decode_stmt_execute_full(body, &mut prepared_stmts) {
+                Ok(decoded) => {
+                    let exec_res = session.execute_with_params_in_db_and_meta(
+                        &decoded.sql,
+                        &decoded.params,
+                        decoded.prepare_db.as_deref(),
+                        &decoded.string_wire_raw,
+                    );
                     cancel_guard.clear();
                     match exec_res {
                         Ok(QueryOutput::Exec { affected_rows, .. }) => {
@@ -1971,12 +2024,13 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         }
                         Ok(QueryOutput::Rows { columns, rows }) => {
                             let status = session_status_flags(&session);
+                            let current_db = session.config().database.as_deref().unwrap_or("");
                             write_binary_resultset(
                                 &mut out_buf,
                                 reply_seq,
                                 &columns,
                                 &rows,
-                                &ctx.database,
+                                current_db,
                                 deprecate_eof,
                                 status,
                             )

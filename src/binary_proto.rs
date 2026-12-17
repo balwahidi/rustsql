@@ -65,6 +65,9 @@ pub const DEFAULT_MAX_PREPARED_STMTS: usize = 256;
 pub struct PreparedStatement {
     pub stmt_id: u32,
     pub sql: String,
+    /// Active database at `COM_STMT_PREPARE` time, used to resolve unqualified table references
+    /// during `COM_STMT_EXECUTE` even after the session switches databases via `USE`/`COM_INIT_DB`.
+    pub prepare_db: Option<String>,
     pub num_params: usize,
     pub num_cols: usize,
     /// Cached `(field_type, unsigned_flag)` pairs from the most recent `new_params_bind_flag == 1`.
@@ -108,6 +111,16 @@ impl PreparedStmtStore {
         num_params: usize,
         num_cols: usize,
     ) -> Result<u32, SqlError> {
+        self.insert_with_db(sql, None, num_params, num_cols)
+    }
+
+    pub fn insert_with_db(
+        &mut self,
+        sql: String,
+        prepare_db: Option<String>,
+        num_params: usize,
+        num_cols: usize,
+    ) -> Result<u32, SqlError> {
         if self.stmts.len() >= self.max_stmts {
             return Err(SqlError::max_prepared_stmts_exceeded(self.max_stmts));
         }
@@ -118,6 +131,7 @@ impl PreparedStmtStore {
             PreparedStatement {
                 stmt_id,
                 sql,
+                prepare_db,
                 num_params,
                 num_cols,
                 cached_param_types: None,
@@ -232,14 +246,33 @@ pub fn write_stmt_prepare_response<W: Write>(
     Ok(seq)
 }
 
+/// Decoded `COM_STMT_EXECUTE` payload combining SQL text, prepare-time default DB, parameter
+/// values, and per-parameter non-UTF-8 string-wire metadata.
+#[derive(Debug, Clone)]
+pub struct DecodedStmtExecute {
+    pub sql: String,
+    pub prepare_db: Option<String>,
+    pub params: Vec<Value>,
+    pub string_wire_raw: Vec<bool>,
+}
+
 /// Parses a `COM_STMT_EXECUTE` payload, updates cached parameter types when
 /// `new_params_bind_flag == 1`, and decodes binary parameter values into typed `Value`s.
 pub fn decode_stmt_execute(
     body: &[u8],
     store: &mut PreparedStmtStore,
 ) -> Result<(String, Vec<Value>), SqlError> {
-    let (sql, params, _) = decode_stmt_execute_with_meta(body, store)?;
-    Ok((sql, params))
+    let decoded = decode_stmt_execute_full(body, store)?;
+    Ok((decoded.sql, decoded.params))
+}
+
+/// Like `decode_stmt_execute`, also returning the database that was active at `COM_STMT_PREPARE`.
+pub fn decode_stmt_execute_with_db(
+    body: &[u8],
+    store: &mut PreparedStmtStore,
+) -> Result<(String, Option<String>, Vec<Value>), SqlError> {
+    let decoded = decode_stmt_execute_full(body, store)?;
+    Ok((decoded.sql, decoded.prepare_db, decoded.params))
 }
 
 /// Parses a `COM_STMT_EXECUTE` payload and additionally reports, for each parameter, whether a
@@ -250,6 +283,16 @@ pub fn decode_stmt_execute_with_meta(
     body: &[u8],
     store: &mut PreparedStmtStore,
 ) -> Result<(String, Vec<Value>, Vec<bool>), SqlError> {
+    let decoded = decode_stmt_execute_full(body, store)?;
+    Ok((decoded.sql, decoded.params, decoded.string_wire_raw))
+}
+
+/// Full `COM_STMT_EXECUTE` decoder returning SQL, prepare-time DB, typed params, and string-wire
+/// raw-byte metadata.
+pub fn decode_stmt_execute_full(
+    body: &[u8],
+    store: &mut PreparedStmtStore,
+) -> Result<DecodedStmtExecute, SqlError> {
     if body.len() < 9 {
         return Err(SqlError::invalid_stmt_args(
             "Truncated COM_STMT_EXECUTE packet (expected at least 9 bytes)",
@@ -265,9 +308,15 @@ pub fn decode_stmt_execute_with_meta(
         .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
 
     let sql = stmt.sql.clone();
+    let prepare_db = stmt.prepare_db.clone();
     let num_params = stmt.num_params;
     if num_params == 0 {
-        return Ok((sql, Vec::new(), Vec::new()));
+        return Ok(DecodedStmtExecute {
+            sql,
+            prepare_db,
+            params: Vec::new(),
+            string_wire_raw: Vec::new(),
+        });
     }
 
     let mut pos = 9usize;
@@ -339,7 +388,12 @@ pub fn decode_stmt_execute_with_meta(
         string_wire_raw.push(from_string_wire_non_utf8);
     }
 
-    Ok((sql, params, string_wire_raw))
+    Ok(DecodedStmtExecute {
+        sql,
+        prepare_db,
+        params,
+        string_wire_raw,
+    })
 }
 
 fn decode_binary_param(

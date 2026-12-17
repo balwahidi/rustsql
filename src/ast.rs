@@ -12,26 +12,70 @@ pub struct Ident<'a> {
     pub span: Span,
 }
 
+/// Optionally database-qualified table identifier (`[db.]table`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualifiedTable<'a> {
+    pub schema: Option<Ident<'a>>,
+    pub table: Ident<'a>,
+}
+
+impl<'a> QualifiedTable<'a> {
+    pub fn unqualified(table: Ident<'a>) -> Self {
+        Self {
+            schema: None,
+            table,
+        }
+    }
+
+    pub fn schema_name(&self) -> Option<&str> {
+        self.schema.as_ref().map(|s| s.name.as_ref())
+    }
+
+    pub fn table_name(&self) -> &str {
+        self.table.name.as_ref()
+    }
+
+    pub fn span(&self) -> Span {
+        match &self.schema {
+            Some(s) => Span::new(
+                s.span.start,
+                self.table.span.end,
+                s.span.line,
+                s.span.column,
+            ),
+            None => self.table.span,
+        }
+    }
+}
+
 /// Parsed SQL statement (Stage 1–5 DML/DDL, startup/session, transactions, indexes, EXPLAIN).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement<'a> {
     Select(Box<SelectStmt<'a>>),
     Union(Box<SetOpQuery<'a>>),
     Explain(Box<QueryBody<'a>>),
+    CreateDatabase {
+        if_not_exists: bool,
+        name: Ident<'a>,
+    },
+    DropDatabase {
+        if_exists: bool,
+        name: Ident<'a>,
+    },
     CreateTable(CreateTableStmt<'a>),
     DropTable {
         if_exists: bool,
-        tables: Vec<Ident<'a>>,
+        tables: Vec<QualifiedTable<'a>>,
     },
     TruncateTable {
-        table: Ident<'a>,
+        table: QualifiedTable<'a>,
     },
     AlterTable(Box<AlterTableStmt<'a>>),
-    RenameTables(Vec<(Ident<'a>, Ident<'a>)>),
+    RenameTables(Vec<(QualifiedTable<'a>, QualifiedTable<'a>)>),
     CreateView(Box<CreateViewStmt<'a>>),
     DropView {
         if_exists: bool,
-        views: Vec<Ident<'a>>,
+        views: Vec<QualifiedTable<'a>>,
     },
     CreateIndex(CreateIndexStmt<'a>),
     DropIndex(DropIndexStmt<'a>),
@@ -40,17 +84,19 @@ pub enum Statement<'a> {
     Delete(DeleteStmt<'a>),
     Set(SetStmt<'a>),
     ShowWarnings,
-    ShowCreateTable(Ident<'a>),
-    ShowCreateView(Ident<'a>),
+    ShowCreateTable(QualifiedTable<'a>),
+    ShowCreateView(QualifiedTable<'a>),
     DescribeTable {
-        table: Ident<'a>,
+        table: QualifiedTable<'a>,
         full: bool,
         like: Option<Cow<'a, str>>,
     },
     ShowIndexes {
-        table: Ident<'a>,
+        table: QualifiedTable<'a>,
     },
-    ShowDatabases,
+    ShowDatabases {
+        like: Option<Cow<'a, str>>,
+    },
     Use(Ident<'a>),
     Begin,
     Commit,
@@ -91,6 +137,7 @@ pub enum Statement<'a> {
     },
     ShowTables {
         full: bool,
+        database: Option<Ident<'a>>,
         like: Option<Cow<'a, str>>,
     },
     KillQuery {
@@ -181,10 +228,11 @@ pub enum AutocommitValue<'a> {
     Str(Cow<'a, str>),
 }
 
-/// One item in a `SELECT` projection list (`*`, `alias.*`, or `expr [AS alias]`).
+/// One item in a `SELECT` projection list (`*`, `alias.*`, `db.table.*`, or `expr [AS alias]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectProjectionItem<'a> {
     Wildcard {
+        schema: Option<Ident<'a>>,
         table: Option<Ident<'a>>,
         span: Span,
     },
@@ -328,7 +376,7 @@ pub struct SelectStmt<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateViewStmt<'a> {
     pub or_replace: bool,
-    pub name: Ident<'a>,
+    pub name: QualifiedTable<'a>,
     pub columns: Vec<Ident<'a>>,
     pub query: QueryBody<'a>,
     pub definition_sql: &'a str,
@@ -345,7 +393,7 @@ pub struct CheckConstraintAst<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineForeignKeyAst<'a> {
-    pub ref_table: Ident<'a>,
+    pub ref_table: QualifiedTable<'a>,
     pub ref_column: Ident<'a>,
     pub on_delete: OnDeleteAction,
     pub on_update: OnDeleteAction,
@@ -356,7 +404,7 @@ pub struct InlineForeignKeyAst<'a> {
 pub struct ForeignKeyAst<'a> {
     pub name: Option<Ident<'a>>,
     pub columns: Vec<Ident<'a>>,
-    pub ref_table: Ident<'a>,
+    pub ref_table: QualifiedTable<'a>,
     pub ref_columns: Vec<Ident<'a>>,
     pub on_delete: OnDeleteAction,
     pub on_update: OnDeleteAction,
@@ -389,7 +437,7 @@ pub struct TableIndexAst<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableStmt<'a> {
     pub if_not_exists: bool,
-    pub table: Ident<'a>,
+    pub table: QualifiedTable<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
     pub table_pk: Vec<Ident<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
@@ -400,7 +448,7 @@ pub struct CreateTableStmt<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterTableStmt<'a> {
-    pub table: Ident<'a>,
+    pub table: QualifiedTable<'a>,
     pub action: AlterTableAction<'a>,
 }
 
@@ -418,7 +466,7 @@ pub enum AlterTableAction<'a> {
         new_name: Ident<'a>,
     },
     DropPrimaryKey(Span),
-    RenameTable(Ident<'a>),
+    RenameTable(QualifiedTable<'a>),
     AddIndex {
         name: Option<Ident<'a>>,
         columns: Vec<Ident<'a>>,
@@ -438,7 +486,7 @@ pub enum AlterTableAction<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateIndexStmt<'a> {
     pub name: Ident<'a>,
-    pub table: Ident<'a>,
+    pub table: QualifiedTable<'a>,
     pub columns: Vec<Ident<'a>>,
     pub unique: bool,
 }
@@ -446,7 +494,7 @@ pub struct CreateIndexStmt<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropIndexStmt<'a> {
     pub name: Ident<'a>,
-    pub table: Ident<'a>,
+    pub table: QualifiedTable<'a>,
 }
 
 /// Source of rows for an `INSERT INTO` statement: `VALUES (...)` or a query (`SELECT`/`UNION`/`WITH`).
@@ -467,7 +515,7 @@ pub enum InsertMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsertStmt<'a> {
     pub mode: InsertMode,
-    pub table: Ident<'a>,
+    pub table: QualifiedTable<'a>,
     pub columns: Vec<Ident<'a>>,
     pub source: InsertSource<'a>,
     pub row_alias: Option<Ident<'a>>,
@@ -482,7 +530,7 @@ pub struct Assignment<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStmt<'a> {
-    pub table: Ident<'a>,
+    pub table: QualifiedTable<'a>,
     pub assignments: Vec<Assignment<'a>>,
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
@@ -491,7 +539,7 @@ pub struct UpdateStmt<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteStmt<'a> {
-    pub table: Ident<'a>,
+    pub table: QualifiedTable<'a>,
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<usize>,
@@ -600,6 +648,7 @@ pub enum ExprKind<'a> {
     HexLit(Box<[u8]>),
     Placeholder(usize),
     Column {
+        schema: Option<Box<Ident<'a>>>,
         table: Option<Ident<'a>>,
         column: Ident<'a>,
     },

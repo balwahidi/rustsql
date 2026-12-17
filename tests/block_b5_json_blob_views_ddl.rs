@@ -2441,3 +2441,595 @@ fn round2_review_regressions_views_limits_fks_and_preview() {
     }
     let _ = fs::remove_dir_all(&dir_prev);
 }
+
+#[test]
+fn multi_db_views_cross_db_fks_rename_case_variant_and_export_all_backends() {
+    run_on_all_backends("b5_multi_db", |s, backend| {
+        s.execute_one("CREATE DATABASE db1;").unwrap();
+        s.execute_one("CREATE DATABASE db2;").unwrap();
+
+        // 1. Per-DB views with identical name `v` in db1 and db2 + cross-DB view qualification
+        s.execute_one("USE db1;").unwrap();
+        s.execute_one("CREATE TABLE items (id INT PRIMARY KEY, label VARCHAR(32));")
+            .unwrap();
+        s.execute_one("INSERT INTO items VALUES (1, 'db1_a'), (2, 'db1_b');")
+            .unwrap();
+        s.execute_one("CREATE VIEW v AS SELECT id, label FROM items;")
+            .unwrap();
+
+        s.execute_one("USE db2;").unwrap();
+        s.execute_one("CREATE TABLE items (id INT PRIMARY KEY, label VARCHAR(32));")
+            .unwrap();
+        s.execute_one("INSERT INTO items VALUES (10, 'db2_x');")
+            .unwrap();
+        s.execute_one("CREATE VIEW v AS SELECT id, label FROM items;")
+            .unwrap();
+
+        // Verify isolated reads for identical view name `v`
+        assert_eq!(
+            select_rows(s, "SELECT * FROM v ORDER BY id;"),
+            vec![vec![Value::Int(10), Value::Text("db2_x".into())]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT * FROM db1.v ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Text("db1_a".into())],
+                vec![Value::Int(2), Value::Text("db1_b".into())],
+            ],
+            "backend={backend}"
+        );
+
+        // Cross-DB view created from db1 into db2 referencing unqualified `items` + wildcard + EXISTS!
+        s.execute_one("USE db1;").unwrap();
+        s.execute_one("CREATE VIEW db2.cross_v AS SELECT * FROM items;")
+            .unwrap();
+        s.execute_one(
+            "CREATE VIEW db2.cross_exists_v AS SELECT id FROM items WHERE EXISTS (SELECT * FROM items WHERE label = 'db1_a');",
+        )
+        .unwrap();
+        // Adding a column to db1.items MUST NOT expose it through db2.cross_v
+        s.execute_one("ALTER TABLE db1.items ADD COLUMN secret VARCHAR(32) DEFAULT 'hidden';")
+            .unwrap();
+
+        // Switch to db2: cross_v and cross_exists_v MUST still resolve db1.items (not db2.items)
+        // and MUST NOT leak `secret`!
+        s.execute_one("USE db2;").unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT * FROM cross_v ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Text("db1_a".into())],
+                vec![Value::Int(2), Value::Text("db1_b".into())],
+            ],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT * FROM cross_exists_v ORDER BY id;"),
+            vec![vec![Value::Int(1)], vec![Value::Int(2)]],
+            "backend={backend}"
+        );
+
+        // SHOW FULL TABLES FROM db1 / db2 & SHOW CREATE VIEW db1.v & INFORMATION_SCHEMA.VIEWS
+        assert_eq!(
+            select_rows(s, "SHOW FULL TABLES FROM db1;"),
+            vec![
+                vec![
+                    Value::Text("items".into()),
+                    Value::Text("BASE TABLE".into())
+                ],
+                vec![Value::Text("v".into()), Value::Text("VIEW".into())],
+            ],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SHOW FULL TABLES FROM db2;"),
+            vec![
+                vec![
+                    Value::Text("cross_exists_v".into()),
+                    Value::Text("VIEW".into())
+                ],
+                vec![Value::Text("cross_v".into()), Value::Text("VIEW".into())],
+                vec![
+                    Value::Text("items".into()),
+                    Value::Text("BASE TABLE".into())
+                ],
+                vec![Value::Text("v".into()), Value::Text("VIEW".into())],
+            ],
+            "backend={backend}"
+        );
+        let scv = select_rows(s, "SHOW CREATE VIEW db1.v;");
+        assert_eq!(scv.len(), 1);
+        assert_eq!(scv[0][0], Value::Text("v".into()));
+
+        assert_eq!(
+            select_rows(
+                s,
+                "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA IN ('db1', 'db2') ORDER BY TABLE_SCHEMA, TABLE_NAME;"
+            ),
+            vec![
+                vec![Value::Text("db1".into()), Value::Text("v".into())],
+                vec![
+                    Value::Text("db2".into()),
+                    Value::Text("cross_exists_v".into())
+                ],
+                vec![Value::Text("db2".into()), Value::Text("cross_v".into())],
+                vec![Value::Text("db2".into()), Value::Text("v".into())],
+            ],
+            "backend={backend}"
+        );
+
+        // 2. Cross-DB 3-level FK chain: db1.gp <- db2.par (ON DELETE SET NULL) <- db1.gc (ON UPDATE CASCADE)
+        //    plus RESTRICT branch and cross-DB composite FK!
+        s.execute_one("CREATE TABLE db1.gp (id INT PRIMARY KEY, k1 INT, k2 INT, UNIQUE (k1, k2));")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE db2.par (
+                id INT PRIMARY KEY,
+                gp_id INT UNIQUE,
+                FOREIGN KEY (gp_id) REFERENCES db1.gp(id) ON DELETE SET NULL ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE db1.gc_casc (
+                id INT PRIMARY KEY,
+                par_gp INT,
+                FOREIGN KEY (par_gp) REFERENCES db2.par(gp_id) ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE db1.gc_rest (
+                id INT PRIMARY KEY,
+                par_gp INT,
+                FOREIGN KEY (par_gp) REFERENCES db2.par(gp_id) ON UPDATE RESTRICT
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE db2.comp_child (
+                id INT PRIMARY KEY,
+                ck1 INT,
+                ck2 INT,
+                FOREIGN KEY (ck1, ck2) REFERENCES db1.gp(k1, k2) ON UPDATE CASCADE ON DELETE SET NULL
+            );",
+        )
+        .unwrap();
+
+        s.execute_one("INSERT INTO db1.gp VALUES (1, 10, 20), (2, 30, 40);")
+            .unwrap();
+        s.execute_one("INSERT INTO db2.par VALUES (100, 1), (200, 2);")
+            .unwrap();
+        s.execute_one("INSERT INTO db1.gc_casc VALUES (1000, 1), (2000, 2);")
+            .unwrap();
+        s.execute_one("INSERT INTO db1.gc_rest VALUES (3000, 2);")
+            .unwrap();
+        s.execute_one("INSERT INTO db2.comp_child VALUES (1, 10, 20), (2, 30, NULL);")
+            .unwrap();
+
+        // Cross-DB ON UPDATE CASCADE through 3 levels (db1.gp -> db2.par -> db1.gc_casc)
+        s.execute_one("UPDATE db1.gp SET id = 11, k1 = 110 WHERE id = 1;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, gp_id FROM db2.par ORDER BY id;"),
+            vec![
+                vec![Value::Int(100), Value::Int(11)],
+                vec![Value::Int(200), Value::Int(2)],
+            ],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, par_gp FROM db1.gc_casc ORDER BY id;"),
+            vec![
+                vec![Value::Int(1000), Value::Int(11)],
+                vec![Value::Int(2000), Value::Int(2)],
+            ],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, ck1, ck2 FROM db2.comp_child ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Int(110), Value::Int(20)],
+                vec![Value::Int(2), Value::Int(30), Value::Null],
+            ],
+            "backend={backend}"
+        );
+
+        // DELETE gp=2 MUST be rejected (1451) because db2.par.gp_id SET NULL is blocked by db1.gc_rest RESTRICT!
+        let err_rest = s
+            .execute_one("DELETE FROM db1.gp WHERE id = 2;")
+            .unwrap_err();
+        assert_eq!(err_rest.errno, 1451, "backend={backend}");
+        // Verify atomic rollback (gp=2 and par=200 untouched)
+        assert_eq!(
+            select_rows(s, "SELECT id, gp_id FROM db2.par WHERE id = 200;"),
+            vec![vec![Value::Int(200), Value::Int(2)]],
+            "backend={backend}"
+        );
+
+        // DELETE gp=11 succeeds: sets db2.par.gp_id=NULL AND cascades NULL to db1.gc_casc AND db2.comp_child!
+        s.execute_one("DELETE FROM db1.gp WHERE id = 11;").unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, gp_id FROM db2.par WHERE id = 100;"),
+            vec![vec![Value::Int(100), Value::Null]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, par_gp FROM db1.gc_casc WHERE id = 1000;"),
+            vec![vec![Value::Int(1000), Value::Null]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, ck1, ck2 FROM db2.comp_child WHERE id = 1;"),
+            vec![vec![Value::Int(1), Value::Null, Value::Null]],
+            "backend={backend}"
+        );
+
+        // 3. Cross-DB RENAME TABLE + CHECK constraint rewrite + cross-DB ALTER TABLE migrations
+        s.execute_one(
+            "CREATE TABLE db1.mv_src (id INT PRIMARY KEY, score INT, CONSTRAINT chk_mv CHECK (mv_src.score >= 0));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO db1.mv_src VALUES (1, 5);")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE db1.mv_ref (id INT PRIMARY KEY, sid INT, FOREIGN KEY (sid) REFERENCES db1.mv_src(id));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO db1.mv_ref VALUES (10, 1);")
+            .unwrap();
+        s.execute_one("RENAME TABLE db1.mv_src TO db2.mv_dst;")
+            .unwrap();
+        // Qualified CHECK still enforces after cross-DB rename!
+        assert_eq!(
+            s.execute_one("INSERT INTO db2.mv_dst VALUES (2, -1);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        s.execute_one("INSERT INTO db2.mv_dst VALUES (2, 9);")
+            .unwrap();
+        // Incoming FK in db1.mv_ref now tracks db2.mv_dst!
+        s.execute_one("INSERT INTO db1.mv_ref VALUES (20, 2);")
+            .unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO db1.mv_ref VALUES (30, 999);")
+                .unwrap_err()
+                .errno,
+            1452,
+            "backend={backend}"
+        );
+
+        // Cross-DB ALTER TABLE MODIFY / CHANGE / RENAME COLUMN / DROP PRIMARY KEY while in db1
+        s.execute_one("USE db1;").unwrap();
+        s.execute_one("CREATE TABLE db2.mig_t (id INT PRIMARY KEY, v VARCHAR(16));")
+            .unwrap();
+        s.execute_one("INSERT INTO db2.mig_t VALUES (1, '42');")
+            .unwrap();
+        s.execute_one("ALTER TABLE db2.mig_t MODIFY COLUMN v INT NOT NULL;")
+            .unwrap();
+        s.execute_one("ALTER TABLE db2.mig_t RENAME COLUMN v TO num_v;")
+            .unwrap();
+        s.execute_one("ALTER TABLE db2.mig_t CHANGE COLUMN num_v big_v BIGINT NOT NULL;")
+            .unwrap();
+        s.execute_one("ALTER TABLE db2.mig_t DROP PRIMARY KEY;")
+            .unwrap();
+        s.execute_one("INSERT INTO db2.mig_t VALUES (1, 99);")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, big_v FROM db2.mig_t ORDER BY big_v;"),
+            vec![
+                vec![Value::Int(1), Value::BigInt(42)],
+                vec![Value::Int(1), Value::BigInt(99)],
+            ],
+            "backend={backend}"
+        );
+
+        // 4. Case-variant FK preservation (`Orders` vs `orders` in same DB!)
+        s.execute_one("CREATE TABLE db1.Orders (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE db1.orders (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO db1.Orders VALUES (100);")
+            .unwrap();
+        s.execute_one("INSERT INTO db1.orders VALUES (200);")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE db1.c_upper (id INT PRIMARY KEY, oid INT, FOREIGN KEY (oid) REFERENCES db1.Orders(id));",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE db1.c_lower (id INT PRIMARY KEY, oid INT, FOREIGN KEY (oid) REFERENCES db1.orders(id));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO db1.c_upper VALUES (1, 100);")
+            .unwrap();
+        s.execute_one("INSERT INTO db1.c_lower VALUES (1, 200);")
+            .unwrap();
+        // Rename column and table on `Orders` ONLY: must NOT touch `c_lower -> orders(id)`!
+        s.execute_one("ALTER TABLE db1.Orders RENAME COLUMN id TO order_id;")
+            .unwrap();
+        s.execute_one("RENAME TABLE db1.Orders TO db1.Orders2;")
+            .unwrap();
+        s.execute_one("INSERT INTO db1.Orders2 VALUES (101);")
+            .unwrap();
+        s.execute_one("INSERT INTO db1.c_upper VALUES (2, 101);")
+            .unwrap();
+        // c_lower MUST still accept rows in db1.orders (200) and reject rows only in Orders2 (101)!
+        assert_eq!(
+            s.execute_one("INSERT INTO db1.c_lower VALUES (2, 101);")
+                .unwrap_err()
+                .errno,
+            1452,
+            "backend={backend}"
+        );
+        s.execute_one("INSERT INTO db1.orders VALUES (201);")
+            .unwrap();
+        s.execute_one("INSERT INTO db1.c_lower VALUES (2, 201);")
+            .unwrap();
+
+        // 5. DROP DATABASE db1 drops db1's views without affecting db2's views!
+        s.execute_one("DROP TABLE db1.gc_casc;").unwrap();
+        s.execute_one("DROP TABLE db1.gc_rest;").unwrap();
+        s.execute_one("DROP TABLE db2.par;").unwrap();
+        s.execute_one("DROP TABLE db2.comp_child;").unwrap();
+        s.execute_one("DROP VIEW db2.cross_v;").unwrap();
+        s.execute_one("DROP VIEW db2.cross_exists_v;").unwrap();
+        s.execute_one("DROP DATABASE db1;").unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT * FROM db2.v ORDER BY id;"),
+            vec![vec![Value::Int(10), Value::Text("db2_x".into())]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(
+                s,
+                "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.VIEWS ORDER BY TABLE_SCHEMA, TABLE_NAME;"
+            ),
+            vec![vec![Value::Text("db2".into()), Value::Text("v".into())]],
+            "backend={backend}"
+        );
+    });
+
+    // 6. DROP VIEW IF EXISTS error handling (1046 when no DB selected, 1044 on information_schema,
+    //    no-op on 1049 missing database)
+    {
+        let mut s = Session::with_config(SessionConfig {
+            database: None,
+            ..SessionConfig::default()
+        });
+        assert_eq!(
+            s.execute_one("DROP VIEW IF EXISTS v;").unwrap_err().errno,
+            1046
+        );
+        assert_eq!(
+            s.execute_one("DROP VIEW IF EXISTS information_schema.v;")
+                .unwrap_err()
+                .errno,
+            1044
+        );
+        s.execute_one("DROP VIEW IF EXISTS no_such_db.v;").unwrap();
+    }
+
+    // 7. Logical SQL export + re-import round-trip with multi-DB views, JSON, BLOB, CHECK, cross-DB FKs
+    let dir_exp = temp_dir("multi_db_export");
+    {
+        let mut s = Session::open(&dir_exp).unwrap();
+        s.execute_one("CREATE DATABASE alpha;").unwrap();
+        s.execute_one("CREATE DATABASE beta;").unwrap();
+        s.execute_one("USE alpha;").unwrap();
+        s.execute_one(
+            "CREATE TABLE t (id INT PRIMARY KEY, doc JSON, raw VARBINARY(16), score INT, CHECK (score > 0));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO t VALUES (1, '{\"k\": 1}', X'DEAD', 10);")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_alpha AS SELECT id, doc->>'$.k' AS k FROM t;")
+            .unwrap();
+        s.execute_one("CREATE VIEW beta.v_cross AS SELECT * FROM t;")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    {
+        let mut cat = Catalog::open(&dir_exp).unwrap();
+        cat.verify_integrity().unwrap();
+        let dump = export_logical_sql(&mut cat).unwrap();
+        let mut fresh = Session::new();
+        import_logical_sql(&mut fresh, &dump).unwrap();
+        assert_eq!(
+            select_rows(&mut fresh, "SELECT id, k FROM alpha.v_alpha;"),
+            vec![vec![Value::Int(1), Value::Text("1".into())]]
+        );
+        assert_eq!(
+            select_rows(&mut fresh, "SELECT id, HEX(raw), score FROM beta.v_cross;"),
+            vec![vec![
+                Value::Int(1),
+                Value::Text("DEAD".into()),
+                Value::Int(10)
+            ]]
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_exp);
+}
+
+#[test]
+fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
+    use rustsql::storage::format::{
+        PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, Superblock, stamp_page_checksum,
+    };
+    use rustsql::storage::pager::DB_FILE_NAME;
+    use std::io::{Read, Seek, SeekFrom};
+
+    // 1. Per-DB view privileges (`CREATE`/`DROP`/`SELECT` scoped to target DB)
+    let accounts = AccountStore::new_in_memory("root", "rootpw").unwrap();
+    let shared = SharedCatalog::new();
+    let mut root = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("default".to_owned()),
+            current_user: Some("root".to_owned()),
+            current_host: "localhost".to_owned(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(accounts.clone());
+    root.execute_one("CREATE DATABASE db1;").unwrap();
+    root.execute_one("CREATE DATABASE db2;").unwrap();
+    root.execute_one("CREATE TABLE db2.src (id INT PRIMARY KEY, v VARCHAR(16));")
+        .unwrap();
+    root.execute_one("INSERT INTO db2.src VALUES (1, 'ok');")
+        .unwrap();
+    root.execute_one("CREATE USER 'u1'@'%' IDENTIFIED BY 'pw1';")
+        .unwrap();
+    root.execute_one("GRANT CREATE, SELECT ON db1.* TO 'u1'@'%';")
+        .unwrap();
+    root.execute_one("GRANT SELECT ON db2.src TO 'u1'@'%';")
+        .unwrap();
+
+    let mut u1 = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("db1".to_owned()),
+            current_user: Some("u1".to_owned()),
+            current_host: "%".to_owned(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(accounts.clone());
+
+    // u1 CAN create db1.v reading db2.src
+    u1.execute_one("CREATE VIEW db1.v AS SELECT id, v FROM db2.src;")
+        .unwrap();
+    assert_eq!(
+        select_rows(&mut u1, "SELECT id, v FROM db1.v;"),
+        vec![vec![Value::Int(1), Value::Text("ok".into())]]
+    );
+    // u1 CANNOT create db2.v (no CREATE on db2)
+    assert_eq!(
+        u1.execute_one("CREATE VIEW db2.v AS SELECT id FROM db2.src;")
+            .unwrap_err()
+            .errno,
+        1142
+    );
+    // u1 CANNOT CREATE OR REPLACE db1.v without DROP on db1.v!
+    assert_eq!(
+        u1.execute_one("CREATE OR REPLACE VIEW db1.v AS SELECT id FROM db2.src;")
+            .unwrap_err()
+            .errno,
+        1142
+    );
+    // Granting DROP on db1.v permits both CREATE OR REPLACE and DROP VIEW db1.v
+    root.execute_one("GRANT DROP ON db1.v TO 'u1'@'%';")
+        .unwrap();
+    u1.execute_one("CREATE OR REPLACE VIEW db1.v AS SELECT id FROM db2.src;")
+        .unwrap();
+    assert_eq!(
+        select_rows(&mut u1, "SELECT id FROM db1.v;"),
+        vec![vec![Value::Int(1)]]
+    );
+    u1.execute_one("DROP VIEW db1.v;").unwrap();
+
+    // 2. Authentic Catalog V6 (Block B4) -> V7 (Block B5) on-disk upgrade test!
+    let dir_v6 = temp_dir("v6_to_v7_upgrade");
+    {
+        let mut s = Session::open(&dir_v6).unwrap();
+        s.execute_one("CREATE DATABASE app_v6;").unwrap();
+        s.execute_one("USE app_v6;").unwrap();
+        s.execute_one("CREATE TABLE legacy_t (id INT PRIMARY KEY, name VARCHAR(32));")
+            .unwrap();
+        s.execute_one("INSERT INTO legacy_t VALUES (1, 'from_v6');")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    // Downgrade the persisted single-page catalog from V7 -> authentic Block B4 V6 in place:
+    //   V7 tail for 1 table (no FKs, no checks, no views):
+    //     [check_count=0u16 (2B)] [pending_drops=0u32 (4B)] [db_block (N B)] [view_count=0u32 (4B)]
+    //   V6 tail:
+    //     [pending_drops=0u32 (4B)] [db_block (N B)]
+    {
+        let db_path = dir_v6.join(DB_FILE_NAME);
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let total_pages = (f.metadata().unwrap().len() / (PAGE_SIZE as u64)) as u32;
+        let mut sb_buf = [0u8; PAGE_SIZE];
+        f.read_exact(&mut sb_buf).unwrap();
+        let sb = Superblock::decode_and_verify(&sb_buf, total_pages).unwrap();
+        let cat_pid = sb.catalog_root_page;
+        let cat_off = u64::from(cat_pid) * (PAGE_SIZE as u64);
+        f.seek(SeekFrom::Start(cat_off)).unwrap();
+        let mut cat_page = [0u8; PAGE_SIZE];
+        f.read_exact(&mut cat_page).unwrap();
+        let mut hdr = PageHeader::decode(&cat_page, cat_pid).unwrap();
+        let old_len = hdr.aux0 as usize;
+        assert_eq!(hdr.aux2 as usize, old_len);
+        let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 7);
+
+        // Compute exact size of V6 DB block:
+        // default_db(len=0 -> 2B) + db_count(2 -> 4B) + ("app_v6": 2+6=8B) + ("default": 2+7=9B) + explicit(1B) = 24B
+        let db_block_len = 2 + 4 + (2 + 6) + (2 + 7) + 1;
+        let tail_len = 2 + 4 + db_block_len + 4;
+        let tail_start = old_len - tail_len;
+        assert_eq!(&payload[tail_start..tail_start + 2], &0u16.to_le_bytes()); // check_count=0
+        assert_eq!(
+            &payload[tail_start + 2..tail_start + 6],
+            &0u32.to_le_bytes()
+        ); // pending_drops=0
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // view_count=0
+
+        let v6_tail = payload[tail_start + 2..old_len - 4].to_vec();
+        payload[0..4].copy_from_slice(&6u32.to_le_bytes());
+        let new_len = old_len - 6;
+        payload[tail_start..new_len].copy_from_slice(&v6_tail);
+        cat_page[PAGE_HEADER_SIZE + new_len..PAGE_HEADER_SIZE + old_len].fill(0);
+        hdr.aux0 = new_len as u32;
+        hdr.aux2 = new_len as u32;
+        hdr.encode(&mut cat_page);
+        stamp_page_checksum(&mut cat_page);
+
+        f.seek(SeekFrom::Start(cat_off)).unwrap();
+        f.write_all(&cat_page).unwrap();
+        f.sync_all().unwrap();
+    }
+    // Reopen genuine V6 DB, verify integrity + data, then write V7 objects (JSON, BLOB, CHECK, VIEW)
+    {
+        Catalog::open(&dir_v6).unwrap().verify_integrity().unwrap();
+        let mut s = Session::open(&dir_v6).unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT id, name FROM app_v6.legacy_t;"),
+            vec![vec![Value::Int(1), Value::Text("from_v6".into())]]
+        );
+        s.execute_one("USE app_v6;").unwrap();
+        s.execute_one(
+            "CREATE TABLE modern_t (id INT PRIMARY KEY, doc JSON, raw BLOB, v INT, CHECK (v >= 0));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO modern_t VALUES (1, '{\"ok\": true}', X'CAFE', 5);")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_modern AS SELECT id, doc->>'$.ok' AS ok FROM modern_t;")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    // Verify upgraded V7 DB reopens cleanly and passes verify_integrity()
+    {
+        Catalog::open(&dir_v6).unwrap().verify_integrity().unwrap();
+        let mut s = Session::open(&dir_v6).unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT id, name FROM app_v6.legacy_t;"),
+            vec![vec![Value::Int(1), Value::Text("from_v6".into())]]
+        );
+        assert_eq!(
+            select_rows(&mut s, "SELECT id, ok FROM app_v6.v_modern;"),
+            vec![vec![Value::Int(1), Value::Text("true".into())]]
+        );
+        assert_eq!(
+            select_rows(&mut s, "SELECT HEX(raw) FROM app_v6.modern_t;"),
+            vec![vec![Value::Text("CAFE".into())]]
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_v6);
+}
