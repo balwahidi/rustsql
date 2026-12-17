@@ -3115,13 +3115,62 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
         s.execute_one("CREATE VIEW v_src AS SELECT id, bonus FROM m_src;")
             .unwrap();
 
-        // Locking SELECT over view succeeds cleanly
+        // Locking SELECT over views (primary or joined, execute OR prepare) MUST fail with 1235
+        // rather than silently returning unlocked rows!
         assert_eq!(
-            select_rows(s, "SELECT id, bonus FROM v_src ORDER BY id FOR UPDATE;"),
+            s.execute_one("SELECT id, bonus FROM v_src ORDER BY id FOR UPDATE;")
+                .unwrap_err()
+                .errno,
+            1235,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("SELECT id, bonus FROM v_src FOR SHARE;")
+                .unwrap_err()
+                .errno,
+            1235,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one(
+                "SELECT p.id, v.bonus FROM m_par p JOIN v_src v ON p.id = v.id FOR UPDATE;"
+            )
+            .unwrap_err()
+            .errno,
+            1235,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.prepare_statement("SELECT id, bonus FROM v_src WHERE id = ? FOR UPDATE;")
+                .unwrap_err()
+                .errno,
+            1235,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.prepare_statement(
+                "SELECT p.id FROM m_par p JOIN v_src v ON p.id = v.id WHERE p.id = ? FOR SHARE;"
+            )
+            .unwrap_err()
+            .errno,
+            1235,
+            "backend={backend}"
+        );
+        // Non-locking read of the view still works cleanly, and CTE shadowing view name is allowed
+        assert_eq!(
+            select_rows(s, "SELECT id, bonus FROM v_src ORDER BY id;"),
             vec![
                 vec![Value::Int(1), Value::Int(5)],
                 vec![Value::Int(2), Value::Int(15)],
             ],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(
+                s,
+                "WITH v_src AS (SELECT 1 AS k) SELECT k FROM v_src FOR UPDATE;"
+            ),
+            vec![vec![Value::BigInt(1)]],
             "backend={backend}"
         );
         // Multi-UPDATE joining read-only view succeeds; attempting to mutate view fails 1288
@@ -3191,4 +3240,88 @@ fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
             "backend={backend}"
         );
     });
+}
+
+#[test]
+fn round3_review_regressions_preview_view_collision_case_fk_and_cross_db_view_dump() {
+    let dir = temp_dir("r3_admin_regs");
+    {
+        let mut s = Session::open(&dir).unwrap();
+        s.execute_one("CREATE DATABASE alpha;").unwrap();
+        s.execute_one("CREATE DATABASE beta;").unwrap();
+
+        // Finding #2: `beta.orders` is an existing VIEW -> preview_alter RENAME TO beta.orders / beta.ORDERS MUST fail!
+        s.execute_one("CREATE TABLE alpha.orders (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE VIEW beta.orders AS SELECT 1 AS id;")
+            .unwrap();
+
+        // Finding #3: Cross-DB same-named views (`beta.v` aliases `v`, `alpha.v` depends on `beta.v`)
+        s.execute_one("CREATE VIEW beta.v AS SELECT 1 AS v;")
+            .unwrap();
+        s.execute_one("CREATE VIEW alpha.v AS SELECT v FROM beta.v;")
+            .unwrap();
+
+        // Finding #4: Case-variant tables `Parent` and `parent` in `alpha` with FK only to `parent(x)`
+        s.execute_one("CREATE TABLE alpha.Parent (id INT PRIMARY KEY, x INT UNIQUE);")
+            .unwrap();
+        s.execute_one("CREATE TABLE alpha.parent (id INT PRIMARY KEY, x INT UNIQUE);")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE alpha.child (id INT PRIMARY KEY, px INT, FOREIGN KEY (px) REFERENCES alpha.parent(x));",
+        )
+        .unwrap();
+        s.flush().unwrap();
+    }
+
+    {
+        let mut cat = Catalog::open(&dir).unwrap();
+
+        // Finding #2 assertions: view collision caught (exact and case-variant)
+        let prev_exact =
+            preview_alter(&mut cat, "ALTER TABLE alpha.orders RENAME TO beta.orders;").unwrap();
+        assert!(
+            !prev_exact.safe_to_execute,
+            "renaming onto existing view beta.orders must be unsafe"
+        );
+        assert!(!prev_exact.precheck_errors.is_empty());
+
+        let prev_ci =
+            preview_alter(&mut cat, "ALTER TABLE alpha.orders RENAME TO beta.ORDERS;").unwrap();
+        assert!(
+            !prev_ci.safe_to_execute,
+            "renaming onto case-variant view beta.ORDERS must be unsafe"
+        );
+        assert!(!prev_ci.precheck_errors.is_empty());
+
+        // Finding #4 assertions: dropping `Parent.x` has NO incoming FK blocker, while `parent.x` DOES!
+        let prev_upper =
+            preview_alter(&mut cat, "ALTER TABLE alpha.Parent DROP COLUMN x;").unwrap();
+        assert!(
+            prev_upper.safe_to_execute,
+            "dropping unreferenced Parent.x must be safe, got {:?}",
+            prev_upper.precheck_errors
+        );
+        let prev_lower =
+            preview_alter(&mut cat, "ALTER TABLE alpha.parent DROP COLUMN x;").unwrap();
+        assert!(
+            !prev_lower.safe_to_execute,
+            "dropping FK-referenced parent.x must be blocked"
+        );
+        assert!(!prev_lower.precheck_errors.is_empty());
+
+        // Finding #3 assertions: logical dump emits `beta.v` before `alpha.v` and imports cleanly!
+        let dump = export_logical_sql(&mut cat).unwrap();
+        let mut fresh = Session::new();
+        import_logical_sql(&mut fresh, &dump).unwrap();
+        assert_eq!(
+            select_rows(&mut fresh, "SELECT v FROM beta.v;"),
+            vec![vec![Value::BigInt(1)]]
+        );
+        assert_eq!(
+            select_rows(&mut fresh, "SELECT v FROM alpha.v;"),
+            vec![vec![Value::BigInt(1)]]
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

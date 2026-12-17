@@ -16560,6 +16560,46 @@ fn validate_union_order_by(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn reject_locking_read_on_views(
+    store: &QueryStore<'_>,
+    stmt: &SelectStmt<'_>,
+    active_ctes: Option<&CteScope>,
+    ctx: EvalCtx<'_>,
+) -> Result<(), SqlError> {
+    let Some(lock_clause) = stmt.lock else {
+        return Ok(());
+    };
+    let check_ref = |tr: &TableRef<'_>| -> Result<(), SqlError> {
+        if let TableSource::Named { schema, name } = &tr.source {
+            if schema.is_none() && active_ctes.is_some_and(|c| c.find(name.name.as_ref()).is_some())
+            {
+                return Ok(());
+            }
+            let target_db = schema
+                .as_ref()
+                .map(|s| s.name.as_ref())
+                .or(ctx.config.database.as_deref());
+            if let Some(db) = target_db
+                && !db.eq_ignore_ascii_case("INFORMATION_SCHEMA")
+                && store.get_view_in_db(db, name.name.as_ref()).is_some()
+            {
+                return Err(SqlError::unsupported(
+                    "Locking reads on views are not supported",
+                    Some(lock_clause.span),
+                ));
+            }
+        }
+        Ok(())
+    };
+    if let Some(ref from_ref) = stmt.from {
+        check_ref(from_ref)?;
+    }
+    for j in &stmt.joins {
+        check_ref(&j.table)?;
+    }
+    Ok(())
+}
+
 fn validate_select_inner(
     store: &QueryStore<'_>,
     stmt: &SelectStmt<'_>,
@@ -16586,6 +16626,7 @@ fn validate_select_inner(
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
+    reject_locking_read_on_views(store, stmt, active_ctes, ctx)?;
     if stmt.from.is_none() {
         let expanded = expand_select_projection(
             stmt,
@@ -16958,6 +16999,7 @@ pub fn try_execute_select_wire_text(
 ) -> Result<Option<(Vec<ColumnMeta>, WireTextRowBatch)>, SqlError> {
     ctx.check_cancelled()?;
     if ctx.config.force_full_scan
+        || stmt.lock.is_some()
         || !stmt.ctes.is_empty()
         || stmt.from.is_none()
         || !stmt.joins.is_empty()
@@ -17645,6 +17687,7 @@ fn execute_select_inner(
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
+    reject_locking_read_on_views(store, stmt, active_ctes, ctx)?;
     let uncorrelated =
         collect_uncorrelated_subqueries_for_select(stmt, store, active_ctes, ctx, params, depth);
     let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();

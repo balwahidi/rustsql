@@ -1261,7 +1261,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     for fk in &other.foreign_keys {
                         let fk_parent_db = fk.ref_db.as_deref().unwrap_or(other_db);
                         if fk_parent_db.eq_ignore_ascii_case(&target_db)
-                            && fk.ref_table.eq_ignore_ascii_case(&schema.name)
+                            && fk.ref_table == schema.name
                             && fk
                                 .ref_columns
                                 .iter()
@@ -1353,14 +1353,15 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             let canonical_new_db = catalog.resolve_database(raw_new_db);
             if let Some(ref new_db) = canonical_new_db {
                 let new_key = encode_storage_table_key(new_db, new_name, &eff_default);
-                if new_key != table_key
+                let collides_table = new_key != table_key
                     && all_tables.iter().any(|(k, _)| {
                         let (k_db, k_tbl) = split_storage_table_key(k, &eff_default);
                         k != &table_key
                             && k_db.eq_ignore_ascii_case(new_db)
                             && k_tbl.eq_ignore_ascii_case(new_name)
-                    })
-                {
+                    });
+                let collides_view = catalog.has_view_in_db(new_db, new_name);
+                if collides_table || collides_view {
                     precheck_errors.push(format!("Table '{new_name}' already exists"));
                 }
             } else {
@@ -2857,7 +2858,7 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             fk.ref_db
                 .as_deref()
                 .is_none_or(|d| d.eq_ignore_ascii_case(table_db))
-                && fk.ref_table.eq_ignore_ascii_case(&schema.name)
+                && fk.ref_table == schema.name
         }) {
             let cols = self_fk.columns.clone();
             rows.sort_by_key(|r| u8::from(!cols.iter().any(|&c| matches!(r[c], Value::Null))));
@@ -2922,7 +2923,9 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         );
     }
 
-    // Export views in dependency order so views referencing other views import cleanly.
+    // Export views in dependency order using real AST table-ref extraction (resolving each
+    // reference against its explicit schema or the view's own database, excluding CTEs/aliases)
+    // so cross-database and same-named views import cleanly.
     let views: Vec<(String, crate::catalog::ViewDef)> = catalog.views_entries_cloned();
     if !views.is_empty() {
         let mut remaining: Vec<(&str, &crate::catalog::ViewDef)> = views
@@ -2930,6 +2933,42 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             .map(|(k, v)| (split_storage_table_key(k, &eff_default).0, v))
             .collect();
         remaining.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+
+        let view_key_set: HashSet<(String, String)> = remaining
+            .iter()
+            .map(|(vdb, v)| (vdb.to_ascii_lowercase(), v.name.to_ascii_lowercase()))
+            .collect();
+
+        let mut deps_by_view: HashMap<(String, String), HashSet<(String, String)>> =
+            HashMap::with_capacity(remaining.len());
+        for (vdb, v) in &remaining {
+            let self_key = (vdb.to_ascii_lowercase(), v.name.to_ascii_lowercase());
+            let parse_cfg = SessionConfig {
+                max_sql_bytes: v
+                    .definition_sql
+                    .len()
+                    .max(crate::parser::MAX_STORED_SQL_BYTES),
+                ..SessionConfig::default()
+            };
+            let mut deps = HashSet::new();
+            if let Ok(body) =
+                crate::parser::parse_query_body_standalone(&v.definition_sql, &parse_cfg)
+            {
+                let mut refs = Vec::new();
+                crate::session::collect_query_table_refs(&body, &mut refs);
+                for (schema_opt, tbl_name) in refs {
+                    let dep_key = (
+                        schema_opt.unwrap_or(vdb).to_ascii_lowercase(),
+                        tbl_name.to_ascii_lowercase(),
+                    );
+                    if dep_key != self_key && view_key_set.contains(&dep_key) {
+                        deps.insert(dep_key);
+                    }
+                }
+            }
+            deps_by_view.insert(self_key, deps);
+        }
+
         let mut emitted: HashSet<(String, String)> = HashSet::new();
         let mut ordered_views: Vec<(&str, &crate::catalog::ViewDef)> =
             Vec::with_capacity(remaining.len());
@@ -2937,29 +2976,12 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             let before = remaining.len();
             let mut next_remaining = Vec::new();
             for (vdb, v) in remaining {
-                let deps_satisfied = views.iter().all(|(ok, other)| {
-                    let odb = split_storage_table_key(ok, &eff_default).0;
-                    if (odb.eq_ignore_ascii_case(vdb) && other.name.eq_ignore_ascii_case(&v.name))
-                        || emitted
-                            .contains(&(odb.to_ascii_lowercase(), other.name.to_ascii_lowercase()))
-                    {
-                        return true;
-                    }
-                    // Check if v.definition_sql references other.name as an identifier token.
-                    !crate::lexer::Lexer::new(&v.definition_sql, false)
-                        .tokenize()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|tok| match &tok.kind {
-                            crate::lexer::TokenKind::Word(w) => w.eq_ignore_ascii_case(&other.name),
-                            crate::lexer::TokenKind::QuotedIdent(w) => {
-                                w.eq_ignore_ascii_case(&other.name)
-                            }
-                            _ => false,
-                        })
-                });
+                let key = (vdb.to_ascii_lowercase(), v.name.to_ascii_lowercase());
+                let deps_satisfied = deps_by_view
+                    .get(&key)
+                    .is_none_or(|deps| deps.iter().all(|d| emitted.contains(d)));
                 if deps_satisfied {
-                    emitted.insert((vdb.to_ascii_lowercase(), v.name.to_ascii_lowercase()));
+                    emitted.insert(key);
                     ordered_views.push((vdb, v));
                 } else {
                     next_remaining.push((vdb, v));

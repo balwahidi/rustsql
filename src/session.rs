@@ -93,7 +93,7 @@ fn is_info_schema_name(schema: Option<&str>) -> bool {
     schema.is_some_and(|s| s.eq_ignore_ascii_case("INFORMATION_SCHEMA"))
 }
 
-fn collect_query_table_refs<'a>(
+pub(crate) fn collect_query_table_refs<'a>(
     body: &'a QueryBody<'_>,
     out: &mut Vec<(Option<&'a str>, &'a str)>,
 ) {
@@ -21903,41 +21903,39 @@ fn exec_locking_select_on_tx(
             schema: tbl_schema.clone(),
             table: name.clone(),
         };
-        // If `qt` is a view (already validated above), fall through to `exec_locking_select_general`.
-        if let Ok(meta) = schema_cache.get_or_load(sc, &qt, ctx.config) {
-            let alias = from_ref.alias.as_ref().map(|a| a.name.as_ref());
-            let lock_ctx = EvalCtx {
-                dml_target_db: Some(meta.db_name.as_str()),
-                ..ctx
-            };
-            // Ensure all ORDER BY items resolve directly against the table schema (no SELECT alias).
-            let order_by_direct = stmt.order_by.iter().all(|ob| {
-                validate_single_table_expr_with_alias(
-                    &ob.expr,
-                    Some(&meta.schema),
-                    alias,
-                    lock_ctx,
-                    params,
-                    "order clause",
-                )
-                .is_ok()
-            });
-            if order_by_direct {
-                return exec_locking_select_single_table(
-                    tx,
-                    sc,
-                    &meta,
-                    alias,
-                    stmt,
-                    lock_mode,
-                    lock_clause.wait,
-                    lock_timeout,
-                    lock_ctx,
-                    params,
-                    user_filter,
-                    needs_is,
-                );
-            }
+        let meta = schema_cache.get_or_load(sc, &qt, ctx.config)?;
+        let alias = from_ref.alias.as_ref().map(|a| a.name.as_ref());
+        let lock_ctx = EvalCtx {
+            dml_target_db: Some(meta.db_name.as_str()),
+            ..ctx
+        };
+        // Ensure all ORDER BY items resolve directly against the table schema (no SELECT alias).
+        let order_by_direct = stmt.order_by.iter().all(|ob| {
+            validate_single_table_expr_with_alias(
+                &ob.expr,
+                Some(&meta.schema),
+                alias,
+                lock_ctx,
+                params,
+                "order clause",
+            )
+            .is_ok()
+        });
+        if order_by_direct {
+            return exec_locking_select_single_table(
+                tx,
+                sc,
+                &meta,
+                alias,
+                stmt,
+                lock_mode,
+                lock_clause.wait,
+                lock_timeout,
+                lock_ctx,
+                params,
+                user_filter,
+                needs_is,
+            );
         }
     }
 
@@ -22405,12 +22403,14 @@ fn exec_locking_select_general(
                 schema: schema.clone(),
                 table: name.clone(),
             };
-            // Views (already validated by `validate_select_and_columns`) return `1288` from
-            // `schema_cache.get_or_load`; treat them as `None` so `eval_keyed_join_with_store`
-            // expands them cleanly.
+            // Locking reads on views are rejected upfront by `reject_locking_read_on_views`;
+            // guard here too so a view can never silently bypass row locking.
             match schema_cache.get_or_load(sc, &qt, ctx.config) {
                 Ok(meta) => Ok(Some(meta)),
-                Err(e) if e.errno == 1288 => Ok(None),
+                Err(e) if e.errno == 1288 => Err(SqlError::unsupported(
+                    "Locking reads on views are not supported",
+                    stmt.lock.map(|l| l.span).or(Some(tr.span)),
+                )),
                 Err(e) => Err(e),
             }
         } else {
