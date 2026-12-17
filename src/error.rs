@@ -1053,6 +1053,16 @@ impl SqlError {
         )
     }
 
+    pub fn unknown_explain_format(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1791,
+            "HY000",
+            format!("Unknown EXPLAIN format name: '{name}'"),
+            span,
+        )
+    }
+
     pub fn incorrect_param_count(func: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Syntax,

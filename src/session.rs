@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use crate::ast::{
     AlterTableAction, AlterTableStmt, Assignment, AutocommitValue, ColumnDefAst, CreateIndexStmt,
-    CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, Expr, ExprKind,
-    ForeignKeyAst, GrantTarget, Ident, InsertMode, InsertSource, InsertStmt, JoinClause, JoinType,
-    MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
-    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, SortDirection, Statement, TableRef,
-    TableSource, UpdateStmt, UserSpec,
+    CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat,
+    ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertMode, InsertSource,
+    InsertStmt, JoinClause, JoinType, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt,
+    OrderByItem, PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
+    SelectLockWait, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, SortDirection,
+    Statement, TableRef, TableSource, UpdateStmt, UserSpec,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
@@ -33,7 +33,7 @@ use crate::exec::{
     SnapshotReadCtx, check_constraint_references_column, coerce_for_column, eval_check_constraints,
     eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
     eval_single_table_expr, eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
-    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, execute_explain,
+    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, execute_explain_with_options,
     execute_query_body, execute_select, execute_select_from_locked_rows, execute_union,
     expr_has_subquery, freeze_view_definition_wildcards, infer_view_columns,
     materialize_ctes_for_select, project_locked_rows, rewrite_check_constraint_column,
@@ -362,19 +362,19 @@ enum QueryRef<'a, 'b> {
     Select(&'b SelectStmt<'a>),
     Union(&'b SetOpQuery<'a>),
     Body(&'b QueryBody<'a>),
-    Explain(&'b QueryBody<'a>),
+    Explain(ExplainOptions, &'b QueryBody<'a>),
 }
 
 impl<'a, 'b> QueryRef<'a, 'b> {
-    const fn is_explain(self) -> bool {
-        matches!(self, Self::Explain(_))
+    const fn is_non_analyze_explain(self) -> bool {
+        matches!(self, Self::Explain(opts, _) if !opts.analyze)
     }
 
     fn collect_table_refs(self, out: &mut Vec<(Option<&'b str>, &'b str)>) {
         match self {
             Self::Select(s) => collect_select_table_refs(s, out),
             Self::Union(u) => collect_union_table_refs(u, out),
-            Self::Body(body) | Self::Explain(body) => collect_query_table_refs(body, out),
+            Self::Body(body) | Self::Explain(_, body) => collect_query_table_refs(body, out),
         }
     }
 
@@ -392,7 +392,7 @@ impl<'a, 'b> QueryRef<'a, 'b> {
                 refs.iter()
                     .any(|(sch, _)| is_info_schema_name(sch.or(default_db)))
             }
-            Self::Body(body) | Self::Explain(body) => {
+            Self::Body(body) | Self::Explain(_, body) => {
                 query_body_references_info_schema(body, default_db)
             }
         }
@@ -1848,7 +1848,7 @@ impl Session {
                 collect_union_table_refs(u, &mut refs);
                 check_select_refs(&refs)
             }
-            Statement::Explain(body) => {
+            Statement::Explain { body, .. } => {
                 let mut refs = Vec::new();
                 collect_query_table_refs(body, &mut refs);
                 check_select_refs(&refs)
@@ -2645,20 +2645,8 @@ impl Session {
         match stmt {
             Statement::Select(s) => self.validate_query_prepare(QueryRef::Select(s), num_params),
             Statement::Union(u) => self.validate_query_prepare(QueryRef::Union(u), num_params),
-            Statement::Explain(body) => {
-                let _ = self.validate_query_prepare(QueryRef::Explain(body), num_params)?;
-                Ok(vec![
-                    ColumnMeta::new("id", "", ColumnType::BigInt, true, false),
-                    ColumnMeta::new("select_type", "", ColumnType::Varchar(32), true, false),
-                    ColumnMeta::new("table", "", ColumnType::Varchar(64), false, false),
-                    ColumnMeta::new("type", "", ColumnType::Varchar(16), false, false),
-                    ColumnMeta::new("possible_keys", "", ColumnType::Varchar(256), false, false),
-                    ColumnMeta::new("key", "", ColumnType::Varchar(64), false, false),
-                    ColumnMeta::new("key_len", "", ColumnType::Varchar(32), false, false),
-                    ColumnMeta::new("ref", "", ColumnType::Varchar(128), false, false),
-                    ColumnMeta::new("rows", "", ColumnType::BigInt, false, false),
-                    ColumnMeta::new("Extra", "", ColumnType::Varchar(256), false, false),
-                ])
+            Statement::Explain { options, body } => {
+                self.validate_query_prepare(QueryRef::Explain(*options, body), num_params)
             }
             Statement::Insert(ins) => {
                 if ins.mode == InsertMode::Replace && !ins.on_duplicate.is_empty() {
@@ -3057,8 +3045,43 @@ impl Session {
                     ctx,
                     num_params,
                 ),
-                QueryRef::Body(body) | QueryRef::Explain(body) => {
-                    validate_query_body_and_columns(qs, body, ctx, num_params)
+                QueryRef::Body(body) => validate_query_body_and_columns(qs, body, ctx, num_params),
+                QueryRef::Explain(options, body) => {
+                    let _ = validate_query_body_and_columns(qs, body, ctx, num_params)?;
+                    if !options.analyze && options.format == ExplainFormat::Traditional {
+                        Ok(vec![
+                            ColumnMeta::new("id", "", ColumnType::BigInt, true, false),
+                            ColumnMeta::new(
+                                "select_type",
+                                "",
+                                ColumnType::Varchar(32),
+                                true,
+                                false,
+                            ),
+                            ColumnMeta::new("table", "", ColumnType::Varchar(64), false, false),
+                            ColumnMeta::new("type", "", ColumnType::Varchar(16), false, false),
+                            ColumnMeta::new(
+                                "possible_keys",
+                                "",
+                                ColumnType::Varchar(256),
+                                false,
+                                false,
+                            ),
+                            ColumnMeta::new("key", "", ColumnType::Varchar(64), false, false),
+                            ColumnMeta::new("key_len", "", ColumnType::Varchar(32), false, false),
+                            ColumnMeta::new("ref", "", ColumnType::Varchar(128), false, false),
+                            ColumnMeta::new("rows", "", ColumnType::BigInt, false, false),
+                            ColumnMeta::new("Extra", "", ColumnType::Varchar(256), false, false),
+                        ])
+                    } else {
+                        Ok(vec![ColumnMeta::new(
+                            "EXPLAIN",
+                            "",
+                            ColumnType::Text,
+                            true,
+                            false,
+                        )])
+                    }
                 }
             }
         };
@@ -3328,7 +3351,9 @@ impl Session {
         let result = match stmt {
             Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),
             Statement::Union(u) => self.exec_query_stmt(QueryRef::Union(u), params),
-            Statement::Explain(body) => self.exec_query_stmt(QueryRef::Explain(body), params),
+            Statement::Explain { options, body } => {
+                self.exec_query_stmt(QueryRef::Explain(*options, body), params)
+            }
             Statement::CreateDatabase {
                 if_not_exists,
                 name,
@@ -5148,7 +5173,7 @@ impl Session {
         query.collect_table_refs(&mut table_refs);
         let has_tables = !table_refs.is_empty();
         let needs_info_schema = self.query_needs_info_schema(query);
-        let is_explain = query.is_explain();
+        let is_non_analyze_explain = query.is_non_analyze_explain();
 
         // Stage 7: carry cancel_flag & deadline into EvalCtx.
         let deadline = self.compute_deadline();
@@ -5175,7 +5200,9 @@ impl Session {
                 QueryRef::Select(s) => execute_select(qs, s, ctx, params),
                 QueryRef::Union(u) => execute_union(qs, u, ctx, params),
                 QueryRef::Body(body) => execute_query_body(qs, body, ctx, params),
-                QueryRef::Explain(body) => execute_explain(qs, body, ctx, params),
+                QueryRef::Explain(options, body) => {
+                    execute_explain_with_options(qs, body, options, ctx, params)
+                }
             }
         };
 
@@ -5200,7 +5227,7 @@ impl Session {
 
             // If autocommit=0 and no active tx yet, start an implicit transaction on first read
             // (MySQL 8.4 parity for consistent reads under autocommit=0).
-            if self.active_tx.is_none() && !self.autocommit && !is_explain {
+            if self.active_tx.is_none() && !self.autocommit && !is_non_analyze_explain {
                 self.active_tx = Some(ActiveTx::concurrent(&sc));
             }
 
@@ -5210,7 +5237,7 @@ impl Session {
             }) = self.active_tx.as_mut()
             {
                 tx.ensure_schema_read(&sc);
-                let stmt_rv: Option<ReadViewGuard> = if is_explain {
+                let stmt_rv: Option<ReadViewGuard> = if is_non_analyze_explain {
                     None
                 } else if self.config.isolation_level == IsolationLevel::RepeatableRead {
                     if tx.read_view.is_none() {
@@ -23224,10 +23251,22 @@ fn reject_unsupported_nested_locks(stmt: &Statement<'_>) -> Result<(), SqlError>
     let found = match stmt {
         Statement::Select(s) => find_nested_lock_in_select(s),
         Statement::Union(u) => find_any_lock_in_union(u),
-        Statement::Explain(body) => match body.as_ref() {
-            QueryBody::Select(s) => find_nested_lock_in_select(s),
-            QueryBody::Union(u) => find_any_lock_in_union(u),
-        },
+        Statement::Explain { options, body } => {
+            if options.analyze {
+                if let Some(lk) = find_any_lock_in_query_body(body) {
+                    return Err(SqlError::unsupported(
+                        "EXPLAIN ANALYZE on locking reads is not supported",
+                        Some(lk.span),
+                    ));
+                }
+                None
+            } else {
+                match body.as_ref() {
+                    QueryBody::Select(s) => find_nested_lock_in_select(s),
+                    QueryBody::Union(u) => find_any_lock_in_union(u),
+                }
+            }
+        }
         Statement::Insert(ins) => {
             let from_src = match &ins.source {
                 InsertSource::Values(rows) => rows

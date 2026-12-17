@@ -48,12 +48,31 @@ impl<'a> QualifiedTable<'a> {
     }
 }
 
+/// Output format for `EXPLAIN [ANALYZE] [FORMAT = TRADITIONAL | TREE | JSON] <query>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExplainFormat {
+    #[default]
+    Traditional,
+    Tree,
+    Json,
+}
+
+/// Modifiers parsed on an `EXPLAIN` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExplainOptions {
+    pub analyze: bool,
+    pub format: ExplainFormat,
+}
+
 /// Parsed SQL statement (Stage 1–5 DML/DDL, startup/session, transactions, indexes, EXPLAIN).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement<'a> {
     Select(Box<SelectStmt<'a>>),
     Union(Box<SetOpQuery<'a>>),
-    Explain(Box<QueryBody<'a>>),
+    Explain {
+        options: ExplainOptions,
+        body: Box<QueryBody<'a>>,
+    },
     CreateDatabase {
         if_not_exists: bool,
         name: Ident<'a>,
