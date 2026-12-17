@@ -1622,6 +1622,95 @@ impl Session {
         }
     }
 
+    fn check_fk_parent_privilege(
+        &self,
+        store: &AccountStore,
+        user: &str,
+        host: &str,
+        child_db: &str,
+        child_table: &str,
+        ref_table: &QualifiedTable<'_>,
+    ) -> Result<(), SqlError> {
+        let raw_parent_db = ref_table.schema_name().unwrap_or(child_db);
+        if is_reserved_database_name(raw_parent_db) {
+            return Err(SqlError::db_access_denied(
+                user,
+                host,
+                raw_parent_db,
+                Some(ref_table.span()),
+            ));
+        }
+        let ref_name = ref_table.table_name();
+        // Resolve the parent table (mirroring `validate_fk_against_schemas`) BEFORE any
+        // implicit DDL commit so denied FKs never commit an active transaction. Drop the
+        // catalog lock before checking `AccountStore` to avoid nested locks.
+        let resolved = match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::Persistent { overlay }) => {
+                let eff_default = overlay
+                    .staged_default_db
+                    .as_deref()
+                    .unwrap_or(DEFAULT_DATABASE);
+                resolve_fk_parent_for_priv_check(
+                    child_db,
+                    child_table,
+                    raw_parent_db,
+                    ref_name,
+                    |req_db| {
+                        resolve_database_in_set(&overlay.staged_databases, req_db)
+                            .map(str::to_owned)
+                    },
+                    |pdb, name| {
+                        resolve_table_key_ci_in_map(&overlay.staged_entries, pdb, name, eff_default)
+                            .and_then(|k| overlay.staged_entries.get(k))
+                            .map(|e| e.schema.name.clone())
+                    },
+                )
+            }
+            Some(ActiveTxState::InMemory { tables, .. }) => self.with_catalog(|cat| {
+                let eff_default = cat.effective_default_db();
+                resolve_fk_parent_for_priv_check(
+                    child_db,
+                    child_table,
+                    raw_parent_db,
+                    ref_name,
+                    |req_db| cat.resolve_database(req_db),
+                    |pdb, name| {
+                        resolve_table_key_ci_in_map(tables, pdb, name, eff_default)
+                            .and_then(|k| tables.get(k))
+                            .map(|t| t.schema.name.clone())
+                    },
+                )
+            }),
+            _ => self.with_catalog(|cat| {
+                resolve_fk_parent_for_priv_check(
+                    child_db,
+                    child_table,
+                    raw_parent_db,
+                    ref_name,
+                    |req_db| cat.resolve_database(req_db),
+                    |pdb, name| {
+                        find_schema_case_insensitive_catalog(cat, pdb, name).map(|s| s.name)
+                    },
+                )
+            }),
+        };
+        if let Some((check_db, check_tbl)) = resolved {
+            // Check privilege against the resolved parent name, but ALWAYS echo the submitted
+            // `ref_name` on denial so hidden case-variant table names are never disclosed.
+            store
+                .check_privilege(
+                    user,
+                    host,
+                    Some(&check_db),
+                    Some(&check_tbl),
+                    Privilege::SELECT,
+                    "REFERENCES",
+                )
+                .map_err(|_| SqlError::command_denied("REFERENCES", user, ref_name))?;
+        }
+        Ok(())
+    }
+
     fn check_stmt_privileges(&self, stmt: &Statement<'_>) -> Result<(), SqlError> {
         let (Some(store), Some(user)) = (&self.account_store, self.config.current_user.as_deref())
         else {
@@ -1998,27 +2087,27 @@ impl Session {
                     Privilege::CREATE,
                     "CREATE",
                 )?;
-                let check_fk_parent_db = |ref_table: &QualifiedTable<'_>| -> Result<(), SqlError> {
-                    let parent_db = ref_table.schema_name().unwrap_or(tdb);
-                    if is_reserved_database_name(parent_db) {
-                        return Err(SqlError::db_access_denied(
-                            user,
-                            host,
-                            parent_db,
-                            Some(ref_table.span()),
-                        ));
-                    }
-                    // Table-level REFERENCES privilege is enforced in `validate_fk_against_schemas`
-                    // against the resolved parent table name (preventing duplicate grants on
-                    // case-variant spellings while still blocking unauthorized existence probes).
-                    Ok(())
-                };
+                let child_table = c.table.table_name();
                 for fk in &c.foreign_keys {
-                    check_fk_parent_db(&fk.ref_table)?;
+                    self.check_fk_parent_privilege(
+                        store,
+                        user,
+                        host,
+                        tdb,
+                        child_table,
+                        &fk.ref_table,
+                    )?;
                 }
                 for col in &c.columns {
                     if let Some(ref inline_ref) = col.references {
-                        check_fk_parent_db(&inline_ref.ref_table)?;
+                        self.check_fk_parent_privilege(
+                            store,
+                            user,
+                            host,
+                            tdb,
+                            child_table,
+                            &inline_ref.ref_table,
+                        )?;
                     }
                 }
                 Ok(())
@@ -2058,20 +2147,7 @@ impl Session {
                     Privilege::ALTER,
                     "ALTER",
                 )?;
-                let check_fk_parent_db = |ref_table: &QualifiedTable<'_>| -> Result<(), SqlError> {
-                    let parent_db = ref_table.schema_name().unwrap_or(tdb);
-                    if is_reserved_database_name(parent_db) {
-                        return Err(SqlError::db_access_denied(
-                            user,
-                            host,
-                            parent_db,
-                            Some(ref_table.span()),
-                        ));
-                    }
-                    // Table-level REFERENCES privilege is enforced in `validate_fk_against_schemas`
-                    // against the resolved parent table name.
-                    Ok(())
-                };
+                let child_table = a.table.table_name();
                 match &a.action {
                     AlterTableAction::RenameTable(new_target) => {
                         store.check_privilege(
@@ -2109,13 +2185,27 @@ impl Session {
                         )?;
                     }
                     AlterTableAction::AddForeignKey(fk) => {
-                        check_fk_parent_db(&fk.ref_table)?;
+                        self.check_fk_parent_privilege(
+                            store,
+                            user,
+                            host,
+                            tdb,
+                            child_table,
+                            &fk.ref_table,
+                        )?;
                     }
                     AlterTableAction::AddColumn(col)
                     | AlterTableAction::ModifyColumn(col)
                     | AlterTableAction::ChangeColumn { new_col: col, .. } => {
                         if let Some(ref inline_ref) = col.references {
-                            check_fk_parent_db(&inline_ref.ref_table)?;
+                            self.check_fk_parent_privilege(
+                                store,
+                                user,
+                                host,
+                                tdb,
+                                child_table,
+                                &inline_ref.ref_table,
+                            )?;
                         }
                     }
                     _ => {}
@@ -9366,6 +9456,38 @@ fn find_schema_case_insensitive_catalog(
     None
 }
 
+fn resolve_fk_parent_for_priv_check(
+    child_db: &str,
+    child_table: &str,
+    raw_parent_db: &str,
+    ref_name: &str,
+    mut resolve_db: impl FnMut(&str) -> Option<String>,
+    mut lookup_parent_name: impl FnMut(&str, &str) -> Option<String>,
+) -> Option<(String, String)> {
+    let Some(canonical_parent_db) = resolve_db(raw_parent_db) else {
+        return Some((raw_parent_db.to_owned(), ref_name.to_owned()));
+    };
+    let same_db = canonical_parent_db.eq_ignore_ascii_case(child_db);
+    if same_db && ref_name == child_table {
+        return None;
+    }
+    let found = lookup_parent_name(&canonical_parent_db, ref_name);
+    let has_exact_competing = found.as_deref() == Some(ref_name);
+    if same_db && ref_name.eq_ignore_ascii_case(child_table) && !has_exact_competing {
+        return None;
+    }
+    match found {
+        Some(parent_name) => {
+            if canonical_parent_db.eq_ignore_ascii_case(child_db) && parent_name == child_table {
+                None
+            } else {
+                Some((canonical_parent_db, parent_name))
+            }
+        }
+        None => Some((canonical_parent_db, ref_name.to_owned())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_fk_against_schemas(
     child_db: &str,
@@ -9442,7 +9564,8 @@ fn validate_fk_against_schemas(
                 Some(tbl),
                 Privilege::SELECT,
                 "REFERENCES",
-            )?;
+            )
+            .map_err(|_| SqlError::command_denied("REFERENCES", user, ref_name))?;
         }
         Ok(())
     };

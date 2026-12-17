@@ -8,10 +8,10 @@ use std::process::ExitCode;
 use std::thread;
 
 use rustsql::{
-    AccountStore, DEFAULT_MAX_CONNECTIONS, LoopbackServer, QueryOutput, ServerConfig, Session,
-    SessionConfig, backup_data_dir, check_import_sql, doctor_report_with_backup,
-    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_readonly_catalog,
-    preview_alter_data_dir, restore_backup, split_statements, status_report, verify_backup,
+    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, QueryOutput, ServerConfig,
+    Session, SessionConfig, backup_data_dir, check_import_sql, doctor_report_with_backup,
+    export_logical_sql_from_dir, import_logical_sql, integrity_check, preview_alter_data_dir,
+    restore_backup, split_statements, status_report, verify_backup,
 };
 
 enum CliCommand {
@@ -915,10 +915,31 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::SUCCESS;
             }
-            let (catalog, _) = match open_readonly_catalog(&data_dir) {
-                Ok(pair) => pair,
+            let db_path = data_dir.join("rustsql.db");
+            if !db_path.exists() {
+                eprintln!(
+                    "error: data directory '{}' does not contain an initialized 'rustsql.db'",
+                    data_dir.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            // Acquire the exclusive FilePageStore directory lock (`rustsql.lock`) and hold it
+            // across the entire read + atomic rewrite of `rustsql.auth` so a live server cannot
+            // race with or overwrite the upgraded auth file.
+            let catalog = match Catalog::open(&data_dir) {
+                Ok(cat) => cat,
+                Err(err) if err.message.contains("already locked") => {
+                    eprintln!(
+                        "error: data directory '{}' is locked by a running RustSQL server; stop the running server before running 'rustsql auth-upgrade'",
+                        data_dir.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
                 Err(err) => {
-                    eprintln!("{err}");
+                    eprintln!(
+                        "error: failed to open data directory '{}': {err}",
+                        data_dir.display()
+                    );
                     return ExitCode::FAILURE;
                 }
             };
@@ -929,7 +950,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if clear_conflicting_grants {
+            let exit_code = if clear_conflicting_grants {
                 match store.clear_conflicting_legacy_table_grants(&catalog) {
                     Ok(cleared) => {
                         if cleared.is_empty() {
@@ -971,7 +992,9 @@ fn main() -> ExitCode {
                         ExitCode::FAILURE
                     }
                 }
-            }
+            };
+            drop(catalog);
+            exit_code
         }
         CliCommand::Script {
             continue_on_error,

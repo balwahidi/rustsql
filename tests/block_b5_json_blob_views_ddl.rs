@@ -4462,3 +4462,250 @@ fn bug_0002_v1_auth_upgrade_preflight_blocks_startup_doctor_and_upgrades_cleanly
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn round4_auth_upgrade_refuses_locked_data_dir() {
+    use rustsql::auth::{AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Privilege};
+
+    let dir = temp_dir("auth_upgrade_locked");
+    {
+        let mut s = Session::open(&dir).unwrap();
+        s.execute_one("CREATE DATABASE app;").unwrap();
+        s.execute_one("USE app;").unwrap();
+        s.execute_one("CREATE TABLE Items (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE items (id INT PRIMARY KEY);")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    let auth_path = dir.join("rustsql.auth");
+    {
+        let store = AccountStore::open_or_init(&auth_path, "root", "rootpw").unwrap();
+        store
+            .create_user("alice", Some("%"), "apw", false, None, None)
+            .unwrap();
+        store
+            .grant(
+                "alice",
+                Some("%"),
+                Some("app"),
+                Some("Items"),
+                Privilege::SELECT,
+                None,
+            )
+            .unwrap();
+    }
+    // Rewrite header version to V1 so the file has a conflicting legacy grant.
+    {
+        let mut bytes = fs::read(&auth_path).unwrap();
+        bytes[8..12].copy_from_slice(&AUTH_FILE_VERSION_V1.to_le_bytes());
+        fs::write(&auth_path, &bytes).unwrap();
+    }
+    let v1_bytes = fs::read(&auth_path).unwrap();
+    let bin = env!("CARGO_BIN_EXE_rustsql");
+
+    // 1. While another RustSQL instance holds the exclusive directory lock (`rustsql.lock`),
+    //    BOTH `auth-upgrade` and `auth-upgrade --clear-conflicting-grants` MUST fail without
+    //    touching `rustsql.auth`!
+    {
+        let _live_lock = Session::open(&dir).unwrap();
+        for extra_args in [&[][..], &["--clear-conflicting-grants"][..]] {
+            let mut cmd = std::process::Command::new(bin);
+            cmd.args(["auth-upgrade", "--data-dir"]).arg(&dir);
+            cmd.args(extra_args);
+            let out = cmd.output().unwrap();
+            assert!(
+                !out.status.success(),
+                "auth-upgrade {:?} must fail while data dir is locked",
+                extra_args
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("locked") && stderr.contains("running RustSQL server"),
+                "expected lock/running-server message, got: {stderr}"
+            );
+            assert_eq!(
+                fs::read(&auth_path).unwrap(),
+                v1_bytes,
+                "locked auth-upgrade must leave rustsql.auth byte-for-byte unchanged"
+            );
+        }
+    }
+
+    // 2. Once the lock holder exits, `auth-upgrade --clear-conflicting-grants` succeeds and upgrades to V2!
+    let ok_out = std::process::Command::new(bin)
+        .args(["auth-upgrade", "--data-dir"])
+        .arg(&dir)
+        .arg("--clear-conflicting-grants")
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "auth-upgrade failed after lock release: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert_eq!(
+        AccountStore::open_existing(&auth_path)
+            .unwrap()
+            .format_version(),
+        AUTH_FILE_VERSION
+    );
+
+    // 3. Also verify a live `LoopbackServer` blocks `auth-upgrade` cleanly!
+    {
+        let _server =
+            LoopbackServer::bind(ServerConfig::new(0, "root", "rootpw", "app").with_data_dir(&dir))
+                .unwrap();
+        let out = std::process::Command::new(bin)
+            .args(["auth-upgrade", "--data-dir"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("locked") && stderr.contains("running RustSQL server"),
+            "expected lock error against live LoopbackServer, got: {stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn round4_denied_fk_preserves_open_tx_for_rollback_and_hides_canonical_parent_name() {
+    enum BackendKind {
+        OwnedMem,
+        OwnedPers,
+        SharedMem,
+        SharedPers,
+    }
+    for (idx, kind) in [
+        BackendKind::OwnedMem,
+        BackendKind::OwnedPers,
+        BackendKind::SharedMem,
+        BackendKind::SharedPers,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = matches!(kind, BackendKind::OwnedPers | BackendKind::SharedPers)
+            .then(|| temp_dir(&format!("r4_fk_tx_oracle_{idx}")));
+        let accounts = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        let root_cfg = SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("root".to_owned()),
+            current_host: "127.0.0.1".to_owned(),
+            ..SessionConfig::default()
+        };
+        let mut s = match kind {
+            BackendKind::OwnedMem => Session::with_config(root_cfg),
+            BackendKind::OwnedPers => {
+                Session::open_with_config(root_cfg, dir.as_ref().unwrap()).unwrap()
+            }
+            BackendKind::SharedMem => Session::with_shared_catalog(root_cfg, SharedCatalog::new()),
+            BackendKind::SharedPers => Session::with_shared_catalog(
+                root_cfg,
+                SharedCatalog::open(dir.as_ref().unwrap()).unwrap(),
+            ),
+        }
+        .with_account_store(accounts.clone());
+
+        s.execute_one("CREATE DATABASE secret_db;").unwrap();
+        s.execute_one("CREATE TABLE secret_db.SecretParent (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE app.SecretParent (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE app.own_t (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE app.own_existing (id INT PRIMARY KEY, pid INT);")
+            .unwrap();
+
+        s.execute_one("CREATE USER 'appuser'@'%' IDENTIFIED BY 'upw';")
+            .unwrap();
+        s.execute_one("GRANT CREATE, ALTER, SELECT, INSERT ON app.* TO 'appuser'@'%';")
+            .unwrap();
+
+        // Separate user with NO SELECT on app.SecretParent (only SELECT on lowercase `app.secretparent`).
+        s.execute_one("CREATE USER 'probe'@'%' IDENTIFIED BY 'ppw';")
+            .unwrap();
+        s.execute_one("GRANT CREATE, ALTER ON app.* TO 'probe'@'%';")
+            .unwrap();
+        s.execute_one("GRANT SELECT ON app.secretparent TO 'probe'@'%';")
+            .unwrap();
+
+        // 1. BUG_0001: Denied FK in CREATE TABLE and ALTER TABLE must NOT implicitly commit an open tx!
+        s.config_mut().current_user = Some("appuser".to_owned());
+        s.config_mut().current_host = "%".to_owned();
+        s.execute_one("BEGIN;").unwrap();
+        s.execute_one("INSERT INTO app.own_t VALUES (1);").unwrap();
+        for denied_sql in [
+            "CREATE TABLE app.own_c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id));",
+            "CREATE TABLE app.own_c2 (id INT PRIMARY KEY, pid INT REFERENCES secret_db.secretparent(id));",
+            "ALTER TABLE app.own_existing ADD FOREIGN KEY (pid) REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing ADD COLUMN pid2 INT REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing MODIFY COLUMN pid INT REFERENCES secret_db.secretparent(id);",
+            "ALTER TABLE app.own_existing CHANGE COLUMN pid pid_n INT REFERENCES secret_db.secretparent(id);",
+        ] {
+            let err = s.execute_one(denied_sql).unwrap_err();
+            assert_eq!(err.errno, 1142, "expected 1142 for `{denied_sql}`");
+            assert!(
+                err.message.contains("secretparent") && !err.message.contains("SecretParent"),
+                "FK denial leaked hidden casing in message `{}` for `{denied_sql}`",
+                err.message
+            );
+            assert!(
+                s.in_transaction(),
+                "active tx was unexpectedly committed by denied `{denied_sql}`"
+            );
+        }
+        s.execute_one("ROLLBACK;").unwrap();
+        assert_eq!(
+            select_rows(&mut s, "SELECT id FROM app.own_t;"),
+            Vec::<Vec<Value>>::new(),
+            "earlier write must be undone by ROLLBACK after denied FK DDL"
+        );
+
+        // 2. SEC_0001: Denied case-variant FK echoes ONLY the submitted spelling (`secretparent`),
+        //    matching a nonexistent parent's error template identically (no hidden-name oracle)!
+        s.config_mut().current_user = Some("probe".to_owned());
+        s.config_mut().current_host = "%".to_owned();
+        for (hidden_sql, missing_sql) in [
+            (
+                "CREATE TABLE app.p1 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.secretparent(id));",
+                "CREATE TABLE app.p1 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES app.missingparent(id));",
+            ),
+            (
+                "ALTER TABLE app.own_existing ADD FOREIGN KEY (pid) REFERENCES app.secretparent(id);",
+                "ALTER TABLE app.own_existing ADD FOREIGN KEY (pid) REFERENCES app.missingparent(id);",
+            ),
+        ] {
+            let err_hidden = s.execute_one(hidden_sql).unwrap_err();
+            let err_missing = s.execute_one(missing_sql).unwrap_err();
+            assert_eq!(err_hidden.errno, 1142);
+            assert_eq!(err_missing.errno, 1142);
+            assert!(
+                err_hidden.message.contains("secretparent"),
+                "expected submitted spelling in `{}`",
+                err_hidden.message
+            );
+            assert!(
+                !err_hidden.message.contains("SecretParent"),
+                "hidden canonical table name leaked in `{}`",
+                err_hidden.message
+            );
+            assert_eq!(
+                err_hidden.message.replace("secretparent", "<T>"),
+                err_missing.message.replace("missingparent", "<T>"),
+                "hidden vs missing FK denial messages must be indistinguishable"
+            );
+        }
+
+        if let Some(d) = dir {
+            s.flush().unwrap();
+            drop(s);
+            Catalog::open(&d).unwrap().verify_integrity().unwrap();
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
