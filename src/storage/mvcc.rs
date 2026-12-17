@@ -378,6 +378,24 @@ impl MvccVersionStore {
         st.next_commit_seq = st.visible_seq + 1;
     }
 
+    /// Drops per-table published-sequence metadata after `DROP TABLE` completes under exclusive
+    /// schema lock so long-lived servers dropping tables never accumulate stale map entries.
+    pub fn remove_table_metadata(&self, table_id: u32) {
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        st.table_published_seq.remove(&table_id);
+        if let Some(keys) = st.table_keys.remove(&table_id) {
+            for key in keys {
+                let vk = VersionKey { table_id, key };
+                if let Some(chain) = st.chains.remove(&vk) {
+                    let freed_bytes: usize = chain.undo.iter().map(|e| e.approx_bytes).sum();
+                    st.retained_undo_entries =
+                        st.retained_undo_entries.saturating_sub(chain.undo.len());
+                    st.retained_undo_bytes = st.retained_undo_bytes.saturating_sub(freed_bytes);
+                }
+            }
+        }
+    }
+
     /// Commits row before-images immediately (used for in-memory `SharedCatalog` where there is no
     /// async WAL sync). When no active snapshots exist, pushes zero undo entries!
     pub fn commit_immediate(&self, before_images: Vec<BeforeImage>) -> u64 {

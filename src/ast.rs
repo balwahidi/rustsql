@@ -16,8 +16,16 @@ pub struct Ident<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement<'a> {
     Select(Box<SelectStmt<'a>>),
-    Explain(Box<SelectStmt<'a>>),
+    Union(Box<SetOpQuery<'a>>),
+    Explain(Box<QueryBody<'a>>),
     CreateTable(CreateTableStmt<'a>),
+    DropTable {
+        if_exists: bool,
+        tables: Vec<Ident<'a>>,
+    },
+    TruncateTable {
+        table: Ident<'a>,
+    },
     AlterTable(Box<AlterTableStmt<'a>>),
     CreateIndex(CreateIndexStmt<'a>),
     DropIndex(DropIndexStmt<'a>),
@@ -27,6 +35,15 @@ pub enum Statement<'a> {
     Set(SetStmt<'a>),
     ShowWarnings,
     ShowCreateTable(Ident<'a>),
+    DescribeTable {
+        table: Ident<'a>,
+        full: bool,
+        like: Option<Cow<'a, str>>,
+    },
+    ShowIndexes {
+        table: Ident<'a>,
+    },
+    ShowDatabases,
     Use(Ident<'a>),
     Begin,
     Commit,
@@ -165,11 +182,75 @@ pub enum SelectProjectionItem<'a> {
     },
 }
 
+/// Source of a `FROM` or `JOIN` table reference: either a named table (optionally schema-qualified)
+/// or a derived subquery table `(SELECT ...) AS alias`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableSource<'a> {
+    Named {
+        schema: Option<Ident<'a>>,
+        name: Ident<'a>,
+    },
+    Derived(Box<QueryBody<'a>>),
+}
+
 /// Table reference with optional alias in `FROM` or `JOIN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableRef<'a> {
-    pub name: Ident<'a>,
+    pub source: TableSource<'a>,
     pub alias: Option<Ident<'a>>,
+    pub span: Span,
+}
+
+impl<'a> TableRef<'a> {
+    pub fn table_name_ident(&self) -> Option<&Ident<'a>> {
+        match &self.source {
+            TableSource::Named { name, .. } => Some(name),
+            TableSource::Derived(_) => None,
+        }
+    }
+
+    pub fn schema_name(&self) -> Option<&str> {
+        match &self.source {
+            TableSource::Named { schema, .. } => schema.as_ref().map(|s| s.name.as_ref()),
+            TableSource::Derived(_) => None,
+        }
+    }
+}
+
+/// One right-hand branch of a `UNION` / `UNION ALL` query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnionBranch<'a> {
+    pub all: bool,
+    pub select: SelectStmt<'a>,
+    pub span: Span,
+}
+
+/// Compound `SELECT ... UNION [ALL|DISTINCT] SELECT ... [ORDER BY ...] [LIMIT ...]` query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetOpQuery<'a> {
+    pub first: SelectStmt<'a>,
+    pub branches: Vec<UnionBranch<'a>>,
+    pub order_by: Vec<OrderByItem<'a>>,
+    pub limit: Option<LimitClause>,
+}
+
+/// Query body accepted by `EXPLAIN`, subqueries, and derived tables (`SELECT` or `UNION`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryBody<'a> {
+    Select(Box<SelectStmt<'a>>),
+    Union(Box<SetOpQuery<'a>>),
+}
+
+/// Target type of `CAST(expr AS type)` / `CONVERT(expr, type)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastType {
+    Signed,
+    Unsigned,
+    Decimal { precision: u8, scale: u8 },
+    Char(Option<u32>),
+    Double,
+    Date,
+    DateTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,7 +341,7 @@ pub struct CreateTableStmt<'a> {
     pub if_not_exists: bool,
     pub table: Ident<'a>,
     pub columns: Vec<ColumnDefAst<'a>>,
-    pub table_pk: Option<Ident<'a>>,
+    pub table_pk: Vec<Ident<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
     pub auto_increment_start: Option<u64>,
@@ -420,6 +501,20 @@ pub enum ExprKind<'a> {
     Aggregate {
         func: AggFunc,
         arg: Option<Box<Expr<'a>>>,
+    },
+    Cast {
+        expr: Box<Expr<'a>>,
+        target: CastType,
+    },
+    ScalarSubquery(Box<QueryBody<'a>>),
+    Exists {
+        query: Box<QueryBody<'a>>,
+        negated: bool,
+    },
+    InSubquery {
+        expr: Box<Expr<'a>>,
+        query: Box<QueryBody<'a>>,
+        negated: bool,
     },
     // Stage 7:
     CurrentUser,

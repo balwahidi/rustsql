@@ -122,7 +122,12 @@ pub fn format_sql_literal(val: &Value) -> String {
 pub struct TableSchema {
     pub name: String,
     pub columns: Vec<ColumnDef>,
+    /// Single-column primary key index (`Some(c)` iff `pk_columns == [c]`, `None` for heap or
+    /// composite-PK tables).
     pub pk_index: Option<usize>,
+    /// Ordered primary key column indices (empty for heap tables, 1 for single-column PK,
+    /// `>= 2` for composite `PRIMARY KEY (a, b, ...)`).
+    pub pk_columns: Vec<usize>,
     pub indexes: Vec<IndexDef>,
     /// Optional literal DEFAULT values parallel to `columns`.
     pub column_defaults: Vec<Option<Value>>,
@@ -131,6 +136,23 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    /// Returns `true` when this table has either a single-column or composite `PRIMARY KEY`.
+    #[inline]
+    pub fn has_pk(&self) -> bool {
+        !self.pk_columns.is_empty() || self.pk_index.is_some()
+    }
+
+    /// Returns the ordered primary key columns (`&[pk]` for legacy single-column schemas where
+    /// `pk_columns` wasn't explicitly populated, or `&self.pk_columns` otherwise).
+    pub fn pk_cols(&self) -> &[usize] {
+        if !self.pk_columns.is_empty() {
+            &self.pk_columns
+        } else if let Some(ref pk) = self.pk_index {
+            std::slice::from_ref(pk)
+        } else {
+            &[]
+        }
+    }
     /// Finds a column index and definition using ASCII case-insensitive matching.
     pub fn find_column(&self, name: &str) -> Option<(usize, &ColumnDef)> {
         self.columns
@@ -234,11 +256,14 @@ impl TableSchema {
                 quote_ident(&col.name)
             ));
         }
-        if let Some(pk_idx) = self.pk_index {
-            lines.push(format!(
-                "  PRIMARY KEY ({})",
-                quote_ident(&self.columns[pk_idx].name)
-            ));
+        let pk_cols = self.pk_cols();
+        if !pk_cols.is_empty() {
+            let pk_list = pk_cols
+                .iter()
+                .map(|&c| quote_ident(&self.columns[c].name))
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(format!("  PRIMARY KEY ({pk_list})"));
         }
         if include_secondary_indexes {
             for idx in &self.indexes {
@@ -269,10 +294,10 @@ impl TableSchema {
             ));
         }
         let auto_inc_tail = if self.auto_increment_index().is_some()
-            && let Some(next_ai) = next_auto_inc
-            && next_ai > 1
+            && let Some(next_id) = next_auto_inc
+            && next_id > 1
         {
-            format!(" AUTO_INCREMENT={next_ai}")
+            format!(" AUTO_INCREMENT={next_id}")
         } else {
             String::new()
         };
@@ -317,9 +342,9 @@ impl Table {
         Self::with_id_and_auto_inc(table_id, schema, 1)
     }
 
-    pub fn with_id_and_auto_inc(table_id: u32, schema: TableSchema, initial_auto_inc: u64) -> Self {
+    pub fn with_id_and_auto_inc(table_id: u32, schema: TableSchema, next_auto_inc: u64) -> Self {
         let layout_mode = select_layout_mode(&schema);
-        let pk_map = if layout_mode == TableLayoutMode::RowId && schema.pk_index.is_some() {
+        let pk_map = if layout_mode == TableLayoutMode::RowId && schema.has_pk() {
             Some(BTreeMap::new())
         } else {
             None
@@ -332,7 +357,7 @@ impl Table {
             rows: BTreeMap::new(),
             pk_map,
             next_row_id: 1,
-            next_auto_inc: initial_auto_inc.max(1),
+            next_auto_inc: next_auto_inc.max(1),
             secondary_indexes,
         }
     }
@@ -417,9 +442,8 @@ impl Table {
         }
         let mut out = Vec::new();
         if let Some(ref map) = self.pk_map {
-            let pk_col = self.schema.pk_index.expect("pk_map implies pk_index");
             for (raw_pk, rid) in map.range::<[u8], _>((lo, hi)) {
-                if covering_only {
+                if covering_only && let Some(pk_col) = self.schema.pk_index {
                     let mut row = vec![Value::Null; self.schema.columns.len()];
                     row[pk_col] = crate::storage::decode_raw_pk(
                         self.schema.columns[pk_col].col_type,
@@ -556,7 +580,7 @@ impl Table {
         match loc {
             DecodedLocator::Clustered { raw_pk, .. } => Ok(Some(raw_pk)),
             DecodedLocator::RowId { raw_key, .. } => {
-                if self.schema.pk_index.is_some() {
+                if self.schema.has_pk() {
                     let Some(row) = self.rows.get(raw_key.as_slice()) else {
                         return Ok(None);
                     };
@@ -656,7 +680,7 @@ impl Table {
                 let canonical_key = match loc {
                     DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
                     DecodedLocator::RowId { raw_key, .. } => {
-                        if self.schema.pk_index.is_some() {
+                        if self.schema.has_pk() {
                             encode_raw_pk(&self.schema, row)?.unwrap_or_else(|| raw_key.to_vec())
                         } else {
                             raw_key.to_vec()
@@ -878,6 +902,19 @@ impl Table {
         Ok(())
     }
 
+    /// Removes every row and secondary index entry, resetting `next_row_id` and `next_auto_inc` to 1.
+    pub fn truncate(&mut self) {
+        self.rows.clear();
+        if let Some(ref mut map) = self.pk_map {
+            map.clear();
+        }
+        for tree in &mut self.secondary_indexes {
+            tree.clear();
+        }
+        self.next_row_id = 1;
+        self.next_auto_inc = 1;
+    }
+
     /// Drops secondary index at position `idx_pos`.
     pub fn drop_index(&mut self, idx_pos: usize) {
         self.schema.indexes.remove(idx_pos);
@@ -964,6 +1001,11 @@ impl Table {
             && *pk > col_idx
         {
             *pk -= 1;
+        }
+        for pk in &mut new_schema.pk_columns {
+            if *pk > col_idx {
+                *pk -= 1;
+            }
         }
         for fk in &mut new_schema.foreign_keys {
             if fk.column > col_idx {
@@ -1321,7 +1363,7 @@ impl Catalog {
                     reason: format!("missing in-memory table for table_id {table_id}"),
                 });
             };
-            let has_pk = table.schema.pk_index.is_some();
+            let has_pk = table.schema.has_pk();
 
             let mut deletes: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
             let mut updates: Vec<TableUpdateOp> = Vec::new();
@@ -1555,6 +1597,24 @@ impl SharedCatalog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(table_id).or_insert(1);
         *entry = (*entry).max(val.saturating_add(1));
+    }
+
+    /// Resets the tracked `AUTO_INCREMENT` counter for `table_id` back to 1 (used by `TRUNCATE TABLE`).
+    pub fn reset_auto_inc(&self, table_id: u32) {
+        let mut map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(table_id, 1);
+    }
+
+    /// Removes the tracked `AUTO_INCREMENT` counter for a dropped table.
+    pub fn remove_auto_inc(&self, table_id: u32) {
+        let mut map = self
+            .auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&table_id);
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Catalog> {

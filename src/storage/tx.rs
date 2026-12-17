@@ -145,6 +145,7 @@ struct StatementSavepoint {
     prev_superblock: Superblock,
     prev_superblock_dirty: bool,
     prev_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    prev_pending_drops: Vec<u32>,
     prev_catalog_dirty: bool,
     prev_has_writes: bool,
     /// Previous value in `TxOverlay::dirty_pages` for each `page_id` first touched by this stmt.
@@ -160,6 +161,7 @@ pub struct TxOverlay {
     pub staged_superblock: Superblock,
     pub superblock_dirty: bool,
     pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    pub staged_pending_drops: Vec<u32>,
     pub catalog_dirty: bool,
     pub max_dirty_pages: usize,
     pub base_epoch: u64,
@@ -171,6 +173,7 @@ impl TxOverlay {
     pub fn new(
         base_superblock: Superblock,
         base_entries: Arc<BTreeMap<String, CatalogEntry>>,
+        base_pending_drops: Vec<u32>,
         base_epoch: u64,
         max_dirty_pages: usize,
     ) -> Self {
@@ -179,6 +182,7 @@ impl TxOverlay {
             staged_superblock: base_superblock,
             superblock_dirty: false,
             staged_entries: base_entries,
+            staged_pending_drops: base_pending_drops,
             catalog_dirty: false,
             max_dirty_pages: max_dirty_pages.max(1),
             base_epoch,
@@ -200,6 +204,7 @@ impl TxOverlay {
             prev_superblock: self.staged_superblock,
             prev_superblock_dirty: self.superblock_dirty,
             prev_entries: Arc::clone(&self.staged_entries),
+            prev_pending_drops: self.staged_pending_drops.clone(),
             prev_catalog_dirty: self.catalog_dirty,
             prev_has_writes: self.has_writes,
             prev_pages: HashMap::new(),
@@ -230,6 +235,7 @@ impl TxOverlay {
         self.staged_superblock = sp.prev_superblock;
         self.superblock_dirty = sp.prev_superblock_dirty;
         self.staged_entries = sp.prev_entries;
+        self.staged_pending_drops = sp.prev_pending_drops;
         self.catalog_dirty = sp.prev_catalog_dirty;
         self.has_writes = sp.prev_has_writes;
     }
