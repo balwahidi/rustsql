@@ -12,6 +12,7 @@ pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod protocol;
+pub mod regex;
 pub mod server;
 pub mod session;
 pub mod storage;
@@ -29,7 +30,7 @@ pub use admin::{
 };
 pub use auth::{
     Account, AccountStore, AuthenticatedUser, CancelGuard, CancelRegistry, DEFAULT_ACCOUNT_HOST,
-    Privilege, compute_password_stage2, verify_stage2_scramble,
+    Privilege, ProcessInfo, compute_password_stage2, verify_stage2_scramble,
 };
 pub use binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
@@ -53,8 +54,8 @@ pub use session::{
 pub use storage::btree::BTreeStats;
 pub use storage::format::StorageError;
 pub use storage::lock_mgr::{
-    DEFAULT_LOCK_WAIT_TIMEOUT_MS, DEFAULT_MAX_LOCKS_PER_TX, LockKey, LockManagerMetrics,
-    RowLockManager,
+    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, DEFAULT_MAX_LOCKS_PER_TX, LockKey,
+    LockManagerMetrics, LockMode, RowLockManager, TryLockResult,
 };
 pub use storage::mvcc::{DEFAULT_MAX_UNDO_BYTES, IsolationLevel, MvccMetrics, MvccVersionStore};
 pub use storage::tx::WalMetrics;

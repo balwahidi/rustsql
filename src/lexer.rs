@@ -32,6 +32,7 @@ pub enum TokenKind<'a> {
     AtAt,
     // Stage 7:
     At,
+    ColonEq,
     Dot,
     Eof,
 }
@@ -209,6 +210,29 @@ pub fn is_reserved_keyword(word: &str) -> bool {
     RESERVED_KEYWORDS.binary_search(&upper_str).is_ok()
 }
 
+/// Numeric MySQL version matching `SERVER_VERSION = "8.4.9"` (`MMmmpp` = 80409) for
+/// executable versioned comments (`/*!NNNNN ... */`).
+const MYSQL_EXEC_COMMENT_VERSION: u32 = 80_409;
+
+/// Parses an optional 5- or 6-digit MySQL version prefix immediately following `/*!`.
+/// Returns `Some((version, digit_count))` if 5 or 6 ASCII digits are present (not followed by a
+/// 7th digit), or `None` if this is an unversioned `/*! ... */` executable comment.
+fn parse_exec_comment_version(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut n = 0usize;
+    while start + n < bytes.len() && bytes[start + n].is_ascii_digit() && n <= 6 {
+        n += 1;
+    }
+    if n == 5 || n == 6 {
+        let mut ver: u32 = 0;
+        for &b in &bytes[start..start + n] {
+            ver = ver.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+        }
+        Some((ver, n))
+    } else {
+        None
+    }
+}
+
 /// Streaming zero-copy SQL lexer with exact byte/line/column tracking.
 pub struct Lexer<'a> {
     src: &'a str,
@@ -217,6 +241,7 @@ pub struct Lexer<'a> {
     line: usize,
     col: usize,
     no_backslash_escapes: bool,
+    exec_comment_start: Option<Span>,
 }
 
 impl<'a> Lexer<'a> {
@@ -228,6 +253,7 @@ impl<'a> Lexer<'a> {
             line: 1,
             col: 1,
             no_backslash_escapes,
+            exec_comment_start: None,
         }
     }
 
@@ -321,17 +347,15 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
+                b'*' if self.exec_comment_start.is_some() && self.peek_at(1) == Some(b'/') => {
+                    self.bump();
+                    self.bump();
+                    self.exec_comment_start = None;
+                }
                 b'/' if self.peek_at(1) == Some(b'*') => {
                     let start = self.pos;
                     let start_line = self.line;
                     let start_col = self.col;
-                    if self.peek_at(2) == Some(b'!') {
-                        let end = (start + 3).min(self.bytes.len());
-                        return Err(SqlError::unsupported(
-                            "Executable comments (/*!...*/) are not supported",
-                            Some(Span::new(start, end, start_line, start_col)),
-                        ));
-                    }
                     if matches!(self.peek_at(2), Some(b'M' | b'm')) && self.peek_at(3) == Some(b'!')
                     {
                         let end = (start + 4).min(self.bytes.len());
@@ -339,6 +363,54 @@ impl<'a> Lexer<'a> {
                             "MariaDB executable comments (/*M!...*/) are not supported",
                             Some(Span::new(start, end, start_line, start_col)),
                         ));
+                    }
+                    if self.peek_at(2) == Some(b'!') {
+                        if self.exec_comment_start.is_some() {
+                            // Nested executable comments are not valid in MySQL; let the outer
+                            // comment terminate at the first `*/` or report syntax error.
+                            self.bump();
+                            self.bump();
+                            let mut closed = false;
+                            while let Some(ch) = self.bump() {
+                                if ch == b'*' && self.peek() == Some(b'/') {
+                                    self.bump();
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if !closed {
+                                return Err(SqlError::syntax(
+                                    "Unterminated block comment",
+                                    Some(Span::new(start, self.pos, start_line, start_col)),
+                                ));
+                            }
+                            continue;
+                        }
+                        if let Some((ver, digits)) =
+                            parse_exec_comment_version(self.bytes, start + 3)
+                        {
+                            if ver <= MYSQL_EXEC_COMMENT_VERSION {
+                                // Active versioned executable comment: lex interior tokens!
+                                self.bump(); // '/'
+                                self.bump(); // '*'
+                                self.bump(); // '!'
+                                for _ in 0..digits {
+                                    self.bump();
+                                }
+                                self.exec_comment_start =
+                                    Some(Span::new(start, self.pos, start_line, start_col));
+                                continue;
+                            }
+                            // Future version (`ver > 80409`): skip as a normal block comment!
+                        } else {
+                            // Unversioned `/*! ... */`: always execute interior tokens!
+                            self.bump(); // '/'
+                            self.bump(); // '*'
+                            self.bump(); // '!'
+                            self.exec_comment_start =
+                                Some(Span::new(start, self.pos, start_line, start_col));
+                            continue;
+                        }
                     }
                     self.bump();
                     self.bump();
@@ -371,6 +443,17 @@ impl<'a> Lexer<'a> {
         let col = self.col;
 
         let Some(b) = self.peek() else {
+            if let Some(open_span) = self.exec_comment_start {
+                return Err(SqlError::syntax(
+                    "Unterminated block comment",
+                    Some(Span::new(
+                        open_span.start,
+                        self.pos,
+                        open_span.line,
+                        open_span.column,
+                    )),
+                ));
+            }
             return Ok(Token {
                 kind: TokenKind::Eof,
                 span: Span::new(start, start, line, col),
@@ -472,10 +555,15 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::AtAt
             }
-            // Stage 7: single '@' for `'user'@'host'` account specifiers.
+            // Stage 7: single '@' for `'user'@'host'` account specifiers and `@var` user vars.
             b'@' => {
                 self.bump();
                 TokenKind::At
+            }
+            b':' if self.peek_at(1) == Some(b'=') => {
+                self.bump();
+                self.bump();
+                TokenKind::ColonEq
             }
             b'\'' => self.lex_string(start, line, col)?,
             b'`' => self.lex_quoted_ident(start, line, col)?,
@@ -934,15 +1022,62 @@ pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
                 }
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                let is_exec = bytes.get(i + 2) == Some(&b'!')
-                    || (matches!(bytes.get(i + 2), Some(b'M' | b'm'))
-                        && bytes.get(i + 3) == Some(&b'!'));
-                if is_exec {
+                let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
+                    && bytes.get(i + 3) == Some(&b'!');
+                let is_active_mysql_exec = if bytes.get(i + 2) == Some(&b'!') {
+                    match parse_exec_comment_version(bytes, i + 3) {
+                        Some((ver, _)) => ver <= MYSQL_EXEC_COMMENT_VERSION,
+                        None => true,
+                    }
+                } else {
+                    false
+                };
+                if is_maria_exec || is_active_mysql_exec {
                     has_content = true;
                 }
                 i += 2;
                 let mut closed = false;
                 while i < len {
+                    if is_active_mysql_exec && bytes[i] == b'\'' {
+                        i += 1;
+                        while i < len {
+                            let c = bytes[i];
+                            if c == b'\'' {
+                                if i + 1 < len && bytes[i + 1] == b'\'' {
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                    break;
+                                }
+                            } else if c == b'\\' && !no_backslash_escapes {
+                                i += 1;
+                                if i < len {
+                                    let ch_len =
+                                        script[i..].chars().next().map_or(1, char::len_utf8);
+                                    i += ch_len;
+                                }
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if is_active_mysql_exec && bytes[i] == b'`' {
+                        i += 1;
+                        while i < len {
+                            if bytes[i] == b'`' {
+                                if i + 1 < len && bytes[i + 1] == b'`' {
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                    break;
+                                }
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        continue;
+                    }
                     if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                         i += 2;
                         closed = true;
@@ -1030,5 +1165,66 @@ mod tests {
         assert_eq!(stmts[0], "SELECT 'a;b'");
         assert!(stmts[1].ends_with("/* block;comment */ SELECT `col;name` FROM t"));
         assert_eq!(stmts[2], "SELECT 1");
+    }
+
+    #[test]
+    fn executable_comments_and_colon_eq_lexing() {
+        let lex_all = |sql: &str| -> Result<Vec<String>, SqlError> {
+            let mut l = Lexer::new(sql, false);
+            let mut out = Vec::new();
+            loop {
+                let tok = l.next_token()?;
+                if tok.kind == TokenKind::Eof {
+                    break;
+                }
+                out.push(format!("{:?}", tok.kind));
+            }
+            Ok(out)
+        };
+
+        // Unversioned and version <= 80409 execute interior tokens.
+        assert_eq!(
+            lex_all("SELECT 1 /*! + 2 */").unwrap(),
+            lex_all("SELECT 1 + 2").unwrap()
+        );
+        assert_eq!(
+            lex_all("SELECT 1 /*!80000 + 2 */").unwrap(),
+            lex_all("SELECT 1 + 2").unwrap()
+        );
+        assert_eq!(
+            lex_all("SELECT 1 /*!80409 + 2 */").unwrap(),
+            lex_all("SELECT 1 + 2").unwrap()
+        );
+        // Future versions (> 80409, 5-digit or 6-digit) skip as comment.
+        assert_eq!(
+            lex_all("SELECT 1 /*!80410 + 2 */").unwrap(),
+            lex_all("SELECT 1").unwrap()
+        );
+        assert_eq!(
+            lex_all("SELECT 1 /*!99999 + 2 */").unwrap(),
+            lex_all("SELECT 1").unwrap()
+        );
+        assert_eq!(
+            lex_all("SELECT 1 /*!100000 + 2 */").unwrap(),
+            lex_all("SELECT 1").unwrap()
+        );
+        // MariaDB executable comments remain rejected with 1235.
+        let err = lex_all("SELECT 1 /*M! + 2 */").unwrap_err();
+        assert_eq!(err.errno, 1235);
+        // Unclosed executable comment returns syntax error.
+        assert!(lex_all("SELECT 1 /*!80000 + 2").is_err());
+        // Assignment operator `:=` lexes as ColonEq.
+        assert!(
+            lex_all("SELECT @a := 1")
+                .unwrap()
+                .iter()
+                .any(|s| s == "ColonEq")
+        );
+        // split_statements handles active vs future executable comments.
+        let split = split_statements(
+            "/*!40101 SET NAMES utf8mb4 */; SELECT 'a*/b' /*!80000 , 1 */; /*!99999 ; */;",
+            false,
+        );
+        assert_eq!(split.len(), 2);
     }
 }

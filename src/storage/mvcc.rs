@@ -732,6 +732,15 @@ impl TxWriteBuffer {
         }
     }
 
+    /// Removes a previously recorded statement lock after it has been explicitly released early.
+    pub fn unrecord_stmt_lock(&mut self, key: &LockKey) {
+        if let Some(sp) = &mut self.savepoint
+            && let Some(pos) = sp.stmt_acquired_locks.iter().rposition(|k| k == key)
+        {
+            sp.stmt_acquired_locks.swap_remove(pos);
+        }
+    }
+
     /// Finalizes the active statement savepoint (locks remain held until tx COMMIT/ROLLBACK).
     pub fn commit_statement(&mut self) {
         self.savepoint = None;

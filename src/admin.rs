@@ -1083,6 +1083,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         now_utc_us: crate::types::current_utc_datetime_us(),
         active_views: &[],
         string_wire_params: &[],
+        user_vars: None,
         dml_target_db: Some(target_db.as_str()),
         live_database: None,
     };

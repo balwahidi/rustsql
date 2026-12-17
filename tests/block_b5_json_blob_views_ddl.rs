@@ -3033,3 +3033,162 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
     }
     let _ = fs::remove_dir_all(&dir_v6);
 }
+
+#[test]
+fn block_b5_b6_views_locking_recursive_cte_regexp_and_multi_dml_all_backends() {
+    run_on_all_backends("b5_b6_cross", |s, backend| {
+        // 1. CHECK with REGEXP allowed; CHECK with @user_var disallowed (3814)
+        s.execute_one(
+            "CREATE TABLE re_t (id INT PRIMARY KEY, code VARCHAR(16), CONSTRAINT chk_re CHECK (code REGEXP '^[a-z]+[0-9]+$'));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO re_t VALUES (1, 'abc42');")
+            .unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO re_t VALUES (2, 'BAD!');")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("CREATE TABLE bad_uv (id INT PRIMARY KEY, CHECK (id = @v));")
+                .unwrap_err()
+                .errno,
+            3814,
+            "backend={backend}"
+        );
+
+        // 2. Recursive CTE producing JSON + VARBINARY values
+        let rec2 = select_rows(
+            s,
+            "WITH RECURSIVE r (n, doc, b) AS (
+                SELECT 1, JSON_OBJECT('step', 1), X'0100'
+                UNION ALL
+                SELECT n + 1, JSON_SET(doc, '$.step', n + 1), X'0200'
+                FROM r WHERE n < 3
+             ) SELECT n, doc->>'$.step', HEX(b) FROM r ORDER BY n;",
+        );
+        assert_eq!(
+            rec2,
+            vec![
+                vec![
+                    Value::BigInt(1),
+                    Value::Text("1".into()),
+                    Value::Text("0100".into()),
+                ],
+                vec![
+                    Value::BigInt(2),
+                    Value::Text("2".into()),
+                    Value::Text("0200".into()),
+                ],
+                vec![
+                    Value::BigInt(3),
+                    Value::Text("3".into()),
+                    Value::Text("0200".into()),
+                ],
+            ],
+            "backend={backend}"
+        );
+
+        // 3. Locking SELECT over a VIEW + Multi-UPDATE joining a VIEW + 1288 rejecting view mutation
+        s.execute_one(
+            "CREATE TABLE m_par (id INT PRIMARY KEY, score INT, CONSTRAINT chk_s CHECK (score >= 0));",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE m_ch (
+                id INT PRIMARY KEY,
+                pid INT,
+                FOREIGN KEY (pid) REFERENCES m_par(id) ON UPDATE CASCADE ON DELETE SET NULL
+            );",
+        )
+        .unwrap();
+        s.execute_one("CREATE TABLE m_src (id INT PRIMARY KEY, bonus INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO m_par VALUES (1, 10), (2, 20);")
+            .unwrap();
+        s.execute_one("INSERT INTO m_ch VALUES (100, 1), (200, 2);")
+            .unwrap();
+        s.execute_one("INSERT INTO m_src VALUES (1, 5), (2, 15);")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_src AS SELECT id, bonus FROM m_src;")
+            .unwrap();
+
+        // Locking SELECT over view succeeds cleanly
+        assert_eq!(
+            select_rows(s, "SELECT id, bonus FROM v_src ORDER BY id FOR UPDATE;"),
+            vec![
+                vec![Value::Int(1), Value::Int(5)],
+                vec![Value::Int(2), Value::Int(15)],
+            ],
+            "backend={backend}"
+        );
+        // Multi-UPDATE joining read-only view succeeds; attempting to mutate view fails 1288
+        s.execute_one(
+            "UPDATE m_par p JOIN v_src v ON p.id = v.id SET p.score = p.score + v.bonus;",
+        )
+        .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, score FROM m_par ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Int(15)],
+                vec![Value::Int(2), Value::Int(35)],
+            ],
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("UPDATE v_src v JOIN m_par p ON v.id = p.id SET v.bonus = 0;")
+                .unwrap_err()
+                .errno,
+            1288,
+            "backend={backend}"
+        );
+        assert_eq!(
+            s.execute_one("DELETE v FROM v_src v JOIN m_par p ON v.id = p.id;")
+                .unwrap_err()
+                .errno,
+            1288,
+            "backend={backend}"
+        );
+
+        // 4. Multi-UPDATE CHECK violation rolls back atomically (3819)
+        assert_eq!(
+            s.execute_one("UPDATE m_par p JOIN v_src v ON p.id = v.id SET p.score = -5;")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, score FROM m_par ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Int(15)],
+                vec![Value::Int(2), Value::Int(35)],
+            ],
+            "backend={backend}"
+        );
+
+        // 5. Multi-UPDATE ON UPDATE CASCADE + Multi-DELETE ON DELETE SET NULL!
+        s.execute_one("UPDATE m_par p JOIN m_src s ON p.id = s.id SET p.id = 11 WHERE p.id = 1;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, pid FROM m_ch ORDER BY id;"),
+            vec![
+                vec![Value::Int(100), Value::Int(11)],
+                vec![Value::Int(200), Value::Int(2)],
+            ],
+            "backend={backend}"
+        );
+        s.execute_one("DELETE p FROM m_par p JOIN m_src s ON p.id = s.id WHERE p.id = 2;")
+            .unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, pid FROM m_ch ORDER BY id;"),
+            vec![
+                vec![Value::Int(100), Value::Int(11)],
+                vec![Value::Int(200), Value::Null],
+            ],
+            "backend={backend}"
+        );
+    });
+}

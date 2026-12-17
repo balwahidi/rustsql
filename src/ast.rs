@@ -62,7 +62,7 @@ pub enum Statement<'a> {
         if_exists: bool,
         name: Ident<'a>,
     },
-    CreateTable(CreateTableStmt<'a>),
+    CreateTable(Box<CreateTableStmt<'a>>),
     DropTable {
         if_exists: bool,
         tables: Vec<QualifiedTable<'a>>,
@@ -79,9 +79,11 @@ pub enum Statement<'a> {
     },
     CreateIndex(CreateIndexStmt<'a>),
     DropIndex(DropIndexStmt<'a>),
-    Insert(InsertStmt<'a>),
-    Update(UpdateStmt<'a>),
-    Delete(DeleteStmt<'a>),
+    Insert(Box<InsertStmt<'a>>),
+    Update(Box<UpdateStmt<'a>>),
+    MultiUpdate(Box<MultiUpdateStmt<'a>>),
+    Delete(Box<DeleteStmt<'a>>),
+    MultiDelete(Box<MultiDeleteStmt<'a>>),
     Set(SetStmt<'a>),
     ShowWarnings,
     ShowCreateTable(QualifiedTable<'a>),
@@ -140,8 +142,15 @@ pub enum Statement<'a> {
         database: Option<Ident<'a>>,
         like: Option<Cow<'a, str>>,
     },
+    ShowProcesslist {
+        full: bool,
+    },
     KillQuery {
-        connection_id: u32,
+        connection_id: Box<Expr<'a>>,
+        span: Span,
+    },
+    KillConnection {
+        connection_id: Box<Expr<'a>>,
         span: Span,
     },
 }
@@ -175,6 +184,7 @@ pub enum PrivilegeKind {
     Index,
     GrantOption,
     Usage,
+    Super,
     All,
 }
 
@@ -218,6 +228,12 @@ pub enum SetStmt<'a> {
         value: AutocommitValue<'a>,
         span: Span,
     },
+    // Block B6:
+    CteMaxRecursionDepth {
+        value: AutocommitValue<'a>,
+        span: Span,
+    },
+    UserVars(Vec<(Cow<'a, str>, Expr<'a>, Span)>),
 }
 
 /// Value provided to `SET [SESSION] autocommit = ...`.
@@ -284,6 +300,7 @@ pub struct CteDef<'a> {
     pub name: Ident<'a>,
     pub columns: Vec<Ident<'a>>,
     pub query: Box<QueryBody<'a>>,
+    pub recursive: bool,
     pub span: Span,
 }
 
@@ -359,6 +376,26 @@ pub struct LimitClause {
     pub offset: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectLockMode {
+    Update,
+    Share,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectLockWait {
+    Wait,
+    NoWait,
+    SkipLocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectLockClause {
+    pub mode: SelectLockMode,
+    pub wait: SelectLockWait,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectStmt<'a> {
     pub ctes: Vec<CteDef<'a>>,
@@ -371,6 +408,7 @@ pub struct SelectStmt<'a> {
     pub having: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<LimitClause>,
+    pub lock: Option<SelectLockClause>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,6 +562,7 @@ pub struct InsertStmt<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assignment<'a> {
+    pub table: Option<Ident<'a>>,
     pub column: Ident<'a>,
     pub value: Expr<'a>,
 }
@@ -531,10 +570,19 @@ pub struct Assignment<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStmt<'a> {
     pub table: QualifiedTable<'a>,
+    pub alias: Option<Ident<'a>>,
     pub assignments: Vec<Assignment<'a>>,
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiUpdateStmt<'a> {
+    pub from: TableRef<'a>,
+    pub joins: Vec<JoinClause<'a>>,
+    pub assignments: Vec<Assignment<'a>>,
+    pub where_clause: Option<Expr<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,6 +591,20 @@ pub struct DeleteStmt<'a> {
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiDeleteTarget<'a> {
+    pub schema: Option<Ident<'a>>,
+    pub name: Ident<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiDeleteStmt<'a> {
+    pub targets: Vec<MultiDeleteTarget<'a>>,
+    pub from: TableRef<'a>,
+    pub joins: Vec<JoinClause<'a>>,
+    pub where_clause: Option<Expr<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,6 +746,16 @@ pub enum ExprKind<'a> {
         pattern: Box<Expr<'a>>,
         escape: Option<Box<Expr<'a>>>,
         negated: bool,
+    },
+    Regexp {
+        expr: Box<Expr<'a>>,
+        pattern: Box<Expr<'a>>,
+        negated: bool,
+    },
+    UserVar(Cow<'a, str>),
+    AssignUserVar {
+        name: Cow<'a, str>,
+        value: Box<Expr<'a>>,
     },
     Case {
         operand: Option<Box<Expr<'a>>>,
