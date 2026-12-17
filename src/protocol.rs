@@ -1705,6 +1705,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let cancel_guard = ctx.cancel_registry.register_connection(
         ctx.connection_id,
         authed_user.username.clone(),
+        authed_user.host.clone(),
         ctx.peer_addr.clone(),
         Some(ctx.database.clone()),
         peer_tcp,

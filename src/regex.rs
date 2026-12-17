@@ -15,6 +15,8 @@ pub const MAX_REGEX_NESTING_DEPTH: usize = 64;
 pub const MAX_REGEX_QUANTIFIER: usize = 1_000;
 /// Maximum number of compiled NFA instructions.
 pub const MAX_REGEX_STATES: usize = 4_096;
+/// Maximum compilation AST-expansion work steps (blocks zero-state nested repetition DoS).
+pub const MAX_REGEX_COMPILE_STEPS: usize = 16_384;
 
 /// Match mode flags parsed from MySQL `REGEXP_LIKE` `match_type` (or connection collation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,6 +663,7 @@ impl CompiledRegex {
         let ast = parser.parse()?;
         let mut compiler = NfaCompiler {
             insts: Vec::with_capacity(32),
+            steps: 0,
             span,
         };
         compiler.emit_ast(&ast)?;
@@ -789,10 +792,25 @@ fn eval_assert(kind: AssertKind, chars: &[char], pos: usize) -> bool {
 
 struct NfaCompiler {
     insts: Vec<Inst>,
+    steps: usize,
     span: Option<Span>,
 }
 
 impl NfaCompiler {
+    #[inline]
+    fn tick(&mut self) -> Result<(), SqlError> {
+        self.steps += 1;
+        if self.steps > MAX_REGEX_COMPILE_STEPS {
+            return Err(SqlError::invalid_regex(
+                format!(
+                    "Regular expression exceeds maximum compilation work limit ({MAX_REGEX_COMPILE_STEPS} steps)"
+                ),
+                self.span,
+            ));
+        }
+        Ok(())
+    }
+
     fn push(&mut self, inst: Inst) -> Result<usize, SqlError> {
         if self.insts.len() >= MAX_REGEX_STATES {
             return Err(SqlError::invalid_regex(
@@ -808,6 +826,7 @@ impl NfaCompiler {
     }
 
     fn emit_ast(&mut self, ast: &RegexAst) -> Result<(), SqlError> {
+        self.tick()?;
         match ast {
             RegexAst::Empty => Ok(()),
             RegexAst::Literal(c) => {
@@ -857,6 +876,7 @@ impl NfaCompiler {
             RegexAst::Repeat { inner, min, max } => {
                 // Emit `min` mandatory copies.
                 for _ in 0..*min {
+                    self.tick()?;
                     self.emit_ast(inner)?;
                 }
                 match max {
@@ -873,6 +893,7 @@ impl NfaCompiler {
                         // Followed by `max_val - min` optional copies (`inner?`).
                         let opt_count = max_val - min;
                         for _ in 0..opt_count {
+                            self.tick()?;
                             let split_idx = self.push(Inst::Split(0, 0))?;
                             let body_start = self.insts.len();
                             self.emit_ast(inner)?;
@@ -1003,5 +1024,28 @@ mod tests {
         }
         let err = RegexFlags::from_collation_and_match_type(false, Some("z"), None).unwrap_err();
         assert_eq!(err.errno, 3685);
+    }
+
+    #[test]
+    fn nested_zero_state_repetitions_hit_compile_work_limit_fast() {
+        for evil_pat in [
+            "(((a{0,0}){100}){100}){100}",
+            "((){1000}){1000}",
+            "((a{0,0}){200}){200}",
+        ] {
+            let start = Instant::now();
+            let err =
+                regex_is_match("abc", evil_pat, flags(false, false, false), None).unwrap_err();
+            let elapsed = start.elapsed();
+            assert_eq!(
+                err.errno, 3685,
+                "expected 3685 for nested repetition DoS {evil_pat:?}, got {err}"
+            );
+            assert_eq!(err.sqlstate, "HY000");
+            assert!(
+                elapsed.as_millis() < 200,
+                "compile work limit took too long ({elapsed:?}) for {evil_pat:?}"
+            );
+        }
     }
 }

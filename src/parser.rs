@@ -4,11 +4,11 @@ use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, AutocommitValue, BinaryOp, CastType,
     ColumnDefAst, CreateIndexStmt, CreateTableStmt, CteDef, DeleteStmt, DropIndexStmt, Expr,
     ExprKind, ForeignKeyAst, GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource,
-    InsertStmt, IntervalUnit, JoinClause, JoinType, LimitClause, MultiDeleteStmt, MultiUpdateStmt,
-    OrderByItem, PrivilegeKind, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, SortDirection, Statement, SysVarScope,
-    TableIndexAst, TableRef, TableSource, UnionBranch, UpdateStmt, UserSpec, WindowFrame,
-    WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
+    InsertStmt, IntervalUnit, JoinClause, JoinType, LimitClause, MultiDeleteStmt,
+    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QueryBody, SelectLockClause,
+    SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt,
+    SortDirection, Statement, SysVarScope, TableIndexAst, TableRef, TableSource, UnionBranch,
+    UpdateStmt, UserSpec, WindowFrame, WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::OnDeleteAction;
 use crate::error::{Span, SqlError};
@@ -1817,28 +1817,42 @@ impl<'a> Parser<'a> {
             })));
         }
 
-        let TableSource::Named { name, .. } = from.source else {
+        let TableSource::Named { schema, name } = from.source else {
             unreachable!();
         };
-        Ok(Statement::Update(UpdateStmt {
+        Ok(Statement::Update(Box::new(UpdateStmt {
+            schema,
             table: name,
             alias: from.alias,
             assignments,
             where_clause,
             order_by,
             limit,
-        }))
+        })))
     }
 
-    fn parse_delete_target_ident(&mut self) -> Result<(Ident<'a>, bool), SqlError> {
-        let ident = self.parse_ident()?;
+    fn parse_delete_target_ident(&mut self) -> Result<(MultiDeleteTarget<'a>, bool), SqlError> {
+        let first = self.parse_ident()?;
+        let mut schema = None;
+        let mut name = first;
         let mut had_star = false;
         if matches!(self.current.kind, TokenKind::Dot) {
             self.advance()?;
-            self.expect_kind("'*'", |k| matches!(k, TokenKind::Star))?;
-            had_star = true;
+            if matches!(self.current.kind, TokenKind::Star) {
+                self.advance()?;
+                had_star = true;
+            } else {
+                let second = self.parse_ident()?;
+                schema = Some(name);
+                name = second;
+                if matches!(self.current.kind, TokenKind::Dot) {
+                    self.advance()?;
+                    self.expect_kind("'*'", |k| matches!(k, TokenKind::Star))?;
+                    had_star = true;
+                }
+            }
         }
-        Ok((ident, had_star))
+        Ok((MultiDeleteTarget { schema, name }, had_star))
     }
 
     fn parse_delete(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -1879,12 +1893,13 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            Ok(Statement::Delete(DeleteStmt {
-                table: first,
+            Ok(Statement::Delete(Box::new(DeleteStmt {
+                schema: first.schema,
+                table: first.name,
                 where_clause,
                 order_by,
                 limit,
-            }))
+            })))
         } else {
             // Form 1: `DELETE t1 [.*] [, t2 [.*] ...] FROM table_refs [WHERE ...]`
             let mut targets = Vec::with_capacity(2);
@@ -2668,30 +2683,169 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr<'a>, SqlError> {
-        if matches!(self.current.kind, TokenKind::At) {
-            let (name, var_span) = self.parse_user_var_name()?;
-            if matches!(self.current.kind, TokenKind::ColonEq) {
-                let op_tok = self.advance()?;
-                self.enter_nesting(op_tok.span)?;
-                let rhs_res = self.parse_expr();
-                self.leave_nesting();
-                let rhs = rhs_res?;
-                let span = Span::new(var_span.start, rhs.span.end, var_span.line, var_span.column);
-                return Ok(Expr {
-                    kind: ExprKind::AssignUserVar {
-                        name,
-                        value: Box::new(rhs),
-                    },
-                    span,
-                });
-            }
-            let lhs = Expr {
-                kind: ExprKind::UserVar(name),
-                span: var_span,
-            };
+        if matches!(self.current.kind, TokenKind::LParen) {
+            let lhs = self.parse_paren_primary()?;
             return self.parse_expr_with_lhs(lhs);
         }
-        self.parse_or()
+        self.parse_expr_non_lparen()
+    }
+
+    #[inline(never)]
+    fn parse_expr_non_lparen(&mut self) -> Result<Expr<'a>, SqlError> {
+        if matches!(self.current.kind, TokenKind::At) {
+            return self.parse_expr_at();
+        }
+        if self.is_kw("NOT") {
+            let lhs = self.parse_not_prefix()?;
+            let and = self.parse_and_tail(lhs)?;
+            return self.parse_or_tail(and);
+        }
+        let lhs = if matches!(self.current.kind, TokenKind::Minus | TokenKind::Plus) {
+            self.parse_unary_sign()?
+        } else {
+            self.parse_primary_non_paren()?
+        };
+        self.parse_expr_with_lhs(lhs)
+    }
+
+    /// Parses one or more nested parenthesized expressions (or a scalar subquery) iteratively so
+    /// deeply nested `(((...)))` chains execute in O(1) stack space and never overflow small
+    /// thread stacks (e.g. macOS debug test threads).
+    #[inline(never)]
+    fn parse_paren_primary(&mut self) -> Result<Expr<'a>, SqlError> {
+        let mut opens: Vec<Span> = Vec::new();
+        let mut inner_opt: Option<Expr<'a>> = None;
+
+        while matches!(self.current.kind, TokenKind::LParen) {
+            let open = match self.advance() {
+                Ok(tok) => tok,
+                Err(err) => {
+                    for _ in 0..opens.len() {
+                        self.leave_nesting();
+                    }
+                    return Err(err);
+                }
+            };
+            let is_subq = self.is_kw("SELECT")
+                || self.is_kw("WITH")
+                || (matches!(self.current.kind, TokenKind::LParen)
+                    && match self.peek() {
+                        Ok(tok) => matches!(
+                            tok.kind,
+                            TokenKind::Word(w)
+                                if w.eq_ignore_ascii_case("SELECT")
+                                    || w.eq_ignore_ascii_case("WITH")
+                        ),
+                        Err(err) => {
+                            for _ in 0..opens.len() {
+                                self.leave_nesting();
+                            }
+                            return Err(err);
+                        }
+                    });
+            if is_subq {
+                match self.parse_primary_scalar_subquery(open.span) {
+                    Ok(subq) => {
+                        inner_opt = Some(subq);
+                        break;
+                    }
+                    Err(err) => {
+                        for _ in 0..opens.len() {
+                            self.leave_nesting();
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            if let Err(err) = self.enter_nesting(open.span) {
+                for _ in 0..opens.len() {
+                    self.leave_nesting();
+                }
+                return Err(err);
+            }
+            opens.push(open.span);
+        }
+
+        let mut expr = match inner_opt {
+            Some(e) => e,
+            None => match self.parse_expr_non_lparen() {
+                Ok(e) => e,
+                Err(err) => {
+                    for _ in 0..opens.len() {
+                        self.leave_nesting();
+                    }
+                    return Err(err);
+                }
+            },
+        };
+
+        // Unwind inner parentheses (all except the outermost `opens[0]`): each closing `)` may be
+        // followed by operators inside the enclosing paren (e.g. `((1 + 2) * 3)`).
+        while opens.len() > 1 {
+            let open_span = opens.pop().expect("len > 1");
+            self.leave_nesting();
+            let close = match self.expect_kind("')'", |k| matches!(k, TokenKind::RParen)) {
+                Ok(c) => c,
+                Err(err) => {
+                    for _ in 0..opens.len() {
+                        self.leave_nesting();
+                    }
+                    return Err(err);
+                }
+            };
+            expr.span = Span::new(
+                open_span.start,
+                close.span.end,
+                open_span.line,
+                open_span.column,
+            );
+            expr = match self.parse_expr_with_lhs(expr) {
+                Ok(e) => e,
+                Err(err) => {
+                    for _ in 0..opens.len() {
+                        self.leave_nesting();
+                    }
+                    return Err(err);
+                }
+            };
+        }
+
+        if let Some(open_span) = opens.pop() {
+            self.leave_nesting();
+            let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            expr.span = Span::new(
+                open_span.start,
+                close.span.end,
+                open_span.line,
+                open_span.column,
+            );
+        }
+        Ok(expr)
+    }
+
+    #[inline(never)]
+    fn parse_expr_at(&mut self) -> Result<Expr<'a>, SqlError> {
+        let (name, var_span) = self.parse_user_var_name()?;
+        if matches!(self.current.kind, TokenKind::ColonEq) {
+            let op_tok = self.advance()?;
+            self.enter_nesting(op_tok.span)?;
+            let rhs_res = self.parse_expr();
+            self.leave_nesting();
+            let rhs = rhs_res?;
+            let span = Span::new(var_span.start, rhs.span.end, var_span.line, var_span.column);
+            return Ok(Expr {
+                kind: ExprKind::AssignUserVar {
+                    name,
+                    value: Box::new(rhs),
+                },
+                span,
+            });
+        }
+        let lhs = Expr {
+            kind: ExprKind::UserVar(name),
+            span: var_span,
+        };
+        self.parse_expr_with_lhs(lhs)
     }
 
     /// Continues parsing a full expression when the initial primary `lhs` (e.g. `t.col`) was
@@ -2702,11 +2856,6 @@ impl<'a> Parser<'a> {
         let cmp = self.parse_comparison_tail(add)?;
         let and = self.parse_and_tail(cmp)?;
         self.parse_or_tail(and)
-    }
-
-    fn parse_or(&mut self) -> Result<Expr<'a>, SqlError> {
-        let lhs = self.parse_and()?;
-        self.parse_or_tail(lhs)
     }
 
     fn parse_or_tail(&mut self, mut lhs: Expr<'a>) -> Result<Expr<'a>, SqlError> {
@@ -2748,45 +2897,49 @@ impl<'a> Parser<'a> {
 
     fn parse_not(&mut self) -> Result<Expr<'a>, SqlError> {
         if self.is_kw("NOT") {
-            let not_tok = self.advance()?;
-            if self.is_kw("EXISTS") {
-                self.advance()?;
-                let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
-                self.enter_nesting(open.span)?;
-                let q_res = self.parse_query_body();
-                self.leave_nesting();
-                let query = q_res?;
-                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                return Ok(Expr {
-                    kind: ExprKind::Exists {
-                        query: Box::new(query),
-                        negated: true,
-                    },
-                    span: Span::new(
-                        not_tok.span.start,
-                        close.span.end,
-                        not_tok.span.line,
-                        not_tok.span.column,
-                    ),
-                });
-            }
-            self.enter_nesting(not_tok.span)?;
-            let res = self.parse_not();
-            self.leave_nesting();
-            let inner = res?;
-            let span = Span::new(
-                not_tok.span.start,
-                inner.span.end,
-                not_tok.span.line,
-                not_tok.span.column,
-            );
-            Ok(Expr {
-                kind: ExprKind::Not(Box::new(inner)),
-                span,
-            })
-        } else {
-            self.parse_comparison()
+            return self.parse_not_prefix();
         }
+        self.parse_comparison()
+    }
+
+    #[inline(never)]
+    fn parse_not_prefix(&mut self) -> Result<Expr<'a>, SqlError> {
+        let not_tok = self.advance()?;
+        if self.is_kw("EXISTS") {
+            self.advance()?;
+            let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+            self.enter_nesting(open.span)?;
+            let q_res = self.parse_query_body();
+            self.leave_nesting();
+            let query = q_res?;
+            let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            return Ok(Expr {
+                kind: ExprKind::Exists {
+                    query: Box::new(query),
+                    negated: true,
+                },
+                span: Span::new(
+                    not_tok.span.start,
+                    close.span.end,
+                    not_tok.span.line,
+                    not_tok.span.column,
+                ),
+            });
+        }
+        self.enter_nesting(not_tok.span)?;
+        let res = self.parse_not();
+        self.leave_nesting();
+        let inner = res?;
+        let span = Span::new(
+            not_tok.span.start,
+            inner.span.end,
+            not_tok.span.line,
+            not_tok.span.column,
+        );
+        Ok(Expr {
+            kind: ExprKind::Not(Box::new(inner)),
+            span,
+        })
     }
 
     fn parse_comparison(&mut self) -> Result<Expr<'a>, SqlError> {
@@ -3102,46 +3255,63 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr<'a>, SqlError> {
-        match self.current.kind {
-            TokenKind::Minus => {
-                let op_tok = self.advance()?;
-                self.enter_nesting(op_tok.span)?;
-                let res = self.parse_unary();
-                self.leave_nesting();
-                let operand = res?;
-                let span = Span::new(
-                    op_tok.span.start,
-                    operand.span.end,
-                    op_tok.span.line,
-                    op_tok.span.column,
-                );
-                Ok(Expr {
-                    kind: ExprKind::UnaryNeg(Box::new(operand)),
-                    span,
-                })
-            }
-            TokenKind::Plus => {
-                let op_tok = self.advance()?;
-                self.enter_nesting(op_tok.span)?;
-                let res = self.parse_unary();
-                self.leave_nesting();
-                let operand = res?;
-                let span = Span::new(
-                    op_tok.span.start,
-                    operand.span.end,
-                    op_tok.span.line,
-                    op_tok.span.column,
-                );
-                Ok(Expr {
-                    kind: ExprKind::UnaryPos(Box::new(operand)),
-                    span,
-                })
-            }
-            _ => self.parse_primary(),
+        if matches!(self.current.kind, TokenKind::Minus | TokenKind::Plus) {
+            return self.parse_unary_sign();
         }
+        self.parse_primary()
+    }
+
+    #[inline(never)]
+    fn parse_unary_sign(&mut self) -> Result<Expr<'a>, SqlError> {
+        let is_neg = matches!(self.current.kind, TokenKind::Minus);
+        let op_tok = self.advance()?;
+        self.enter_nesting(op_tok.span)?;
+        let res = self.parse_unary();
+        self.leave_nesting();
+        let operand = res?;
+        let span = Span::new(
+            op_tok.span.start,
+            operand.span.end,
+            op_tok.span.line,
+            op_tok.span.column,
+        );
+        Ok(Expr {
+            kind: if is_neg {
+                ExprKind::UnaryNeg(Box::new(operand))
+            } else {
+                ExprKind::UnaryPos(Box::new(operand))
+            },
+            span,
+        })
     }
 
     fn parse_primary(&mut self) -> Result<Expr<'a>, SqlError> {
+        if matches!(self.current.kind, TokenKind::LParen) {
+            return self.parse_paren_primary();
+        }
+        self.parse_primary_non_paren()
+    }
+
+    #[inline(never)]
+    fn parse_primary_scalar_subquery(&mut self, open_span: Span) -> Result<Expr<'a>, SqlError> {
+        self.enter_nesting(open_span)?;
+        let q_res = self.parse_query_body();
+        self.leave_nesting();
+        let query = q_res?;
+        let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        Ok(Expr {
+            kind: ExprKind::ScalarSubquery(Box::new(query)),
+            span: Span::new(
+                open_span.start,
+                close.span.end,
+                open_span.line,
+                open_span.column,
+            ),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_primary_non_paren(&mut self) -> Result<Expr<'a>, SqlError> {
         if self.is_kw("NULL") {
             let tok = self.advance()?;
             return Ok(Expr {
@@ -3792,48 +3962,7 @@ impl<'a> Parser<'a> {
                     })
                 }
             }
-            TokenKind::LParen => {
-                let open = self.advance()?;
-                if self.is_kw("SELECT")
-                    || self.is_kw("WITH")
-                    || (matches!(self.current.kind, TokenKind::LParen)
-                        && matches!(
-                            self.peek()?.kind,
-                            TokenKind::Word(w)
-                                if w.eq_ignore_ascii_case("SELECT")
-                                    || w.eq_ignore_ascii_case("WITH")
-                        ))
-                {
-                    self.enter_nesting(open.span)?;
-                    let q_res = self.parse_query_body();
-                    self.leave_nesting();
-                    let query = q_res?;
-                    let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                    return Ok(Expr {
-                        kind: ExprKind::ScalarSubquery(Box::new(query)),
-                        span: Span::new(
-                            open.span.start,
-                            close.span.end,
-                            open.span.line,
-                            open.span.column,
-                        ),
-                    });
-                }
-                self.enter_nesting(open.span)?;
-                let inner_res = self.parse_expr();
-                self.leave_nesting();
-                let inner = inner_res?;
-                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                Ok(Expr {
-                    kind: inner.kind,
-                    span: Span::new(
-                        open.span.start,
-                        close.span.end,
-                        open.span.line,
-                        open.span.column,
-                    ),
-                })
-            }
+            TokenKind::LParen => unreachable!("handled in parse_primary"),
             _ => Err(self.unexpected_token("expression")),
         }
     }
@@ -4060,5 +4189,59 @@ impl<'a> Parser<'a> {
                 "CAST target type (SIGNED, UNSIGNED, DECIMAL, CHAR, DOUBLE, FLOAT, DATE, DATETIME)",
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod stack_and_ast_tests {
+    use super::*;
+
+    #[test]
+    fn deep_nested_parens_stay_within_256kib_stack() {
+        // Guard against macOS debug stack overflows (`e03_parser_corpus_and_regressions`):
+        // verify AST enum sizes stay compact AND deeply nested parenthesized expressions parse
+        // cleanly (never overflowing) even on a tight 256 KiB stack (8x smaller than macOS's
+        // default 2 MiB test thread stack).
+        assert!(
+            std::mem::size_of::<Statement<'_>>() <= 256,
+            "Statement grew too large: {} bytes",
+            std::mem::size_of::<Statement<'_>>()
+        );
+        assert!(
+            std::mem::size_of::<Expr<'_>>() <= 256,
+            "Expr grew too large: {} bytes",
+            std::mem::size_of::<Expr<'_>>()
+        );
+
+        let handle = std::thread::Builder::new()
+            .name("parser-small-stack".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let cfg = SessionConfig::default();
+                for n in [1, 8, 16, 24] {
+                    let s = format!("SELECT {}1{};", "(".repeat(n), ")".repeat(n));
+                    assert!(parse_statement(&s, &cfg).is_ok());
+                }
+                let over_96 = format!("SELECT {}1{};", "(".repeat(96), ")".repeat(96));
+                assert!(parse_statement(&over_96, &cfg).is_err());
+
+                // Verify operator precedence inside nested parentheses is preserved identically.
+                assert!(parse_statement("SELECT ((1 + 2) * (3 + 4)) + 5;", &cfg).is_ok());
+                assert!(parse_statement("SELECT 1 + ((2) * 3) * 4;", &cfg).is_ok());
+                assert!(parse_statement("SELECT ((@x := 1) + 2);", &cfg).is_ok());
+
+                let mut sess = crate::session::Session::with_config(SessionConfig {
+                    no_backslash_escapes: true,
+                    ..SessionConfig::default()
+                });
+                assert!(
+                    sess.execute_one(r"SELECT 'x\' /*!80000 , 1 */ -- ';")
+                        .is_ok()
+                );
+            })
+            .expect("spawn small-stack thread");
+        handle
+            .join()
+            .expect("parser and executor must not overflow a 256 KiB thread stack");
     }
 }

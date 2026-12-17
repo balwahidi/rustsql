@@ -30,9 +30,9 @@ pub enum Statement<'a> {
     CreateIndex(CreateIndexStmt<'a>),
     DropIndex(DropIndexStmt<'a>),
     Insert(InsertStmt<'a>),
-    Update(UpdateStmt<'a>),
+    Update(Box<UpdateStmt<'a>>),
     MultiUpdate(Box<MultiUpdateStmt<'a>>),
-    Delete(DeleteStmt<'a>),
+    Delete(Box<DeleteStmt<'a>>),
     MultiDelete(Box<MultiDeleteStmt<'a>>),
     Set(SetStmt<'a>),
     ShowWarnings,
@@ -472,6 +472,7 @@ pub struct Assignment<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStmt<'a> {
+    pub schema: Option<Ident<'a>>,
     pub table: Ident<'a>,
     pub alias: Option<Ident<'a>>,
     pub assignments: Vec<Assignment<'a>>,
@@ -490,6 +491,7 @@ pub struct MultiUpdateStmt<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeleteStmt<'a> {
+    pub schema: Option<Ident<'a>>,
     pub table: Ident<'a>,
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
@@ -497,8 +499,14 @@ pub struct DeleteStmt<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiDeleteTarget<'a> {
+    pub schema: Option<Ident<'a>>,
+    pub name: Ident<'a>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiDeleteStmt<'a> {
-    pub targets: Vec<Ident<'a>>,
+    pub targets: Vec<MultiDeleteTarget<'a>>,
     pub from: TableRef<'a>,
     pub joins: Vec<JoinClause<'a>>,
     pub where_clause: Option<Expr<'a>>,

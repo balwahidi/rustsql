@@ -2837,6 +2837,7 @@ pub fn eval_multi_table_expr_with_cache(
 #[allow(clippy::too_many_arguments)]
 pub fn eval_keyed_join_with_store(
     store: &mut QueryStore<'_>,
+    ctes: &[CteDef<'_>],
     from: &TableRef<'_>,
     joins: &[JoinClause<'_>],
     where_clause: Option<&Expr<'_>>,
@@ -2844,13 +2845,22 @@ pub fn eval_keyed_join_with_store(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<(QueryScope, Vec<KeyedJoinRow>), SqlError> {
+    let owned_ctes = if ctes.is_empty() {
+        None
+    } else {
+        Some(materialize_ctes_exec(
+            store, ctes, ctx, params, None, None, 0,
+        )?)
+    };
+    let active_ctes = owned_ctes.as_ref();
+
     let mut tables = Vec::with_capacity(1 + joins.len());
     let mut seen_aliases: Vec<String> = Vec::with_capacity(1 + joins.len());
     let mut offset = 0usize;
 
     let base_bt = bind_table_ref_exec(
         store,
-        None,
+        active_ctes,
         from,
         offset,
         table_nullable_from_joins(joins, 0),
@@ -2866,7 +2876,7 @@ pub fn eval_keyed_join_with_store(
         let t_idx = j_idx + 1;
         let bt = bind_table_ref_exec(
             store,
-            None,
+            active_ctes,
             &join.table,
             offset,
             table_nullable_from_joins(joins, t_idx),
@@ -2911,7 +2921,7 @@ pub fn eval_keyed_join_with_store(
                 None,
                 Some(&*store),
                 None,
-                None,
+                active_ctes,
                 ctx,
                 params,
                 "on clause",
@@ -2924,7 +2934,7 @@ pub fn eval_keyed_join_with_store(
                 collect_uncorrelated_in_expr(
                     on_expr,
                     store,
-                    None,
+                    active_ctes,
                     ctx,
                     params,
                     0,
@@ -2940,7 +2950,7 @@ pub fn eval_keyed_join_with_store(
             None,
             Some(&*store),
             None,
-            None,
+            active_ctes,
             ctx,
             params,
             "where clause",
@@ -2950,7 +2960,7 @@ pub fn eval_keyed_join_with_store(
             0,
         )?;
         if expr_has_subquery(w) {
-            collect_uncorrelated_in_expr(w, store, None, ctx, params, 0, &mut uncorrelated);
+            collect_uncorrelated_in_expr(w, store, active_ctes, ctx, params, 0, &mut uncorrelated);
         }
     }
 
@@ -3030,7 +3040,7 @@ pub fn eval_keyed_join_with_store(
                                     let mut sq = SubqueryExecCtx {
                                         store,
                                         outer: None,
-                                        ctes: None,
+                                        ctes: active_ctes,
                                         depth: 0,
                                         cache: &mut subq_cache,
                                         uncorrelated: &uncorrelated,
@@ -3105,7 +3115,7 @@ pub fn eval_keyed_join_with_store(
                                     let mut sq = SubqueryExecCtx {
                                         store,
                                         outer: None,
-                                        ctes: None,
+                                        ctes: active_ctes,
                                         depth: 0,
                                         cache: &mut subq_cache,
                                         uncorrelated: &uncorrelated,
@@ -3178,7 +3188,7 @@ pub fn eval_keyed_join_with_store(
                 let mut sq = SubqueryExecCtx {
                     store,
                     outer: None,
-                    ctes: None,
+                    ctes: active_ctes,
                     depth: 0,
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
@@ -3283,6 +3293,471 @@ pub fn project_locked_rows(
         columns,
         rows: out_rows,
     })
+}
+
+/// Sorts `jrows` according to `stmt.order_by`, resolving table columns, expressions, projection
+/// aliases, positional integers (`ORDER BY 1`), CTEs, and subqueries — used by locking reads so
+/// `ORDER BY <alias>` + `LIMIT` / `NOWAIT` / `SKIP LOCKED` never fall back to an unlocked read.
+#[allow(clippy::too_many_arguments)]
+pub fn sort_keyed_join_rows_for_select(
+    store: &mut QueryStore<'_>,
+    stmt: &SelectStmt<'_>,
+    scope: &QueryScope,
+    jrows: &mut Vec<KeyedJoinRow>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    if stmt.order_by.is_empty() || jrows.len() <= 1 {
+        return Ok(());
+    }
+    let owned_ctes = if stmt.ctes.is_empty() {
+        None
+    } else {
+        Some(materialize_ctes_exec(
+            store, &stmt.ctes, ctx, params, None, None, 0,
+        )?)
+    };
+    let active_ctes = owned_ctes.as_ref();
+    let expanded = expand_select_projection(
+        stmt,
+        Some(scope),
+        Some(&*store),
+        None,
+        active_ctes,
+        ctx,
+        params,
+        0,
+    )?;
+    let aliases = AliasMap { items: &expanded };
+    let mut uncorrelated = HashSet::new();
+    for item in &expanded {
+        if let ExpandedSelectKind::Expr(e) = item.kind
+            && expr_has_subquery(e)
+        {
+            collect_uncorrelated_in_expr(e, store, active_ctes, ctx, params, 0, &mut uncorrelated);
+        }
+    }
+    for ob in &stmt.order_by {
+        if expr_has_subquery(&ob.expr) {
+            collect_uncorrelated_in_expr(
+                &ob.expr,
+                store,
+                active_ctes,
+                ctx,
+                params,
+                0,
+                &mut uncorrelated,
+            );
+        }
+    }
+    let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();
+    let mut keyed: Vec<(KeyedJoinRow, Vec<Value>)> = Vec::with_capacity(jrows.len());
+    for (row_idx, jr) in jrows.drain(..).enumerate() {
+        if (row_idx & 0xFF) == 0 {
+            ctx.check_cancelled()?;
+        }
+        let mut sq = SubqueryExecCtx {
+            store,
+            outer: None,
+            ctes: active_ctes,
+            depth: 0,
+            cache: &mut subq_cache,
+            uncorrelated: &uncorrelated,
+        };
+        let keys = eval_order_keys(
+            stmt,
+            scope,
+            EvalSource::Row(&jr.row),
+            &aliases,
+            ctx,
+            params,
+            Some(&mut sq),
+        )?;
+        keyed.push((jr, keys));
+    }
+    let dirs: Vec<SortDirection> = stmt.order_by.iter().map(|o| o.direction).collect();
+    keyed.sort_by(|(_, ka), (_, kb)| {
+        for ((va, vb), &dir) in ka.iter().zip(kb.iter()).zip(dirs.iter()) {
+            let ord = sql_cmp_values(va, vb);
+            let directed = match dir {
+                SortDirection::Asc => ord,
+                SortDirection::Desc => ord.reverse(),
+            };
+            if directed != Ordering::Equal {
+                return directed;
+            }
+        }
+        Ordering::Equal
+    });
+    jrows.extend(keyed.into_iter().map(|(jr, _)| jr));
+    Ok(())
+}
+
+/// Evaluates the full post-join SELECT pipeline (`GROUP BY`, `HAVING`, aggregates, window
+/// functions, projection, `ORDER BY`, `DISTINCT`, `LIMIT`/`OFFSET`) exclusively over an
+/// already-locked set of join rows, guaranteeing contended or newly-inserted unlocked rows are
+/// never visible to locking reads.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_select_from_locked_rows(
+    store: &mut QueryStore<'_>,
+    stmt: &SelectStmt<'_>,
+    scope: &QueryScope,
+    combined_rows: Vec<Vec<Value>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<QueryOutput, SqlError> {
+    let owned_ctes = if stmt.ctes.is_empty() {
+        None
+    } else {
+        Some(materialize_ctes_exec(
+            store, &stmt.ctes, ctx, params, None, None, 0,
+        )?)
+    };
+    let active_ctes = owned_ctes.as_ref();
+    let expanded = expand_select_projection(
+        stmt,
+        Some(scope),
+        Some(&*store),
+        None,
+        active_ctes,
+        ctx,
+        params,
+        0,
+    )?;
+    let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
+    let aliases = AliasMap { items: &expanded };
+
+    let has_agg_in_select = expanded.iter().any(|it| match it.kind {
+        ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
+        ExpandedSelectKind::ColumnGlobal(_) => false,
+    });
+    let has_agg_in_having = stmt.having.as_ref().is_some_and(expr_has_aggregate);
+    let has_agg_in_order = stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
+    let has_group_or_agg =
+        !stmt.group_by.is_empty() || has_agg_in_select || has_agg_in_having || has_agg_in_order;
+
+    let has_window_in_select = expanded.iter().any(|it| match it.kind {
+        ExpandedSelectKind::Expr(e) => expr_has_window(e),
+        ExpandedSelectKind::ColumnGlobal(_) => false,
+    });
+    let has_window_in_order = stmt.order_by.iter().any(|ob| expr_has_window(&ob.expr));
+    let has_window = has_window_in_select || has_window_in_order;
+
+    let mut uncorrelated = HashSet::new();
+    for item in &expanded {
+        if let ExpandedSelectKind::Expr(e) = item.kind
+            && expr_has_subquery(e)
+        {
+            collect_uncorrelated_in_expr(e, store, active_ctes, ctx, params, 0, &mut uncorrelated);
+        }
+    }
+    for g in &stmt.group_by {
+        if expr_has_subquery(g) {
+            collect_uncorrelated_in_expr(g, store, active_ctes, ctx, params, 0, &mut uncorrelated);
+        }
+    }
+    if let Some(ref h) = stmt.having
+        && expr_has_subquery(h)
+    {
+        collect_uncorrelated_in_expr(h, store, active_ctes, ctx, params, 0, &mut uncorrelated);
+    }
+    for ob in &stmt.order_by {
+        if expr_has_subquery(&ob.expr) {
+            collect_uncorrelated_in_expr(
+                &ob.expr,
+                store,
+                active_ctes,
+                ctx,
+                params,
+                0,
+                &mut uncorrelated,
+            );
+        }
+    }
+
+    let mut subq_cache: HashMap<(usize, usize), CachedSubquery> = HashMap::new();
+    let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+
+    if has_group_or_agg {
+        let groups: Vec<Vec<Vec<Value>>> = if stmt.group_by.is_empty() {
+            vec![combined_rows]
+        } else {
+            let mut map: BTreeMap<Vec<GroupKey>, Vec<Vec<Value>>> = BTreeMap::new();
+            for (row_idx, row) in combined_rows.into_iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let mut gkey = Vec::with_capacity(stmt.group_by.len());
+                for gexpr in &stmt.group_by {
+                    let mut sq = SubqueryExecCtx {
+                        store,
+                        outer: None,
+                        ctes: active_ctes,
+                        depth: 0,
+                        cache: &mut subq_cache,
+                        uncorrelated: &uncorrelated,
+                    };
+                    let gv = eval_projected_with_subq(
+                        gexpr,
+                        Some(scope),
+                        EvalSource::Row(&row),
+                        Some(&aliases),
+                        ctx,
+                        params,
+                        "group statement",
+                        Some(&mut sq),
+                    )?;
+                    gkey.push(GroupKey(gv));
+                }
+                map.entry(gkey).or_default().push(row);
+            }
+            map.into_values().collect()
+        };
+
+        let surviving_groups: Vec<Vec<Vec<Value>>> = if let Some(ref h) = stmt.having {
+            let mut kept = Vec::with_capacity(groups.len());
+            for (grp_idx, group_rows) in groups.into_iter().enumerate() {
+                if (grp_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let src = EvalSource::Group(&group_rows);
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: None,
+                    ctes: active_ctes,
+                    depth: 0,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                };
+                if eval_bool_with_upsert(
+                    h,
+                    Some(scope),
+                    src,
+                    Some(&aliases),
+                    ctx,
+                    params,
+                    "having clause",
+                    None,
+                    Some(&mut sq),
+                )?
+                .is_true()
+                {
+                    kept.push(group_rows);
+                }
+            }
+            kept
+        } else {
+            groups
+        };
+
+        let win_results = if has_window {
+            let sources: Vec<BaseEvalSource<'_>> = surviving_groups
+                .iter()
+                .map(|g| BaseEvalSource::Group(g.as_slice()))
+                .collect();
+            Some(evaluate_windows(
+                &expanded,
+                &stmt.order_by,
+                &sources,
+                Some(scope),
+                Some(&aliases),
+                store,
+                None,
+                active_ctes,
+                0,
+                &mut subq_cache,
+                &uncorrelated,
+                ctx,
+                params,
+            )?)
+        } else {
+            None
+        };
+
+        rows_with_keys.reserve(surviving_groups.len());
+        for (grp_idx, group_rows) in surviving_groups.iter().enumerate() {
+            if (grp_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
+            let src = if let Some(ref wr) = win_results {
+                EvalSource::Windowed {
+                    base: BaseEvalSource::Group(group_rows.as_slice()),
+                    window: WindowLookup {
+                        results: wr,
+                        row_idx: grp_idx,
+                    },
+                }
+            } else {
+                EvalSource::Group(group_rows.as_slice())
+            };
+            let proj = {
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: None,
+                    ctes: active_ctes,
+                    depth: 0,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                };
+                eval_expanded_row(&expanded, scope, src, ctx, params, Some(&mut sq))?
+            };
+            let sort_keys = if !stmt.order_by.is_empty() {
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: None,
+                    ctes: active_ctes,
+                    depth: 0,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                };
+                eval_order_keys(stmt, scope, src, &aliases, ctx, params, Some(&mut sq))?
+            } else {
+                Vec::new()
+            };
+            rows_with_keys.push((proj, sort_keys));
+        }
+    } else {
+        let surviving_rows: Vec<Vec<Value>> = if let Some(ref h) = stmt.having {
+            let mut kept = Vec::with_capacity(combined_rows.len());
+            for (row_idx, row) in combined_rows.into_iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let src = EvalSource::Row(&row);
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: None,
+                    ctes: active_ctes,
+                    depth: 0,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                };
+                if eval_bool_with_upsert(
+                    h,
+                    Some(scope),
+                    src,
+                    Some(&aliases),
+                    ctx,
+                    params,
+                    "having clause",
+                    None,
+                    Some(&mut sq),
+                )?
+                .is_true()
+                {
+                    kept.push(row);
+                }
+            }
+            kept
+        } else {
+            combined_rows
+        };
+
+        let win_results = if has_window {
+            let sources: Vec<BaseEvalSource<'_>> = surviving_rows
+                .iter()
+                .map(|r| BaseEvalSource::Row(r.as_slice()))
+                .collect();
+            Some(evaluate_windows(
+                &expanded,
+                &stmt.order_by,
+                &sources,
+                Some(scope),
+                Some(&aliases),
+                store,
+                None,
+                active_ctes,
+                0,
+                &mut subq_cache,
+                &uncorrelated,
+                ctx,
+                params,
+            )?)
+        } else {
+            None
+        };
+
+        rows_with_keys.reserve(surviving_rows.len());
+        for (row_idx, row) in surviving_rows.iter().enumerate() {
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
+            let src = if let Some(ref wr) = win_results {
+                EvalSource::Windowed {
+                    base: BaseEvalSource::Row(row.as_slice()),
+                    window: WindowLookup {
+                        results: wr,
+                        row_idx,
+                    },
+                }
+            } else {
+                EvalSource::Row(row.as_slice())
+            };
+            let proj = {
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: None,
+                    ctes: active_ctes,
+                    depth: 0,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                };
+                eval_expanded_row(&expanded, scope, src, ctx, params, Some(&mut sq))?
+            };
+            let sort_keys = if !stmt.order_by.is_empty() {
+                let mut sq = SubqueryExecCtx {
+                    store,
+                    outer: None,
+                    ctes: active_ctes,
+                    depth: 0,
+                    cache: &mut subq_cache,
+                    uncorrelated: &uncorrelated,
+                };
+                eval_order_keys(stmt, scope, src, &aliases, ctx, params, Some(&mut sq))?
+            } else {
+                Vec::new()
+            };
+            rows_with_keys.push((proj, sort_keys));
+        }
+    }
+
+    if !stmt.order_by.is_empty() && rows_with_keys.len() > 1 {
+        let dirs: Vec<SortDirection> = stmt.order_by.iter().map(|o| o.direction).collect();
+        rows_with_keys.sort_by(|a, b| {
+            for ((va, vb), &dir) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
+                let ord = sql_cmp_values(va, vb);
+                let directed = match dir {
+                    SortDirection::Asc => ord,
+                    SortDirection::Desc => ord.reverse(),
+                };
+                if directed != Ordering::Equal {
+                    return directed;
+                }
+            }
+            Ordering::Equal
+        });
+    }
+
+    let mut rows: Vec<Vec<Value>> = rows_with_keys.into_iter().map(|(r, _)| r).collect();
+    if stmt.distinct {
+        let mut seen: BTreeMap<Vec<GroupKey>, ()> = BTreeMap::new();
+        let mut unique_rows = Vec::with_capacity(rows.len());
+        for (row_idx, row) in rows.into_iter().enumerate() {
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
+            let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+            if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
+                e.insert(());
+                unique_rows.push(row);
+            }
+        }
+        rows = unique_rows;
+    }
+    if let Some(lim) = stmt.limit {
+        rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
+    }
+    Ok(QueryOutput::Rows { columns, rows })
 }
 
 /// Attempts to recognize a simple constant equality predicate `pk = <const>` for fast O(log N)
@@ -11788,7 +12263,7 @@ fn validate_or_infer_recursive_cte(
     scope: &CteScope,
     depth: usize,
     full_validate: bool,
-) -> Result<(TableSchema, Vec<ColumnMeta>), SqlError> {
+) -> Result<(TableSchema, Vec<ColumnMeta>, Vec<bool>), SqlError> {
     let (u, rec_start) = split_recursive_cte_union(cte)?;
     let cte_name = cte.name.name.as_ref();
 
@@ -11872,17 +12347,19 @@ fn validate_or_infer_recursive_cte(
 
     let anchor_merged = merge_union_column_metas(&anchor_branch_cols);
     let anchor_metas: Vec<ColumnMeta> = anchor_merged.iter().map(|c| c.meta.clone()).collect();
+    let anchor_untyped_nulls: Vec<bool> = anchor_merged.iter().map(|c| c.is_untyped_null).collect();
     let anchor_schema = build_cte_schema(cte, &anchor_metas)?;
 
     // 2. Validate/infer recursive branches with anchor schema bound under `cte.name`.
+    // Per MySQL 8.4, recursive CTE column types are fixed strictly by the non-recursive
+    // anchor term(s) alone — recursive branches NEVER widen the anchor schema!
     let mut rec_scope = anchor_ctes.clone();
     rec_scope.push(CteEntry {
         name: cte_name.to_owned(),
-        schema: anchor_schema,
+        schema: anchor_schema.clone(),
         rows: Arc::new(Vec::new()),
     });
 
-    let mut all_branch_cols = anchor_branch_cols;
     for branch in &u.branches[rec_start..] {
         validate_recursive_cte_branch(cte_name, &branch.select, branch.span)?;
         let br_cols = if full_validate {
@@ -11909,15 +12386,12 @@ fn validate_or_infer_recursive_cte(
         if br_cols.len() != ncols {
             return Err(SqlError::union_column_count_mismatch(Some(branch.span)));
         }
-        all_branch_cols.push(br_cols);
     }
 
-    let merged = merge_union_column_metas(&all_branch_cols);
-    let final_metas: Vec<ColumnMeta> = merged.into_iter().map(|c| c.meta).collect();
     if full_validate {
         validate_union_order_by(
             &u.order_by,
-            &final_metas,
+            &anchor_metas,
             store,
             outer,
             Some(&rec_scope),
@@ -11926,8 +12400,139 @@ fn validate_or_infer_recursive_cte(
             depth + 1,
         )?;
     }
-    let final_schema = build_cte_schema(cte, &final_metas)?;
-    Ok((final_schema, final_metas))
+    Ok((anchor_schema, anchor_metas, anchor_untyped_nulls))
+}
+
+fn coerce_recursive_cte_value(
+    val: Value,
+    col_name: &str,
+    target: ColumnType,
+    is_untyped_null: bool,
+) -> Result<Value, SqlError> {
+    if matches!(val, Value::Null) {
+        return Ok(Value::Null);
+    }
+    if is_untyped_null {
+        // MySQL 8.4 treats an untyped NULL anchor column as BINARY(0); any non-NULL recursive
+        // value overflows with 1406 (`Data too long for column`).
+        return Err(SqlError::data_too_long(col_name, 1));
+    }
+    let to_rounded_i128 = |v: &Value| -> Result<i128, SqlError> {
+        match v {
+            Value::TinyInt(n) => Ok(i128::from(*n)),
+            Value::Int(n) => Ok(i128::from(*n)),
+            Value::BigInt(n) => Ok(i128::from(*n)),
+            Value::Decimal(d) => d
+                .rescale(MAX_DECIMAL_PRECISION, 0)
+                .map(|r| r.unscaled())
+                .map_err(|_| SqlError::out_of_range(col_name, 1)),
+            Value::Float(f) => {
+                let raw = *f;
+                if !raw.is_finite() {
+                    return Err(SqlError::out_of_range(col_name, 1));
+                }
+                let rounded = raw.round();
+                if rounded < i128::MIN as f64 || rounded > i128::MAX as f64 {
+                    return Err(SqlError::out_of_range(col_name, 1));
+                }
+                Ok(rounded as i128)
+            }
+            Value::Text(s) => DecimalVal::parse_str(s.trim())
+                .and_then(|d| d.rescale(MAX_DECIMAL_PRECISION, 0))
+                .map(|r| r.unscaled())
+                .map_err(|_| SqlError::out_of_range(col_name, 1)),
+            _ => Err(SqlError::out_of_range(col_name, 1)),
+        }
+    };
+    match target {
+        ColumnType::TinyInt => {
+            let n = to_rounded_i128(&val)?;
+            let v = i8::try_from(n).map_err(|_| SqlError::out_of_range(col_name, 1))?;
+            Ok(Value::TinyInt(v))
+        }
+        ColumnType::Int => {
+            let n = to_rounded_i128(&val)?;
+            let v = i32::try_from(n).map_err(|_| SqlError::out_of_range(col_name, 1))?;
+            Ok(Value::Int(v))
+        }
+        ColumnType::BigInt => {
+            let n = to_rounded_i128(&val)?;
+            let v = i64::try_from(n).map_err(|_| SqlError::out_of_range(col_name, 1))?;
+            Ok(Value::BigInt(v))
+        }
+        ColumnType::Double => match val {
+            Value::Float(_) => Ok(val),
+            Value::TinyInt(v) => Ok(Value::float(f64::from(v))),
+            Value::Int(v) => Ok(Value::float(f64::from(v))),
+            Value::BigInt(v) => Ok(Value::float(v as f64)),
+            Value::Decimal(d) => Ok(Value::float(d.to_f64())),
+            Value::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|f| f.is_finite())
+                .map(Value::float)
+                .ok_or_else(|| SqlError::out_of_range(col_name, 1)),
+            other => Ok(coerce_union_value(other, target)),
+        },
+        ColumnType::Decimal { precision, scale } => {
+            let dec = match val {
+                Value::TinyInt(v) => DecimalVal::from_i128(i128::from(v)),
+                Value::Int(v) => DecimalVal::from_i128(i128::from(v)),
+                Value::BigInt(v) => DecimalVal::from_i128(i128::from(v)),
+                Value::Decimal(d) => d,
+                Value::Float(f) => {
+                    let raw = f;
+                    if !raw.is_finite() {
+                        return Err(SqlError::out_of_range(col_name, 1));
+                    }
+                    DecimalVal::parse_str(&format!("{raw}"))
+                        .map_err(|_| SqlError::out_of_range(col_name, 1))?
+                }
+                Value::Text(s) => DecimalVal::parse_str(s.trim())
+                    .map_err(|_| SqlError::out_of_range(col_name, 1))?,
+                _ => return Err(SqlError::out_of_range(col_name, 1)),
+            };
+            dec.rescale(precision, scale)
+                .map(Value::Decimal)
+                .map_err(|_| SqlError::out_of_range(col_name, 1))
+        }
+        ColumnType::Varchar(max_len) => {
+            let s = match val {
+                Value::Text(t) => t,
+                other => eval_value_to_string(&value_to_eval(&other)),
+            };
+            if s.chars().count() > max_len as usize {
+                return Err(SqlError::data_too_long(col_name, 1));
+            }
+            Ok(Value::Text(s))
+        }
+        ColumnType::Text => Ok(match val {
+            Value::Text(_) => val,
+            other => Value::Text(eval_value_to_string(&value_to_eval(&other))),
+        }),
+        ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp => {
+            Ok(coerce_union_value(val, target))
+        }
+    }
+}
+
+fn coerce_recursive_cte_rows(
+    rows: &mut [Vec<Value>],
+    schema: &TableSchema,
+    untyped_nulls: &[bool],
+) -> Result<(), SqlError> {
+    for row in rows {
+        for ((cell, col), &is_untyped_null) in row
+            .iter_mut()
+            .zip(schema.columns.iter())
+            .zip(untyped_nulls.iter())
+        {
+            let v = std::mem::replace(cell, Value::Null);
+            *cell = coerce_recursive_cte_value(v, &col.name, col.col_type, is_untyped_null)?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11945,8 +12550,8 @@ fn execute_recursive_cte(
     let outer_scope = outer_ctx.map(OuterScope::Ctx);
 
     // Pre-validate the entire recursive CTE (including recursive branches even if anchor is empty!)
-    // and compute the final merged column metadata & schema.
-    let (final_schema, final_metas) = validate_or_infer_recursive_cte(
+    // and compute the anchor-fixed column metadata & schema.
+    let (final_schema, final_metas, anchor_untyped_nulls) = validate_or_infer_recursive_cte(
         store,
         cte,
         ctx,
@@ -12074,7 +12679,7 @@ fn execute_recursive_cte(
                 depth + 1,
                 false,
             )?;
-            coerce_union_rows(&mut br_res.rows, &final_metas);
+            coerce_recursive_cte_rows(&mut br_res.rows, &final_schema, &anchor_untyped_nulls)?;
             if dedup || !branch.all {
                 for (row_idx, row) in br_res.rows.into_iter().enumerate() {
                     if (row_idx & 0xFF) == 0 {
@@ -19896,7 +20501,7 @@ fn explain_cte_list(
     let mut inc_ctes = parent_ctes.cloned().unwrap_or_default();
     for cte in ctes {
         if cte.recursive && query_body_references_cte(&cte.query, cte.name.name.as_ref()) {
-            let (schema, _) = validate_or_infer_recursive_cte(
+            let (schema, _, _) = validate_or_infer_recursive_cte(
                 store, cte, ctx, params, None, &inc_ctes, depth, true,
             )?;
             inc_ctes.push(CteEntry {

@@ -518,19 +518,38 @@ impl AccountStore {
         })
     }
 
-    /// Returns true if `user@host` holds global administrative/SUPER privileges (used for
-    /// `SHOW PROCESSLIST` visibility of all threads and `KILL` of other users' threads).
+    /// Returns true if the exact `(username, host)` account exists and holds `required` privilege
+    /// on `(db, table)`.
+    pub fn has_privilege(
+        &self,
+        username: &str,
+        host: &str,
+        db: Option<&str>,
+        table: Option<&str>,
+        required: Privilege,
+    ) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        guard
+            .accounts
+            .get(&key)
+            .is_some_and(|a| a.effective_privs(db, table).contains(required))
+    }
+
+    /// Returns true if the exact `(username, host)` account holds global administrative/SUPER
+    /// privileges (used for `SHOW PROCESSLIST` visibility of all threads and `KILL` of other
+    /// users' threads). Never falls back to another host's account if the connection's account
+    /// was dropped.
     pub fn has_super_or_admin(&self, username: &str, host: &str) -> bool {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (username.to_owned(), host.to_owned());
-        let acct = guard.accounts.get(&key).or_else(|| {
-            Self::find_account_key(&guard.accounts, username, None)
-                .and_then(|k| guard.accounts.get(&k))
-        });
-        acct.is_some_and(|a| {
+        guard.accounts.get(&key).is_some_and(|a| {
             a.global_privs.contains(Privilege::GRANT_OPTION)
                 || a.global_privs.contains(Privilege::SUPER)
         })
@@ -1030,11 +1049,117 @@ pub struct ProcessInfo {
     pub info: Option<String>,
 }
 
+/// Redacts plaintext credentials from account-management SQL before publishing to the live
+/// processlist (`SHOW [FULL] PROCESSLIST`), preventing even `SUPER` users from reading
+/// plaintext passwords in `CREATE USER`, `ALTER USER`, `GRANT ... IDENTIFIED BY`, or
+/// `SET PASSWORD`.
+pub fn sanitize_sql_for_processlist(sql: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    let might_have_secret = sql
+        .as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"identifi") || w.eq_ignore_ascii_case(b"password"));
+    if !might_have_secret {
+        return Cow::Borrowed(sql);
+    }
+
+    let mut lexer = crate::lexer::Lexer::new(sql, false);
+    let mut tokens = Vec::new();
+    loop {
+        match lexer.next_token() {
+            Ok(tok) => {
+                let is_eof = matches!(tok.kind, crate::lexer::TokenKind::Eof);
+                tokens.push(tok);
+                if is_eof {
+                    break;
+                }
+            }
+            Err(_) => {
+                return Cow::Borrowed("<redacted>");
+            }
+        }
+    }
+
+    let is_set_password = tokens.len() >= 2
+        && matches!(tokens[0].kind, crate::lexer::TokenKind::Word(w) if w.eq_ignore_ascii_case("SET"))
+        && matches!(tokens[1].kind, crate::lexer::TokenKind::Word(w) if w.eq_ignore_ascii_case("PASSWORD"));
+    let mut redact_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            crate::lexer::TokenKind::Word(w) if w.eq_ignore_ascii_case("IDENTIFIED") => {
+                let mut j = i + 1;
+                while j < tokens.len() {
+                    if matches!(tokens[j].kind, crate::lexer::TokenKind::Word(kw) if kw.eq_ignore_ascii_case("BY"))
+                    {
+                        if let Some(next_tok) = tokens.get(j + 1)
+                            && matches!(next_tok.kind, crate::lexer::TokenKind::StrLit(_))
+                        {
+                            redact_ranges.push((next_tok.span.start, next_tok.span.end));
+                            i = j + 1;
+                            break;
+                        }
+                    } else if matches!(
+                        tokens[j].kind,
+                        crate::lexer::TokenKind::Semicolon | crate::lexer::TokenKind::Eof
+                    ) {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            crate::lexer::TokenKind::Eq if is_set_password => {
+                if let Some(next_tok) = tokens.get(i + 1)
+                    && matches!(next_tok.kind, crate::lexer::TokenKind::StrLit(_))
+                {
+                    redact_ranges.push((next_tok.span.start, next_tok.span.end));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if redact_ranges.is_empty() {
+        let has_identified_by = tokens.iter().enumerate().any(|(idx, tok)| {
+            matches!(tok.kind, crate::lexer::TokenKind::Word(a) if a.eq_ignore_ascii_case("IDENTIFIED"))
+                && tokens[idx + 1..].iter().any(|t| {
+                    matches!(t.kind, crate::lexer::TokenKind::Word(b) if b.eq_ignore_ascii_case("BY"))
+                })
+        });
+        if is_set_password || has_identified_by {
+            return Cow::Borrowed("<redacted>");
+        }
+        return Cow::Borrowed(sql);
+    }
+
+    redact_ranges.sort_by_key(|&(s, _)| s);
+    let mut out = String::with_capacity(sql.len());
+    let mut cursor = 0usize;
+    for (start, end) in redact_ranges {
+        if start >= cursor
+            && end <= sql.len()
+            && sql.is_char_boundary(start)
+            && sql.is_char_boundary(end)
+        {
+            out.push_str(&sql[cursor..start]);
+            out.push_str("'<redacted>'");
+            cursor = end;
+        }
+    }
+    if cursor <= sql.len() {
+        out.push_str(&sql[cursor..]);
+    }
+    Cow::Owned(out)
+}
+
 struct CancelEntry {
     flag: Arc<AtomicBool>,
     kill_conn_flag: Arc<AtomicBool>,
     peer_tcp: Option<TcpStream>,
     username: String,
+    account_host: String,
     host: String,
     db: Option<String>,
     command: String,
@@ -1047,6 +1172,7 @@ impl fmt::Debug for CancelEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CancelEntry")
             .field("username", &self.username)
+            .field("account_host", &self.account_host)
             .field("host", &self.host)
             .field("db", &self.db)
             .field("command", &self.command)
@@ -1087,6 +1213,7 @@ impl CancelGuard {
     }
 
     pub fn set_command(&self, command: &str, state: &str, info: Option<&str>) {
+        let sanitized = info.map(|sql| sanitize_sql_for_processlist(sql).into_owned());
         let mut guard = self
             .registry
             .inner
@@ -1097,7 +1224,7 @@ impl CancelGuard {
             entry.command.push_str(command);
             entry.state.clear();
             entry.state.push_str(state);
-            entry.info = info.map(str::to_owned);
+            entry.info = sanitized;
             entry.state_since = Instant::now();
         }
     }
@@ -1136,16 +1263,24 @@ impl CancelRegistry {
 
     /// Registers `connection_id` with minimal metadata and returns an RAII `CancelGuard`.
     pub fn register(&self, connection_id: u32, username: impl Into<String>) -> CancelGuard {
-        self.register_connection(connection_id, username, DEFAULT_ACCOUNT_HOST, None, None)
+        self.register_connection(
+            connection_id,
+            username,
+            DEFAULT_ACCOUNT_HOST,
+            DEFAULT_ACCOUNT_HOST,
+            None,
+            None,
+        )
     }
 
-    /// Registers a live TCP connection with host, database, and cloned socket handle for
-    /// `SHOW [FULL] PROCESSLIST` and `KILL [CONNECTION] <id>`.
+    /// Registers a live TCP connection with authenticated `(username, account_host)`, peer display
+    /// host, database, and cloned socket handle for `SHOW [FULL] PROCESSLIST` and `KILL`.
     pub fn register_connection(
         &self,
         connection_id: u32,
         username: impl Into<String>,
-        host: impl Into<String>,
+        account_host: impl Into<String>,
+        peer_host: impl Into<String>,
         db: Option<String>,
         peer_tcp: Option<TcpStream>,
     ) -> CancelGuard {
@@ -1162,7 +1297,8 @@ impl CancelRegistry {
                 kill_conn_flag: Arc::clone(&kill_conn_flag),
                 peer_tcp,
                 username: username.into(),
-                host: host.into(),
+                account_host: account_host.into(),
+                host: peer_host.into(),
                 db,
                 command: "Sleep".to_owned(),
                 state: String::new(),
@@ -1178,12 +1314,14 @@ impl CancelRegistry {
         }
     }
 
-    /// Signals query cancellation (`KILL QUERY <id>`) enforcing same-user or SUPER/admin check.
-    /// Returns `1094 / HY000` if missing, or `1095 / HY000` if not owner of thread.
+    /// Signals query cancellation (`KILL QUERY <id>`) enforcing exact `(user, account_host)`
+    /// ownership or SUPER/admin privilege. Returns `1094 / HY000` if missing, or `1095 / HY000`
+    /// if not owner of thread.
     pub fn cancel_query(
         &self,
         target_conn_id: u32,
         caller_user: Option<&str>,
+        caller_host: &str,
         caller_is_admin: bool,
     ) -> Result<(), SqlError> {
         let guard = self
@@ -1195,7 +1333,7 @@ impl CancelRegistry {
         };
         if !caller_is_admin
             && let Some(caller) = caller_user
-            && caller != entry.username
+            && (caller != entry.username || caller_host != entry.account_host)
         {
             return Err(SqlError::not_thread_owner(target_conn_id));
         }
@@ -1204,12 +1342,14 @@ impl CancelRegistry {
     }
 
     /// Cancels any active query AND disconnects `target_conn_id` (`KILL [CONNECTION] <id>`),
-    /// enforcing same-user or SUPER/admin check (`1094` if missing, `1095` if unauthorized).
+    /// enforcing exact `(user, account_host)` ownership or SUPER/admin privilege (`1094` if
+    /// missing, `1095` if unauthorized).
     pub fn kill_connection(
         &self,
         target_conn_id: u32,
         caller_conn_id: u32,
         caller_user: Option<&str>,
+        caller_host: &str,
         caller_is_admin: bool,
     ) -> Result<(), SqlError> {
         let tcp_to_shutdown = {
@@ -1222,7 +1362,7 @@ impl CancelRegistry {
             };
             if !caller_is_admin
                 && let Some(caller) = caller_user
-                && caller != entry.username
+                && (caller != entry.username || caller_host != entry.account_host)
             {
                 return Err(SqlError::not_thread_owner(target_conn_id));
             }
@@ -1241,10 +1381,12 @@ impl CancelRegistry {
     }
 
     /// Captures a sorted snapshot of live connections visible to the caller for
-    /// `SHOW [FULL] PROCESSLIST`.
+    /// `SHOW [FULL] PROCESSLIST`, enforcing exact `(user, account_host)` matching for non-admin
+    /// callers.
     pub fn snapshot_processlist(
         &self,
         caller_user: Option<&str>,
+        caller_host: &str,
         caller_is_admin: bool,
         full: bool,
     ) -> Vec<ProcessInfo> {
@@ -1254,7 +1396,11 @@ impl CancelRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rows: Vec<ProcessInfo> = guard
             .iter()
-            .filter(|(_, entry)| caller_is_admin || caller_user.is_none_or(|u| u == entry.username))
+            .filter(|(_, entry)| {
+                caller_is_admin
+                    || caller_user
+                        .is_none_or(|u| u == entry.username && caller_host == entry.account_host)
+            })
             .map(|(&id, entry)| {
                 let info = entry.info.as_ref().map(|sql| {
                     if full {
@@ -1414,5 +1560,128 @@ mod tests {
         assert_eq!(mode_after_create, 0o600);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_account_does_not_inherit_super_from_another_host() {
+        let store = AccountStore::new_in_memory("root", "RootSecret123!").unwrap();
+        store
+            .create_user("alice", Some("%"), "WildcardPw!", false, None, None)
+            .unwrap();
+        store
+            .grant("alice", Some("%"), None, None, Privilege::SUPER, None)
+            .unwrap();
+        store
+            .create_user("alice", Some("127.0.0.1"), "LocalPw!", false, None, None)
+            .unwrap();
+
+        assert!(store.has_super_or_admin("alice", "%"));
+        assert!(!store.has_super_or_admin("alice", "127.0.0.1"));
+
+        // Drop `'alice'@'127.0.0.1'`: an existing connection authenticated as `'alice'@'127.0.0.1'`
+        // MUST NOT fall back to `'alice'@'%'` and inherit SUPER privileges!
+        store
+            .drop_user("alice", Some("127.0.0.1"), false, None)
+            .unwrap();
+        assert!(!store.has_super_or_admin("alice", "127.0.0.1"));
+        assert!(store.has_super_or_admin("alice", "%"));
+    }
+
+    #[test]
+    fn processlist_ownership_enforces_exact_user_and_account_host() {
+        let reg = CancelRegistry::new();
+        let _g_local =
+            reg.register_connection(10, "alice", "127.0.0.1", "127.0.0.1:40010", None, None);
+        let _g_wild = reg.register_connection(11, "alice", "%", "10.0.0.5:40011", None, None);
+
+        // Non-admin `'alice'@'127.0.0.1'` sees ONLY conn 10, not conn 11 (`'alice'@'%'`).
+        let local_view = reg.snapshot_processlist(Some("alice"), "127.0.0.1", false, true);
+        assert_eq!(
+            local_view.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![10]
+        );
+
+        let wild_view = reg.snapshot_processlist(Some("alice"), "%", false, true);
+        assert_eq!(wild_view.iter().map(|p| p.id).collect::<Vec<_>>(), vec![11]);
+
+        // Cross-host KILL QUERY / KILL CONNECTION with same username must fail with 1095!
+        let err_q = reg
+            .cancel_query(11, Some("alice"), "127.0.0.1", false)
+            .unwrap_err();
+        assert_eq!(err_q.errno, 1095);
+        let err_c = reg
+            .kill_connection(11, 10, Some("alice"), "127.0.0.1", false)
+            .unwrap_err();
+        assert_eq!(err_c.errno, 1095);
+
+        // Exact matching `(user, account_host)` succeeds; admin sees & can cancel both.
+        assert!(
+            reg.cancel_query(10, Some("alice"), "127.0.0.1", false)
+                .is_ok()
+        );
+        assert!(reg.cancel_query(11, Some("alice"), "%", false).is_ok());
+        let admin_view = reg.snapshot_processlist(Some("root"), "127.0.0.1", true, true);
+        assert_eq!(
+            admin_view.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+    }
+
+    #[test]
+    fn processlist_redacts_plaintext_account_passwords() {
+        let cases = [
+            (
+                "CREATE USER 'alice'@'127.0.0.1' IDENTIFIED BY 'TopSecret123!'",
+                "TopSecret123!",
+            ),
+            (
+                "ALTER USER 'alice'@'127.0.0.1' IDENTIFIED BY 'NewSecret456!'",
+                "NewSecret456!",
+            ),
+            (
+                "CREATE USER 'bob' /*!80000 IDENTIFIED BY 'ExecCommentPw!' */",
+                "ExecCommentPw!",
+            ),
+            (
+                "CREATE USER 'bob' IDENTIFIED /* trick */ BY 'Esc''Secret!'",
+                "Secret!",
+            ),
+            (
+                "SET PASSWORD FOR 'alice'@'127.0.0.1' = 'SetPwSecret!'",
+                "SetPwSecret!",
+            ),
+            (
+                "CREATE USER 'alice' IDENTIFIED BY 'UnterminatedSecret!",
+                "UnterminatedSecret!",
+            ),
+        ];
+        for (sql, secret) in cases {
+            let redacted = sanitize_sql_for_processlist(sql);
+            assert!(
+                !redacted.contains(secret),
+                "secret {secret:?} leaked in sanitized SQL: {redacted:?}"
+            );
+            assert!(
+                redacted.contains("<redacted>"),
+                "expected <redacted> marker in {redacted:?}"
+            );
+        }
+
+        // Normal SELECT referencing a column named `password` is preserved untouched.
+        let benign = "SELECT id, password FROM accounts WHERE id = 1";
+        assert_eq!(sanitize_sql_for_processlist(benign), benign);
+
+        // Verify CancelGuard::set_command redacts automatically before storing in ProcessInfo!
+        let reg = CancelRegistry::new();
+        let g = reg.register_connection(42, "root", "127.0.0.1", "127.0.0.1:50042", None, None);
+        g.set_command(
+            "Query",
+            "executing",
+            Some("ALTER USER 'u'@'127.0.0.1' IDENTIFIED BY 'LiveWireSecret99!'"),
+        );
+        let snap = reg.snapshot_processlist(Some("root"), "127.0.0.1", true, true);
+        let info = snap[0].info.as_deref().unwrap_or("");
+        assert!(!info.contains("LiveWireSecret99!"), "leaked info: {info:?}");
+        assert!(info.contains("<redacted>"), "missing redaction: {info:?}");
     }
 }

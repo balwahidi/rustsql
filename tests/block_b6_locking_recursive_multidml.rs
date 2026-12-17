@@ -1558,3 +1558,548 @@ fn block_b6_live_tcp_processlist_kill_reset_and_prepared() {
     srv.shutdown();
     assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
 }
+
+// ============================================================================
+// 8. PR #8 CI & Devin Review Regressions (All Backends + Concurrent Locking)
+// ============================================================================
+
+fn run_pr8_review_regressions_on_session(s: &mut Session, db_name: &str) {
+    exec_ok(
+        s,
+        "CREATE TABLE q_items (id INT PRIMARY KEY, v INT NOT NULL, cnt INT NOT NULL DEFAULT 0)",
+    );
+    exec_ok(
+        s,
+        "CREATE TABLE q_aux (id INT PRIMARY KEY, note VARCHAR(32))",
+    );
+    exec_ok(
+        s,
+        "INSERT INTO q_items (id, v, cnt) VALUES (1, 10, 0), (2, 20, 0), (3, 30, 0)",
+    );
+    exec_ok(s, "INSERT INTO q_aux (id, note) VALUES (1, 'a'), (2, 'b')");
+
+    // (2.1) Qualified single-table UPDATE / DELETE must preserve & validate schema qualifier!
+    assert_err_code(s, "UPDATE typo_db.q_items SET v = 999 WHERE id = 1", 1146);
+    assert_eq!(
+        query_scalar(s, "SELECT v FROM q_items WHERE id = 1"),
+        Value::Int(10),
+        "qualified UPDATE against unknown schema must NOT mutate active DB table"
+    );
+    assert_eq!(
+        s.prepare_statement("UPDATE typo_db.q_items SET v = ? WHERE id = 1")
+            .unwrap_err()
+            .errno,
+        1146
+    );
+    assert_err_code(s, "DELETE FROM typo_db.q_items WHERE id = 1", 1146);
+    assert_eq!(
+        query_scalar(s, "SELECT COUNT(*) FROM q_items"),
+        Value::BigInt(3)
+    );
+    assert_err_code(
+        s,
+        "UPDATE typo_db.q_items a JOIN q_aux b ON a.id = b.id SET a.v = 777",
+        1146,
+    );
+    assert_err_code(
+        s,
+        "DELETE typo_db.q_items FROM q_items JOIN q_aux ON q_items.id = q_aux.id",
+        1146,
+    );
+
+    // Qualified UPDATE / DELETE referencing the active database succeeds cleanly!
+    exec_ok(
+        s,
+        &format!("UPDATE {db_name}.q_items SET v = 11 WHERE id = 1"),
+    );
+    assert_eq!(
+        query_scalar(s, "SELECT v FROM q_items WHERE id = 1"),
+        Value::Int(11)
+    );
+    exec_ok(s, &format!("DELETE FROM {db_name}.q_items WHERE id = 3"));
+    assert_eq!(
+        query_scalar(s, "SELECT COUNT(*) FROM q_items"),
+        Value::BigInt(2)
+    );
+
+    // (3.10) Subquery / derived table / CTE / UNION / DML-subquery locking clauses MUST NOT be
+    // silently ignored — reject explicitly with 1235!
+    for nested_lock_sql in [
+        "SELECT (SELECT id FROM q_items WHERE id = 1 FOR UPDATE) AS x",
+        "SELECT * FROM (SELECT id FROM q_items WHERE id = 1 FOR UPDATE) d",
+        "WITH c AS (SELECT id FROM q_items WHERE id = 1 FOR SHARE) SELECT * FROM c",
+        "SELECT id FROM q_items WHERE id IN (SELECT id FROM q_items WHERE id = 1 FOR UPDATE)",
+        "SELECT id FROM q_items WHERE EXISTS (SELECT 1 FROM q_items WHERE id = 1 FOR SHARE)",
+        "(SELECT id FROM q_items WHERE id = 1 FOR UPDATE) UNION (SELECT id FROM q_items WHERE id = 2)",
+        "INSERT INTO q_aux (id, note) SELECT id, 'x' FROM q_items WHERE id = 1 FOR UPDATE",
+    ] {
+        assert_err_code(s, nested_lock_sql, 1235);
+    }
+
+    // (3.12) Recursive CTE column types stay fixed strictly to anchor term(s) per MySQL 8.4!
+    let QueryOutput::Rows { columns, rows } = s
+        .execute_one(
+            "WITH RECURSIVE r(n) AS (\
+                SELECT 1 UNION ALL SELECT n + 0.5 FROM r WHERE n < 2\
+             ) SELECT n FROM r",
+        )
+        .expect("anchor-fixed integer recursive CTE")
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(columns[0].col_type, rustsql::ColumnType::BigInt);
+    assert_eq!(rows, vec![vec![Value::BigInt(1)], vec![Value::BigInt(2)]]);
+
+    let QueryOutput::Rows {
+        columns: dec_cols,
+        rows: dec_rows,
+    } = s
+        .execute_one(
+            "WITH RECURSIVE r(n) AS (\
+                SELECT CAST(1 AS DECIMAL(10, 1)) UNION ALL SELECT n + 0.5 FROM r WHERE n < 2\
+             ) SELECT n FROM r",
+        )
+        .expect("cast decimal anchor recursive CTE")
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        dec_cols[0].col_type,
+        rustsql::ColumnType::Decimal {
+            precision: 10,
+            scale: 1
+        }
+    );
+    assert_eq!(dec_rows.len(), 3);
+
+    // Uncast short string anchor overflows on recursive concatenation -> 1406 (MySQL 8.4 parity)!
+    assert_err_code(
+        s,
+        "WITH RECURSIVE r(s) AS (\
+            SELECT 'a' UNION ALL SELECT CONCAT(s, 'b') FROM r WHERE CHAR_LENGTH(s) < 3\
+         ) SELECT s FROM r",
+        1406,
+    );
+    // Cast CHAR(10) anchor accommodates recursive concatenation cleanly!
+    assert_eq!(
+        query_rows(
+            s,
+            "WITH RECURSIVE r(s) AS (\
+                SELECT CAST('a' AS CHAR(10)) UNION ALL SELECT CONCAT(s, 'b') FROM r WHERE CHAR_LENGTH(s) < 3\
+             ) SELECT s FROM r"
+        ),
+        vec![
+            vec![Value::Text("a".into())],
+            vec![Value::Text("ab".into())],
+            vec![Value::Text("abb".into())],
+        ]
+    );
+    // Untyped NULL anchor errors with 1406 when recursive term produces non-NULL value!
+    assert_err_code(
+        s,
+        "WITH RECURSIVE r(n, v) AS (\
+            SELECT 1, NULL UNION ALL SELECT n + 1, n * 10 FROM r WHERE n < 3\
+         ) SELECT n, v FROM r",
+        1406,
+    );
+
+    // (3.13) Multi-table UPDATE reading INFORMATION_SCHEMA only in SET assignment expressions!
+    assert!(
+        s.prepare_statement(
+            "UPDATE q_items a JOIN q_aux b ON a.id = b.id \
+             SET a.cnt = (SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'q_items') \
+             WHERE b.id = 1",
+        )
+        .is_ok()
+    );
+    exec_ok(
+        s,
+        "UPDATE q_items a JOIN q_aux b ON a.id = b.id \
+         SET a.cnt = (SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'q_items') \
+         WHERE b.id = 1",
+    );
+    assert_eq!(
+        query_scalar(s, "SELECT cnt FROM q_items WHERE id = 1"),
+        Value::Int(1)
+    );
+    assert_eq!(
+        query_scalar(s, "SELECT cnt FROM q_items WHERE id = 2"),
+        Value::Int(0)
+    );
+}
+
+#[test]
+fn block_b6_pr8_review_regressions_all_backends() {
+    // 1. InMemory
+    let mut mem = Session::with_config(SessionConfig {
+        database: Some("appdb".into()),
+        ..SessionConfig::default()
+    });
+    run_pr8_review_regressions_on_session(&mut mem, "appdb");
+
+    // 2. Persistent + reopen + verify_integrity
+    let dir = TempDirGuard::new("pr8_persist");
+    {
+        let mut s = Session::open_with_config(
+            SessionConfig {
+                database: Some("appdb".into()),
+                ..SessionConfig::default()
+            },
+            dir.path(),
+        )
+        .expect("open persistent");
+        run_pr8_review_regressions_on_session(&mut s, "appdb");
+    }
+    let mut reopened = PersistentStore::open(dir.path()).expect("reopen persistent");
+    reopened.verify_integrity().expect("integrity clean");
+
+    // 3. SharedCatalog + SEC_0004 privilege enforcement on SELECT ... FOR UPDATE vs FOR SHARE
+    let shared = SharedCatalog::new();
+    let mut s_shared = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("appdb".into()),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    );
+    run_pr8_review_regressions_on_session(&mut s_shared, "appdb");
+
+    let store = AccountStore::new_in_memory("root", "RootPass123!").expect("account store");
+    let mut root = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("appdb".into()),
+            current_user: Some("root".into()),
+            current_host: "127.0.0.1".into(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(store.clone());
+
+    exec_ok(
+        &mut root,
+        "CREATE USER 'ro_lock'@'127.0.0.1' IDENTIFIED BY 'RoPass123!'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT ON appdb.q_items TO 'ro_lock'@'127.0.0.1'",
+    );
+    exec_ok(
+        &mut root,
+        "CREATE USER 'del_lock'@'127.0.0.1' IDENTIFIED BY 'DelPass123!'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT, DELETE ON appdb.q_items TO 'del_lock'@'127.0.0.1'",
+    );
+
+    let mut ro = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("appdb".into()),
+            current_user: Some("ro_lock".into()),
+            current_host: "127.0.0.1".into(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(store.clone());
+
+    // Read-only user MAY run FOR SHARE / LOCK IN SHARE MODE, MUST be denied 1142 on FOR UPDATE!
+    assert_eq!(
+        query_rows(&mut ro, "SELECT id FROM q_items WHERE id = 1 FOR SHARE"),
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut ro,
+            "SELECT id FROM q_items WHERE id = 1 LOCK IN SHARE MODE"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+    assert_err_code(
+        &mut ro,
+        "SELECT id FROM q_items WHERE id = 1 FOR UPDATE",
+        1142,
+    );
+    assert_err_code(
+        &mut ro,
+        "SELECT id FROM q_items WHERE id = 1 FOR UPDATE NOWAIT",
+        1142,
+    );
+    assert_err_code(
+        &mut ro,
+        "SELECT id FROM q_items WHERE id = 1 FOR UPDATE SKIP LOCKED",
+        1142,
+    );
+
+    // Granting UPDATE unlocks FOR UPDATE for `ro_lock`.
+    exec_ok(
+        &mut root,
+        "GRANT UPDATE ON appdb.q_items TO 'ro_lock'@'127.0.0.1'",
+    );
+    assert_eq!(
+        query_rows(&mut ro, "SELECT id FROM q_items WHERE id = 1 FOR UPDATE"),
+        vec![vec![Value::Int(1)]]
+    );
+
+    // User with SELECT + DELETE (no UPDATE) is also permitted to run FOR UPDATE.
+    let mut del_u = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("appdb".into()),
+            current_user: Some("del_lock".into()),
+            current_host: "127.0.0.1".into(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(store);
+    assert_eq!(
+        query_rows(&mut del_u, "SELECT id FROM q_items WHERE id = 1 FOR UPDATE"),
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+}
+
+#[test]
+fn block_b6_pr8_concurrent_locking_join_cte_regressions() {
+    let shared = SharedCatalog::new();
+    {
+        let mut setup = shared_session(&shared);
+        exec_ok(
+            &mut setup,
+            "CREATE TABLE parent_t (id INT PRIMARY KEY, grp INT NOT NULL)",
+        );
+        exec_ok(
+            &mut setup,
+            "CREATE TABLE child_t (id INT PRIMARY KEY, pid INT NOT NULL, score INT NOT NULL)",
+        );
+        exec_ok(
+            &mut setup,
+            "INSERT INTO parent_t VALUES (1, 10), (2, 20), (3, 30)",
+        );
+        exec_ok(
+            &mut setup,
+            "INSERT INTO child_t VALUES (10, 1, 100), (20, 2, 80), (30, 3, 60)",
+        );
+    }
+
+    // --- (3.8) Joined SKIP LOCKED ordering by projection alias MUST skip contended rows! ---
+    {
+        let mut holder = shared_session(&shared);
+        let mut reader = shared_session(&shared);
+        exec_ok(&mut holder, "BEGIN");
+        // Hold Exclusive lock on highest-score row (child_t id=10, score*2 = 200).
+        assert_eq!(
+            query_rows(
+                &mut holder,
+                "SELECT id FROM child_t WHERE id = 10 FOR UPDATE"
+            ),
+            vec![vec![Value::Int(10)]]
+        );
+
+        exec_ok(&mut reader, "BEGIN");
+        let rows = query_rows(
+            &mut reader,
+            "SELECT p.id, c.score * 2 AS weighted \
+             FROM parent_t p JOIN child_t c ON p.id = c.pid \
+             ORDER BY weighted DESC LIMIT 1 FOR UPDATE SKIP LOCKED",
+        );
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int(2), Value::BigInt(160)]],
+            "SKIP LOCKED with projection-alias ORDER BY must skip contended row 10 and pick row 20"
+        );
+
+        // Also test DISTINCT + JOIN + SKIP LOCKED: must skip contended row 10, never fall back!
+        let distinct_rows = query_rows(
+            &mut reader,
+            "SELECT DISTINCT p.id FROM parent_t p JOIN child_t c ON p.id = c.pid \
+             ORDER BY p.id FOR UPDATE SKIP LOCKED",
+        );
+        assert_eq!(
+            distinct_rows,
+            vec![vec![Value::Int(2)], vec![Value::Int(3)]]
+        );
+
+        exec_ok(&mut reader, "ROLLBACK");
+        exec_ok(&mut holder, "ROLLBACK");
+        assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+    }
+
+    // --- (3.9) Joined locking reads MUST apply ORDER BY + LIMIT BEFORE locking! ---
+    {
+        let mut holder = shared_session(&shared);
+        let mut reader = shared_session(&shared);
+        let mut probe = shared_session(&shared);
+
+        exec_ok(&mut holder, "BEGIN");
+        // Lock row 30 (beyond LIMIT 1 in ASC order!).
+        assert_eq!(
+            query_rows(
+                &mut holder,
+                "SELECT id FROM child_t WHERE id = 30 FOR UPDATE"
+            ),
+            vec![vec![Value::Int(30)]]
+        );
+
+        exec_ok(&mut reader, "BEGIN");
+        let rows = query_rows(
+            &mut reader,
+            "SELECT p.id, c.id FROM parent_t p JOIN child_t c ON p.id = c.pid \
+             ORDER BY p.id ASC LIMIT 1 FOR UPDATE NOWAIT",
+        );
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int(1), Value::Int(10)]],
+            "joined LIMIT 1 NOWAIT must not fail on contended row past LIMIT"
+        );
+
+        // Verify reader locked row 10, and did NOT lock row 20!
+        exec_ok(&mut probe, "BEGIN");
+        assert_err_code(
+            &mut probe,
+            "SELECT id FROM child_t WHERE id = 10 FOR UPDATE NOWAIT",
+            3572,
+        );
+        assert_eq!(
+            query_rows(
+                &mut probe,
+                "SELECT id FROM child_t WHERE id = 20 FOR UPDATE NOWAIT"
+            ),
+            vec![vec![Value::Int(20)]],
+            "joined LIMIT 1 must NOT lock rows past LIMIT"
+        );
+
+        exec_ok(&mut probe, "ROLLBACK");
+        exec_ok(&mut reader, "ROLLBACK");
+        exec_ok(&mut holder, "ROLLBACK");
+        assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+    }
+
+    // --- (3.11) Locking reads with CTE bindings in WHERE subquery ---
+    {
+        let mut t1 = shared_session(&shared);
+        let mut t2 = shared_session(&shared);
+
+        exec_ok(&mut t1, "BEGIN");
+        let rows = query_rows(
+            &mut t1,
+            "WITH picked AS (SELECT id FROM parent_t WHERE id <= 2) \
+             SELECT id, grp FROM parent_t WHERE id IN (SELECT id FROM picked) \
+             ORDER BY id FOR UPDATE",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+            ]
+        );
+
+        // Verify rows 1 & 2 are locked Exclusive while row 3 remains unlocked!
+        exec_ok(&mut t2, "BEGIN");
+        assert_err_code(
+            &mut t2,
+            "SELECT id FROM parent_t WHERE id = 1 FOR UPDATE NOWAIT",
+            3572,
+        );
+        assert_eq!(
+            query_rows(
+                &mut t2,
+                "SELECT id FROM parent_t WHERE id = 3 FOR UPDATE NOWAIT"
+            ),
+            vec![vec![Value::Int(3)]]
+        );
+        // Also test WITH RECURSIVE + SKIP LOCKED!
+        let rec_skip = query_rows(
+            &mut t2,
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < 3) \
+             SELECT id FROM parent_t WHERE id IN (SELECT n FROM ids) \
+             ORDER BY id FOR UPDATE SKIP LOCKED",
+        );
+        assert_eq!(rec_skip, vec![vec![Value::Int(3)]]);
+
+        exec_ok(&mut t2, "ROLLBACK");
+        exec_ok(&mut t1, "ROLLBACK");
+        assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+    }
+
+    // --- (3.7) Joined locking read re-verifies & locks rows committed during lock wait! ---
+    {
+        let mut tx1 = shared_session(&shared);
+        exec_ok(&mut tx1, "BEGIN");
+        assert_eq!(
+            query_rows(&mut tx1, "SELECT id FROM child_t WHERE id = 10 FOR UPDATE"),
+            vec![vec![Value::Int(10)]]
+        );
+
+        let sc_w = shared.clone();
+        let tx2_started = Arc::new(Barrier::new(2));
+        let tx2_locked_both = Arc::new(Barrier::new(2));
+        let tx2_release = Arc::new(Barrier::new(2));
+        let b_start = Arc::clone(&tx2_started);
+        let b_locked = Arc::clone(&tx2_locked_both);
+        let b_rel = Arc::clone(&tx2_release);
+
+        let handle = thread::spawn(move || {
+            let mut tx2 = Session::with_shared_catalog(
+                SessionConfig {
+                    lock_wait_timeout_ms: 5_000,
+                    ..SessionConfig::default()
+                },
+                sc_w,
+            );
+            exec_ok(&mut tx2, "BEGIN");
+            b_start.wait();
+            // Blocks waiting on child_t(id=10) held by tx1.
+            let rows = query_rows(
+                &mut tx2,
+                "SELECT p.id, c.id FROM parent_t p JOIN child_t c ON p.id = c.pid \
+                 WHERE p.id = 1 ORDER BY c.id FOR UPDATE",
+            );
+            b_locked.wait();
+            // Keep tx2 open while main thread verifies tx2 holds Exclusive lock on newly-inserted id=11!
+            b_rel.wait();
+            exec_ok(&mut tx2, "ROLLBACK");
+            rows
+        });
+
+        tx2_started.wait();
+        // Give tx2 a moment to enter lock wait on child_t(10), then insert a new matching child row!
+        thread::sleep(Duration::from_millis(60));
+        {
+            let mut tx3 = shared_session(&shared);
+            exec_ok(&mut tx3, "INSERT INTO child_t VALUES (11, 1, 95)");
+        }
+        // Release tx1 so tx2 unblocks, re-evaluates, sees BOTH 10 and 11, and locks BOTH!
+        exec_ok(&mut tx1, "ROLLBACK");
+        tx2_locked_both.wait();
+
+        {
+            let mut probe = shared_session(&shared);
+            exec_ok(&mut probe, "BEGIN");
+            assert_err_code(
+                &mut probe,
+                "SELECT id FROM child_t WHERE id = 11 FOR UPDATE NOWAIT",
+                3572,
+            );
+            assert_err_code(
+                &mut probe,
+                "SELECT id FROM child_t WHERE id = 10 FOR UPDATE NOWAIT",
+                3572,
+            );
+            exec_ok(&mut probe, "ROLLBACK");
+        }
+
+        tx2_release.wait();
+        let tx2_rows = handle.join().expect("tx2 join");
+        assert_eq!(
+            tx2_rows,
+            vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(1), Value::Int(11)],
+            ]
+        );
+        assert_eq!(shared.lock_mgr().metrics().active_locks, 0);
+    }
+}
