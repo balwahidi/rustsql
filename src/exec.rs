@@ -3911,7 +3911,7 @@ fn expand_select_projection<'a>(
                 raw_text,
             } => {
                 validate_expr(expr, scope, None, ctx, params, "field list", true)?;
-                let (meta, alias_name) = match &expr.kind {
+                let (meta, alias_name, kind) = match &expr.kind {
                     ExprKind::Column { table, column } => {
                         let sc = scope.ok_or_else(|| {
                             SqlError::unknown_column(
@@ -3920,7 +3920,7 @@ fn expand_select_projection<'a>(
                                 Some(column.span),
                             )
                         })?;
-                        let (t_idx, local_idx, _) =
+                        let (t_idx, local_idx, g_idx) =
                             sc.resolve_column(table.as_ref(), column, "field list")?;
                         let bt = &sc.tables[t_idx];
                         let col = &bt.schema.columns[local_idx];
@@ -3934,7 +3934,7 @@ fn expand_select_projection<'a>(
                             col.not_null && !bt.nullable_from_join,
                             col.primary_key && !bt.nullable_from_join,
                         );
-                        (meta, out_name)
+                        (meta, out_name, ExpandedSelectKind::ColumnGlobal(g_idx))
                     }
                     ExprKind::StrLit(s) => {
                         let out_name = alias
@@ -3947,7 +3947,7 @@ fn expand_select_projection<'a>(
                             true,
                             false,
                         );
-                        (meta, out_name)
+                        (meta, out_name, ExpandedSelectKind::Expr(expr))
                     }
                     _ => {
                         let (col_type, not_null) = infer_expr_type(expr, scope, ctx, params)?;
@@ -3955,13 +3955,13 @@ fn expand_select_projection<'a>(
                             .as_ref()
                             .map_or_else(|| (*raw_text).to_owned(), |a| a.name.as_ref().to_owned());
                         let meta = ColumnMeta::new(out_name.clone(), "", col_type, not_null, false);
-                        (meta, out_name)
+                        (meta, out_name, ExpandedSelectKind::Expr(expr))
                     }
                 };
                 items.push(ExpandedSelectItem {
                     meta,
                     alias_name,
-                    kind: ExpandedSelectKind::Expr(expr),
+                    kind,
                 });
             }
         }
@@ -5019,6 +5019,61 @@ pub fn execute_select(
         return Ok(QueryOutput::Rows { columns, rows });
     }
 
+    // Fast zero-clone in-place sort + move projection when no grouping, no HAVING, no DISTINCT,
+    // every ORDER BY item resolves to a direct column/alias, and every SELECT item is a distinct
+    // direct column reference!
+    if !plan.has_group_or_agg
+        && stmt.having.is_none()
+        && !stmt.distinct
+        && !already_ordered
+        && !stmt.order_by.is_empty()
+        && let Some(proj_cols) = distinct_column_projection(&expanded)
+        && let Some(order_specs) = stmt
+            .order_by
+            .iter()
+            .map(|ob| {
+                resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause")
+                    .map(|col_idx| (col_idx, ob.direction))
+            })
+            .collect::<Option<Vec<(usize, SortDirection)>>>()
+    {
+        ctx.check_cancelled()?;
+        if combined_rows.len() > 1 {
+            combined_rows.sort_by(|a, b| {
+                for &(col_idx, dir) in &order_specs {
+                    let ord = sql_cmp_values(&a[col_idx], &b[col_idx]);
+                    let directed = match dir {
+                        SortDirection::Asc => ord,
+                        SortDirection::Desc => ord.reverse(),
+                    };
+                    if directed != Ordering::Equal {
+                        return directed;
+                    }
+                }
+                Ordering::Equal
+            });
+        }
+        let (start, end) = if let Some(lim) = stmt.limit {
+            let s = lim.offset.min(combined_rows.len());
+            let e = s.saturating_add(lim.count).min(combined_rows.len());
+            (s, e)
+        } else {
+            (0, combined_rows.len())
+        };
+        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(end - start);
+        for (row_idx, row) in combined_rows[start..end].iter_mut().enumerate() {
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
+            let mut out = Vec::with_capacity(proj_cols.len());
+            for &g_idx in &proj_cols {
+                out.push(std::mem::replace(&mut row[g_idx], Value::Null));
+            }
+            rows.push(out);
+        }
+        return Ok(QueryOutput::Rows { columns, rows });
+    }
+
     let mut rows_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
 
     if plan.has_group_or_agg {
@@ -5589,7 +5644,11 @@ fn execute_streaming_single_join(
 
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(target_limit.min(1024));
     let mut cursor: Option<Vec<u8>> = None;
-    let mut chunk_size = target_limit.clamp(32, 256);
+    let mut chunk_size = if is_anti_join {
+        target_limit.saturating_add(target_limit / 2).clamp(48, 256)
+    } else {
+        target_limit.clamp(32, 256)
+    };
     let mut prefix_buf = Vec::with_capacity(64);
     let mut checks: usize = 0;
 
@@ -6352,7 +6411,20 @@ fn resolve_col_or_alias_global(
     {
         return match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
-            ExpandedSelectKind::Expr(_) => None,
+            ExpandedSelectKind::Expr(e) => {
+                if let ExprKind::Column {
+                    table: et,
+                    column: ec,
+                } = &e.kind
+                {
+                    scope
+                        .resolve_column(et.as_ref(), ec, context)
+                        .ok()
+                        .map(|(_, _, g)| g)
+                } else {
+                    None
+                }
+            }
         };
     }
     scope

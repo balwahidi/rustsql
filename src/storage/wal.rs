@@ -462,15 +462,20 @@ pub trait WalStore: Send {
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError>;
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 const WAL_PREALLOC_INITIAL_BYTES: u64 = 64 * 1024;
+#[cfg(not(target_os = "macos"))]
 const WAL_PREALLOC_MAX_STEP: u64 = 4 * 1024 * 1024;
+#[cfg(not(target_os = "macos"))]
 const WAL_ZERO_BUF_LEN: usize = 64 * 1024;
 
 /// OS file-backed `WalStore` managing `<data_dir>/rustsql.wal`.
 ///
-/// Pre-allocates zero-filled extents in geometric chunks (`64 KiB -> 128 KiB -> ... -> +4 MiB`)
-/// and syncs file metadata once per chunk so hot commits overwrite already-allocated blocks via
-/// `fdatasync()` without forcing an `ext4`/`jbd2` metadata journal flush on every commit.
+/// On in-place filesystems (Linux `ext4`, Windows `NTFS`), pre-allocates zero-filled extents in
+/// geometric chunks (`64 KiB -> 128 KiB -> ... -> +4 MiB`) and syncs file metadata once per chunk
+/// so hot commits overwrite already-allocated blocks via `fdatasync()` without forcing a metadata
+/// journal flush on every commit. On macOS APFS (Copy-on-Write), zero-filling extents is skipped
+/// because writes allocate new extents anyway.
 pub struct FileWalStore {
     path: PathBuf,
     file: File,
@@ -524,6 +529,10 @@ impl FileWalStore {
 
     /// Progressively zero-fills and metadata-syncs `rustsql.wal` in geometric chunks so hot
     /// commits never extend `i_size` or allocate blocks during `sync_data()`.
+    ///
+    /// Disabled on macOS APFS (Copy-on-Write), where zero-filling extents adds extra
+    /// `F_FULLFSYNC`s and zero-writes without avoiding block allocation.
+    #[cfg(not(target_os = "macos"))]
     fn preallocate_for(&mut self, needed_end: u64) -> Result<(), StorageError> {
         let mut target = WAL_PREALLOC_INITIAL_BYTES;
         while target < needed_end {
@@ -576,8 +585,11 @@ impl WalStore for FileWalStore {
             .write_pos
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| StorageError::Io(io::Error::other("WAL append offset overflow")))?;
-        // Pre-allocate zeroed extents once per geometric chunk after the 32-byte header exists.
+        // Pre-allocate zeroed extents once per geometric chunk after the 32-byte header exists
+        // on Linux ext4 and Windows NTFS. Skip on macOS APFS (Copy-on-Write), where zero-filling
+        // extents adds extra `F_FULLFSYNC`s and zero-writes without avoiding block allocation.
         // If speculative preallocation hits ENOSPC, fall back cleanly to writing just `bytes`.
+        #[cfg(not(target_os = "macos"))]
         if self.write_pos >= WAL_HEADER_SIZE as u64 && needed_end > self.allocated_len {
             let _ = self.preallocate_for(needed_end);
         }
@@ -1984,11 +1996,14 @@ mod tests {
             wal.sync_data().unwrap();
             assert_eq!(committed_len, (WAL_HEADER_SIZE + tx1.len()) as u64);
             assert_eq!(wal.len().unwrap(), committed_len);
-            // Physical file preallocated to 64 KiB (zero-filled beyond committed_len)!
+            // Physical file preallocated to 64 KiB on ext4/NTFS, exact length on macOS APFS (CoW).
+            #[cfg(not(target_os = "macos"))]
             assert_eq!(
                 std::fs::metadata(wal.path()).unwrap().len(),
                 WAL_PREALLOC_INITIAL_BYTES
             );
+            #[cfg(target_os = "macos")]
+            assert_eq!(std::fs::metadata(wal.path()).unwrap().len(), committed_len);
         }
 
         // 1. Clean zero-tail recovery after SIGKILL replays tx1 and truncates preallocated zeros.
@@ -1999,10 +2014,13 @@ mod tests {
             assert_eq!(report.replayed_txs, 1);
             assert_eq!(report.replayed_pages, 2);
             assert_eq!(report.last_lsn, 3);
+            #[cfg(not(target_os = "macos"))]
             assert_eq!(
                 report.truncated_tail_bytes,
                 WAL_PREALLOC_INITIAL_BYTES - committed_len
             );
+            #[cfg(target_os = "macos")]
+            assert_eq!(report.truncated_tail_bytes, 0);
             assert_eq!(wal.len().unwrap(), committed_len);
             assert_eq!(std::fs::metadata(wal.path()).unwrap().len(), committed_len);
         }

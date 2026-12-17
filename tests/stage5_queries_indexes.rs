@@ -1838,3 +1838,179 @@ fn review_edge_cases_pk_null_filter_alias_projection_and_leaf_boundary_count() {
         );
     }
 }
+
+// ============================================================================
+// 10. Sorted-RowID Batch Fetch (Leaf-Hint) & Zero-Clone In-Place Sort Oracle
+// ============================================================================
+
+#[test]
+fn sorted_rowid_batch_and_inplace_sort_match_full_scan_oracle() {
+    let dir = TempDir::new("sorted_rowid_inplace_sort");
+    let mut s = Session::open(dir.path()).unwrap();
+
+    // Wide VARCHAR(36) PK auto-selects RowId layout; nullable `price` index carries NULLs + ties.
+    s.execute_one(
+        "CREATE TABLE catalog_items (\
+            id VARCHAR(36) PRIMARY KEY, \
+            sku VARCHAR(32) NOT NULL, \
+            price INT, \
+            note VARCHAR(160) NOT NULL, \
+            INDEX idx_price (price)\
+        );",
+    )
+    .unwrap();
+    s.execute_one(
+        "CREATE TABLE batch_orders (\
+            id INT PRIMARY KEY, \
+            item_id VARCHAR(36), \
+            INDEX idx_item (item_id)\
+        );",
+    )
+    .unwrap();
+
+    s.with_catalog(|cat| {
+        let entry = cat.get_catalog_entry("catalog_items").unwrap();
+        assert_eq!(entry.layout_mode, TableLayoutMode::RowId);
+        assert_ne!(entry.pk_index_root_page, 0);
+    });
+
+    let mut rng = XorShift64::new(0x0600_5017_BA7C_0001);
+    let mut truth: Vec<(String, String, Option<i32>)> = Vec::with_capacity(200);
+    s.execute_one("BEGIN;").unwrap();
+    for i in 0..200i32 {
+        let id = rng.next_uuid();
+        let sku = format!("SKU-{i:04}");
+        let price_opt = if i % 10 == 0 {
+            None
+        } else {
+            Some(((i % 9) + 1) * 100)
+        };
+        let price_val = price_opt.map_or(Value::Null, Value::Int);
+        let note = format!("item-note-{i:04}-{}", "n".repeat(120));
+        s.execute_with_params(
+            "INSERT INTO catalog_items (id, sku, price, note) VALUES (?, ?, ?, ?);",
+            &[
+                Value::Text(id.clone()),
+                Value::Text(sku.clone()),
+                price_val,
+                Value::Text(note),
+            ],
+        )
+        .unwrap();
+        truth.push((id, sku, price_opt));
+    }
+    let mut oid = 1i32;
+    for (idx, (id, _, _)) in truth.iter().enumerate() {
+        if idx % 5 == 0 || idx % 5 == 1 {
+            s.execute_with_params(
+                "INSERT INTO batch_orders (id, item_id) VALUES (?, ?);",
+                &[Value::Int(oid), Value::Text(id.clone())],
+            )
+            .unwrap();
+            oid += 1;
+        }
+    }
+    s.execute_one("COMMIT;").unwrap();
+
+    let oracle_queries = [
+        // Sorted-RowID batch fetch (>= 16 rows) + PrefixTieGroup + zero-clone in-place sort:
+        "SELECT id, sku, price FROM catalog_items WHERE price BETWEEN 100 AND 600 ORDER BY price ASC, id DESC LIMIT 40 OFFSET 10;",
+        "SELECT id, sku, price FROM catalog_items WHERE price BETWEEN 100 AND 600 ORDER BY price DESC, id ASC LIMIT 30;",
+        // NULL ordering in ASC (NULLs first) and DESC (NULLs last) with duplicate ties & OFFSET:
+        "SELECT id, sku, price FROM catalog_items ORDER BY price ASC, id DESC LIMIT 40 OFFSET 10;",
+        "SELECT id, sku, price FROM catalog_items ORDER BY price DESC, id ASC LIMIT 30;",
+        "SELECT id, sku, price FROM catalog_items ORDER BY price DESC, id ASC LIMIT 30 OFFSET 175;",
+        "SELECT id, sku, price FROM catalog_items ORDER BY price ASC, id ASC;",
+        "SELECT id, sku, price FROM catalog_items ORDER BY price DESC, id ASC;",
+        // Secondary index IS NULL and equality batch fetches (>= 16 rows):
+        "SELECT id, sku FROM catalog_items WHERE price IS NULL ORDER BY id ASC;",
+        "SELECT id, sku, price FROM catalog_items WHERE price = 300 ORDER BY id DESC;",
+        // Shadowed alias (`id AS price` must sort by `id`, NOT table column `price`):
+        "SELECT id AS price, sku FROM catalog_items WHERE price BETWEEN 100 AND 600 ORDER BY price LIMIT 20;",
+        "SELECT id AS price, sku FROM catalog_items ORDER BY price DESC LIMIT 20;",
+        "SELECT id AS price, sku FROM catalog_items ORDER BY catalog_items.price ASC, id ASC LIMIT 30;",
+        // Sort key (`price`) omitted from SELECT projection:
+        "SELECT id, sku FROM catalog_items WHERE price BETWEEN 100 AND 500 ORDER BY price ASC, id ASC LIMIT 25 OFFSET 15;",
+        // Sorted-RowID PK chunk scan + single-chunk anti-join sizing (with and without NULL filter):
+        "SELECT c.id, c.sku FROM catalog_items c LEFT JOIN batch_orders o ON o.item_id = c.id WHERE o.id IS NULL ORDER BY c.id LIMIT 50;",
+        "SELECT c.id, c.sku FROM catalog_items c LEFT JOIN batch_orders o ON o.item_id = c.id WHERE o.id IS NULL AND c.price IS NOT NULL ORDER BY c.id LIMIT 50;",
+    ];
+
+    for sql in &oracle_queries {
+        s.config_mut().force_full_scan = false;
+        let idx_res = s.execute_one(sql).unwrap();
+        s.config_mut().force_full_scan = true;
+        let scan_res = s.execute_one(sql).unwrap();
+        s.config_mut().force_full_scan = false;
+        assert_eq!(idx_res, scan_res, "oracle mismatch on: {sql}");
+    }
+
+    // Independent Rust ground-truth verification of NULL ordering, tie-breakers, OFFSET/LIMIT,
+    // and shadowed alias resolution!
+    let to_row = |(id, sku, price): &(String, String, Option<i32>)| -> Vec<Value> {
+        vec![
+            Value::Text(id.clone()),
+            Value::Text(sku.clone()),
+            price.map_or(Value::Null, Value::Int),
+        ]
+    };
+
+    let mut asc_expected = truth.clone();
+    asc_expected.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.0.cmp(&a.0)));
+    let expected_asc_slice: Vec<Vec<Value>> = asc_expected[10..50].iter().map(to_row).collect();
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id, sku, price FROM catalog_items ORDER BY price ASC, id DESC LIMIT 40 OFFSET 10;",
+        ),
+        expected_asc_slice
+    );
+
+    let mut desc_expected = truth.clone();
+    desc_expected.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let expected_desc_top: Vec<Vec<Value>> = desc_expected[..30].iter().map(to_row).collect();
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id, sku, price FROM catalog_items ORDER BY price DESC, id ASC LIMIT 30;",
+        ),
+        expected_desc_top
+    );
+    let expected_desc_tail: Vec<Vec<Value>> = desc_expected[175..200].iter().map(to_row).collect();
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id, sku, price FROM catalog_items ORDER BY price DESC, id ASC LIMIT 30 OFFSET 175;",
+        ),
+        expected_desc_tail
+    );
+    assert!(expected_desc_tail[..5].iter().all(|r| r[2] != Value::Null));
+    assert!(expected_desc_tail[5..].iter().all(|r| r[2] == Value::Null));
+
+    let mut alias_expected: Vec<&(String, String, Option<i32>)> = truth
+        .iter()
+        .filter(|(_, _, p)| matches!(p, Some(v) if (100..=600).contains(v)))
+        .collect();
+    alias_expected.sort_by(|a, b| a.0.cmp(&b.0));
+    let expected_alias_rows: Vec<Vec<Value>> = alias_expected
+        .into_iter()
+        .take(20)
+        .map(|(id, sku, _)| vec![Value::Text(id.clone()), Value::Text(sku.clone())])
+        .collect();
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id AS price, sku FROM catalog_items WHERE price BETWEEN 100 AND 600 ORDER BY price LIMIT 20;",
+        ),
+        expected_alias_rows
+    );
+
+    let stats = s
+        .with_catalog_mut(|c| c.verify_integrity().unwrap())
+        .unwrap();
+    assert_eq!(stats.tables["catalog_items"].entry_count, 200);
+    assert!(
+        stats.tables["catalog_items"].leaf_pages >= 2,
+        "expected multi-leaf RowId primary table to exercise cross-leaf leaf_hint misses"
+    );
+}

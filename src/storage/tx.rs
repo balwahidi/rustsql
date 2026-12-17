@@ -21,14 +21,14 @@ pub const DEFAULT_MAX_TX_DIRTY_PAGES: usize = 1024;
 /// Default WAL byte threshold triggering automatic checkpoint + WAL recycle (`64 MiB`).
 pub const DEFAULT_CHECKPOINT_WAL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Maximum adaptive group-commit wait window (`250 µs` QPC-backed yield, avoiding Windows 64 Hz
-/// `Condvar::wait_timeout` 15.625 ms timer quantization).
+/// Maximum adaptive group-commit wait window (`250 µs` ceiling; actual coalesce window adapts to
+/// measured `fdatasync()` latency, avoiding Windows 64 Hz `Condvar::wait_timeout` quantization).
 pub const GROUP_COMMIT_WAIT_CAP: Duration = Duration::from_micros(250);
 
-/// Arrival-quiescence exit window (`35 µs`): once pending count stops growing for this long and
+/// Arrival-quiescence exit window (`15 µs`): once pending count stops growing for this long and
 /// no additional writers are in `WriteGate` or outside the pending queue, flush immediately
-/// instead of spinning the rest of `GROUP_COMMIT_WAIT_CAP`.
-pub const GROUP_COMMIT_IDLE_GAP: Duration = Duration::from_micros(35);
+/// instead of spinning the rest of the adaptive wait cap.
+pub const GROUP_COMMIT_IDLE_GAP: Duration = Duration::from_micros(15);
 
 /// Maximum number of transactions coalesced into a single WAL group-commit batch.
 pub const MAX_GROUP_BATCH_TXS: usize = 64;
@@ -144,7 +144,7 @@ impl Drop for WriteLockGuard {
 struct StatementSavepoint {
     prev_superblock: Superblock,
     prev_superblock_dirty: bool,
-    prev_entries: BTreeMap<String, CatalogEntry>,
+    prev_entries: Arc<BTreeMap<String, CatalogEntry>>,
     prev_catalog_dirty: bool,
     prev_has_writes: bool,
     /// Previous value in `TxOverlay::dirty_pages` for each `page_id` first touched by this stmt.
@@ -159,7 +159,7 @@ pub struct TxOverlay {
     pub dirty_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
     pub staged_superblock: Superblock,
     pub superblock_dirty: bool,
-    pub staged_entries: BTreeMap<String, CatalogEntry>,
+    pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
     pub catalog_dirty: bool,
     pub max_dirty_pages: usize,
     pub base_epoch: u64,
@@ -170,7 +170,7 @@ pub struct TxOverlay {
 impl TxOverlay {
     pub fn new(
         base_superblock: Superblock,
-        base_entries: BTreeMap<String, CatalogEntry>,
+        base_entries: Arc<BTreeMap<String, CatalogEntry>>,
         base_epoch: u64,
         max_dirty_pages: usize,
     ) -> Self {
@@ -199,7 +199,7 @@ impl TxOverlay {
         self.active_savepoint = Some(StatementSavepoint {
             prev_superblock: self.staged_superblock,
             prev_superblock_dirty: self.superblock_dirty,
-            prev_entries: self.staged_entries.clone(),
+            prev_entries: Arc::clone(&self.staged_entries),
             prev_catalog_dirty: self.catalog_dirty,
             prev_has_writes: self.has_writes,
             prev_pages: HashMap::new(),
@@ -666,6 +666,7 @@ struct GroupState {
     pending: Vec<PendingCommit>,
     pending_bytes: usize,
     last_multi_at: Option<Instant>,
+    last_sync_us: u64,
     completed_tickets: HashMap<u64, Result<CommitResult, StorageError>>,
     metrics: WalMetrics,
 }
@@ -775,6 +776,7 @@ impl WalCoordinator {
                 pending: Vec::new(),
                 pending_bytes: 0,
                 last_multi_at: None,
+                last_sync_us: 150,
                 completed_tickets: HashMap::new(),
                 metrics,
             }),
@@ -1054,14 +1056,31 @@ impl WalCoordinator {
                         now.saturating_duration_since(t) < Duration::from_millis(5)
                     });
                 if should_coalesce {
-                    let deadline = now + GROUP_COMMIT_WAIT_CAP;
+                    let initial_pending = st.pending.len();
+                    let est_sync_us = st.last_sync_us;
+                    let wait_cap = if initial_pending >= 2 {
+                        // Commits already naturally piggybacked while the previous leader was
+                        // inside `sync_data()`: use a shorter coalesce cap proportional to sync
+                        // I/O, scaling slightly higher under heavy fan-in (>= 16 writers).
+                        let cap_us = if active_now >= 16 {
+                            (est_sync_us / 3).clamp(30, 90)
+                        } else {
+                            (est_sync_us / 4).clamp(15, 50)
+                        };
+                        Duration::from_micros(cap_us).min(GROUP_COMMIT_WAIT_CAP)
+                    } else {
+                        Duration::from_micros((est_sync_us / 2).clamp(25, 110))
+                            .min(GROUP_COMMIT_WAIT_CAP)
+                    };
+                    let deadline = now + wait_cap;
                     // Release GroupState lock ONCE during the sub-ms coalesce window so incoming
                     // writers can call `enqueue_commit` with zero lock contention against leader!
                     // Exit early once arrivals go quiescent for `GROUP_COMMIT_IDLE_GAP` and no
                     // additional writers are queued on `WriteGate` or outside `st.pending`.
                     drop(st);
-                    let mut last_pending = self.pending_len.load(Ordering::Acquire);
+                    let mut last_pending = initial_pending;
                     let mut last_arrival = now;
+                    let mut spin_iters: u32 = 0;
                     while last_pending < MAX_GROUP_BATCH_TXS
                         && self.pending_bytes_atomic.load(Ordering::Acquire) < MAX_GROUP_BATCH_BYTES
                     {
@@ -1080,7 +1099,13 @@ impl WalCoordinator {
                         {
                             break;
                         }
-                        std::thread::yield_now();
+                        for _ in 0..16 {
+                            std::hint::spin_loop();
+                        }
+                        spin_iters = spin_iters.wrapping_add(1);
+                        if spin_iters.is_multiple_of(4) {
+                            std::thread::yield_now();
+                        }
                     }
                     st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 }
@@ -1109,6 +1134,7 @@ impl WalCoordinator {
                 };
 
                 // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
+                let io_start = Instant::now();
                 let io_outcome = {
                     let mut wal = self.io.lock().unwrap_or_else(PoisonError::into_inner);
                     match wal.len() {
@@ -1135,6 +1161,7 @@ impl WalCoordinator {
                         },
                     }
                 }; // Release L4 BEFORE acquiring L2 or L3!
+                let io_us = io_start.elapsed().as_micros().clamp(20, 5_000) as u64;
 
                 match io_outcome {
                     WalIoOutcome::Synced {
@@ -1143,6 +1170,7 @@ impl WalCoordinator {
                     } => match apply_action(WalPublishAction::Publish { commit_lsns }) {
                         Ok(dirty_pressure) => {
                             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            st.last_sync_us = (st.last_sync_us * 3 + io_us) / 4;
                             st.synced_lsn = batch_max_lsn;
                             st.wal_len = new_wal_len;
                             st.metrics.commits += batch_len as u64;
