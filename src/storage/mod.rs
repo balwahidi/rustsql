@@ -2250,6 +2250,7 @@ impl PersistentStore {
                 next_auto_inc: initial_auto_inc.max(1),
             },
         );
+        overlay.staged_databases_explicit = true;
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(table_id)
@@ -2324,7 +2325,7 @@ impl PersistentStore {
             return Ok(());
         }
         if !self.databases_explicit {
-            if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
+            if db.eq_ignore_ascii_case(DEFAULT_DATABASE) && !persist_if_new {
                 return Ok(());
             }
             if persist_if_new {
@@ -2365,7 +2366,7 @@ impl PersistentStore {
             return Ok((false, None));
         }
         if !self.databases_explicit {
-            if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
+            if db.eq_ignore_ascii_case(DEFAULT_DATABASE) && !persist_if_new {
                 return Ok((false, None));
             }
             if persist_if_new {

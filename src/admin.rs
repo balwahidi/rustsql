@@ -1501,6 +1501,12 @@ fn find_preview_parent_table<'a>(
             let (k_db, _) = split_storage_table_key(k, eff_default);
             k_db.eq_ignore_ascii_case(ref_db) && s.name == ref_name
         })
+        .or_else(|| {
+            all_tables.iter().find(|(k, s)| {
+                let (k_db, _) = split_storage_table_key(k, eff_default);
+                k_db.eq_ignore_ascii_case(ref_db) && s.name.eq_ignore_ascii_case(ref_name)
+            })
+        })
         .map(|(k, s)| (k.as_str(), s))
 }
 

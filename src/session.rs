@@ -1456,19 +1456,25 @@ impl Session {
         params: &[Value],
         prepare_db: Option<&str>,
     ) -> Result<QueryOutput, SqlError> {
-        if self.config.database.as_deref() == prepare_db {
-            return self.execute_with_params(sql, params);
+        let stmt = match parse_statement(sql, &self.config) {
+            Ok(s) => s,
+            Err(err) => {
+                self.last_info = None;
+                self.record_error_warning(&err);
+                return Err(err);
+            }
+        };
+        if matches!(stmt, Statement::Use(_)) || self.config.database.as_deref() == prepare_db {
+            return self.execute_statement(&stmt, params);
         }
         let saved_db = std::mem::replace(&mut self.config.database, prepare_db.map(str::to_owned));
         let saved_existed = saved_db
             .as_deref()
             .is_some_and(|d| is_reserved_database_name(d) || self.catalog().has_database(d));
         self.live_database_override = Some(saved_db.clone());
-        let res = self.execute_with_params(sql, params);
+        let res = self.execute_statement(&stmt, params);
         self.live_database_override = None;
-        if self.config.database.as_deref() != prepare_db && self.config.database.is_some() {
-            // Keep explicit database switch (e.g. `USE other_db`).
-        } else if saved_existed
+        if saved_existed
             && let Some(ref d) = saved_db
             && !is_reserved_database_name(d)
             && !self.catalog().has_database(d)
@@ -6691,8 +6697,20 @@ fn validate_fk_against_schemas(
             Some(fk_ast.ref_table.span()),
         )
     })?;
-    let is_self_ref = canonical_parent_db.eq_ignore_ascii_case(child_db)
-        && fk_ast.ref_table.table_name() == table_name;
+    let ref_name = fk_ast.ref_table.table_name();
+    let same_db = canonical_parent_db.eq_ignore_ascii_case(child_db);
+    let exact_self_ref = same_db && ref_name == table_name;
+    let (is_self_ref, looked_up_parent) = if exact_self_ref {
+        (true, None)
+    } else {
+        let found = lookup_schema(&canonical_parent_db, ref_name);
+        let has_exact_competing = found.as_ref().is_some_and(|s| s.name == ref_name);
+        if same_db && ref_name.eq_ignore_ascii_case(table_name) && !has_exact_competing {
+            (true, None)
+        } else {
+            (false, found)
+        }
+    };
 
     let (parent_table_name, parent_col_name, parent_col_type) = if is_self_ref {
         let pcol = columns
@@ -6707,13 +6725,9 @@ fn validate_fk_against_schemas(
             })?;
         (table_name.to_owned(), pcol.name.clone(), pcol.col_type)
     } else {
-        let parent_schema = lookup_schema(&canonical_parent_db, fk_ast.ref_table.table_name())
-            .ok_or_else(|| {
-                SqlError::foreign_key_parent_missing(
-                    fk_ast.ref_table.table_name(),
-                    Some(fk_ast.ref_table.span()),
-                )
-            })?;
+        let parent_schema = looked_up_parent.ok_or_else(|| {
+            SqlError::foreign_key_parent_missing(ref_name, Some(fk_ast.ref_table.span()))
+        })?;
         let (pcol_name, pcol_type) = {
             let (_, pcol) = parent_schema
                 .find_column(fk_ast.ref_column.name.as_ref())

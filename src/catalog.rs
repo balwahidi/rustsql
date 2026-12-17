@@ -1520,7 +1520,7 @@ impl Catalog {
                 ..
             } => {
                 if !*databases_explicit {
-                    if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
+                    if db.eq_ignore_ascii_case(DEFAULT_DATABASE) && !persist_if_new {
                         return Ok(());
                     }
                     databases.clear();
@@ -1653,11 +1653,13 @@ impl Catalog {
             CatalogInner::InMemory {
                 tables,
                 next_table_id,
+                databases_explicit,
                 ..
             } => {
                 let tid = *next_table_id;
                 *next_table_id = next_table_id.saturating_add(1);
                 tables.insert(storage_key, Table::with_id_and_auto_inc(tid, schema, start));
+                *databases_explicit = true;
                 Ok(tid)
             }
             CatalogInner::Persistent(store) => {
@@ -2288,7 +2290,7 @@ impl SharedCatalog {
         {
             let cat = self.lock();
             let needs_change = if !cat.databases_explicit() {
-                !db.eq_ignore_ascii_case(DEFAULT_DATABASE)
+                persist_if_new || !db.eq_ignore_ascii_case(DEFAULT_DATABASE)
             } else {
                 persist_if_new && !cat.has_database(db)
             };

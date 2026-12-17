@@ -1441,7 +1441,7 @@ fn block_b4_admin_backup_dump_and_v5_legacy_compat() {
         assert_eq!(&v6_tail[2..6], &1u32.to_le_bytes()); // 1 database
         assert_eq!(&v6_tail[6..8], &7u16.to_le_bytes()); // len("default") = 7
         assert_eq!(&v6_tail[8..15], b"default");
-        assert_eq!(v6_tail[15], 0); // implicit default namespace
+        assert_eq!(v6_tail[15], 1); // explicit V6 catalog after CREATE TABLE
 
         // Downgrade in-place to authentic V5 catalog payload!
         payload[0..4].copy_from_slice(&5u32.to_le_bytes());
@@ -2409,4 +2409,273 @@ fn block_b4_pr9_case_variant_fk_cascades_wildcards_and_security_privs() {
         &mut lim,
         "ALTER TABLE own_db.movable RENAME TO dest_db.moved",
     );
+}
+
+#[test]
+fn block_b4_pr9_round2_default_db_restart_preview_ci_prep_use_and_self_fk() {
+    // Covers all 4 round-2 Devin Review findings on PR #9:
+    // 1. Fresh V6 server with `--database default` -> `CREATE TABLE orders` -> restart with
+    //    `--database app` keeps `default.orders` in `default` and creates `app` separately
+    //    (plus restarting an empty `--database default` server with `--database app`).
+    // 2. `preview_alter` matches actual FK resolution by falling back to case-insensitive
+    //    parent table lookup within the same resolved database.
+    // 3. Prepared `USE db1` executed while live DB is `db2` (with `prepare_db == db1`)
+    //    commits the database switch to `db1`.
+    // 4. Mixed-case self-referencing FK (`CREATE TABLE Nodes ... REFERENCES nodes(id)`)
+    //    canonicalizes to `Nodes` when no exact-case competing `nodes` exists, and still
+    //    targets `nodes` when an exact-case competing `nodes` table DOES exist.
+
+    // --- Finding #1 (Case A): V6 `--database default` with tables restarted with `--database app` ---
+    {
+        let dir = TempDirGuard::new("pr9_r2_def_tables");
+        {
+            let cfg =
+                ServerConfig::new(0, "admin", "AdminSecret#9", "default").with_data_dir(dir.path());
+            let mut srv = LoopbackServer::bind(cfg).expect("bind default server");
+            let mut c = WireClient::connect(srv.port(), "admin", "AdminSecret#9", Some("default"))
+                .expect("connect default");
+            assert!(matches!(
+                c.query("CREATE TABLE orders (id INT PRIMARY KEY, tag VARCHAR(32) NOT NULL)"),
+                WireReply::Ok { .. }
+            ));
+            assert!(matches!(
+                c.query("INSERT INTO orders VALUES (1, 'stays-in-default')"),
+                WireReply::Ok { .. }
+            ));
+            c.quit();
+            srv.shutdown();
+        }
+        {
+            let cfg =
+                ServerConfig::new(0, "admin", "AdminSecret#9", "app").with_data_dir(dir.path());
+            let mut srv = LoopbackServer::bind(cfg).expect("restart with --database app");
+            let mut c = WireClient::connect(srv.port(), "admin", "AdminSecret#9", Some("app"))
+                .expect("connect app");
+            let WireReply::Rows { rows, .. } = c.query("SHOW DATABASES") else {
+                panic!("SHOW DATABASES");
+            };
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("information_schema".into())],
+                    vec![Some("app".into())],
+                    vec![Some("default".into())],
+                ],
+                "restarting V6 --database default dir with --database app must keep both DBs"
+            );
+            // `app` must be empty (`orders` was NOT moved from `default` into `app`!)
+            assert!(matches!(
+                c.query("SELECT * FROM orders"),
+                WireReply::Err { errno: 1146, .. }
+            ));
+            let WireReply::Rows { rows, .. } = c.query("SELECT id, tag FROM `default`.orders")
+            else {
+                panic!("default.orders must remain intact");
+            };
+            assert_eq!(
+                rows,
+                vec![vec![Some("1".into()), Some("stays-in-default".into())]]
+            );
+            c.quit();
+            srv.shutdown();
+        }
+    }
+
+    // --- Finding #1 (Case A2): V6 `--database default` (empty) restarted with `--database app` ---
+    {
+        let dir = TempDirGuard::new("pr9_r2_def_empty");
+        {
+            let cfg =
+                ServerConfig::new(0, "admin", "AdminSecret#9", "default").with_data_dir(dir.path());
+            let mut srv = LoopbackServer::bind(cfg).expect("bind empty default server");
+            srv.shutdown();
+        }
+        {
+            let cfg =
+                ServerConfig::new(0, "admin", "AdminSecret#9", "app").with_data_dir(dir.path());
+            let mut srv = LoopbackServer::bind(cfg).expect("restart empty default with app");
+            let mut c = WireClient::connect(srv.port(), "admin", "AdminSecret#9", Some("app"))
+                .expect("connect app");
+            let WireReply::Rows { rows, .. } = c.query("SHOW DATABASES") else {
+                panic!("SHOW DATABASES");
+            };
+            assert_eq!(
+                rows,
+                vec![
+                    vec![Some("information_schema".into())],
+                    vec![Some("app".into())],
+                    vec![Some("default".into())],
+                ]
+            );
+            c.quit();
+            srv.shutdown();
+        }
+    }
+
+    // --- Finding #2: `preview_alter` case-insensitive parent fallback matching `session.rs` ---
+    {
+        let mut s = Session::new();
+        exec_ok(&mut s, "CREATE DATABASE sales");
+        exec_ok(&mut s, "CREATE DATABASE audit");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE sales.orders (id INT PRIMARY KEY, total INT)",
+        );
+        exec_ok(&mut s, "INSERT INTO sales.orders VALUES (10, 500)");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE audit.events (eid INT PRIMARY KEY, oid INT NOT NULL)",
+        );
+        exec_ok(&mut s, "INSERT INTO audit.events VALUES (1, 10)");
+
+        let preview = s
+            .with_catalog_mut(|c| {
+                preview_alter(
+                    c,
+                    "ALTER TABLE audit.events ADD CONSTRAINT fk_ev_ci FOREIGN KEY (oid) REFERENCES sales.ORDERS(id)",
+                )
+            })
+            .expect("preview mixed-case parent FK");
+        assert!(
+            preview.safe_to_execute,
+            "preview_alter must accept case-insensitive parent match just like ALTER TABLE: {:?}",
+            preview.precheck_errors
+        );
+        // Actual execution must agree and canonicalize `ref_table` to `orders`.
+        exec_ok(
+            &mut s,
+            "ALTER TABLE audit.events ADD CONSTRAINT fk_ev_ci FOREIGN KEY (oid) REFERENCES sales.ORDERS(id)",
+        );
+        let ddl = match &query_rows(&mut s, "SHOW CREATE TABLE audit.events")[0][1] {
+            Value::Text(t) => t.clone(),
+            _ => panic!("expected text ddl"),
+        };
+        assert!(
+            ddl.contains("REFERENCES `sales`.`orders`"),
+            "FK must canonicalize to sales.orders: {ddl}"
+        );
+    }
+
+    // --- Finding #3: Prepared `USE db1` (prepared in `db1`) switches live DB from `db2` -> `db1` ---
+    {
+        let dir = TempDirGuard::new("pr9_r2_prep_use");
+        let cfg = ServerConfig::new(0, "admin", "AdminSecret#9", "db1").with_data_dir(dir.path());
+        let mut srv = LoopbackServer::bind(cfg).expect("bind server");
+        let mut c = WireClient::connect(srv.port(), "admin", "AdminSecret#9", Some("db1"))
+            .expect("connect db1");
+        assert!(matches!(
+            c.query("CREATE DATABASE db2"),
+            WireReply::Ok { .. }
+        ));
+
+        // Prepare `USE db1` while active DB is `db1` (`prepare_db = Some("db1")`).
+        let mut prep_use = vec![COM_STMT_PREPARE];
+        prep_use.extend_from_slice(b"USE db1");
+        write_packet(&mut c.stream, 0, &prep_use).expect("send prepare USE db1");
+        c.stream.flush().expect("flush");
+        let (_, pp) = read_packet(&mut c.stream, 1024 * 1024).unwrap().unwrap();
+        assert_eq!(pp[0], 0x00, "prepare USE db1 failed: {pp:?}");
+        let use_stmt_id = u32::from_le_bytes(pp[1..5].try_into().unwrap());
+
+        // Switch live DB to `db2`.
+        assert!(matches!(c.init_db("db2"), WireReply::Ok { .. }));
+        let WireReply::Rows { rows, .. } = c.query("SELECT DATABASE()") else {
+            panic!("DATABASE()");
+        };
+        assert_eq!(rows, vec![vec![Some("db2".into())]]);
+
+        // Execute prepared `USE db1`: MUST switch live DB from `db2` to `db1`!
+        let mut exec_use = vec![COM_STMT_EXECUTE];
+        exec_use.extend_from_slice(&use_stmt_id.to_le_bytes());
+        exec_use.push(0); // flags
+        exec_use.extend_from_slice(&1u32.to_le_bytes()); // iteration_count
+        write_packet(&mut c.stream, 0, &exec_use).expect("send execute USE db1");
+        c.stream.flush().expect("flush");
+        let (_, ok_pkt) = read_packet(&mut c.stream, 1024 * 1024).unwrap().unwrap();
+        assert_eq!(
+            ok_pkt[0], 0x00,
+            "execute prepared USE db1 failed: {ok_pkt:?}"
+        );
+
+        let WireReply::Rows { rows, .. } = c.query("SELECT DATABASE()") else {
+            panic!("DATABASE() after prepared USE db1");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![Some("db1".into())]],
+            "prepared USE db1 must switch live session DB back to db1"
+        );
+
+        c.quit();
+        srv.shutdown();
+    }
+
+    // --- Finding #4: Mixed-case self-referencing FK across InMemory, Persistent, SharedCatalog ---
+    fn run_mixed_case_self_fk_test(s: &mut Session, label: &str) {
+        // 4a. No competing `nodes` table: `CREATE TABLE Nodes ... REFERENCES nodes(id)` self-refs `Nodes`!
+        exec_ok(
+            s,
+            "CREATE TABLE Nodes (\
+                id INT PRIMARY KEY, \
+                parent_id INT, \
+                FOREIGN KEY (parent_id) REFERENCES nodes(id) ON DELETE CASCADE\
+            )",
+        );
+        let ddl = match &query_rows(s, "SHOW CREATE TABLE Nodes")[0][1] {
+            Value::Text(t) => t.clone(),
+            _ => panic!("expected ddl"),
+        };
+        assert!(
+            ddl.contains("REFERENCES `Nodes`"),
+            "{label}: mixed-case self-ref must canonicalize to `Nodes`: {ddl}"
+        );
+        exec_ok(s, "INSERT INTO Nodes VALUES (1, NULL), (2, 1)");
+        assert_err_code(s, "INSERT INTO Nodes VALUES (3, 999)", 1452, "23000");
+        // Self-cascade works because `ref_table` was canonicalized to `Nodes`!
+        exec_ok(s, "DELETE FROM Nodes WHERE id = 1");
+        assert!(
+            query_rows(s, "SELECT id FROM Nodes").is_empty(),
+            "{label}: mixed-case self-ref ON DELETE CASCADE must delete child row"
+        );
+        // Rename retargets canonical `Nodes` -> `TreeNodes` cleanly!
+        exec_ok(s, "ALTER TABLE Nodes RENAME TO TreeNodes");
+        let renamed_ddl = match &query_rows(s, "SHOW CREATE TABLE TreeNodes")[0][1] {
+            Value::Text(t) => t.clone(),
+            _ => panic!("expected ddl"),
+        };
+        assert!(
+            renamed_ddl.contains("REFERENCES `TreeNodes`"),
+            "{label}: rename must retarget canonicalized self-FK: {renamed_ddl}"
+        );
+
+        // 4b. When exact-case competing `items` EXISTS, `CREATE TABLE Items ... REFERENCES items(id)`
+        // MUST reference `items` (NOT self-reference `Items`)!
+        exec_ok(s, "CREATE TABLE items (id INT PRIMARY KEY)");
+        exec_ok(s, "INSERT INTO items VALUES (100)");
+        exec_ok(
+            s,
+            "CREATE TABLE Items (\
+                id INT PRIMARY KEY, \
+                item_id INT, \
+                FOREIGN KEY (item_id) REFERENCES items(id)\
+            )",
+        );
+        exec_ok(s, "INSERT INTO Items VALUES (1, 100)");
+        assert_err_code(s, "INSERT INTO Items VALUES (2, 1)", 1452, "23000");
+    }
+
+    let mut mem = Session::new();
+    run_mixed_case_self_fk_test(&mut mem, "in_memory");
+
+    let pdir = TempDirGuard::new("pr9_r2_self_fk_p");
+    {
+        let mut p = Session::open(pdir.path()).expect("open persistent");
+        run_mixed_case_self_fk_test(&mut p, "persistent");
+    }
+    let sdir = TempDirGuard::new("pr9_r2_self_fk_s");
+    {
+        let sc = SharedCatalog::open(sdir.path()).expect("open shared");
+        let mut s = Session::with_shared_catalog(SessionConfig::default(), sc);
+        run_mixed_case_self_fk_test(&mut s, "shared");
+    }
 }
