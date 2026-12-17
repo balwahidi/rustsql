@@ -1,0 +1,725 @@
+//! Stage 7: MySQL 8.4 Binary Protocol Prepared Statements (`COM_STMT_PREPARE`,
+//! `COM_STMT_EXECUTE`, `COM_STMT_CLOSE`, `COM_STMT_RESET`), per-connection `PreparedStmtStore`,
+//! binary NULL bitmap & row codecs, and `rustls 0.23.45` (`ring` backend) TLS server config loader.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Cursor, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use rustls::ServerConfig as RustlsServerConfig;
+use rustls_pemfile::Item;
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
+
+use crate::error::SqlError;
+use crate::protocol::{
+    CHARSET_BINARY, encode_column_definition, encode_eof_packet, encode_resultset_ok_terminator,
+    read_lenenc_int, write_lenenc_int, write_lenenc_str, write_packet,
+};
+pub use crate::types::MYSQL_TYPE_VAR_STRING;
+use crate::types::{ColumnMeta, ColumnType, Value};
+
+// MySQL binary prepared statement & connection-reset command bytes.
+pub const COM_STMT_PREPARE: u8 = 0x16;
+pub const COM_STMT_EXECUTE: u8 = 0x17;
+pub const COM_STMT_CLOSE: u8 = 0x19;
+pub const COM_STMT_RESET: u8 = 0x1A;
+pub const COM_RESET_CONNECTION: u8 = 0x1F;
+
+// MySQL wire field type codes for binary parameter decoding.
+pub const MYSQL_TYPE_DECIMAL: u8 = 0x00;
+pub const MYSQL_TYPE_TINY: u8 = 0x01;
+pub const MYSQL_TYPE_SHORT: u8 = 0x02;
+pub const MYSQL_TYPE_LONG: u8 = 0x03;
+pub const MYSQL_TYPE_FLOAT: u8 = 0x04;
+pub const MYSQL_TYPE_DOUBLE: u8 = 0x05;
+pub const MYSQL_TYPE_NULL: u8 = 0x06;
+pub const MYSQL_TYPE_LONGLONG: u8 = 0x08;
+pub const MYSQL_TYPE_INT24: u8 = 0x09;
+pub const MYSQL_TYPE_YEAR: u8 = 0x0D;
+pub const MYSQL_TYPE_VARCHAR: u8 = 0x0F;
+pub const MYSQL_TYPE_BIT: u8 = 0x10;
+pub const MYSQL_TYPE_JSON: u8 = 0xF5;
+pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xF6;
+pub const MYSQL_TYPE_ENUM: u8 = 0xF7;
+pub const MYSQL_TYPE_SET: u8 = 0xF8;
+pub const MYSQL_TYPE_TINY_BLOB: u8 = 0xF9;
+pub const MYSQL_TYPE_MEDIUM_BLOB: u8 = 0xFA;
+pub const MYSQL_TYPE_LONG_BLOB: u8 = 0xFB;
+pub const MYSQL_TYPE_BLOB: u8 = 0xFC;
+pub const MYSQL_TYPE_STRING: u8 = 0xFE;
+
+/// Default maximum number of live prepared statements per connection.
+pub const DEFAULT_MAX_PREPARED_STMTS: usize = 256;
+
+/// One prepared statement registered on a single connection.
+#[derive(Debug, Clone)]
+pub struct PreparedStatement {
+    pub stmt_id: u32,
+    pub sql: String,
+    pub num_params: usize,
+    pub num_cols: usize,
+    /// Cached `(field_type, unsigned_flag)` pairs from the most recent `new_params_bind_flag == 1`.
+    pub cached_param_types: Option<Vec<(u8, u8)>>,
+}
+
+/// Per-connection prepared statement registry with bounded capacity.
+#[derive(Debug)]
+pub struct PreparedStmtStore {
+    max_stmts: usize,
+    next_id: u32,
+    stmts: HashMap<u32, PreparedStatement>,
+}
+
+impl Default for PreparedStmtStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_PREPARED_STMTS)
+    }
+}
+
+impl PreparedStmtStore {
+    pub fn new(max_stmts: usize) -> Self {
+        Self {
+            max_stmts,
+            next_id: 1,
+            stmts: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.stmts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stmts.is_empty()
+    }
+
+    pub fn insert(
+        &mut self,
+        sql: String,
+        num_params: usize,
+        num_cols: usize,
+    ) -> Result<u32, SqlError> {
+        if self.stmts.len() >= self.max_stmts {
+            return Err(SqlError::max_prepared_stmts_exceeded(self.max_stmts));
+        }
+        let stmt_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.stmts.insert(
+            stmt_id,
+            PreparedStatement {
+                stmt_id,
+                sql,
+                num_params,
+                num_cols,
+                cached_param_types: None,
+            },
+        );
+        Ok(stmt_id)
+    }
+
+    pub fn get(&self, stmt_id: u32) -> Option<&PreparedStatement> {
+        self.stmts.get(&stmt_id)
+    }
+
+    pub fn get_mut(&mut self, stmt_id: u32) -> Option<&mut PreparedStatement> {
+        self.stmts.get_mut(&stmt_id)
+    }
+
+    pub fn remove(&mut self, stmt_id: u32) -> bool {
+        self.stmts.remove(&stmt_id).is_some()
+    }
+
+    pub fn reset_stmt(&mut self, stmt_id: u32) -> Result<(), SqlError> {
+        let stmt = self
+            .stmts
+            .get_mut(&stmt_id)
+            .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
+        stmt.cached_param_types = None;
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.stmts.clear();
+    }
+}
+
+/// Encodes the 12-byte `COM_STMT_PREPARE_OK` packet payload.
+pub fn encode_stmt_prepare_ok(
+    stmt_id: u32,
+    num_cols: u16,
+    num_params: u16,
+    warnings: u16,
+) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[0] = 0x00;
+    out[1..5].copy_from_slice(&stmt_id.to_le_bytes());
+    out[5..7].copy_from_slice(&num_cols.to_le_bytes());
+    out[7..9].copy_from_slice(&num_params.to_le_bytes());
+    out[9] = 0x00; // reserved filler
+    out[10..12].copy_from_slice(&warnings.to_le_bytes());
+    out
+}
+
+/// Encodes a synthetic `ColumnDefinition41` packet describing one `?` parameter placeholder.
+pub fn encode_param_definition() -> Vec<u8> {
+    let mut buf = Vec::with_capacity(32);
+    write_lenenc_str(&mut buf, b"def"); // catalog
+    write_lenenc_str(&mut buf, b""); // schema
+    write_lenenc_str(&mut buf, b""); // table
+    write_lenenc_str(&mut buf, b""); // org_table
+    write_lenenc_str(&mut buf, b"?"); // name
+    write_lenenc_str(&mut buf, b""); // org_name
+    buf.push(0x0C); // fixed fields length
+    buf.extend_from_slice(&CHARSET_BINARY.to_le_bytes()); // charset
+    buf.extend_from_slice(&0u32.to_le_bytes()); // column_length
+    buf.push(MYSQL_TYPE_VAR_STRING); // type (253)
+    buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+    buf.push(0); // decimals
+    buf.extend_from_slice(&[0, 0]); // filler
+    buf
+}
+
+/// Writes the complete `COM_STMT_PREPARE` response sequence:
+/// `COM_STMT_PREPARE_OK`, `num_params` param defs (+ optional `EOF`), and `num_cols` column defs
+/// (+ optional `EOF`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_stmt_prepare_response<W: Write>(
+    writer: &mut W,
+    mut seq: u8,
+    stmt_id: u32,
+    num_params: usize,
+    columns: &[ColumnMeta],
+    schema: &str,
+    deprecate_eof: bool,
+    status_flags: u16,
+) -> io::Result<u8> {
+    let num_cols_u16 = u16::try_from(columns.len()).unwrap_or(u16::MAX);
+    let num_params_u16 = u16::try_from(num_params).unwrap_or(u16::MAX);
+    let ok = encode_stmt_prepare_ok(stmt_id, num_cols_u16, num_params_u16, 0);
+    seq = write_packet(writer, seq, &ok)?;
+
+    if num_params > 0 {
+        let param_def = encode_param_definition();
+        for _ in 0..num_params {
+            seq = write_packet(writer, seq, &param_def)?;
+        }
+        if !deprecate_eof {
+            let eof = encode_eof_packet(0, status_flags);
+            seq = write_packet(writer, seq, &eof)?;
+        }
+    }
+
+    if !columns.is_empty() {
+        for col in columns {
+            let col_def = encode_column_definition(col, schema);
+            seq = write_packet(writer, seq, &col_def)?;
+        }
+        if !deprecate_eof {
+            let eof = encode_eof_packet(0, status_flags);
+            seq = write_packet(writer, seq, &eof)?;
+        }
+    }
+
+    Ok(seq)
+}
+
+/// Parses a `COM_STMT_EXECUTE` payload, updates cached parameter types when
+/// `new_params_bind_flag == 1`, and decodes binary parameter values into typed `Value`s.
+pub fn decode_stmt_execute(
+    body: &[u8],
+    store: &mut PreparedStmtStore,
+) -> Result<(String, Vec<Value>), SqlError> {
+    if body.len() < 9 {
+        return Err(SqlError::invalid_stmt_args(
+            "Truncated COM_STMT_EXECUTE packet (expected at least 9 bytes)",
+        ));
+    }
+
+    let stmt_id = u32::from_le_bytes(body[0..4].try_into().expect("4 bytes"));
+    let _flags = body[4];
+    let _iteration_count = u32::from_le_bytes(body[5..9].try_into().expect("4 bytes"));
+
+    let stmt = store
+        .get_mut(stmt_id)
+        .ok_or_else(|| SqlError::unknown_stmt_handler(stmt_id))?;
+
+    let sql = stmt.sql.clone();
+    let num_params = stmt.num_params;
+    if num_params == 0 {
+        return Ok((sql, Vec::new()));
+    }
+
+    let mut pos = 9usize;
+    let null_bitmap_len = num_params.div_ceil(8);
+    if pos + null_bitmap_len + 1 > body.len() {
+        return Err(SqlError::invalid_stmt_args(
+            "Truncated COM_STMT_EXECUTE NULL bitmap or new_params_bind_flag",
+        ));
+    }
+    let null_bitmap = &body[pos..pos + null_bitmap_len];
+    pos += null_bitmap_len;
+
+    let new_params_bind_flag = body[pos];
+    pos += 1;
+
+    let param_types: Vec<(u8, u8)> = match new_params_bind_flag {
+        1 => {
+            let needed = num_params
+                .checked_mul(2)
+                .ok_or_else(|| SqlError::invalid_stmt_args("Parameter count overflow"))?;
+            if pos + needed > body.len() {
+                return Err(SqlError::invalid_stmt_args(
+                    "Truncated COM_STMT_EXECUTE parameter type declarations",
+                ));
+            }
+            let mut types = Vec::with_capacity(num_params);
+            for _ in 0..num_params {
+                let field_type = body[pos];
+                let unsigned_flag = body[pos + 1];
+                pos += 2;
+                types.push((field_type, unsigned_flag));
+            }
+            stmt.cached_param_types = Some(types.clone());
+            types
+        }
+        0 => stmt.cached_param_types.clone().ok_or_else(|| {
+            SqlError::invalid_stmt_args(
+                "Missing parameter types: new_params_bind_flag=0 without prior binding",
+            )
+        })?,
+        other => {
+            return Err(SqlError::invalid_stmt_args(format!(
+                "Invalid new_params_bind_flag {other} in COM_STMT_EXECUTE"
+            )));
+        }
+    };
+
+    let mut params = Vec::with_capacity(num_params);
+    for (idx, &(field_type, unsigned_flag)) in param_types.iter().enumerate() {
+        let is_null = (null_bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
+        if is_null || field_type == MYSQL_TYPE_NULL {
+            params.push(Value::Null);
+            continue;
+        }
+        let is_unsigned = (unsigned_flag & 0x80) != 0;
+        let val = decode_binary_param(body, &mut pos, field_type, is_unsigned)?;
+        params.push(val);
+    }
+
+    Ok((sql, params))
+}
+
+fn decode_binary_param(
+    data: &[u8],
+    pos: &mut usize,
+    field_type: u8,
+    is_unsigned: bool,
+) -> Result<Value, SqlError> {
+    let take_bytes = |p: &mut usize, n: usize| -> Result<&[u8], SqlError> {
+        if *p + n > data.len() {
+            return Err(SqlError::invalid_stmt_args(format!(
+                "Truncated binary parameter value (needed {n} bytes for type 0x{field_type:02X})"
+            )));
+        }
+        let slice = &data[*p..*p + n];
+        *p += n;
+        Ok(slice)
+    };
+
+    match field_type {
+        MYSQL_TYPE_NULL => Ok(Value::Null),
+        MYSQL_TYPE_TINY => {
+            let b = take_bytes(pos, 1)?[0];
+            if is_unsigned {
+                Ok(Value::Int(i32::from(b)))
+            } else {
+                Ok(Value::Int(i32::from(b as i8)))
+            }
+        }
+        MYSQL_TYPE_SHORT | MYSQL_TYPE_YEAR => {
+            let b = take_bytes(pos, 2)?;
+            if is_unsigned {
+                Ok(Value::Int(i32::from(u16::from_le_bytes([b[0], b[1]]))))
+            } else {
+                Ok(Value::Int(i32::from(i16::from_le_bytes([b[0], b[1]]))))
+            }
+        }
+        MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 => {
+            let b = take_bytes(pos, 4)?;
+            let arr: [u8; 4] = b.try_into().expect("4 bytes");
+            if is_unsigned {
+                Ok(Value::BigInt(i64::from(u32::from_le_bytes(arr))))
+            } else {
+                Ok(Value::Int(i32::from_le_bytes(arr)))
+            }
+        }
+        MYSQL_TYPE_LONGLONG => {
+            let b = take_bytes(pos, 8)?;
+            let arr: [u8; 8] = b.try_into().expect("8 bytes");
+            if is_unsigned {
+                let u = u64::from_le_bytes(arr);
+                let signed = i64::try_from(u).map_err(|_| {
+                    SqlError::scalar_out_of_range(
+                        format!("Unsigned BIGINT parameter out of signed range: {u}"),
+                        None,
+                    )
+                })?;
+                Ok(Value::BigInt(signed))
+            } else {
+                Ok(Value::BigInt(i64::from_le_bytes(arr)))
+            }
+        }
+        MYSQL_TYPE_FLOAT => {
+            let b = take_bytes(pos, 4)?;
+            let f = f32::from_le_bytes(b.try_into().expect("4 bytes"));
+            if !f.is_finite() {
+                return Err(SqlError::scalar_out_of_range(
+                    "Non-finite FLOAT parameter value",
+                    None,
+                ));
+            }
+            Ok(Value::float(f64::from(f)))
+        }
+        MYSQL_TYPE_DOUBLE => {
+            let b = take_bytes(pos, 8)?;
+            let f = f64::from_le_bytes(b.try_into().expect("8 bytes"));
+            if !f.is_finite() {
+                return Err(SqlError::scalar_out_of_range(
+                    "Non-finite DOUBLE parameter value",
+                    None,
+                ));
+            }
+            Ok(Value::float(f))
+        }
+        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => {
+            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let raw = take_bytes(pos, len)?;
+            let s = std::str::from_utf8(raw)
+                .map_err(|_| SqlError::invalid_stmt_args("Invalid UTF-8 in DECIMAL parameter"))?
+                .trim();
+            if let Ok(n) = s.parse::<i64>() {
+                Ok(Value::BigInt(n))
+            } else if let Ok(f) = s.parse::<f64>()
+                && f.is_finite()
+            {
+                Ok(Value::float(f))
+            } else {
+                Err(SqlError::type_error(
+                    format!("Invalid DECIMAL parameter value '{s}'"),
+                    None,
+                ))
+            }
+        }
+        MYSQL_TYPE_VAR_STRING
+        | MYSQL_TYPE_STRING
+        | MYSQL_TYPE_VARCHAR
+        | MYSQL_TYPE_TINY_BLOB
+        | MYSQL_TYPE_MEDIUM_BLOB
+        | MYSQL_TYPE_LONG_BLOB
+        | MYSQL_TYPE_BLOB
+        | MYSQL_TYPE_JSON
+        | MYSQL_TYPE_ENUM
+        | MYSQL_TYPE_SET
+        | MYSQL_TYPE_BIT => {
+            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let raw = take_bytes(pos, len)?;
+            let s = std::str::from_utf8(raw)
+                .map_err(|_| SqlError::invalid_stmt_args("Invalid UTF-8 in string parameter"))?;
+            Ok(Value::Text(s.to_owned()))
+        }
+        other => Err(SqlError::unsupported(
+            format!("Unsupported binary parameter field type 0x{other:02X}"),
+            None,
+        )),
+    }
+}
+
+/// Encodes one resultset row using MySQL Binary Protocol framing:
+/// `[0x00]` header + NULL bitmap (`(num_cols + 7 + 2) / 8` bytes, bit offset `+2`) +
+/// non-null binary values matching each column's declared `ColumnType`.
+pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
+    let bitmap_len = (columns.len() + 2).div_ceil(8);
+    let mut buf = Vec::with_capacity(1 + bitmap_len + columns.len() * 8);
+    buf.push(0x00); // Binary protocol row header byte
+    let bitmap_start = buf.len();
+    buf.resize(bitmap_start + bitmap_len, 0u8);
+
+    for (idx, val) in row.iter().enumerate() {
+        if matches!(val, Value::Null) {
+            let bit_pos = idx + 2;
+            buf[bitmap_start + (bit_pos / 8)] |= 1u8 << (bit_pos % 8);
+        }
+    }
+
+    for (col, val) in columns.iter().zip(row.iter()) {
+        if matches!(val, Value::Null) {
+            continue;
+        }
+        match col.col_type {
+            ColumnType::Int => {
+                let v = match *val {
+                    Value::Int(n) => n,
+                    Value::BigInt(n) => n as i32,
+                    Value::Float(f) => f as i32,
+                    Value::Text(ref s) => s.parse::<i32>().unwrap_or(0),
+                    Value::Null => unreachable!(),
+                };
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ColumnType::BigInt => {
+                let v = match *val {
+                    Value::BigInt(n) => n,
+                    Value::Int(n) => i64::from(n),
+                    Value::Float(f) => f as i64,
+                    Value::Text(ref s) => s.parse::<i64>().unwrap_or(0),
+                    Value::Null => unreachable!(),
+                };
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ColumnType::Double => {
+                let v = match *val {
+                    Value::Float(f) => f,
+                    Value::Int(n) => f64::from(n),
+                    Value::BigInt(n) => n as f64,
+                    Value::Text(ref s) => s.parse::<f64>().unwrap_or(0.0),
+                    Value::Null => unreachable!(),
+                };
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ColumnType::Varchar(_) => match val {
+                Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
+            },
+        }
+    }
+
+    buf
+}
+
+/// Writes a complete MySQL Binary Protocol resultset (`COM_STMT_EXECUTE` response).
+pub fn write_binary_resultset<W: Write>(
+    writer: &mut W,
+    mut seq: u8,
+    columns: &[ColumnMeta],
+    rows: &[Vec<Value>],
+    schema: &str,
+    deprecate_eof: bool,
+    status_flags: u16,
+) -> io::Result<()> {
+    let mut count_payload = Vec::with_capacity(9);
+    write_lenenc_int(&mut count_payload, columns.len() as u64);
+    seq = write_packet(writer, seq, &count_payload)?;
+
+    for col in columns {
+        let def_payload = encode_column_definition(col, schema);
+        seq = write_packet(writer, seq, &def_payload)?;
+    }
+
+    if !deprecate_eof {
+        let eof = encode_eof_packet(0, status_flags);
+        seq = write_packet(writer, seq, &eof)?;
+    }
+
+    for row in rows {
+        let row_payload = encode_binary_row(columns, row);
+        seq = write_packet(writer, seq, &row_payload)?;
+    }
+
+    if deprecate_eof {
+        let term = encode_resultset_ok_terminator(status_flags, 0);
+        write_packet(writer, seq, &term)?;
+    } else {
+        let eof = encode_eof_packet(0, status_flags);
+        write_packet(writer, seq, &eof)?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// TLS Server Configuration Loader (`rustls 0.23.45` `ring` backend)
+// ============================================================================
+
+/// Helper loading PEM certificate chains and private keys into a `rustls::ServerConfig`.
+pub struct TlsServerConfig;
+
+impl TlsServerConfig {
+    /// Loads a TLS server configuration from PEM-encoded certificate chain and private key files.
+    pub fn from_pem_files(
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+    ) -> io::Result<Arc<RustlsServerConfig>> {
+        let cert_pem = fs::read(cert_path.as_ref()).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "Failed to read TLS certificate '{}': {err}",
+                    cert_path.as_ref().display()
+                ),
+            )
+        })?;
+        let key_pem = fs::read(key_path.as_ref()).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "Failed to read TLS private key '{}': {err}",
+                    key_path.as_ref().display()
+                ),
+            )
+        })?;
+        Self::from_pem_bytes(&cert_pem, &key_pem)
+    }
+
+    /// Loads a TLS server configuration from PEM-encoded certificate chain and private key bytes.
+    pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<RustlsServerConfig>> {
+        let mut cert_reader = Cursor::new(cert_pem);
+        let mut certs: Vec<CertificateDer<'static>> = Vec::new();
+        while let Some(item) = rustls_pemfile::read_one(&mut cert_reader)? {
+            if let Item::X509Certificate(der) = item {
+                certs.push(CertificateDer::from(der));
+            }
+        }
+        if certs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "No X.509 certificates found in TLS certificate PEM",
+            ));
+        }
+
+        let mut key_reader = Cursor::new(key_pem);
+        let mut private_key: Option<PrivateKeyDer<'static>> = None;
+        while let Some(item) = rustls_pemfile::read_one(&mut key_reader)? {
+            match item {
+                Item::PKCS8Key(der) => {
+                    private_key = Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
+                    break;
+                }
+                Item::RSAKey(der) => {
+                    private_key = Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)));
+                    break;
+                }
+                Item::ECKey(der) => {
+                    private_key = Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let key = private_key.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "No private key found in TLS key PEM (expected PKCS#8, RSA, or EC private key)",
+            )
+        })?;
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = RustlsServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+
+        Ok(Arc::new(cfg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_row_null_bitmap_uses_offset_plus_two() {
+        let cols = vec![
+            ColumnMeta::new("c0", "t", ColumnType::Int, false, false),
+            ColumnMeta::new("c1", "t", ColumnType::BigInt, false, false),
+            ColumnMeta::new("c2", "t", ColumnType::Double, false, false),
+            ColumnMeta::new("c3", "t", ColumnType::Varchar(16), false, false),
+            ColumnMeta::new("c4", "t", ColumnType::Int, false, false),
+            ColumnMeta::new("c5", "t", ColumnType::Int, false, false),
+            ColumnMeta::new("c6", "t", ColumnType::Int, false, false),
+        ];
+        // 7 columns -> (7 + 7 + 2) / 8 = 2 bitmap bytes!
+        // Mark col 0 (bit 2 -> byte 0 bit 2 = 0x04), col 5 (bit 7 -> byte 0 bit 7 = 0x80),
+        // col 6 (bit 8 -> byte 1 bit 0 = 0x01) as NULL.
+        let row = vec![
+            Value::Null,
+            Value::BigInt(42),
+            Value::float(3.5),
+            Value::Text("hi".to_owned()),
+            Value::Int(-7),
+            Value::Null,
+            Value::Null,
+        ];
+        let encoded = encode_binary_row(&cols, &row);
+        assert_eq!(encoded[0], 0x00);
+        assert_eq!(encoded[1], 0x04 | 0x80);
+        assert_eq!(encoded[2], 0x01);
+
+        let mut pos = 3;
+        let v1 = i64::from_le_bytes(encoded[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        assert_eq!(v1, 42);
+        let v2 = f64::from_le_bytes(encoded[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        assert_eq!(v2, 3.5);
+        assert_eq!(encoded[pos], 2);
+        assert_eq!(&encoded[pos + 1..pos + 3], b"hi");
+        pos += 3;
+        let v4 = i32::from_le_bytes(encoded[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        assert_eq!(v4, -7);
+        assert_eq!(pos, encoded.len());
+    }
+
+    #[test]
+    fn decode_stmt_execute_caches_types_across_reuses() {
+        let mut store = PreparedStmtStore::new(16);
+        let id = store
+            .insert("SELECT ?, ?, ?".to_owned(), 3, 3)
+            .expect("insert");
+
+        // First EXECUTE with new_params_bind_flag = 1: (Int(7), Null, Text("ok"))
+        let mut body1 = Vec::new();
+        body1.extend_from_slice(&id.to_le_bytes());
+        body1.push(0); // flags
+        body1.extend_from_slice(&1u32.to_le_bytes()); // iteration_count
+        body1.push(0b0000_0010); // param 1 is NULL
+        body1.push(1); // new_params_bind_flag = 1
+        body1.extend_from_slice(&[MYSQL_TYPE_LONG, 0x00]);
+        body1.extend_from_slice(&[MYSQL_TYPE_NULL, 0x00]);
+        body1.extend_from_slice(&[MYSQL_TYPE_VAR_STRING, 0x00]);
+        body1.extend_from_slice(&7i32.to_le_bytes());
+        write_lenenc_str(&mut body1, b"ok");
+
+        let (sql1, params1) = decode_stmt_execute(&body1, &mut store).unwrap();
+        assert_eq!(sql1, "SELECT ?, ?, ?");
+        assert_eq!(
+            params1,
+            vec![Value::Int(7), Value::Null, Value::Text("ok".to_owned())]
+        );
+
+        // Second EXECUTE with new_params_bind_flag = 0 reusing cached types!
+        let mut body2 = Vec::new();
+        body2.extend_from_slice(&id.to_le_bytes());
+        body2.push(0);
+        body2.extend_from_slice(&1u32.to_le_bytes());
+        body2.push(0b0000_0010); // param 1 still NULL
+        body2.push(0); // new_params_bind_flag = 0
+        body2.extend_from_slice(&99i32.to_le_bytes());
+        write_lenenc_str(&mut body2, b"reused");
+
+        let (_, params2) = decode_stmt_execute(&body2, &mut store).unwrap();
+        assert_eq!(
+            params2,
+            vec![
+                Value::Int(99),
+                Value::Null,
+                Value::Text("reused".to_owned())
+            ]
+        );
+    }
+}

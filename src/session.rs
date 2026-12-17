@@ -1,21 +1,26 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
+// Stage 7:
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ast::{
-    AutocommitValue, CreateIndexStmt, CreateTableStmt, DeleteStmt, DropIndexStmt, Expr, Ident,
-    InsertStmt, SelectStmt, SetStmt, Statement, UpdateStmt,
+    AutocommitValue, CreateIndexStmt, CreateTableStmt, DeleteStmt, DropIndexStmt, Expr,
+    GrantTarget, Ident, InsertStmt, PrivilegeKind, SelectStmt, SetStmt, Statement, UpdateStmt,
+    UserSpec,
 };
+// Stage 7:
+use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege};
 use crate::catalog::{Catalog, ColumnDef, IndexDef, SharedCatalog, Table, TableSchema};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
     EvalCtx, QueryStore, SnapshotReadCtx, coerce_for_column, eval_single_table_expr,
     eval_single_table_where, execute_explain, execute_select, try_extract_dml_point_pk,
-    validate_single_table_expr,
+    validate_select_and_columns, validate_single_table_expr,
 };
-use crate::parser::parse_statement;
+use crate::parser::{parse_statement, parse_statement_with_param_count};
 use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix};
 use crate::storage::lock_mgr::{
     DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, SchemaReadGuard, TxLockToken,
@@ -74,6 +79,10 @@ pub struct SessionConfig {
     pub lock_wait_timeout_ms: u64,
     /// Session transaction isolation level (default: `IsolationLevel::RepeatableRead`).
     pub isolation_level: IsolationLevel,
+    // Stage 7: authenticated account identity and optional query execution time budget.
+    pub current_user: Option<String>,
+    pub current_host: String,
+    pub max_execution_time_ms: Option<u64>,
 }
 
 impl SessionConfig {
@@ -83,6 +92,14 @@ impl SessionConfig {
             "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES".to_owned()
         } else {
             "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION".to_owned()
+        }
+    }
+
+    // Stage 7: formatted `CURRENT_USER()` identity (`user@host`).
+    pub fn current_user_display(&self) -> String {
+        match &self.current_user {
+            Some(user) => format!("{user}@{}", self.current_host),
+            None => format!("root@{}", self.current_host),
         }
     }
 }
@@ -102,6 +119,10 @@ impl Default for SessionConfig {
             force_full_scan: false,
             lock_wait_timeout_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
             isolation_level: IsolationLevel::RepeatableRead,
+            // Stage 7:
+            current_user: None,
+            current_host: DEFAULT_ACCOUNT_HOST.to_owned(),
+            max_execution_time_ms: None,
         }
     }
 }
@@ -272,6 +293,10 @@ pub struct Session {
     active_tx: Option<ActiveTx>,
     last_warnings: Vec<WarningEntry>,
     last_info: Option<String>,
+    // Stage 7: optional account store, cancellation flag, and cancel registry.
+    account_store: Option<AccountStore>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    cancel_registry: Option<CancelRegistry>,
 }
 
 impl Default for Session {
@@ -293,6 +318,9 @@ impl Session {
             active_tx: None,
             last_warnings: Vec::new(),
             last_info: None,
+            account_store: None,
+            cancel_flag: None,
+            cancel_registry: None,
         }
     }
 
@@ -304,6 +332,9 @@ impl Session {
             active_tx: None,
             last_warnings: Vec::new(),
             last_info: None,
+            account_store: None,
+            cancel_flag: None,
+            cancel_registry: None,
         }
     }
 
@@ -327,7 +358,55 @@ impl Session {
             active_tx: None,
             last_warnings: Vec::new(),
             last_info: None,
+            account_store: None,
+            cancel_flag: None,
+            cancel_registry: None,
         }
+    }
+
+    // Stage 7: attach server auth store and query cancellation handles.
+    pub fn with_account_store(mut self, store: AccountStore) -> Self {
+        self.account_store = Some(store);
+        self
+    }
+
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
+    }
+
+    pub fn with_cancel_registry(mut self, registry: CancelRegistry) -> Self {
+        self.cancel_registry = Some(registry);
+        self
+    }
+
+    fn compute_deadline(&self) -> Option<Instant> {
+        self.config
+            .max_execution_time_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| Instant::now() + Duration::from_millis(ms))
+    }
+
+    fn make_eval_ctx(&self) -> EvalCtx<'_> {
+        EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline: self.compute_deadline(),
+        }
+    }
+
+    // Stage 7: `COM_RESET_CONNECTION` — rolls back open tx and resets session state while keeping
+    // the catalog, database, user identity, and socket intact.
+    pub fn reset_connection(&mut self) {
+        self.active_tx = None;
+        self.autocommit = true;
+        self.config.isolation_level = IsolationLevel::RepeatableRead;
+        self.config.no_backslash_escapes = false;
+        self.config.collation_connection = "utf8mb4_bin".to_owned();
+        self.config.lock_wait_timeout_ms = DEFAULT_LOCK_WAIT_TIMEOUT_MS;
+        self.last_warnings.clear();
+        self.last_info = None;
     }
 
     pub fn config(&self) -> &SessionConfig {
@@ -520,6 +599,430 @@ impl Session {
         self.execute_statement(&stmt, params)
     }
 
+    // Stage 7: prepares a SQL statement for `COM_STMT_PREPARE`, performing syntax parsing,
+    // privilege checks, and prepare-time table/column validation (returning `1054 / 42S22` on
+    // unknown columns), and returning `(num_params, result_columns)`.
+    pub fn prepare_statement(&mut self, sql: &str) -> Result<(usize, Vec<ColumnMeta>), SqlError> {
+        let (stmt, num_params) = match parse_statement_with_param_count(sql, &self.config) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.last_info = None;
+                self.record_error_warning(&err);
+                return Err(err);
+            }
+        };
+
+        let res = (|| -> Result<Vec<ColumnMeta>, SqlError> {
+            self.check_stmt_privileges(&stmt)?;
+            self.validate_prepared_stmt(&stmt, num_params)
+        })();
+
+        match res {
+            Ok(cols) => {
+                self.last_warnings.clear();
+                Ok((num_params, cols))
+            }
+            Err(err) => {
+                self.last_info = None;
+                self.record_error_warning(&err);
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_grant_scope<'a>(
+        target: &'a GrantTarget<'a>,
+        session_db: Option<&'a str>,
+    ) -> (Option<&'a str>, Option<&'a str>) {
+        match (target.database.as_deref(), target.table.as_deref()) {
+            (None, None) => (None, None),
+            (Some(db), None) => (Some(db), None),
+            (Some(db), Some(tbl)) => (Some(db), Some(tbl)),
+            (None, Some(tbl)) => (session_db, Some(tbl)),
+        }
+    }
+
+    fn check_stmt_privileges(&self, stmt: &Statement<'_>) -> Result<(), SqlError> {
+        let (Some(store), Some(user)) = (&self.account_store, self.config.current_user.as_deref())
+        else {
+            return Ok(());
+        };
+        let host = self.config.current_host.as_str();
+        let db = self.config.database.as_deref();
+
+        match stmt {
+            Statement::Select(s) | Statement::Explain(s) => {
+                if let Some(ref from) = s.from {
+                    store.check_privilege(
+                        user,
+                        host,
+                        db,
+                        Some(from.name.name.as_ref()),
+                        Privilege::SELECT,
+                        "SELECT",
+                    )?;
+                    for j in &s.joins {
+                        store.check_privilege(
+                            user,
+                            host,
+                            db,
+                            Some(j.table.name.name.as_ref()),
+                            Privilege::SELECT,
+                            "SELECT",
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Statement::Insert(i) => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(i.table.name.as_ref()),
+                Privilege::INSERT,
+                "INSERT",
+            ),
+            Statement::Update(u) => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(u.table.name.as_ref()),
+                Privilege::UPDATE,
+                "UPDATE",
+            ),
+            Statement::Delete(d) => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(d.table.name.as_ref()),
+                Privilege::DELETE,
+                "DELETE",
+            ),
+            Statement::CreateTable(c) => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(c.table.name.as_ref()),
+                Privilege::CREATE,
+                "CREATE",
+            ),
+            Statement::CreateIndex(ci) => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(ci.table.name.as_ref()),
+                Privilege::INDEX,
+                "INDEX",
+            ),
+            Statement::DropIndex(di) => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(di.table.name.as_ref()),
+                Privilege::INDEX,
+                "DROP",
+            ),
+            Statement::ShowCreateTable(t) => store.check_privilege(
+                user,
+                host,
+                db,
+                Some(t.name.as_ref()),
+                Privilege::SELECT,
+                "SHOW CREATE TABLE",
+            ),
+            Statement::CreateUser { .. } => store.check_privilege(
+                user,
+                host,
+                None,
+                None,
+                Privilege::GRANT_OPTION,
+                "CREATE USER",
+            ),
+            Statement::AlterUser { .. } => store.check_privilege(
+                user,
+                host,
+                None,
+                None,
+                Privilege::GRANT_OPTION,
+                "ALTER USER",
+            ),
+            Statement::DropUser { .. } => {
+                store.check_privilege(user, host, None, None, Privilege::GRANT_OPTION, "DROP USER")
+            }
+            Statement::Grant { target, .. } => {
+                let (tdb, ttbl) = Self::resolve_grant_scope(target, db);
+                store.check_privilege(user, host, tdb, ttbl, Privilege::GRANT_OPTION, "GRANT")
+            }
+            Statement::Revoke { target, .. } => {
+                let (tdb, ttbl) = Self::resolve_grant_scope(target, db);
+                store.check_privilege(user, host, tdb, ttbl, Privilege::GRANT_OPTION, "REVOKE")
+            }
+            Statement::ShowGrants { for_user } => {
+                if let Some(spec) = for_user
+                    && spec.username.as_ref() != user
+                {
+                    store.check_privilege(
+                        user,
+                        host,
+                        None,
+                        None,
+                        Privilege::GRANT_OPTION,
+                        "SHOW GRANTS",
+                    )?;
+                }
+                Ok(())
+            }
+            Statement::Set(_)
+            | Statement::ShowWarnings
+            | Statement::ShowTables
+            | Statement::Use(_)
+            | Statement::Begin
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::KillQuery { .. } => Ok(()),
+        }
+    }
+
+    fn lookup_table_schema(&self, name: &str, span: Option<Span>) -> Result<TableSchema, SqlError> {
+        let schema_opt: Option<TableSchema> = match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::InMemory { tables, .. }) => {
+                tables.get(name).map(|t| t.schema.clone())
+            }
+            Some(ActiveTxState::Persistent { overlay }) => {
+                overlay.staged_entries.get(name).map(|e| e.schema.clone())
+            }
+            _ => self.with_catalog(|cat| cat.get_schema(name).ok().cloned()),
+        };
+        schema_opt.ok_or_else(|| SqlError::unknown_table(name, span))
+    }
+
+    fn validate_prepared_stmt(
+        &mut self,
+        stmt: &Statement<'_>,
+        num_params: usize,
+    ) -> Result<Vec<ColumnMeta>, SqlError> {
+        let dummy_params = vec![Value::Null; num_params];
+        match stmt {
+            Statement::Select(s) => self.validate_select_stmt_prepare(s, num_params),
+            Statement::Explain(s) => {
+                let _ = self.validate_select_stmt_prepare(s, num_params)?;
+                Ok(vec![
+                    ColumnMeta::new("id", "", ColumnType::BigInt, true, false),
+                    ColumnMeta::new("select_type", "", ColumnType::Varchar(32), true, false),
+                    ColumnMeta::new("table", "", ColumnType::Varchar(64), false, false),
+                    ColumnMeta::new("type", "", ColumnType::Varchar(16), false, false),
+                    ColumnMeta::new("possible_keys", "", ColumnType::Varchar(256), false, false),
+                    ColumnMeta::new("key", "", ColumnType::Varchar(64), false, false),
+                    ColumnMeta::new("key_len", "", ColumnType::Varchar(32), false, false),
+                    ColumnMeta::new("ref", "", ColumnType::Varchar(128), false, false),
+                    ColumnMeta::new("rows", "", ColumnType::BigInt, false, false),
+                    ColumnMeta::new("Extra", "", ColumnType::Varchar(256), false, false),
+                ])
+            }
+            Statement::Insert(ins) => {
+                let schema =
+                    self.lookup_table_schema(ins.table.name.as_ref(), Some(ins.table.span))?;
+                let ctx = self.make_eval_ctx();
+                let expected_cols = if ins.columns.is_empty() {
+                    schema.columns.len()
+                } else {
+                    let mut seen: HashSet<usize> = HashSet::with_capacity(ins.columns.len());
+                    for col_ident in &ins.columns {
+                        let (idx, _) =
+                            schema.find_column(col_ident.name.as_ref()).ok_or_else(|| {
+                                SqlError::unknown_column(
+                                    col_ident.name.as_ref(),
+                                    "field list",
+                                    Some(col_ident.span),
+                                )
+                            })?;
+                        if !seen.insert(idx) {
+                            return Err(SqlError::duplicate_insert_column(
+                                col_ident.name.as_ref(),
+                                Some(col_ident.span),
+                            ));
+                        }
+                    }
+                    ins.columns.len()
+                };
+                for (r_idx, row_exprs) in ins.rows.iter().enumerate() {
+                    if row_exprs.len() != expected_cols {
+                        return Err(SqlError::column_count_mismatch(r_idx + 1));
+                    }
+                    for expr in row_exprs {
+                        validate_single_table_expr(expr, None, ctx, &dummy_params, "field list")?;
+                    }
+                }
+                Ok(Vec::new())
+            }
+            Statement::Update(upd) => {
+                let schema =
+                    self.lookup_table_schema(upd.table.name.as_ref(), Some(upd.table.span))?;
+                let ctx = self.make_eval_ctx();
+                for assign in &upd.assignments {
+                    if schema.find_column(assign.column.name.as_ref()).is_none() {
+                        return Err(SqlError::unknown_column(
+                            assign.column.name.as_ref(),
+                            "field list",
+                            Some(assign.column.span),
+                        ));
+                    }
+                    validate_single_table_expr(
+                        &assign.value,
+                        Some(&schema),
+                        ctx,
+                        &dummy_params,
+                        "field list",
+                    )?;
+                }
+                if let Some(ref w) = upd.where_clause {
+                    validate_single_table_expr(
+                        w,
+                        Some(&schema),
+                        ctx,
+                        &dummy_params,
+                        "where clause",
+                    )?;
+                }
+                Ok(Vec::new())
+            }
+            Statement::Delete(del) => {
+                let schema =
+                    self.lookup_table_schema(del.table.name.as_ref(), Some(del.table.span))?;
+                let ctx = self.make_eval_ctx();
+                if let Some(ref w) = del.where_clause {
+                    validate_single_table_expr(
+                        w,
+                        Some(&schema),
+                        ctx,
+                        &dummy_params,
+                        "where clause",
+                    )?;
+                }
+                Ok(Vec::new())
+            }
+            Statement::ShowWarnings => Ok(vec![
+                ColumnMeta::new("Level", "", ColumnType::Varchar(7), true, false),
+                ColumnMeta::new("Code", "", ColumnType::Int, true, false),
+                ColumnMeta::new("Message", "", ColumnType::Varchar(512), true, false),
+            ]),
+            Statement::ShowCreateTable(ident) => {
+                let _ = self.lookup_table_schema(ident.name.as_ref(), Some(ident.span))?;
+                Ok(vec![
+                    ColumnMeta::new("Table", "", ColumnType::Varchar(64), true, false),
+                    ColumnMeta::new("Create Table", "", ColumnType::Varchar(1024), true, false),
+                ])
+            }
+            Statement::ShowTables => {
+                let db = self.config.database.as_deref().unwrap_or("default");
+                Ok(vec![ColumnMeta::new(
+                    format!("Tables_in_{db}"),
+                    "",
+                    ColumnType::Varchar(64),
+                    true,
+                    false,
+                )])
+            }
+            Statement::ShowGrants { for_user } => {
+                let header = match for_user {
+                    Some(spec) => format!(
+                        "Grants for {}@{}",
+                        spec.username,
+                        spec.host.as_deref().unwrap_or(DEFAULT_ACCOUNT_HOST)
+                    ),
+                    None => format!("Grants for {}", self.config.current_user_display()),
+                };
+                Ok(vec![ColumnMeta::new(
+                    header,
+                    "",
+                    ColumnType::Varchar(512),
+                    true,
+                    false,
+                )])
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn validate_select_stmt_prepare(
+        &mut self,
+        stmt: &SelectStmt<'_>,
+        num_params: usize,
+    ) -> Result<Vec<ColumnMeta>, SqlError> {
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+        };
+        if stmt.from.is_none() {
+            let empty = BTreeMap::new();
+            let qs = QueryStore::InMemory {
+                tables: &empty,
+                snapshot: None,
+            };
+            return validate_select_and_columns(&qs, stmt, ctx, num_params);
+        }
+        match &mut self.catalog {
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let _schema_guard = sc.schema_lock().read();
+                let mut cat = sc.lock();
+                if let Some(store) = cat.persistent_store_mut() {
+                    let qs = QueryStore::Persistent {
+                        store,
+                        overlay: None,
+                        snapshot: None,
+                    };
+                    validate_select_and_columns(&qs, stmt, ctx, num_params)
+                } else {
+                    let tables = cat.in_memory_tables().expect("in-memory catalog");
+                    let qs = QueryStore::InMemory {
+                        tables,
+                        snapshot: None,
+                    };
+                    validate_select_and_columns(&qs, stmt, ctx, num_params)
+                }
+            }
+            CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
+                Some(ActiveTxState::InMemory { tables, .. }) => {
+                    let qs = QueryStore::InMemory {
+                        tables,
+                        snapshot: None,
+                    };
+                    validate_select_and_columns(&qs, stmt, ctx, num_params)
+                }
+                Some(ActiveTxState::Persistent { overlay }) => {
+                    let store = cat.persistent_store_mut().expect("persistent catalog");
+                    let qs = QueryStore::Persistent {
+                        store,
+                        overlay: Some(overlay),
+                        snapshot: None,
+                    };
+                    validate_select_and_columns(&qs, stmt, ctx, num_params)
+                }
+                _ => {
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let qs = QueryStore::Persistent {
+                            store,
+                            overlay: None,
+                            snapshot: None,
+                        };
+                        validate_select_and_columns(&qs, stmt, ctx, num_params)
+                    } else {
+                        let tables = cat.in_memory_tables().expect("in-memory catalog");
+                        let qs = QueryStore::InMemory {
+                            tables,
+                            snapshot: None,
+                        };
+                        validate_select_and_columns(&qs, stmt, ctx, num_params)
+                    }
+                }
+            },
+        }
+    }
+
     pub fn execute_statement(
         &mut self,
         stmt: &Statement<'_>,
@@ -528,6 +1031,16 @@ impl Session {
         self.last_info = None;
         if matches!(stmt, Statement::ShowWarnings) {
             return Ok(self.exec_show_warnings());
+        }
+
+        // Stage 7: check cancellation & privileges BEFORE executing DML/DDL/queries.
+        if let Err(err) = self
+            .make_eval_ctx()
+            .check_cancelled()
+            .and_then(|()| self.check_stmt_privileges(stmt))
+        {
+            self.record_error_warning(&err);
+            return Err(err);
         }
 
         let result = match stmt {
@@ -588,6 +1101,34 @@ impl Session {
                     affected_rows: 0,
                 })
             }
+            // Stage 7: accounts, grants, metadata, and query cancellation.
+            Statement::CreateUser {
+                if_not_exists,
+                user,
+                password,
+                password_span,
+            } => self.exec_create_user(*if_not_exists, user, password.as_ref(), *password_span),
+            Statement::AlterUser {
+                if_exists,
+                user,
+                password,
+                password_span,
+            } => self.exec_alter_user(*if_exists, user, password.as_ref(), *password_span),
+            Statement::DropUser { if_exists, user } => self.exec_drop_user(*if_exists, user),
+            Statement::Grant {
+                privileges,
+                target,
+                user,
+                with_grant_option,
+            } => self.exec_grant(privileges, target, user, *with_grant_option),
+            Statement::Revoke {
+                privileges,
+                target,
+                user,
+            } => self.exec_revoke(privileges, target, user),
+            Statement::ShowGrants { for_user } => self.exec_show_grants(for_user.as_ref()),
+            Statement::ShowTables => Ok(self.exec_show_tables()),
+            Statement::KillQuery { connection_id, .. } => self.exec_kill_query(*connection_id),
         };
 
         match &result {
@@ -776,7 +1317,264 @@ impl Session {
                 }
                 self.autocommit = new_ac;
             }
+            // Stage 7:
+            SetStmt::MaxExecutionTime { value, span } => match value {
+                AutocommitValue::Int(0) => {
+                    self.config.max_execution_time_ms = None;
+                }
+                AutocommitValue::Int(n) if *n > 0 && *n <= i128::from(u64::MAX) => {
+                    self.config.max_execution_time_ms = Some(*n as u64);
+                }
+                _ => {
+                    let display = match value {
+                        AutocommitValue::Int(n) => n.to_string(),
+                        AutocommitValue::Ident(w) => (*w).to_owned(),
+                        AutocommitValue::Str(s) => s.as_ref().to_owned(),
+                    };
+                    return Err(SqlError::invalid_setting(
+                        "max_execution_time",
+                        &display,
+                        "expected non-negative integer milliseconds",
+                        Some(*span),
+                    ));
+                }
+            },
         }
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    // Stage 7: account / grant / metadata / cancellation executors.
+    fn exec_create_user(
+        &self,
+        if_not_exists: bool,
+        user: &UserSpec<'_>,
+        password: &str,
+        password_span: Span,
+    ) -> Result<QueryOutput, SqlError> {
+        let Some(ref store) = self.account_store else {
+            return Err(SqlError::unsupported(
+                "User management requires server AccountStore",
+                Some(user.span),
+            ));
+        };
+        store.create_user(
+            user.username.as_ref(),
+            user.host.as_deref(),
+            password,
+            if_not_exists,
+            Some(user.span),
+            Some(password_span),
+        )?;
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_alter_user(
+        &self,
+        if_exists: bool,
+        user: &UserSpec<'_>,
+        password: &str,
+        password_span: Span,
+    ) -> Result<QueryOutput, SqlError> {
+        let Some(ref store) = self.account_store else {
+            return Err(SqlError::unsupported(
+                "User management requires server AccountStore",
+                Some(user.span),
+            ));
+        };
+        store.alter_user(
+            user.username.as_ref(),
+            user.host.as_deref(),
+            password,
+            if_exists,
+            Some(user.span),
+            Some(password_span),
+        )?;
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_drop_user(
+        &self,
+        if_exists: bool,
+        user: &UserSpec<'_>,
+    ) -> Result<QueryOutput, SqlError> {
+        let Some(ref store) = self.account_store else {
+            return Err(SqlError::unsupported(
+                "User management requires server AccountStore",
+                Some(user.span),
+            ));
+        };
+        store.drop_user(
+            user.username.as_ref(),
+            user.host.as_deref(),
+            if_exists,
+            Some(user.span),
+        )?;
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_grant(
+        &self,
+        privileges: &[PrivilegeKind],
+        target: &GrantTarget<'_>,
+        user: &UserSpec<'_>,
+        with_grant_option: bool,
+    ) -> Result<QueryOutput, SqlError> {
+        let Some(ref store) = self.account_store else {
+            return Err(SqlError::unsupported(
+                "GRANT requires server AccountStore",
+                Some(user.span),
+            ));
+        };
+        let mask = Privilege::from_kinds(privileges, with_grant_option);
+        let (db, tbl) = Self::resolve_grant_scope(target, self.config.database.as_deref());
+        store.grant(
+            user.username.as_ref(),
+            user.host.as_deref(),
+            db,
+            tbl,
+            mask,
+            Some(user.span),
+        )?;
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_revoke(
+        &self,
+        privileges: &[PrivilegeKind],
+        target: &GrantTarget<'_>,
+        user: &UserSpec<'_>,
+    ) -> Result<QueryOutput, SqlError> {
+        let Some(ref store) = self.account_store else {
+            return Err(SqlError::unsupported(
+                "REVOKE requires server AccountStore",
+                Some(user.span),
+            ));
+        };
+        let mask = Privilege::from_kinds(privileges, false);
+        let (db, tbl) = Self::resolve_grant_scope(target, self.config.database.as_deref());
+        store.revoke(
+            user.username.as_ref(),
+            user.host.as_deref(),
+            db,
+            tbl,
+            mask,
+            Some(user.span),
+        )?;
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_show_grants(&self, for_user: Option<&UserSpec<'_>>) -> Result<QueryOutput, SqlError> {
+        if let Some(ref store) = self.account_store {
+            let (uname, uhost, span) = match for_user {
+                Some(spec) => (
+                    spec.username.as_ref(),
+                    spec.host.as_deref(),
+                    Some(spec.span),
+                ),
+                None => (
+                    self.config.current_user.as_deref().unwrap_or("root"),
+                    Some(self.config.current_host.as_str()),
+                    None,
+                ),
+            };
+            let (header, lines) = store.show_grants(uname, uhost, span)?;
+            let rows = lines.into_iter().map(|s| vec![Value::Text(s)]).collect();
+            return Ok(QueryOutput::Rows {
+                columns: vec![ColumnMeta::new(
+                    header,
+                    "",
+                    ColumnType::Varchar(512),
+                    true,
+                    false,
+                )],
+                rows,
+            });
+        }
+        let user_display = self.config.current_user_display();
+        Ok(QueryOutput::Rows {
+            columns: vec![ColumnMeta::new(
+                format!("Grants for {user_display}"),
+                "",
+                ColumnType::Varchar(512),
+                true,
+                false,
+            )],
+            rows: vec![vec![Value::Text(format!(
+                "GRANT ALL PRIVILEGES ON *.* TO '{}'@'{}' WITH GRANT OPTION",
+                self.config.current_user.as_deref().unwrap_or("root"),
+                self.config.current_host
+            ))]],
+        })
+    }
+
+    fn exec_show_tables(&self) -> QueryOutput {
+        let db_name = self.config.database.as_deref().unwrap_or("default");
+        let mut names: Vec<String> = match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::InMemory { tables, .. }) => tables.keys().cloned().collect(),
+            Some(ActiveTxState::Persistent { overlay }) => {
+                overlay.staged_entries.keys().cloned().collect()
+            }
+            _ => self.with_catalog(|cat| cat.table_names().map(str::to_owned).collect()),
+        };
+        names.sort();
+        if let (Some(store), Some(user)) =
+            (&self.account_store, self.config.current_user.as_deref())
+        {
+            let host = self.config.current_host.as_str();
+            names.retain(|tbl| store.has_any_table_privilege(user, host, db_name, tbl));
+        }
+        let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
+        QueryOutput::Rows {
+            columns: vec![ColumnMeta::new(
+                format!("Tables_in_{db_name}"),
+                "",
+                ColumnType::Varchar(64),
+                true,
+                false,
+            )],
+            rows,
+        }
+    }
+
+    fn exec_kill_query(&self, connection_id: u32) -> Result<QueryOutput, SqlError> {
+        let Some(ref registry) = self.cancel_registry else {
+            return Err(SqlError::unknown_thread_id(connection_id));
+        };
+        let caller_is_admin = match (&self.account_store, self.config.current_user.as_deref()) {
+            (Some(store), Some(user)) => {
+                store.has_grant_option(user, &self.config.current_host, None, None)
+            }
+            _ => true,
+        };
+        registry.cancel_query(
+            connection_id,
+            self.config.current_user.as_deref(),
+            caller_is_admin,
+        )?;
         Ok(QueryOutput::Exec {
             matched_rows: 0,
             changed_rows: 0,
@@ -812,9 +1610,13 @@ impl Session {
         params: &[Value],
         is_explain: bool,
     ) -> Result<QueryOutput, SqlError> {
+        // Stage 7: carry cancel_flag & deadline into EvalCtx.
+        let deadline = self.compute_deadline();
         let ctx = EvalCtx {
             config: &self.config,
             autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
         };
         let run = |qs: &mut QueryStore<'_>| -> Result<QueryOutput, SqlError> {
             if is_explain {
@@ -1273,9 +2075,13 @@ impl Session {
             unreachable!("exec_shared_dml requires SharedCatalog");
         };
         let sc = sc_ref.clone();
+        // Stage 7:
+        let deadline = self.compute_deadline();
         let ctx = EvalCtx {
             config: &self.config,
             autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
         };
 
         // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
@@ -1349,9 +2155,13 @@ impl Session {
             EvalCtx<'_>,
         ) -> Result<QueryOutput, SqlError>,
     {
+        // Stage 7:
+        let deadline = self.compute_deadline();
         let ctx = EvalCtx {
             config: &self.config,
             autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
         };
         let CatalogBackend::Owned(cat) = &mut self.catalog else {
             unreachable!();
@@ -1387,9 +2197,13 @@ impl Session {
         }
         self.ensure_tx_overlay()?;
 
+        // Stage 7:
+        let deadline = self.compute_deadline();
         let ctx = EvalCtx {
             config: &self.config,
             autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
         };
         let res = match &mut self.active_tx.as_mut().expect("active tx").state {
             ActiveTxState::Persistent { overlay } => {

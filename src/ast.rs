@@ -29,6 +29,74 @@ pub enum Statement<'a> {
     Begin,
     Commit,
     Rollback,
+    // Stage 7: accounts, grants, metadata, and query cancellation.
+    CreateUser {
+        if_not_exists: bool,
+        user: UserSpec<'a>,
+        password: Cow<'a, str>,
+        password_span: Span,
+    },
+    AlterUser {
+        if_exists: bool,
+        user: UserSpec<'a>,
+        password: Cow<'a, str>,
+        password_span: Span,
+    },
+    DropUser {
+        if_exists: bool,
+        user: UserSpec<'a>,
+    },
+    Grant {
+        privileges: Vec<PrivilegeKind>,
+        target: GrantTarget<'a>,
+        user: UserSpec<'a>,
+        with_grant_option: bool,
+    },
+    Revoke {
+        privileges: Vec<PrivilegeKind>,
+        target: GrantTarget<'a>,
+        user: UserSpec<'a>,
+    },
+    ShowGrants {
+        for_user: Option<UserSpec<'a>>,
+    },
+    ShowTables,
+    KillQuery {
+        connection_id: u32,
+        span: Span,
+    },
+}
+
+// Stage 7: account specifier `'user'[@'host']`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSpec<'a> {
+    pub username: Cow<'a, str>,
+    pub host: Option<Cow<'a, str>>,
+    pub span: Span,
+}
+
+// Stage 7: privilege target (`*.*`, `db.*`, `db.table`, or `table`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantTarget<'a> {
+    pub database: Option<Cow<'a, str>>,
+    pub table: Option<Cow<'a, str>>,
+    pub span: Span,
+}
+
+// Stage 7: parsed privilege keyword in `GRANT` / `REVOKE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegeKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Create,
+    Alter,
+    Drop,
+    Index,
+    GrantOption,
+    Usage,
+    All,
 }
 
 /// Optional scope qualifier for a system variable reference (`@@SESSION.x` / `@@GLOBAL.x`).
@@ -63,6 +131,11 @@ pub enum SetStmt<'a> {
         span: Span,
     },
     LockWaitTimeout {
+        value: AutocommitValue<'a>,
+        span: Span,
+    },
+    // Stage 7:
+    MaxExecutionTime {
         value: AutocommitValue<'a>,
         span: Span,
     },
@@ -279,4 +352,7 @@ pub enum ExprKind<'a> {
         func: AggFunc,
         arg: Option<Box<Expr<'a>>>,
     },
+    // Stage 7:
+    CurrentUser,
+    ConnectionId,
 }

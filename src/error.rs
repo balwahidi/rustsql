@@ -40,6 +40,8 @@ pub enum ErrorCategory {
     Storage,
     Deadlock,
     LockTimeout,
+    // Stage 7:
+    QueryInterrupted,
 }
 
 /// Structured SQL error carrying MySQL-compatible `errno` and `SQLSTATE`.
@@ -366,6 +368,82 @@ impl SqlError {
                 "MVCC undo version store exceeded memory budget ({retained_bytes} bytes > {max_bytes} bytes); commit or roll back old transactions"
             ),
             None,
+        )
+    }
+
+    // Stage 7: privilege / prepared statement / cancellation / account errors.
+    pub fn command_denied(command: &str, user: &str, target: &str) -> Self {
+        let message = if target.is_empty() {
+            format!("{command} command denied to user '{user}'@'127.0.0.1'")
+        } else {
+            format!("{command} command denied to user '{user}'@'127.0.0.1' for table '{target}'")
+        };
+        Self::new(ErrorCategory::Auth, 1142, "42000", message, None)
+    }
+
+    pub fn unknown_stmt_handler(stmt_id: u32) -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1243,
+            "HY000",
+            format!("Unknown prepared statement handler ({stmt_id}) given to mysqld_stmt_execute"),
+            None,
+        )
+    }
+
+    pub fn max_prepared_stmts_exceeded(limit: usize) -> Self {
+        Self::new(
+            ErrorCategory::LimitExceeded,
+            1461,
+            "42000",
+            format!(
+                "Can't create more than max_prepared_stmt_count statements (current value: {limit})"
+            ),
+            None,
+        )
+    }
+
+    pub fn invalid_stmt_args(detail: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Protocol, 1210, "HY000", detail, None)
+    }
+
+    pub fn unknown_thread_id(conn_id: u32) -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            1094,
+            "HY000",
+            format!("Unknown thread id: {conn_id}"),
+            None,
+        )
+    }
+
+    pub fn query_interrupted() -> Self {
+        Self::new(
+            ErrorCategory::QueryInterrupted,
+            1317,
+            "70100",
+            "Query execution was interrupted",
+            None,
+        )
+    }
+
+    pub fn account_operation_failed(op: &str, user: &str, host: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1396,
+            "HY000",
+            format!("Operation {op} failed for '{user}'@'{host}'"),
+            span,
+        )
+    }
+
+    pub fn empty_password_rejected(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1819,
+            "HY000",
+            "Your password does not satisfy the current policy requirements: password must not be empty",
+            span,
         )
     }
 }

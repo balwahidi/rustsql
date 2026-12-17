@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+// Stage 7:
+pub mod auth;
+pub mod binary_proto;
 pub mod catalog;
 pub mod error;
 pub mod exec;
@@ -12,6 +15,14 @@ pub mod session;
 pub mod storage;
 pub mod types;
 
+pub use auth::{
+    Account, AccountStore, AuthenticatedUser, CancelGuard, CancelRegistry, DEFAULT_ACCOUNT_HOST,
+    Privilege, compute_password_stage2, verify_stage2_scramble,
+};
+pub use binary_proto::{
+    COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
+    DEFAULT_MAX_PREPARED_STMTS, PreparedStatement, PreparedStmtStore, TlsServerConfig,
+};
 pub use catalog::{
     Catalog, ColumnDef, ConcurrencyMetrics, IndexDef, SharedCatalog, Table, TableSchema,
 };

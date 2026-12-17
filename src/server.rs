@@ -7,11 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rustls::ServerConfig as RustlsServerConfig;
+
+use crate::auth::{AccountStore, CancelRegistry};
+use crate::binary_proto::TlsServerConfig;
 use crate::catalog::SharedCatalog;
 use crate::error::SqlError;
 use crate::protocol::{
-    AuthCredentials, ConnectionContext, DEFAULT_MAX_PACKET_BYTES, ServerTelemetry,
-    encode_err_packet, serve_connection, write_packet,
+    ConnectionContext, DEFAULT_MAX_PACKET_BYTES, ServerTelemetry, encode_err_packet,
+    serve_connection, write_packet,
 };
 
 /// Default hard cap on concurrent authenticated/handshaking connections.
@@ -36,6 +40,11 @@ pub struct ServerConfig {
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
     pub data_dir: Option<PathBuf>,
+    // Stage 7: TLS configuration and query execution timeout budget.
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub tls_config: Option<Arc<RustlsServerConfig>>,
+    pub max_execution_time_ms: Option<u64>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -51,6 +60,10 @@ impl fmt::Debug for ServerConfig {
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("data_dir", &self.data_dir)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("tls_config_loaded", &self.tls_config.is_some())
+            .field("max_execution_time_ms", &self.max_execution_time_ms)
             .finish()
     }
 }
@@ -72,6 +85,10 @@ impl ServerConfig {
             read_timeout: None,
             write_timeout: Some(Duration::from_secs(30)),
             data_dir: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_config: None,
+            max_execution_time_ms: None,
         }
     }
 
@@ -92,6 +109,23 @@ impl ServerConfig {
 
     pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(data_dir.into());
+        self
+    }
+
+    // Stage 7:
+    pub fn with_tls_files(mut self, cert: impl Into<PathBuf>, key: impl Into<PathBuf>) -> Self {
+        self.tls_cert = Some(cert.into());
+        self.tls_key = Some(key.into());
+        self
+    }
+
+    pub fn with_tls_config(mut self, tls_config: Arc<RustlsServerConfig>) -> Self {
+        self.tls_config = Some(tls_config);
+        self
+    }
+
+    pub fn with_max_execution_time_ms(mut self, ms: Option<u64>) -> Self {
+        self.max_execution_time_ms = ms;
         self
     }
 }
@@ -120,6 +154,9 @@ pub struct LoopbackServer {
     database: String,
     catalog: SharedCatalog,
     telemetry: ServerTelemetry,
+    accounts: AccountStore,
+    cancel_registry: CancelRegistry,
+    tls_enabled: bool,
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
@@ -159,10 +196,31 @@ impl LoopbackServer {
             ));
         }
 
-        let credentials = Arc::new(
-            AuthCredentials::new(&config.user, &config.password)
+        let accounts = match &config.data_dir {
+            Some(dir) => AccountStore::open_or_init(
+                dir.join("rustsql.auth"),
+                &config.user,
+                &config.password,
+            )?,
+            None => AccountStore::new_in_memory(&config.user, &config.password)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
-        );
+        };
+
+        let tls_config: Option<Arc<RustlsServerConfig>> = if let Some(cfg) = config.tls_config {
+            Some(cfg)
+        } else {
+            match (&config.tls_cert, &config.tls_key) {
+                (Some(cert), Some(key)) => Some(TlsServerConfig::from_pem_files(cert, key)?),
+                (None, None) => None,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Both --tls-cert and --tls-key must be specified together",
+                    ));
+                }
+            }
+        };
+        let tls_enabled = tls_config.is_some();
 
         let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
         let listener = TcpListener::bind(bind_addr)?;
@@ -170,12 +228,16 @@ impl LoopbackServer {
         let bound_port = local_addr.port();
 
         let telemetry = ServerTelemetry::new();
+        let cancel_registry = CancelRegistry::new();
         let active_connections = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let next_conn_id = Arc::new(AtomicU32::new(1));
 
         let accept_catalog = catalog.clone();
         let accept_telemetry = telemetry.clone();
+        let accept_accounts = accounts.clone();
+        let accept_cancel = cancel_registry.clone();
+        let accept_tls = tls_config;
         let accept_active = Arc::clone(&active_connections);
         let accept_shutdown = Arc::clone(&shutdown);
         let database_for_loop = config.database.clone();
@@ -183,6 +245,7 @@ impl LoopbackServer {
         let max_packet_bytes = config.max_packet_bytes;
         let read_timeout = config.read_timeout;
         let write_timeout = config.write_timeout;
+        let max_execution_time_ms = config.max_execution_time_ms;
 
         let accept_thread = thread::Builder::new()
             .name("rustsql-accept".to_owned())
@@ -229,9 +292,12 @@ impl LoopbackServer {
                         server_port: bound_port,
                         database: database_for_loop.clone(),
                         max_packet_bytes,
-                        credentials: Arc::clone(&credentials),
+                        accounts: accept_accounts.clone(),
                         catalog: accept_catalog.clone(),
                         telemetry: accept_telemetry.clone(),
+                        tls_config: accept_tls.clone(),
+                        cancel_registry: accept_cancel.clone(),
+                        max_execution_time_ms,
                     };
 
                     let spawn_res = thread::Builder::new()
@@ -254,6 +320,9 @@ impl LoopbackServer {
             database: config.database,
             catalog,
             telemetry,
+            accounts,
+            cancel_registry,
+            tls_enabled,
             active_connections,
             shutdown,
             accept_thread: Some(accept_thread),
@@ -278,6 +347,19 @@ impl LoopbackServer {
 
     pub fn telemetry(&self) -> ServerTelemetry {
         self.telemetry.clone()
+    }
+
+    // Stage 7:
+    pub fn accounts(&self) -> &AccountStore {
+        &self.accounts
+    }
+
+    pub fn cancel_registry(&self) -> &CancelRegistry {
+        &self.cancel_registry
+    }
+
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_enabled
     }
 
     pub fn active_connections(&self) -> usize {

@@ -848,14 +848,14 @@ fn wire_rejects_unsupported_capabilities_and_commands_cleanly() {
         } if sqlstate == "42000"
     ));
 
-    // Unsupported command 0x16 (COM_STMT_PREPARE) -> 1235/42000, connection stays alive!
+    // Stage 7: 0x16 (COM_STMT_PREPARE) is now supported; test genuinely unsupported 0x04 (COM_FIELD_LIST) -> 1235/42000, connection stays alive!
     assert!(matches!(
-        client.send_command(0x16, b"SELECT 1"),
+        client.send_command(0x04, b"stock\0"),
         WireResponse::Err {
             errno: 1235,
             ref sqlstate,
             ref message,
-        } if sqlstate == "42000" && message.contains("0x16")
+        } if sqlstate == "42000" && message.contains("0x04")
     ));
     assert!(matches!(
         client.query("SELECT 1"),

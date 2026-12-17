@@ -24,6 +24,8 @@ pub enum TokenKind<'a> {
     Star,
     Question,
     AtAt,
+    // Stage 7:
+    At,
     Dot,
     Eof,
 }
@@ -429,6 +431,11 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 self.bump();
                 TokenKind::AtAt
+            }
+            // Stage 7: single '@' for `'user'@'host'` account specifiers.
+            b'@' => {
+                self.bump();
+                TokenKind::At
             }
             b'\'' => self.lex_string(start, line, col)?,
             b'`' => self.lex_quoted_ident(start, line, col)?,

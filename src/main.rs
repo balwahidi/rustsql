@@ -25,7 +25,7 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--max-connections <N>]\n\n\
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>]\n\n\
          Script Options:\n  \
            --data-dir <PATH>        Persist tables and catalog in <PATH> across runs\n  \
            --continue-on-error      Continue executing statements after errors\n  \
@@ -36,8 +36,11 @@ fn print_root_help() {
            --port <PORT>            Loopback TCP port on 127.0.0.1 (0 for ephemeral)\n  \
            --user <USER>            Authenticated username\n  \
            --database <DB>          Database name\n  \
-           --data-dir <PATH>        Persist tables and catalog in <PATH> across restarts\n  \
-           --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})"
+           --data-dir <PATH>        Persist tables, catalog, and accounts in <PATH> across restarts\n  \
+           --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})\n  \
+           --tls-cert <PATH>        PEM certificate chain file to enable TLS (requires --tls-key)\n  \
+           --tls-key <PATH>         PEM private key file to enable TLS (requires --tls-cert)\n  \
+           --max-execution-time-ms <MS>  Default per-query execution timeout in milliseconds"
     );
 }
 
@@ -48,6 +51,10 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
+    // Stage 7:
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut max_execution_time_ms: Option<u64> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -130,6 +137,58 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                 }
                 max_packet_bytes = Some(parsed);
             }
+            // Stage 7: TLS and max_execution_time_ms flags.
+            "--tls-cert" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --tls-cert".to_owned())?;
+                if raw.is_empty() {
+                    return Err("--tls-cert must not be empty".to_owned());
+                }
+                tls_cert = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with("--tls-cert=") => {
+                let raw = &other["--tls-cert=".len()..];
+                if raw.is_empty() {
+                    return Err("--tls-cert must not be empty".to_owned());
+                }
+                tls_cert = Some(PathBuf::from(raw));
+            }
+            "--tls-key" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --tls-key".to_owned())?;
+                if raw.is_empty() {
+                    return Err("--tls-key must not be empty".to_owned());
+                }
+                tls_key = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with("--tls-key=") => {
+                let raw = &other["--tls-key=".len()..];
+                if raw.is_empty() {
+                    return Err("--tls-key must not be empty".to_owned());
+                }
+                tls_key = Some(PathBuf::from(raw));
+            }
+            "--max-execution-time-ms" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --max-execution-time-ms".to_owned())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --max-execution-time-ms value: '{raw}'"))?;
+                max_execution_time_ms = (parsed > 0).then_some(parsed);
+            }
+            other if other.starts_with("--max-execution-time-ms=") => {
+                let raw = &other["--max-execution-time-ms=".len()..];
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --max-execution-time-ms value: '{raw}'"))?;
+                max_execution_time_ms = (parsed > 0).then_some(parsed);
+            }
             other if other.starts_with("--password=") || other.starts_with("-p=") => {
                 return Err(
                     "Password must be supplied via the RUSTSQL_PASSWORD environment variable, not command-line arguments"
@@ -163,6 +222,19 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     }
     if let Some(dir) = data_dir {
         config = config.with_data_dir(dir);
+    }
+    // Stage 7:
+    match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => {
+            config = config.with_tls_files(cert, key);
+        }
+        (None, None) => {}
+        _ => {
+            return Err("Both --tls-cert and --tls-key must be supplied together".to_owned());
+        }
+    }
+    if max_execution_time_ms.is_some() {
+        config = config.with_max_execution_time_ms(max_execution_time_ms);
     }
     Ok(CliCommand::Serve(config))
 }
@@ -281,9 +353,10 @@ fn run_serve(config: ServerConfig) -> ExitCode {
     };
 
     let ready_line = format!(
-        "{{\"ready\":true,\"host\":\"127.0.0.1\",\"port\":{},\"database\":\"{}\"}}",
+        "{{\"ready\":true,\"host\":\"127.0.0.1\",\"port\":{},\"database\":\"{}\",\"tls\":{}}}",
         server.port(),
-        json_escape(server.database())
+        json_escape(server.database()),
+        server.tls_enabled()
     );
     let stdout = io::stdout();
     let mut handle = stdout.lock();

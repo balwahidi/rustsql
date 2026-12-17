@@ -2,9 +2,9 @@ use std::borrow::Cow;
 
 use crate::ast::{
     AggFunc, Assignment, AutocommitValue, BinaryOp, ColumnDefAst, CreateIndexStmt, CreateTableStmt,
-    DeleteStmt, DropIndexStmt, Expr, ExprKind, Ident, InsertStmt, JoinClause, JoinType,
-    LimitClause, OrderByItem, SelectProjectionItem, SelectStmt, SetStmt, SortDirection, Statement,
-    SysVarScope, TableIndexAst, TableRef, UpdateStmt,
+    DeleteStmt, DropIndexStmt, Expr, ExprKind, GrantTarget, Ident, InsertStmt, JoinClause,
+    JoinType, LimitClause, OrderByItem, PrivilegeKind, SelectProjectionItem, SelectStmt, SetStmt,
+    SortDirection, Statement, SysVarScope, TableIndexAst, TableRef, UpdateStmt, UserSpec,
 };
 use crate::error::{Span, SqlError};
 use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
@@ -19,6 +19,14 @@ pub fn parse_statement<'a>(
     sql: &'a str,
     config: &SessionConfig,
 ) -> Result<Statement<'a>, SqlError> {
+    parse_statement_with_param_count(sql, config).map(|(stmt, _)| stmt)
+}
+
+// Stage 7: parses a statement and returns the count of `?` parameter placeholders.
+pub fn parse_statement_with_param_count<'a>(
+    sql: &'a str,
+    config: &SessionConfig,
+) -> Result<(Statement<'a>, usize), SqlError> {
     if sql.len() > config.max_sql_bytes {
         return Err(SqlError::limit_exceeded(
             format!(
@@ -42,7 +50,7 @@ pub fn parse_statement<'a>(
         return Err(parser.unexpected_token("end of statement"));
     }
 
-    Ok(stmt)
+    Ok((stmt, parser.next_placeholder))
 }
 
 struct Parser<'a> {
@@ -139,6 +147,8 @@ impl<'a> Parser<'a> {
             TokenKind::Star => "'*'".to_string(),
             TokenKind::Question => "'?'".to_string(),
             TokenKind::AtAt => "'@@'".to_string(),
+            // Stage 7:
+            TokenKind::At => "'@'".to_string(),
             TokenKind::Dot => "'.'".to_string(),
         };
         SqlError::syntax(
@@ -227,8 +237,13 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("START") => self.parse_start_transaction(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("COMMIT") => self.parse_commit(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("ROLLBACK") => self.parse_rollback(),
+            // Stage 7: account management, grants, and query cancellation.
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("ALTER") => self.parse_alter_user(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("GRANT") => self.parse_grant(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("REVOKE") => self.parse_revoke(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("KILL") => self.parse_kill(),
             _ => Err(self.unexpected_token(
-                "SQL statement (SELECT, EXPLAIN, CREATE, DROP, INSERT, UPDATE, DELETE, SET, SHOW, USE, BEGIN, START TRANSACTION, COMMIT, ROLLBACK)",
+                "SQL statement (SELECT, EXPLAIN, CREATE, ALTER, DROP, GRANT, REVOKE, INSERT, UPDATE, DELETE, SET, SHOW, USE, KILL, BEGIN, START TRANSACTION, COMMIT, ROLLBACK)",
             )),
         }
     }
@@ -239,13 +254,20 @@ impl<'a> Parser<'a> {
             self.parse_create_table_body().map(Statement::CreateTable)
         } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") {
             self.parse_create_index_body().map(Statement::CreateIndex)
+        } else if self.is_kw("USER") {
+            // Stage 7:
+            self.parse_create_user_body()
         } else {
-            Err(self.unexpected_token("TABLE, UNIQUE, or INDEX"))
+            Err(self.unexpected_token("TABLE, UNIQUE, INDEX, or USER"))
         }
     }
 
     fn parse_drop(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("DROP")?;
+        // Stage 7:
+        if self.is_kw("USER") {
+            return self.parse_drop_user_body();
+        }
         self.expect_kw("INDEX")?;
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
@@ -643,6 +665,9 @@ impl<'a> Parser<'a> {
             Ok(ColumnType::Int)
         } else if self.consume_kw("BIGINT")? {
             Ok(ColumnType::BigInt)
+        } else if self.consume_kw("DOUBLE")? {
+            // Stage 7:
+            Ok(ColumnType::Double)
         } else if self.consume_kw("VARCHAR")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -954,6 +979,47 @@ impl<'a> Parser<'a> {
                 value,
                 span: val_span,
             })
+        } else if var_name.eq_ignore_ascii_case("max_execution_time") {
+            // Stage 7:
+            let val_span = self.current.span;
+            let value = match &self.current.kind {
+                TokenKind::IntLit(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::IntLit(n) = tok.kind else {
+                        unreachable!();
+                    };
+                    let n = i128::try_from(n).unwrap_or(i128::MAX);
+                    AutocommitValue::Int(n)
+                }
+                TokenKind::Minus => {
+                    self.advance()?;
+                    let tok = self.expect_kind("integer", |k| matches!(k, TokenKind::IntLit(_)))?;
+                    let TokenKind::IntLit(n) = tok.kind else {
+                        unreachable!();
+                    };
+                    let n = i128::try_from(n).unwrap_or(i128::MAX).saturating_neg();
+                    AutocommitValue::Int(n)
+                }
+                TokenKind::Word(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::Word(w) = tok.kind else {
+                        unreachable!();
+                    };
+                    AutocommitValue::Ident(w)
+                }
+                TokenKind::StrLit(_) => {
+                    let tok = self.advance()?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    AutocommitValue::Str(s)
+                }
+                _ => return Err(self.unexpected_token("non-negative integer milliseconds")),
+            };
+            Ok(SetStmt::MaxExecutionTime {
+                value,
+                span: val_span,
+            })
         } else {
             let _ = set_span;
             Err(SqlError::unsupported(
@@ -971,12 +1037,296 @@ impl<'a> Parser<'a> {
             self.expect_kw("TABLE")?;
             let table = self.parse_ident()?;
             Ok(Statement::ShowCreateTable(table))
+        } else if self.consume_kw("TABLES")? {
+            // Stage 7:
+            Ok(Statement::ShowTables)
+        } else if self.consume_kw("GRANTS")? {
+            // Stage 7:
+            let for_user = if self.consume_kw("FOR")? {
+                Some(self.parse_user_spec()?)
+            } else {
+                None
+            };
+            Ok(Statement::ShowGrants { for_user })
         } else {
             Err(SqlError::unsupported(
-                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE",
+                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW TABLES, SHOW GRANTS",
                 Some(self.current.span),
             ))
         }
+    }
+
+    // Stage 7: account / grant / cancellation parsers.
+    fn parse_user_part(&mut self, expected: &str) -> Result<(Cow<'a, str>, Span), SqlError> {
+        match &self.current.kind {
+            TokenKind::StrLit(_) => {
+                let tok = self.advance()?;
+                let TokenKind::StrLit(s) = tok.kind else {
+                    unreachable!();
+                };
+                Ok((s, tok.span))
+            }
+            TokenKind::QuotedIdent(_) => {
+                let tok = self.advance()?;
+                let TokenKind::QuotedIdent(s) = tok.kind else {
+                    unreachable!();
+                };
+                Ok((s, tok.span))
+            }
+            TokenKind::Word(_) => {
+                let tok = self.advance()?;
+                let TokenKind::Word(w) = tok.kind else {
+                    unreachable!();
+                };
+                Ok((Cow::Borrowed(w), tok.span))
+            }
+            _ => Err(self.unexpected_token(expected)),
+        }
+    }
+
+    fn parse_user_spec(&mut self) -> Result<UserSpec<'a>, SqlError> {
+        let (username, start_span) = self.parse_user_part("username")?;
+        if username.is_empty() {
+            return Err(SqlError::syntax(
+                "Username must not be empty",
+                Some(start_span),
+            ));
+        }
+        let mut end = start_span.end;
+        let host = if matches!(self.current.kind, TokenKind::At) {
+            self.advance()?;
+            let (h, h_span) = self.parse_user_part("host")?;
+            if h.is_empty() {
+                return Err(SqlError::syntax("Host must not be empty", Some(h_span)));
+            }
+            end = h_span.end;
+            Some(h)
+        } else {
+            None
+        };
+        Ok(UserSpec {
+            username,
+            host,
+            span: Span::new(start_span.start, end, start_span.line, start_span.column),
+        })
+    }
+
+    fn parse_identified_by_password(&mut self) -> Result<(Cow<'a, str>, Span), SqlError> {
+        self.expect_kw("IDENTIFIED")?;
+        if self.consume_kw("WITH")? {
+            let _ = self.parse_word_or_str("authentication plugin name")?;
+        }
+        self.expect_kw("BY")?;
+        let tok = self.expect_kind("password string literal", |k| {
+            matches!(k, TokenKind::StrLit(_))
+        })?;
+        let TokenKind::StrLit(pw) = tok.kind else {
+            unreachable!();
+        };
+        Ok((pw, tok.span))
+    }
+
+    fn parse_create_user_body(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("USER")?;
+        let if_not_exists = if self.consume_kw("IF")? {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let user = self.parse_user_spec()?;
+        let (password, password_span) = self.parse_identified_by_password()?;
+        Ok(Statement::CreateUser {
+            if_not_exists,
+            user,
+            password,
+            password_span,
+        })
+    }
+
+    fn parse_alter_user(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("ALTER")?;
+        self.expect_kw("USER")?;
+        let if_exists = if self.consume_kw("IF")? {
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let user = self.parse_user_spec()?;
+        let (password, password_span) = self.parse_identified_by_password()?;
+        Ok(Statement::AlterUser {
+            if_exists,
+            user,
+            password,
+            password_span,
+        })
+    }
+
+    fn parse_drop_user_body(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("USER")?;
+        let if_exists = if self.consume_kw("IF")? {
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let user = self.parse_user_spec()?;
+        Ok(Statement::DropUser { if_exists, user })
+    }
+
+    fn parse_privilege_list(&mut self) -> Result<Vec<PrivilegeKind>, SqlError> {
+        let mut privs = Vec::new();
+        loop {
+            let p = if self.consume_kw("ALL")? {
+                let _ = self.consume_kw("PRIVILEGES")?;
+                PrivilegeKind::All
+            } else if self.consume_kw("SELECT")? {
+                PrivilegeKind::Select
+            } else if self.consume_kw("INSERT")? {
+                PrivilegeKind::Insert
+            } else if self.consume_kw("UPDATE")? {
+                PrivilegeKind::Update
+            } else if self.consume_kw("DELETE")? {
+                PrivilegeKind::Delete
+            } else if self.consume_kw("CREATE")? {
+                PrivilegeKind::Create
+            } else if self.consume_kw("ALTER")? {
+                PrivilegeKind::Alter
+            } else if self.consume_kw("DROP")? {
+                PrivilegeKind::Drop
+            } else if self.consume_kw("INDEX")? {
+                PrivilegeKind::Index
+            } else if self.consume_kw("USAGE")? {
+                PrivilegeKind::Usage
+            } else if self.consume_kw("GRANT")? {
+                self.expect_kw("OPTION")?;
+                PrivilegeKind::GrantOption
+            } else {
+                return Err(self.unexpected_token(
+                    "privilege name (ALL, SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, USAGE)",
+                ));
+            };
+            privs.push(p);
+            if matches!(self.current.kind, TokenKind::Comma) {
+                self.advance()?;
+            } else {
+                break;
+            }
+        }
+        Ok(privs)
+    }
+
+    fn parse_grant_target(&mut self) -> Result<GrantTarget<'a>, SqlError> {
+        if matches!(self.current.kind, TokenKind::Star) {
+            let start = self.advance()?.span;
+            self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
+            let star2 = self.expect_kind("'*'", |k| matches!(k, TokenKind::Star))?;
+            return Ok(GrantTarget {
+                database: None,
+                table: None,
+                span: Span::new(start.start, star2.span.end, start.line, start.column),
+            });
+        }
+        let first = self.parse_ident()?;
+        if matches!(self.current.kind, TokenKind::Dot) {
+            self.advance()?;
+            if matches!(self.current.kind, TokenKind::Star) {
+                let star = self.advance()?;
+                Ok(GrantTarget {
+                    database: Some(first.name),
+                    table: None,
+                    span: Span::new(
+                        first.span.start,
+                        star.span.end,
+                        first.span.line,
+                        first.span.column,
+                    ),
+                })
+            } else {
+                let tbl = self.parse_ident()?;
+                Ok(GrantTarget {
+                    database: Some(first.name),
+                    table: Some(tbl.name),
+                    span: Span::new(
+                        first.span.start,
+                        tbl.span.end,
+                        first.span.line,
+                        first.span.column,
+                    ),
+                })
+            }
+        } else {
+            Ok(GrantTarget {
+                database: None,
+                table: Some(first.name),
+                span: first.span,
+            })
+        }
+    }
+
+    fn parse_grant(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("GRANT")?;
+        let privileges = self.parse_privilege_list()?;
+        self.expect_kw("ON")?;
+        let target = self.parse_grant_target()?;
+        self.expect_kw("TO")?;
+        let user = self.parse_user_spec()?;
+        let with_grant_option = if self.consume_kw("WITH")? {
+            self.expect_kw("GRANT")?;
+            self.expect_kw("OPTION")?;
+            true
+        } else {
+            false
+        };
+        Ok(Statement::Grant {
+            privileges,
+            target,
+            user,
+            with_grant_option,
+        })
+    }
+
+    fn parse_revoke(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("REVOKE")?;
+        let privileges = self.parse_privilege_list()?;
+        self.expect_kw("ON")?;
+        let target = self.parse_grant_target()?;
+        self.expect_kw("FROM")?;
+        let user = self.parse_user_spec()?;
+        Ok(Statement::Revoke {
+            privileges,
+            target,
+            user,
+        })
+    }
+
+    fn parse_kill(&mut self) -> Result<Statement<'a>, SqlError> {
+        let start = self.expect_kw("KILL")?;
+        if self.consume_kw("CONNECTION")? {
+            return Err(SqlError::unsupported(
+                "KILL CONNECTION is not supported; use KILL QUERY <connection_id>",
+                Some(start),
+            ));
+        }
+        self.expect_kw("QUERY")?;
+        let tok = self.expect_kind("connection id integer", |k| {
+            matches!(k, TokenKind::IntLit(_))
+        })?;
+        let TokenKind::IntLit(raw) = tok.kind else {
+            unreachable!();
+        };
+        let connection_id = u32::try_from(raw).map_err(|_| {
+            SqlError::scalar_out_of_range(
+                format!("Connection ID out of range: {raw}"),
+                Some(tok.span),
+            )
+        })?;
+        Ok(Statement::KillQuery {
+            connection_id,
+            span: Span::new(start.start, tok.span.end, start.line, start.column),
+        })
     }
 
     fn parse_use(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -1325,6 +1675,37 @@ impl<'a> Parser<'a> {
             return Ok(Expr {
                 kind: ExprKind::BoolLit(false),
                 span: tok.span,
+            });
+        }
+        // Stage 7: CURRENT_USER() / CURRENT_USER and CONNECTION_ID().
+        if self.is_kw("CURRENT_USER") {
+            let tok = self.advance()?;
+            let mut end = tok.span.end;
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                end = close.span.end;
+            }
+            return Ok(Expr {
+                kind: ExprKind::CurrentUser,
+                span: Span::new(tok.span.start, end, tok.span.line, tok.span.column),
+            });
+        }
+        if let TokenKind::Word(w) = self.current.kind
+            && w.eq_ignore_ascii_case("CONNECTION_ID")
+            && matches!(self.peek()?.kind, TokenKind::LParen)
+        {
+            let tok = self.advance()?;
+            self.advance()?; // '('
+            let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            return Ok(Expr {
+                kind: ExprKind::ConnectionId,
+                span: Span::new(
+                    tok.span.start,
+                    close.span.end,
+                    tok.span.line,
+                    tok.span.column,
+                ),
             });
         }
 

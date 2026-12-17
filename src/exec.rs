@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
+// Stage 7:
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::Instant;
 
 use crate::ast::{
     AggFunc, BinaryOp, Expr, ExprKind, Ident, JoinType, SelectProjectionItem, SelectStmt,
@@ -27,6 +30,27 @@ use crate::types::{
 pub struct EvalCtx<'a> {
     pub config: &'a SessionConfig,
     pub autocommit: bool,
+    // Stage 7: cooperative query cancellation and execution deadline.
+    pub cancel_flag: Option<&'a AtomicBool>,
+    pub deadline: Option<Instant>,
+}
+
+impl EvalCtx<'_> {
+    // Stage 7:
+    #[inline]
+    pub fn check_cancelled(&self) -> Result<(), SqlError> {
+        if let Some(flag) = self.cancel_flag
+            && flag.load(AtomicOrdering::Relaxed)
+        {
+            return Err(SqlError::query_interrupted());
+        }
+        if let Some(deadline) = self.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(SqlError::query_interrupted());
+        }
+        Ok(())
+    }
 }
 
 /// Optional Stage 6 MVCC snapshot & transaction write-buffer overlay for `QueryStore` reads.
@@ -921,6 +945,10 @@ pub fn resolve_sysvar(
             ColumnType::Varchar(32),
             EvalValue::Text(Cow::Borrowed("RustSQL")),
         ))
+    } else if name.eq_ignore_ascii_case("max_execution_time") {
+        // Stage 7:
+        let ms = ctx.config.max_execution_time_ms.unwrap_or(0);
+        Ok((ColumnType::BigInt, EvalValue::Int(i128::from(ms))))
     } else {
         Err(SqlError::unknown_system_variable(name, Some(span)))
     }
@@ -954,7 +982,41 @@ pub fn coerce_for_column(
                     Ok(Value::Null)
                 }
             }
-            EvalValue::Text(_) | EvalValue::Float(_) => Err(SqlError::type_error(
+            EvalValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+                // Stage 7: Node `mysql2` encodes JS numbers as MYSQL_TYPE_DOUBLE.
+                if f >= f64::from(i32::MIN) && f <= f64::from(i32::MAX) {
+                    Ok(Value::Int(f as i32))
+                } else if strict_mode {
+                    Err(SqlError::out_of_range(&col.name, row_num))
+                } else if f < f64::from(i32::MIN) {
+                    Ok(Value::Int(i32::MIN))
+                } else {
+                    Ok(Value::Int(i32::MAX))
+                }
+            }
+            EvalValue::Text(ref s) => {
+                // Stage 7: PHP PDO default `PARAM_STR` sends integer strings via binary protocol.
+                if let Ok(n) = s.trim().parse::<i128>() {
+                    match i32::try_from(n) {
+                        Ok(v) => Ok(Value::Int(v)),
+                        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+                        Err(_) => Ok(Value::Int(if n < i128::from(i32::MIN) {
+                            i32::MIN
+                        } else {
+                            i32::MAX
+                        })),
+                    }
+                } else {
+                    Err(SqlError::type_error(
+                        format!(
+                            "Incorrect integer value for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    ))
+                }
+            }
+            EvalValue::Float(_) => Err(SqlError::type_error(
                 format!(
                     "Incorrect integer value for column '{}' at row {row_num}",
                     col.name
@@ -983,7 +1045,42 @@ pub fn coerce_for_column(
                     Ok(Value::Null)
                 }
             }
-            EvalValue::Text(_) | EvalValue::Float(_) => Err(SqlError::type_error(
+            EvalValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+                // Stage 7: Node `mysql2` encodes JS numbers as MYSQL_TYPE_DOUBLE.
+                const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+                if (-TWO_POW_63..TWO_POW_63).contains(&f) {
+                    Ok(Value::BigInt(f as i64))
+                } else if strict_mode {
+                    Err(SqlError::out_of_range(&col.name, row_num))
+                } else if f < -TWO_POW_63 {
+                    Ok(Value::BigInt(i64::MIN))
+                } else {
+                    Ok(Value::BigInt(i64::MAX))
+                }
+            }
+            EvalValue::Text(ref s) => {
+                // Stage 7: PHP PDO default `PARAM_STR` sends integer strings via binary protocol.
+                if let Ok(n) = s.trim().parse::<i128>() {
+                    match i64::try_from(n) {
+                        Ok(v) => Ok(Value::BigInt(v)),
+                        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+                        Err(_) => Ok(Value::BigInt(if n < i128::from(i64::MIN) {
+                            i64::MIN
+                        } else {
+                            i64::MAX
+                        })),
+                    }
+                } else {
+                    Err(SqlError::type_error(
+                        format!(
+                            "Incorrect integer value for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    ))
+                }
+            }
+            EvalValue::Float(_) => Err(SqlError::type_error(
                 format!(
                     "Incorrect integer value for column '{}' at row {row_num}",
                     col.name
@@ -1002,13 +1099,22 @@ pub fn coerce_for_column(
                     Ok(Value::Null)
                 }
             }
-            EvalValue::Text(_) => Err(SqlError::type_error(
-                format!(
-                    "Incorrect double value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
+            EvalValue::Text(ref s) => {
+                // Stage 7: allow exact numeric strings for binary-bound DOUBLE params.
+                if let Ok(f) = s.trim().parse::<f64>()
+                    && f.is_finite()
+                {
+                    Ok(Value::float(f))
+                } else {
+                    Err(SqlError::type_error(
+                        format!(
+                            "Incorrect double value for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    ))
+                }
+            }
         },
         ColumnType::Varchar(max_chars) => match val {
             EvalValue::Text(s) => {
@@ -1185,7 +1291,9 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         | ExprKind::IntLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::Placeholder(_)
-        | ExprKind::SysVar { .. } => false,
+        | ExprKind::SysVar { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::Not(e)
@@ -1212,7 +1320,9 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::StrLit(_)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
-        | ExprKind::SysVar { .. } => false,
+        | ExprKind::SysVar { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::Not(e)
@@ -1248,7 +1358,9 @@ fn collect_expr_table_refs(
         | ExprKind::IntLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::Placeholder(_)
-        | ExprKind::SysVar { .. } => Ok(()),
+        | ExprKind::SysVar { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId => Ok(()),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::Not(e)
@@ -1292,9 +1404,12 @@ fn validate_expr(
     allow_aggregates: bool,
 ) -> Result<(), SqlError> {
     match &expr.kind {
-        ExprKind::NullLit | ExprKind::BoolLit(_) | ExprKind::IntLit(_) | ExprKind::StrLit(_) => {
-            Ok(())
-        }
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId => Ok(()),
         ExprKind::SysVar { name, .. } => {
             let _ = resolve_sysvar(name, ctx, expr.span)?;
             Ok(())
@@ -1390,6 +1505,15 @@ fn infer_expr_type(
             let (ct, _) = resolve_sysvar(name, ctx, expr.span)?;
             Ok((ct, true))
         }
+        // Stage 7:
+        ExprKind::CurrentUser => {
+            let disp = ctx.config.current_user_display();
+            Ok((
+                ColumnType::Varchar(disp.chars().count().max(16) as u32),
+                true,
+            ))
+        }
+        ExprKind::ConnectionId => Ok((ColumnType::BigInt, true)),
         ExprKind::Placeholder(idx) => {
             let val = params
                 .get(*idx)
@@ -1478,11 +1602,17 @@ fn check_col_const_type_compat(
             EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_),
         ) => Ok(()),
         (ColumnType::Varchar(_), EvalValue::Text(_)) => Ok(()),
-        (ColumnType::Int | ColumnType::BigInt | ColumnType::Double, EvalValue::Text(_)) => {
-            Err(SqlError::type_error(
-                "Cannot compare numeric column against string literal",
-                Some(span),
-            ))
+        (ColumnType::Int | ColumnType::BigInt | ColumnType::Double, EvalValue::Text(s)) => {
+            // Stage 7: allow exact numeric strings (e.g. PHP PDO default PARAM_STR bindings).
+            if s.trim().parse::<i128>().is_ok() || s.trim().parse::<f64>().is_ok_and(f64::is_finite)
+            {
+                Ok(())
+            } else {
+                Err(SqlError::type_error(
+                    "Cannot compare numeric column against string literal",
+                    Some(span),
+                ))
+            }
         }
         (ColumnType::Varchar(_), EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_)) => {
             Err(SqlError::type_error(
@@ -1523,6 +1653,59 @@ fn compare_eval_values(
             normalize_f64(*a).total_cmp(&normalize_f64(f64::from(u8::from(*b))))
         }
         (EvalValue::Text(a), EvalValue::Text(b)) => a.as_ref().cmp(b.as_ref()),
+        // Stage 7: allow comparing numeric values against exact numeric strings (PDO PARAM_STR).
+        (EvalValue::Int(a), EvalValue::Text(s)) => {
+            if let Ok(b) = s.trim().parse::<i128>() {
+                a.cmp(&b)
+            } else if let Ok(b) = s.trim().parse::<f64>()
+                && b.is_finite()
+            {
+                normalize_f64(*a as f64).total_cmp(&normalize_f64(b))
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Text(s), EvalValue::Int(b)) => {
+            if let Ok(a) = s.trim().parse::<i128>() {
+                a.cmp(b)
+            } else if let Ok(a) = s.trim().parse::<f64>()
+                && a.is_finite()
+            {
+                normalize_f64(a).total_cmp(&normalize_f64(*b as f64))
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Float(a), EvalValue::Text(s)) => {
+            if let Ok(b) = s.trim().parse::<f64>()
+                && b.is_finite()
+            {
+                normalize_f64(*a).total_cmp(&normalize_f64(b))
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Text(s), EvalValue::Float(b)) => {
+            if let Ok(a) = s.trim().parse::<f64>()
+                && a.is_finite()
+            {
+                normalize_f64(a).total_cmp(&normalize_f64(*b))
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
         _ => {
             return Err(SqlError::type_error(
                 "Cannot compare incompatible types (string vs numeric)",
@@ -1671,6 +1854,11 @@ fn eval_expr_inner<'a>(
             let (_, val) = resolve_sysvar(name, ctx, expr.span)?;
             Ok(val)
         }
+        // Stage 7:
+        ExprKind::CurrentUser => Ok(EvalValue::Text(Cow::Owned(
+            ctx.config.current_user_display(),
+        ))),
+        ExprKind::ConnectionId => Ok(EvalValue::Int(i128::from(ctx.config.connection_id))),
         ExprKind::Placeholder(idx) => {
             let val = params
                 .get(*idx)
@@ -3492,12 +3680,88 @@ fn build_plan<'a>(
 // Query Execution & EXPLAIN Output
 // ============================================================================
 
+// Stage 7: validates a `SELECT` statement at `COM_STMT_PREPARE` time and returns its output
+// column metadata without reading any table rows.
+pub fn validate_select_and_columns(
+    store: &QueryStore<'_>,
+    stmt: &SelectStmt<'_>,
+    ctx: EvalCtx<'_>,
+    num_params: usize,
+) -> Result<Vec<ColumnMeta>, SqlError> {
+    let dummy_params = vec![Value::Null; num_params];
+    if stmt.from.is_none() {
+        let expanded = expand_select_projection(stmt, None, ctx, &dummy_params)?;
+        return Ok(expanded.into_iter().map(|it| it.meta).collect());
+    }
+    let scope = build_query_scope(store, stmt)?;
+    let expanded = expand_select_projection(stmt, Some(&scope), ctx, &dummy_params)?;
+    let aliases = AliasMap { items: &expanded };
+    for j in &stmt.joins {
+        validate_expr(
+            &j.on,
+            Some(&scope),
+            None,
+            ctx,
+            &dummy_params,
+            "on clause",
+            false,
+        )?;
+    }
+    if let Some(ref w) = stmt.where_clause {
+        validate_expr(
+            w,
+            Some(&scope),
+            None,
+            ctx,
+            &dummy_params,
+            "where clause",
+            false,
+        )?;
+    }
+    for g in &stmt.group_by {
+        validate_expr(
+            g,
+            Some(&scope),
+            Some(&aliases),
+            ctx,
+            &dummy_params,
+            "group statement",
+            false,
+        )?;
+    }
+    if let Some(ref h) = stmt.having {
+        validate_expr(
+            h,
+            Some(&scope),
+            Some(&aliases),
+            ctx,
+            &dummy_params,
+            "having clause",
+            true,
+        )?;
+    }
+    for ob in &stmt.order_by {
+        validate_expr(
+            &ob.expr,
+            Some(&scope),
+            Some(&aliases),
+            ctx,
+            &dummy_params,
+            "order clause",
+            true,
+        )?;
+    }
+    Ok(expanded.into_iter().map(|it| it.meta).collect())
+}
+
 pub fn execute_select(
     store: &mut QueryStore<'_>,
     stmt: &SelectStmt<'_>,
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
+    // Stage 7: check cancellation / deadline before starting query work.
+    ctx.check_cancelled()?;
     if stmt.from.is_none() {
         let expanded = expand_select_projection(stmt, None, ctx, params)?;
         let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
@@ -3617,7 +3881,11 @@ pub fn execute_select(
 
     if !base_only_terms.is_empty() {
         let mut filtered = Vec::with_capacity(combined_rows.len());
-        for row in combined_rows {
+        for (row_idx, row) in combined_rows.into_iter().enumerate() {
+            // Stage 7:
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
             let mut keep = true;
             for term in &base_only_terms {
                 if !eval_bool_inner(
@@ -3674,7 +3942,13 @@ pub fn execute_select(
         let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(
             join_early_limit.map_or(combined_rows.len(), |l| l.min(combined_rows.len())),
         );
+        // Stage 7: periodic cancellation check across nested join iterations.
+        let mut join_checks: usize = 0;
         for outer in &combined_rows {
+            join_checks = join_checks.wrapping_add(1);
+            if (join_checks & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
             if let Some(lim) = join_early_limit
                 && next_rows.len() >= lim
             {
@@ -3784,6 +4058,11 @@ pub fn execute_select(
 
             let mut matched_any = false;
             for cand in candidates.iter() {
+                // Stage 7:
+                join_checks = join_checks.wrapping_add(1);
+                if (join_checks & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
                 let mut joined = Vec::with_capacity(outer.len() + inner_width);
                 joined.extend_from_slice(outer);
                 joined.extend_from_slice(cand);
@@ -3815,7 +4094,11 @@ pub fn execute_select(
     // Apply remaining post-join WHERE conjuncts when joins were present.
     if !post_join_terms.is_empty() {
         let mut filtered = Vec::with_capacity(combined_rows.len());
-        for row in combined_rows {
+        for (row_idx, row) in combined_rows.into_iter().enumerate() {
+            // Stage 7:
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
             let mut keep = true;
             for term in &post_join_terms {
                 if !eval_bool_inner(
@@ -3849,7 +4132,11 @@ pub fn execute_select(
             vec![combined_rows]
         } else {
             let mut map: BTreeMap<Vec<GroupKey>, Vec<Vec<Value>>> = BTreeMap::new();
-            for row in combined_rows {
+            for (row_idx, row) in combined_rows.into_iter().enumerate() {
+                // Stage 7:
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
                 let mut gkey = Vec::with_capacity(stmt.group_by.len());
                 for gexpr in &stmt.group_by {
                     let gv = eval_projected_inner(
@@ -3868,7 +4155,11 @@ pub fn execute_select(
             map.into_values().collect()
         };
 
-        for group_rows in &groups {
+        for (grp_idx, group_rows) in groups.iter().enumerate() {
+            // Stage 7:
+            if (grp_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
             let src = EvalSource::Group(group_rows);
             if let Some(ref h) = stmt.having
                 && !eval_bool_inner(
@@ -3890,7 +4181,11 @@ pub fn execute_select(
             rows_with_keys.push((proj, sort_keys));
         }
     } else {
-        for row in &combined_rows {
+        for (row_idx, row) in combined_rows.iter().enumerate() {
+            // Stage 7:
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
             let src = EvalSource::Row(row);
             if let Some(ref h) = stmt.having
                 && !eval_bool_inner(
@@ -3938,7 +4233,11 @@ pub fn execute_select(
     if stmt.distinct {
         let mut seen: BTreeMap<Vec<GroupKey>, ()> = BTreeMap::new();
         let mut unique_rows = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (row_idx, row) in rows.into_iter().enumerate() {
+            // Stage 7:
+            if (row_idx & 0xFF) == 0 {
+                ctx.check_cancelled()?;
+            }
             let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
             if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
                 e.insert(());

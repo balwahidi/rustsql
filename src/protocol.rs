@@ -1,12 +1,19 @@
 use std::fmt;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::auth::{AccountStore, CancelRegistry};
+use crate::binary_proto::{
+    COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
+    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute, write_binary_resultset,
+    write_stmt_prepare_response,
+};
 use crate::catalog::SharedCatalog;
 use crate::error::SqlError;
 use crate::session::{SERVER_VERSION, Session, SessionConfig};
@@ -276,6 +283,7 @@ pub struct ConnectionTelemetry {
     pub client_capabilities: u32,
     pub negotiated_capabilities: u32,
     pub authenticated: bool,
+    pub tls_active: bool,
     pub rejection_reason: Option<String>,
     pub startup_queries: Vec<String>,
 }
@@ -511,8 +519,18 @@ fn read_nul_string(data: &[u8], pos: &mut usize) -> Result<String, String> {
         .map_err(|_| "invalid UTF-8 in handshake field".to_owned())
 }
 
-/// Encodes the initial MySQL `HandshakeV10` packet payload.
+/// Encodes the initial MySQL `HandshakeV10` packet payload using default `SERVER_CAPABILITIES`.
 pub fn encode_handshake_v10(connection_id: u32, nonce: &[u8; 20]) -> Vec<u8> {
+    encode_handshake_v10_with_caps(connection_id, nonce, SERVER_CAPABILITIES)
+}
+
+/// Encodes the initial MySQL `HandshakeV10` packet payload with explicit server capability flags
+/// (e.g. `SERVER_CAPABILITIES | CLIENT_SSL` when TLS is configured).
+pub fn encode_handshake_v10_with_caps(
+    connection_id: u32,
+    nonce: &[u8; 20],
+    server_capabilities: u32,
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(96);
     buf.push(10); // protocol_version = 10
     buf.extend_from_slice(SERVER_VERSION.as_bytes());
@@ -520,8 +538,8 @@ pub fn encode_handshake_v10(connection_id: u32, nonce: &[u8; 20]) -> Vec<u8> {
     buf.extend_from_slice(&connection_id.to_le_bytes());
     buf.extend_from_slice(&nonce[..8]); // auth_plugin_data_part_1 (8 bytes)
     buf.push(0); // filler
-    let cap_lo = (SERVER_CAPABILITIES & 0xFFFF) as u16;
-    let cap_hi = ((SERVER_CAPABILITIES >> 16) & 0xFFFF) as u16;
+    let cap_lo = (server_capabilities & 0xFFFF) as u16;
+    let cap_hi = ((server_capabilities >> 16) & 0xFFFF) as u16;
     buf.extend_from_slice(&cap_lo.to_le_bytes());
     buf.push(CHARSET_UTF8MB4_DEFAULT); // 255 (utf8mb4)
     buf.extend_from_slice(&SERVER_STATUS_AUTOCOMMIT.to_le_bytes());
@@ -582,8 +600,17 @@ pub enum HandshakeReject {
     },
 }
 
-/// Parses and capability-validates a client `HandshakeResponse41` payload.
+/// Parses and capability-validates a client `HandshakeResponse41` payload (rejecting `CLIENT_SSL`).
 pub fn parse_handshake_response(payload: &[u8]) -> Result<HandshakeResponse41, HandshakeReject> {
+    parse_handshake_response_with_ssl(payload, false)
+}
+
+/// Parses and capability-validates a client `HandshakeResponse41` payload, optionally allowing
+/// `CLIENT_SSL` after a negotiated `SSLRequest` TLS upgrade.
+pub fn parse_handshake_response_with_ssl(
+    payload: &[u8],
+    allow_ssl: bool,
+) -> Result<HandshakeResponse41, HandshakeReject> {
     if payload.len() < 32 {
         return Err(HandshakeReject::Malformed {
             client_capabilities: 0,
@@ -606,7 +633,12 @@ pub fn parse_handshake_response(payload: &[u8]) -> Result<HandshakeResponse41, H
             reason: "Client did not negotiate CLIENT_PROTOCOL_41".to_owned(),
         });
     }
-    let bad_flags = client_capabilities & REJECTED_CLIENT_CAPABILITIES;
+    let rejected_mask = if allow_ssl {
+        REJECTED_CLIENT_CAPABILITIES & !CLIENT_SSL
+    } else {
+        REJECTED_CLIENT_CAPABILITIES
+    };
+    let bad_flags = client_capabilities & rejected_mask;
     if bad_flags != 0 {
         let names = capability_names(bad_flags).join(", ");
         return Err(HandshakeReject::UnsupportedCapabilities {
@@ -894,32 +926,88 @@ fn is_telemetry_startup_query(sql: &str) -> bool {
     false
 }
 
+/// Transport stream for a MySQL client connection supporting plain TCP and `rustls` TLS upgrade.
+pub enum ConnStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+}
+
+impl Read for ConnStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.read(buf),
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for ConnStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.write(buf),
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.flush(),
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+impl ConnStream {
+    fn shutdown_write_and_drain(&mut self) {
+        let mut scratch = [0u8; 1024];
+        match self {
+            Self::Plain(tcp) => {
+                let _ = tcp.shutdown(Shutdown::Write);
+                let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut drained = 0usize;
+                while drained < 64 * 1024 {
+                    match tcp.read(&mut scratch) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => drained += n,
+                    }
+                }
+            }
+            Self::Tls(tls) => {
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                let _ = tls.sock.shutdown(Shutdown::Write);
+                let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut drained = 0usize;
+                while drained < 64 * 1024 {
+                    match tls.sock.read(&mut scratch) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => drained += n,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Sends a terminal `ERR` packet and performs a graceful half-close + bounded drain so Windows
 /// and Linux peers reliably receive the `ERR` frame rather than a racing TCP RST when unread bytes
 /// remain in the kernel receive buffer (e.g. after rejecting an oversized packet).
-fn send_terminal_err(
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut BufWriter<TcpStream>,
-    seq: u8,
-    errno: u16,
-    sqlstate: &str,
-    message: &str,
-) {
+fn send_terminal_err(conn: &mut ConnStream, seq: u8, errno: u16, sqlstate: &str, message: &str) {
     let pkt = encode_err_packet(errno, sqlstate, message);
-    let _ = write_packet(writer, seq, &pkt);
-    let _ = writer.flush();
-    let _ = writer.get_ref().shutdown(Shutdown::Write);
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(100)));
-    let mut scratch = [0u8; 1024];
-    let mut drained = 0usize;
-    while drained < 64 * 1024 {
-        match reader.read(&mut scratch) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => drained += n,
-        }
+    let mut out = Vec::with_capacity(4 + pkt.len());
+    let _ = write_packet(&mut out, seq, &pkt);
+    let _ = conn.write_all(&out);
+    let _ = conn.flush();
+    conn.shutdown_write_and_drain();
+}
+
+fn flush_wire_buf(conn: &mut ConnStream, out_buf: &mut Vec<u8>) -> io::Result<()> {
+    if !out_buf.is_empty() {
+        conn.write_all(out_buf)?;
+        conn.flush()?;
+        out_buf.clear();
     }
+    Ok(())
 }
 
 /// Context passed into `serve_connection` for one accepted TCP client.
@@ -928,39 +1016,46 @@ pub struct ConnectionContext {
     pub server_port: u16,
     pub database: String,
     pub max_packet_bytes: usize,
-    pub credentials: Arc<AuthCredentials>,
+    pub accounts: AccountStore,
     pub catalog: SharedCatalog,
     pub telemetry: ServerTelemetry,
+    pub tls_config: Option<Arc<RustlsServerConfig>>,
+    pub cancel_registry: CancelRegistry,
+    pub max_execution_time_ms: Option<u64>,
 }
 
-/// Handles one MySQL 8.4 classic wire protocol connection from `HandshakeV10` to `COM_QUIT`.
+/// Handles one MySQL 8.4 classic/binary wire protocol connection from `HandshakeV10` to `COM_QUIT`.
 pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let _ = stream.set_nodelay(true);
-    let Ok(write_clone) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::with_capacity(4096, stream);
-    let mut writer = BufWriter::with_capacity(4096, write_clone);
+    let mut conn = ConnStream::Plain(stream);
+    let mut out_buf: Vec<u8> = Vec::with_capacity(4096);
 
     let Ok(nonce) = generate_nonce() else {
         return;
     };
 
+    let offered_caps = if ctx.tls_config.is_some() {
+        SERVER_CAPABILITIES | CLIENT_SSL
+    } else {
+        SERVER_CAPABILITIES
+    };
+
     // 1. Send initial HandshakeV10 (seq 0).
-    let greeting = encode_handshake_v10(ctx.connection_id, &nonce);
-    if write_packet(&mut writer, 0, &greeting).is_err() || writer.flush().is_err() {
+    let greeting = encode_handshake_v10_with_caps(ctx.connection_id, &nonce, offered_caps);
+    if write_packet(&mut out_buf, 0, &greeting).is_err()
+        || flush_wire_buf(&mut conn, &mut out_buf).is_err()
+    {
         return;
     }
 
-    // 2. Read client HandshakeResponse41 (seq 1).
-    let (mut last_seq, payload) = match read_packet(&mut reader, ctx.max_packet_bytes) {
+    // 2. Read client HandshakeResponse41 OR 32-byte SSLRequest (seq 1).
+    let (mut last_seq, mut payload) = match read_packet(&mut conn, ctx.max_packet_bytes) {
         Ok(Some(pkt)) => pkt,
         Ok(None) => return,
         Err(PacketReadError::TooLarge { seq, .. }) => {
             let err = SqlError::packet_too_large(ctx.max_packet_bytes);
             send_terminal_err(
-                &mut reader,
-                &mut writer,
+                &mut conn,
                 seq.wrapping_add(1),
                 err.errno,
                 err.sqlstate,
@@ -971,8 +1066,145 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         Err(PacketReadError::Io(_)) => return,
     };
 
+    // 2b. Optional TLS upgrade when server has TLS configured and client sent SSLRequest.
+    let mut tls_active = false;
+    if let Some(ref tls_cfg) = ctx.tls_config
+        && payload.len() >= 4
+    {
+        let raw_caps = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+        if (raw_caps & CLIENT_SSL) != 0 {
+            if (raw_caps & CLIENT_PROTOCOL_41) == 0 {
+                let reason = "Client did not negotiate CLIENT_PROTOCOL_41".to_owned();
+                ctx.telemetry.record_connection(ConnectionTelemetry {
+                    connection_id: ctx.connection_id,
+                    username: String::new(),
+                    auth_plugin_sent: None,
+                    database_requested: None,
+                    offered_capabilities: offered_caps,
+                    client_capabilities: raw_caps,
+                    negotiated_capabilities: offered_caps & raw_caps,
+                    authenticated: false,
+                    tls_active: false,
+                    rejection_reason: Some(reason.clone()),
+                    startup_queries: Vec::new(),
+                });
+                send_terminal_err(&mut conn, last_seq.wrapping_add(1), 1235, "42000", &reason);
+                return;
+            }
+            let bad_non_ssl = raw_caps & (REJECTED_CLIENT_CAPABILITIES & !CLIENT_SSL);
+            if bad_non_ssl != 0 {
+                let names = capability_names(bad_non_ssl).join(", ");
+                let reason = format!("Unsupported client capability flag(s): {names}");
+                ctx.telemetry.record_connection(ConnectionTelemetry {
+                    connection_id: ctx.connection_id,
+                    username: String::new(),
+                    auth_plugin_sent: None,
+                    database_requested: None,
+                    offered_capabilities: offered_caps,
+                    client_capabilities: raw_caps,
+                    negotiated_capabilities: offered_caps & raw_caps,
+                    authenticated: false,
+                    tls_active: false,
+                    rejection_reason: Some(reason.clone()),
+                    startup_queries: Vec::new(),
+                });
+                send_terminal_err(&mut conn, last_seq.wrapping_add(1), 1235, "42000", &reason);
+                return;
+            }
+            if payload.len() != 32 {
+                let reason = format!(
+                    "Malformed SSLRequest packet ({} bytes, expected 32)",
+                    payload.len()
+                );
+                ctx.telemetry.record_connection(ConnectionTelemetry {
+                    connection_id: ctx.connection_id,
+                    username: String::new(),
+                    auth_plugin_sent: None,
+                    database_requested: None,
+                    offered_capabilities: offered_caps,
+                    client_capabilities: raw_caps,
+                    negotiated_capabilities: offered_caps & raw_caps,
+                    authenticated: false,
+                    tls_active: false,
+                    rejection_reason: Some(reason.clone()),
+                    startup_queries: Vec::new(),
+                });
+                send_terminal_err(
+                    &mut conn,
+                    last_seq.wrapping_add(1),
+                    1043,
+                    "08S01",
+                    &format!("Bad handshake: {reason}"),
+                );
+                return;
+            }
+
+            let ConnStream::Plain(tcp) = conn else {
+                return;
+            };
+            let Ok(server_conn) = ServerConnection::new(Arc::clone(tls_cfg)) else {
+                return;
+            };
+            conn = ConnStream::Tls(Box::new(StreamOwned::new(server_conn, tcp)));
+            tls_active = true;
+
+            // Read encrypted HandshakeResponse41 (seq 2).
+            match read_packet(&mut conn, ctx.max_packet_bytes) {
+                Ok(Some((seq2, payload2))) => {
+                    last_seq = seq2;
+                    payload = payload2;
+                }
+                Ok(None) => {
+                    ctx.telemetry.record_connection(ConnectionTelemetry {
+                        connection_id: ctx.connection_id,
+                        username: String::new(),
+                        auth_plugin_sent: None,
+                        database_requested: None,
+                        offered_capabilities: offered_caps,
+                        client_capabilities: raw_caps,
+                        negotiated_capabilities: offered_caps & raw_caps,
+                        authenticated: false,
+                        tls_active: true,
+                        rejection_reason: Some(
+                            "TLS peer closed before HandshakeResponse41".to_owned(),
+                        ),
+                        startup_queries: Vec::new(),
+                    });
+                    return;
+                }
+                Err(PacketReadError::TooLarge { seq, .. }) => {
+                    let err = SqlError::packet_too_large(ctx.max_packet_bytes);
+                    send_terminal_err(
+                        &mut conn,
+                        seq.wrapping_add(1),
+                        err.errno,
+                        err.sqlstate,
+                        &err.message,
+                    );
+                    return;
+                }
+                Err(PacketReadError::Io(err)) => {
+                    ctx.telemetry.record_connection(ConnectionTelemetry {
+                        connection_id: ctx.connection_id,
+                        username: String::new(),
+                        auth_plugin_sent: None,
+                        database_requested: None,
+                        offered_capabilities: offered_caps,
+                        client_capabilities: raw_caps,
+                        negotiated_capabilities: offered_caps & raw_caps,
+                        authenticated: false,
+                        tls_active: true,
+                        rejection_reason: Some(format!("TLS handshake error: {err}")),
+                        startup_queries: Vec::new(),
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
     // 3. Parse and validate capabilities.
-    let resp = match parse_handshake_response(&payload) {
+    let resp = match parse_handshake_response_with_ssl(&payload, tls_active) {
         Ok(r) => r,
         Err(HandshakeReject::UnsupportedCapabilities {
             client_capabilities,
@@ -983,21 +1215,15 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 username: String::new(),
                 auth_plugin_sent: None,
                 database_requested: None,
-                offered_capabilities: SERVER_CAPABILITIES,
+                offered_capabilities: offered_caps,
                 client_capabilities,
-                negotiated_capabilities: SERVER_CAPABILITIES & client_capabilities,
+                negotiated_capabilities: offered_caps & client_capabilities,
                 authenticated: false,
+                tls_active,
                 rejection_reason: Some(reason.clone()),
                 startup_queries: Vec::new(),
             });
-            send_terminal_err(
-                &mut reader,
-                &mut writer,
-                last_seq.wrapping_add(1),
-                1235,
-                "42000",
-                &reason,
-            );
+            send_terminal_err(&mut conn, last_seq.wrapping_add(1), 1235, "42000", &reason);
             return;
         }
         Err(HandshakeReject::Malformed {
@@ -1009,16 +1235,16 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 username: String::new(),
                 auth_plugin_sent: None,
                 database_requested: None,
-                offered_capabilities: SERVER_CAPABILITIES,
+                offered_capabilities: offered_caps,
                 client_capabilities,
-                negotiated_capabilities: SERVER_CAPABILITIES & client_capabilities,
+                negotiated_capabilities: offered_caps & client_capabilities,
                 authenticated: false,
+                tls_active,
                 rejection_reason: Some(reason.clone()),
                 startup_queries: Vec::new(),
             });
             send_terminal_err(
-                &mut reader,
-                &mut writer,
+                &mut conn,
                 last_seq.wrapping_add(1),
                 1043,
                 "08S01",
@@ -1028,7 +1254,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         }
     };
 
-    let negotiated = SERVER_CAPABILITIES & resp.client_capabilities;
+    let negotiated = offered_caps & resp.client_capabilities;
     let found_rows = (negotiated & CLIENT_FOUND_ROWS) != 0;
     let deprecate_eof = (negotiated & CLIENT_DEPRECATE_EOF) != 0;
     // Oracle libmysqlclient (mysql.exe 8.4.9) parses OK.info as a length-encoded string whenever
@@ -1040,15 +1266,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     let auth_response = match resp.auth_plugin_name.as_deref() {
         Some(plugin) if plugin != AUTH_PLUGIN_CACHING_SHA2_PASSWORD => {
             let switch_pkt = encode_auth_switch_request(&nonce);
-            let Ok(next_seq) = write_packet(&mut writer, last_seq.wrapping_add(1), &switch_pkt)
-            else {
-                return;
-            };
-            if writer.flush().is_err() {
+            if write_packet(&mut out_buf, last_seq.wrapping_add(1), &switch_pkt).is_err()
+                || flush_wire_buf(&mut conn, &mut out_buf).is_err()
+            {
                 return;
             }
-            let _ = next_seq;
-            match read_packet(&mut reader, ctx.max_packet_bytes) {
+            match read_packet(&mut conn, ctx.max_packet_bytes) {
                 Ok(Some((seq, switch_reply))) => {
                     last_seq = seq;
                     switch_reply
@@ -1057,8 +1280,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 Err(PacketReadError::TooLarge { seq, .. }) => {
                     let err = SqlError::packet_too_large(ctx.max_packet_bytes);
                     send_terminal_err(
-                        &mut reader,
-                        &mut writer,
+                        &mut conn,
                         seq.wrapping_add(1),
                         err.errno,
                         err.sqlstate,
@@ -1071,37 +1293,37 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         _ => resp.auth_response.clone(),
     };
 
-    // 5. Constant-time caching_sha2_password fast-auth verification.
-    if !ctx
-        .credentials
-        .verify_scramble(&resp.username, &nonce, &auth_response)
-    {
+    // 5. Constant-time caching_sha2_password fast-auth verification via AccountStore (stage2 only).
+    let Some(authed_user) = ctx
+        .accounts
+        .authenticate(&resp.username, &nonce, &auth_response)
+    else {
         let err = SqlError::access_denied(&resp.username, !auth_response.is_empty());
         ctx.telemetry.record_connection(ConnectionTelemetry {
             connection_id: ctx.connection_id,
             username: resp.username.clone(),
             auth_plugin_sent: resp.auth_plugin_name.clone(),
             database_requested: resp.database.clone(),
-            offered_capabilities: SERVER_CAPABILITIES,
+            offered_capabilities: offered_caps,
             client_capabilities: resp.client_capabilities,
             negotiated_capabilities: negotiated,
             authenticated: false,
+            tls_active,
             rejection_reason: Some("access denied".to_owned()),
             startup_queries: Vec::new(),
         });
         send_terminal_err(
-            &mut reader,
-            &mut writer,
+            &mut conn,
             last_seq.wrapping_add(1),
             err.errno,
             err.sqlstate,
             &err.message,
         );
         return;
-    }
+    };
 
     // Fast-auth success marker (AuthMoreData [0x01, 0x03]).
-    let Ok(next_seq) = write_packet(&mut writer, last_seq.wrapping_add(1), &[0x01, 0x03]) else {
+    let Ok(next_seq) = write_packet(&mut out_buf, last_seq.wrapping_add(1), &[0x01, 0x03]) else {
         return;
     };
 
@@ -1109,69 +1331,77 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     if let Some(ref db) = resp.database
         && db != &ctx.database
     {
+        // Flush fast-auth success before sending terminal ERR on next_seq.
+        let _ = flush_wire_buf(&mut conn, &mut out_buf);
         let err = SqlError::unknown_database(db, None);
         ctx.telemetry.record_connection(ConnectionTelemetry {
             connection_id: ctx.connection_id,
             username: resp.username.clone(),
             auth_plugin_sent: resp.auth_plugin_name.clone(),
             database_requested: resp.database.clone(),
-            offered_capabilities: SERVER_CAPABILITIES,
+            offered_capabilities: offered_caps,
             client_capabilities: resp.client_capabilities,
             negotiated_capabilities: negotiated,
             authenticated: false,
+            tls_active,
             rejection_reason: Some(err.message.clone()),
             startup_queries: Vec::new(),
         });
-        send_terminal_err(
-            &mut reader,
-            &mut writer,
-            next_seq,
-            err.errno,
-            err.sqlstate,
-            &err.message,
-        );
+        send_terminal_err(&mut conn, next_seq, err.errno, err.sqlstate, &err.message);
         return;
     }
 
     ctx.telemetry.record_connection(ConnectionTelemetry {
         connection_id: ctx.connection_id,
-        username: resp.username.clone(),
+        username: authed_user.username.clone(),
         auth_plugin_sent: resp.auth_plugin_name.clone(),
         database_requested: resp.database.clone(),
-        offered_capabilities: SERVER_CAPABILITIES,
+        offered_capabilities: offered_caps,
         client_capabilities: resp.client_capabilities,
         negotiated_capabilities: negotiated,
         authenticated: true,
+        tls_active,
         rejection_reason: None,
         startup_queries: Vec::new(),
     });
 
     // Final handshake OK packet.
     let ok = encode_ok_packet(0, 0, SERVER_STATUS_AUTOCOMMIT, 0, None, lenenc_ok_info);
-    if write_packet(&mut writer, next_seq, &ok).is_err() || writer.flush().is_err() {
+    if write_packet(&mut out_buf, next_seq, &ok).is_err()
+        || flush_wire_buf(&mut conn, &mut out_buf).is_err()
+    {
         return;
     }
 
-    // 6. Initialize per-connection typed Session backed by SharedCatalog.
+    // 6. Initialize per-connection Session, CancelGuard, and PreparedStmtStore.
+    let cancel_guard = ctx
+        .cancel_registry
+        .register(ctx.connection_id, authed_user.username.clone());
     let session_cfg = SessionConfig {
         found_rows,
         database: Some(ctx.database.clone()),
         connection_id: ctx.connection_id,
         port: ctx.server_port,
+        current_user: Some(authed_user.username),
+        current_host: authed_user.host,
+        max_execution_time_ms: ctx.max_execution_time_ms,
         ..SessionConfig::default()
     };
-    let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog);
+    let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog)
+        .with_account_store(ctx.accounts)
+        .with_cancel_flag(cancel_guard.flag())
+        .with_cancel_registry(ctx.cancel_registry);
+    let mut prepared_stmts = PreparedStmtStore::new(DEFAULT_MAX_PREPARED_STMTS);
 
     // 7. Command phase loop.
     loop {
-        let (seq, cmd_pkt) = match read_packet(&mut reader, ctx.max_packet_bytes) {
+        let (seq, cmd_pkt) = match read_packet(&mut conn, ctx.max_packet_bytes) {
             Ok(Some(pkt)) => pkt,
             Ok(None) => break,
             Err(PacketReadError::TooLarge { seq, .. }) => {
                 let err = SqlError::packet_too_large(ctx.max_packet_bytes);
                 send_terminal_err(
-                    &mut reader,
-                    &mut writer,
+                    &mut conn,
                     seq.wrapping_add(1),
                     err.errno,
                     err.sqlstate,
@@ -1185,7 +1415,9 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         let reply_seq = seq.wrapping_add(1);
         let Some((&cmd, body)) = cmd_pkt.split_first() else {
             let pkt = encode_err_packet(1235, "42000", "Empty command packet");
-            if write_packet(&mut writer, reply_seq, &pkt).is_err() || writer.flush().is_err() {
+            if write_packet(&mut out_buf, reply_seq, &pkt).is_err()
+                || flush_wire_buf(&mut conn, &mut out_buf).is_err()
+            {
                 break;
             }
             continue;
@@ -1196,7 +1428,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             COM_PING => {
                 let status = session_status_flags(&session);
                 let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
-                write_packet(&mut writer, reply_seq, &ok).map(|_| ())
+                write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
             }
             COM_INIT_DB => {
                 let trimmed = body.strip_suffix(&[0]).unwrap_or(body);
@@ -1210,17 +1442,17 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             Ok(_) => {
                                 let status = session_status_flags(&session);
                                 let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
-                                write_packet(&mut writer, reply_seq, &ok).map(|_| ())
+                                write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
                             }
                             Err(err) => {
                                 let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                                write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                                write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
                             }
                         }
                     }
                     Err(_) => {
                         let pkt = encode_err_packet(1049, "42000", "Invalid UTF-8 database name");
-                        write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                        write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
                     }
                 }
             }
@@ -1230,7 +1462,9 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         ctx.telemetry
                             .record_startup_query(ctx.connection_id, sql.trim().to_owned());
                     }
-                    match session.execute_one(sql) {
+                    let exec_res = session.execute_one(sql);
+                    cancel_guard.clear();
+                    match exec_res {
                         Ok(QueryOutput::Exec { affected_rows, .. }) => {
                             let status = session_status_flags(&session);
                             let ok = encode_ok_packet(
@@ -1241,12 +1475,12 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                 session.last_info(),
                                 lenenc_ok_info,
                             );
-                            write_packet(&mut writer, reply_seq, &ok).map(|_| ())
+                            write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
                         }
                         Ok(QueryOutput::Rows { columns, rows }) => {
                             let status = session_status_flags(&session);
                             write_text_resultset(
-                                &mut writer,
+                                &mut out_buf,
                                 reply_seq,
                                 &columns,
                                 &rows,
@@ -1257,23 +1491,147 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         }
                         Err(err) => {
                             let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                            write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                            write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
                         }
                     }
                 }
                 Err(_) => {
                     let pkt = encode_err_packet(1064, "42000", "Query payload is not valid UTF-8");
-                    write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                    write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
                 }
             },
+            COM_STMT_PREPARE => match std::str::from_utf8(body) {
+                Ok(sql) => {
+                    if prepared_stmts.len() >= DEFAULT_MAX_PREPARED_STMTS {
+                        let err = SqlError::max_prepared_stmts_exceeded(DEFAULT_MAX_PREPARED_STMTS);
+                        let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                        write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                    } else {
+                        match session.prepare_statement(sql) {
+                            Ok((num_params, cols)) => {
+                                match prepared_stmts.insert(sql.to_owned(), num_params, cols.len())
+                                {
+                                    Ok(stmt_id) => {
+                                        let status = session_status_flags(&session);
+                                        write_stmt_prepare_response(
+                                            &mut out_buf,
+                                            reply_seq,
+                                            stmt_id,
+                                            num_params,
+                                            &cols,
+                                            &ctx.database,
+                                            deprecate_eof,
+                                            status,
+                                        )
+                                        .map(|_| ())
+                                    }
+                                    Err(err) => {
+                                        let pkt = encode_err_packet(
+                                            err.errno,
+                                            err.sqlstate,
+                                            &err.message,
+                                        );
+                                        write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                                write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let pkt =
+                        encode_err_packet(1064, "42000", "Prepare payload is not valid UTF-8");
+                    write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                }
+            },
+            COM_STMT_EXECUTE => match decode_stmt_execute(body, &mut prepared_stmts) {
+                Ok((sql, params)) => {
+                    let exec_res = session.execute_with_params(&sql, &params);
+                    cancel_guard.clear();
+                    match exec_res {
+                        Ok(QueryOutput::Exec { affected_rows, .. }) => {
+                            let status = session_status_flags(&session);
+                            let ok = encode_ok_packet(
+                                affected_rows,
+                                0,
+                                status,
+                                0,
+                                session.last_info(),
+                                lenenc_ok_info,
+                            );
+                            write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
+                        }
+                        Ok(QueryOutput::Rows { columns, rows }) => {
+                            let status = session_status_flags(&session);
+                            write_binary_resultset(
+                                &mut out_buf,
+                                reply_seq,
+                                &columns,
+                                &rows,
+                                &ctx.database,
+                                deprecate_eof,
+                                status,
+                            )
+                        }
+                        Err(err) => {
+                            let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                            write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                        }
+                    }
+                }
+                Err(err) => {
+                    let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                    write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                }
+            },
+            COM_STMT_CLOSE => {
+                if body.len() >= 4 {
+                    let stmt_id = u32::from_le_bytes(body[0..4].try_into().expect("4 bytes"));
+                    prepared_stmts.remove(stmt_id);
+                }
+                // MySQL spec: COM_STMT_CLOSE sends NO response packet.
+                continue;
+            }
+            COM_STMT_RESET => {
+                if body.len() < 4 {
+                    let err = SqlError::invalid_stmt_args("Truncated COM_STMT_RESET packet");
+                    let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                    write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                } else {
+                    let stmt_id = u32::from_le_bytes(body[0..4].try_into().expect("4 bytes"));
+                    match prepared_stmts.reset_stmt(stmt_id) {
+                        Ok(()) => {
+                            let status = session_status_flags(&session);
+                            let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
+                            write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
+                        }
+                        Err(err) => {
+                            let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                            write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                        }
+                    }
+                }
+            }
+            COM_RESET_CONNECTION => {
+                session.reset_connection();
+                prepared_stmts.clear();
+                cancel_guard.clear();
+                let status = session_status_flags(&session);
+                let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
+                write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
+            }
             other => {
                 let pkt =
                     encode_err_packet(1235, "42000", &format!("Unsupported command 0x{other:02X}"));
-                write_packet(&mut writer, reply_seq, &pkt).map(|_| ())
+                write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
             }
         };
 
-        if write_res.is_err() || writer.flush().is_err() {
+        if write_res.is_err() || flush_wire_buf(&mut conn, &mut out_buf).is_err() {
             break;
         }
     }
