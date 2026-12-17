@@ -417,6 +417,118 @@ pub fn read_packet<R: Read>(
     Ok(Some((seq, payload)))
 }
 
+const PACKET_READER_INITIAL_BUF: usize = 8192;
+
+/// Buffered MySQL packet reader for the post-handshake command loop.
+///
+/// Reads TCP/TLS segments in chunks into a reusable buffer so a normal command
+/// (`4`-byte header + payload) completes in a single `read()` syscall with zero
+/// per-packet heap allocations.
+struct PacketReader {
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl PacketReader {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; PACKET_READER_INITIAL_BUF],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.pos == self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        } else if self.pos > 0 {
+            let unread = self.filled - self.pos;
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.pos = 0;
+            self.filled = unread;
+        }
+    }
+
+    fn read_more<R: Read>(&mut self, reader: &mut R) -> io::Result<usize> {
+        loop {
+            match reader.read(&mut self.buf[self.filled..]) {
+                Ok(n) => {
+                    self.filled += n;
+                    return Ok(n);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn read_packet<R: Read>(
+        &mut self,
+        reader: &mut R,
+        max_packet_bytes: usize,
+    ) -> Result<Option<(u8, &[u8])>, PacketReadError> {
+        if self.filled - self.pos < 4 {
+            self.compact();
+            while self.filled < 4 {
+                let n = self.read_more(reader)?;
+                if n == 0 {
+                    if self.filled == 0 {
+                        return Ok(None);
+                    }
+                    return Err(PacketReadError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated MySQL packet header",
+                    )));
+                }
+            }
+        }
+
+        let hdr_start = self.pos;
+        let len = u32::from_le_bytes([
+            self.buf[hdr_start],
+            self.buf[hdr_start + 1],
+            self.buf[hdr_start + 2],
+            0,
+        ]) as usize;
+        let seq = self.buf[hdr_start + 3];
+        if len > max_packet_bytes {
+            return Err(PacketReadError::TooLarge {
+                len,
+                max: max_packet_bytes,
+                seq,
+            });
+        }
+
+        let total_needed = 4 + len;
+        if self.filled - self.pos < total_needed {
+            self.compact();
+            if self.buf.len() < total_needed {
+                self.buf.resize(total_needed, 0);
+            }
+            while self.filled < total_needed {
+                let n = self.read_more(reader)?;
+                if n == 0 {
+                    return Err(PacketReadError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated MySQL packet payload",
+                    )));
+                }
+            }
+        }
+
+        let payload_start = self.pos + 4;
+        let payload_end = payload_start + len;
+        self.pos = payload_end;
+        if self.pos == self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        }
+        Ok(Some((seq, &self.buf[payload_start..payload_end])))
+    }
+}
+
 /// Writes one logical MySQL packet (splitting at `0xFFFFFF` if needed) and returns the next seq.
 pub fn write_packet<W: Write>(writer: &mut W, mut seq: u8, payload: &[u8]) -> io::Result<u8> {
     if payload.is_empty() {
@@ -438,6 +550,30 @@ pub fn write_packet<W: Write>(writer: &mut W, mut seq: u8, payload: &[u8]) -> io
         }
     }
     Ok(seq)
+}
+
+/// Encodes one logical MySQL packet directly into `out_buf`, patching the 3-byte
+/// little-endian payload length in place to avoid an intermediate payload `Vec`.
+/// Falls back to multi-packet splitting via `write_packet` when the payload
+/// reaches `MAX_MYSQL_PACKET_CHUNK` (`0xFFFFFF` bytes).
+fn write_packet_in_place(
+    out_buf: &mut Vec<u8>,
+    seq: u8,
+    encode_fn: impl FnOnce(&mut Vec<u8>),
+) -> u8 {
+    let hdr_pos = out_buf.len();
+    out_buf.extend_from_slice(&[0, 0, 0, seq]);
+    encode_fn(out_buf);
+    let payload_len = out_buf.len() - hdr_pos - 4;
+    if payload_len < MAX_MYSQL_PACKET_CHUNK {
+        let len_bytes = (payload_len as u32).to_le_bytes();
+        out_buf[hdr_pos..hdr_pos + 3].copy_from_slice(&len_bytes[..3]);
+        seq.wrapping_add(1)
+    } else {
+        let big_payload = out_buf.split_off(hdr_pos + 4);
+        out_buf.truncate(hdr_pos);
+        write_packet(out_buf, seq, &big_payload).expect("writing to Vec<u8> is infallible")
+    }
 }
 
 pub fn write_lenenc_int(buf: &mut Vec<u8>, n: u64) {
@@ -749,6 +885,31 @@ pub fn encode_auth_switch_request(nonce: &[u8; 20]) -> Vec<u8> {
     buf
 }
 
+fn encode_ok_packet_into(
+    buf: &mut Vec<u8>,
+    affected_rows: u64,
+    last_insert_id: u64,
+    status_flags: u16,
+    warnings: u16,
+    info: Option<&str>,
+    lenenc_info: bool,
+) {
+    buf.push(0x00);
+    write_lenenc_int(buf, affected_rows);
+    write_lenenc_int(buf, last_insert_id);
+    buf.extend_from_slice(&status_flags.to_le_bytes());
+    buf.extend_from_slice(&warnings.to_le_bytes());
+    if let Some(info_str) = info
+        && !info_str.is_empty()
+    {
+        if lenenc_info {
+            write_lenenc_str(buf, info_str.as_bytes());
+        } else {
+            buf.extend_from_slice(info_str.as_bytes());
+        }
+    }
+}
+
 pub fn encode_ok_packet(
     affected_rows: u64,
     last_insert_id: u64,
@@ -758,20 +919,15 @@ pub fn encode_ok_packet(
     lenenc_info: bool,
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(16 + info.map_or(0, str::len));
-    buf.push(0x00);
-    write_lenenc_int(&mut buf, affected_rows);
-    write_lenenc_int(&mut buf, last_insert_id);
-    buf.extend_from_slice(&status_flags.to_le_bytes());
-    buf.extend_from_slice(&warnings.to_le_bytes());
-    if let Some(info_str) = info
-        && !info_str.is_empty()
-    {
-        if lenenc_info {
-            write_lenenc_str(&mut buf, info_str.as_bytes());
-        } else {
-            buf.extend_from_slice(info_str.as_bytes());
-        }
-    }
+    encode_ok_packet_into(
+        &mut buf,
+        affected_rows,
+        last_insert_id,
+        status_flags,
+        warnings,
+        info,
+        lenenc_info,
+    );
     buf
 }
 
@@ -787,8 +943,7 @@ pub fn encode_resultset_ok_terminator(status_flags: u16, warnings: u16) -> [u8; 
     [0xFE, 0x00, 0x00, s[0], s[1], w[0], w[1]]
 }
 
-pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(9 + message.len());
+fn encode_err_packet_into(buf: &mut Vec<u8>, errno: u16, sqlstate: &str, message: &str) {
     buf.push(0xFF);
     buf.extend_from_slice(&errno.to_le_bytes());
     buf.push(b'#');
@@ -799,18 +954,22 @@ pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
         buf.extend_from_slice(b"HY000");
     }
     buf.extend_from_slice(message.as_bytes());
+}
+
+pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(9 + message.len());
+    encode_err_packet_into(&mut buf, errno, sqlstate, message);
     buf
 }
 
-pub fn encode_column_definition(col: &ColumnMeta, schema: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64);
-    write_lenenc_str(&mut buf, b"def");
+fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &str) {
+    write_lenenc_str(buf, b"def");
     let db = if col.table.is_empty() { "" } else { schema };
-    write_lenenc_str(&mut buf, db.as_bytes());
-    write_lenenc_str(&mut buf, col.table.as_bytes());
-    write_lenenc_str(&mut buf, col.table.as_bytes());
-    write_lenenc_str(&mut buf, col.name.as_bytes());
-    write_lenenc_str(&mut buf, col.name.as_bytes());
+    write_lenenc_str(buf, db.as_bytes());
+    write_lenenc_str(buf, col.table.as_bytes());
+    write_lenenc_str(buf, col.table.as_bytes());
+    write_lenenc_str(buf, col.name.as_bytes());
+    write_lenenc_str(buf, col.name.as_bytes());
     buf.push(0x0C);
 
     let (charset, column_length, mut flags): (u16, u32, u16) = match col.col_type {
@@ -840,6 +999,11 @@ pub fn encode_column_definition(col: &ColumnMeta, schema: &str) -> Vec<u8> {
         0
     }); // decimals
     buf.extend_from_slice(&[0, 0]); // filler
+}
+
+pub fn encode_column_definition(col: &ColumnMeta, schema: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    encode_column_definition_into(&mut buf, col, schema);
     buf
 }
 
@@ -865,14 +1029,25 @@ fn write_lenenc_i64(buf: &mut Vec<u8>, value: i64) {
     write_lenenc_str(buf, &digits[idx..]);
 }
 
+fn write_lenenc_display(buf: &mut Vec<u8>, val: &Value) {
+    const STACK_CAP: usize = 64;
+    let mut stack = [0u8; STACK_CAP];
+    let mut rem = &mut stack[..];
+    if write!(rem, "{val}").is_ok() {
+        let len = STACK_CAP - rem.len();
+        write_lenenc_str(buf, &stack[..len]);
+    } else {
+        write_lenenc_str(buf, val.to_string().as_bytes());
+    }
+}
+
 fn encode_text_row_into(buf: &mut Vec<u8>, row: &[Value]) {
-    buf.clear();
     for val in row {
         match val {
             Value::Null => buf.push(0xFB),
             Value::Int(v) => write_lenenc_i64(buf, i64::from(*v)),
             Value::BigInt(v) => write_lenenc_i64(buf, *v),
-            Value::Float(_) => write_lenenc_str(buf, val.to_string().as_bytes()),
+            Value::Float(_) => write_lenenc_display(buf, val),
             Value::Text(s) => write_lenenc_str(buf, s.as_bytes()),
         }
     }
@@ -889,43 +1064,56 @@ fn session_status_flags(session: &Session) -> u16 {
     flags
 }
 
-fn write_text_resultset<W: Write>(
-    writer: &mut W,
+fn write_text_resultset_into(
+    out_buf: &mut Vec<u8>,
     mut seq: u8,
     columns: &[ColumnMeta],
     rows: &[Vec<Value>],
     schema: &str,
     deprecate_eof: bool,
     status_flags: u16,
-) -> io::Result<()> {
-    let mut count_payload = Vec::with_capacity(9);
-    write_lenenc_int(&mut count_payload, columns.len() as u64);
-    seq = write_packet(writer, seq, &count_payload)?;
+) {
+    let col_est = columns.len().saturating_mul(64).min(64 * 1024);
+    let row_est = rows
+        .len()
+        .saturating_mul(columns.len().saturating_mul(16).max(32))
+        .min(256 * 1024);
+    out_buf.reserve(col_est.saturating_add(row_est).saturating_add(32));
+
+    seq = write_packet_in_place(out_buf, seq, |buf| {
+        write_lenenc_int(buf, columns.len() as u64);
+    });
 
     for col in columns {
-        let def_payload = encode_column_definition(col, schema);
-        seq = write_packet(writer, seq, &def_payload)?;
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            encode_column_definition_into(buf, col, schema);
+        });
     }
 
     if !deprecate_eof {
         let eof = encode_eof_packet(0, status_flags);
-        seq = write_packet(writer, seq, &eof)?;
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&eof);
+        });
     }
 
-    let mut row_payload = Vec::with_capacity(columns.len().saturating_mul(24).max(64));
     for row in rows {
-        encode_text_row_into(&mut row_payload, row);
-        seq = write_packet(writer, seq, &row_payload)?;
+        seq = write_packet_in_place(out_buf, seq, |buf| {
+            encode_text_row_into(buf, row);
+        });
     }
 
     if deprecate_eof {
         let term = encode_resultset_ok_terminator(status_flags, 0);
-        write_packet(writer, seq, &term)?;
+        write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&term);
+        });
     } else {
         let eof = encode_eof_packet(0, status_flags);
-        write_packet(writer, seq, &eof)?;
+        write_packet_in_place(out_buf, seq, |buf| {
+            buf.extend_from_slice(&eof);
+        });
     }
-    Ok(())
 }
 
 /// Identifies startup/session statements safe to record verbatim in telemetry without user data.
@@ -1414,10 +1602,11 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         .with_cancel_flag(cancel_guard.flag())
         .with_cancel_registry(ctx.cancel_registry);
     let mut prepared_stmts = PreparedStmtStore::new(DEFAULT_MAX_PREPARED_STMTS);
+    let mut pkt_reader = PacketReader::new();
 
     // 7. Command phase loop.
     loop {
-        let (seq, cmd_pkt) = match read_packet(&mut conn, ctx.max_packet_bytes) {
+        let (seq, cmd_pkt) = match pkt_reader.read_packet(&mut conn, ctx.max_packet_bytes) {
             Ok(Some(pkt)) => pkt,
             Ok(None) => break,
             Err(PacketReadError::TooLarge { seq, .. }) => {
@@ -1436,10 +1625,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
 
         let reply_seq = seq.wrapping_add(1);
         let Some((&cmd, body)) = cmd_pkt.split_first() else {
-            let pkt = encode_err_packet(1235, "42000", "Empty command packet");
-            if write_packet(&mut out_buf, reply_seq, &pkt).is_err()
-                || flush_wire_buf(&mut conn, &mut out_buf).is_err()
-            {
+            write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                encode_err_packet_into(buf, 1235, "42000", "Empty command packet");
+            });
+            if flush_wire_buf(&mut conn, &mut out_buf).is_err() {
                 break;
             }
             continue;
@@ -1449,8 +1638,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             COM_QUIT => break,
             COM_PING => {
                 let status = session_status_flags(&session);
-                let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
-                write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
+                write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                    encode_ok_packet_into(buf, 0, 0, status, 0, None, lenenc_ok_info);
+                });
+                Ok(())
             }
             COM_INIT_DB => {
                 let trimmed = body.strip_suffix(&[0]).unwrap_or(body);
@@ -1463,71 +1654,113 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         match session.use_database(db_name, None) {
                             Ok(_) => {
                                 let status = session_status_flags(&session);
-                                let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
-                                write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
+                                write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                    encode_ok_packet_into(
+                                        buf,
+                                        0,
+                                        0,
+                                        status,
+                                        0,
+                                        None,
+                                        lenenc_ok_info,
+                                    );
+                                });
                             }
                             Err(err) => {
-                                let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                                write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                                write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                    encode_err_packet_into(
+                                        buf,
+                                        err.errno,
+                                        err.sqlstate,
+                                        &err.message,
+                                    );
+                                });
                             }
                         }
                     }
                     Err(_) => {
-                        let pkt = encode_err_packet(1049, "42000", "Invalid UTF-8 database name");
-                        write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
-                    }
-                }
-            }
-            COM_QUERY => match std::str::from_utf8(body) {
-                Ok(sql) => {
-                    if is_telemetry_startup_query(sql) {
-                        ctx.telemetry
-                            .record_startup_query(ctx.connection_id, sql.trim().to_owned());
-                    }
-                    let exec_res = session.execute_one(sql);
-                    cancel_guard.clear();
-                    match exec_res {
-                        Ok(QueryOutput::Exec { affected_rows, .. }) => {
-                            let status = session_status_flags(&session);
-                            let ok = encode_ok_packet(
-                                affected_rows,
-                                0,
-                                status,
-                                0,
-                                session.last_info(),
-                                lenenc_ok_info,
+                        write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                            encode_err_packet_into(
+                                buf,
+                                1049,
+                                "42000",
+                                "Invalid UTF-8 database name",
                             );
-                            write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
-                        }
-                        Ok(QueryOutput::Rows { columns, rows }) => {
-                            let status = session_status_flags(&session);
-                            write_text_resultset(
-                                &mut out_buf,
-                                reply_seq,
-                                &columns,
-                                &rows,
-                                &ctx.database,
-                                deprecate_eof,
-                                status,
-                            )
-                        }
-                        Err(err) => {
-                            let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                            write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
-                        }
+                        });
                     }
                 }
-                Err(_) => {
-                    let pkt = encode_err_packet(1064, "42000", "Query payload is not valid UTF-8");
-                    write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                Ok(())
+            }
+            COM_QUERY => {
+                match std::str::from_utf8(body) {
+                    Ok(sql) => {
+                        if is_telemetry_startup_query(sql) {
+                            ctx.telemetry
+                                .record_startup_query(ctx.connection_id, sql.trim().to_owned());
+                        }
+                        let exec_res = session.execute_one(sql);
+                        cancel_guard.clear();
+                        match exec_res {
+                            Ok(QueryOutput::Exec { affected_rows, .. }) => {
+                                let status = session_status_flags(&session);
+                                let info = session.last_info();
+                                write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                    encode_ok_packet_into(
+                                        buf,
+                                        affected_rows,
+                                        0,
+                                        status,
+                                        0,
+                                        info,
+                                        lenenc_ok_info,
+                                    );
+                                });
+                            }
+                            Ok(QueryOutput::Rows { columns, rows }) => {
+                                let status = session_status_flags(&session);
+                                write_text_resultset_into(
+                                    &mut out_buf,
+                                    reply_seq,
+                                    &columns,
+                                    &rows,
+                                    &ctx.database,
+                                    deprecate_eof,
+                                    status,
+                                );
+                            }
+                            Err(err) => {
+                                write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                    encode_err_packet_into(
+                                        buf,
+                                        err.errno,
+                                        err.sqlstate,
+                                        &err.message,
+                                    );
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                            encode_err_packet_into(
+                                buf,
+                                1064,
+                                "42000",
+                                "Query payload is not valid UTF-8",
+                            );
+                        });
+                    }
                 }
-            },
+                Ok(())
+            }
             COM_STMT_PREPARE => match std::str::from_utf8(body) {
                 Ok(sql) => {
                     if prepared_stmts.len() >= DEFAULT_MAX_PREPARED_STMTS {
                         let err = SqlError::max_prepared_stmts_exceeded(DEFAULT_MAX_PREPARED_STMTS);
-                        let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                        write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                        write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                            encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                        });
+                        Ok(())
                     } else {
                         match session.prepare_statement(sql) {
                             Ok((num_params, cols)) => {
@@ -1548,26 +1781,42 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                         .map(|_| ())
                                     }
                                     Err(err) => {
-                                        let pkt = encode_err_packet(
-                                            err.errno,
-                                            err.sqlstate,
-                                            &err.message,
-                                        );
-                                        write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                                        write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                            encode_err_packet_into(
+                                                buf,
+                                                err.errno,
+                                                err.sqlstate,
+                                                &err.message,
+                                            );
+                                        });
+                                        Ok(())
                                     }
                                 }
                             }
                             Err(err) => {
-                                let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                                write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                                write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                    encode_err_packet_into(
+                                        buf,
+                                        err.errno,
+                                        err.sqlstate,
+                                        &err.message,
+                                    );
+                                });
+                                Ok(())
                             }
                         }
                     }
                 }
                 Err(_) => {
-                    let pkt =
-                        encode_err_packet(1064, "42000", "Prepare payload is not valid UTF-8");
-                    write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                    write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                        encode_err_packet_into(
+                            buf,
+                            1064,
+                            "42000",
+                            "Prepare payload is not valid UTF-8",
+                        );
+                    });
+                    Ok(())
                 }
             },
             COM_STMT_EXECUTE => match decode_stmt_execute(body, &mut prepared_stmts) {
@@ -1577,15 +1826,19 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     match exec_res {
                         Ok(QueryOutput::Exec { affected_rows, .. }) => {
                             let status = session_status_flags(&session);
-                            let ok = encode_ok_packet(
-                                affected_rows,
-                                0,
-                                status,
-                                0,
-                                session.last_info(),
-                                lenenc_ok_info,
-                            );
-                            write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
+                            let info = session.last_info();
+                            write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                encode_ok_packet_into(
+                                    buf,
+                                    affected_rows,
+                                    0,
+                                    status,
+                                    0,
+                                    info,
+                                    lenenc_ok_info,
+                                );
+                            });
+                            Ok(())
                         }
                         Ok(QueryOutput::Rows { columns, rows }) => {
                             let status = session_status_flags(&session);
@@ -1600,14 +1853,18 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             )
                         }
                         Err(err) => {
-                            let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                            write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                            write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                            });
+                            Ok(())
                         }
                     }
                 }
                 Err(err) => {
-                    let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                    write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                    write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                        encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                    });
+                    Ok(())
                 }
             },
             COM_STMT_CLOSE => {
@@ -1621,35 +1878,43 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             COM_STMT_RESET => {
                 if body.len() < 4 {
                     let err = SqlError::invalid_stmt_args("Truncated COM_STMT_RESET packet");
-                    let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                    write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                    write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                        encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                    });
                 } else {
                     let stmt_id = u32::from_le_bytes(body[0..4].try_into().expect("4 bytes"));
                     match prepared_stmts.reset_stmt(stmt_id) {
                         Ok(()) => {
                             let status = session_status_flags(&session);
-                            let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
-                            write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
+                            write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                encode_ok_packet_into(buf, 0, 0, status, 0, None, lenenc_ok_info);
+                            });
                         }
                         Err(err) => {
-                            let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
-                            write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                            write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                                encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                            });
                         }
                     }
                 }
+                Ok(())
             }
             COM_RESET_CONNECTION => {
                 session.reset_connection();
                 prepared_stmts.clear();
                 cancel_guard.clear();
                 let status = session_status_flags(&session);
-                let ok = encode_ok_packet(0, 0, status, 0, None, lenenc_ok_info);
-                write_packet(&mut out_buf, reply_seq, &ok).map(|_| ())
+                write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                    encode_ok_packet_into(buf, 0, 0, status, 0, None, lenenc_ok_info);
+                });
+                Ok(())
             }
             other => {
-                let pkt =
-                    encode_err_packet(1235, "42000", &format!("Unsupported command 0x{other:02X}"));
-                write_packet(&mut out_buf, reply_seq, &pkt).map(|_| ())
+                let msg = format!("Unsupported command 0x{other:02X}");
+                write_packet_in_place(&mut out_buf, reply_seq, |buf| {
+                    encode_err_packet_into(buf, 1235, "42000", &msg);
+                });
+                Ok(())
             }
         };
 
@@ -1704,6 +1969,298 @@ mod tests {
             let mut pos = 0;
             assert_eq!(read_lenenc_int(&buf, &mut pos).unwrap(), n);
             assert_eq!(pos, buf.len());
+        }
+    }
+
+    struct ChunkedReader<'a> {
+        chunks: &'a [Result<&'a [u8], io::ErrorKind>],
+        idx: usize,
+        offset: usize,
+        read_calls: usize,
+    }
+
+    impl<'a> ChunkedReader<'a> {
+        fn new(chunks: &'a [Result<&'a [u8], io::ErrorKind>]) -> Self {
+            Self {
+                chunks,
+                idx: 0,
+                offset: 0,
+                read_calls: 0,
+            }
+        }
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.read_calls += 1;
+            let Some(item) = self.chunks.get(self.idx) else {
+                return Ok(0);
+            };
+            match *item {
+                Err(kind) => {
+                    self.idx += 1;
+                    self.offset = 0;
+                    Err(io::Error::new(kind, "injected error"))
+                }
+                Ok(data) => {
+                    let rem = &data[self.offset..];
+                    let n = rem.len().min(buf.len());
+                    buf[..n].copy_from_slice(&rem[..n]);
+                    self.offset += n;
+                    if self.offset == data.len() {
+                        self.idx += 1;
+                        self.offset = 0;
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packet_reader_reads_single_pipelined_drip_and_large_packets() {
+        // 1. Multiple pipelined packets fetched in a single read() call.
+        let mut wire = Vec::new();
+        write_packet(&mut wire, 0, b"\x03SELECT 1").unwrap();
+        write_packet(&mut wire, 1, b"").unwrap();
+        write_packet(&mut wire, 2, b"\x0e").unwrap();
+
+        let chunks = [Ok(wire.as_slice())];
+        let mut src = ChunkedReader::new(&chunks);
+        let mut reader = PacketReader::new();
+
+        let (seq0, p0) = reader
+            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!((seq0, p0), (0, b"\x03SELECT 1".as_slice()));
+        assert_eq!(src.read_calls, 1);
+
+        let (seq1, p1) = reader
+            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!((seq1, p1), (1, b"".as_slice()));
+        assert_eq!(src.read_calls, 1);
+
+        let (seq2, p2) = reader
+            .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!((seq2, p2), (2, b"\x0e".as_slice()));
+        assert_eq!(src.read_calls, 1);
+
+        assert!(
+            reader
+                .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Fragmented header + payload + Interrupted retries + compaction across packets.
+        let mut frag_wire = Vec::new();
+        write_packet(&mut frag_wire, 7, b"abcd").unwrap();
+        write_packet(&mut frag_wire, 8, b"efghij").unwrap();
+        let frag_chunks = [
+            Err(io::ErrorKind::Interrupted),
+            Ok(&frag_wire[..2]),
+            Ok(&frag_wire[2..5]),
+            Err(io::ErrorKind::Interrupted),
+            Ok(&frag_wire[5..10]),
+            Ok(&frag_wire[10..13]),
+            Ok(&frag_wire[13..]),
+        ];
+        let mut frag_src = ChunkedReader::new(&frag_chunks);
+        let mut frag_reader = PacketReader::new();
+        assert_eq!(
+            frag_reader
+                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap(),
+            Some((7, b"abcd".as_slice()))
+        );
+        assert_eq!(
+            frag_reader
+                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap(),
+            Some((8, b"efghij".as_slice()))
+        );
+        assert!(
+            frag_reader
+                .read_packet(&mut frag_src, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Payload larger than initial 8192-byte buffer grows safely.
+        let big_payload = vec![b'X'; PACKET_READER_INITIAL_BUF + 2048];
+        let mut big_wire = Vec::new();
+        write_packet(&mut big_wire, 3, &big_payload).unwrap();
+        let big_chunks = [Ok(&big_wire[..4096]), Ok(&big_wire[4096..])];
+        let mut big_src = ChunkedReader::new(&big_chunks);
+        let mut big_reader = PacketReader::new();
+        let (seq_big, p_big) = big_reader
+            .read_packet(&mut big_src, DEFAULT_MAX_PACKET_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(seq_big, 3);
+        assert_eq!(p_big, big_payload.as_slice());
+        assert!(
+            big_reader
+                .read_packet(&mut big_src, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn packet_reader_rejects_oversized_and_truncated_packets() {
+        let oversized_hdr = [0x05, 0x00, 0x00, 0x09];
+        let chunks = [Ok(oversized_hdr.as_slice())];
+        let mut src = ChunkedReader::new(&chunks);
+        let mut reader = PacketReader::new();
+        match reader.read_packet(&mut src, 4) {
+            Err(PacketReadError::TooLarge {
+                len: 5,
+                max: 4,
+                seq: 9,
+            }) => {}
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+
+        let trunc_hdr = [0x01, 0x00];
+        let chunks = [Ok(trunc_hdr.as_slice())];
+        let mut src = ChunkedReader::new(&chunks);
+        let mut reader = PacketReader::new();
+        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES) {
+            Err(PacketReadError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("expected UnexpectedEof, got {other:?}"),
+        }
+
+        let trunc_body = [0x0A, 0x00, 0x00, 0x01, b'a', b'b', b'c', b'd'];
+        let chunks = [Ok(trunc_body.as_slice())];
+        let mut src = ChunkedReader::new(&chunks);
+        let mut reader = PacketReader::new();
+        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES) {
+            Err(PacketReadError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("expected UnexpectedEof, got {other:?}"),
+        }
+
+        let mut wire = Vec::new();
+        write_packet(&mut wire, 0, b"ok").unwrap();
+        wire.extend_from_slice(&[0x03, 0x00]);
+        let chunks = [Ok(wire.as_slice())];
+        let mut src = ChunkedReader::new(&chunks);
+        let mut reader = PacketReader::new();
+        assert_eq!(
+            reader
+                .read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES)
+                .unwrap(),
+            Some((0, b"ok".as_slice()))
+        );
+        match reader.read_packet(&mut src, DEFAULT_MAX_PACKET_BYTES) {
+            Err(PacketReadError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("expected UnexpectedEof, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn write_packet_in_place_matches_write_packet_including_multichunk() {
+        for &(seq, payload) in &[
+            (0u8, b"".as_slice()),
+            (1, b"hello world"),
+            (255, b"wrap-seq"),
+        ] {
+            let mut expected = b"prefix".to_vec();
+            let exp_seq = write_packet(&mut expected, seq, payload).unwrap();
+
+            let mut actual = b"prefix".to_vec();
+            let act_seq = write_packet_in_place(&mut actual, seq, |buf| {
+                buf.extend_from_slice(payload);
+            });
+            assert_eq!(act_seq, exp_seq);
+            assert_eq!(actual, expected);
+        }
+
+        for extra in [0usize, 5] {
+            let big = vec![0x5Au8; MAX_MYSQL_PACKET_CHUNK + extra];
+            let mut expected = b"hdr".to_vec();
+            let exp_seq = write_packet(&mut expected, 254, &big).unwrap();
+
+            let mut actual = b"hdr".to_vec();
+            let act_seq = write_packet_in_place(&mut actual, 254, |buf| {
+                buf.extend_from_slice(&big);
+            });
+            assert_eq!(act_seq, exp_seq);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn write_text_resultset_into_matches_wire_format() {
+        let cols = [
+            ColumnMeta::new("id", "t", ColumnType::BigInt, true, true),
+            ColumnMeta::new("n", "t", ColumnType::Int, false, false),
+            ColumnMeta::new("f", "t", ColumnType::Double, false, false),
+            ColumnMeta::new("s", "t", ColumnType::Varchar(64), false, false),
+        ];
+        let rows = [
+            vec![
+                Value::BigInt(1),
+                Value::Int(-42),
+                Value::float(3.25),
+                Value::Text("alpha".to_owned()),
+            ],
+            vec![
+                Value::BigInt(i64::MIN),
+                Value::Null,
+                Value::float(f64::MAX),
+                Value::Text(String::new()),
+            ],
+        ];
+
+        for deprecate_eof in [false, true] {
+            let mut expected = Vec::new();
+            let mut seq = 1u8;
+            let mut count_payload = Vec::new();
+            write_lenenc_int(&mut count_payload, cols.len() as u64);
+            seq = write_packet(&mut expected, seq, &count_payload).unwrap();
+            for col in &cols {
+                let def = encode_column_definition(col, "app");
+                seq = write_packet(&mut expected, seq, &def).unwrap();
+            }
+            if !deprecate_eof {
+                let eof = encode_eof_packet(0, SERVER_STATUS_AUTOCOMMIT);
+                seq = write_packet(&mut expected, seq, &eof).unwrap();
+            }
+            for row in &rows {
+                let mut row_buf = Vec::new();
+                for val in row {
+                    match val {
+                        Value::Null => row_buf.push(0xFB),
+                        other => write_lenenc_str(&mut row_buf, other.to_string().as_bytes()),
+                    }
+                }
+                seq = write_packet(&mut expected, seq, &row_buf).unwrap();
+            }
+            if deprecate_eof {
+                let term = encode_resultset_ok_terminator(SERVER_STATUS_AUTOCOMMIT, 0);
+                write_packet(&mut expected, seq, &term).unwrap();
+            } else {
+                let eof = encode_eof_packet(0, SERVER_STATUS_AUTOCOMMIT);
+                write_packet(&mut expected, seq, &eof).unwrap();
+            }
+
+            let mut actual = Vec::new();
+            write_text_resultset_into(
+                &mut actual,
+                1,
+                &cols,
+                &rows,
+                "app",
+                deprecate_eof,
+                SERVER_STATUS_AUTOCOMMIT,
+            );
+            assert_eq!(actual, expected);
         }
     }
 }

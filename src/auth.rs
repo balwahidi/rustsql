@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 use std::path::{Path, PathBuf};
@@ -956,7 +956,19 @@ fn persist_accounts_atomic(
     let tmp_path = path.with_extension("auth.tmp");
     let encoded = encode_accounts(accounts);
     {
-        let mut f = File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(&encoded)?;
         f.sync_all()?;
     }
@@ -968,7 +980,7 @@ fn persist_accounts_atomic(
         } else {
             parent
         };
-        File::open(dir_path)?.sync_all()?;
+        fs::File::open(dir_path)?.sync_all()?;
     }
     Ok(())
 }
@@ -1170,6 +1182,39 @@ mod tests {
                 .errno,
             1142
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_file_created_and_persisted_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql_auth_mode_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("rustsql.auth");
+
+        let store = AccountStore::open_or_init(&path, "admin", "BootstrapSecret999!").unwrap();
+        let mode_after_init = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after_init, 0o600);
+
+        // Even if a stale .auth.tmp exists with permissive mode, atomic persist enforces 0600.
+        let tmp_path = path.with_extension("auth.tmp");
+        fs::write(&tmp_path, b"stale").unwrap();
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        store
+            .create_user("bob", None, "BobSecretPassword777!", false, None, None)
+            .unwrap();
+        let mode_after_create = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after_create, 0o600);
 
         let _ = fs::remove_dir_all(&dir);
     }

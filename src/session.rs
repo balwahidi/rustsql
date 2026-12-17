@@ -153,6 +153,73 @@ impl Deref for CatalogGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedTableMeta {
+    table_id: u32,
+    schema: Arc<TableSchema>,
+    layout_mode: TableLayoutMode,
+    has_referencing_fks: bool,
+}
+
+#[derive(Debug, Default)]
+struct SessionSchemaCache {
+    version: u64,
+    tables: HashMap<String, CachedTableMeta>,
+}
+
+impl SessionSchemaCache {
+    fn get_or_load(
+        &mut self,
+        sc: &SharedCatalog,
+        table_name: &str,
+        span: Option<Span>,
+    ) -> Result<CachedTableMeta, SqlError> {
+        let ver = sc.schema_version();
+        if self.version != ver {
+            self.tables.clear();
+            self.version = ver;
+        }
+        if let Some(cached) = self.tables.get(table_name) {
+            return Ok(cached.clone());
+        }
+        let meta = {
+            let cat = sc.lock();
+            if let Some(store) = cat.persistent_store() {
+                let e = store
+                    .get_latest_entry(table_name)
+                    .ok_or_else(|| SqlError::unknown_table(table_name, span))?;
+                let has_referencing_fks = catalog_has_referencing_fks(&cat, &e.schema.name);
+                CachedTableMeta {
+                    table_id: e.table_id,
+                    schema: Arc::new(e.schema.clone()),
+                    layout_mode: e.layout_mode,
+                    has_referencing_fks,
+                }
+            } else {
+                let tbl = cat
+                    .in_memory_tables()
+                    .expect("in-memory catalog")
+                    .get(table_name)
+                    .ok_or_else(|| SqlError::unknown_table(table_name, span))?;
+                let has_referencing_fks = catalog_has_referencing_fks(&cat, &tbl.schema.name);
+                CachedTableMeta {
+                    table_id: tbl.table_id,
+                    schema: Arc::new(tbl.schema.clone()),
+                    layout_mode: tbl.layout_mode,
+                    has_referencing_fks,
+                }
+            }
+        };
+        self.tables.insert(table_name.to_owned(), meta.clone());
+        Ok(meta)
+    }
+
+    fn invalidate(&mut self) {
+        self.tables.clear();
+        self.version = 0;
+    }
+}
+
 #[derive(Debug)]
 struct ConcurrentTx {
     tx_id: u64,
@@ -163,7 +230,6 @@ struct ConcurrentTx {
     base_staged_epoch: Option<u64>,
     counted_as_writer: bool,
     wal: Option<Arc<WalCoordinator>>,
-    schema_cache: HashMap<String, (u32, TableSchema, TableLayoutMode)>,
 }
 
 impl ConcurrentTx {
@@ -178,7 +244,6 @@ impl ConcurrentTx {
             base_staged_epoch: None,
             counted_as_writer: false,
             wal: sc.wal_coordinator().cloned(),
-            schema_cache: HashMap::new(),
         }
     }
 
@@ -212,36 +277,6 @@ impl ConcurrentTx {
         {
             self.base_staged_epoch.get_or_insert(store.staged_epoch());
         }
-    }
-
-    fn get_or_load_table_meta(
-        &mut self,
-        sc: &SharedCatalog,
-        table_name: &str,
-        span: Option<Span>,
-    ) -> Result<(u32, TableSchema, TableLayoutMode), SqlError> {
-        if let Some(cached) = self.schema_cache.get(table_name) {
-            return Ok(cached.clone());
-        }
-        let meta = {
-            let cat = sc.lock();
-            if let Some(store) = cat.persistent_store() {
-                let e = store
-                    .get_latest_entry(table_name)
-                    .ok_or_else(|| SqlError::unknown_table(table_name, span))?;
-                (e.table_id, e.schema.clone(), e.layout_mode)
-            } else {
-                let tbl = cat
-                    .in_memory_tables()
-                    .expect("in-memory catalog")
-                    .get(table_name)
-                    .ok_or_else(|| SqlError::unknown_table(table_name, span))?;
-                (tbl.table_id, tbl.schema.clone(), tbl.layout_mode)
-            }
-        };
-        self.schema_cache
-            .insert(table_name.to_owned(), meta.clone());
-        Ok(meta)
     }
 }
 
@@ -299,6 +334,7 @@ pub struct Session {
     account_store: Option<AccountStore>,
     cancel_flag: Option<Arc<AtomicBool>>,
     cancel_registry: Option<CancelRegistry>,
+    schema_cache: SessionSchemaCache,
 }
 
 impl Default for Session {
@@ -323,6 +359,7 @@ impl Session {
             account_store: None,
             cancel_flag: None,
             cancel_registry: None,
+            schema_cache: SessionSchemaCache::default(),
         }
     }
 
@@ -337,6 +374,7 @@ impl Session {
             account_store: None,
             cancel_flag: None,
             cancel_registry: None,
+            schema_cache: SessionSchemaCache::default(),
         }
     }
 
@@ -363,6 +401,7 @@ impl Session {
             account_store: None,
             cancel_flag: None,
             cancel_registry: None,
+            schema_cache: SessionSchemaCache::default(),
         }
     }
 
@@ -409,6 +448,7 @@ impl Session {
         self.config.lock_wait_timeout_ms = DEFAULT_LOCK_WAIT_TIMEOUT_MS;
         self.last_warnings.clear();
         self.last_info = None;
+        self.schema_cache.invalidate();
     }
 
     pub fn config(&self) -> &SessionConfig {
@@ -490,6 +530,7 @@ impl Session {
         }
         self.last_warnings.clear();
         self.last_info = None;
+        self.schema_cache.invalidate();
     }
 
     fn commit_active_tx(&mut self) -> Result<(), SqlError> {
@@ -1846,6 +1887,7 @@ impl Session {
                         None
                     }
                 };
+                sc.bump_schema_version();
                 let needs_cp = if let Some(ticket) = maybe_ticket {
                     sc.commit_staged_ticket_no_checkpoint(ticket)
                         .map_err(SqlError::from)?
@@ -1913,6 +1955,7 @@ impl Session {
                         (affected, None)
                     }
                 };
+                sc.bump_schema_version();
                 let needs_cp = if let Some(ticket) = maybe_ticket {
                     sc.commit_staged_ticket_no_checkpoint(ticket)
                         .map_err(SqlError::from)?
@@ -1984,6 +2027,7 @@ impl Session {
                         None
                     }
                 };
+                sc.bump_schema_version();
                 let needs_cp = if let Some(ticket) = maybe_ticket {
                     sc.commit_staged_ticket_no_checkpoint(ticket)
                         .map_err(SqlError::from)?
@@ -2074,6 +2118,7 @@ impl Session {
                         None
                     }
                 };
+                sc.bump_schema_version();
                 let needs_cp = if let Some(ticket) = maybe_ticket {
                     sc.commit_staged_ticket_no_checkpoint(ticket)
                         .map_err(SqlError::from)?
@@ -2101,8 +2146,8 @@ impl Session {
         let strict_mode = self.config.strict_mode;
 
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
-            return self.exec_shared_dml(|tx, sc, ctx| {
-                exec_insert_concurrent(tx, sc, ctx, strict_mode, stmt, params)
+            return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
+                exec_insert_concurrent(tx, sc, schema_cache, ctx, strict_mode, stmt, params)
             });
         }
 
@@ -2129,8 +2174,9 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
-            return self
-                .exec_shared_dml(|tx, sc, ctx| exec_update_concurrent(tx, sc, ctx, stmt, params));
+            return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
+                exec_update_concurrent(tx, sc, schema_cache, ctx, stmt, params)
+            });
         }
 
         if self.active_tx.is_none() && self.autocommit {
@@ -2152,8 +2198,9 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
-            return self
-                .exec_shared_dml(|tx, sc, ctx| exec_delete_concurrent(tx, sc, ctx, stmt, params));
+            return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
+                exec_delete_concurrent(tx, sc, schema_cache, ctx, stmt, params)
+            });
         }
 
         if self.active_tx.is_none() && self.autocommit {
@@ -2171,7 +2218,12 @@ impl Session {
 
     fn exec_shared_dml<F>(&mut self, f: F) -> Result<QueryOutput, SqlError>
     where
-        F: FnOnce(&mut ConcurrentTx, &SharedCatalog, EvalCtx<'_>) -> Result<QueryOutput, SqlError>,
+        F: FnOnce(
+            &mut ConcurrentTx,
+            &SharedCatalog,
+            &mut SessionSchemaCache,
+            EvalCtx<'_>,
+        ) -> Result<QueryOutput, SqlError>,
     {
         let CatalogBackend::Shared(sc_ref) = &self.catalog else {
             unreachable!("exec_shared_dml requires SharedCatalog");
@@ -2192,7 +2244,7 @@ impl Session {
             tx.ensure_schema_read(&sc);
             tx.mark_writer();
             tx.write_buf.begin_statement();
-            let output = match f(&mut tx, &sc, ctx) {
+            let output = match f(&mut tx, &sc, &mut self.schema_cache, ctx) {
                 Ok(out) => {
                     tx.write_buf.commit_statement();
                     out
@@ -2221,7 +2273,7 @@ impl Session {
             tx.ensure_schema_read(&sc);
             tx.mark_writer();
             tx.write_buf.begin_statement();
-            match f(tx, &sc, ctx) {
+            match f(tx, &sc, &mut self.schema_cache, ctx) {
                 Ok(out) => {
                     tx.write_buf.commit_statement();
                     Ok(out)
@@ -5037,13 +5089,14 @@ fn unique_key_exists_in_concurrent_tx(
 fn exec_insert_concurrent(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
+    schema_cache: &mut SessionSchemaCache,
     ctx: EvalCtx<'_>,
     strict_mode: bool,
     stmt: &InsertStmt<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
-    let (table_id, schema, layout_mode) =
-        tx.get_or_load_table_meta(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+    let meta = schema_cache.get_or_load(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+    let (table_id, schema, layout_mode) = (meta.table_id, meta.schema, meta.layout_mode);
 
     let staged =
         stage_and_validate_insert_rows(&schema, layout_mode, ctx, strict_mode, stmt, params)?;
@@ -5160,12 +5213,18 @@ struct PreparedConcurrentUpdate {
 fn exec_update_concurrent(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
+    schema_cache: &mut SessionSchemaCache,
     ctx: EvalCtx<'_>,
     stmt: &UpdateStmt<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
-    let (table_id, schema, layout_mode) =
-        tx.get_or_load_table_meta(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+    let meta = schema_cache.get_or_load(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+    let (table_id, schema, layout_mode, has_referencing_fks) = (
+        meta.table_id,
+        meta.schema,
+        meta.layout_mode,
+        meta.has_referencing_fks,
+    );
 
     // Validate SET columns & expressions and WHERE upfront (zero locks needed).
     let mut target_cols = Vec::with_capacity(stmt.assignments.len());
@@ -5421,12 +5480,11 @@ fn exec_update_concurrent(
         }
     }
 
-    // 5b. Foreign key enforcement on concurrent UPDATE (fast-path skipped when no FKs involve this table).
-    if changed_rows > 0 {
+    // 5b. Foreign key enforcement on concurrent UPDATE (fast-path skipped with zero L2 lock
+    // when neither outgoing nor incoming FKs involve this table; SchemaLock::read blocks DDL).
+    if changed_rows > 0 && (!schema.foreign_keys.is_empty() || has_referencing_fks) {
         let mut cat = sc.lock();
-        if !schema.foreign_keys.is_empty() || catalog_has_referencing_fks(&cat, &schema.name) {
-            check_update_fks_concurrent(&mut cat, tx, table_id, &schema, layout_mode, &prepared)?;
-        }
+        check_update_fks_concurrent(&mut cat, tx, table_id, &schema, layout_mode, &prepared)?;
     }
 
     // 6. Buffer validated row changes into private `TxWriteBuffer`!
@@ -5462,12 +5520,18 @@ fn exec_update_concurrent(
 fn exec_delete_concurrent(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
+    schema_cache: &mut SessionSchemaCache,
     ctx: EvalCtx<'_>,
     stmt: &DeleteStmt<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
-    let (table_id, schema, layout_mode) =
-        tx.get_or_load_table_meta(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+    let meta = schema_cache.get_or_load(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
+    let (table_id, schema, layout_mode, has_referencing_fks) = (
+        meta.table_id,
+        meta.schema,
+        meta.layout_mode,
+        meta.has_referencing_fks,
+    );
 
     if let Some(ref w) = stmt.where_clause {
         validate_single_table_expr(w, Some(&schema), ctx, params, "where clause")?;
@@ -5542,11 +5606,7 @@ fn exec_delete_concurrent(
 
     let count = to_delete.len() as u64;
     if count > 0 {
-        let has_refs = {
-            let cat = sc.lock();
-            catalog_has_referencing_fks(&cat, &schema.name)
-        };
-        if !has_refs {
+        if !has_referencing_fks {
             for (ck, _) in to_delete {
                 tx.write_buf.record_delete(table_id, ck)?;
             }

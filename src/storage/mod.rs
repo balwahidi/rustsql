@@ -259,7 +259,7 @@ struct StagedTx {
     commit_lsn: u64,
     dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
     superblock: Option<Superblock>,
-    entries: Option<BTreeMap<String, CatalogEntry>>,
+    entries: Option<Arc<BTreeMap<String, CatalogEntry>>>,
 }
 
 /// Persistent table and catalog storage engine backed by checksummed 8 KiB B+ tree pages,
@@ -267,7 +267,7 @@ struct StagedTx {
 #[derive(Debug)]
 pub struct PersistentStore {
     pager: Pager,
-    entries: BTreeMap<String, CatalogEntry>,
+    entries: Arc<BTreeMap<String, CatalogEntry>>,
     staged: VecDeque<StagedTx>,
     staged_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
     staged_epoch: u64,
@@ -361,7 +361,7 @@ impl PersistentStore {
 
         let store = Self {
             pager,
-            entries,
+            entries: Arc::new(entries),
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
@@ -407,7 +407,7 @@ impl PersistentStore {
 
         Ok(Self {
             pager,
-            entries,
+            entries: Arc::new(entries),
             staged: VecDeque::new(),
             staged_pages: HashMap::new(),
             staged_epoch: 0,
@@ -510,7 +510,7 @@ impl PersistentStore {
         *self.pager.superblock()
     }
 
-    fn latest_entries_for_writer(&self) -> &BTreeMap<String, CatalogEntry> {
+    fn latest_entries_for_writer(&self) -> &Arc<BTreeMap<String, CatalogEntry>> {
         for tx in self.staged.iter().rev() {
             if let Some(ref entries) = tx.entries {
                 return entries;
@@ -519,7 +519,8 @@ impl PersistentStore {
         &self.entries
     }
 
-    /// Creates a new private `TxOverlay` snapshotting the latest committed/staged state.
+    /// Creates a new private `TxOverlay` snapshotting the latest committed/staged state in O(1)
+    /// via copy-on-write `Arc::clone` of the catalog map.
     pub fn begin_overlay(&self) -> Result<TxOverlay, StorageError> {
         if let Some(ref halted) = self.halted_error {
             return Err(StorageError::WalHalted(halted.clone()));
@@ -531,7 +532,7 @@ impl PersistentStore {
         }
         Ok(TxOverlay::new(
             self.latest_superblock_for_writer(),
-            self.latest_entries_for_writer().clone(),
+            Arc::clone(self.latest_entries_for_writer()),
             self.staged_epoch,
             self.max_tx_dirty_pages,
         ))
@@ -1045,16 +1046,15 @@ impl PersistentStore {
             if key_muts.is_empty() {
                 continue;
             }
-            let entry = overlay
-                .staged_entries
+            let entries_arc = Arc::clone(&overlay.staged_entries);
+            let entry = entries_arc
                 .values()
                 .find(|e| e.table_id == table_id)
                 .ok_or_else(|| StorageError::CorruptPage {
                     page_id: 0,
                     reason: format!("missing catalog entry for table_id {table_id}"),
-                })?
-                .clone();
-            let table_name = entry.schema.name.clone();
+                })?;
+            let table_name = entry.schema.name.as_str();
             let has_pk = entry.schema.pk_index.is_some();
 
             let mut deletes: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
@@ -1065,7 +1065,7 @@ impl PersistentStore {
             for (canonical_key, mutation) in key_muts {
                 if has_pk {
                     let existing =
-                        self.get_keyed_row_by_pk_in_tx(Some(overlay), &table_name, canonical_key)?;
+                        self.get_keyed_row_by_pk_in_tx(Some(overlay), table_name, canonical_key)?;
                     match (mutation, existing) {
                         (RowMutation::Delete, Some((primary_key, old_row))) => {
                             before_images.push(BeforeImage {
@@ -1161,18 +1161,18 @@ impl PersistentStore {
             }
 
             if !deletes.is_empty() {
-                self.delete_rows_in_tx(overlay, &table_name, &deletes)?;
+                self.delete_rows_in_tx(overlay, table_name, &deletes)?;
             }
             if !updates.is_empty() {
-                self.apply_row_updates_in_tx(overlay, &table_name, updates)?;
+                self.apply_row_updates_in_tx(overlay, table_name, updates)?;
             }
             if !inserts.is_empty() {
-                self.insert_rows_in_tx(overlay, &table_name, inserts)?;
+                self.insert_rows_in_tx(overlay, table_name, inserts)?;
             }
             if !heap_inserts.is_empty() {
                 let start_slot = overlay
                     .staged_entries
-                    .get(&table_name)
+                    .get(table_name)
                     .expect("validated table")
                     .next_row_id;
                 for i in 0..heap_inserts.len() {
@@ -1185,7 +1185,7 @@ impl PersistentStore {
                 }
                 let rows: Vec<(Option<Vec<u8>>, Vec<Value>)> =
                     heap_inserts.into_iter().map(|r| (None, r)).collect();
-                self.insert_rows_in_tx(overlay, &table_name, rows)?;
+                self.insert_rows_in_tx(overlay, table_name, rows)?;
             }
         }
 
@@ -1675,7 +1675,7 @@ impl PersistentStore {
         overlay.has_writes = true;
 
         let name = schema.name.clone();
-        overlay.staged_entries.insert(
+        Arc::make_mut(&mut overlay.staged_entries).insert(
             name,
             CatalogEntry {
                 table_id,
@@ -1742,7 +1742,7 @@ impl PersistentStore {
         };
         index.root_page_id = idx_root;
 
-        if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+        if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
             e.schema.indexes.push(index);
         }
         overlay.catalog_dirty = true;
@@ -1758,12 +1758,12 @@ impl PersistentStore {
         idx_pos: usize,
     ) -> Result<(), StorageError> {
         let idx_root = {
-            let entry = overlay.staged_entries.get_mut(table_name).ok_or_else(|| {
-                StorageError::CorruptPage {
+            let entry = Arc::make_mut(&mut overlay.staged_entries)
+                .get_mut(table_name)
+                .ok_or_else(|| StorageError::CorruptPage {
                     page_id: 0,
                     reason: format!("missing catalog entry for table '{table_name}'"),
-                }
-            })?;
+                })?;
             entry.schema.indexes.remove(idx_pos).root_page_id
         };
         {
@@ -1853,7 +1853,7 @@ impl PersistentStore {
         if let Some(idx) = new_unique_idx {
             new_schema.indexes.push(idx);
         }
-        if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+        if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
             e.root_page_id = root;
             e.schema = new_schema;
         }
@@ -1964,7 +1964,7 @@ impl PersistentStore {
         }
 
         new_schema.indexes = kept_indexes;
-        if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+        if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
             e.root_page_id = root;
             e.schema = new_schema;
         }
@@ -1981,17 +1981,16 @@ impl PersistentStore {
         old_name: &str,
         new_name: &str,
     ) -> Result<(), StorageError> {
-        let mut entry =
-            overlay
-                .staged_entries
-                .remove(old_name)
-                .ok_or_else(|| StorageError::CorruptPage {
-                    page_id: 0,
-                    reason: format!("missing catalog entry for table '{old_name}'"),
-                })?;
+        let entries_mut = Arc::make_mut(&mut overlay.staged_entries);
+        let mut entry = entries_mut
+            .remove(old_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{old_name}'"),
+            })?;
         entry.schema.name = new_name.to_owned();
-        overlay.staged_entries.insert(new_name.to_owned(), entry);
-        for e in overlay.staged_entries.values_mut() {
+        entries_mut.insert(new_name.to_owned(), entry);
+        for e in entries_mut.values_mut() {
             for fk in &mut e.schema.foreign_keys {
                 if fk.ref_table.eq_ignore_ascii_case(old_name) {
                     fk.ref_table = new_name.to_owned();
@@ -2010,12 +2009,12 @@ impl PersistentStore {
         table_name: &str,
         fk: ForeignKeyDef,
     ) -> Result<(), StorageError> {
-        let entry = overlay.staged_entries.get_mut(table_name).ok_or_else(|| {
-            StorageError::CorruptPage {
+        let entry = Arc::make_mut(&mut overlay.staged_entries)
+            .get_mut(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
-            }
-        })?;
+            })?;
         entry.schema.foreign_keys.push(fk);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
@@ -2029,12 +2028,12 @@ impl PersistentStore {
         table_name: &str,
         fk_pos: usize,
     ) -> Result<(), StorageError> {
-        let entry = overlay.staged_entries.get_mut(table_name).ok_or_else(|| {
-            StorageError::CorruptPage {
+        let entry = Arc::make_mut(&mut overlay.staged_entries)
+            .get_mut(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
-            }
-        })?;
+            })?;
         entry.schema.foreign_keys.remove(fk_pos);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
@@ -2049,14 +2048,13 @@ impl PersistentStore {
         table_name: &str,
         rows: Vec<(Option<Vec<u8>>, Vec<Value>)>,
     ) -> Result<(), StorageError> {
-        let entry = overlay
-            .staged_entries
+        let entries_arc = Arc::clone(&overlay.staged_entries);
+        let entry = entries_arc
             .get(table_name)
             .ok_or_else(|| StorageError::CorruptPage {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+            })?;
 
         let mut root = entry.root_page_id;
         let mut pk_map_root = entry.pk_index_root_page;
@@ -2140,15 +2138,16 @@ impl PersistentStore {
             || pk_map_root != entry.pk_index_root_page
             || next_row_id != entry.next_row_id
             || idx_roots != old_idx_roots;
-        if let Some(e) = overlay.staged_entries.get_mut(table_name) {
-            e.root_page_id = root;
-            e.pk_index_root_page = pk_map_root;
-            e.next_row_id = next_row_id;
-            for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
-                idx.root_page_id = new_r;
-            }
-        }
+        drop(entries_arc);
         if catalog_changed {
+            if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
+                e.root_page_id = root;
+                e.pk_index_root_page = pk_map_root;
+                e.next_row_id = next_row_id;
+                for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
+                    idx.root_page_id = new_r;
+                }
+            }
             overlay.catalog_dirty = true;
             self.persist_catalog_in_tx(overlay)?;
         }
@@ -2163,14 +2162,13 @@ impl PersistentStore {
         table_name: &str,
         updates: Vec<RowUpdateOp>,
     ) -> Result<(), StorageError> {
-        let entry = overlay
-            .staged_entries
+        let entries_arc = Arc::clone(&overlay.staged_entries);
+        let entry = entries_arc
             .get(table_name)
             .ok_or_else(|| StorageError::CorruptPage {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+            })?;
 
         let mut root = entry.root_page_id;
         let mut pk_map_root = entry.pk_index_root_page;
@@ -2283,8 +2281,9 @@ impl PersistentStore {
         let catalog_changed = root != entry.root_page_id
             || pk_map_root != entry.pk_index_root_page
             || idx_roots != old_idx_roots;
+        drop(entries_arc);
         if catalog_changed {
-            if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+            if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
                 e.root_page_id = root;
                 e.pk_index_root_page = pk_map_root;
                 for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
@@ -2308,14 +2307,13 @@ impl PersistentStore {
         if rows.is_empty() {
             return Ok(());
         }
-        let entry = overlay
-            .staged_entries
+        let entries_arc = Arc::clone(&overlay.staged_entries);
+        let entry = entries_arc
             .get(table_name)
             .ok_or_else(|| StorageError::CorruptPage {
                 page_id: 0,
                 reason: format!("missing catalog entry for table '{table_name}'"),
-            })?
-            .clone();
+            })?;
 
         let mut root = entry.root_page_id;
         let mut pk_map_root = entry.pk_index_root_page;
@@ -2360,8 +2358,9 @@ impl PersistentStore {
         let catalog_changed = root != entry.root_page_id
             || pk_map_root != entry.pk_index_root_page
             || idx_roots != old_idx_roots;
+        drop(entries_arc);
         if catalog_changed {
-            if let Some(e) = overlay.staged_entries.get_mut(table_name) {
+            if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
                 e.root_page_id = root;
                 e.pk_index_root_page = pk_map_root;
                 for (idx, new_r) in e.schema.indexes.iter_mut().zip(idx_roots) {
@@ -2390,7 +2389,7 @@ impl PersistentStore {
         if roots.is_empty() {
             return Ok(());
         }
-        overlay.staged_entries.clear();
+        Arc::make_mut(&mut overlay.staged_entries).clear();
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             for root in roots {
@@ -3132,22 +3131,51 @@ fn scan_pk_chunk_with_pager<P: PageAccess + ?Sized>(
                 Ok(true)
             },
         )?;
-        let mut out = Vec::with_capacity(rids.len());
-        for rid in &rids {
-            let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
-                decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
-            })?
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: entry.root_page_id,
-                reason: format!(
-                    "PK map points to missing RowID in table '{}'",
-                    entry.schema.name
-                ),
-            })?;
-            if let Some(row) = row_opt {
-                out.push(row);
+        let out = if rids.len() >= 16 {
+            let mut order: Vec<([u8; 8], usize)> =
+                rids.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+            order.sort_unstable_by_key(|&(rid, _)| rid);
+            let mut slots: Vec<Option<Vec<Value>>> = vec![None; rids.len()];
+            let mut leaf_hint: Option<u32> = None;
+            for (rid, orig_idx) in order {
+                let row_opt = BTree::get_with_leaf_hint(
+                    pager,
+                    entry.root_page_id,
+                    &rid,
+                    &mut leaf_hint,
+                    |val_bytes| {
+                        decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+                    },
+                )?
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: entry.root_page_id,
+                    reason: format!(
+                        "PK map points to missing RowID in table '{}'",
+                        entry.schema.name
+                    ),
+                })?;
+                slots[orig_idx] = row_opt;
             }
-        }
+            slots.into_iter().flatten().collect()
+        } else {
+            let mut out = Vec::with_capacity(rids.len());
+            for rid in &rids {
+                let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
+                    decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+                })?
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: entry.root_page_id,
+                    reason: format!(
+                        "PK map points to missing RowID in table '{}'",
+                        entry.schema.name
+                    ),
+                })?;
+                if let Some(row) = row_opt {
+                    out.push(row);
+                }
+            }
+            out
+        };
         Ok((out, last_pk))
     } else {
         let mut out = Vec::with_capacity(chunk_limit.min(1024));
@@ -3308,28 +3336,59 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                 Ok(true)
             },
         )?;
-        let mut out = Vec::with_capacity(rids.len());
-        for rid in &rids {
-            let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
-                decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
-            })?
-            .ok_or_else(|| StorageError::CorruptPage {
-                page_id: entry.root_page_id,
-                reason: format!(
-                    "secondary index '{}.{}' points to missing primary row",
-                    entry.schema.name, idx_def.name
-                ),
-            })?;
-            if let Some(row) = row_opt {
-                out.push(row);
-                if !prefix_group_limit
-                    && let Some(lim) = limit
-                    && out.len() >= lim
-                {
-                    break;
+        let out = if rids.len() >= 16 && filter.is_none() {
+            let mut order: Vec<([u8; 8], usize)> =
+                rids.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+            order.sort_unstable_by_key(|&(rid, _)| rid);
+            let mut out: Vec<Vec<Value>> = vec![Vec::new(); rids.len()];
+            let mut leaf_hint: Option<u32> = None;
+            for (rid, orig_idx) in order {
+                let row_opt = BTree::get_with_leaf_hint(
+                    pager,
+                    entry.root_page_id,
+                    &rid,
+                    &mut leaf_hint,
+                    |val_bytes| {
+                        decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, None)
+                    },
+                )?
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: entry.root_page_id,
+                    reason: format!(
+                        "secondary index '{}.{}' points to missing primary row",
+                        entry.schema.name, idx_def.name
+                    ),
+                })?;
+                if let Some(row) = row_opt {
+                    out[orig_idx] = row;
                 }
             }
-        }
+            out
+        } else {
+            let mut out = Vec::with_capacity(rids.len());
+            for rid in &rids {
+                let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
+                    decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+                })?
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: entry.root_page_id,
+                    reason: format!(
+                        "secondary index '{}.{}' points to missing primary row",
+                        entry.schema.name, idx_def.name
+                    ),
+                })?;
+                if let Some(row) = row_opt {
+                    out.push(row);
+                    if !prefix_group_limit
+                        && let Some(lim) = limit
+                        && out.len() >= lim
+                    {
+                        break;
+                    }
+                }
+            }
+            out
+        };
         return Ok(out);
     }
 

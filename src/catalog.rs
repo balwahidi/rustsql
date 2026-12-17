@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Keys;
 use std::ops::Bound;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::SqlError;
@@ -1301,6 +1302,7 @@ pub struct SharedCatalog {
     lock_mgr: Arc<RowLockManager>,
     mvcc: Arc<MvccVersionStore>,
     wal: Option<Arc<WalCoordinator>>,
+    schema_version: Arc<AtomicU64>,
 }
 
 impl Default for SharedCatalog {
@@ -1332,6 +1334,7 @@ impl SharedCatalog {
             lock_mgr: Arc::new(RowLockManager::new()),
             mvcc: Arc::new(MvccVersionStore::new()),
             wal,
+            schema_version: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -1343,6 +1346,14 @@ impl SharedCatalog {
 
     pub fn schema_lock(&self) -> &Arc<SchemaLock> {
         &self.schema_lock
+    }
+
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version.load(Ordering::Acquire)
+    }
+
+    pub fn bump_schema_version(&self) {
+        self.schema_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn checkpoint_gate(&self) -> &Arc<SchemaLock> {
@@ -1509,6 +1520,7 @@ impl SharedCatalog {
         let _guard = self.write_gate.acquire();
         self.lock().clear();
         self.mvcc.clear();
+        self.bump_schema_version();
     }
 
     pub fn table_count(&self) -> usize {
