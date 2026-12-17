@@ -1402,17 +1402,21 @@ fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), SqlError> {
         SqlError::storage(format!("failed to open '{}' for copy: {e}", src.display()))
     })?;
     let src_perms = src_file.metadata().ok().map(|m| m.permissions());
-    let mut dst_file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(dst)
-        .map_err(|e| {
-            SqlError::storage(format!(
-                "failed to create '{}' for copy: {e}",
-                dst.display()
-            ))
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    // Restrict newly created files to owner-only (0600) before writing any bytes so
+    // secret files like `rustsql.auth` are never momentarily world-readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst_file = opts.open(dst).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to create '{}' for copy: {e}",
+            dst.display()
+        ))
+    })?;
     std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
         SqlError::storage(format!(
             "failed to copy '{}' to '{}': {e}",

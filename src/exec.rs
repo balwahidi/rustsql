@@ -4300,6 +4300,7 @@ pub fn execute_select(
     if stmt.joins.is_empty()
         && stmt.group_by.is_empty()
         && stmt.having.is_none()
+        && stmt.order_by.is_empty()
         && !stmt.distinct
         && expanded.len() == 1
         && matches!(
