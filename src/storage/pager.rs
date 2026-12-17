@@ -107,12 +107,19 @@ impl FilePageStore {
         let _ = lock_file.flush();
 
         let db_path = dir.join(DB_FILE_NAME);
+        let db_existed = db_path.exists();
         let db_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&db_path)?;
+        #[cfg(unix)]
+        if !db_existed {
+            File::open(&dir)?.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        let _ = db_existed;
 
         Ok(Self {
             data_dir: dir,

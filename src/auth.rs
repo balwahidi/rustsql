@@ -961,6 +961,15 @@ fn persist_accounts_atomic(
         f.sync_all()?;
     }
     fs::rename(&tmp_path, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        File::open(dir_path)?.sync_all()?;
+    }
     Ok(())
 }
 

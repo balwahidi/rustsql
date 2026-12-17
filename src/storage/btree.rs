@@ -1075,6 +1075,121 @@ impl BTree {
         Ok(search_leaf(page, leaf_id, key)?.is_ok())
     }
 
+    /// O(log N) existence check returning `true` iff at least one key exists in
+    /// `[start_key..end_key]` without allocating key/value buffers or touching overflow pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn has_key_in_range<P: PageAccess + ?Sized>(
+        pager: &mut P,
+        root_page_id: u32,
+        start_key: Option<&[u8]>,
+        start_inclusive: bool,
+        end_key: Option<&[u8]>,
+        end_inclusive: bool,
+    ) -> Result<bool, StorageError> {
+        if let (Some(sk), Some(ek)) = (start_key, end_key) {
+            match sk.cmp(ek) {
+                Ordering::Greater => return Ok(false),
+                Ordering::Equal if !start_inclusive || !end_inclusive => return Ok(false),
+                _ => {}
+            }
+        }
+
+        let (mut cur, mut start_slot) = if let Some(sk) = start_key {
+            let leaf_id = Self::find_leaf(pager, root_page_id, sk)?;
+            let page = pager.read_page(leaf_id)?;
+            let slot_idx = match search_leaf(page, leaf_id, sk)? {
+                Ok(idx) => {
+                    if start_inclusive {
+                        idx
+                    } else {
+                        idx + 1
+                    }
+                }
+                Err(idx) => idx,
+            };
+            (leaf_id, slot_idx)
+        } else {
+            let mut leaf_id = root_page_id;
+            let mut found_leaf = false;
+            for _ in 0..MAX_TREE_DEPTH {
+                let page = pager.read_page(leaf_id)?;
+                let header = PageHeader::decode(page, leaf_id)?;
+                match header.page_type {
+                    PageType::BTreeLeaf => {
+                        found_leaf = true;
+                        break;
+                    }
+                    PageType::BTreeInternal => {
+                        let left = header.aux1;
+                        if left == INVALID_PAGE_ID {
+                            return Err(StorageError::CorruptPage {
+                                page_id: leaf_id,
+                                reason: "internal node has invalid leftmost_child 0".to_owned(),
+                            });
+                        }
+                        leaf_id = left;
+                    }
+                    other => {
+                        return Err(StorageError::CorruptPage {
+                            page_id: leaf_id,
+                            reason: format!(
+                                "unexpected page type {other:?} descending to leftmost leaf"
+                            ),
+                        });
+                    }
+                }
+            }
+            if !found_leaf {
+                return Err(StorageError::CorruptPage {
+                    page_id: root_page_id,
+                    reason: format!("B+ tree depth exceeded maximum {MAX_TREE_DEPTH}"),
+                });
+            }
+            (leaf_id, 0usize)
+        };
+
+        let max_leaves = pager.superblock().total_pages;
+        let mut visited_leaves = 0u32;
+        while cur != INVALID_PAGE_ID {
+            if visited_leaves >= max_leaves {
+                return Err(StorageError::CorruptPage {
+                    page_id: cur,
+                    reason: "cycle detected in leaf sibling chain".to_owned(),
+                });
+            }
+            visited_leaves += 1;
+
+            let page = pager.read_page(cur)?;
+            let header = PageHeader::decode(page, cur)?;
+            if header.page_type != PageType::BTreeLeaf {
+                return Err(StorageError::CorruptPage {
+                    page_id: cur,
+                    reason: format!(
+                        "expected BTreeLeaf in range exists check, got {:?}",
+                        header.page_type
+                    ),
+                });
+            }
+            let (cc, fe) = unpack_aux0(header.aux0);
+            let (count, free_end) = validate_slotted_layout(cur, cc, fe)?;
+            if start_slot < count {
+                let (off, len) = read_slot(page, cur, count, free_end, start_slot)?;
+                let cell = parse_leaf_cell(&page[off..off + len], cur)?;
+                if let Some(ek) = end_key {
+                    return Ok(match cell.key.cmp(ek) {
+                        Ordering::Less => true,
+                        Ordering::Equal => end_inclusive,
+                        Ordering::Greater => false,
+                    });
+                }
+                return Ok(true);
+            }
+            cur = header.aux2;
+            start_slot = 0;
+        }
+        Ok(false)
+    }
+
     /// Inserts or upserts `(key, value)` into the B+ tree.
     ///
     /// Returns `(new_root_page_id, existed)`. When `overwrite` is `false` and `key` already

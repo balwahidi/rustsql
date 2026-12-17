@@ -789,6 +789,51 @@ pub fn decode_index_col(
     }
 }
 
+/// Returns the leading encoded column byte slice (including its null-prefix byte) from a secondary
+/// index key without allocating or decoding `Value`s. Used for tie-group top-K pushdown.
+pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u8], StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
+    let tag = *bytes
+        .first()
+        .ok_or_else(|| corrupt("empty secondary index key".to_owned()))?;
+    match tag {
+        INDEX_NULL_PREFIX => Ok(&bytes[..1]),
+        INDEX_NON_NULL_PREFIX => match col_type {
+            ColumnType::Int => bytes
+                .get(..5)
+                .ok_or_else(|| corrupt("truncated INT leading index column".to_owned())),
+            ColumnType::BigInt | ColumnType::Double => bytes
+                .get(..9)
+                .ok_or_else(|| corrupt("truncated 8B leading index column".to_owned())),
+            ColumnType::Varchar(_) => {
+                let mut pos = 1usize;
+                while pos < bytes.len() {
+                    if bytes[pos] == 0x00 {
+                        let next = *bytes.get(pos + 1).ok_or_else(|| {
+                            corrupt("truncated escape in leading index string".to_owned())
+                        })?;
+                        pos += 2;
+                        if next == 0x00 {
+                            return Ok(&bytes[..pos]);
+                        }
+                        if next != 0x01 {
+                            return Err(corrupt(format!(
+                                "invalid escape byte 0x{next:02x} in leading index string"
+                            )));
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                }
+                Err(corrupt("unterminated leading index string".to_owned()))
+            }
+        },
+        other => Err(corrupt(format!(
+            "invalid null-prefix tag 0x{other:02x} in leading index key"
+        ))),
+    }
+}
+
 /// Encodes a non-null primary key value into a self-delimiting suffix for Clustered secondary indexes.
 pub fn encode_pk_locator(
     out: &mut Vec<u8>,

@@ -16,7 +16,7 @@ use rustsql::storage::pager::DB_FILE_NAME;
 use rustsql::{
     Catalog, ErrorCategory, FaultDiskBackend, LoopbackServer, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_LONG,
     MYSQL_TYPE_LONGLONG, PersistentStore, PersistentStoreConfig, QueryOutput, RecoveryReport,
-    ServerConfig, Session, SessionConfig, StorageError, TableLayoutMode, Value,
+    ServerConfig, Session, SessionConfig, SharedCatalog, StorageError, TableLayoutMode, Value,
 };
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -1428,4 +1428,321 @@ fn stage5_queries_over_live_mysql_wire_protocol() {
         c.quit();
         srv.shutdown();
     }
+}
+
+// ============================================================================
+// 7. Q2 Tie-Breaker Prefix-Group Top-K Pushdown & Alias Shadowing + MVCC Oracle
+// ============================================================================
+
+#[test]
+fn q2_tie_breaker_prefix_group_limit_matches_full_scan_oracle() {
+    let dir = TempDir::new("q2_tie_breaker");
+    let shared = SharedCatalog::open(dir.path()).unwrap();
+    let mut s = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
+
+    // Wide-PK RowId table (`VARCHAR(36)` PK) with duplicate prices spanning the LIMIT boundary.
+    s.execute_one(
+        "CREATE TABLE wide_items (\
+            id VARCHAR(36) PRIMARY KEY, \
+            sku VARCHAR(32) NOT NULL, \
+            price INT NOT NULL, \
+            bio VARCHAR(256) NOT NULL, \
+            INDEX idx_price (price)\
+        );",
+    )
+    .unwrap();
+    // Clustered table (`INT` PK) with secondary index on `price`.
+    s.execute_one(
+        "CREATE TABLE clust_items (\
+            id INT PRIMARY KEY, \
+            sku VARCHAR(32) NOT NULL, \
+            price INT NOT NULL, \
+            INDEX idx_cprice (price)\
+        );",
+    )
+    .unwrap();
+
+    // Insert 120 rows where prices intentionally tie heavily around the LIMIT 25 boundary:
+    // - 10 rows at price 100
+    // - 30 rows at price 200 (spans boundary 25 with out-of-order UUID keys!)
+    // - 40 rows at price 300
+    // - 40 rows at price 400..440
+    s.execute_one("BEGIN;").unwrap();
+    let mut rng = XorShift64::new(0x0002_CAFE_BEEF_1729);
+    for i in 0..120i32 {
+        let id = rng.next_uuid();
+        let price = if i < 10 {
+            100
+        } else if i < 40 {
+            200
+        } else if i < 80 {
+            300
+        } else {
+            400 + (i - 80)
+        };
+        let sku = format!("SKU-{i:04}");
+        let bio = format!("payload-{i:04}-{}", "x".repeat(180));
+        s.execute_with_params(
+            "INSERT INTO wide_items (id, sku, price, bio) VALUES (?, ?, ?, ?);",
+            &[
+                Value::Text(id),
+                Value::Text(sku.clone()),
+                Value::Int(price),
+                Value::Text(bio),
+            ],
+        )
+        .unwrap();
+        s.execute_with_params(
+            "INSERT INTO clust_items (id, sku, price) VALUES (?, ?, ?);",
+            &[Value::Int(1000 - i), Value::Text(sku), Value::Int(price)],
+        )
+        .unwrap();
+    }
+    s.execute_one("COMMIT;").unwrap();
+
+    let queries = [
+        // Exact Devin Q2 tie-breaker pattern on RowId wide-PK table:
+        "SELECT id, sku, price FROM wide_items WHERE price BETWEEN 100 AND 500 ORDER BY price, id LIMIT 25;",
+        "SELECT id, sku, price FROM wide_items WHERE price >= 100 AND price <= 500 ORDER BY price ASC, id DESC LIMIT 25;",
+        "SELECT id, sku, price FROM wide_items WHERE price BETWEEN 100 AND 500 ORDER BY price, id LIMIT 25 OFFSET 12;",
+        "SELECT id, sku, price FROM wide_items WHERE price BETWEEN 100 AND 500 ORDER BY price, sku LIMIT 25;",
+        // Alias shadowing guard: `id AS price` must sort by `id`, NOT index `price`!
+        "SELECT id AS price, sku FROM wide_items WHERE price BETWEEN 100 AND 500 ORDER BY price LIMIT 25;",
+        // Clustered table exact index-order `(price, id)` AND reversed tie-breaker:
+        "SELECT id, sku, price FROM clust_items WHERE price BETWEEN 100 AND 500 ORDER BY price, id LIMIT 25;",
+        "SELECT id, sku, price FROM clust_items WHERE price BETWEEN 100 AND 500 ORDER BY price ASC, id DESC LIMIT 25 OFFSET 8;",
+        // LIMIT 0 edge case:
+        "SELECT id, sku, price FROM wide_items WHERE price BETWEEN 100 AND 500 ORDER BY price, id LIMIT 0;",
+    ];
+
+    for sql in &queries {
+        s.config_mut().force_full_scan = false;
+        let idx_res = s.execute_one(sql).unwrap();
+        s.config_mut().force_full_scan = true;
+        let scan_res = s.execute_one(sql).unwrap();
+        s.config_mut().force_full_scan = false;
+        assert_eq!(idx_res, scan_res, "Q2 oracle mismatch on: {sql}");
+    }
+
+    // MVCC REPEATABLE READ snapshot test: Session A starts snapshot, Session B inserts a
+    // smaller-UUID row at price=200 and commits; Session A must still match full-scan oracle!
+    let mut sess_a = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
+    let mut sess_b = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
+    sess_a.execute_one("BEGIN;").unwrap();
+    let q2 = "SELECT id, sku, price FROM wide_items WHERE price BETWEEN 100 AND 500 ORDER BY price, id LIMIT 25;";
+    let before_a = sess_a.execute_one(q2).unwrap();
+
+    sess_b
+        .execute_one(
+            "INSERT INTO wide_items (id, sku, price, bio) VALUES \
+             ('00000000-0000-4000-8000-000000000001', 'NEW-MIN', 200, 'fresh');",
+        )
+        .unwrap();
+
+    // Session A's snapshot MUST NOT see Session B's newly committed row.
+    sess_a.config_mut().force_full_scan = false;
+    let after_a_idx = sess_a.execute_one(q2).unwrap();
+    sess_a.config_mut().force_full_scan = true;
+    let after_a_scan = sess_a.execute_one(q2).unwrap();
+    sess_a.config_mut().force_full_scan = false;
+    assert_eq!(after_a_idx, before_a);
+    assert_eq!(after_a_idx, after_a_scan);
+    sess_a.execute_one("COMMIT;").unwrap();
+
+    // Session B DOES see it, and indexed matches full-scan!
+    sess_b.config_mut().force_full_scan = false;
+    let b_idx = sess_b.execute_one(q2).unwrap();
+    sess_b.config_mut().force_full_scan = true;
+    let b_scan = sess_b.execute_one(q2).unwrap();
+    assert_eq!(b_idx, b_scan);
+    assert_ne!(b_idx, before_a);
+}
+
+// ============================================================================
+// 8. Q5 Anti-Join Existence Short-Circuit & Streaming Chunked Join + MVCC Oracle
+// ============================================================================
+
+#[test]
+fn q5_anti_join_and_streaming_chunk_limit_matches_full_scan_oracle() {
+    let dir = TempDir::new("q5_anti_join");
+    let shared = SharedCatalog::open(dir.path()).unwrap();
+    let mut s = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
+
+    s.execute_one(
+        "CREATE TABLE wide_items (\
+            id VARCHAR(36) PRIMARY KEY, \
+            sku VARCHAR(32) NOT NULL, \
+            cat INT NOT NULL, \
+            bio VARCHAR(256) NOT NULL, \
+            INDEX idx_cat (cat)\
+        );",
+    )
+    .unwrap();
+    s.execute_one(
+        "CREATE TABLE orders (\
+            id INT PRIMARY KEY, \
+            item_id VARCHAR(36), \
+            status INT NOT NULL, \
+            INDEX idx_orders_item (item_id)\
+        );",
+    )
+    .unwrap();
+
+    let mut rng = XorShift64::new(0x0005_DEAD_BEEF_1729);
+    let mut item_ids = Vec::with_capacity(300);
+    s.execute_one("BEGIN;").unwrap();
+    for i in 0..300i32 {
+        let id = rng.next_uuid();
+        item_ids.push(id.clone());
+        s.execute_with_params(
+            "INSERT INTO wide_items (id, sku, cat, bio) VALUES (?, ?, ?, ?);",
+            &[
+                Value::Text(id),
+                Value::Text(format!("SKU-{i:04}")),
+                Value::Int(i % 5),
+                Value::Text("b".repeat(200)),
+            ],
+        )
+        .unwrap();
+    }
+    // Create orders matching ~40% of wide_items (some with multiple orders), plus NULL item_ids
+    // and orphan item_ids (not in wide_items) so BOTH anti-join directions have hits & misses!
+    let mut oid = 1i32;
+    for (idx, item_id) in item_ids.iter().enumerate() {
+        if idx % 5 == 0 || idx % 5 == 1 {
+            s.execute_with_params(
+                "INSERT INTO orders (id, item_id, status) VALUES (?, ?, ?);",
+                &[
+                    Value::Int(oid),
+                    Value::Text(item_id.clone()),
+                    Value::Int(oid % 3),
+                ],
+            )
+            .unwrap();
+            oid += 1;
+            if idx % 10 == 0 {
+                // Second order for the same item_id
+                s.execute_with_params(
+                    "INSERT INTO orders (id, item_id, status) VALUES (?, ?, ?);",
+                    &[Value::Int(oid), Value::Text(item_id.clone()), Value::Int(1)],
+                )
+                .unwrap();
+                oid += 1;
+            }
+        }
+    }
+    // Add 20 orphan orders and 10 NULL item_id orders.
+    for k in 0..20i32 {
+        s.execute_with_params(
+            "INSERT INTO orders (id, item_id, status) VALUES (?, ?, ?);",
+            &[
+                Value::Int(oid),
+                Value::Text(format!("orphan-item-uuid-{k:019}")),
+                Value::Int(1),
+            ],
+        )
+        .unwrap();
+        oid += 1;
+    }
+    for _ in 0..10 {
+        s.execute_with_params(
+            "INSERT INTO orders (id, item_id, status) VALUES (?, ?, ?);",
+            &[Value::Int(oid), Value::Null, Value::Int(2)],
+        )
+        .unwrap();
+        oid += 1;
+    }
+    s.execute_one("COMMIT;").unwrap();
+
+    let ordered_queries = [
+        // Exact Devin Ubuntu Q5 (SecondaryRef anti-join + streaming chunked PK scan):
+        "SELECT w.id, w.sku FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id WHERE o.id IS NULL ORDER BY w.id LIMIT 50;",
+        "SELECT w.id, w.sku FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id WHERE o.id IS NULL ORDER BY w.id LIMIT 40 OFFSET 25;",
+        // Residual base filter + anti-join:
+        "SELECT w.id, w.sku FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id WHERE o.id IS NULL AND w.cat >= 2 ORDER BY w.id LIMIT 35;",
+        // Non-exact compound ON + anti-join:
+        "SELECT w.id, w.sku FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id AND o.status = 1 WHERE o.id IS NULL ORDER BY w.id LIMIT 45;",
+        // Non-streaming COUNT(*) anti-join:
+        "SELECT COUNT(*) FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id WHERE o.id IS NULL;",
+        // PrimaryEqRef anti-join (Stage 5 Q5 direction, including NULL item_id + orphan orders):
+        "SELECT o.id, o.item_id, w.sku FROM orders o LEFT JOIN wide_items w ON o.item_id = w.id WHERE w.id IS NULL ORDER BY o.id LIMIT 25;",
+        // Filtered INNER JOIN streaming with LIMIT:
+        "SELECT w.id, o.id FROM wide_items w INNER JOIN orders o ON o.item_id = w.id WHERE o.status = 1 ORDER BY w.id LIMIT 30;",
+        // LIMIT 0 edge case:
+        "SELECT w.id, w.sku FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id WHERE o.id IS NULL ORDER BY w.id LIMIT 0;",
+    ];
+
+    for sql in &ordered_queries {
+        s.config_mut().force_full_scan = false;
+        let idx_res = s.execute_one(sql).unwrap();
+        s.config_mut().force_full_scan = true;
+        let scan_res = s.execute_one(sql).unwrap();
+        s.config_mut().force_full_scan = false;
+        assert_eq!(idx_res, scan_res, "Q5 oracle mismatch on: {sql}");
+    }
+
+    // Exact Devin macOS Q5 (no ORDER BY, LIMIT 100): every returned row must be distinct and in the full anti-join set!
+    let full_anti = query_rows(
+        &mut s,
+        "SELECT w.id, w.sku FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id WHERE o.id IS NULL;",
+    );
+    let lim100 = query_rows(
+        &mut s,
+        "SELECT w.id, w.sku FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id WHERE o.id IS NULL LIMIT 100;",
+    );
+    assert_eq!(lim100.len(), 100);
+    let mut seen_ids = std::collections::HashSet::new();
+    for row in &lim100 {
+        assert!(
+            full_anti.contains(row),
+            "unexpected row in LIMIT 100 anti-join: {row:?}"
+        );
+        let Value::Text(id) = &row[0] else {
+            panic!("expected text id");
+        };
+        assert!(
+            seen_ids.insert(id.clone()),
+            "duplicate id in LIMIT 100: {id}"
+        );
+    }
+
+    // MVCC REPEATABLE READ snapshot test on anti-join:
+    // Find the first unmatched wide_item ID, open snapshot on Session A, insert a matching order
+    // on Session B and commit; Session A must STILL see that item as unmatched!
+    let q5 = "SELECT w.id, w.sku FROM wide_items w LEFT JOIN orders o ON o.item_id = w.id WHERE o.id IS NULL ORDER BY w.id LIMIT 10;";
+    let mut sess_a = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
+    let mut sess_b = Session::with_shared_catalog(SessionConfig::default(), shared.clone());
+    sess_a.execute_one("BEGIN;").unwrap();
+    let before_a = query_rows(&mut sess_a, q5);
+    assert_eq!(before_a.len(), 10);
+    let Value::Text(first_unmatched_id) = before_a[0][0].clone() else {
+        panic!("expected text id");
+    };
+
+    sess_b
+        .execute_with_params(
+            "INSERT INTO orders (id, item_id, status) VALUES (?, ?, 1);",
+            &[
+                Value::Int(oid + 100),
+                Value::Text(first_unmatched_id.clone()),
+            ],
+        )
+        .unwrap();
+
+    sess_a.config_mut().force_full_scan = false;
+    let after_a_idx = query_rows(&mut sess_a, q5);
+    sess_a.config_mut().force_full_scan = true;
+    let after_a_scan = query_rows(&mut sess_a, q5);
+    sess_a.config_mut().force_full_scan = false;
+    assert_eq!(after_a_idx, before_a, "snapshot A should not see new order");
+    assert_eq!(after_a_idx, after_a_scan);
+    sess_a.execute_one("COMMIT;").unwrap();
+
+    // Session B MUST exclude `first_unmatched_id` and match full-scan oracle!
+    sess_b.config_mut().force_full_scan = false;
+    let b_idx = query_rows(&mut sess_b, q5);
+    sess_b.config_mut().force_full_scan = true;
+    let b_scan = query_rows(&mut sess_b, q5);
+    assert_eq!(b_idx, b_scan);
+    assert_ne!(b_idx[0][0], Value::Text(first_unmatched_id));
 }

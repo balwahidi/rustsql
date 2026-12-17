@@ -17,7 +17,7 @@ use crate::storage::format::{
     PageType, RowColFilter, StorageError, Superblock, decode_f64_key, decode_i32_key,
     decode_i64_key, decode_row, decode_row_projected, decode_secondary_index_key, decode_u64_key,
     encode_f64_key, encode_i32_key, encode_i64_key, encode_index_prefix, encode_pk_locator,
-    encode_row, encode_u64_key, next_prefix_key, pack_row_id,
+    encode_row, encode_u64_key, leading_index_col_slice, next_prefix_key, pack_row_id,
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
@@ -57,6 +57,16 @@ pub struct ResolvedPkLookup {
     pub root_page_id: u32,
     pub pk_index_root_page: u32,
 }
+
+/// Lightweight resolved secondary-index root handle for hoisting existence/range checks out of join loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedSecLookup {
+    pub table_id: u32,
+    pub idx_root_page_id: u32,
+}
+
+/// Cursor-resumable PK chunk result: `(decoded_rows, last_visited_raw_pk_or_eof)`.
+pub type PkRowChunk = (Vec<Vec<Value>>, Option<Vec<u8>>);
 
 /// Selects the Gate B E05 hybrid adaptive table storage layout mode:
 /// - `INT`, `BIGINT`, or compact `VARCHAR(<=8)` PK -> `Clustered` (`0` extra PK mapping index)
@@ -544,6 +554,77 @@ impl PersistentStore {
             root_page_id: entry.root_page_id,
             pk_index_root_page: entry.pk_index_root_page,
         })
+    }
+
+    /// Resolves lightweight secondary-index B+ tree root once for hoisted join existence probes.
+    pub fn resolve_sec_lookup(
+        &self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        idx_pos: usize,
+    ) -> Result<ResolvedSecLookup, StorageError> {
+        let entry =
+            self.get_entry_in_tx(overlay, table_name)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("missing catalog entry for table '{table_name}'"),
+                })?;
+        Ok(ResolvedSecLookup {
+            table_id: entry.table_id,
+            idx_root_page_id: entry.schema.indexes[idx_pos].root_page_id,
+        })
+    }
+
+    /// O(log N) existence check on a pre-resolved PK B+ tree root (zero row decode or alloc).
+    pub fn pk_exists_by_roots(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        roots: ResolvedPkLookup,
+        raw_pk: &[u8],
+    ) -> Result<bool, StorageError> {
+        let lookup_root = if roots.pk_index_root_page != INVALID_PAGE_ID {
+            roots.pk_index_root_page
+        } else {
+            roots.root_page_id
+        };
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::contains_key(&mut reader, lookup_root, raw_pk)
+            }
+            None => BTree::contains_key(&mut self.pager, lookup_root, raw_pk),
+        }
+    }
+
+    /// O(log N) prefix existence check on a pre-resolved secondary-index root (zero row decode).
+    pub fn secondary_prefix_exists_by_root(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        roots: ResolvedSecLookup,
+        prefix: &[u8],
+    ) -> Result<bool, StorageError> {
+        let end = next_prefix_key(prefix);
+        match overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::has_key_in_range(
+                    &mut reader,
+                    roots.idx_root_page_id,
+                    Some(prefix),
+                    true,
+                    end.as_deref(),
+                    false,
+                )
+            }
+            None => BTree::has_key_in_range(
+                &mut self.pager,
+                roots.idx_root_page_id,
+                Some(prefix),
+                true,
+                end.as_deref(),
+                false,
+            ),
+        }
     }
 
     /// Zero-clone projected PK lookup using pre-resolved B+ tree roots and `BTree::get_with`.
@@ -1249,6 +1330,57 @@ impl PersistentStore {
         }
     }
 
+    /// Cursor-resumable chunked PK scan returning `(rows, last_visited_raw_pk)` so streaming joins
+    /// with `LIMIT` avoid scanning and decoding the entire outer table upfront.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_pk_chunk_projected_in_tx(
+        &mut self,
+        overlay: Option<&TxOverlay>,
+        table_name: &str,
+        after_raw_pk: Option<&[u8]>,
+        needed_mask: Option<u64>,
+        filter: Option<RowColFilter>,
+        chunk_limit: usize,
+    ) -> Result<PkRowChunk, StorageError> {
+        match overlay {
+            Some(ov) => {
+                let entry =
+                    ov.staged_entries
+                        .get(table_name)
+                        .ok_or_else(|| StorageError::CorruptPage {
+                            page_id: 0,
+                            reason: format!("missing catalog entry for table '{table_name}'"),
+                        })?;
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                scan_pk_chunk_with_pager(
+                    &mut reader,
+                    entry,
+                    after_raw_pk,
+                    needed_mask,
+                    filter,
+                    chunk_limit,
+                )
+            }
+            None => {
+                let entry =
+                    self.entries
+                        .get(table_name)
+                        .ok_or_else(|| StorageError::CorruptPage {
+                            page_id: 0,
+                            reason: format!("missing catalog entry for table '{table_name}'"),
+                        })?;
+                scan_pk_chunk_with_pager(
+                    &mut self.pager,
+                    entry,
+                    after_raw_pk,
+                    needed_mask,
+                    filter,
+                    chunk_limit,
+                )
+            }
+        }
+    }
+
     /// Range-scans secondary index `idx_pos`, reconstructing rows directly from keys when
     /// `covering_only` is true (`Using index`) or fetching full primary rows otherwise.
     #[allow(clippy::too_many_arguments)]
@@ -1302,10 +1434,14 @@ impl PersistentStore {
             None,
             None,
             limit,
+            false,
         )
     }
 
     /// Projected secondary index scan avoiding unnecessary column allocations and index-key clones.
+    /// When `prefix_group_limit` is true and `limit = Some(n)`, stops scanning as soon as at least
+    /// `n` entries are collected and the leading indexed column value advances past the `n`-th
+    /// entry's tie group (enabling exact top-K pushdown for `ORDER BY lead_col ASC, tie_col ... LIMIT`).
     #[allow(clippy::too_many_arguments)]
     pub fn scan_secondary_projected_in_tx(
         &mut self,
@@ -1320,6 +1456,7 @@ impl PersistentStore {
         needed_mask: Option<u64>,
         filter: Option<RowColFilter>,
         limit: Option<usize>,
+        prefix_group_limit: bool,
     ) -> Result<Vec<Vec<Value>>, StorageError> {
         match overlay {
             Some(ov) => {
@@ -1343,6 +1480,7 @@ impl PersistentStore {
                     needed_mask,
                     filter,
                     limit,
+                    prefix_group_limit,
                 )
             }
             None => {
@@ -1365,6 +1503,7 @@ impl PersistentStore {
                     needed_mask,
                     filter,
                     limit,
+                    prefix_group_limit,
                 )
             }
         }
@@ -2952,6 +3091,93 @@ fn scan_pk_range_with_pager<P: PageAccess + ?Sized>(
     }
 }
 
+fn scan_pk_chunk_with_pager<P: PageAccess + ?Sized>(
+    pager: &mut P,
+    entry: &CatalogEntry,
+    after_raw_pk: Option<&[u8]>,
+    needed_mask: Option<u64>,
+    filter: Option<RowColFilter>,
+    chunk_limit: usize,
+) -> Result<PkRowChunk, StorageError> {
+    if chunk_limit == 0 {
+        return Ok((Vec::new(), None));
+    }
+    let start_inc = after_raw_pk.is_none();
+    if entry.pk_index_root_page != INVALID_PAGE_ID {
+        let mut rids: Vec<[u8; 8]> = Vec::with_capacity(chunk_limit.min(1024));
+        let mut last_pk: Option<Vec<u8>> = None;
+        let mut raw_seen = 0usize;
+        BTree::visit_range(
+            pager,
+            entry.pk_index_root_page,
+            after_raw_pk,
+            start_inc,
+            None,
+            true,
+            |raw_pk, rid_bytes| {
+                if rid_bytes.len() != 8 {
+                    return Err(StorageError::CorruptPage {
+                        page_id: entry.pk_index_root_page,
+                        reason: format!("invalid RowID payload length {}", rid_bytes.len()),
+                    });
+                }
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(rid_bytes);
+                rids.push(arr);
+                raw_seen += 1;
+                if raw_seen >= chunk_limit {
+                    last_pk = Some(raw_pk.to_vec());
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        let mut out = Vec::with_capacity(rids.len());
+        for rid in &rids {
+            let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
+                decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+            })?
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: entry.root_page_id,
+                reason: format!(
+                    "PK map points to missing RowID in table '{}'",
+                    entry.schema.name
+                ),
+            })?;
+            if let Some(row) = row_opt {
+                out.push(row);
+            }
+        }
+        Ok((out, last_pk))
+    } else {
+        let mut out = Vec::with_capacity(chunk_limit.min(1024));
+        let mut last_pk: Option<Vec<u8>> = None;
+        let mut raw_seen = 0usize;
+        BTree::visit_range(
+            pager,
+            entry.root_page_id,
+            after_raw_pk,
+            start_inc,
+            None,
+            true,
+            |raw_pk, val_bytes| {
+                raw_seen += 1;
+                if let Some(row) =
+                    decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)?
+                {
+                    out.push(row);
+                }
+                if out.len() >= chunk_limit || raw_seen >= chunk_limit.saturating_mul(8) {
+                    last_pk = Some(raw_pk.to_vec());
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        Ok((out, last_pk))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
     pager: &mut P,
@@ -2965,11 +3191,13 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
     needed_mask: Option<u64>,
     filter: Option<RowColFilter>,
     limit: Option<usize>,
+    prefix_group_limit: bool,
 ) -> Result<Vec<Vec<Value>>, StorageError> {
     if limit == Some(0) {
         return Ok(Vec::new());
     }
     let idx_def = &entry.schema.indexes[idx_pos];
+    let lead_col_type = entry.schema.columns[idx_def.columns[0]].col_type;
     let clustered_pk_type = if entry.layout_mode == TableLayoutMode::Clustered {
         entry
             .schema
@@ -2981,6 +3209,7 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
 
     if covering_only && filter.is_none() {
         let mut out = Vec::with_capacity(limit.unwrap_or(64).min(1024));
+        let mut cutoff_prefix: Option<Vec<u8>> = None;
         BTree::visit_range(
             pager,
             idx_def.root_page_id,
@@ -2989,6 +3218,15 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
             end,
             end_inc,
             |sec_key, _| {
+                if prefix_group_limit
+                    && let Some(lim) = limit
+                    && out.len() >= lim
+                {
+                    let lead = leading_index_col_slice(sec_key, lead_col_type)?;
+                    if cutoff_prefix.as_deref() != Some(lead) {
+                        return Ok(false);
+                    }
+                }
                 let (vals, loc) = decode_secondary_index_key(
                     sec_key,
                     &entry.schema.columns,
@@ -3005,7 +3243,17 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                     row[pk_col] = pk_val;
                 }
                 out.push(row);
-                Ok(limit.is_none_or(|lim| out.len() < lim))
+                if let Some(lim) = limit {
+                    if prefix_group_limit {
+                        if out.len() == lim {
+                            cutoff_prefix =
+                                Some(leading_index_col_slice(sec_key, lead_col_type)?.to_vec());
+                        }
+                    } else if out.len() >= lim {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             },
         )?;
         return Ok(out);
@@ -3015,7 +3263,9 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
     // from borrowed index leaf slices without allocating per-key Vec<u8> or decoding index vals.
     if entry.layout_mode == TableLayoutMode::RowId {
         let fetch_limit = if filter.is_none() { limit } else { None };
+        let use_prefix_group = prefix_group_limit && fetch_limit.is_some();
         let mut rids: Vec<[u8; 8]> = Vec::with_capacity(fetch_limit.unwrap_or(64).min(1024));
+        let mut cutoff_prefix: Option<Vec<u8>> = None;
         BTree::visit_range(
             pager,
             idx_def.root_page_id,
@@ -3024,6 +3274,15 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
             end,
             end_inc,
             |sec_key, _| {
+                if use_prefix_group
+                    && let Some(lim) = fetch_limit
+                    && rids.len() >= lim
+                {
+                    let lead = leading_index_col_slice(sec_key, lead_col_type)?;
+                    if cutoff_prefix.as_deref() != Some(lead) {
+                        return Ok(false);
+                    }
+                }
                 if sec_key.len() < 8 {
                     return Err(StorageError::CorruptPage {
                         page_id: idx_def.root_page_id,
@@ -3036,10 +3295,20 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                 let mut arr = [0u8; 8];
                 arr.copy_from_slice(&sec_key[sec_key.len() - 8..]);
                 rids.push(arr);
-                Ok(fetch_limit.is_none_or(|lim| rids.len() < lim))
+                if let Some(lim) = fetch_limit {
+                    if use_prefix_group {
+                        if rids.len() == lim {
+                            cutoff_prefix =
+                                Some(leading_index_col_slice(sec_key, lead_col_type)?.to_vec());
+                        }
+                    } else if rids.len() >= lim {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             },
         )?;
-        let mut out = Vec::with_capacity(limit.map_or(rids.len(), |l| l.min(rids.len())));
+        let mut out = Vec::with_capacity(rids.len());
         for rid in &rids {
             let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
                 decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
@@ -3053,7 +3322,8 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
             })?;
             if let Some(row) = row_opt {
                 out.push(row);
-                if let Some(lim) = limit
+                if !prefix_group_limit
+                    && let Some(lim) = limit
                     && out.len() >= lim
                 {
                     break;
@@ -3065,7 +3335,9 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
 
     // Clustered secondary index path.
     let fetch_limit = if filter.is_none() { limit } else { None };
+    let use_prefix_group = prefix_group_limit && fetch_limit.is_some();
     let mut pk_keys: Vec<Vec<u8>> = Vec::with_capacity(fetch_limit.unwrap_or(64).min(1024));
+    let mut cutoff_prefix: Option<Vec<u8>> = None;
     BTree::visit_range(
         pager,
         idx_def.root_page_id,
@@ -3074,6 +3346,15 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
         end,
         end_inc,
         |sec_key, _| {
+            if use_prefix_group
+                && let Some(lim) = fetch_limit
+                && pk_keys.len() >= lim
+            {
+                let lead = leading_index_col_slice(sec_key, lead_col_type)?;
+                if cutoff_prefix.as_deref() != Some(lead) {
+                    return Ok(false);
+                }
+            }
             let (_, loc) = decode_secondary_index_key(
                 sec_key,
                 &entry.schema.columns,
@@ -3085,10 +3366,20 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                 DecodedLocator::RowId { raw_key, .. } => raw_key.to_vec(),
             };
             pk_keys.push(raw_pk);
-            Ok(fetch_limit.is_none_or(|lim| pk_keys.len() < lim))
+            if let Some(lim) = fetch_limit {
+                if use_prefix_group {
+                    if pk_keys.len() == lim {
+                        cutoff_prefix =
+                            Some(leading_index_col_slice(sec_key, lead_col_type)?.to_vec());
+                    }
+                } else if pk_keys.len() >= lim {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         },
     )?;
-    let mut out = Vec::with_capacity(limit.map_or(pk_keys.len(), |l| l.min(pk_keys.len())));
+    let mut out = Vec::with_capacity(pk_keys.len());
     for primary_key in &pk_keys {
         let row_opt = BTree::get_with(pager, entry.root_page_id, primary_key, |val_bytes| {
             decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
@@ -3102,7 +3393,8 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
         })?;
         if let Some(row) = row_opt {
             out.push(row);
-            if let Some(lim) = limit
+            if !prefix_group_limit
+                && let Some(lim) = limit
                 && out.len() >= lim
             {
                 break;

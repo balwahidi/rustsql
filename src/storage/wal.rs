@@ -462,18 +462,29 @@ pub trait WalStore: Send {
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError>;
 }
 
+const WAL_PREALLOC_INITIAL_BYTES: u64 = 64 * 1024;
+const WAL_PREALLOC_MAX_STEP: u64 = 4 * 1024 * 1024;
+const WAL_ZERO_BUF_LEN: usize = 64 * 1024;
+
 /// OS file-backed `WalStore` managing `<data_dir>/rustsql.wal`.
+///
+/// Pre-allocates zero-filled extents in geometric chunks (`64 KiB -> 128 KiB -> ... -> +4 MiB`)
+/// and syncs file metadata once per chunk so hot commits overwrite already-allocated blocks via
+/// `fdatasync()` without forcing an `ext4`/`jbd2` metadata journal flush on every commit.
 pub struct FileWalStore {
     path: PathBuf,
     file: File,
-    cached_len: u64,
+    write_pos: u64,
+    allocated_len: u64,
+    cursor_at_write_pos: bool,
 }
 
 impl fmt::Debug for FileWalStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileWalStore")
             .field("path", &self.path)
-            .field("cached_len", &self.cached_len)
+            .field("write_pos", &self.write_pos)
+            .field("allocated_len", &self.allocated_len)
             .finish()
     }
 }
@@ -487,11 +498,13 @@ impl FileWalStore {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        let cached_len = file.metadata()?.len();
+        let file_len = file.metadata()?.len();
         Ok(Self {
             path,
             file,
-            cached_len,
+            write_pos: file_len,
+            allocated_len: file_len,
+            cursor_at_write_pos: false,
         })
     }
 
@@ -499,32 +512,86 @@ impl FileWalStore {
         &self.path
     }
 
-    fn sync_parent_dir(&self) {
+    fn sync_parent_dir(&self) -> Result<(), StorageError> {
         #[cfg(unix)]
         if let Some(parent) = self.path.parent()
-            && let Ok(dir) = File::open(parent)
+            && !parent.as_os_str().is_empty()
         {
-            let _ = dir.sync_all();
+            File::open(parent)?.sync_all()?;
         }
+        Ok(())
+    }
+
+    /// Progressively zero-fills and metadata-syncs `rustsql.wal` in geometric chunks so hot
+    /// commits never extend `i_size` or allocate blocks during `sync_data()`.
+    fn preallocate_for(&mut self, needed_end: u64) -> Result<(), StorageError> {
+        let mut target = WAL_PREALLOC_INITIAL_BYTES;
+        while target < needed_end {
+            if target < WAL_PREALLOC_MAX_STEP {
+                target = target.saturating_mul(2);
+            } else {
+                target = target.saturating_add(WAL_PREALLOC_MAX_STEP);
+            }
+        }
+        if target <= self.allocated_len {
+            return Ok(());
+        }
+
+        static ZERO_BUF: [u8; WAL_ZERO_BUF_LEN] = [0u8; WAL_ZERO_BUF_LEN];
+        self.cursor_at_write_pos = false;
+        self.file.seek(SeekFrom::Start(self.allocated_len))?;
+
+        let mut remaining = target - self.allocated_len;
+        while remaining > 0 {
+            let chunk = (remaining as usize).min(ZERO_BUF.len());
+            if let Err(err) = self.file.write_all(&ZERO_BUF[..chunk]) {
+                let _ = self.file.set_len(self.allocated_len);
+                return Err(StorageError::Io(err));
+            }
+            remaining -= chunk as u64;
+        }
+        if let Err(err) = self.file.sync_all() {
+            let _ = self.file.set_len(self.allocated_len);
+            return Err(StorageError::Io(err));
+        }
+        self.allocated_len = target;
+        Ok(())
     }
 }
 
 impl WalStore for FileWalStore {
     fn len(&self) -> Result<u64, StorageError> {
-        Ok(self.file.metadata()?.len())
+        Ok(self.write_pos)
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.cursor_at_write_pos = false;
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.read_exact(buf)?;
         Ok(())
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
-        let pos = self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(bytes)?;
-        self.cached_len = pos + bytes.len() as u64;
-        Ok(self.cached_len)
+        let needed_end = self
+            .write_pos
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| StorageError::Io(io::Error::other("WAL append offset overflow")))?;
+        // Pre-allocate zeroed extents once per geometric chunk after the 32-byte header exists.
+        // If speculative preallocation hits ENOSPC, fall back cleanly to writing just `bytes`.
+        if self.write_pos >= WAL_HEADER_SIZE as u64 && needed_end > self.allocated_len {
+            let _ = self.preallocate_for(needed_end);
+        }
+        if !self.cursor_at_write_pos {
+            self.file.seek(SeekFrom::Start(self.write_pos))?;
+        }
+        if let Err(err) = self.file.write_all(bytes) {
+            self.cursor_at_write_pos = false;
+            return Err(StorageError::Io(err));
+        }
+        self.write_pos = needed_end;
+        self.allocated_len = self.allocated_len.max(needed_end);
+        self.cursor_at_write_pos = true;
+        Ok(self.write_pos)
     }
 
     fn sync_data(&mut self) -> Result<(), StorageError> {
@@ -534,14 +601,16 @@ impl WalStore for FileWalStore {
 
     fn sync_all(&mut self) -> Result<(), StorageError> {
         self.file.sync_all()?;
-        self.sync_parent_dir();
+        self.sync_parent_dir()?;
         Ok(())
     }
 
     fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
         self.file.set_len(new_len)?;
         self.file.seek(SeekFrom::Start(new_len))?;
-        self.cached_len = new_len;
+        self.write_pos = new_len;
+        self.allocated_len = new_len;
+        self.cursor_at_write_pos = true;
         Ok(())
     }
 
@@ -549,7 +618,9 @@ impl WalStore for FileWalStore {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(header)?;
-        self.cached_len = WAL_HEADER_SIZE as u64;
+        self.write_pos = WAL_HEADER_SIZE as u64;
+        self.allocated_len = WAL_HEADER_SIZE as u64;
+        self.cursor_at_write_pos = true;
         self.sync_all()?;
         Ok(())
     }
@@ -661,6 +732,7 @@ struct ParsedFrame {
 
 enum FrameParse {
     Valid(ParsedFrame),
+    ZeroTail,
     Truncated,
     CrcMismatch {
         page_id: u32,
@@ -676,10 +748,10 @@ enum FrameParse {
 fn try_parse_frame(wal: &[u8], pos: usize, wal_generation: u64) -> FrameParse {
     let rem = wal.len().saturating_sub(pos);
     if rem == 0 {
-        return FrameParse::Truncated;
+        return FrameParse::ZeroTail;
     }
-    if wal[pos..].iter().all(|&b| b == 0) {
-        return FrameParse::Truncated;
+    if wal[pos] == 0 && wal[pos..].iter().all(|&b| b == 0) {
+        return FrameParse::ZeroTail;
     }
     if rem < WAL_FRAME_OVERHEAD {
         return FrameParse::Truncated;
@@ -687,6 +759,15 @@ fn try_parse_frame(wal: &[u8], pos: usize, wal_generation: u64) -> FrameParse {
 
     let magic = u32::from_le_bytes([wal[pos], wal[pos + 1], wal[pos + 2], wal[pos + 3]]);
     if magic != WAL_FRAME_MAGIC {
+        // Distinguish a torn magic write into pre-allocated trailing zero bytes from corruption.
+        let magic_bytes = WAL_FRAME_MAGIC.to_le_bytes();
+        for prefix_len in 1..4usize {
+            if wal[pos..pos + prefix_len] == magic_bytes[..prefix_len]
+                && wal[pos + prefix_len..].iter().all(|&b| b == 0)
+            {
+                return FrameParse::Truncated;
+            }
+        }
         return FrameParse::InvalidHeader(format!(
             "invalid WAL frame magic 0x{magic:08x} at offset {pos}"
         ));
@@ -713,6 +794,9 @@ fn try_parse_frame(wal: &[u8], pos: usize, wal_generation: u64) -> FrameParse {
         wal[pos + 19],
     ]);
     let Some(kind) = WalFrameKind::from_u8(wal[pos + 20]) else {
+        if wal[pos + 20] == 0 && wal[pos + 20..].iter().all(|&b| b == 0) {
+            return FrameParse::Truncated;
+        }
         return FrameParse::InvalidHeader(format!(
             "unknown WAL frame kind {} at offset {pos}",
             wal[pos + 20]
@@ -728,6 +812,9 @@ fn try_parse_frame(wal: &[u8], pos: usize, wal_generation: u64) -> FrameParse {
     let payload_len =
         u32::from_le_bytes([wal[pos + 28], wal[pos + 29], wal[pos + 30], wal[pos + 31]]) as usize;
     if !kind.is_valid_payload_len(payload_len) {
+        if wal[pos + WAL_FRAME_HEADER_SIZE..].iter().all(|&b| b == 0) {
+            return FrameParse::Truncated;
+        }
         return FrameParse::InvalidHeader(format!(
             "WAL frame {:?} invalid payload_len {payload_len} at offset {pos}",
             kind
@@ -996,7 +1083,10 @@ pub fn recover(
             }
             failure => {
                 // Check A: Lookahead for any subsequent valid frame -> INTERIOR corruption!
-                if has_valid_frame_after(&wal_bytes, pos, wal_gen, prev_lsn) {
+                // Skip the scan when the entire remainder is already verified all-zero prealloc tail.
+                if !matches!(failure, FrameParse::ZeroTail)
+                    && has_valid_frame_after(&wal_bytes, pos, wal_gen, prev_lsn)
+                {
                     return match failure {
                         FrameParse::CrcMismatch {
                             page_id,
@@ -1011,9 +1101,11 @@ pub fn recover(
                         FrameParse::InvalidHeader(reason) => Err(StorageError::CorruptWal(
                             format!("interior WAL corruption: {reason}"),
                         )),
-                        FrameParse::Truncated => Err(StorageError::CorruptWal(format!(
-                            "interior WAL corruption at offset {pos}"
-                        ))),
+                        FrameParse::Truncated | FrameParse::ZeroTail => {
+                            Err(StorageError::CorruptWal(format!(
+                                "interior WAL corruption at offset {pos}"
+                            )))
+                        }
                         FrameParse::Valid(_) => unreachable!(),
                     };
                 }
@@ -1043,8 +1135,8 @@ pub fn recover(
 
                 // Check C: Distinguish clean torn tail from unexpected corrupt full frame.
                 match failure {
-                    FrameParse::Truncated => {
-                        // Incomplete tail frame or zero-filled tail -> clean tail truncation.
+                    FrameParse::ZeroTail | FrameParse::Truncated => {
+                        // Incomplete tail frame or zero-filled prealloc tail -> clean tail truncation.
                         break;
                     }
                     FrameParse::CrcMismatch {
@@ -1055,7 +1147,8 @@ pub fn recover(
                         tx_id,
                         frame_len,
                     } => {
-                        let is_final_bytes = pos + frame_len == wal_bytes.len();
+                        let is_final_bytes = pos + frame_len == wal_bytes.len()
+                            || wal_bytes[pos + frame_len..].iter().all(|&b| b == 0);
                         let is_uncommitted_tail = match kind {
                             WalFrameKind::FpiPage | WalFrameKind::PageDelta => is_final_bytes,
                             WalFrameKind::Commit => {
@@ -1836,5 +1929,128 @@ mod tests {
             let mut tmp = p1;
             assert!(apply_page_delta(&mut tmp, &delta[..cut], 3).is_err());
         }
+    }
+
+    #[test]
+    fn file_wal_store_preallocation_recovers_zero_tail_and_every_torn_cut() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql_wal_prealloc_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut sb = Superblock::new_empty();
+        sb.total_pages = 3;
+        sb.generation = 2;
+        let p0 = sb.encode_page_with_lsn(3);
+        let p1 = make_valid_leaf(1, 3, 0x33);
+        let p2 = make_valid_leaf(2, 3, 0x77);
+        let hdr = WalHeader::new(1).encode();
+
+        let mut tx1 = Vec::new();
+        encode_fpi_frame(&mut tx1, 1, 1, 1, 0, &p0);
+        encode_fpi_frame(&mut tx1, 1, 2, 1, 1, &p1);
+        encode_commit_frame(&mut tx1, 1, 3, 1);
+
+        let committed_len: u64;
+        {
+            let mut wal = FileWalStore::open(&dir).unwrap();
+            wal.reset(&hdr).unwrap();
+            assert_eq!(wal.len().unwrap(), WAL_HEADER_SIZE as u64);
+            assert_eq!(
+                std::fs::metadata(wal.path()).unwrap().len(),
+                WAL_HEADER_SIZE as u64
+            );
+
+            committed_len = wal.append(&tx1).unwrap();
+            wal.sync_data().unwrap();
+            assert_eq!(committed_len, (WAL_HEADER_SIZE + tx1.len()) as u64);
+            assert_eq!(wal.len().unwrap(), committed_len);
+            // Physical file preallocated to 64 KiB (zero-filled beyond committed_len)!
+            assert_eq!(
+                std::fs::metadata(wal.path()).unwrap().len(),
+                WAL_PREALLOC_INITIAL_BYTES
+            );
+        }
+
+        // 1. Clean zero-tail recovery after SIGKILL replays tx1 and truncates preallocated zeros.
+        {
+            let mut ps = MemPageStore::new();
+            let mut wal = FileWalStore::open(&dir).unwrap();
+            let report = recover(&mut ps, &mut wal).unwrap();
+            assert_eq!(report.replayed_txs, 1);
+            assert_eq!(report.replayed_pages, 2);
+            assert_eq!(report.last_lsn, 3);
+            assert_eq!(
+                report.truncated_tail_bytes,
+                WAL_PREALLOC_INITIAL_BYTES - committed_len
+            );
+            assert_eq!(wal.len().unwrap(), committed_len);
+            assert_eq!(std::fs::metadata(wal.path()).unwrap().len(), committed_len);
+        }
+
+        // 2. Every single torn byte cut of a subsequent uncommitted tx written into a 64 KiB
+        //    preallocated zero tail must recover cleanly without false CorruptWal/CorruptChecksum!
+        let mut tx2 = Vec::new();
+        encode_fpi_frame(&mut tx2, 1, 4, 2, 2, &p2);
+        encode_commit_frame(&mut tx2, 1, 5, 2);
+
+        let mut base_prealloc = vec![0u8; WAL_PREALLOC_INITIAL_BYTES as usize];
+        base_prealloc[..WAL_HEADER_SIZE].copy_from_slice(&hdr);
+        base_prealloc[WAL_HEADER_SIZE..WAL_HEADER_SIZE + tx1.len()].copy_from_slice(&tx1);
+
+        // Test every header/magic/boundary cut + sampled payload cuts + full FPI + partial Commit!
+        let mut cuts: Vec<usize> = (1..=40).collect();
+        cuts.extend([
+            512,
+            4096,
+            WAL_FRAME_HEADER_SIZE + PAGE_SIZE,
+            WAL_FRAME_HEADER_SIZE + PAGE_SIZE + 2,
+            WAL_FRAME_OVERHEAD + PAGE_SIZE,
+            WAL_FRAME_OVERHEAD + PAGE_SIZE + 1,
+            WAL_FRAME_OVERHEAD + PAGE_SIZE + 2,
+            WAL_FRAME_OVERHEAD + PAGE_SIZE + 12,
+            WAL_FRAME_OVERHEAD + PAGE_SIZE + 20,
+            WAL_FRAME_OVERHEAD + PAGE_SIZE + 31,
+            tx2.len() - 1,
+        ]);
+        for cut in cuts {
+            let mut ps = MemPageStore::new();
+            let mut wal = MemWalStore::new();
+            let mut img = base_prealloc.clone();
+            let start = WAL_HEADER_SIZE + tx1.len();
+            img[start..start + cut].copy_from_slice(&tx2[..cut]);
+            wal.raw_bytes_mut().extend_from_slice(&img);
+            let report = recover(&mut ps, &mut wal)
+                .unwrap_or_else(|e| panic!("torn cut {cut} into prealloc zeros failed: {e:?}"));
+            assert_eq!(report.replayed_txs, 1, "cut={cut}");
+            assert_eq!(report.last_lsn, 3, "cut={cut}");
+            assert_eq!(wal.len().unwrap(), committed_len, "cut={cut}");
+        }
+
+        // 3. Interior bitflip inside committed tx1 in a preallocated zero-tailed file MUST still
+        //    fail closed with CorruptChecksum!
+        {
+            let mut ps = MemPageStore::new();
+            let mut wal = MemWalStore::new();
+            let mut img = base_prealloc.clone();
+            img[WAL_HEADER_SIZE + WAL_FRAME_HEADER_SIZE + 100] ^= 0x01;
+            wal.raw_bytes_mut().extend_from_slice(&img);
+            let err = recover(&mut ps, &mut wal).unwrap_err();
+            assert!(
+                matches!(err, StorageError::CorruptChecksum { .. }),
+                "expected CorruptChecksum on interior bitflip in prealloc WAL, got {err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

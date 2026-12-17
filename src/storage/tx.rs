@@ -25,6 +25,11 @@ pub const DEFAULT_CHECKPOINT_WAL_BYTES: u64 = 64 * 1024 * 1024;
 /// `Condvar::wait_timeout` 15.625 ms timer quantization).
 pub const GROUP_COMMIT_WAIT_CAP: Duration = Duration::from_micros(250);
 
+/// Arrival-quiescence exit window (`35 µs`): once pending count stops growing for this long and
+/// no additional writers are in `WriteGate` or outside the pending queue, flush immediately
+/// instead of spinning the rest of `GROUP_COMMIT_WAIT_CAP`.
+pub const GROUP_COMMIT_IDLE_GAP: Duration = Duration::from_micros(35);
+
 /// Maximum number of transactions coalesced into a single WAL group-commit batch.
 pub const MAX_GROUP_BATCH_TXS: usize = 64;
 
@@ -1052,11 +1057,29 @@ impl WalCoordinator {
                     let deadline = now + GROUP_COMMIT_WAIT_CAP;
                     // Release GroupState lock ONCE during the sub-ms coalesce window so incoming
                     // writers can call `enqueue_commit` with zero lock contention against leader!
+                    // Exit early once arrivals go quiescent for `GROUP_COMMIT_IDLE_GAP` and no
+                    // additional writers are queued on `WriteGate` or outside `st.pending`.
                     drop(st);
-                    while self.pending_len.load(Ordering::Acquire) < MAX_GROUP_BATCH_TXS
+                    let mut last_pending = self.pending_len.load(Ordering::Acquire);
+                    let mut last_arrival = now;
+                    while last_pending < MAX_GROUP_BATCH_TXS
                         && self.pending_bytes_atomic.load(Ordering::Acquire) < MAX_GROUP_BATCH_BYTES
-                        && Instant::now() < deadline
                     {
+                        let cur_now = Instant::now();
+                        if cur_now >= deadline {
+                            break;
+                        }
+                        let cur_pending = self.pending_len.load(Ordering::Acquire);
+                        if cur_pending != last_pending {
+                            last_pending = cur_pending;
+                            last_arrival = cur_now;
+                        } else if cur_now.saturating_duration_since(last_arrival)
+                            >= GROUP_COMMIT_IDLE_GAP
+                            && self.write_gate.queued_or_active() == 0
+                            && cur_pending >= self.in_flight_committers.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
                         std::thread::yield_now();
                     }
                     st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1075,10 +1098,15 @@ impl WalCoordinator {
                 let total_wal_bytes: usize = batch.iter().map(|c| c.wal_bytes.len()).sum();
                 drop(st); // Release L3 BEFORE WAL I/O (L4).
 
-                let mut combined = Vec::with_capacity(total_wal_bytes);
-                for item in batch {
-                    combined.extend_from_slice(&item.wal_bytes);
-                }
+                let combined = if batch.len() == 1 {
+                    batch.into_iter().next().unwrap().wal_bytes
+                } else {
+                    let mut buf = Vec::with_capacity(total_wal_bytes);
+                    for item in batch {
+                        buf.extend_from_slice(&item.wal_bytes);
+                    }
+                    buf
+                };
 
                 // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
                 let io_outcome = {
