@@ -11835,17 +11835,22 @@ fn select_and_lock_limited_dml_rows_concurrent(
             let selected: Vec<KeyedRow> = if order_by.is_empty() {
                 let mut out: Vec<KeyedRow> = Vec::with_capacity(limit.min(64));
 
-                // 1. Re-verify already-locked rows first (O(limit) point lookups; avoids
+                // 1. Re-verify already-locked rows first (O(locked_candidates) point lookups; avoids
                 //    re-scanning or locking additional rows if concurrent inserts arrive).
+                //    Retain all still-existing locked keys so if a subquery predicate flips
+                //    false -> true across another lock wait, the row is never permanently excluded.
                 if !locked_candidates.is_empty() {
+                    let mut still_live = Vec::with_capacity(locked_candidates.len());
                     let mut loaded = Vec::with_capacity(locked_candidates.len());
                     for ck in &locked_candidates {
                         if let Some(latest_row) =
                             get_latest_row_overlaid(&mut cat, tx, table_id, schema, ck)?
                         {
+                            still_live.push(ck.clone());
                             loaded.push((ck.clone(), latest_row));
                         }
                     }
+                    locked_candidates = still_live;
                     if has_subquery {
                         let w = where_clause.expect("has_subquery implies where");
                         let db_name = ctx.config.database.as_deref().unwrap_or("default");
@@ -11896,7 +11901,6 @@ fn select_and_lock_limited_dml_rows_concurrent(
                             }
                         }
                     }
-                    locked_candidates = out.iter().map(|(ck, _)| ck.clone()).collect();
                 }
 
                 // 2. If fewer than `limit` already-locked rows match, scan for more up to `limit`.

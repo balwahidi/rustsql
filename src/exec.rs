@@ -15168,6 +15168,90 @@ impl SumWindowState {
     }
 }
 
+/// Returns `true` iff summing any slice of `part_evals` is provably associative and
+/// overflow-free in every grouping order (pure `i64`-backed integers in `i128`, or fixed-point
+/// decimals / int+decimal mixes whose rescaled `sum(|m_i|)` fits within `i128::MAX`).
+/// Floating-point inputs (non-associative IEEE-754) and huge decimals that could overflow
+/// return `false` so sliding windows evaluate strictly left-to-right.
+fn sliding_sum_is_associative(part_evals: &[EvalValue<'_>]) -> bool {
+    let mut has_dec = false;
+    let mut max_scale: u8 = 0;
+    for ev in part_evals {
+        match ev {
+            EvalValue::Null | EvalValue::Bool(_) => {}
+            EvalValue::Int(v) if i64::try_from(*v).is_ok() => {}
+            EvalValue::Decimal(d) => {
+                if d.scale() > 38 {
+                    return false;
+                }
+                has_dec = true;
+                max_scale = max_scale.max(d.scale());
+            }
+            _ => return false,
+        }
+    }
+    if !has_dec {
+        return (part_evals.len() as u128)
+            .checked_mul(i64::MAX as u128)
+            .is_some_and(|bound| bound <= i128::MAX as u128);
+    }
+    let int_factor = pow10_i128(max_scale) as u128;
+    let mut abs_sum: u128 = 0;
+    for ev in part_evals {
+        let scaled_abs: u128 = match ev {
+            EvalValue::Null => 0,
+            EvalValue::Bool(b) => {
+                if *b {
+                    int_factor
+                } else {
+                    0
+                }
+            }
+            EvalValue::Int(v) => {
+                let Some(m) = v.unsigned_abs().checked_mul(int_factor) else {
+                    return false;
+                };
+                m
+            }
+            EvalValue::Decimal(d) => {
+                let factor = pow10_i128(max_scale - d.scale()) as u128;
+                let Some(m) = d.unscaled().unsigned_abs().checked_mul(factor) else {
+                    return false;
+                };
+                m
+            }
+            _ => return false,
+        };
+        let Some(next) = abs_sum.checked_add(scaled_abs) else {
+            return false;
+        };
+        if next > i128::MAX as u128 {
+            return false;
+        }
+        abs_sum = next;
+    }
+    true
+}
+
+/// Returns `true` iff `sql_cmp_values` forms a strict transitive weak order over all non-NULL
+/// values in `part_vals` (no mixed `Float` + `Decimal`, where `Decimal::to_f64` can tie two
+/// unequal decimals to the same double).
+fn sliding_minmax_is_associative(part_vals: &[Value]) -> bool {
+    let mut has_float = false;
+    let mut has_decimal = false;
+    for v in part_vals {
+        match v {
+            Value::Float(_) => has_float = true,
+            Value::Decimal(_) => has_decimal = true,
+            _ => {}
+        }
+        if has_float && has_decimal {
+            return false;
+        }
+    }
+    true
+}
+
 #[inline]
 fn combine_minmax_idx(
     left: &Option<usize>,
@@ -15668,7 +15752,7 @@ fn evaluate_windows<'a>(
                                                 out_vals[items[i].0] = Value::Null;
                                             }
                                         }
-                                    } else {
+                                    } else if sliding_minmax_is_associative(&part_vals) {
                                         let combine = |l: &Option<usize>, r: &Option<usize>| {
                                             combine_minmax_idx(l, r, &part_vals, is_max)
                                         };
@@ -15719,6 +15803,52 @@ fn evaluate_windows<'a>(
                                                     prev_bounds = Some((lo, hi));
                                                     prev_best = res;
                                                     res
+                                                };
+                                                out_vals[items[i].0] = best
+                                                    .map_or(Value::Null, |idx| {
+                                                        part_vals[idx].clone()
+                                                    });
+                                            } else {
+                                                out_vals[items[i].0] = Value::Null;
+                                            }
+                                        }
+                                    } else {
+                                        // Mixed Decimal + Float partition: sql_cmp_values is not
+                                        // transitive across Decimal::to_f64 ties, so evaluate each
+                                        // sliding frame strictly left-to-right.
+                                        let mut prev_bounds: Option<(usize, usize)> = None;
+                                        let mut prev_best: Option<usize> = None;
+                                        for i in 0..len {
+                                            if (i & 0xFF) == 0 {
+                                                ctx.check_cancelled()?;
+                                            }
+                                            if let Some((lo, hi)) = window_frame_bounds(
+                                                effective_frame,
+                                                i,
+                                                len,
+                                                &peer_lo,
+                                                &peer_hi,
+                                            ) {
+                                                let best = if prev_bounds == Some((lo, hi)) {
+                                                    prev_best
+                                                } else {
+                                                    let mut b: Option<usize> = None;
+                                                    for j in lo..=hi {
+                                                        if (j & 0xFF) == 0 {
+                                                            ctx.check_cancelled()?;
+                                                        }
+                                                        if !matches!(part_vals[j], Value::Null) {
+                                                            b = combine_minmax_idx(
+                                                                &b,
+                                                                &Some(j),
+                                                                &part_vals,
+                                                                is_max,
+                                                            );
+                                                        }
+                                                    }
+                                                    prev_bounds = Some((lo, hi));
+                                                    prev_best = b;
+                                                    b
                                                 };
                                                 out_vals[items[i].0] = best
                                                     .map_or(Value::Null, |idx| {
@@ -15836,7 +15966,7 @@ fn evaluate_windows<'a>(
                                     };
                                     out_vals[items[i].0] = val;
                                 }
-                            } else {
+                            } else if sliding_sum_is_associative(&part_evals) {
                                 let mut swag: SlidingWindowAgg<SumWindowState> =
                                     SlidingWindowAgg::new();
                                 let mut prev_bounds: Option<(usize, usize)> = None;
@@ -15880,24 +16010,49 @@ fn evaluate_windows<'a>(
                                             let state = swag
                                                 .query(&SumWindowState::combine)
                                                 .expect("non-empty window frame");
-                                            let (acc, count) = if let Some(acc) = state.acc {
-                                                (acc, state.count)
-                                            } else {
-                                                // Rare intermediate overflow during associative combine:
-                                                // re-verify exact left-to-right accumulation for this frame.
-                                                let mut exact_acc = SumAcc::Empty;
-                                                let mut exact_count = 0u64;
-                                                for ev in &part_evals[lo..=hi] {
-                                                    if exact_acc.add_eval(
-                                                        ev,
-                                                        func_name,
-                                                        win_expr.span,
-                                                    )? {
-                                                        exact_count += 1;
-                                                    }
+                                            let acc = state
+                                                .acc
+                                                .expect("associative check guarantees no overflow");
+                                            let v = finalize_acc(acc, state.count)?;
+                                            prev_bounds = Some((lo, hi));
+                                            prev_val = v.clone();
+                                            v
+                                        }
+                                    } else {
+                                        Value::Null
+                                    };
+                                    out_vals[items[i].0] = val;
+                                }
+                            } else {
+                                // Non-associative IEEE-754 floats or huge decimals near overflow:
+                                // evaluate each sliding frame strictly left-to-right so rounding
+                                // and overflow semantics match ordered evaluation exactly.
+                                let mut prev_bounds: Option<(usize, usize)> = None;
+                                let mut prev_val = Value::Null;
+                                for i in 0..len {
+                                    if (i & 0xFF) == 0 {
+                                        ctx.check_cancelled()?;
+                                    }
+                                    let val = if let Some((lo, hi)) = window_frame_bounds(
+                                        effective_frame,
+                                        i,
+                                        len,
+                                        &peer_lo,
+                                        &peer_hi,
+                                    ) {
+                                        if prev_bounds == Some((lo, hi)) {
+                                            prev_val.clone()
+                                        } else {
+                                            let mut acc = SumAcc::Empty;
+                                            let mut count = 0u64;
+                                            for (k, ev) in part_evals[lo..=hi].iter().enumerate() {
+                                                if (k & 0xFF) == 0 {
+                                                    ctx.check_cancelled()?;
                                                 }
-                                                (exact_acc, exact_count)
-                                            };
+                                                if acc.add_eval(ev, func_name, win_expr.span)? {
+                                                    count += 1;
+                                                }
+                                            }
                                             let v = finalize_acc(acc, count)?;
                                             prev_bounds = Some((lo, hi));
                                             prev_val = v.clone();

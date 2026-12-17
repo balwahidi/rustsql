@@ -1501,4 +1501,144 @@ fn block_b3_pr7_devin_review_regressions() {
         ),
         vec![vec![Value::Int(10), Value::Int(20), Value::Int(20)]]
     );
+
+    // -------------------------------------------------------------------------
+    // PR #7 round-2 Devin Review regressions (exact sliding float/decimal/mixed
+    // extrema + unordered LIMIT subquery flip-back while holding lock)
+    // -------------------------------------------------------------------------
+    // 1. Sliding float SUM preserves strict left-to-right addition order:
+    //    (1.0 + 1.0) + 1e16 = 10000000000000002.0 (whereas regrouped 1.0 + (1.0 + 1e16) = 1e16).
+    exec_ok(
+        &mut w,
+        "CREATE TABLE flt_ord (id INT PRIMARY KEY, x DOUBLE)",
+    );
+    exec_ok(
+        &mut w,
+        "INSERT INTO flt_ord VALUES (1, 1.0), (2, 1.0), (3, 10000000000000000.0)",
+    );
+    let flt_ord_rows = query_rows(
+        &mut w,
+        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
+         FROM flt_ord ORDER BY id",
+    );
+    assert_eq!(
+        flt_ord_rows[2][1],
+        Value::float((1.0_f64 + 1.0_f64) + 10_000_000_000_000_000.0_f64)
+    );
+
+    // 2. Sliding Decimal SUM does NOT hide an intermediate overflow via regrouping:
+    //    (9e37 + 9e37) - 9e37 overflows i128 left-to-right -> must report 1264!
+    exec_ok(
+        &mut w,
+        "CREATE TABLE dec_ovf (id INT PRIMARY KEY, x DECIMAL(38, 0))",
+    );
+    exec_ok(
+        &mut w,
+        "INSERT INTO dec_ovf VALUES \
+         (1, 90000000000000000000000000000000000000), \
+         (2, 90000000000000000000000000000000000000), \
+         (3, -90000000000000000000000000000000000000)",
+    );
+    assert_err_code(
+        &mut w,
+        "SELECT id, SUM(x) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
+         FROM dec_ovf ORDER BY id",
+        1264,
+    );
+
+    // 3. Sliding MIN/MAX over CASE mixing Decimal and Double matches strict left-to-right order.
+    exec_ok(
+        &mut w,
+        "CREATE TABLE mix_ext (id INT PRIMARY KEY, d DECIMAL(20, 0), f DOUBLE, use_f INT)",
+    );
+    exec_ok(
+        &mut w,
+        "INSERT INTO mix_ext VALUES \
+         (1, 1000000000000000002, 0.0, 0), \
+         (2, 0, 1000000000000000000.0, 1), \
+         (3, 1000000000000000001, 0.0, 0)",
+    );
+    let mix_rows = query_rows(
+        &mut w,
+        "SELECT id, \
+                MAX(CASE WHEN use_f = 1 THEN f ELSE d END) \
+                OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) \
+         FROM mix_ext ORDER BY id",
+    );
+    assert_eq!(
+        mix_rows[2][1],
+        Value::Decimal(rustsql::DecimalVal::new(1_000_000_000_000_000_002, 0))
+    );
+
+    // 4. Unordered concurrent UPDATE ... LIMIT 1 with subquery predicate flipping
+    //    true -> false -> true across lock waits must NOT permanently miss row 1!
+    let sc_flip = SharedCatalog::new();
+    let mut setup = Session::with_shared_catalog(SessionConfig::default(), sc_flip.clone());
+    exec_ok(
+        &mut setup,
+        "CREATE TABLE t_flip (id INT PRIMARY KEY, v INT)",
+    );
+    exec_ok(
+        &mut setup,
+        "CREATE TABLE g_flip (tid INT PRIMARY KEY, open INT)",
+    );
+    exec_ok(&mut setup, "INSERT INTO t_flip VALUES (1, 0), (2, 0)");
+    exec_ok(&mut setup, "INSERT INTO g_flip VALUES (1, 1), (2, 1)");
+
+    let mut tx1 = Session::with_shared_catalog(SessionConfig::default(), sc_flip.clone());
+    let mut tx4 = Session::with_shared_catalog(SessionConfig::default(), sc_flip.clone());
+    exec_ok(&mut tx1, "BEGIN");
+    exec_ok(&mut tx1, "UPDATE t_flip SET v = 0 WHERE id = 1");
+    exec_ok(&mut tx4, "BEGIN");
+    exec_ok(&mut tx4, "UPDATE t_flip SET v = 0 WHERE id = 2");
+
+    let sc_t2 = sc_flip.clone();
+    let t2 = std::thread::spawn(move || {
+        let mut tx2 = Session::with_shared_catalog(
+            SessionConfig {
+                lock_wait_timeout_ms: 5_000,
+                ..SessionConfig::default()
+            },
+            sc_t2,
+        );
+        exec_ok(
+            &mut tx2,
+            "UPDATE t_flip SET v = 99 \
+             WHERE EXISTS (SELECT 1 FROM g_flip WHERE g_flip.tid = t_flip.id AND g_flip.open = 1) \
+             LIMIT 1",
+        )
+        .2
+    });
+
+    // Wait until tx2 is blocked waiting on PrimaryRow(1)
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while sc_flip.lock_metrics().active_waiters == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Flip tid=1 off, then release tx1 so tx2 locks row 1, sees false, and blocks on row 2
+    exec_ok(&mut setup, "UPDATE g_flip SET open = 0 WHERE tid = 1");
+    exec_ok(&mut tx1, "COMMIT");
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+    while (sc_flip.lock_metrics().active_waiters == 0 || sc_flip.lock_metrics().active_locks < 2)
+        && std::time::Instant::now() < deadline2
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Now flip tid=1 back ON and tid=2 OFF, then release tx4!
+    exec_ok(&mut setup, "UPDATE g_flip SET open = 1 WHERE tid = 1");
+    exec_ok(&mut setup, "UPDATE g_flip SET open = 0 WHERE tid = 2");
+    exec_ok(&mut tx4, "COMMIT");
+
+    let aff = t2.join().expect("tx2 thread must succeed");
+    assert_eq!(
+        aff, 1,
+        "tx2 must not miss row 1 after its subquery predicate flipped back to true"
+    );
+    assert_eq!(
+        query_rows(&mut setup, "SELECT id, v FROM t_flip ORDER BY id"),
+        vec![
+            vec![Value::Int(1), Value::Int(99)],
+            vec![Value::Int(2), Value::Int(0)],
+        ]
+    );
 }
