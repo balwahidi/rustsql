@@ -12,9 +12,10 @@ use std::sync::Arc;
 
 use crate::ast::SortDirection;
 use crate::catalog::{
-    ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction, TABLE_KEY_SEP,
-    TableSchema, format_storage_key_for_stats, is_empty_default_catalog_state,
-    is_reserved_database_name, resolve_database_in_set, split_storage_table_key,
+    CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction,
+    TABLE_KEY_SEP, TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
+    is_empty_default_catalog_state, is_reserved_database_name, resolve_database_in_set,
+    resolve_table_key_in_map, split_storage_table_key,
 };
 use crate::storage::btree::{BTree, BTreeStats};
 use crate::storage::format::{
@@ -45,7 +46,8 @@ const CATALOG_FORMAT_VERSION_V2: u32 = 2;
 const CATALOG_FORMAT_VERSION_V3: u32 = 3;
 const CATALOG_FORMAT_VERSION_V4: u32 = 4;
 const CATALOG_FORMAT_VERSION_V5: u32 = 5;
-const CATALOG_FORMAT_VERSION: u32 = 6;
+const CATALOG_FORMAT_VERSION_V6: u32 = 6;
+const CATALOG_FORMAT_VERSION: u32 = 7;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -57,6 +59,10 @@ const COL_TYPE_DATE: u8 = 7;
 const COL_TYPE_DATETIME: u8 = 8;
 const COL_TYPE_TIMESTAMP: u8 = 9;
 const COL_TYPE_TEXT: u8 = 10;
+const COL_TYPE_JSON: u8 = 11;
+const COL_TYPE_BLOB: u8 = 12;
+const COL_TYPE_VARBINARY: u8 = 13;
+const COL_TYPE_BINARY: u8 = 14;
 const COL_FLAG_NOT_NULL: u8 = 0x01;
 const COL_FLAG_PRIMARY_KEY: u8 = 0x02;
 const COL_FLAG_AUTO_INCREMENT: u8 = 0x04;
@@ -71,6 +77,8 @@ const DEF_TAG_TINYINT: u8 = 6;
 const DEF_TAG_DECIMAL: u8 = 7;
 const DEF_TAG_DATE: u8 = 8;
 const DEF_TAG_DATETIME: u8 = 9;
+const DEF_TAG_JSON: u8 = 10;
+const DEF_TAG_BYTES: u8 = 11;
 
 /// Lightweight resolved B+ tree root handle for hoisting PK lookup metadata out of join loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +119,15 @@ pub fn select_layout_mode(schema: &TableSchema) -> TableLayoutMode {
             | ColumnType::Date
             | ColumnType::DateTime
             | ColumnType::Timestamp => TableLayoutMode::Clustered,
-            ColumnType::Varchar(n) if n <= 8 => TableLayoutMode::Clustered,
-            ColumnType::Varchar(_) | ColumnType::Text => TableLayoutMode::RowId,
+            ColumnType::Varchar(n) | ColumnType::VarBinary(n) | ColumnType::Binary(n) if n <= 8 => {
+                TableLayoutMode::Clustered
+            }
+            ColumnType::Varchar(_)
+            | ColumnType::Text
+            | ColumnType::VarBinary(_)
+            | ColumnType::Binary(_)
+            | ColumnType::Blob
+            | ColumnType::Json => TableLayoutMode::RowId,
         },
     }
 }
@@ -178,6 +193,15 @@ pub fn encode_raw_pk_val(col_type: ColumnType, val: &Value) -> Result<Vec<u8>, S
             }
             Ok(s.as_bytes().to_vec())
         }
+        (ColumnType::VarBinary(_) | ColumnType::Binary(_), Value::Bytes(b)) => {
+            if b.len() > MAX_KEY_BYTES {
+                return Err(StorageError::KeyTooLarge {
+                    len: b.len(),
+                    max: MAX_KEY_BYTES,
+                });
+            }
+            Ok(b.to_vec())
+        }
         _ => Err(StorageError::CorruptPage {
             page_id: 0,
             reason: format!("invalid primary key value {val:?} for type {col_type:?}"),
@@ -205,6 +229,13 @@ pub fn decode_raw_pk(col_type: ColumnType, bytes: &[u8]) -> Result<Value, Storag
             })?;
             Ok(Value::Text(s.to_owned()))
         }
+        ColumnType::VarBinary(_) | ColumnType::Binary(_) => {
+            Ok(Value::Bytes(bytes.to_vec().into_boxed_slice()))
+        }
+        ColumnType::Json | ColumnType::Blob => Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("non-indexable primary key type {col_type:?}"),
+        }),
     }
 }
 
@@ -350,6 +381,7 @@ struct StagedTx {
     dirty_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
     superblock: Option<Superblock>,
     entries: Option<Arc<BTreeMap<String, CatalogEntry>>>,
+    views: Option<Arc<BTreeMap<String, ViewDef>>>,
     databases: Option<Arc<BTreeSet<String>>>,
     default_db: Option<Option<String>>,
     databases_explicit: Option<bool>,
@@ -362,6 +394,7 @@ struct StagedTx {
 pub struct PersistentStore {
     pager: Pager,
     entries: Arc<BTreeMap<String, CatalogEntry>>,
+    views: Arc<BTreeMap<String, ViewDef>>,
     databases: Arc<BTreeSet<String>>,
     default_db: Option<String>,
     databases_explicit: bool,
@@ -460,6 +493,7 @@ impl PersistentStore {
         let mut store = Self {
             pager,
             entries: Arc::new(decoded.entries),
+            views: Arc::new(decoded.views),
             databases: Arc::new(decoded.databases),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
@@ -519,6 +553,7 @@ impl PersistentStore {
         Ok(Self {
             pager,
             entries: Arc::new(decoded.entries),
+            views: Arc::new(decoded.views),
             databases: Arc::new(decoded.databases),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
@@ -624,6 +659,60 @@ impl PersistentStore {
         }
     }
 
+    pub fn views(&self) -> &BTreeMap<String, ViewDef> {
+        self.views.as_ref()
+    }
+
+    pub fn get_view(&self, name: &str) -> Option<&ViewDef> {
+        self.get_view_in_db(self.effective_default_db(), name)
+    }
+
+    pub fn get_view_in_db(&self, db: &str, name: &str) -> Option<&ViewDef> {
+        let canonical_db = resolve_database_in_set(&self.databases, db)?;
+        let key = resolve_table_key_in_map(
+            self.views.as_ref(),
+            canonical_db,
+            name,
+            self.effective_default_db(),
+        )?;
+        self.views.get(key)
+    }
+
+    pub fn get_view_in_tx<'a>(
+        &'a self,
+        overlay: Option<&'a TxOverlay>,
+        name: &str,
+    ) -> Option<&'a ViewDef> {
+        let eff = self.effective_default_db_in_tx(overlay);
+        self.get_view_in_db_in_tx(overlay, eff, name)
+    }
+
+    pub fn get_view_in_db_in_tx<'a>(
+        &'a self,
+        overlay: Option<&'a TxOverlay>,
+        db: &str,
+        name: &str,
+    ) -> Option<&'a ViewDef> {
+        let (map, dbs) = match overlay {
+            Some(ov) => (ov.staged_views.as_ref(), &ov.staged_databases),
+            None => (self.views.as_ref(), &self.databases),
+        };
+        let canonical_db = resolve_database_in_set(dbs, db)?;
+        let eff = self.effective_default_db_in_tx(overlay);
+        let key = resolve_table_key_in_map(map, canonical_db, name, eff)?;
+        map.get(key)
+    }
+
+    pub fn views_in_tx<'a>(
+        &'a self,
+        overlay: Option<&'a TxOverlay>,
+    ) -> &'a BTreeMap<String, ViewDef> {
+        match overlay {
+            Some(ov) => ov.staged_views.as_ref(),
+            None => self.views.as_ref(),
+        }
+    }
+
     pub fn databases_in_tx<'a>(&'a self, overlay: Option<&'a TxOverlay>) -> &'a BTreeSet<String> {
         match overlay {
             Some(ov) => &ov.staged_databases,
@@ -669,6 +758,15 @@ impl PersistentStore {
             }
         }
         &self.entries
+    }
+
+    fn latest_views_for_writer(&self) -> &Arc<BTreeMap<String, ViewDef>> {
+        for tx in self.staged.iter().rev() {
+            if let Some(ref views) = tx.views {
+                return views;
+            }
+        }
+        &self.views
     }
 
     fn latest_databases_for_writer(&self) -> &Arc<BTreeSet<String>> {
@@ -721,6 +819,7 @@ impl PersistentStore {
         Ok(TxOverlay::new(
             self.latest_superblock_for_writer(),
             Arc::clone(self.latest_entries_for_writer()),
+            Arc::clone(self.latest_views_for_writer()),
             Arc::clone(self.latest_databases_for_writer()),
             self.latest_default_db_for_writer(),
             self.latest_databases_explicit_for_writer(),
@@ -2299,6 +2398,22 @@ impl PersistentStore {
                 dropped_tids.push(entry.table_id);
             }
         }
+        let view_keys_to_drop: Vec<String> = overlay
+            .staged_views
+            .keys()
+            .filter(|k| {
+                split_storage_table_key(k, &eff_default)
+                    .0
+                    .eq_ignore_ascii_case(canonical_db)
+            })
+            .cloned()
+            .collect();
+        if !view_keys_to_drop.is_empty() {
+            let views_mut = Arc::make_mut(&mut overlay.staged_views);
+            for vk in view_keys_to_drop {
+                views_mut.remove(&vk);
+            }
+        }
         Arc::make_mut(&mut overlay.staged_databases).remove(canonical_db);
         overlay.staged_databases_explicit = true;
         overlay.catalog_dirty = true;
@@ -2766,8 +2881,10 @@ impl PersistentStore {
             }
         }
         for fk in &mut new_schema.foreign_keys {
-            if fk.column > col_idx {
-                fk.column -= 1;
+            for c in &mut fk.columns {
+                if *c > col_idx {
+                    *c -= 1;
+                }
             }
         }
 
@@ -2882,6 +2999,13 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{old_key}'"),
             })?;
         entry.schema.name = new_display_name.to_owned();
+        for chk in &mut entry.schema.check_constraints {
+            chk.expr_sql = crate::exec::rewrite_check_constraint_table(
+                &chk.expr_sql,
+                &old_display,
+                new_display_name,
+            );
+        }
         // If moving across databases, adjust outgoing FKs on the moved table so their parent
         // database resolution remains exact before updating incoming FKs across all tables.
         if !old_db.eq_ignore_ascii_case(&new_db) {
@@ -2954,6 +3078,389 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
         entry.schema.foreign_keys.remove(fk_pos);
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
+    /// Attaches a validated `CHECK` constraint to `table_name` inside `overlay`.
+    pub fn alter_table_add_check_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+        check: CheckConstraintDef,
+    ) -> Result<(), StorageError> {
+        let entry = Arc::make_mut(&mut overlay.staged_entries)
+            .get_mut(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?;
+        entry.schema.check_constraints.push(check);
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
+    /// Drops `CHECK` constraint at `chk_pos` from `table_name` inside `overlay`.
+    pub fn alter_table_drop_check_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+        chk_pos: usize,
+    ) -> Result<(), StorageError> {
+        let entry = Arc::make_mut(&mut overlay.staged_entries)
+            .get_mut(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?;
+        entry.schema.check_constraints.remove(chk_pos);
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
+    /// Metadata-only `ALTER TABLE t RENAME COLUMN old TO new` inside `overlay`, updating
+    /// `table_name`'s column definition, rewritten `CHECK` constraints, and all referencing FKs
+    /// across the catalog.
+    pub fn alter_table_rename_column_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_key: &str,
+        col_idx: usize,
+        old_col_name: &str,
+        new_col_name: &str,
+        updated_checks: Vec<CheckConstraintDef>,
+    ) -> Result<(), StorageError> {
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        let (target_db_ref, target_disp_ref) = split_storage_table_key(table_key, &eff_default);
+        let target_db = target_db_ref.to_owned();
+        let target_disp = target_disp_ref.to_owned();
+        let entries_mut = Arc::make_mut(&mut overlay.staged_entries);
+        let entry = entries_mut
+            .get_mut(table_key)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_key}'"),
+            })?;
+        entry.schema.columns[col_idx].name = new_col_name.to_owned();
+        entry.schema.check_constraints = updated_checks;
+        for (child_key, e) in entries_mut.iter_mut() {
+            let (child_db, _) = split_storage_table_key(child_key, &eff_default);
+            for fk in &mut e.schema.foreign_keys {
+                let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
+                if parent_db.eq_ignore_ascii_case(&target_db) && fk.ref_table == target_disp {
+                    for rc in &mut fk.ref_columns {
+                        if rc.eq_ignore_ascii_case(old_col_name) {
+                            *rc = new_col_name.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
+    /// Rebuilds `table_name` inside `overlay` with `new_schema`, `rows`, and `new_next_auto_inc`
+    /// (used by `ALTER TABLE MODIFY/CHANGE COLUMN` and `ALTER TABLE DROP PRIMARY KEY`), queuing
+    /// all old B+ tree roots for deferred reclamation and updating referencing FKs when
+    /// `renamed_col` is `Some((old_col_name, new_col_name))`.
+    pub fn alter_table_rebuild_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_name: &str,
+        mut new_schema: TableSchema,
+        rows: Vec<Vec<Value>>,
+        new_next_auto_inc: u64,
+        renamed_col: Option<(&str, &str)>,
+    ) -> Result<u64, StorageError> {
+        let old_entry = overlay
+            .staged_entries
+            .get(table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+
+        let new_layout = select_layout_mode(&new_schema);
+        let affected = rows.len() as u64;
+
+        let (mut new_root, mut new_pk_map, mut idx_roots) = {
+            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            let r = BTree::create(&mut op)?;
+            let pm = if new_layout == TableLayoutMode::RowId && new_schema.has_pk() {
+                BTree::create(&mut op)?
+            } else {
+                INVALID_PAGE_ID
+            };
+            let mut iroots = Vec::with_capacity(new_schema.indexes.len());
+            for _ in &new_schema.indexes {
+                iroots.push(BTree::create(&mut op)?);
+            }
+            (r, pm, iroots)
+        };
+
+        let mut next_row_id = 1u64;
+        let mut next_auto_inc = new_next_auto_inc.max(1);
+        let ai_col = new_schema.auto_increment_index();
+
+        {
+            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            for row in &rows {
+                if let Some(c) = ai_col
+                    && let Some(v) = row.get(c).and_then(Value::as_i64)
+                    && v > 0
+                {
+                    next_auto_inc = next_auto_inc.max((v as u64).saturating_add(1));
+                }
+                let maybe_pk = encode_raw_pk(&new_schema, row)?;
+                let encoded = encode_row(row);
+                let row_id = match new_layout {
+                    TableLayoutMode::Clustered => {
+                        let pk = maybe_pk.as_deref().expect("clustered table has PK");
+                        let (nr, _) = BTree::insert(&mut op, new_root, pk, &encoded, false)?;
+                        new_root = nr;
+                        None
+                    }
+                    TableLayoutMode::RowId => {
+                        let rid = pack_row_id(1, next_row_id);
+                        next_row_id += 1;
+                        let rid_bytes = encode_u64_key(rid);
+                        let (nr, _) =
+                            BTree::insert(&mut op, new_root, &rid_bytes, &encoded, false)?;
+                        new_root = nr;
+                        if new_pk_map != INVALID_PAGE_ID
+                            && let Some(pk) = maybe_pk.as_deref()
+                        {
+                            let (npm, _) =
+                                BTree::insert(&mut op, new_pk_map, pk, &rid_bytes, false)?;
+                            new_pk_map = npm;
+                        }
+                        Some(rid)
+                    }
+                };
+                for (i, idx) in new_schema.indexes.iter().enumerate() {
+                    let (sk, _, _) = build_secondary_index_key(
+                        new_layout,
+                        &new_schema,
+                        &idx.columns,
+                        row,
+                        row_id,
+                    )?;
+                    let (nir, _) = BTree::insert(&mut op, idx_roots[i], &sk, &[], false)?;
+                    idx_roots[i] = nir;
+                }
+            }
+        }
+
+        for (idx, root_pid) in new_schema.indexes.iter_mut().zip(idx_roots) {
+            idx.root_page_id = root_pid;
+        }
+
+        Self::push_table_roots(&mut overlay.staged_pending_drops, &old_entry);
+
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        let (target_db_ref, target_disp_ref) = split_storage_table_key(table_name, &eff_default);
+        let target_db = target_db_ref.to_owned();
+        let target_disp = target_disp_ref.to_owned();
+        let entries_mut = Arc::make_mut(&mut overlay.staged_entries);
+        if let Some(e) = entries_mut.get_mut(table_name) {
+            e.schema = new_schema;
+            e.layout_mode = new_layout;
+            e.root_page_id = new_root;
+            e.pk_index_root_page = new_pk_map;
+            e.next_row_id = next_row_id;
+            e.next_auto_inc = next_auto_inc;
+        }
+        if let Some((old_col_name, new_col_name)) = renamed_col {
+            for (child_key, e) in entries_mut.iter_mut() {
+                let (child_db, _) = split_storage_table_key(child_key, &eff_default);
+                for fk in &mut e.schema.foreign_keys {
+                    let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
+                    if parent_db.eq_ignore_ascii_case(&target_db) && fk.ref_table == target_disp {
+                        for rc in &mut fk.ref_columns {
+                            if rc.eq_ignore_ascii_case(old_col_name) {
+                                *rc = new_col_name.to_owned();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(affected)
+    }
+
+    /// Atomically applies a sequence of `(old_key, new_key)` table/view renames inside `overlay`
+    /// (supporting swaps like `a -> tmp, b -> a, tmp -> b` and cross-database moves), updating
+    /// referencing FKs and qualified `CHECK` constraints at each step.
+    pub fn rename_tables_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        renames: &[(String, String)],
+    ) -> Result<(), StorageError> {
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        let entries_mut = Arc::make_mut(&mut overlay.staged_entries);
+        let views_mut = Arc::make_mut(&mut overlay.staged_views);
+        for (old_key, new_key) in renames {
+            let (old_db_ref, old_disp_ref) = split_storage_table_key(old_key, &eff_default);
+            let old_db = old_db_ref.to_owned();
+            let old_display = old_disp_ref.to_owned();
+            let (new_db_ref, new_disp_ref) = split_storage_table_key(new_key, &eff_default);
+            let new_db = new_db_ref.to_owned();
+            let new_display = new_disp_ref.to_owned();
+            if let Some(mut entry) = entries_mut.remove(old_key) {
+                entry.schema.name = new_display.clone();
+                for chk in &mut entry.schema.check_constraints {
+                    chk.expr_sql = crate::exec::rewrite_check_constraint_table(
+                        &chk.expr_sql,
+                        &old_display,
+                        &new_display,
+                    );
+                }
+                if !old_db.eq_ignore_ascii_case(&new_db) {
+                    for fk in &mut entry.schema.foreign_keys {
+                        let parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
+                        if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
+                            fk.ref_db = None;
+                            fk.ref_table = new_display.clone();
+                        } else if parent_db.eq_ignore_ascii_case(&new_db) {
+                            fk.ref_db = None;
+                        } else {
+                            fk.ref_db = Some(parent_db.to_owned());
+                        }
+                    }
+                }
+                entries_mut.insert(new_key.clone(), entry);
+                for (child_key, e) in entries_mut.iter_mut() {
+                    if child_key == new_key && !old_db.eq_ignore_ascii_case(&new_db) {
+                        continue;
+                    }
+                    let (child_db, _) = split_storage_table_key(child_key, &eff_default);
+                    for fk in &mut e.schema.foreign_keys {
+                        let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
+                        if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
+                            fk.ref_table = new_display.clone();
+                            fk.ref_db = if new_db.eq_ignore_ascii_case(child_db) {
+                                None
+                            } else {
+                                Some(new_db.clone())
+                            };
+                        }
+                    }
+                }
+            } else if let Some(mut view) = views_mut.remove(old_key) {
+                view.name = new_display;
+                views_mut.insert(new_key.clone(), view);
+            } else {
+                return Err(StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("missing catalog object '{old_key}' during RENAME TABLE"),
+                });
+            }
+        }
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
+    /// Creates or replaces a SQL `VIEW` definition in the effective default DB inside `overlay`.
+    pub fn create_or_replace_view_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        view: ViewDef,
+    ) -> Result<(), StorageError> {
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        self.create_or_replace_view_in_db_in_tx(overlay, &eff_default, view)
+    }
+
+    /// Creates or replaces a SQL `VIEW` definition in `canonical_db` inside `overlay`.
+    pub fn create_or_replace_view_in_db_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        db: &str,
+        view: ViewDef,
+    ) -> Result<(), StorageError> {
+        let canonical_db = resolve_database_in_set(&overlay.staged_databases, db)
+            .unwrap_or(db)
+            .to_owned();
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        let storage_key = encode_storage_table_key(&canonical_db, &view.name, &eff_default);
+        let views_mut = Arc::make_mut(&mut overlay.staged_views);
+        if let Some(existing_key) =
+            resolve_table_key_in_map(views_mut, &canonical_db, &view.name, &eff_default)
+                .map(str::to_owned)
+        {
+            views_mut.remove(&existing_key);
+        }
+        views_mut.insert(storage_key, view);
+        overlay.staged_databases_explicit = true;
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)?;
+        Ok(())
+    }
+
+    /// Drops a SQL `VIEW` definition in the effective default DB inside `overlay`.
+    pub fn drop_view_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        view_name: &str,
+    ) -> Result<(), StorageError> {
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        self.drop_view_in_db_in_tx(overlay, &eff_default, view_name)
+    }
+
+    /// Drops a SQL `VIEW` definition in `canonical_db` inside `overlay`.
+    pub fn drop_view_in_db_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        db: &str,
+        view_name: &str,
+    ) -> Result<(), StorageError> {
+        let canonical_db = resolve_database_in_set(&overlay.staged_databases, db)
+            .unwrap_or(db)
+            .to_owned();
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        let views_mut = Arc::make_mut(&mut overlay.staged_views);
+        if let Some(existing_key) =
+            resolve_table_key_in_map(views_mut, &canonical_db, view_name, &eff_default)
+                .map(str::to_owned)
+        {
+            views_mut.remove(&existing_key);
+        }
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3318,6 +3825,7 @@ impl PersistentStore {
     pub fn clear_all_tables_in_tx(&mut self, overlay: &mut TxOverlay) -> Result<(), StorageError> {
         let is_default_clean = is_empty_default_catalog_state(
             overlay.staged_entries.is_empty(),
+            overlay.staged_views.is_empty(),
             overlay.staged_pending_drops.is_empty(),
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
@@ -3329,6 +3837,7 @@ impl PersistentStore {
             Self::push_table_roots(&mut overlay.staged_pending_drops, entry);
         }
         Arc::make_mut(&mut overlay.staged_entries).clear();
+        Arc::make_mut(&mut overlay.staged_views).clear();
         let dbs = Arc::make_mut(&mut overlay.staged_databases);
         dbs.clear();
         dbs.insert(DEFAULT_DATABASE.to_owned());
@@ -3351,6 +3860,7 @@ impl PersistentStore {
 
         let new_head = if is_empty_default_catalog_state(
             overlay.staged_entries.is_empty(),
+            overlay.staged_views.is_empty(),
             overlay.staged_pending_drops.is_empty(),
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
@@ -3360,6 +3870,7 @@ impl PersistentStore {
             let payload = encode_catalog(
                 &overlay.staged_entries,
                 &overlay.staged_pending_drops,
+                &overlay.staged_views,
                 overlay.staged_default_db.as_deref(),
                 &overlay.staged_databases,
                 overlay.staged_databases_explicit,
@@ -3464,6 +3975,7 @@ impl PersistentStore {
                 .superblock_dirty
                 .then_some(overlay.staged_superblock),
             entries: overlay.catalog_dirty.then_some(overlay.staged_entries),
+            views: overlay.catalog_dirty.then_some(overlay.staged_views),
             databases: overlay.catalog_dirty.then_some(overlay.staged_databases),
             default_db: overlay.catalog_dirty.then_some(overlay.staged_default_db),
             databases_explicit: overlay
@@ -3498,6 +4010,9 @@ impl PersistentStore {
                         .apply_committed_batch(tx.dirty_pages, tx.superblock)?;
                     if let Some(new_entries) = tx.entries {
                         self.entries = new_entries;
+                    }
+                    if let Some(new_views) = tx.views {
+                        self.views = new_views;
                     }
                     if let Some(new_dbs) = tx.databases {
                         self.databases = new_dbs;
@@ -4477,6 +4992,7 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
 
 struct DecodedCatalog {
     entries: BTreeMap<String, CatalogEntry>,
+    views: BTreeMap<String, ViewDef>,
     pending_drop_roots: Vec<u32>,
     databases: BTreeSet<String>,
     default_db: Option<String>,
@@ -4489,6 +5005,7 @@ impl DecodedCatalog {
         databases.insert(DEFAULT_DATABASE.to_owned());
         Self {
             entries: BTreeMap::new(),
+            views: BTreeMap::new(),
             pending_drop_roots: Vec::new(),
             databases,
             default_db: None,
@@ -4500,11 +5017,14 @@ impl DecodedCatalog {
 fn encode_catalog(
     entries: &BTreeMap<String, CatalogEntry>,
     pending_drop_roots: &[u32],
+    views: &BTreeMap<String, ViewDef>,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
     databases_explicit: bool,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256 + pending_drop_roots.len() * 4 + databases.len() * 16);
+    let mut out = Vec::with_capacity(
+        256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
+    );
     out.extend_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
 
@@ -4546,6 +5066,10 @@ fn encode_catalog(
                 ColumnType::DateTime => (COL_TYPE_DATETIME, 0u32),
                 ColumnType::Timestamp => (COL_TYPE_TIMESTAMP, 0u32),
                 ColumnType::Text => (COL_TYPE_TEXT, 0u32),
+                ColumnType::Json => (COL_TYPE_JSON, 0u32),
+                ColumnType::Blob => (COL_TYPE_BLOB, 0u32),
+                ColumnType::VarBinary(n) => (COL_TYPE_VARBINARY, n),
+                ColumnType::Binary(n) => (COL_TYPE_BINARY, n),
             };
             out.push(type_tag);
             out.extend_from_slice(&type_arg.to_le_bytes());
@@ -4621,26 +5145,53 @@ fn encode_catalog(
                     out.push(DEF_TAG_DATETIME);
                     out.extend_from_slice(&us.to_le_bytes());
                 }
+                Some(Value::Json(s)) => {
+                    out.push(DEF_TAG_JSON);
+                    let sb = s.as_bytes();
+                    out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
+                    out.extend_from_slice(sb);
+                }
+                Some(Value::Bytes(b)) => {
+                    out.push(DEF_TAG_BYTES);
+                    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                    out.extend_from_slice(b);
+                }
             }
         }
 
+        // Catalog v7+: composite FKs with ON DELETE, ON UPDATE, and optional ref_db + CHECK constraints.
         out.extend_from_slice(&(entry.schema.foreign_keys.len() as u16).to_le_bytes());
         for fk in &entry.schema.foreign_keys {
             let fname = fk.name.as_bytes();
             out.extend_from_slice(&(fname.len() as u16).to_le_bytes());
             out.extend_from_slice(fname);
-            out.extend_from_slice(&(fk.column as u16).to_le_bytes());
+            out.extend_from_slice(&(fk.columns.len() as u16).to_le_bytes());
+            for &cidx in &fk.columns {
+                out.extend_from_slice(&(cidx as u16).to_le_bytes());
+            }
             let rt = fk.ref_table.as_bytes();
             out.extend_from_slice(&(rt.len() as u16).to_le_bytes());
             out.extend_from_slice(rt);
-            let rc = fk.ref_column.as_bytes();
-            out.extend_from_slice(&(rc.len() as u16).to_le_bytes());
-            out.extend_from_slice(rc);
+            for rc_str in &fk.ref_columns {
+                let rc = rc_str.as_bytes();
+                out.extend_from_slice(&(rc.len() as u16).to_le_bytes());
+                out.extend_from_slice(rc);
+            }
             out.push(fk.on_delete as u8);
-            // Catalog v6+: optional cross-database referenced schema (`0` length = same DB).
+            out.push(fk.on_update as u8);
             let ref_db_bytes = fk.ref_db.as_deref().unwrap_or("").as_bytes();
             out.extend_from_slice(&(ref_db_bytes.len() as u16).to_le_bytes());
             out.extend_from_slice(ref_db_bytes);
+        }
+
+        out.extend_from_slice(&(entry.schema.check_constraints.len() as u16).to_le_bytes());
+        for chk in &entry.schema.check_constraints {
+            let cname = chk.name.as_bytes();
+            out.extend_from_slice(&(cname.len() as u16).to_le_bytes());
+            out.extend_from_slice(cname);
+            let expr = chk.expr_sql.as_bytes();
+            out.extend_from_slice(&(expr.len() as u32).to_le_bytes());
+            out.extend_from_slice(expr);
         }
     }
 
@@ -4661,6 +5212,23 @@ fn encode_catalog(
         out.extend_from_slice(db_bytes);
     }
     out.push(u8::from(databases_explicit));
+
+    // Catalog v7+: persisted per-database SQL views (keyed by canonical storage key).
+    out.extend_from_slice(&(views.len() as u32).to_le_bytes());
+    for (view_key, view) in views {
+        let vkey = view_key.as_bytes();
+        out.extend_from_slice(&(vkey.len() as u16).to_le_bytes());
+        out.extend_from_slice(vkey);
+        let def = view.definition_sql.as_bytes();
+        out.extend_from_slice(&(def.len() as u32).to_le_bytes());
+        out.extend_from_slice(def);
+        out.extend_from_slice(&(view.columns.len() as u16).to_le_bytes());
+        for col_name in &view.columns {
+            let cb = col_name.as_bytes();
+            out.extend_from_slice(&(cb.len() as u16).to_le_bytes());
+            out.extend_from_slice(cb);
+        }
+    }
 
     out
 }
@@ -4749,7 +5317,7 @@ fn decode_catalog(
             .map_err(|err| corrupt(format!("invalid UTF-8 table name in catalog: {err}")))?
             .to_owned();
         let name = if let Some((db_part, tbl_part)) = storage_key.split_once(TABLE_KEY_SEP) {
-            if ver < CATALOG_FORMAT_VERSION
+            if ver < CATALOG_FORMAT_VERSION_V6
                 || db_part.is_empty()
                 || tbl_part.is_empty()
                 || tbl_part.contains(TABLE_KEY_SEP)
@@ -4841,6 +5409,24 @@ fn decode_catalog(
                 COL_TYPE_DATETIME => ColumnType::DateTime,
                 COL_TYPE_TIMESTAMP => ColumnType::Timestamp,
                 COL_TYPE_TEXT => ColumnType::Text,
+                COL_TYPE_JSON => ColumnType::Json,
+                COL_TYPE_BLOB => ColumnType::Blob,
+                COL_TYPE_VARBINARY => {
+                    if type_arg == 0 || type_arg > 65_535 {
+                        return Err(corrupt(format!(
+                            "invalid catalog VARBINARY length {type_arg} for column '{cname}'"
+                        )));
+                    }
+                    ColumnType::VarBinary(type_arg)
+                }
+                COL_TYPE_BINARY => {
+                    if type_arg == 0 || type_arg > 255 {
+                        return Err(corrupt(format!(
+                            "invalid catalog BINARY length {type_arg} for column '{cname}'"
+                        )));
+                    }
+                    ColumnType::Binary(type_arg)
+                }
                 other => {
                     return Err(corrupt(format!(
                         "unknown column type tag {other} for column '{cname}'"
@@ -5001,6 +5587,25 @@ fn decode_catalog(
                             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
                         ])))
                     }
+                    DEF_TAG_JSON => {
+                        let lb = read_exact_slice(&mut pos, 4)?;
+                        let slen = u32::from_le_bytes([lb[0], lb[1], lb[2], lb[3]]) as usize;
+                        let sb = read_exact_slice(&mut pos, slen)?;
+                        let s = std::str::from_utf8(sb)
+                            .map_err(|err| {
+                                corrupt(format!(
+                                    "invalid UTF-8 JSON default value in catalog table '{name}': {err}"
+                                ))
+                            })?
+                            .to_owned();
+                        Some(Value::Json(s.into_boxed_str()))
+                    }
+                    DEF_TAG_BYTES => {
+                        let lb = read_exact_slice(&mut pos, 4)?;
+                        let blen = u32::from_le_bytes([lb[0], lb[1], lb[2], lb[3]]) as usize;
+                        let bb = read_exact_slice(&mut pos, blen)?;
+                        Some(Value::Bytes(bb.to_vec().into_boxed_slice()))
+                    }
                     other => {
                         return Err(corrupt(format!(
                             "unknown default value tag {other} in catalog table '{name}'"
@@ -5020,43 +5625,60 @@ fn decode_catalog(
                     .map_err(|err| corrupt(format!("invalid UTF-8 FK name in catalog: {err}")))?
                     .to_owned();
 
-                let col_b = read_exact_slice(&mut pos, 2)?;
-                let col_idx = u16::from_le_bytes([col_b[0], col_b[1]]) as usize;
-                if col_idx >= columns.len() {
-                    return Err(corrupt(format!(
-                        "catalog FK '{name}.{fk_name}' column index {col_idx} out of bounds"
-                    )));
-                }
-
-                let rt_len_b = read_exact_slice(&mut pos, 2)?;
-                let rt_len = u16::from_le_bytes([rt_len_b[0], rt_len_b[1]]) as usize;
-                let rt_bytes = read_exact_slice(&mut pos, rt_len)?;
-                let ref_table = std::str::from_utf8(rt_bytes)
-                    .map_err(|err| {
-                        corrupt(format!("invalid UTF-8 FK ref_table in catalog: {err}"))
-                    })?
-                    .to_owned();
-
-                let rc_len_b = read_exact_slice(&mut pos, 2)?;
-                let rc_len = u16::from_le_bytes([rc_len_b[0], rc_len_b[1]]) as usize;
-                let rc_bytes = read_exact_slice(&mut pos, rc_len)?;
-                let ref_column = std::str::from_utf8(rc_bytes)
-                    .map_err(|err| {
-                        corrupt(format!("invalid UTF-8 FK ref_column in catalog: {err}"))
-                    })?
-                    .to_owned();
-
-                let on_del_b = read_exact_slice(&mut pos, 1)?[0];
-                let on_delete = OnDeleteAction::from_u8(on_del_b).ok_or_else(|| {
-                    corrupt(format!(
-                        "invalid ON DELETE action tag {on_del_b} for FK '{name}.{fk_name}'"
-                    ))
-                })?;
-
-                let ref_db = if ver >= CATALOG_FORMAT_VERSION {
+                if ver >= CATALOG_FORMAT_VERSION {
+                    let fc_count_b = read_exact_slice(&mut pos, 2)?;
+                    let fc_count = u16::from_le_bytes([fc_count_b[0], fc_count_b[1]]) as usize;
+                    if fc_count == 0 {
+                        return Err(corrupt(format!(
+                            "catalog FK '{name}.{fk_name}' has 0 columns"
+                        )));
+                    }
+                    let mut fk_cols = Vec::with_capacity(fc_count);
+                    for _ in 0..fc_count {
+                        let col_b = read_exact_slice(&mut pos, 2)?;
+                        let col_idx = u16::from_le_bytes([col_b[0], col_b[1]]) as usize;
+                        if col_idx >= columns.len() {
+                            return Err(corrupt(format!(
+                                "catalog FK '{name}.{fk_name}' column index {col_idx} out of bounds"
+                            )));
+                        }
+                        fk_cols.push(col_idx);
+                    }
+                    let rt_len_b = read_exact_slice(&mut pos, 2)?;
+                    let rt_len = u16::from_le_bytes([rt_len_b[0], rt_len_b[1]]) as usize;
+                    let rt_bytes = read_exact_slice(&mut pos, rt_len)?;
+                    let ref_table = std::str::from_utf8(rt_bytes)
+                        .map_err(|err| {
+                            corrupt(format!("invalid UTF-8 FK ref_table in catalog: {err}"))
+                        })?
+                        .to_owned();
+                    let mut ref_columns = Vec::with_capacity(fc_count);
+                    for _ in 0..fc_count {
+                        let rc_len_b = read_exact_slice(&mut pos, 2)?;
+                        let rc_len = u16::from_le_bytes([rc_len_b[0], rc_len_b[1]]) as usize;
+                        let rc_bytes = read_exact_slice(&mut pos, rc_len)?;
+                        let ref_column = std::str::from_utf8(rc_bytes)
+                            .map_err(|err| {
+                                corrupt(format!("invalid UTF-8 FK ref_column in catalog: {err}"))
+                            })?
+                            .to_owned();
+                        ref_columns.push(ref_column);
+                    }
+                    let on_del_b = read_exact_slice(&mut pos, 1)?[0];
+                    let on_delete = OnDeleteAction::from_u8(on_del_b).ok_or_else(|| {
+                        corrupt(format!(
+                            "invalid ON DELETE action tag {on_del_b} for FK '{name}.{fk_name}'"
+                        ))
+                    })?;
+                    let on_upd_b = read_exact_slice(&mut pos, 1)?[0];
+                    let on_update = OnDeleteAction::from_u8(on_upd_b).ok_or_else(|| {
+                        corrupt(format!(
+                            "invalid ON UPDATE action tag {on_upd_b} for FK '{name}.{fk_name}'"
+                        ))
+                    })?;
                     let rdb_len_b = read_exact_slice(&mut pos, 2)?;
                     let rdb_len = u16::from_le_bytes([rdb_len_b[0], rdb_len_b[1]]) as usize;
-                    if rdb_len == 0 {
+                    let ref_db = if rdb_len == 0 {
                         None
                     } else {
                         let rdb_bytes = read_exact_slice(&mut pos, rdb_len)?;
@@ -5066,18 +5688,104 @@ fn decode_catalog(
                             })?
                             .to_owned();
                         Some(rdb)
-                    }
+                    };
+                    foreign_keys.push(ForeignKeyDef {
+                        name: fk_name,
+                        columns: fk_cols,
+                        ref_db,
+                        ref_table,
+                        ref_columns,
+                        on_delete,
+                        on_update,
+                    });
                 } else {
-                    None
-                };
+                    let col_b = read_exact_slice(&mut pos, 2)?;
+                    let col_idx = u16::from_le_bytes([col_b[0], col_b[1]]) as usize;
+                    if col_idx >= columns.len() {
+                        return Err(corrupt(format!(
+                            "catalog FK '{name}.{fk_name}' column index {col_idx} out of bounds"
+                        )));
+                    }
 
-                foreign_keys.push(ForeignKeyDef {
-                    name: fk_name,
-                    column: col_idx,
-                    ref_db,
-                    ref_table,
-                    ref_column,
-                    on_delete,
+                    let rt_len_b = read_exact_slice(&mut pos, 2)?;
+                    let rt_len = u16::from_le_bytes([rt_len_b[0], rt_len_b[1]]) as usize;
+                    let rt_bytes = read_exact_slice(&mut pos, rt_len)?;
+                    let ref_table = std::str::from_utf8(rt_bytes)
+                        .map_err(|err| {
+                            corrupt(format!("invalid UTF-8 FK ref_table in catalog: {err}"))
+                        })?
+                        .to_owned();
+
+                    let rc_len_b = read_exact_slice(&mut pos, 2)?;
+                    let rc_len = u16::from_le_bytes([rc_len_b[0], rc_len_b[1]]) as usize;
+                    let rc_bytes = read_exact_slice(&mut pos, rc_len)?;
+                    let ref_column = std::str::from_utf8(rc_bytes)
+                        .map_err(|err| {
+                            corrupt(format!("invalid UTF-8 FK ref_column in catalog: {err}"))
+                        })?
+                        .to_owned();
+
+                    let on_del_b = read_exact_slice(&mut pos, 1)?[0];
+                    let on_delete = OnDeleteAction::from_u8(on_del_b).ok_or_else(|| {
+                        corrupt(format!(
+                            "invalid ON DELETE action tag {on_del_b} for FK '{name}.{fk_name}'"
+                        ))
+                    })?;
+
+                    let ref_db = if ver >= CATALOG_FORMAT_VERSION_V6 {
+                        let rdb_len_b = read_exact_slice(&mut pos, 2)?;
+                        let rdb_len = u16::from_le_bytes([rdb_len_b[0], rdb_len_b[1]]) as usize;
+                        if rdb_len == 0 {
+                            None
+                        } else {
+                            let rdb_bytes = read_exact_slice(&mut pos, rdb_len)?;
+                            let rdb = std::str::from_utf8(rdb_bytes)
+                                .map_err(|err| {
+                                    corrupt(format!("invalid UTF-8 FK ref_db in catalog: {err}"))
+                                })?
+                                .to_owned();
+                            Some(rdb)
+                        }
+                    } else {
+                        None
+                    };
+
+                    foreign_keys.push(ForeignKeyDef {
+                        name: fk_name,
+                        columns: vec![col_idx],
+                        ref_db,
+                        ref_table,
+                        ref_columns: vec![ref_column],
+                        on_delete,
+                        on_update: OnDeleteAction::Restrict,
+                    });
+                }
+            }
+        }
+
+        let mut check_constraints = Vec::new();
+        if ver >= CATALOG_FORMAT_VERSION {
+            let chk_count_b = read_exact_slice(&mut pos, 2)?;
+            let chk_count = u16::from_le_bytes([chk_count_b[0], chk_count_b[1]]) as usize;
+            check_constraints.reserve(chk_count);
+            for _ in 0..chk_count {
+                let cn_len_b = read_exact_slice(&mut pos, 2)?;
+                let cn_len = u16::from_le_bytes([cn_len_b[0], cn_len_b[1]]) as usize;
+                let cn_bytes = read_exact_slice(&mut pos, cn_len)?;
+                let cname = std::str::from_utf8(cn_bytes)
+                    .map_err(|err| corrupt(format!("invalid UTF-8 CHECK name in catalog: {err}")))?
+                    .to_owned();
+                let ex_len_b = read_exact_slice(&mut pos, 4)?;
+                let ex_len =
+                    u32::from_le_bytes([ex_len_b[0], ex_len_b[1], ex_len_b[2], ex_len_b[3]])
+                        as usize;
+                let ex_bytes = read_exact_slice(&mut pos, ex_len)?;
+                let expr_sql = std::str::from_utf8(ex_bytes)
+                    .map_err(|err| corrupt(format!("invalid UTF-8 CHECK expr in catalog: {err}")))?
+                    .to_owned();
+                check_constraints.push(CheckConstraintDef {
+                    name: cname,
+                    expr_sql,
                 });
             }
         }
@@ -5090,6 +5798,7 @@ fn decode_catalog(
             indexes,
             column_defaults,
             foreign_keys,
+            check_constraints,
         };
         if entries
             .insert(
@@ -5143,7 +5852,7 @@ fn decode_catalog(
         }
     }
 
-    let (default_db, databases, databases_explicit) = if ver >= CATALOG_FORMAT_VERSION {
+    let (default_db, databases, databases_explicit) = if ver >= CATALOG_FORMAT_VERSION_V6 {
         let def_len_b = read_exact_slice(&mut pos, 2)?;
         let def_len = u16::from_le_bytes([def_len_b[0], def_len_b[1]]) as usize;
         let default_db = if def_len == 0 {
@@ -5212,6 +5921,66 @@ fn decode_catalog(
         (None, dbs, false)
     };
 
+    let mut views = BTreeMap::new();
+    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+        let v_count_b = read_exact_slice(&mut pos, 4)?;
+        let v_count =
+            u32::from_le_bytes([v_count_b[0], v_count_b[1], v_count_b[2], v_count_b[3]]) as usize;
+        for _ in 0..v_count {
+            let vn_len_b = read_exact_slice(&mut pos, 2)?;
+            let vn_len = u16::from_le_bytes([vn_len_b[0], vn_len_b[1]]) as usize;
+            let vn_bytes = read_exact_slice(&mut pos, vn_len)?;
+            let view_key = std::str::from_utf8(vn_bytes)
+                .map_err(|err| corrupt(format!("invalid UTF-8 view name in catalog: {err}")))?
+                .to_owned();
+            let vname = if let Some((db_part, v_part)) = view_key.split_once(TABLE_KEY_SEP) {
+                if db_part.is_empty() || v_part.is_empty() || v_part.contains(TABLE_KEY_SEP) {
+                    return Err(corrupt(format!(
+                        "malformed qualified view key '{view_key}' in catalog payload"
+                    )));
+                }
+                v_part.to_owned()
+            } else {
+                view_key.clone()
+            };
+            let def_len_b = read_exact_slice(&mut pos, 4)?;
+            let def_len =
+                u32::from_le_bytes([def_len_b[0], def_len_b[1], def_len_b[2], def_len_b[3]])
+                    as usize;
+            let def_bytes = read_exact_slice(&mut pos, def_len)?;
+            let definition_sql = std::str::from_utf8(def_bytes)
+                .map_err(|err| corrupt(format!("invalid UTF-8 view definition in catalog: {err}")))?
+                .to_owned();
+            let vc_count_b = read_exact_slice(&mut pos, 2)?;
+            let vc_count = u16::from_le_bytes([vc_count_b[0], vc_count_b[1]]) as usize;
+            let mut vcols = Vec::with_capacity(vc_count);
+            for _ in 0..vc_count {
+                let c_len_b = read_exact_slice(&mut pos, 2)?;
+                let c_len = u16::from_le_bytes([c_len_b[0], c_len_b[1]]) as usize;
+                let c_bytes = read_exact_slice(&mut pos, c_len)?;
+                let cname = std::str::from_utf8(c_bytes)
+                    .map_err(|err| corrupt(format!("invalid UTF-8 view column in catalog: {err}")))?
+                    .to_owned();
+                vcols.push(cname);
+            }
+            if views
+                .insert(
+                    view_key.clone(),
+                    ViewDef {
+                        name: vname,
+                        definition_sql,
+                        columns: vcols,
+                    },
+                )
+                .is_some()
+            {
+                return Err(corrupt(format!(
+                    "duplicate view '{view_key}' in catalog payload"
+                )));
+            }
+        }
+    }
+
     if pos != bytes.len() {
         return Err(corrupt(format!(
             "trailing {} bytes in catalog payload",
@@ -5220,6 +5989,7 @@ fn decode_catalog(
     }
     Ok(DecodedCatalog {
         entries,
+        views,
         pending_drop_roots,
         databases,
         default_db,
@@ -5344,6 +6114,7 @@ mod tests {
 
         let decoded_v2 = decode_catalog(&v2, 8, 1).expect("v2 catalog decodes cleanly");
         assert!(decoded_v2.pending_drop_roots.is_empty());
+        assert!(decoded_v2.views.is_empty());
         assert!(!decoded_v2.databases_explicit);
         let entry = decoded_v2.entries.get("items").expect("items table");
         assert_eq!(entry.schema.columns.len(), 1);
@@ -5392,6 +6163,7 @@ mod tests {
 
         let decoded_v3 = decode_catalog(&v3, 8, 1).expect("v3 catalog decodes cleanly");
         assert!(decoded_v3.pending_drop_roots.is_empty());
+        assert!(decoded_v3.views.is_empty());
         let e3 = decoded_v3.entries.get("items").expect("items v3");
         assert_eq!(e3.next_auto_inc, 1);
         assert_eq!(e3.schema.pk_index, Some(0));
@@ -5428,6 +6200,7 @@ mod tests {
 
         let decoded_v4 = decode_catalog(&v4, 8, 1).expect("v4 catalog decodes cleanly");
         assert!(decoded_v4.pending_drop_roots.is_empty());
+        assert!(decoded_v4.views.is_empty());
         let e4 = decoded_v4.entries.get("users").expect("users v4");
         assert_eq!(e4.next_auto_inc, 99);
         assert_eq!(e4.schema.pk_index, Some(0));
@@ -5515,11 +6288,16 @@ mod tests {
             ],
             foreign_keys: vec![ForeignKeyDef {
                 name: "fk_self".to_owned(),
-                column: 0,
+                columns: vec![0],
                 ref_db: None,
                 ref_table: "orders".to_owned(),
-                ref_column: "id".to_owned(),
+                ref_columns: vec!["id".to_owned()],
                 on_delete: OnDeleteAction::Cascade,
+                on_update: OnDeleteAction::SetNull,
+            }],
+            check_constraints: vec![CheckConstraintDef {
+                name: "orders_chk_1".to_owned(),
+                expr_sql: "active >= 0".to_owned(),
             }],
         };
         v5_entries.insert(
@@ -5567,6 +6345,7 @@ mod tests {
             indexes: Vec::new(),
             column_defaults: vec![None, None, None],
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         };
         v5_entries.insert(
             "memberships".to_owned(),
@@ -5595,6 +6374,7 @@ mod tests {
             indexes: Vec::new(),
             column_defaults: vec![None],
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         };
         v5_entries.insert(
             "audit_log".to_owned(),
@@ -5608,69 +6388,179 @@ mod tests {
                 next_auto_inc: 1,
             },
         );
+        let mut v7_views = BTreeMap::new();
+        v7_views.insert(
+            "active_orders".to_owned(),
+            ViewDef {
+                name: "active_orders".to_owned(),
+                definition_sql: "SELECT id, amount FROM orders WHERE active = 1".to_owned(),
+                columns: vec!["order_id".to_owned(), "total".to_owned()],
+            },
+        );
+        v7_views.insert(
+            "analytics\0active_orders".to_owned(),
+            ViewDef {
+                name: "active_orders".to_owned(),
+                definition_sql: "SELECT id FROM default.orders".to_owned(),
+                columns: Vec::new(),
+            },
+        );
         let mut default_dbs = BTreeSet::new();
         default_dbs.insert(DEFAULT_DATABASE.to_owned());
         default_dbs.insert("analytics".to_owned());
-        let encoded_v6 = encode_catalog(&v5_entries, &[], None, &default_dbs, true);
-        let decoded_v6 = decode_catalog(&encoded_v6, 8, 1).expect("v6 catalog decodes cleanly");
-        assert_eq!(decoded_v6.entries, v5_entries);
-        assert!(decoded_v6.pending_drop_roots.is_empty());
-        assert_eq!(decoded_v6.databases, default_dbs);
-        assert!(decoded_v6.databases_explicit);
+        let encoded_v7 = encode_catalog(&v5_entries, &[], &v7_views, None, &default_dbs, true);
+        let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
+        assert_eq!(decoded_v7.entries, v5_entries);
+        assert!(decoded_v7.pending_drop_roots.is_empty());
+        assert_eq!(decoded_v7.databases, default_dbs);
+        assert!(decoded_v7.databases_explicit);
+        assert_eq!(decoded_v7.views, v7_views);
 
-        // Synthetic V5 payload (version=5, no ref_db, no trailing databases) decodes cleanly!
-        let mut raw_v5 = Vec::new();
-        raw_v5.extend_from_slice(&CATALOG_FORMAT_VERSION_V5.to_le_bytes());
-        raw_v5.extend_from_slice(&1u32.to_le_bytes()); // 1 table
-        raw_v5.extend_from_slice(&10u32.to_le_bytes()); // table_id
-        raw_v5.push(TableLayoutMode::Clustered as u8);
-        raw_v5.extend_from_slice(&2u32.to_le_bytes()); // root_page_id
-        raw_v5.extend_from_slice(&0u32.to_le_bytes()); // pk_index_root_page
-        raw_v5.extend_from_slice(&1u64.to_le_bytes()); // next_row_id
-        raw_v5.extend_from_slice(&7u64.to_le_bytes()); // next_auto_inc
-        raw_v5.extend_from_slice(&6u16.to_le_bytes());
-        raw_v5.extend_from_slice(b"legacy");
-        raw_v5.extend_from_slice(&1u16.to_le_bytes()); // 1 pk col
-        raw_v5.extend_from_slice(&0u16.to_le_bytes());
-        raw_v5.extend_from_slice(&1u16.to_le_bytes()); // 1 column
-        raw_v5.extend_from_slice(&2u16.to_le_bytes());
-        raw_v5.extend_from_slice(b"id");
-        raw_v5.push(COL_TYPE_INT);
-        raw_v5.extend_from_slice(&0u32.to_le_bytes());
-        raw_v5.push(COL_FLAG_NOT_NULL | COL_FLAG_PRIMARY_KEY);
-        raw_v5.extend_from_slice(&0u16.to_le_bytes()); // 0 indexes
-        raw_v5.extend_from_slice(&1u16.to_le_bytes()); // 1 default slot
-        raw_v5.push(DEF_TAG_NONE);
-        raw_v5.extend_from_slice(&0u16.to_le_bytes()); // 0 FKs
-        let decoded_v5_no_pd =
-            decode_catalog(&raw_v5, 8, 1).expect("legacy v5 without pending drops decodes");
-        assert!(decoded_v5_no_pd.entries.contains_key("legacy"));
-        assert!(!decoded_v5_no_pd.databases_explicit);
-        assert!(decoded_v5_no_pd.databases.contains(DEFAULT_DATABASE));
+        // Synthetic V5 catalog payload backward-compatibility check (with legacy FK + pending drop).
+        let mut synthetic_v5 = Vec::new();
+        synthetic_v5.extend_from_slice(&CATALOG_FORMAT_VERSION_V5.to_le_bytes());
+        synthetic_v5.extend_from_slice(&1u32.to_le_bytes());
+        synthetic_v5.extend_from_slice(&1u32.to_le_bytes());
+        synthetic_v5.push(TableLayoutMode::Clustered as u8);
+        synthetic_v5.extend_from_slice(&2u32.to_le_bytes());
+        synthetic_v5.extend_from_slice(&0u32.to_le_bytes());
+        synthetic_v5.extend_from_slice(&1u64.to_le_bytes());
+        synthetic_v5.extend_from_slice(&10u64.to_le_bytes());
+        synthetic_v5.extend_from_slice(&5u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(b"v5tbl");
+        synthetic_v5.extend_from_slice(&1u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(&0u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(&1u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(&2u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(b"id");
+        synthetic_v5.push(COL_TYPE_INT);
+        synthetic_v5.extend_from_slice(&0u32.to_le_bytes());
+        synthetic_v5.push(COL_FLAG_NOT_NULL | COL_FLAG_PRIMARY_KEY);
+        synthetic_v5.extend_from_slice(&0u16.to_le_bytes()); // 0 indexes
+        synthetic_v5.extend_from_slice(&1u16.to_le_bytes()); // 1 default
+        synthetic_v5.push(DEF_TAG_NONE);
+        synthetic_v5.extend_from_slice(&1u16.to_le_bytes()); // 1 legacy V5 single-col FK
+        synthetic_v5.extend_from_slice(&4u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(b"fk_1");
+        synthetic_v5.extend_from_slice(&0u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(&5u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(b"v5tbl");
+        synthetic_v5.extend_from_slice(&2u16.to_le_bytes());
+        synthetic_v5.extend_from_slice(b"id");
+        synthetic_v5.push(OnDeleteAction::Cascade as u8);
+        let dec_v5_no_pd =
+            decode_catalog(&synthetic_v5, 8, 1).expect("v5 without pending drops decodes");
+        assert!(dec_v5_no_pd.pending_drop_roots.is_empty());
+        assert!(!dec_v5_no_pd.databases_explicit);
+        assert!(dec_v5_no_pd.databases.contains(DEFAULT_DATABASE));
+        synthetic_v5.extend_from_slice(&1u32.to_le_bytes()); // 1 pending drop
+        synthetic_v5.extend_from_slice(&6u32.to_le_bytes());
+        let dec_v5 = decode_catalog(&synthetic_v5, 8, 1).expect("v5 catalog decodes cleanly");
+        assert_eq!(dec_v5.pending_drop_roots, vec![6]);
+        assert!(dec_v5.views.is_empty());
+        let e5 = dec_v5.entries.get("v5tbl").expect("v5tbl");
+        assert_eq!(e5.schema.foreign_keys[0].columns, vec![0]);
+        assert_eq!(e5.schema.foreign_keys[0].ref_db, None);
+        assert_eq!(e5.schema.foreign_keys[0].ref_columns, vec!["id".to_owned()]);
+        assert_eq!(e5.schema.foreign_keys[0].on_delete, OnDeleteAction::Cascade);
+        assert_eq!(
+            e5.schema.foreign_keys[0].on_update,
+            OnDeleteAction::Restrict
+        );
 
-        // V5 with non-empty pending_drop_roots also decodes cleanly.
-        raw_v5.extend_from_slice(&2u32.to_le_bytes());
-        raw_v5.extend_from_slice(&6u32.to_le_bytes());
-        raw_v5.extend_from_slice(&7u32.to_le_bytes());
-        let decoded_v5_p = decode_catalog(&raw_v5, 8, 1).expect("v5 with pending drops decodes");
-        assert_eq!(decoded_v5_p.pending_drop_roots, vec![6, 7]);
-        assert!(!decoded_v5_p.databases_explicit);
+        // Synthetic V6 (Block B4) catalog payload backward-compatibility check:
+        // qualified `analytics\0child` key, single-col FK with cross-DB `ref_db`, pending drops,
+        // `default_db`, `databases`, `databases_explicit`, and NO check constraints or views.
+        let mut synthetic_v6 = Vec::new();
+        synthetic_v6.extend_from_slice(&CATALOG_FORMAT_VERSION_V6.to_le_bytes());
+        synthetic_v6.extend_from_slice(&1u32.to_le_bytes()); // 1 table
+        synthetic_v6.extend_from_slice(&11u32.to_le_bytes()); // table_id
+        synthetic_v6.push(TableLayoutMode::Clustered as u8);
+        synthetic_v6.extend_from_slice(&2u32.to_le_bytes()); // root_page_id
+        synthetic_v6.extend_from_slice(&0u32.to_le_bytes()); // pk_index_root_page
+        synthetic_v6.extend_from_slice(&1u64.to_le_bytes()); // next_row_id
+        synthetic_v6.extend_from_slice(&5u64.to_le_bytes()); // next_auto_inc
+        let qkey = b"analytics\0child";
+        synthetic_v6.extend_from_slice(&(qkey.len() as u16).to_le_bytes());
+        synthetic_v6.extend_from_slice(qkey);
+        synthetic_v6.extend_from_slice(&1u16.to_le_bytes()); // 1 pk col
+        synthetic_v6.extend_from_slice(&0u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(&1u16.to_le_bytes()); // 1 column
+        synthetic_v6.extend_from_slice(&2u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(b"id");
+        synthetic_v6.push(COL_TYPE_INT);
+        synthetic_v6.extend_from_slice(&0u32.to_le_bytes());
+        synthetic_v6.push(COL_FLAG_NOT_NULL | COL_FLAG_PRIMARY_KEY);
+        synthetic_v6.extend_from_slice(&0u16.to_le_bytes()); // 0 indexes
+        synthetic_v6.extend_from_slice(&1u16.to_le_bytes()); // 1 default
+        synthetic_v6.push(DEF_TAG_NONE);
+        synthetic_v6.extend_from_slice(&1u16.to_le_bytes()); // 1 V6 FK with ref_db
+        synthetic_v6.extend_from_slice(&5u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(b"fk_v6");
+        synthetic_v6.extend_from_slice(&0u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(&6u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(b"parent");
+        synthetic_v6.extend_from_slice(&2u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(b"id");
+        synthetic_v6.push(OnDeleteAction::Restrict as u8);
+        synthetic_v6.extend_from_slice(&7u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(b"default");
+        synthetic_v6.extend_from_slice(&1u32.to_le_bytes()); // 1 pending drop
+        synthetic_v6.extend_from_slice(&7u32.to_le_bytes());
+        synthetic_v6.extend_from_slice(&0u16.to_le_bytes()); // default_db = None
+        synthetic_v6.extend_from_slice(&2u32.to_le_bytes()); // 2 databases
+        synthetic_v6.extend_from_slice(&7u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(b"default");
+        synthetic_v6.extend_from_slice(&9u16.to_le_bytes());
+        synthetic_v6.extend_from_slice(b"analytics");
+        synthetic_v6.push(1u8); // databases_explicit = true
+        let dec_v6 = decode_catalog(&synthetic_v6, 8, 1).expect("v6 catalog decodes cleanly");
+        assert_eq!(dec_v6.pending_drop_roots, vec![7]);
+        assert!(dec_v6.views.is_empty());
+        assert_eq!(dec_v6.databases, default_dbs);
+        assert!(dec_v6.databases_explicit);
+        let e6 = dec_v6.entries.get("analytics\0child").expect("v6 child");
+        assert_eq!(e6.schema.name, "child");
+        assert_eq!(e6.schema.foreign_keys.len(), 1);
+        assert_eq!(e6.schema.foreign_keys[0].columns, vec![0]);
+        assert_eq!(e6.schema.foreign_keys[0].ref_db.as_deref(), Some("default"));
+        assert_eq!(e6.schema.foreign_keys[0].ref_columns, vec!["id".to_owned()]);
+        assert_eq!(
+            e6.schema.foreign_keys[0].on_update,
+            OnDeleteAction::Restrict
+        );
+        assert!(e6.schema.check_constraints.is_empty());
 
-        // V6 with non-empty pending_drop_roots + 0 tables + multi-DB tables.
-        let encoded_v6_pending =
-            encode_catalog(&v5_entries, &[6, 7], Some("appdb"), &default_dbs, true);
-        let decoded_v6_p =
-            decode_catalog(&encoded_v6_pending, 8, 1).expect("v6 with pending drops");
-        assert_eq!(decoded_v6_p.entries, v5_entries);
-        assert_eq!(decoded_v6_p.pending_drop_roots, vec![6, 7]);
-        assert_eq!(decoded_v6_p.default_db.as_deref(), Some("appdb"));
+        // V7 with non-empty pending_drop_roots + 0 tables + multi-DB views.
+        let encoded_v7_pending = encode_catalog(
+            &v5_entries,
+            &[6, 7],
+            &v7_views,
+            Some("appdb"),
+            &default_dbs,
+            true,
+        );
+        let decoded_v7_p =
+            decode_catalog(&encoded_v7_pending, 8, 1).expect("v7 with pending drops");
+        assert_eq!(decoded_v7_p.entries, v5_entries);
+        assert_eq!(decoded_v7_p.pending_drop_roots, vec![6, 7]);
+        assert_eq!(decoded_v7_p.default_db.as_deref(), Some("appdb"));
+        assert_eq!(decoded_v7_p.views, v7_views);
 
         let empty_entries = BTreeMap::new();
-        let encoded_v6_only_pending =
-            encode_catalog(&empty_entries, &[2, 5], None, &default_dbs, true);
+        let empty_views = BTreeMap::new();
+        let encoded_v7_only_pending = encode_catalog(
+            &empty_entries,
+            &[2, 5],
+            &empty_views,
+            None,
+            &default_dbs,
+            true,
+        );
         let decoded_empty =
-            decode_catalog(&encoded_v6_only_pending, 8, 1).expect("v6 with 0 tables + pending");
+            decode_catalog(&encoded_v7_only_pending, 8, 1).expect("v7 with 0 tables + pending");
         assert!(decoded_empty.entries.is_empty());
+        assert!(decoded_empty.views.is_empty());
         assert_eq!(decoded_empty.pending_drop_roots, vec![2, 5]);
         assert_eq!(decoded_empty.databases, default_dbs);
     }
@@ -5730,6 +6620,7 @@ mod tests {
             }],
             column_defaults: vec![None, None, None, None],
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         };
 
         assert_eq!(select_layout_mode(&schema), TableLayoutMode::RowId);
@@ -5952,6 +6843,7 @@ mod tests {
             }],
             column_defaults: vec![None, None, None],
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
         };
 
         let populate_large = |store: &mut PersistentStore| {
@@ -6168,6 +7060,7 @@ mod tests {
                 indexes: Vec::new(),
                 column_defaults: vec![None, None],
                 foreign_keys: Vec::new(),
+                check_constraints: Vec::new(),
             };
             store
                 .create_table(drop_schema.clone())
@@ -6191,6 +7084,7 @@ mod tests {
                 let payload_len = encode_catalog(
                     store.entries.as_ref(),
                     &store.pending_drop_roots,
+                    store.views.as_ref(),
                     store.default_db.as_deref(),
                     store.databases.as_ref(),
                     store.databases_explicit,
@@ -6233,6 +7127,7 @@ mod tests {
                     indexes: Vec::new(),
                     column_defaults: vec![None, None, None],
                     foreign_keys: Vec::new(),
+                    check_constraints: Vec::new(),
                 };
                 store
                     .create_table(s)

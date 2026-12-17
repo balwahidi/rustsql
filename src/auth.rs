@@ -18,10 +18,14 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::ast::PrivilegeKind;
+use crate::catalog::{Catalog, split_storage_table_key};
 use crate::error::{Span, SqlError};
 
 const AUTH_FILE_MAGIC: &[u8; 8] = b"RSQLAUTH";
-const AUTH_FILE_VERSION: u32 = 1;
+/// Legacy auth file format version where table-level grants were folded case-insensitively.
+pub const AUTH_FILE_VERSION_V1: u32 = 1;
+/// Current auth file format version with exact-case table-level grant semantics.
+pub const AUTH_FILE_VERSION: u32 = 2;
 
 /// Default loopback host used when `@'host'` is omitted in account DDL.
 pub const DEFAULT_ACCOUNT_HOST: &str = "127.0.0.1";
@@ -282,7 +286,7 @@ impl Account {
             }
             if let Some(t) = table {
                 for ((k_db, k_tbl), &p) in &self.table_privs {
-                    if k_db.eq_ignore_ascii_case(d) && k_tbl.eq_ignore_ascii_case(t) {
+                    if k_db.eq_ignore_ascii_case(d) && k_tbl == t {
                         mask |= p;
                     }
                 }
@@ -353,10 +357,47 @@ impl Account {
     }
 }
 
+/// A legacy V1 `rustsql.auth` table-level grant that conflicts with V2 exact-case table grants.
+///
+/// Flagged when a legacy V1 grant either matches multiple case-distinct catalog objects
+/// (tables and/or views) or matches a single catalog object whose exact casing differs from the
+/// stored V1 grant spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyTableGrantConflict {
+    pub username: String,
+    pub host: String,
+    pub grant_db: String,
+    pub grant_table: String,
+    pub privileges: Privilege,
+    pub matching_objects: Vec<(String, String)>,
+}
+
+impl fmt::Display for LegacyTableGrantConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let objects = self
+            .matching_objects
+            .iter()
+            .map(|(db, obj)| format!("`{db}`.`{obj}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            f,
+            "'{}'@'{}': legacy grant {} ON `{}`.`{}` matches catalog object(s): {}",
+            self.username,
+            self.host,
+            self.privileges.format_grant_list(),
+            self.grant_db,
+            self.grant_table,
+            objects
+        )
+    }
+}
+
 #[derive(Debug)]
 struct AccountStoreInner {
     accounts: BTreeMap<(String, String), Account>,
     persist_path: Option<PathBuf>,
+    format_version: u32,
 }
 
 /// Thread-safe multi-account & privilege store with optional atomic persistence to `rustsql.auth`.
@@ -380,6 +421,21 @@ impl AccountStore {
             inner: Arc::new(Mutex::new(AccountStoreInner {
                 accounts,
                 persist_path: None,
+                format_version: AUTH_FILE_VERSION,
+            })),
+        })
+    }
+
+    /// Opens an existing `<data_dir>/rustsql.auth` file without seeding accounts or modifying disk.
+    pub fn open_existing(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        let bytes = fs::read(&path)?;
+        let (accounts, format_version) = decode_accounts(&bytes)?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(AccountStoreInner {
+                accounts,
+                persist_path: Some(path),
+                format_version,
             })),
         })
     }
@@ -400,11 +456,12 @@ impl AccountStore {
         )
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
 
-        let mut accounts = if path.exists() {
+        let existed = path.exists();
+        let (mut accounts, format_version) = if existed {
             let bytes = fs::read(&path)?;
             decode_accounts(&bytes)?
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), AUTH_FILE_VERSION)
         };
 
         let key = (admin.username.clone(), admin.host.clone());
@@ -413,16 +470,184 @@ impl AccountStore {
             accounts.insert(key, admin);
         }
 
-        if seeded || !path.exists() {
-            persist_accounts_atomic(&path, &accounts)?;
+        if seeded || !existed {
+            persist_accounts_atomic_versioned(&path, &accounts, format_version)?;
         }
 
         Ok(Self {
             inner: Arc::new(Mutex::new(AccountStoreInner {
                 accounts,
                 persist_path: Some(path),
+                format_version,
             })),
         })
+    }
+
+    /// Ensures the configured bootstrap admin account exists, seeding and persisting it if absent.
+    pub fn ensure_bootstrap_admin(
+        &self,
+        bootstrap_user: &str,
+        bootstrap_password: &str,
+    ) -> io::Result<()> {
+        let admin = Account::new(
+            bootstrap_user,
+            DEFAULT_ACCOUNT_HOST,
+            bootstrap_password,
+            Privilege::ALL_WITH_GRANT,
+        )
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (admin.username.clone(), admin.host.clone());
+        if let std::collections::btree_map::Entry::Vacant(e) = guard.accounts.entry(key) {
+            e.insert(admin);
+            if let Some(ref path) = guard.persist_path {
+                persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the on-disk `rustsql.auth` format version currently tracked by this store.
+    pub fn format_version(&self) -> u32 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.format_version
+    }
+
+    fn find_legacy_table_grant_conflicts_locked(
+        guard: &AccountStoreInner,
+        catalog: &Catalog,
+    ) -> Vec<LegacyTableGrantConflict> {
+        if guard.format_version >= AUTH_FILE_VERSION {
+            return Vec::new();
+        }
+        let legacy_single_db = !catalog.databases_explicit();
+        let eff_default = catalog.effective_default_db();
+        let mut objects: Vec<(String, String)> = catalog
+            .table_names()
+            .map(|k| {
+                let (db, tbl) = split_storage_table_key(k, eff_default);
+                (db.to_owned(), tbl.to_owned())
+            })
+            .collect();
+        for (k, view) in catalog.views_entries_cloned() {
+            let (db, _) = split_storage_table_key(&k, eff_default);
+            objects.push((db.to_owned(), view.name));
+        }
+        objects.sort();
+        objects.dedup();
+
+        let mut conflicts = Vec::new();
+        for acct in guard.accounts.values() {
+            for ((g_db, g_tbl), &privs) in &acct.table_privs {
+                if privs.is_empty() {
+                    continue;
+                }
+                let matching_objects: Vec<(String, String)> = objects
+                    .iter()
+                    .filter(|(c_db, c_name)| {
+                        (legacy_single_db || c_db.eq_ignore_ascii_case(g_db))
+                            && c_name.eq_ignore_ascii_case(g_tbl)
+                    })
+                    .cloned()
+                    .collect();
+                let is_conflict = matching_objects.len() > 1
+                    || (matching_objects.len() == 1 && matching_objects[0].1 != *g_tbl);
+                if is_conflict {
+                    conflicts.push(LegacyTableGrantConflict {
+                        username: acct.username.clone(),
+                        host: acct.host.clone(),
+                        grant_db: g_db.clone(),
+                        grant_table: g_tbl.clone(),
+                        privileges: privs,
+                        matching_objects,
+                    });
+                }
+            }
+        }
+        conflicts
+    }
+
+    /// Detects legacy V1 table-level grants that conflict with V2 exact-case table matching.
+    /// Returns an empty list if the auth store is already on V2 (`AUTH_FILE_VERSION`) or newer.
+    pub fn find_legacy_table_grant_conflicts(
+        &self,
+        catalog: &Catalog,
+    ) -> Vec<LegacyTableGrantConflict> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::find_legacy_table_grant_conflicts_locked(&guard, catalog)
+    }
+
+    /// Validates a legacy V1 `rustsql.auth` file against `catalog` and upgrades it to V2 if clean.
+    ///
+    /// Refuses startup with `io::ErrorKind::InvalidData` if any legacy V1 table grant matches
+    /// multiple case-distinct catalog objects or has a case-mismatched spelling against a catalog
+    /// object. Never copies combined privileges to matching objects.
+    pub fn validate_or_upgrade_legacy_table_grants(&self, catalog: &Catalog) -> io::Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.format_version >= AUTH_FILE_VERSION {
+            return Ok(());
+        }
+        let conflicts = Self::find_legacy_table_grant_conflicts_locked(&guard, catalog);
+        if !conflicts.is_empty() {
+            let mut details = String::from(
+                "Legacy rustsql.auth v1 contains table-level grant(s) incompatible with exact-case table grants (v2):\n",
+            );
+            for conflict in &conflicts {
+                details.push_str("  - ");
+                details.push_str(&conflict.to_string());
+                details.push('\n');
+            }
+            details.push_str(
+                "Run `rustsql auth-upgrade --data-dir <DIR> --clear-conflicting-grants` to remove only these conflicting legacy grants and upgrade rustsql.auth to v2, then reapply the intended exact-case GRANT statements.",
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidData, details));
+        }
+        guard.format_version = AUTH_FILE_VERSION;
+        if let Some(ref path) = guard.persist_path {
+            persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)?;
+        }
+        Ok(())
+    }
+
+    /// Removes ONLY conflicting legacy V1 table-level grants (never copying privileges to any
+    /// catalog object), upgrades `rustsql.auth` to V2, persists atomically, and returns the
+    /// cleared conflicts so an administrator can reapply the intended exact-case `GRANT`s.
+    pub fn clear_conflicting_legacy_table_grants(
+        &self,
+        catalog: &Catalog,
+    ) -> io::Result<Vec<LegacyTableGrantConflict>> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.format_version >= AUTH_FILE_VERSION {
+            return Ok(Vec::new());
+        }
+        let conflicts = Self::find_legacy_table_grant_conflicts_locked(&guard, catalog);
+        for c in &conflicts {
+            let key = (c.username.clone(), c.host.clone());
+            if let Some(acct) = guard.accounts.get_mut(&key) {
+                acct.table_privs
+                    .remove(&(c.grant_db.clone(), c.grant_table.clone()));
+            }
+        }
+        guard.format_version = AUTH_FILE_VERSION;
+        if let Some(ref path) = guard.persist_path {
+            persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)?;
+        }
+        Ok(conflicts)
     }
 
     /// Constant-time `caching_sha2_password` fast-auth verification over loopback hosts
@@ -775,7 +1000,7 @@ impl AccountStore {
                     let existing_key = acct
                         .table_privs
                         .keys()
-                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt.eq_ignore_ascii_case(t))
+                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt == t)
                         .cloned()
                         .unwrap_or_else(|| (d.to_owned(), t.to_owned()));
                     let entry = acct.table_privs.entry(existing_key).or_default();
@@ -843,7 +1068,7 @@ impl AccountStore {
                     if let Some(existing_key) = acct
                         .table_privs
                         .keys()
-                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt.eq_ignore_ascii_case(t))
+                        .find(|(kd, kt)| kd.eq_ignore_ascii_case(d) && kt == t)
                         .cloned()
                         && let Some(entry) = acct.table_privs.get_mut(&existing_key)
                     {
@@ -890,9 +1115,10 @@ impl AccountStore {
 
     fn persist_locked(guard: &AccountStoreInner) -> Result<(), SqlError> {
         if let Some(ref path) = guard.persist_path {
-            persist_accounts_atomic(path, &guard.accounts).map_err(|err| {
-                SqlError::storage(format!("Failed to persist rustsql.auth: {err}"))
-            })?;
+            persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)
+                .map_err(|err| {
+                    SqlError::storage(format!("Failed to persist rustsql.auth: {err}"))
+                })?;
         }
         Ok(())
     }
@@ -931,7 +1157,10 @@ fn read_len_str(data: &[u8], pos: &mut usize) -> io::Result<String> {
     Ok(s)
 }
 
-fn encode_accounts(accounts: &BTreeMap<(String, String), Account>) -> Vec<u8> {
+fn encode_accounts_versioned(
+    accounts: &BTreeMap<(String, String), Account>,
+    version: u32,
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&(accounts.len() as u32).to_le_bytes());
     for acct in accounts.values() {
@@ -960,14 +1189,16 @@ fn encode_accounts(accounts: &BTreeMap<(String, String), Account>) -> Vec<u8> {
 
     let mut file_bytes = Vec::with_capacity(20 + body.len());
     file_bytes.extend_from_slice(AUTH_FILE_MAGIC);
-    file_bytes.extend_from_slice(&AUTH_FILE_VERSION.to_le_bytes());
+    file_bytes.extend_from_slice(&version.to_le_bytes());
     file_bytes.extend_from_slice(&checksum.to_le_bytes());
     file_bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
     file_bytes.extend_from_slice(&body);
     file_bytes
 }
 
-fn decode_accounts(bytes: &[u8]) -> io::Result<BTreeMap<(String, String), Account>> {
+type AccountMap = BTreeMap<(String, String), Account>;
+
+fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
     if bytes.len() < 20 || &bytes[0..8] != AUTH_FILE_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -975,7 +1206,7 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<BTreeMap<(String, String), Accoun
         ));
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
-    if version != AUTH_FILE_VERSION {
+    if version != AUTH_FILE_VERSION_V1 && version != AUTH_FILE_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported rustsql.auth version {version}"),
@@ -1047,12 +1278,13 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<BTreeMap<(String, String), Accoun
         );
     }
 
-    Ok(accounts)
+    Ok((accounts, version))
 }
 
-fn persist_accounts_atomic(
+fn persist_accounts_atomic_versioned(
     path: &Path,
     accounts: &BTreeMap<(String, String), Account>,
+    version: u32,
 ) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1060,7 +1292,7 @@ fn persist_accounts_atomic(
         fs::create_dir_all(parent)?;
     }
     let tmp_path = path.with_extension("auth.tmp");
-    let encoded = encode_accounts(accounts);
+    let encoded = encode_accounts_versioned(accounts, version);
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -1742,5 +1974,276 @@ mod tests {
         let info = snap[0].info.as_deref().unwrap_or("");
         assert!(!info.contains("LiveWireSecret99!"), "leaked info: {info:?}");
         assert!(info.contains("<redacted>"), "missing redaction: {info:?}");
+    }
+
+    #[test]
+    fn table_grants_and_revokes_are_exact_case_while_db_is_case_insensitive() {
+        let store = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        store
+            .create_user("reader", Some("%"), "rpw", false, None, None)
+            .unwrap();
+
+        // Grant SELECT on app.caseitems and INSERT on APP.CaseItems (DB is case-insensitive,
+        // table name is exact-case matching RustSQL's lower_case_table_names = 0 tables/views).
+        store
+            .grant(
+                "reader",
+                Some("%"),
+                Some("app"),
+                Some("caseitems"),
+                Privilege::SELECT,
+                None,
+            )
+            .unwrap();
+        store
+            .grant(
+                "reader",
+                Some("%"),
+                Some("APP"),
+                Some("CaseItems"),
+                Privilege::INSERT,
+                None,
+            )
+            .unwrap();
+
+        assert!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("APP"),
+                    Some("caseitems"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("CaseItems"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("CaseItems"),
+                    Privilege::INSERT,
+                    "INSERT"
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("caseitems"),
+                    Privilege::INSERT,
+                    "INSERT"
+                )
+                .unwrap_err()
+                .errno,
+            1142
+        );
+        assert!(store.has_any_table_privilege("reader", "%", "app", "caseitems"));
+        assert!(store.has_any_table_privilege("reader", "%", "app", "CaseItems"));
+        assert!(!store.has_any_table_privilege("reader", "%", "app", "CASEITEMS"));
+
+        // Revoking SELECT on CaseItems does NOT affect caseitems.
+        store
+            .revoke(
+                "reader",
+                Some("%"),
+                Some("app"),
+                Some("CaseItems"),
+                Privilege::SELECT,
+                None,
+            )
+            .unwrap();
+        assert!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("caseitems"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+
+        // Revoking SELECT on APP.caseitems revokes caseitems (DB case-insensitive) while leaving CaseItems INSERT intact.
+        store
+            .revoke(
+                "reader",
+                Some("%"),
+                Some("APP"),
+                Some("caseitems"),
+                Privilege::SELECT,
+                None,
+            )
+            .unwrap();
+        assert!(!store.has_any_table_privilege("reader", "%", "app", "caseitems"));
+        assert!(
+            store
+                .check_privilege(
+                    "reader",
+                    "%",
+                    Some("app"),
+                    Some("CaseItems"),
+                    Privilege::INSERT,
+                    "INSERT"
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn v1_legacy_table_grant_upgrade_preflight_and_clear() {
+        let dir =
+            std::env::temp_dir().join(format!("rustsql_auth_v1_upgrade_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("rustsql.auth");
+
+        // Build an in-memory catalog with explicit database `app` containing:
+        // - case-distinct base tables `Items` and `items`
+        // - base table `CaseObj` and view `caseobj`
+        // - single table `onlylower`
+        // - exact-match table `orders`
+        // Plus a separate database `other` with `other.ORDERS` to prove explicit-DB isolation!
+        let mut s = crate::session::Session::new();
+        s.execute_one("CREATE DATABASE app;").unwrap();
+        s.execute_one("CREATE DATABASE other;").unwrap();
+        s.execute_one("USE app;").unwrap();
+        s.execute_one("CREATE TABLE Items (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE items (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE CaseObj (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE VIEW caseobj AS SELECT 1 AS id;")
+            .unwrap();
+        s.execute_one("CREATE TABLE onlylower (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE orders (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE other.ORDERS (id INT PRIMARY KEY);")
+            .unwrap();
+        let cat = s.catalog();
+
+        // Create a store and persist it as legacy V1 on disk.
+        let seed = AccountStore::open_or_init(&auth_path, "root", "rootpw").unwrap();
+        seed.create_user("alice", Some("%"), "apw", false, None, None)
+            .unwrap();
+        seed.grant(
+            "alice",
+            Some("%"),
+            Some("app"),
+            Some("Items"),
+            Privilege::SELECT | Privilege::INSERT,
+            None,
+        )
+        .unwrap();
+        seed.grant(
+            "alice",
+            Some("%"),
+            Some("app"),
+            Some("CaseObj"),
+            Privilege::SELECT,
+            None,
+        )
+        .unwrap();
+        seed.grant(
+            "alice",
+            Some("%"),
+            Some("app"),
+            Some("ONLYLOWER"),
+            Privilege::SELECT,
+            None,
+        )
+        .unwrap();
+        seed.grant(
+            "alice",
+            Some("%"),
+            Some("app"),
+            Some("orders"),
+            Privilege::SELECT,
+            None,
+        )
+        .unwrap();
+
+        // Re-encode the persisted accounts with AUTH_FILE_VERSION_V1.
+        {
+            let guard = seed.inner.lock().unwrap();
+            persist_accounts_atomic_versioned(&auth_path, &guard.accounts, AUTH_FILE_VERSION_V1)
+                .unwrap();
+        }
+        let v1_bytes_before = fs::read(&auth_path).unwrap();
+
+        // Reopen as legacy V1 and run preflight validation -> MUST refuse with InvalidData!
+        let loaded = AccountStore::open_existing(&auth_path).unwrap();
+        assert_eq!(loaded.format_version(), AUTH_FILE_VERSION_V1);
+        let conflicts = loaded.find_legacy_table_grant_conflicts(&cat);
+        assert_eq!(conflicts.len(), 3);
+        let err = loaded
+            .validate_or_upgrade_legacy_table_grants(&cat)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("auth-upgrade"));
+        assert_eq!(loaded.format_version(), AUTH_FILE_VERSION_V1);
+        assert_eq!(fs::read(&auth_path).unwrap(), v1_bytes_before);
+
+        // Clearing conflicting grants removes ONLY the 3 conflicting entries, never copies
+        // privileges to either table, preserves `orders`, and upgrades on-disk file to V2.
+        let cleared = loaded.clear_conflicting_legacy_table_grants(&cat).unwrap();
+        assert_eq!(cleared.len(), 3);
+        assert_eq!(loaded.format_version(), AUTH_FILE_VERSION);
+
+        let reloaded = AccountStore::open_existing(&auth_path).unwrap();
+        assert_eq!(reloaded.format_version(), AUTH_FILE_VERSION);
+        assert!(reloaded.find_legacy_table_grant_conflicts(&cat).is_empty());
+        assert!(
+            reloaded
+                .validate_or_upgrade_legacy_table_grants(&cat)
+                .is_ok()
+        );
+
+        // Conflicting grants were cleared (NOT copied to any case variant).
+        assert!(!reloaded.has_any_table_privilege("alice", "%", "app", "Items"));
+        assert!(!reloaded.has_any_table_privilege("alice", "%", "app", "items"));
+        assert!(!reloaded.has_any_table_privilege("alice", "%", "app", "CaseObj"));
+        assert!(!reloaded.has_any_table_privilege("alice", "%", "app", "caseobj"));
+        assert!(!reloaded.has_any_table_privilege("alice", "%", "app", "onlylower"));
+        assert!(!reloaded.has_any_table_privilege("alice", "%", "app", "ONLYLOWER"));
+        // Non-conflicting exact-case grant on `orders` is preserved intact!
+        assert!(
+            reloaded
+                .check_privilege(
+                    "alice",
+                    "%",
+                    Some("app"),
+                    Some("orders"),
+                    Privilege::SELECT,
+                    "SELECT"
+                )
+                .is_ok()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

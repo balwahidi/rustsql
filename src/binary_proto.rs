@@ -24,7 +24,8 @@ use crate::types::{
     parse_date_str, parse_datetime_str, ymd_to_days, ymdhms_us_to_datetime,
 };
 pub use crate::types::{
-    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_VAR_STRING,
+    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_JSON, MYSQL_TYPE_TIMESTAMP,
+    MYSQL_TYPE_VAR_STRING,
 };
 
 // MySQL binary prepared statement & connection-reset command bytes.
@@ -47,7 +48,6 @@ pub const MYSQL_TYPE_INT24: u8 = 0x09;
 pub const MYSQL_TYPE_YEAR: u8 = 0x0D;
 pub const MYSQL_TYPE_VARCHAR: u8 = 0x0F;
 pub const MYSQL_TYPE_BIT: u8 = 0x10;
-pub const MYSQL_TYPE_JSON: u8 = 0xF5;
 pub const MYSQL_TYPE_NEWDECIMAL: u8 = 0xF6;
 pub const MYSQL_TYPE_ENUM: u8 = 0xF7;
 pub const MYSQL_TYPE_SET: u8 = 0xF8;
@@ -246,14 +246,24 @@ pub fn write_stmt_prepare_response<W: Write>(
     Ok(seq)
 }
 
+/// Decoded `COM_STMT_EXECUTE` payload combining SQL text, prepare-time default DB, parameter
+/// values, and per-parameter non-UTF-8 string-wire metadata.
+#[derive(Debug, Clone)]
+pub struct DecodedStmtExecute {
+    pub sql: String,
+    pub prepare_db: Option<String>,
+    pub params: Vec<Value>,
+    pub string_wire_raw: Vec<bool>,
+}
+
 /// Parses a `COM_STMT_EXECUTE` payload, updates cached parameter types when
 /// `new_params_bind_flag == 1`, and decodes binary parameter values into typed `Value`s.
 pub fn decode_stmt_execute(
     body: &[u8],
     store: &mut PreparedStmtStore,
 ) -> Result<(String, Vec<Value>), SqlError> {
-    let (sql, _, params) = decode_stmt_execute_with_db(body, store)?;
-    Ok((sql, params))
+    let decoded = decode_stmt_execute_full(body, store)?;
+    Ok((decoded.sql, decoded.params))
 }
 
 /// Like `decode_stmt_execute`, also returning the database that was active at `COM_STMT_PREPARE`.
@@ -261,6 +271,28 @@ pub fn decode_stmt_execute_with_db(
     body: &[u8],
     store: &mut PreparedStmtStore,
 ) -> Result<(String, Option<String>, Vec<Value>), SqlError> {
+    let decoded = decode_stmt_execute_full(body, store)?;
+    Ok((decoded.sql, decoded.prepare_db, decoded.params))
+}
+
+/// Parses a `COM_STMT_EXECUTE` payload and additionally reports, for each parameter, whether a
+/// non-UTF-8 `Value::Bytes` originated from a MySQL string wire type (`MYSQL_TYPE_VAR_STRING` /
+/// `MYSQL_TYPE_STRING` / `MYSQL_TYPE_VARCHAR` / `ENUM` / `SET`) rather than an explicit binary/BLOB
+/// wire type (`Finding #7`).
+pub fn decode_stmt_execute_with_meta(
+    body: &[u8],
+    store: &mut PreparedStmtStore,
+) -> Result<(String, Vec<Value>, Vec<bool>), SqlError> {
+    let decoded = decode_stmt_execute_full(body, store)?;
+    Ok((decoded.sql, decoded.params, decoded.string_wire_raw))
+}
+
+/// Full `COM_STMT_EXECUTE` decoder returning SQL, prepare-time DB, typed params, and string-wire
+/// raw-byte metadata.
+pub fn decode_stmt_execute_full(
+    body: &[u8],
+    store: &mut PreparedStmtStore,
+) -> Result<DecodedStmtExecute, SqlError> {
     if body.len() < 9 {
         return Err(SqlError::invalid_stmt_args(
             "Truncated COM_STMT_EXECUTE packet (expected at least 9 bytes)",
@@ -279,7 +311,12 @@ pub fn decode_stmt_execute_with_db(
     let prepare_db = stmt.prepare_db.clone();
     let num_params = stmt.num_params;
     if num_params == 0 {
-        return Ok((sql, prepare_db, Vec::new()));
+        return Ok(DecodedStmtExecute {
+            sql,
+            prepare_db,
+            params: Vec::new(),
+            string_wire_raw: Vec::new(),
+        });
     }
 
     let mut pos = 9usize;
@@ -328,18 +365,35 @@ pub fn decode_stmt_execute_with_db(
     };
 
     let mut params = Vec::with_capacity(num_params);
+    let mut string_wire_raw = Vec::with_capacity(num_params);
     for (idx, &(field_type, unsigned_flag)) in param_types.iter().enumerate() {
         let is_null = (null_bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
         if is_null || field_type == MYSQL_TYPE_NULL {
             params.push(Value::Null);
+            string_wire_raw.push(false);
             continue;
         }
         let is_unsigned = (unsigned_flag & 0x80) != 0;
+        let is_string_wire = matches!(
+            field_type,
+            MYSQL_TYPE_VAR_STRING
+                | MYSQL_TYPE_STRING
+                | MYSQL_TYPE_VARCHAR
+                | MYSQL_TYPE_ENUM
+                | MYSQL_TYPE_SET
+        );
         let val = decode_binary_param(body, &mut pos, field_type, is_unsigned)?;
+        let from_string_wire_non_utf8 = is_string_wire && matches!(val, Value::Bytes(_));
         params.push(val);
+        string_wire_raw.push(from_string_wire_non_utf8);
     }
 
-    Ok((sql, prepare_db, params))
+    Ok(DecodedStmtExecute {
+        sql,
+        prepare_db,
+        params,
+        string_wire_raw,
+    })
 }
 
 fn decode_binary_param(
@@ -525,22 +579,35 @@ fn decode_binary_param(
                 })?;
             Ok(Value::DateTime(us))
         }
-        MYSQL_TYPE_VAR_STRING
-        | MYSQL_TYPE_STRING
-        | MYSQL_TYPE_VARCHAR
-        | MYSQL_TYPE_TINY_BLOB
+        MYSQL_TYPE_JSON => {
+            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let raw = take_bytes(pos, len)?;
+            let s = std::str::from_utf8(raw).map_err(|_| {
+                SqlError::invalid_json_text("Invalid UTF-8 in JSON parameter", None)
+            })?;
+            let canonical = crate::json::parse_and_canonicalize(s, None)?;
+            Ok(Value::Json(canonical.into_boxed_str()))
+        }
+        MYSQL_TYPE_TINY_BLOB
         | MYSQL_TYPE_MEDIUM_BLOB
         | MYSQL_TYPE_LONG_BLOB
         | MYSQL_TYPE_BLOB
-        | MYSQL_TYPE_JSON
-        | MYSQL_TYPE_ENUM
-        | MYSQL_TYPE_SET
         | MYSQL_TYPE_BIT => {
             let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
             let raw = take_bytes(pos, len)?;
-            let s = std::str::from_utf8(raw)
-                .map_err(|_| SqlError::invalid_stmt_args("Invalid UTF-8 in string parameter"))?;
-            Ok(Value::Text(s.to_owned()))
+            Ok(Value::Bytes(raw.to_vec().into_boxed_slice()))
+        }
+        MYSQL_TYPE_VAR_STRING
+        | MYSQL_TYPE_STRING
+        | MYSQL_TYPE_VARCHAR
+        | MYSQL_TYPE_ENUM
+        | MYSQL_TYPE_SET => {
+            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let raw = take_bytes(pos, len)?;
+            match std::str::from_utf8(raw) {
+                Ok(s) => Ok(Value::Text(s.to_owned())),
+                Err(_) => Ok(Value::Bytes(raw.to_vec().into_boxed_slice())),
+            }
         }
         other => Err(SqlError::unsupported(
             format!("Unsupported binary parameter field type 0x{other:02X}"),
@@ -581,6 +648,8 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     Value::Date(d) => d as i8,
                     Value::DateTime(us) => us as i8,
                     Value::Text(ref s) => s.parse::<i8>().unwrap_or(0),
+                    Value::Json(ref s) => s.parse::<i8>().unwrap_or(0),
+                    Value::Bytes(_) => 0,
                     Value::Null => unreachable!(),
                 };
                 buf.push(v as u8);
@@ -595,6 +664,8 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     Value::Date(d) => d,
                     Value::DateTime(us) => us as i32,
                     Value::Text(ref s) => s.parse::<i32>().unwrap_or(0),
+                    Value::Json(ref s) => s.parse::<i32>().unwrap_or(0),
+                    Value::Bytes(_) => 0,
                     Value::Null => unreachable!(),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -609,6 +680,8 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     Value::Date(d) => i64::from(d),
                     Value::DateTime(us) => us,
                     Value::Text(ref s) => s.parse::<i64>().unwrap_or(0),
+                    Value::Json(ref s) => s.parse::<i64>().unwrap_or(0),
+                    Value::Bytes(_) => 0,
                     Value::Null => unreachable!(),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -623,6 +696,8 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     Value::Date(d) => f64::from(d),
                     Value::DateTime(us) => us as f64,
                     Value::Text(ref s) => s.parse::<f64>().unwrap_or(0.0),
+                    Value::Json(ref s) => s.parse::<f64>().unwrap_or(0.0),
+                    Value::Bytes(_) => 0.0,
                     Value::Null => unreachable!(),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -664,6 +739,19 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
             }
             ColumnType::Varchar(_) | ColumnType::Text => match val {
                 Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Json(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Bytes(b) => write_lenenc_str(&mut buf, b),
+                other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
+            },
+            ColumnType::Json => match val {
+                Value::Json(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
+            },
+            ColumnType::Blob | ColumnType::VarBinary(_) | ColumnType::Binary(_) => match val {
+                Value::Bytes(b) => write_lenenc_str(&mut buf, b),
+                Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Json(s) => write_lenenc_str(&mut buf, s.as_bytes()),
                 other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
             },
         }

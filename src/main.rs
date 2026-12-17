@@ -8,10 +8,10 @@ use std::process::ExitCode;
 use std::thread;
 
 use rustsql::{
-    DEFAULT_MAX_CONNECTIONS, LoopbackServer, QueryOutput, ServerConfig, Session, SessionConfig,
-    backup_data_dir, check_import_sql, doctor_report_with_backup, export_logical_sql_from_dir,
-    import_logical_sql, integrity_check, preview_alter_data_dir, restore_backup, split_statements,
-    status_report, verify_backup,
+    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, QueryOutput, ServerConfig,
+    Session, SessionConfig, backup_data_dir, check_import_sql, doctor_report_with_backup,
+    export_logical_sql_from_dir, import_logical_sql, integrity_check, preview_alter_data_dir,
+    restore_backup, split_statements, status_report, verify_backup,
 };
 
 enum CliCommand {
@@ -56,6 +56,10 @@ enum CliCommand {
         data_dir: PathBuf,
         sql: String,
     },
+    AuthUpgrade {
+        data_dir: PathBuf,
+        clear_conflicting_grants: bool,
+    },
 }
 
 fn print_root_help() {
@@ -71,7 +75,8 @@ fn print_root_help() {
            rustsql check --data-dir <DIR>\n  \
            rustsql status --data-dir <DIR>\n  \
            rustsql doctor --data-dir <DIR> [--backup-dir <BACKUP_DIR>]\n  \
-           rustsql migrate-preview --data-dir <DIR> --sql \"<ALTER SQL>\"\n\n\
+           rustsql migrate-preview --data-dir <DIR> --sql \"<ALTER SQL>\"\n  \
+           rustsql auth-upgrade --data-dir <DIR> [--clear-conflicting-grants]\n\n\
          Script Options:\n  \
            --data-dir <PATH>        Persist tables and catalog in <PATH> across runs\n  \
            --continue-on-error      Continue executing statements after errors\n  \
@@ -543,6 +548,31 @@ fn parse_migrate_preview_args(args: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::MigratePreview { data_dir, sql })
 }
 
+fn parse_auth_upgrade_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut clear_conflicting_grants = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if arg == "--clear-conflicting-grants" {
+            clear_conflicting_grants = true;
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else {
+            return Err(format!("Unknown auth-upgrade option: {arg}"));
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| "Missing required option --data-dir <DIR>".to_owned())?;
+    Ok(CliCommand::AuthUpgrade {
+        data_dir,
+        clear_conflicting_grants,
+    })
+}
+
 fn parse_args() -> Result<CliCommand, String> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -566,6 +596,7 @@ fn parse_args() -> Result<CliCommand, String> {
         }
         Some("doctor") => return parse_doctor_args(&args[1..]),
         Some("migrate-preview") => return parse_migrate_preview_args(&args[1..]),
+        Some("auth-upgrade") => return parse_auth_upgrade_args(&args[1..]),
         _ => {}
     }
 
@@ -871,6 +902,99 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        CliCommand::AuthUpgrade {
+            data_dir,
+            clear_conflicting_grants,
+        } => {
+            let auth_path = data_dir.join("rustsql.auth");
+            if !auth_path.exists() {
+                println!(
+                    "No rustsql.auth file found in '{}'; nothing to upgrade.",
+                    data_dir.display()
+                );
+                return ExitCode::SUCCESS;
+            }
+            let db_path = data_dir.join("rustsql.db");
+            if !db_path.exists() {
+                eprintln!(
+                    "error: data directory '{}' does not contain an initialized 'rustsql.db'",
+                    data_dir.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            // Acquire the exclusive FilePageStore directory lock (`rustsql.lock`) and hold it
+            // across the entire read + atomic rewrite of `rustsql.auth` so a live server cannot
+            // race with or overwrite the upgraded auth file.
+            let catalog = match Catalog::open(&data_dir) {
+                Ok(cat) => cat,
+                Err(err) if err.message.contains("already locked") => {
+                    eprintln!(
+                        "error: data directory '{}' is locked by a running RustSQL server; stop the running server before running 'rustsql auth-upgrade'",
+                        data_dir.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "error: failed to open data directory '{}': {err}",
+                        data_dir.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            let store = match AccountStore::open_existing(&auth_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("error: failed to read '{}': {err}", auth_path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let exit_code = if clear_conflicting_grants {
+                match store.clear_conflicting_legacy_table_grants(&catalog) {
+                    Ok(cleared) => {
+                        if cleared.is_empty() {
+                            println!(
+                                "No conflicting legacy V1 table grants found; rustsql.auth is on format version {}.",
+                                store.format_version()
+                            );
+                        } else {
+                            println!(
+                                "Cleared {} conflicting legacy V1 table grant(s) and upgraded rustsql.auth to format version {}:",
+                                cleared.len(),
+                                store.format_version()
+                            );
+                            for conflict in &cleared {
+                                println!("  - {conflict}");
+                            }
+                            println!(
+                                "Reapply the intended exact-case GRANT statements after starting the server."
+                            );
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: failed to upgrade '{}': {err}", auth_path.display());
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                match store.validate_or_upgrade_legacy_table_grants(&catalog) {
+                    Ok(()) => {
+                        println!(
+                            "rustsql.auth is compatible with exact-case table grants (format version {}).",
+                            store.format_version()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("{err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            };
+            drop(catalog);
+            exit_code
         }
         CliCommand::Script {
             continue_on_error,

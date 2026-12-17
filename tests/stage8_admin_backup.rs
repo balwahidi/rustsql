@@ -833,7 +833,7 @@ CREATE TABLE should_not_exist (id INT PRIMARY KEY);\n\
 LOCK TABLES `should_not_exist` WRITE;\n\
 CREATE TABLE legacy (id INT PRIMARY KEY, body VARCHAR(64), FULLTEXT KEY ft_body (body)) ENGINE=MyISAM;\n\
 CREATE TRIGGER trg_audit AFTER INSERT ON should_not_exist FOR EACH ROW INSERT INTO legacy VALUES (1, 'x');\n\
-CREATE VIEW v_legacy AS SELECT id FROM legacy;\n\
+ALTER VIEW v_legacy AS SELECT id FROM legacy;\n\
 CREATE PROCEDURE sp_noop() BEGIN END;\n\
 CREATE FUNCTION fn_one() RETURNS INT RETURN 1;\n\
 CREATE EVENT ev_clean ON SCHEDULE EVERY 1 DAY DO DELETE FROM legacy;\n\

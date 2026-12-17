@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::catalog::ViewDef;
 use crate::storage::CatalogEntry;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
@@ -145,6 +146,7 @@ struct StatementSavepoint {
     prev_superblock: Superblock,
     prev_superblock_dirty: bool,
     prev_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    prev_views: Arc<BTreeMap<String, ViewDef>>,
     prev_databases: Arc<BTreeSet<String>>,
     prev_default_db: Option<String>,
     prev_databases_explicit: bool,
@@ -165,6 +167,7 @@ pub struct OverlaySavepoint {
     staged_superblock: Superblock,
     superblock_dirty: bool,
     staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    staged_views: Arc<BTreeMap<String, ViewDef>>,
     staged_databases: Arc<BTreeSet<String>>,
     staged_default_db: Option<String>,
     staged_databases_explicit: bool,
@@ -182,6 +185,7 @@ pub struct TxOverlay {
     pub staged_superblock: Superblock,
     pub superblock_dirty: bool,
     pub staged_entries: Arc<BTreeMap<String, CatalogEntry>>,
+    pub staged_views: Arc<BTreeMap<String, ViewDef>>,
     pub staged_databases: Arc<BTreeSet<String>>,
     pub staged_default_db: Option<String>,
     pub staged_databases_explicit: bool,
@@ -198,6 +202,7 @@ impl TxOverlay {
     pub fn new(
         base_superblock: Superblock,
         base_entries: Arc<BTreeMap<String, CatalogEntry>>,
+        base_views: Arc<BTreeMap<String, ViewDef>>,
         base_databases: Arc<BTreeSet<String>>,
         base_default_db: Option<String>,
         base_databases_explicit: bool,
@@ -210,6 +215,7 @@ impl TxOverlay {
             staged_superblock: base_superblock,
             superblock_dirty: false,
             staged_entries: base_entries,
+            staged_views: base_views,
             staged_databases: base_databases,
             staged_default_db: base_default_db,
             staged_databases_explicit: base_databases_explicit,
@@ -235,6 +241,7 @@ impl TxOverlay {
             prev_superblock: self.staged_superblock,
             prev_superblock_dirty: self.superblock_dirty,
             prev_entries: Arc::clone(&self.staged_entries),
+            prev_views: Arc::clone(&self.staged_views),
             prev_databases: Arc::clone(&self.staged_databases),
             prev_default_db: self.staged_default_db.clone(),
             prev_databases_explicit: self.staged_databases_explicit,
@@ -269,6 +276,7 @@ impl TxOverlay {
         self.staged_superblock = sp.prev_superblock;
         self.superblock_dirty = sp.prev_superblock_dirty;
         self.staged_entries = sp.prev_entries;
+        self.staged_views = sp.prev_views;
         self.staged_databases = sp.prev_databases;
         self.staged_default_db = sp.prev_default_db;
         self.staged_databases_explicit = sp.prev_databases_explicit;
@@ -293,6 +301,7 @@ impl TxOverlay {
             staged_superblock: self.staged_superblock,
             superblock_dirty: self.superblock_dirty,
             staged_entries: Arc::clone(&self.staged_entries),
+            staged_views: Arc::clone(&self.staged_views),
             staged_databases: Arc::clone(&self.staged_databases),
             staged_default_db: self.staged_default_db.clone(),
             staged_databases_explicit: self.staged_databases_explicit,
@@ -309,6 +318,7 @@ impl TxOverlay {
         self.staged_superblock = sp.staged_superblock;
         self.superblock_dirty = sp.superblock_dirty;
         self.staged_entries = Arc::clone(&sp.staged_entries);
+        self.staged_views = Arc::clone(&sp.staged_views);
         self.staged_databases = Arc::clone(&sp.staged_databases);
         self.staged_default_db = sp.staged_default_db.clone();
         self.staged_databases_explicit = sp.staged_databases_explicit;

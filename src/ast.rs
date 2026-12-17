@@ -71,6 +71,12 @@ pub enum Statement<'a> {
         table: QualifiedTable<'a>,
     },
     AlterTable(Box<AlterTableStmt<'a>>),
+    RenameTables(Vec<(QualifiedTable<'a>, QualifiedTable<'a>)>),
+    CreateView(Box<CreateViewStmt<'a>>),
+    DropView {
+        if_exists: bool,
+        views: Vec<QualifiedTable<'a>>,
+    },
     CreateIndex(CreateIndexStmt<'a>),
     DropIndex(DropIndexStmt<'a>),
     Insert(Box<InsertStmt<'a>>),
@@ -81,6 +87,7 @@ pub enum Statement<'a> {
     Set(SetStmt<'a>),
     ShowWarnings,
     ShowCreateTable(QualifiedTable<'a>),
+    ShowCreateView(QualifiedTable<'a>),
     DescribeTable {
         table: QualifiedTable<'a>,
         full: bool,
@@ -131,6 +138,7 @@ pub enum Statement<'a> {
         for_user: Option<UserSpec<'a>>,
     },
     ShowTables {
+        full: bool,
         database: Option<Ident<'a>>,
         like: Option<Cow<'a, str>>,
     },
@@ -331,6 +339,7 @@ pub enum CastType {
     Double,
     Date,
     DateTime,
+    Json,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,20 +412,40 @@ pub struct SelectStmt<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateViewStmt<'a> {
+    pub or_replace: bool,
+    pub name: QualifiedTable<'a>,
+    pub columns: Vec<Ident<'a>>,
+    pub query: QueryBody<'a>,
+    pub definition_sql: &'a str,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckConstraintAst<'a> {
+    pub name: Option<Ident<'a>>,
+    pub expr_sql: &'a str,
+    pub expr: Expr<'a>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineForeignKeyAst<'a> {
     pub ref_table: QualifiedTable<'a>,
     pub ref_column: Ident<'a>,
     pub on_delete: OnDeleteAction,
+    pub on_update: OnDeleteAction,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKeyAst<'a> {
     pub name: Option<Ident<'a>>,
-    pub column: Ident<'a>,
+    pub columns: Vec<Ident<'a>>,
     pub ref_table: QualifiedTable<'a>,
-    pub ref_column: Ident<'a>,
+    pub ref_columns: Vec<Ident<'a>>,
     pub on_delete: OnDeleteAction,
+    pub on_update: OnDeleteAction,
     pub span: Span,
 }
 
@@ -425,12 +454,14 @@ pub struct ColumnDefAst<'a> {
     pub name: Ident<'a>,
     pub col_type: ColumnType,
     pub not_null: bool,
+    pub explicit_null: bool,
     pub primary_key: bool,
     pub unique: bool,
     pub auto_increment: bool,
     pub default_current_timestamp: bool,
     pub default_value: Option<Expr<'a>>,
     pub references: Option<InlineForeignKeyAst<'a>>,
+    pub checks: Vec<CheckConstraintAst<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,6 +480,7 @@ pub struct CreateTableStmt<'a> {
     pub table_pk: Vec<Ident<'a>>,
     pub table_indexes: Vec<TableIndexAst<'a>>,
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
+    pub check_constraints: Vec<CheckConstraintAst<'a>>,
     pub auto_increment_start: Option<u64>,
 }
 
@@ -462,6 +494,16 @@ pub struct AlterTableStmt<'a> {
 pub enum AlterTableAction<'a> {
     AddColumn(ColumnDefAst<'a>),
     DropColumn(Ident<'a>),
+    ModifyColumn(ColumnDefAst<'a>),
+    ChangeColumn {
+        old_name: Ident<'a>,
+        new_col: ColumnDefAst<'a>,
+    },
+    RenameColumn {
+        old_name: Ident<'a>,
+        new_name: Ident<'a>,
+    },
+    DropPrimaryKey(Span),
     RenameTable(QualifiedTable<'a>),
     AddIndex {
         name: Option<Ident<'a>>,
@@ -472,6 +514,11 @@ pub enum AlterTableAction<'a> {
     DropIndex(Ident<'a>),
     AddForeignKey(ForeignKeyAst<'a>),
     DropForeignKey(Ident<'a>),
+    AddCheck(CheckConstraintAst<'a>),
+    DropCheck {
+        name: Ident<'a>,
+        is_generic_constraint: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -660,6 +707,7 @@ pub enum ExprKind<'a> {
     IntLit(i128),
     DecLit(&'a str),
     StrLit(Cow<'a, str>),
+    HexLit(Box<[u8]>),
     Placeholder(usize),
     Column {
         schema: Option<Box<Ident<'a>>>,

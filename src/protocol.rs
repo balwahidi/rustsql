@@ -11,7 +11,7 @@ use subtle::ConstantTimeEq;
 use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
-    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute_with_db,
+    DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute_full,
     write_binary_resultset, write_stmt_prepare_response,
 };
 use crate::catalog::SharedCatalog;
@@ -95,6 +95,7 @@ pub const CHARSET_UTF8MB4_DEFAULT: u8 = 255;
 // MySQL column definition flags.
 pub const FIELD_FLAG_NOT_NULL: u16 = 0x0001;
 pub const FIELD_FLAG_PRI_KEY: u16 = 0x0002;
+pub const FIELD_FLAG_BLOB: u16 = 0x0010;
 pub const FIELD_FLAG_BINARY: u16 = 0x0080;
 pub const FIELD_FLAG_NUM: u16 = 0x8000;
 
@@ -1019,6 +1020,15 @@ fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &s
             FIELD_FLAG_BINARY,
         ),
         ColumnType::Text => (CHARSET_UTF8MB4_BIN, 65_535 * 4, FIELD_FLAG_BINARY),
+        ColumnType::Json => (
+            CHARSET_UTF8MB4_BIN,
+            u32::MAX,
+            FIELD_FLAG_BINARY | FIELD_FLAG_BLOB,
+        ),
+        ColumnType::Blob => (CHARSET_BINARY, 65_535, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
+        ColumnType::VarBinary(len) | ColumnType::Binary(len) => {
+            (CHARSET_BINARY, len, FIELD_FLAG_BINARY)
+        }
     };
     if col.not_null {
         flags |= FIELD_FLAG_NOT_NULL;
@@ -1092,6 +1102,8 @@ fn encode_text_row_into(buf: &mut Vec<u8>, row: &[Value]) {
                 write_lenenc_str(buf, s.as_bytes());
             }
             Value::Text(s) => write_lenenc_str(buf, s.as_bytes()),
+            Value::Json(s) => write_lenenc_str(buf, s.as_bytes()),
+            Value::Bytes(b) => write_lenenc_str(buf, b),
         }
     }
 }
@@ -2041,11 +2053,15 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     Ok(())
                 }
             },
-            COM_STMT_EXECUTE => match decode_stmt_execute_with_db(body, &mut prepared_stmts) {
-                Ok((sql, prepare_db, params)) => {
-                    cancel_guard.set_command("Execute", "executing", Some(&sql));
-                    let exec_res =
-                        session.execute_with_params_in_db(&sql, &params, prepare_db.as_deref());
+            COM_STMT_EXECUTE => match decode_stmt_execute_full(body, &mut prepared_stmts) {
+                Ok(decoded) => {
+                    cancel_guard.set_command("Execute", "executing", Some(&decoded.sql));
+                    let exec_res = session.execute_with_params_in_db_and_meta(
+                        &decoded.sql,
+                        &decoded.params,
+                        decoded.prepare_db.as_deref(),
+                        &decoded.string_wire_raw,
+                    );
                     cancel_guard.set_idle();
                     cancel_guard.set_db(session.config().database.clone());
                     cancel_guard.clear();

@@ -8,6 +8,7 @@ pub mod binary_proto;
 pub mod catalog;
 pub mod error;
 pub mod exec;
+pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod protocol;
@@ -28,16 +29,17 @@ pub use admin::{
     verify_backup, verify_foreign_keys,
 };
 pub use auth::{
-    Account, AccountStore, AuthenticatedUser, CancelGuard, CancelRegistry, DEFAULT_ACCOUNT_HOST,
-    Privilege, ProcessInfo, compute_password_stage2, verify_stage2_scramble,
+    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Account, AccountStore, AuthenticatedUser, CancelGuard,
+    CancelRegistry, DEFAULT_ACCOUNT_HOST, LegacyTableGrantConflict, Privilege, ProcessInfo,
+    compute_password_stage2, verify_stage2_scramble,
 };
 pub use binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
     DEFAULT_MAX_PREPARED_STMTS, PreparedStatement, PreparedStmtStore, TlsServerConfig,
 };
 pub use catalog::{
-    Catalog, ColumnDef, ConcurrencyMetrics, ForeignKeyDef, IndexDef, OnDeleteAction, SharedCatalog,
-    Table, TableSchema,
+    Catalog, CheckConstraintDef, ColumnDef, ConcurrencyMetrics, ForeignKeyDef, IndexDef,
+    OnDeleteAction, SharedCatalog, Table, TableSchema, ViewDef,
 };
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;
@@ -64,6 +66,7 @@ pub use storage::{
 };
 pub use types::{
     ColumnMeta, ColumnType, DecimalVal, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME,
-    MYSQL_TYPE_DOUBLE, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NEWDECIMAL,
-    MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING, QueryOutput, TriBool, Value,
+    MYSQL_TYPE_DOUBLE, MYSQL_TYPE_JSON, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG,
+    MYSQL_TYPE_NEWDECIMAL, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING,
+    QueryOutput, TriBool, Value,
 };

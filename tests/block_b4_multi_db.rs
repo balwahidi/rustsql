@@ -1434,18 +1434,25 @@ fn block_b4_admin_backup_dump_and_v5_legacy_compat() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len, "single-page catalog expected");
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        // Verify it is currently V6 (version=6) and ends with V6 default_db(0) + 1 db("default") + explicit_flag = 16 bytes
-        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 6);
-        let v6_tail = &payload[old_len - 16..old_len];
-        assert_eq!(&v6_tail[0..2], &0u16.to_le_bytes()); // default_db len = 0
-        assert_eq!(&v6_tail[2..6], &1u32.to_le_bytes()); // 1 database
-        assert_eq!(&v6_tail[6..8], &7u16.to_le_bytes()); // len("default") = 7
-        assert_eq!(&v6_tail[8..15], b"default");
-        assert_eq!(v6_tail[15], 1); // explicit V6 catalog after CREATE TABLE
+        // Verify it is currently V7 (version=7) and ends with:
+        //   check_count(0u16, 2B) + pending_drops(0u32, 4B)
+        //   + default_db(0) + 1 db("default") + explicit_flag(1) (16B)
+        //   + view_count(0u32, 4B)  ==> 26 bytes total.
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 7);
+        let tail = &payload[old_len - 26..old_len];
+        assert_eq!(&tail[0..2], &0u16.to_le_bytes()); // check_count = 0
+        assert_eq!(&tail[2..6], &0u32.to_le_bytes()); // pending_drop_roots = 0
+        assert_eq!(&tail[6..8], &0u16.to_le_bytes()); // default_db len = 0
+        assert_eq!(&tail[8..12], &1u32.to_le_bytes()); // 1 database
+        assert_eq!(&tail[12..14], &7u16.to_le_bytes()); // len("default") = 7
+        assert_eq!(&tail[14..21], b"default");
+        assert_eq!(tail[21], 1); // explicit catalog after CREATE TABLE
+        assert_eq!(&tail[22..26], &0u32.to_le_bytes()); // view_count = 0
 
-        // Downgrade in-place to authentic V5 catalog payload!
+        // Downgrade in-place to authentic V5 catalog payload (strip check_count, db block, view_count; keep pending_drops=0)!
         payload[0..4].copy_from_slice(&5u32.to_le_bytes());
-        let new_len = old_len - 16;
+        let new_len = old_len - 22;
+        payload[new_len - 4..new_len].copy_from_slice(&0u32.to_le_bytes());
         cat_page[PAGE_HEADER_SIZE + new_len..PAGE_HEADER_SIZE + old_len].fill(0);
         hdr.aux0 = new_len as u32;
         hdr.aux2 = new_len as u32;
@@ -1909,24 +1916,22 @@ fn block_b4_pr9_v5_pending_drops_recovery_and_script_runner_db_adoption() {
         f.seek(SeekFrom::Start(0)).expect("seek sb");
         f.write_all(&new_sb_page).expect("write sb");
 
-        // Downgrade catalog page from V6 (0 pending drops + 16-byte V6 tail) to V5 with
-        // pending_drop_roots = [pending_pid]!
+        // Downgrade catalog page from V7 (check_count=0u16 + pending_drops=0u32 + 16B db tail + view_count=0u32)
+        // to authentic V5 with pending_drop_roots = [pending_pid]!
         let cat_off = u64::from(cat_pid) * (PAGE_SIZE as u64);
         f.seek(SeekFrom::Start(cat_off)).expect("seek cat");
         let mut cat_page = [0u8; PAGE_SIZE];
         f.read_exact(&mut cat_page).expect("read cat");
         let mut chdr = PageHeader::decode(&cat_page, cat_pid).expect("decode cat hdr");
         let old_len = chdr.aux0 as usize;
-        let mut v5_payload = cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len - 16].to_vec();
-        assert_eq!(u32::from_le_bytes(v5_payload[0..4].try_into().unwrap()), 6);
+        let orig = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(orig[0..4].try_into().unwrap()), 7);
+        assert_eq!(&orig[old_len - 26..old_len - 24], &0u16.to_le_bytes()); // check_count = 0
+        assert_eq!(&orig[old_len - 24..old_len - 20], &0u32.to_le_bytes()); // pending_drops = 0
+        assert_eq!(&orig[old_len - 4..old_len], &0u32.to_le_bytes()); // view_count = 0
+        let mut v5_payload = orig[..old_len - 26].to_vec();
         v5_payload[0..4].copy_from_slice(&5u32.to_le_bytes());
-        // Last 4 bytes of v5_payload are pending_drop_roots count (currently 0u32).
-        let pd_off = v5_payload.len() - 4;
-        assert_eq!(
-            u32::from_le_bytes(v5_payload[pd_off..].try_into().unwrap()),
-            0
-        );
-        v5_payload[pd_off..].copy_from_slice(&1u32.to_le_bytes());
+        v5_payload.extend_from_slice(&1u32.to_le_bytes());
         v5_payload.extend_from_slice(&pending_pid.to_le_bytes());
 
         cat_page[PAGE_HEADER_SIZE..].fill(0);
