@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
 use std::path::Path;
@@ -7,10 +8,10 @@ use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::ast::{
-    AlterTableAction, AlterTableStmt, AutocommitValue, CreateIndexStmt, CreateTableStmt,
-    DeleteStmt, DropIndexStmt, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertStmt,
-    PrivilegeKind, QueryBody, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, Statement,
-    TableRef, TableSource, UpdateStmt, UserSpec,
+    AlterTableAction, AlterTableStmt, AutocommitValue, CreateIndexStmt, CreateTableStmt, CteDef,
+    DeleteStmt, DropIndexStmt, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertSource,
+    InsertStmt, PrivilegeKind, QueryBody, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt,
+    Statement, TableRef, TableSource, UpdateStmt, UserSpec,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege};
@@ -21,8 +22,8 @@ use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
     DmlSubqueryCache, EvalCtx, EvalValue, QueryStore, SnapshotReadCtx, coerce_for_column,
     eval_single_table_expr, eval_single_table_where, eval_single_table_where_with_cache,
-    eval_upsert_expr, execute_explain, execute_select, execute_union, expr_has_subquery,
-    sql_like_match, try_execute_select_wire_text, try_extract_dml_point_pk,
+    eval_upsert_expr, execute_explain, execute_query_body, execute_select, execute_union,
+    expr_has_subquery, sql_like_match, try_execute_select_wire_text, try_extract_dml_point_pk,
     validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
     validate_single_table_where_with_store, validate_upsert_expr,
 };
@@ -32,9 +33,10 @@ use crate::storage::lock_mgr::{
     DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, SchemaReadGuard, TxLockToken,
 };
 use crate::storage::mvcc::{
-    BeforeImage, IsolationLevel, ReadViewGuard, RowMutation, TxWriteBuffer, is_synthetic_heap_key,
+    BeforeImage, IsolationLevel, ReadViewGuard, RowMutation, TxWriteBuffer, WriteBufferSavepoint,
+    is_synthetic_heap_key,
 };
-use crate::storage::tx::{TxOverlay, WalCoordinator};
+use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
 use crate::storage::{
     KeyedRow, PersistentStore, RowUpdateOp, TableLayoutMode, WireTextRowBatch,
     build_secondary_index_key, encode_raw_pk, encode_raw_pk_val, encode_row_locator,
@@ -74,62 +76,132 @@ fn collect_query_table_refs<'a>(
     body: &'a QueryBody<'_>,
     out: &mut Vec<(Option<&'a str>, &'a str)>,
 ) {
-    match body {
-        QueryBody::Select(s) => collect_select_table_refs(s, out),
-        QueryBody::Union(u) => collect_union_table_refs(u, out),
-    }
+    let empty = HashSet::new();
+    collect_query_table_refs_scoped(body, &empty, out);
 }
 
 fn collect_union_table_refs<'a>(u: &'a SetOpQuery<'_>, out: &mut Vec<(Option<&'a str>, &'a str)>) {
-    collect_select_table_refs(&u.first, out);
-    for branch in &u.branches {
-        collect_select_table_refs(&branch.select, out);
-    }
-    for ob in &u.order_by {
-        collect_expr_table_refs(&ob.expr, out);
-    }
+    let empty = HashSet::new();
+    collect_union_table_refs_scoped(u, &empty, out);
 }
 
 fn collect_select_table_refs<'a>(
     stmt: &'a SelectStmt<'_>,
     out: &mut Vec<(Option<&'a str>, &'a str)>,
 ) {
-    for item in &stmt.projection {
-        if let SelectProjectionItem::Expr { expr, .. } = item {
-            collect_expr_table_refs(expr, out);
-        }
-    }
-    if let Some(ref from) = stmt.from {
-        collect_table_ref_tables(from, out);
-    }
-    for j in &stmt.joins {
-        collect_table_ref_tables(&j.table, out);
-        collect_expr_table_refs(&j.on, out);
-    }
-    if let Some(ref w) = stmt.where_clause {
-        collect_expr_table_refs(w, out);
-    }
-    for g in &stmt.group_by {
-        collect_expr_table_refs(g, out);
-    }
-    if let Some(ref h) = stmt.having {
-        collect_expr_table_refs(h, out);
-    }
-    for ob in &stmt.order_by {
-        collect_expr_table_refs(&ob.expr, out);
-    }
-}
-
-fn collect_table_ref_tables<'a>(tr: &'a TableRef<'_>, out: &mut Vec<(Option<&'a str>, &'a str)>) {
-    match &tr.source {
-        TableSource::Named { schema, name } => {
-            out.push((schema.as_ref().map(|s| s.name.as_ref()), name.name.as_ref()));
-        }
-        TableSource::Derived(body) => collect_query_table_refs(body, out),
-    }
+    let empty = HashSet::new();
+    collect_select_table_refs_scoped(stmt, &empty, out);
 }
 
 fn collect_expr_table_refs<'a>(expr: &'a Expr<'_>, out: &mut Vec<(Option<&'a str>, &'a str)>) {
+    let empty = HashSet::new();
+    collect_expr_table_refs_scoped(expr, &empty, out);
+}
+
+fn collect_ctes_table_refs_scoped<'a>(
+    ctes: &'a [CteDef<'_>],
+    active_ctes: &HashSet<String>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) -> HashSet<String> {
+    let mut scoped = active_ctes.clone();
+    for cte in ctes {
+        collect_query_table_refs_scoped(&cte.query, &scoped, out);
+        scoped.insert(cte.name.name.to_ascii_lowercase());
+    }
+    scoped
+}
+
+fn collect_query_table_refs_scoped<'a>(
+    body: &'a QueryBody<'_>,
+    active_ctes: &HashSet<String>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
+    match body {
+        QueryBody::Select(s) => collect_select_table_refs_scoped(s, active_ctes, out),
+        QueryBody::Union(u) => collect_union_table_refs_scoped(u, active_ctes, out),
+    }
+}
+
+fn collect_union_table_refs_scoped<'a>(
+    u: &'a SetOpQuery<'_>,
+    active_ctes: &HashSet<String>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
+    let owned_scope;
+    let ctes = if u.ctes.is_empty() {
+        active_ctes
+    } else {
+        owned_scope = collect_ctes_table_refs_scoped(&u.ctes, active_ctes, out);
+        &owned_scope
+    };
+    collect_select_table_refs_scoped(&u.first, ctes, out);
+    for branch in &u.branches {
+        collect_select_table_refs_scoped(&branch.select, ctes, out);
+    }
+    for ob in &u.order_by {
+        collect_expr_table_refs_scoped(&ob.expr, ctes, out);
+    }
+}
+
+fn collect_select_table_refs_scoped<'a>(
+    stmt: &'a SelectStmt<'_>,
+    active_ctes: &HashSet<String>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
+    let owned_scope;
+    let ctes = if stmt.ctes.is_empty() {
+        active_ctes
+    } else {
+        owned_scope = collect_ctes_table_refs_scoped(&stmt.ctes, active_ctes, out);
+        &owned_scope
+    };
+    for item in &stmt.projection {
+        if let SelectProjectionItem::Expr { expr, .. } = item {
+            collect_expr_table_refs_scoped(expr, ctes, out);
+        }
+    }
+    if let Some(ref from) = stmt.from {
+        collect_table_ref_tables_scoped(from, ctes, out);
+    }
+    for j in &stmt.joins {
+        collect_table_ref_tables_scoped(&j.table, ctes, out);
+        collect_expr_table_refs_scoped(&j.on, ctes, out);
+    }
+    if let Some(ref w) = stmt.where_clause {
+        collect_expr_table_refs_scoped(w, ctes, out);
+    }
+    for g in &stmt.group_by {
+        collect_expr_table_refs_scoped(g, ctes, out);
+    }
+    if let Some(ref h) = stmt.having {
+        collect_expr_table_refs_scoped(h, ctes, out);
+    }
+    for ob in &stmt.order_by {
+        collect_expr_table_refs_scoped(&ob.expr, ctes, out);
+    }
+}
+
+fn collect_table_ref_tables_scoped<'a>(
+    tr: &'a TableRef<'_>,
+    active_ctes: &HashSet<String>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
+    match &tr.source {
+        TableSource::Named { schema, name } => {
+            if schema.is_none() && active_ctes.contains(&name.name.to_ascii_lowercase()) {
+                return;
+            }
+            out.push((schema.as_ref().map(|s| s.name.as_ref()), name.name.as_ref()));
+        }
+        TableSource::Derived(body) => collect_query_table_refs_scoped(body, active_ctes, out),
+    }
+}
+
+fn collect_expr_table_refs_scoped<'a>(
+    expr: &'a Expr<'_>,
+    active_ctes: &HashSet<String>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
     match &expr.kind {
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
@@ -145,22 +217,22 @@ fn collect_expr_table_refs<'a>(expr: &'a Expr<'_>, out: &mut Vec<(Option<&'a str
         | ExprKind::UnaryNeg(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
-        | ExprKind::Cast { expr: e, .. } => collect_expr_table_refs(e, out),
+        | ExprKind::Cast { expr: e, .. } => collect_expr_table_refs_scoped(e, active_ctes, out),
         ExprKind::Binary { left, right, .. } => {
-            collect_expr_table_refs(left, out);
-            collect_expr_table_refs(right, out);
+            collect_expr_table_refs_scoped(left, active_ctes, out);
+            collect_expr_table_refs_scoped(right, active_ctes, out);
         }
         ExprKind::Between {
             expr, low, high, ..
         } => {
-            collect_expr_table_refs(expr, out);
-            collect_expr_table_refs(low, out);
-            collect_expr_table_refs(high, out);
+            collect_expr_table_refs_scoped(expr, active_ctes, out);
+            collect_expr_table_refs_scoped(low, active_ctes, out);
+            collect_expr_table_refs_scoped(high, active_ctes, out);
         }
         ExprKind::InList { expr, list, .. } => {
-            collect_expr_table_refs(expr, out);
+            collect_expr_table_refs_scoped(expr, active_ctes, out);
             for item in list {
-                collect_expr_table_refs(item, out);
+                collect_expr_table_refs_scoped(item, active_ctes, out);
             }
         }
         ExprKind::Like {
@@ -169,10 +241,10 @@ fn collect_expr_table_refs<'a>(expr: &'a Expr<'_>, out: &mut Vec<(Option<&'a str
             escape,
             ..
         } => {
-            collect_expr_table_refs(expr, out);
-            collect_expr_table_refs(pattern, out);
+            collect_expr_table_refs_scoped(expr, active_ctes, out);
+            collect_expr_table_refs_scoped(pattern, active_ctes, out);
             if let Some(esc) = escape {
-                collect_expr_table_refs(esc, out);
+                collect_expr_table_refs_scoped(esc, active_ctes, out);
             }
         }
         ExprKind::Case {
@@ -181,32 +253,46 @@ fn collect_expr_table_refs<'a>(expr: &'a Expr<'_>, out: &mut Vec<(Option<&'a str
             else_expr,
         } => {
             if let Some(op) = operand {
-                collect_expr_table_refs(op, out);
+                collect_expr_table_refs_scoped(op, active_ctes, out);
             }
             for (w, t) in when_clauses {
-                collect_expr_table_refs(w, out);
-                collect_expr_table_refs(t, out);
+                collect_expr_table_refs_scoped(w, active_ctes, out);
+                collect_expr_table_refs_scoped(t, active_ctes, out);
             }
             if let Some(el) = else_expr {
-                collect_expr_table_refs(el, out);
+                collect_expr_table_refs_scoped(el, active_ctes, out);
             }
         }
         ExprKind::FuncCall { args, .. } => {
             for a in args {
-                collect_expr_table_refs(a, out);
+                collect_expr_table_refs_scoped(a, active_ctes, out);
             }
         }
         ExprKind::Aggregate { arg, .. } => {
             if let Some(a) = arg {
-                collect_expr_table_refs(a, out);
+                collect_expr_table_refs_scoped(a, active_ctes, out);
             }
         }
+        ExprKind::GroupConcat {
+            exprs, order_by, ..
+        } => {
+            for e in exprs {
+                collect_expr_table_refs_scoped(e, active_ctes, out);
+            }
+            for ob in order_by {
+                collect_expr_table_refs_scoped(&ob.expr, active_ctes, out);
+            }
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            collect_expr_table_refs_scoped(base, active_ctes, out);
+            collect_expr_table_refs_scoped(amount, active_ctes, out);
+        }
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
-            collect_query_table_refs(q, out);
+            collect_query_table_refs_scoped(q, active_ctes, out);
         }
         ExprKind::InSubquery { expr, query, .. } => {
-            collect_expr_table_refs(expr, out);
-            collect_query_table_refs(query, out);
+            collect_expr_table_refs_scoped(expr, active_ctes, out);
+            collect_query_table_refs_scoped(query, active_ctes, out);
         }
     }
 }
@@ -227,6 +313,7 @@ fn expr_references_info_schema(expr: &Expr<'_>) -> bool {
 enum QueryRef<'a, 'b> {
     Select(&'b SelectStmt<'a>),
     Union(&'b SetOpQuery<'a>),
+    Body(&'b QueryBody<'a>),
     Explain(&'b QueryBody<'a>),
 }
 
@@ -239,7 +326,7 @@ impl<'a, 'b> QueryRef<'a, 'b> {
         match self {
             Self::Select(s) => collect_select_table_refs(s, out),
             Self::Union(u) => collect_union_table_refs(u, out),
-            Self::Explain(body) => collect_query_table_refs(body, out),
+            Self::Body(body) | Self::Explain(body) => collect_query_table_refs(body, out),
         }
     }
 
@@ -255,19 +342,21 @@ impl<'a, 'b> QueryRef<'a, 'b> {
                 collect_union_table_refs(u, &mut refs);
                 refs.iter().any(|(sch, _)| is_info_schema_name(*sch))
             }
-            Self::Explain(body) => query_body_references_info_schema(body),
+            Self::Body(body) | Self::Explain(body) => query_body_references_info_schema(body),
         }
     }
 }
 
 fn is_wire_text_select_candidate(stmt: &SelectStmt<'_>) -> bool {
-    matches!(
-        stmt.from.as_ref(),
-        Some(TableRef {
-            source: TableSource::Named { schema, .. },
-            ..
-        }) if !is_info_schema_name(schema.as_ref().map(|s| s.name.as_ref()))
-    ) && stmt.joins.is_empty()
+    stmt.ctes.is_empty()
+        && matches!(
+            stmt.from.as_ref(),
+            Some(TableRef {
+                source: TableSource::Named { schema, .. },
+                ..
+            }) if !is_info_schema_name(schema.as_ref().map(|s| s.name.as_ref()))
+        )
+        && stmt.joins.is_empty()
         && !stmt.distinct
         && stmt.group_by.is_empty()
         && stmt.having.is_none()
@@ -480,11 +569,20 @@ struct ConcurrentTx {
     write_buf: TxWriteBuffer,
     base_staged_epoch: Option<u64>,
     counted_as_writer: bool,
+    is_autocommit: bool,
     wal: Option<Arc<WalCoordinator>>,
 }
 
 impl ConcurrentTx {
     fn new(sc: &SharedCatalog) -> Self {
+        Self::with_autocommit(sc, false)
+    }
+
+    fn new_autocommit(sc: &SharedCatalog) -> Self {
+        Self::with_autocommit(sc, true)
+    }
+
+    fn with_autocommit(sc: &SharedCatalog, is_autocommit: bool) -> Self {
         let tx_id = sc.lock_mgr().alloc_tx_id();
         Self {
             tx_id,
@@ -494,6 +592,7 @@ impl ConcurrentTx {
             write_buf: TxWriteBuffer::default(),
             base_staged_epoch: None,
             counted_as_writer: false,
+            is_autocommit,
             wal: sc.wal_coordinator().cloned(),
         }
     }
@@ -551,21 +650,51 @@ enum ActiveTxState {
     Concurrent(Box<ConcurrentTx>),
 }
 
+#[derive(Debug, Clone)]
+enum SavepointSnapshot {
+    ReadOnly,
+    InMemory {
+        tables: BTreeMap<String, Table>,
+        has_writes: bool,
+    },
+    Persistent(OverlaySavepoint),
+    Concurrent(WriteBufferSavepoint),
+}
+
+fn capture_savepoint_snapshot(state: &ActiveTxState) -> SavepointSnapshot {
+    match state {
+        ActiveTxState::ReadOnly => SavepointSnapshot::ReadOnly,
+        ActiveTxState::InMemory { tables, has_writes } => SavepointSnapshot::InMemory {
+            tables: tables.clone(),
+            has_writes: *has_writes,
+        },
+        ActiveTxState::Persistent { overlay } => {
+            SavepointSnapshot::Persistent(overlay.capture_savepoint())
+        }
+        ActiveTxState::Concurrent(ctx) => {
+            SavepointSnapshot::Concurrent(ctx.write_buf.capture_savepoint())
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ActiveTx {
     state: ActiveTxState,
+    savepoints: Vec<(String, SavepointSnapshot)>,
 }
 
 impl ActiveTx {
     fn read_only() -> Self {
         Self {
             state: ActiveTxState::ReadOnly,
+            savepoints: Vec::new(),
         }
     }
 
     fn concurrent(sc: &SharedCatalog) -> Self {
         Self {
             state: ActiveTxState::Concurrent(Box::new(ConcurrentTx::new(sc))),
+            savepoints: Vec::new(),
         }
     }
 }
@@ -1116,9 +1245,16 @@ impl Session {
                     )?;
                 }
                 let mut refs = Vec::new();
-                for row in &i.rows {
-                    for expr in row {
-                        collect_expr_table_refs(expr, &mut refs);
+                match &i.source {
+                    InsertSource::Values(rows) => {
+                        for row in rows {
+                            for expr in row {
+                                collect_expr_table_refs(expr, &mut refs);
+                            }
+                        }
+                    }
+                    InsertSource::Query(query) => {
+                        collect_query_table_refs(query, &mut refs);
                     }
                 }
                 for assign in &i.on_duplicate {
@@ -1286,6 +1422,9 @@ impl Session {
             | Statement::Begin
             | Statement::Commit
             | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::RollbackToSavepoint(_)
+            | Statement::ReleaseSavepoint(_)
             | Statement::KillQuery { .. } => Ok(()),
         }
     }
@@ -1330,7 +1469,6 @@ impl Session {
             Statement::Insert(ins) => {
                 let schema =
                     self.lookup_table_schema(ins.table.name.as_ref(), Some(ins.table.span))?;
-                let ctx = self.make_eval_ctx();
                 let expected_cols = if ins.columns.is_empty() {
                     schema.columns.len()
                 } else {
@@ -1353,15 +1491,34 @@ impl Session {
                     }
                     ins.columns.len()
                 };
-                for (r_idx, row_exprs) in ins.rows.iter().enumerate() {
-                    if row_exprs.len() != expected_cols {
-                        return Err(SqlError::column_count_mismatch(r_idx + 1));
+                match &ins.source {
+                    InsertSource::Values(rows) => {
+                        let ctx = self.make_eval_ctx();
+                        for (r_idx, row_exprs) in rows.iter().enumerate() {
+                            if row_exprs.len() != expected_cols {
+                                return Err(SqlError::column_count_mismatch(r_idx + 1));
+                            }
+                            for expr in row_exprs {
+                                validate_single_table_expr(
+                                    expr,
+                                    None,
+                                    ctx,
+                                    &dummy_params,
+                                    "field list",
+                                )?;
+                            }
+                        }
                     }
-                    for expr in row_exprs {
-                        validate_single_table_expr(expr, None, ctx, &dummy_params, "field list")?;
+                    InsertSource::Query(query) => {
+                        let query_cols =
+                            self.validate_query_prepare(QueryRef::Body(query), num_params)?;
+                        if query_cols.len() != expected_cols {
+                            return Err(SqlError::column_count_mismatch(1));
+                        }
                     }
                 }
                 if !ins.on_duplicate.is_empty() {
+                    let ctx = self.make_eval_ctx();
                     let row_alias = ins.row_alias.as_ref().map(|a| a.name.as_ref());
                     for assign in &ins.on_duplicate {
                         if schema.find_column(assign.column.name.as_ref()).is_none() {
@@ -1535,7 +1692,7 @@ impl Session {
                     ctx,
                     num_params,
                 ),
-                QueryRef::Explain(body) => {
+                QueryRef::Body(body) | QueryRef::Explain(body) => {
                     validate_query_body_and_columns(qs, body, ctx, num_params)
                 }
             }
@@ -1555,6 +1712,7 @@ impl Session {
                 let sc = sc.clone();
                 let _schema_guard = if let Some(ActiveTx {
                     state: ActiveTxState::Concurrent(tx),
+                    ..
                 }) = self.active_tx.as_mut()
                 {
                     tx.ensure_schema_read(&sc);
@@ -1644,6 +1802,7 @@ impl Session {
                 let sc = sc.clone();
                 let _schema_guard = if let Some(ActiveTx {
                     state: ActiveTxState::Concurrent(tx),
+                    ..
                 }) = self.active_tx.as_mut()
                 {
                     tx.ensure_schema_read(&sc);
@@ -1797,6 +1956,9 @@ impl Session {
                     affected_rows: 0,
                 })
             }
+            Statement::Savepoint(name) => Ok(self.exec_savepoint(name)),
+            Statement::RollbackToSavepoint(name) => self.exec_rollback_to_savepoint(name),
+            Statement::ReleaseSavepoint(name) => self.exec_release_savepoint(name),
             // Stage 7: accounts, grants, metadata, and query cancellation.
             Statement::CreateUser {
                 if_not_exists,
@@ -1832,6 +1994,107 @@ impl Session {
             self.record_error_warning(err);
         }
         result
+    }
+
+    fn exec_savepoint(&mut self, name: &Ident<'_>) -> QueryOutput {
+        if self.active_tx.is_none() {
+            if self.autocommit {
+                return QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                };
+            }
+            self.active_tx = Some(match &self.catalog {
+                CatalogBackend::Owned(_) => ActiveTx::read_only(),
+                CatalogBackend::Shared(sc) => ActiveTx::concurrent(sc),
+            });
+        }
+        let tx = self.active_tx.as_mut().expect("active tx initialized");
+        let snap = capture_savepoint_snapshot(&tx.state);
+        let sp_name = name.name.as_ref();
+        tx.savepoints
+            .retain(|(existing, _)| !existing.eq_ignore_ascii_case(sp_name));
+        tx.savepoints.push((sp_name.to_owned(), snap));
+        QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        }
+    }
+
+    fn exec_rollback_to_savepoint(&mut self, name: &Ident<'_>) -> Result<QueryOutput, SqlError> {
+        let sp_name = name.name.as_ref();
+        let idx = self
+            .active_tx
+            .as_ref()
+            .and_then(|tx| {
+                tx.savepoints
+                    .iter()
+                    .position(|(n, _)| n.eq_ignore_ascii_case(sp_name))
+            })
+            .ok_or_else(|| SqlError::savepoint_does_not_exist(sp_name, Some(name.span)))?;
+
+        let needs_overlay_for_restore = matches!(
+            self.active_tx
+                .as_ref()
+                .map(|tx| (&tx.state, &tx.savepoints[idx].1)),
+            Some((ActiveTxState::ReadOnly, SavepointSnapshot::Persistent(_)))
+        );
+        if needs_overlay_for_restore {
+            self.ensure_tx_overlay()?;
+        }
+
+        let tx = self.active_tx.as_mut().expect("active tx exists");
+        match &tx.savepoints[idx].1 {
+            SavepointSnapshot::ReadOnly => {
+                tx.state = ActiveTxState::ReadOnly;
+            }
+            SavepointSnapshot::InMemory { tables, has_writes } => {
+                tx.state = ActiveTxState::InMemory {
+                    tables: tables.clone(),
+                    has_writes: *has_writes,
+                };
+            }
+            SavepointSnapshot::Persistent(ov_sp) => {
+                let ActiveTxState::Persistent { overlay } = &mut tx.state else {
+                    unreachable!("Persistent savepoint implies Persistent tx state");
+                };
+                overlay.restore_savepoint(ov_sp);
+            }
+            SavepointSnapshot::Concurrent(wb_sp) => {
+                let ActiveTxState::Concurrent(ctx) = &mut tx.state else {
+                    unreachable!("Concurrent savepoint implies Concurrent tx state");
+                };
+                ctx.write_buf.restore_savepoint(wb_sp);
+            }
+        }
+        tx.savepoints.truncate(idx + 1);
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_release_savepoint(&mut self, name: &Ident<'_>) -> Result<QueryOutput, SqlError> {
+        let sp_name = name.name.as_ref();
+        let Some(tx) = self.active_tx.as_mut() else {
+            return Err(SqlError::savepoint_does_not_exist(sp_name, Some(name.span)));
+        };
+        let Some(idx) = tx
+            .savepoints
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(sp_name))
+        else {
+            return Err(SqlError::savepoint_does_not_exist(sp_name, Some(name.span)));
+        };
+        tx.savepoints.truncate(idx);
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
     }
 
     fn exec_show_warnings(&self) -> QueryOutput {
@@ -2547,6 +2810,7 @@ impl Session {
             match query {
                 QueryRef::Select(s) => execute_select(qs, s, ctx, params),
                 QueryRef::Union(u) => execute_union(qs, u, ctx, params),
+                QueryRef::Body(body) => execute_query_body(qs, body, ctx, params),
                 QueryRef::Explain(body) => execute_explain(qs, body, ctx, params),
             }
         };
@@ -2574,6 +2838,7 @@ impl Session {
 
             if let Some(ActiveTx {
                 state: ActiveTxState::Concurrent(tx),
+                ..
             }) = self.active_tx.as_mut()
             {
                 tx.ensure_schema_read(&sc);
@@ -3287,23 +3552,44 @@ impl Session {
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
         let strict_mode = self.config.strict_mode;
+        let acct = self.account_store.clone();
+        let cur_user = self.config.current_user.clone();
+        let cur_host = self.config.current_host.clone();
+        let uf = UserTableFilter {
+            account_store: acct.as_ref(),
+            user: cur_user.as_deref(),
+            host: cur_host.as_str(),
+        };
 
         let (output, insert_ids) = if matches!(self.catalog, CatalogBackend::Shared(_)) {
             self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
-                exec_insert_concurrent(tx, sc, schema_cache, ctx, strict_mode, stmt, params)
+                exec_insert_concurrent(
+                    tx,
+                    sc,
+                    schema_cache,
+                    ctx,
+                    strict_mode,
+                    stmt,
+                    params,
+                    Some(uf),
+                )
             })?
         } else if self.active_tx.is_none() && self.autocommit {
             self.exec_autocommit_dml_owned(
-                |tables, ctx| exec_insert_in_memory(tables, ctx, strict_mode, stmt, params),
+                |tables, ctx| {
+                    exec_insert_in_memory(tables, ctx, strict_mode, stmt, params, Some(uf))
+                },
                 |store, overlay, ctx| {
-                    exec_insert_persistent(store, overlay, ctx, strict_mode, stmt, params)
+                    exec_insert_persistent(store, overlay, ctx, strict_mode, stmt, params, Some(uf))
                 },
             )?
         } else {
             self.exec_tx_dml_owned(
-                |tables, ctx| exec_insert_in_memory(tables, ctx, strict_mode, stmt, params),
+                |tables, ctx| {
+                    exec_insert_in_memory(tables, ctx, strict_mode, stmt, params, Some(uf))
+                },
                 |store, overlay, ctx| {
-                    exec_insert_persistent(store, overlay, ctx, strict_mode, stmt, params)
+                    exec_insert_persistent(store, overlay, ctx, strict_mode, stmt, params, Some(uf))
                 },
             )?
         };
@@ -3643,7 +3929,7 @@ impl Session {
 
         // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
         if self.active_tx.is_none() && self.autocommit {
-            let mut tx = ConcurrentTx::new(&sc);
+            let mut tx = ConcurrentTx::new_autocommit(&sc);
             tx.ensure_schema_read(&sc);
             tx.mark_writer();
             tx.write_buf.begin_statement();
@@ -3669,6 +3955,7 @@ impl Session {
         let res = {
             let Some(ActiveTx {
                 state: ActiveTxState::Concurrent(tx),
+                ..
             }) = self.active_tx.as_mut()
             else {
                 unreachable!("SharedCatalog active_tx is always Concurrent");
@@ -3794,14 +4081,17 @@ impl Session {
             }
         };
 
-        if res.is_err() {
-            let should_downgrade = match self.active_tx.as_ref().map(|t| &t.state) {
-                Some(ActiveTxState::Persistent { overlay }) => overlay.is_clean(),
-                Some(ActiveTxState::InMemory { has_writes, .. }) => !*has_writes,
+        if res.is_err()
+            && let Some(tx) = self.active_tx.as_mut()
+            && tx.savepoints.is_empty()
+        {
+            let should_downgrade = match &tx.state {
+                ActiveTxState::Persistent { overlay } => overlay.is_clean(),
+                ActiveTxState::InMemory { has_writes, .. } => !*has_writes,
                 _ => false,
             };
             if should_downgrade {
-                self.active_tx = Some(ActiveTx::read_only());
+                tx.state = ActiveTxState::ReadOnly;
             }
         }
         res
@@ -6486,7 +6776,7 @@ fn plan_delete_with_fks_persistent(
 // DML Execution (INSERT / UPDATE / DELETE) with Atomic PK + UNIQUE Enforcement
 // ============================================================================
 
-fn resolve_insert_targets(
+fn resolve_insert_column_indices(
     schema: &TableSchema,
     stmt: &InsertStmt<'_>,
 ) -> Result<Vec<usize>, SqlError> {
@@ -6508,7 +6798,20 @@ fn resolve_insert_targets(
         col_present[idx] = true;
         target_indices.push(idx);
     }
+    Ok(target_indices)
+}
 
+fn check_missing_required_insert_fields(
+    schema: &TableSchema,
+    target_indices: &[usize],
+) -> Result<(), SqlError> {
+    if target_indices.len() == schema.columns.len() {
+        return Ok(());
+    }
+    let mut col_present = vec![false; schema.columns.len()];
+    for &idx in target_indices {
+        col_present[idx] = true;
+    }
     for (idx, col) in schema.columns.iter().enumerate() {
         if col.not_null
             && !col_present[idx]
@@ -6519,7 +6822,38 @@ fn resolve_insert_targets(
             return Err(SqlError::missing_required_field(&col.name));
         }
     }
-    Ok(target_indices)
+    Ok(())
+}
+
+fn sql_value_to_eval_value(val: Value) -> EvalValue<'static> {
+    match val {
+        Value::Null => EvalValue::Null,
+        Value::TinyInt(n) => EvalValue::Int(i128::from(n)),
+        Value::Int(n) => EvalValue::Int(i128::from(n)),
+        Value::BigInt(n) => EvalValue::Int(i128::from(n)),
+        Value::Float(f) => EvalValue::Float(f),
+        Value::Decimal(d) => EvalValue::Decimal(d),
+        Value::Date(d) => EvalValue::Date(d),
+        Value::DateTime(us) => EvalValue::DateTime(us),
+        Value::Text(s) => EvalValue::Text(Cow::Owned(s)),
+    }
+}
+
+enum PreparedInsertInput<'a, 'b> {
+    Values(&'b [Vec<Expr<'a>>]),
+    Materialized {
+        column_count: usize,
+        rows: Vec<Vec<Value>>,
+    },
+}
+
+impl PreparedInsertInput<'_, '_> {
+    fn row_count(&self) -> usize {
+        match self {
+            Self::Values(rows) => rows.len(),
+            Self::Materialized { rows, .. } => rows.len(),
+        }
+    }
 }
 
 type StagedInsertRow = (Option<Vec<u8>>, Vec<Value>);
@@ -6607,114 +6941,199 @@ fn compute_upsert_updated_row(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn stage_one_insert_row<'a>(
+    schema: &TableSchema,
+    layout_mode: TableLayoutMode,
+    ctx: EvalCtx<'_>,
+    strict_mode: bool,
+    target_indices: &[usize],
+    ai_col: Option<usize>,
+    ai_provided: bool,
+    check_intra_batch_dups: bool,
+    row_num: usize,
+    eval_iter: impl Iterator<Item = Result<EvalValue<'a>, SqlError>>,
+    alloc_auto_inc: &mut impl FnMut() -> u64,
+    observe_explicit: &mut impl FnMut(u64),
+    batch_pks: &mut HashSet<Vec<u8>>,
+    batch_uniques: &mut [HashSet<Vec<u8>>],
+) -> Result<StagedInsertEntry, SqlError> {
+    let mut row: Vec<Value> = (0..schema.columns.len())
+        .map(|idx| {
+            if schema.columns[idx].default_current_timestamp {
+                Value::DateTime(ctx.now_utc_us)
+            } else {
+                schema.column_default(idx).cloned().unwrap_or(Value::Null)
+            }
+        })
+        .collect();
+    let mut auto_generated_id: Option<u64> = None;
+
+    for (&col_idx, eval_res) in target_indices.iter().zip(eval_iter) {
+        let col = &schema.columns[col_idx];
+        let eval_val = eval_res?;
+        if col.auto_increment {
+            if matches!(eval_val, EvalValue::Null) {
+                let id = alloc_auto_inc();
+                row[col_idx] = auto_inc_id_to_value(id, col, row_num)?;
+                auto_generated_id = Some(id);
+            } else {
+                let val = coerce_for_column(eval_val, col, row_num, strict_mode)?;
+                if !ctx.config.no_auto_value_on_zero
+                    && matches!(val, Value::TinyInt(0) | Value::Int(0) | Value::BigInt(0))
+                {
+                    let id = alloc_auto_inc();
+                    row[col_idx] = auto_inc_id_to_value(id, col, row_num)?;
+                    auto_generated_id = Some(id);
+                } else {
+                    if let Some(v) = val.as_i64()
+                        && v > 0
+                    {
+                        observe_explicit(v as u64);
+                    }
+                    row[col_idx] = val;
+                }
+            }
+        } else {
+            row[col_idx] = coerce_for_column(eval_val, col, row_num, strict_mode)?;
+        }
+    }
+
+    if let Some(ai_idx) = ai_col
+        && !ai_provided
+    {
+        let id = alloc_auto_inc();
+        row[ai_idx] = auto_inc_id_to_value(id, &schema.columns[ai_idx], row_num)?;
+        auto_generated_id = Some(id);
+    }
+
+    let maybe_pk = encode_raw_pk(schema, &row).map_err(SqlError::from)?;
+    if schema.has_pk()
+        && let Some(pk_bytes) = maybe_pk.as_ref()
+        && check_intra_batch_dups
+        && !batch_pks.insert(pk_bytes.clone())
+    {
+        return Err(SqlError::duplicate_primary_key(
+            &schema.name,
+            &format_index_tuple_display(&row, schema.pk_cols()),
+        ));
+    }
+
+    // Validate secondary key sizes and intra-batch unique constraints BEFORE mutating anything!
+    let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
+    for (i, idx) in schema.indexes.iter().enumerate() {
+        let (_, prefix, has_null) =
+            build_secondary_index_key(layout_mode, schema, &idx.columns, &row, dummy_rid)
+                .map_err(SqlError::from)?;
+        if idx.unique && !has_null && check_intra_batch_dups && !batch_uniques[i].insert(prefix) {
+            return Err(SqlError::duplicate_key(
+                &schema.name,
+                &idx.name,
+                &format_index_tuple_display(&row, &idx.columns),
+            ));
+        }
+    }
+
+    Ok(StagedInsertEntry {
+        raw_pk: maybe_pk,
+        row,
+        auto_generated_id,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stage_and_validate_insert_rows(
     schema: &TableSchema,
     layout_mode: TableLayoutMode,
     ctx: EvalCtx<'_>,
     strict_mode: bool,
     stmt: &InsertStmt<'_>,
+    target_indices: &[usize],
+    input: PreparedInsertInput<'_, '_>,
     params: &[Value],
     mut alloc_auto_inc: impl FnMut() -> u64,
     mut observe_explicit: impl FnMut(u64),
 ) -> Result<Vec<StagedInsertEntry>, SqlError> {
-    let target_indices = resolve_insert_targets(schema, stmt)?;
+    match &input {
+        PreparedInsertInput::Values(rows) => {
+            for (row_offset, exprs) in rows.iter().enumerate() {
+                if exprs.len() != target_indices.len() {
+                    return Err(SqlError::column_count_mismatch(row_offset + 1));
+                }
+            }
+        }
+        PreparedInsertInput::Materialized { column_count, .. } => {
+            if *column_count != target_indices.len() {
+                return Err(SqlError::column_count_mismatch(1));
+            }
+        }
+    }
+
+    let row_count = input.row_count();
+    if row_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    check_missing_required_insert_fields(schema, target_indices)?;
+
     let ai_col = schema.auto_increment_index();
     let ai_provided = ai_col.is_some_and(|idx| target_indices.contains(&idx));
-    let check_intra_batch_dups = stmt.on_duplicate.is_empty() && stmt.rows.len() > 1;
+    let check_intra_batch_dups = stmt.on_duplicate.is_empty() && row_count > 1;
 
-    let mut staged_rows: Vec<StagedInsertEntry> = Vec::with_capacity(stmt.rows.len());
+    let mut staged_rows: Vec<StagedInsertEntry> = Vec::with_capacity(row_count);
     let mut batch_pks: HashSet<Vec<u8>> = HashSet::new();
     let mut batch_uniques: Vec<HashSet<Vec<u8>>> =
         schema.indexes.iter().map(|_| HashSet::new()).collect();
 
-    for (row_offset, exprs) in stmt.rows.iter().enumerate() {
-        let row_num = row_offset + 1;
-        if exprs.len() != target_indices.len() {
-            return Err(SqlError::column_count_mismatch(row_num));
-        }
-
-        let mut row: Vec<Value> = (0..schema.columns.len())
-            .map(|idx| {
-                if schema.columns[idx].default_current_timestamp {
-                    Value::DateTime(ctx.now_utc_us)
-                } else {
-                    schema.column_default(idx).cloned().unwrap_or(Value::Null)
-                }
-            })
-            .collect();
-        let mut auto_generated_id: Option<u64> = None;
-
-        for (&col_idx, expr) in target_indices.iter().zip(exprs.iter()) {
-            let col = &schema.columns[col_idx];
-            let eval_val = eval_single_table_expr(expr, None, None, ctx, params, "field list")?;
-            if col.auto_increment {
-                if matches!(eval_val, EvalValue::Null) {
-                    let id = alloc_auto_inc();
-                    row[col_idx] = auto_inc_id_to_value(id, col, row_num)?;
-                    auto_generated_id = Some(id);
-                } else {
-                    let val = coerce_for_column(eval_val, col, row_num, strict_mode)?;
-                    if !ctx.config.no_auto_value_on_zero
-                        && matches!(val, Value::TinyInt(0) | Value::Int(0) | Value::BigInt(0))
-                    {
-                        let id = alloc_auto_inc();
-                        row[col_idx] = auto_inc_id_to_value(id, col, row_num)?;
-                        auto_generated_id = Some(id);
-                    } else {
-                        if let Some(v) = val.as_i64()
-                            && v > 0
-                        {
-                            observe_explicit(v as u64);
-                        }
-                        row[col_idx] = val;
-                    }
-                }
-            } else {
-                row[col_idx] = coerce_for_column(eval_val, col, row_num, strict_mode)?;
+    match input {
+        PreparedInsertInput::Values(rows) => {
+            for (row_offset, exprs) in rows.iter().enumerate() {
+                let row_num = row_offset + 1;
+                let eval_iter = exprs.iter().map(|expr| {
+                    eval_single_table_expr(expr, None, None, ctx, params, "field list")
+                });
+                staged_rows.push(stage_one_insert_row(
+                    schema,
+                    layout_mode,
+                    ctx,
+                    strict_mode,
+                    target_indices,
+                    ai_col,
+                    ai_provided,
+                    check_intra_batch_dups,
+                    row_num,
+                    eval_iter,
+                    &mut alloc_auto_inc,
+                    &mut observe_explicit,
+                    &mut batch_pks,
+                    &mut batch_uniques,
+                )?);
             }
         }
-
-        if let Some(ai_idx) = ai_col
-            && !ai_provided
-        {
-            let id = alloc_auto_inc();
-            row[ai_idx] = auto_inc_id_to_value(id, &schema.columns[ai_idx], row_num)?;
-            auto_generated_id = Some(id);
-        }
-
-        let maybe_pk = encode_raw_pk(schema, &row).map_err(SqlError::from)?;
-        if schema.has_pk()
-            && let Some(pk_bytes) = maybe_pk.as_ref()
-            && check_intra_batch_dups
-            && !batch_pks.insert(pk_bytes.clone())
-        {
-            return Err(SqlError::duplicate_primary_key(
-                &schema.name,
-                &format_index_tuple_display(&row, schema.pk_cols()),
-            ));
-        }
-
-        // Validate secondary key sizes and intra-batch unique constraints BEFORE mutating anything!
-        let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
-        for (i, idx) in schema.indexes.iter().enumerate() {
-            let (_, prefix, has_null) =
-                build_secondary_index_key(layout_mode, schema, &idx.columns, &row, dummy_rid)
-                    .map_err(SqlError::from)?;
-            if idx.unique && !has_null && check_intra_batch_dups && !batch_uniques[i].insert(prefix)
-            {
-                return Err(SqlError::duplicate_key(
-                    &schema.name,
-                    &idx.name,
-                    &format_index_tuple_display(&row, &idx.columns),
-                ));
+        PreparedInsertInput::Materialized { rows, .. } => {
+            for (row_offset, vals) in rows.into_iter().enumerate() {
+                let row_num = row_offset + 1;
+                if vals.len() != target_indices.len() {
+                    return Err(SqlError::column_count_mismatch(row_num));
+                }
+                let eval_iter = vals.into_iter().map(|v| Ok(sql_value_to_eval_value(v)));
+                staged_rows.push(stage_one_insert_row(
+                    schema,
+                    layout_mode,
+                    ctx,
+                    strict_mode,
+                    target_indices,
+                    ai_col,
+                    ai_provided,
+                    check_intra_batch_dups,
+                    row_num,
+                    eval_iter,
+                    &mut alloc_auto_inc,
+                    &mut observe_explicit,
+                    &mut batch_pks,
+                    &mut batch_uniques,
+                )?);
             }
         }
-
-        staged_rows.push(StagedInsertEntry {
-            raw_pk: maybe_pk,
-            row,
-            auto_generated_id,
-        });
     }
 
     Ok(staged_rows)
@@ -6757,6 +7176,7 @@ fn exec_insert_in_memory(
     strict_mode: bool,
     stmt: &InsertStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<(QueryOutput, InsertIds), SqlError> {
     let (schema, layout_mode, next_ai) = {
         let table = tables.get(stmt.table.name.as_ref()).ok_or_else(|| {
@@ -6765,10 +7185,41 @@ fn exec_insert_in_memory(
         (table.schema.clone(), table.layout_mode, table.next_auto_inc)
     };
 
+    let target_indices = resolve_insert_column_indices(&schema, stmt)?;
     let target_cols = if stmt.on_duplicate.is_empty() {
         Vec::new()
     } else {
         validate_upsert_assignments(&schema, stmt, ctx, params)?
+    };
+
+    // Materialize INSERT ... SELECT rows BEFORE mutating target table so self-inserts read a clean snapshot.
+    let input = match &stmt.source {
+        InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
+        InsertSource::Query(query) => {
+            let needs_is = query_body_references_info_schema(query);
+            let db_name = ctx.config.database.as_deref().unwrap_or("default");
+            let vtables = needs_is.then(|| {
+                let mut infos = collect_in_memory_table_infos(tables);
+                if let Some(uf) = user_filter {
+                    uf.filter_infos(db_name, &mut infos);
+                }
+                build_information_schema_tables(db_name, &infos)
+            });
+            let mut qs = QueryStore::InMemory {
+                tables,
+                snapshot: None,
+                virtual_tables: vtables.as_ref(),
+            };
+            let QueryOutput::Rows { columns, rows } =
+                execute_query_body(&mut qs, query, ctx, params)?
+            else {
+                unreachable!("QueryBody always returns QueryOutput::Rows");
+            };
+            PreparedInsertInput::Materialized {
+                column_count: columns.len(),
+                rows,
+            }
+        }
     };
 
     let next_ai_cell = std::cell::Cell::new(next_ai);
@@ -6778,6 +7229,8 @@ fn exec_insert_in_memory(
         ctx,
         strict_mode,
         stmt,
+        &target_indices,
+        input,
         params,
         || {
             let id = next_ai_cell.get().max(1);
@@ -6788,6 +7241,17 @@ fn exec_insert_in_memory(
             next_ai_cell.set(next_ai_cell.get().max(val.saturating_add(1)));
         },
     )?;
+
+    if staged.is_empty() {
+        return Ok((
+            QueryOutput::Exec {
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
+            },
+            InsertIds::default(),
+        ));
+    }
 
     if !stmt.on_duplicate.is_empty() {
         let table_name = schema.name.clone();
@@ -7040,6 +7504,7 @@ fn exec_insert_persistent(
     strict_mode: bool,
     stmt: &InsertStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<(QueryOutput, InsertIds), SqlError> {
     let (schema, layout_mode, next_ai) = overlay
         .staged_entries
@@ -7047,10 +7512,44 @@ fn exec_insert_persistent(
         .map(|e| (e.schema.clone(), e.layout_mode, e.next_auto_inc))
         .ok_or_else(|| SqlError::unknown_table(stmt.table.name.as_ref(), Some(stmt.table.span)))?;
 
+    let target_indices = resolve_insert_column_indices(&schema, stmt)?;
     let target_cols = if stmt.on_duplicate.is_empty() {
         Vec::new()
     } else {
         validate_upsert_assignments(&schema, stmt, ctx, params)?
+    };
+
+    // Materialize INSERT ... SELECT rows BEFORE mutating target table so self-inserts read a clean snapshot.
+    let input = match &stmt.source {
+        InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
+        InsertSource::Query(query) => {
+            let needs_is = query_body_references_info_schema(query);
+            let db_name = ctx.config.database.as_deref().unwrap_or("default");
+            let vtables = if needs_is {
+                let mut infos = collect_persistent_table_infos(store, Some(&*overlay))?;
+                if let Some(uf) = user_filter {
+                    uf.filter_infos(db_name, &mut infos);
+                }
+                Some(build_information_schema_tables(db_name, &infos))
+            } else {
+                None
+            };
+            let mut qs = QueryStore::Persistent {
+                store,
+                overlay: Some(&*overlay),
+                snapshot: None,
+                virtual_tables: vtables.as_ref(),
+            };
+            let QueryOutput::Rows { columns, rows } =
+                execute_query_body(&mut qs, query, ctx, params)?
+            else {
+                unreachable!("QueryBody always returns QueryOutput::Rows");
+            };
+            PreparedInsertInput::Materialized {
+                column_count: columns.len(),
+                rows,
+            }
+        }
     };
 
     let next_ai_cell = std::cell::Cell::new(next_ai);
@@ -7060,6 +7559,8 @@ fn exec_insert_persistent(
         ctx,
         strict_mode,
         stmt,
+        &target_indices,
+        input,
         params,
         || {
             let id = next_ai_cell.get().max(1);
@@ -7070,6 +7571,17 @@ fn exec_insert_persistent(
             next_ai_cell.set(next_ai_cell.get().max(val.saturating_add(1)));
         },
     )?;
+
+    if staged.is_empty() {
+        return Ok((
+            QueryOutput::Exec {
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
+            },
+            InsertIds::default(),
+        ));
+    }
 
     if !stmt.on_duplicate.is_empty() {
         return exec_insert_upsert_persistent(
@@ -8214,6 +8726,7 @@ fn unique_key_exists_in_concurrent_tx(
     .is_some())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_insert_concurrent(
     tx: &mut ConcurrentTx,
     sc: &SharedCatalog,
@@ -8222,6 +8735,7 @@ fn exec_insert_concurrent(
     strict_mode: bool,
     stmt: &InsertStmt<'_>,
     params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<(QueryOutput, InsertIds), SqlError> {
     let meta = schema_cache.get_or_load(sc, stmt.table.name.as_ref(), Some(stmt.table.span))?;
     let (table_id, schema, layout_mode, has_referencing_fks, auto_inc_floor) = (
@@ -8232,10 +8746,68 @@ fn exec_insert_concurrent(
         meta.next_auto_inc_floor,
     );
 
+    let target_indices = resolve_insert_column_indices(&schema, stmt)?;
     let target_cols = if stmt.on_duplicate.is_empty() {
         Vec::new()
     } else {
         validate_upsert_assignments(&schema, stmt, ctx, params)?
+    };
+
+    // Materialize INSERT ... SELECT via the session's MVCC read-view + tx.write_buf BEFORE
+    // acquiring any L1 target row/unique locks (preserving strict L0 -> L1 -> L2 ordering).
+    let input = match &stmt.source {
+        InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
+        InsertSource::Query(query) => {
+            let mut table_refs = Vec::new();
+            collect_query_table_refs(query, &mut table_refs);
+            let out = if table_refs.is_empty() {
+                let empty = BTreeMap::new();
+                let mut qs = QueryStore::InMemory {
+                    tables: &empty,
+                    snapshot: None,
+                    virtual_tables: None,
+                };
+                execute_query_body(&mut qs, query, ctx, params)?
+            } else {
+                let needs_is = table_refs.iter().any(|(s, _)| is_info_schema_name(*s));
+                let db_name = ctx.config.database.as_deref().unwrap_or("default");
+                let stmt_rv: Option<ReadViewGuard> = if !tx.is_autocommit
+                    && ctx.config.isolation_level == IsolationLevel::RepeatableRead
+                {
+                    if tx.read_view.is_none() {
+                        tx.read_view = Some(sc.mvcc().register_snapshot());
+                    }
+                    None
+                } else {
+                    Some(sc.mvcc().register_snapshot())
+                };
+                let snap_seq = stmt_rv
+                    .as_ref()
+                    .or(tx.read_view.as_ref())
+                    .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
+                let snap_ctx = SnapshotReadCtx {
+                    mvcc: sc.mvcc(),
+                    snap_seq,
+                    write_buf: Some(&tx.write_buf),
+                };
+                let mut cat = sc.lock();
+                with_catalog_query_store(
+                    &mut cat,
+                    Some(snap_ctx),
+                    needs_is,
+                    db_name,
+                    user_filter,
+                    |qs| execute_query_body(qs, query, ctx, params),
+                )?
+            };
+            let QueryOutput::Rows { columns, rows } = out else {
+                unreachable!("QueryBody always returns QueryOutput::Rows");
+            };
+            PreparedInsertInput::Materialized {
+                column_count: columns.len(),
+                rows,
+            }
+        }
     };
 
     let local_auto_inc_floor = std::cell::Cell::new(auto_inc_floor);
@@ -8246,6 +8818,8 @@ fn exec_insert_concurrent(
         ctx,
         strict_mode,
         stmt,
+        &target_indices,
+        input,
         params,
         || sc.reserve_auto_inc(table_id, local_auto_inc_floor.get(), 1),
         |val| {
@@ -8253,6 +8827,17 @@ fn exec_insert_concurrent(
             local_auto_inc_floor.set(local_auto_inc_floor.get().max(val.saturating_add(1)));
         },
     )?;
+
+    if staged.is_empty() {
+        return Ok((
+            QueryOutput::Exec {
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
+            },
+            InsertIds::default(),
+        ));
+    }
 
     // Collect all primary-row & unique-key locks required by this INSERT batch (with L2 NOT held!).
     let lock_timeout = Duration::from_millis(ctx.config.lock_wait_timeout_ms);

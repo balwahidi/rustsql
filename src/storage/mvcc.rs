@@ -639,6 +639,14 @@ struct LogicalStatementSavepoint {
     stmt_acquired_locks: Vec<LockKey>,
 }
 
+/// Reusable snapshot of `TxWriteBuffer` captured for SQL `SAVEPOINT`.
+#[derive(Debug, Clone)]
+pub struct WriteBufferSavepoint {
+    tables: BTreeMap<u32, BTreeMap<Vec<u8>, RowMutation>>,
+    next_heap_seq: u64,
+    approx_bytes: usize,
+}
+
 /// Private per-transaction logical row overlay enabling concurrent multi-statement transactions
 /// without holding global storage locks or 8 KiB page buffers across TCP round-trips.
 #[derive(Debug)]
@@ -669,6 +677,23 @@ impl TxWriteBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.tables.values().all(BTreeMap::is_empty)
+    }
+
+    /// Captures a reusable snapshot of all buffered writes for SQL `SAVEPOINT`.
+    pub fn capture_savepoint(&self) -> WriteBufferSavepoint {
+        WriteBufferSavepoint {
+            tables: self.tables.clone(),
+            next_heap_seq: self.next_heap_seq,
+            approx_bytes: self.approx_bytes,
+        }
+    }
+
+    /// Restores buffered writes to a previously captured SQL `SAVEPOINT`.
+    pub fn restore_savepoint(&mut self, sp: &WriteBufferSavepoint) {
+        self.tables = sp.tables.clone();
+        self.next_heap_seq = sp.next_heap_seq;
+        self.approx_bytes = sp.approx_bytes;
+        self.savepoint = None;
     }
 
     pub fn has_table_writes(&self, table_id: u32) -> bool {
