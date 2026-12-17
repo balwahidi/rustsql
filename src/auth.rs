@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
+use std::net::{Shutdown, TcpStream};
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crc32fast::Hasher as Crc32Hasher;
 use sha2::{Digest, Sha256};
@@ -39,6 +41,7 @@ impl Privilege {
     pub const DROP: Self = Self(1 << 6);
     pub const INDEX: Self = Self(1 << 7);
     pub const GRANT_OPTION: Self = Self(1 << 8);
+    pub const SUPER: Self = Self(1 << 9);
 
     /// All 8 core data/DDL privileges (`SELECT` through `INDEX`).
     pub const ALL: Self = Self(
@@ -60,7 +63,7 @@ impl Privilege {
     }
 
     pub const fn from_bits(bits: u32) -> Self {
-        Self(bits & Self::ALL_WITH_GRANT.0)
+        Self(bits & (Self::ALL_WITH_GRANT.0 | Self::SUPER.0))
     }
 
     pub const fn is_empty(self) -> bool {
@@ -94,6 +97,7 @@ impl Privilege {
                 PrivilegeKind::Index => Self::INDEX,
                 PrivilegeKind::GrantOption => Self::GRANT_OPTION,
                 PrivilegeKind::Usage => Self::NONE,
+                PrivilegeKind::Super => Self::SUPER,
                 PrivilegeKind::All => Self::ALL,
             };
         }
@@ -106,11 +110,16 @@ impl Privilege {
     /// Formats the non-`GRANT_OPTION` privileges for `SHOW GRANTS` output.
     pub fn format_grant_list(self) -> String {
         let core = Self(self.0 & Self::ALL.0);
-        if core.is_empty() {
+        let has_super = self.contains(Self::SUPER);
+        if core.is_empty() && !has_super {
             return "USAGE".to_owned();
         }
         if core == Self::ALL {
-            return "ALL PRIVILEGES".to_owned();
+            return if has_super {
+                "ALL PRIVILEGES, SUPER".to_owned()
+            } else {
+                "ALL PRIVILEGES".to_owned()
+            };
         }
         const NAMES: &[(Privilege, &str)] = &[
             (Privilege::SELECT, "SELECT"),
@@ -121,10 +130,11 @@ impl Privilege {
             (Privilege::ALTER, "ALTER"),
             (Privilege::DROP, "DROP"),
             (Privilege::INDEX, "INDEX"),
+            (Privilege::SUPER, "SUPER"),
         ];
         let mut parts = Vec::new();
         for &(bit, name) in NAMES {
-            if core.contains(bit) {
+            if self.contains(bit) {
                 parts.push(name);
             }
         }
@@ -505,6 +515,24 @@ impl AccountStore {
         acct.is_some_and(|a| {
             a.effective_privs(db, table)
                 .contains(Privilege::GRANT_OPTION)
+        })
+    }
+
+    /// Returns true if `user@host` holds global administrative/SUPER privileges (used for
+    /// `SHOW PROCESSLIST` visibility of all threads and `KILL` of other users' threads).
+    pub fn has_super_or_admin(&self, username: &str, host: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        let acct = guard.accounts.get(&key).or_else(|| {
+            Self::find_account_key(&guard.accounts, username, None)
+                .and_then(|k| guard.accounts.get(&k))
+        });
+        acct.is_some_and(|a| {
+            a.global_privs.contains(Privilege::GRANT_OPTION)
+                || a.global_privs.contains(Privilege::SUPER)
         })
     }
 
@@ -986,27 +1014,61 @@ fn persist_accounts_atomic(
 }
 
 // ============================================================================
-// Query Cancellation Registry (`KILL QUERY <conn_id>`)
+// Query Cancellation & Processlist Registry (`SHOW PROCESSLIST`, `KILL [CONNECTION|QUERY]`)
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct CancelEntry {
-    flag: Arc<AtomicBool>,
-    username: String,
+/// Point-in-time snapshot of one active connection returned by `SHOW [FULL] PROCESSLIST`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub id: u32,
+    pub user: String,
+    pub host: String,
+    pub db: Option<String>,
+    pub command: String,
+    pub time_sec: i64,
+    pub state: String,
+    pub info: Option<String>,
 }
 
-/// Thread-safe registry mapping active `connection_id`s to their cancellation flags.
+struct CancelEntry {
+    flag: Arc<AtomicBool>,
+    kill_conn_flag: Arc<AtomicBool>,
+    peer_tcp: Option<TcpStream>,
+    username: String,
+    host: String,
+    db: Option<String>,
+    command: String,
+    state: String,
+    info: Option<String>,
+    state_since: Instant,
+}
+
+impl fmt::Debug for CancelEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelEntry")
+            .field("username", &self.username)
+            .field("host", &self.host)
+            .field("db", &self.db)
+            .field("command", &self.command)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// Thread-safe registry mapping active `connection_id`s to their cancellation flags, disconnect
+/// handles, and live `SHOW PROCESSLIST` metadata.
 #[derive(Debug, Default, Clone)]
 pub struct CancelRegistry {
     inner: Arc<Mutex<HashMap<u32, CancelEntry>>>,
 }
 
-/// RAII guard unregistering a connection's cancellation entry when the connection closes.
+/// RAII guard unregistering a connection's cancellation/processlist entry on disconnect.
 #[derive(Debug)]
 pub struct CancelGuard {
     registry: CancelRegistry,
     connection_id: u32,
     flag: Arc<AtomicBool>,
+    kill_conn_flag: Arc<AtomicBool>,
 }
 
 impl CancelGuard {
@@ -1014,8 +1076,45 @@ impl CancelGuard {
         Arc::clone(&self.flag)
     }
 
+    pub fn is_killed(&self) -> bool {
+        self.kill_conn_flag.load(Ordering::Acquire)
+    }
+
     pub fn clear(&self) {
-        self.flag.store(false, Ordering::Release);
+        if !self.is_killed() {
+            self.flag.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn set_command(&self, command: &str, state: &str, info: Option<&str>) {
+        let mut guard = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&self.connection_id) {
+            entry.command.clear();
+            entry.command.push_str(command);
+            entry.state.clear();
+            entry.state.push_str(state);
+            entry.info = info.map(str::to_owned);
+            entry.state_since = Instant::now();
+        }
+    }
+
+    pub fn set_idle(&self) {
+        self.set_command("Sleep", "", None);
+    }
+
+    pub fn set_db(&self, db: Option<String>) {
+        let mut guard = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&self.connection_id) {
+            entry.db = db;
+        }
     }
 }
 
@@ -1035,9 +1134,23 @@ impl CancelRegistry {
         Self::default()
     }
 
-    /// Registers `connection_id` and returns an RAII `CancelGuard` holding its `AtomicBool` flag.
+    /// Registers `connection_id` with minimal metadata and returns an RAII `CancelGuard`.
     pub fn register(&self, connection_id: u32, username: impl Into<String>) -> CancelGuard {
+        self.register_connection(connection_id, username, DEFAULT_ACCOUNT_HOST, None, None)
+    }
+
+    /// Registers a live TCP connection with host, database, and cloned socket handle for
+    /// `SHOW [FULL] PROCESSLIST` and `KILL [CONNECTION] <id>`.
+    pub fn register_connection(
+        &self,
+        connection_id: u32,
+        username: impl Into<String>,
+        host: impl Into<String>,
+        db: Option<String>,
+        peer_tcp: Option<TcpStream>,
+    ) -> CancelGuard {
         let flag = Arc::new(AtomicBool::new(false));
+        let kill_conn_flag = Arc::new(AtomicBool::new(false));
         let mut guard = self
             .inner
             .lock()
@@ -1046,19 +1159,27 @@ impl CancelRegistry {
             connection_id,
             CancelEntry {
                 flag: Arc::clone(&flag),
+                kill_conn_flag: Arc::clone(&kill_conn_flag),
+                peer_tcp,
                 username: username.into(),
+                host: host.into(),
+                db,
+                command: "Sleep".to_owned(),
+                state: String::new(),
+                info: None,
+                state_since: Instant::now(),
             },
         );
         CancelGuard {
             registry: self.clone(),
             connection_id,
             flag,
+            kill_conn_flag,
         }
     }
 
-    /// Signals cancellation for `target_conn_id`, enforcing MySQL owner-or-admin authorization.
-    /// Returns `1094 / HY000` if `target_conn_id` is not registered, or `1142 / 42000` if the
-    /// caller lacks permission to cancel another user's query.
+    /// Signals query cancellation (`KILL QUERY <id>`) enforcing same-user or SUPER/admin check.
+    /// Returns `1094 / HY000` if missing, or `1095 / HY000` if not owner of thread.
     pub fn cancel_query(
         &self,
         target_conn_id: u32,
@@ -1076,10 +1197,86 @@ impl CancelRegistry {
             && let Some(caller) = caller_user
             && caller != entry.username
         {
-            return Err(SqlError::command_denied("KILL", caller, ""));
+            return Err(SqlError::not_thread_owner(target_conn_id));
         }
         entry.flag.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Cancels any active query AND disconnects `target_conn_id` (`KILL [CONNECTION] <id>`),
+    /// enforcing same-user or SUPER/admin check (`1094` if missing, `1095` if unauthorized).
+    pub fn kill_connection(
+        &self,
+        target_conn_id: u32,
+        caller_conn_id: u32,
+        caller_user: Option<&str>,
+        caller_is_admin: bool,
+    ) -> Result<(), SqlError> {
+        let tcp_to_shutdown = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = guard.get_mut(&target_conn_id) else {
+                return Err(SqlError::unknown_thread_id(target_conn_id));
+            };
+            if !caller_is_admin
+                && let Some(caller) = caller_user
+                && caller != entry.username
+            {
+                return Err(SqlError::not_thread_owner(target_conn_id));
+            }
+            entry.flag.store(true, Ordering::Release);
+            entry.kill_conn_flag.store(true, Ordering::Release);
+            if target_conn_id != caller_conn_id {
+                entry.peer_tcp.take()
+            } else {
+                None
+            }
+        };
+        if let Some(tcp) = tcp_to_shutdown {
+            let _ = tcp.shutdown(Shutdown::Both);
+        }
+        Ok(())
+    }
+
+    /// Captures a sorted snapshot of live connections visible to the caller for
+    /// `SHOW [FULL] PROCESSLIST`.
+    pub fn snapshot_processlist(
+        &self,
+        caller_user: Option<&str>,
+        caller_is_admin: bool,
+        full: bool,
+    ) -> Vec<ProcessInfo> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rows: Vec<ProcessInfo> = guard
+            .iter()
+            .filter(|(_, entry)| caller_is_admin || caller_user.is_none_or(|u| u == entry.username))
+            .map(|(&id, entry)| {
+                let info = entry.info.as_ref().map(|sql| {
+                    if full {
+                        sql.clone()
+                    } else {
+                        sql.chars().take(100).collect()
+                    }
+                });
+                ProcessInfo {
+                    id,
+                    user: entry.username.clone(),
+                    host: entry.host.clone(),
+                    db: entry.db.clone(),
+                    command: entry.command.clone(),
+                    time_sec: entry.state_since.elapsed().as_secs() as i64,
+                    state: entry.state.clone(),
+                    info,
+                }
+            })
+            .collect();
+        rows.sort_by_key(|r| r.id);
+        rows
     }
 
     /// Directly signals cancellation for `target_conn_id` without user authorization checks.

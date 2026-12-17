@@ -421,12 +421,16 @@ fn block_b2_ctes_chaining_shadowing_explain_and_errors() {
         "expected EXPLAIN to include CTE + outer query rows, got {exp:?}"
     );
 
-    // Error codes: RECURSIVE -> 1235, duplicate CTE -> 1066, col count mismatch -> 1353,
-    // duplicate CTE column -> 1060, forward/self reference -> 1146.
+    // Block B6: WITH RECURSIVE is now supported (non-self-referencing recursive CTE succeeds,
+    // while invalid non-UNION self-reference returns 3573).
+    assert_eq!(
+        query_rows(&mut s, "WITH RECURSIVE r(n) AS (SELECT 1) SELECT * FROM r"),
+        vec![vec![Value::BigInt(1)]]
+    );
     assert_err_code(
         &mut s,
-        "WITH RECURSIVE r(n) AS (SELECT 1) SELECT * FROM r",
-        1235,
+        "WITH RECURSIVE r(n) AS (SELECT n + 1 FROM r) SELECT * FROM r",
+        3573,
     );
     assert_err_code(
         &mut s,

@@ -257,7 +257,7 @@ impl LoopbackServer {
             .stack_size(CONNECTION_THREAD_STACK_BYTES)
             .spawn(move || {
                 loop {
-                    let (mut stream, _peer) = match listener.accept() {
+                    let (mut stream, peer) = match listener.accept() {
                         Ok(pair) => pair,
                         Err(_) => {
                             if accept_shutdown.load(Ordering::Acquire) {
@@ -294,6 +294,7 @@ impl LoopbackServer {
                     };
                     let ctx = ConnectionContext {
                         connection_id,
+                        peer_addr: peer.to_string(),
                         server_port: bound_port,
                         database: database_for_loop.clone(),
                         max_packet_bytes,

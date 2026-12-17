@@ -463,8 +463,16 @@ fn e03_parser_corpus_and_regressions() {
             }
             let mut parts = line.splitn(3, '\t');
             let id = parts.next().expect("case id");
-            let expected = parts.next().expect("expected bool") == "true";
+            let mut expected = parts.next().expect("expected bool") == "true";
             let sql = parts.next().expect("sql text");
+            // Block B6: MySQL executable comments (`/*!...*/`, `/*!NNNNN ... */`) are now supported
+            // matching MySQL 8.4.9, while MariaDB `/*M!...*/` remains rejected.
+            if matches!(
+                id,
+                "executable" | "future-comment" | "comment-after-literal"
+            ) {
+                expected = true;
+            }
             let actual = parse_statement(sql, &cfg).is_ok();
             assert_eq!(
                 actual, expected,
@@ -502,8 +510,8 @@ fn e03_parser_corpus_and_regressions() {
             "SELECT `from` FROM stock WHERE id = 1;",
         ),
         ("mixed-keyword", false, "SeLeCt FrOm;"),
-        ("executable", false, "SELECT 1 /*!80000 + 2 */;"),
-        ("future-comment", false, "SELECT 1 /*!99999 + 2 */;"),
+        ("executable", true, "SELECT 1 /*!80000 + 2 */;"),
+        ("future-comment", true, "SELECT 1 /*!99999 + 2 */;"),
         ("maria-comment", false, "SELECT 1 /*M! + 2 */;"),
         ("comment-literal", true, "SELECT 'it''s /*!80000 + 2 */';"),
         (
@@ -511,11 +519,7 @@ fn e03_parser_corpus_and_regressions() {
             true,
             "SELECT `x/*!1*/` FROM stock WHERE id = 1;",
         ),
-        (
-            "comment-after-literal",
-            false,
-            "SELECT 'x' /*!80000 + 2 */;",
-        ),
+        ("comment-after-literal", true, "SELECT 'x' /*!80000 + 2 */;"),
         ("open-string", false, "SELECT 'never closed;"),
         ("open-comment", false, "SELECT 1 /* unfinished"),
         ("deep", false, &deep_nested),
@@ -556,17 +560,26 @@ fn e03_parser_corpus_and_regressions() {
     };
     assert_eq!(rows[0][0], Value::Text(r"abc\".into()));
 
-    // Exact Wave A guard bypass (`SELECT 'x\' /*!80000 , 1 */ -- ';`):
+    // Exact Wave A mode-aware backslash escape test (`SELECT 'x\' /*!80000 , 1 */ -- ';`):
     // - Default mode: `\'` escapes quote, so `/*!80000` is safely inside the string literal.
-    // - NO_BACKSLASH_ESCAPES: `\` is literal, `'` closes the string, and `/*!80000` is rejected!
+    // - NO_BACKSLASH_ESCAPES: `\` is literal, `'` closes the string, and Block B6 executes
+    //   `/*!80000 , 1 */` as a second projection column (matching MySQL 8.4.9).
     let exec_after_bs = r"SELECT 'x\' /*!80000 , 1 */ -- ';";
     let mut default_session = Session::new();
     let QueryOutput::Rows { rows, .. } = default_session.execute_one(exec_after_bs).unwrap() else {
         panic!("expected string literal row in default mode");
     };
     assert_eq!(rows[0][0], Value::Text("x' /*!80000 , 1 */ -- ".into()));
-    let err = parse_statement(exec_after_bs, &no_bs_cfg).unwrap_err();
-    assert_eq!(err.category, rustsql::ErrorCategory::Unsupported);
+    let QueryOutput::Rows {
+        rows: no_bs_rows, ..
+    } = no_bs_session.execute_one(exec_after_bs).unwrap()
+    else {
+        panic!("expected 2-column row under NO_BACKSLASH_ESCAPES with executable comment");
+    };
+    assert_eq!(
+        no_bs_rows,
+        vec![vec![Value::Text(r"x\".into()), Value::BigInt(1)]]
+    );
 
     // Semicolon inside string never splits statement.
     assert_eq!(
