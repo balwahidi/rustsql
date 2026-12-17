@@ -1623,8 +1623,105 @@ fn wire_protocol_text_and_binary_prepared_json_blob_views() {
     let (_, t_eof) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
     assert_eq!(t_eof[0], 0xFE);
 
+    // 5. Finding #1 regression: raw NON-UTF-8 bytes (`[0xFF, 0xFE, 0x80, 0x00]`) bound via
+    //    MYSQL_TYPE_VAR_STRING succeed for VARBINARY and fail with 1366 for VARCHAR!
+    exec_ok(
+        &mut stream,
+        "CREATE TABLE wire_utf8 (id INT PRIMARY KEY, vb VARBINARY(16), vc VARCHAR(16));",
+    );
+    let ins_vb_sql = "INSERT INTO wire_utf8 (id, vb) VALUES (?, ?)";
+    let mut p_vb = Vec::with_capacity(1 + ins_vb_sql.len());
+    p_vb.push(COM_STMT_PREPARE);
+    p_vb.extend_from_slice(ins_vb_sql.as_bytes());
+    write_packet(&mut stream, 0, &p_vb).unwrap();
+    let (_, p_vb_ok) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(p_vb_ok[0], 0x00);
+    let vb_stmt_id = u32::from_le_bytes([p_vb_ok[1], p_vb_ok[2], p_vb_ok[3], p_vb_ok[4]]);
+    for _ in 0..2 {
+        let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    }
+    let bad_utf8: &[u8] = &[0xFF, 0xFE, 0x80, 0x00];
+    let mut ex_vb = Vec::new();
+    ex_vb.push(COM_STMT_EXECUTE);
+    ex_vb.extend_from_slice(&vb_stmt_id.to_le_bytes());
+    ex_vb.push(0);
+    ex_vb.extend_from_slice(&1u32.to_le_bytes());
+    ex_vb.push(0);
+    ex_vb.push(1);
+    ex_vb.extend_from_slice(&[MYSQL_TYPE_LONG, 0, MYSQL_TYPE_VAR_STRING, 0]);
+    ex_vb.extend_from_slice(&1i32.to_le_bytes());
+    write_lenenc_str(&mut ex_vb, bad_utf8);
+    write_packet(&mut stream, 0, &ex_vb).unwrap();
+    let (_, ex_vb_resp) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(
+        ex_vb_resp[0], 0x00,
+        "non-UTF-8 VAR_STRING into VARBINARY must succeed: {ex_vb_resp:?}"
+    );
+    // Valid UTF-8 VAR_STRING into VARBINARY also succeeds
+    let mut ex_vb2 = Vec::new();
+    ex_vb2.push(COM_STMT_EXECUTE);
+    ex_vb2.extend_from_slice(&vb_stmt_id.to_le_bytes());
+    ex_vb2.push(0);
+    ex_vb2.extend_from_slice(&1u32.to_le_bytes());
+    ex_vb2.push(0);
+    ex_vb2.push(1);
+    ex_vb2.extend_from_slice(&[MYSQL_TYPE_LONG, 0, MYSQL_TYPE_VAR_STRING, 0]);
+    ex_vb2.extend_from_slice(&2i32.to_le_bytes());
+    write_lenenc_str(&mut ex_vb2, b"hello");
+    write_packet(&mut stream, 0, &ex_vb2).unwrap();
+    let (_, ex_vb2_resp) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(ex_vb2_resp[0], 0x00);
+
+    // Non-UTF-8 VAR_STRING into VARCHAR must fail cleanly with errno 1366!
+    let ins_vc_sql = "INSERT INTO wire_utf8 (id, vc) VALUES (?, ?)";
+    let mut p_vc = Vec::with_capacity(1 + ins_vc_sql.len());
+    p_vc.push(COM_STMT_PREPARE);
+    p_vc.extend_from_slice(ins_vc_sql.as_bytes());
+    write_packet(&mut stream, 0, &p_vc).unwrap();
+    let (_, p_vc_ok) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(p_vc_ok[0], 0x00);
+    let vc_stmt_id = u32::from_le_bytes([p_vc_ok[1], p_vc_ok[2], p_vc_ok[3], p_vc_ok[4]]);
+    for _ in 0..2 {
+        let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    }
+    let mut ex_vc = Vec::new();
+    ex_vc.push(COM_STMT_EXECUTE);
+    ex_vc.extend_from_slice(&vc_stmt_id.to_le_bytes());
+    ex_vc.push(0);
+    ex_vc.extend_from_slice(&1u32.to_le_bytes());
+    ex_vc.push(0);
+    ex_vc.push(1);
+    ex_vc.extend_from_slice(&[MYSQL_TYPE_LONG, 0, MYSQL_TYPE_VAR_STRING, 0]);
+    ex_vc.extend_from_slice(&3i32.to_le_bytes());
+    write_lenenc_str(&mut ex_vc, bad_utf8);
+    write_packet(&mut stream, 0, &ex_vc).unwrap();
+    let (_, ex_vc_resp) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(
+        ex_vc_resp[0], 0xFF,
+        "expected ERR packet for non-UTF-8 VARCHAR"
+    );
+    let vc_errno = u16::from_le_bytes([ex_vc_resp[1], ex_vc_resp[2]]);
+    assert_eq!(vc_errno, 1366, "expected errno 1366 for non-UTF-8 VARCHAR");
+
+    // Verify stored raw bytes came back intact via text COM_QUERY
+    let sel_utf8 = "SELECT HEX(vb) FROM wire_utf8 ORDER BY id;";
+    let mut su = Vec::with_capacity(1 + sel_utf8.len());
+    su.push(COM_QUERY);
+    su.extend_from_slice(sel_utf8.as_bytes());
+    write_packet(&mut stream, 0, &su).unwrap();
+    let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap(); // col count
+    let _ = read_packet(&mut stream, MAX_PKT).unwrap().unwrap(); // col def
+    let (_, r1) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    let mut p1 = 0usize;
+    assert_eq!(read_bin_bytes(&r1, &mut p1), b"FFFE8000");
+    let (_, r2) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    let mut p2 = 0usize;
+    assert_eq!(read_bin_bytes(&r2, &mut p2), b"68656C6C6F");
+    let (_, su_eof) = read_packet(&mut stream, MAX_PKT).unwrap().unwrap();
+    assert_eq!(su_eof[0], 0xFE);
+
     // Close prepared statements & QUIT cleanly
-    for sid in [ins_stmt_id, sel_stmt_id] {
+    for sid in [ins_stmt_id, sel_stmt_id, vb_stmt_id, vc_stmt_id] {
         let mut cl = Vec::with_capacity(5);
         cl.push(COM_STMT_CLOSE);
         cl.extend_from_slice(&sid.to_le_bytes());
@@ -1635,4 +1732,412 @@ fn wire_protocol_text_and_binary_prepared_json_blob_views() {
     drop(stream);
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_regressions_rename_fks_modify_check_and_views_all_backends() {
+    run_on_all_backends("b5_review", |s, backend| {
+        // Finding #2 (SEC_0003): SQL-level repeated `**` JSONPath stays fast & bounded
+        let mut nested = String::from(r#"{"leaf": 99}"#);
+        for _ in 0..20 {
+            nested = format!(r#"{{"n": {nested}}}"#);
+        }
+        let path_sql = format!("${}.leaf", "**.n".repeat(15));
+        let jrows = select_rows(
+            s,
+            &format!("SELECT JSON_EXTRACT('{nested}', '{path_sql}');"),
+        );
+        assert_eq!(
+            jrows,
+            vec![vec![Value::Json("[99]".into())]],
+            "backend={backend}"
+        );
+
+        // Finding #3: Case-only rename when BOTH `Orders` and `orders` exist must fail 1050 (never overwrite!)
+        s.execute_one("CREATE TABLE Orders (id INT PRIMARY KEY, src VARCHAR(16));")
+            .unwrap();
+        s.execute_one("CREATE TABLE orders (id INT PRIMARY KEY, src VARCHAR(16));")
+            .unwrap();
+        s.execute_one("INSERT INTO Orders VALUES (1, 'UPPER');")
+            .unwrap();
+        s.execute_one("INSERT INTO orders VALUES (2, 'lower');")
+            .unwrap();
+        let err_r1 = s.execute_one("RENAME TABLE Orders TO orders;").unwrap_err();
+        assert_eq!(err_r1.errno, 1050, "backend={backend}");
+        let err_r2 = s
+            .execute_one("ALTER TABLE Orders RENAME TO orders;")
+            .unwrap_err();
+        assert_eq!(err_r2.errno, 1050, "backend={backend}");
+        assert_eq!(
+            select_rows(s, "SELECT id, src FROM Orders;"),
+            vec![vec![Value::Int(1), Value::Text("UPPER".into())]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, src FROM orders;"),
+            vec![vec![Value::Int(2), Value::Text("lower".into())]],
+            "backend={backend}"
+        );
+
+        // Finding #4: 3-level ON DELETE SET NULL -> grandchild ON UPDATE RESTRICT / CASCADE / SET NULL
+        s.execute_one("CREATE TABLE p3 (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE c3 (
+                id INT PRIMARY KEY,
+                pid INT UNIQUE,
+                FOREIGN KEY (pid) REFERENCES p3(id) ON DELETE SET NULL
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE g3_restrict (
+                id INT PRIMARY KEY,
+                cpid INT,
+                FOREIGN KEY (cpid) REFERENCES c3(pid) ON UPDATE RESTRICT
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE g3_cascade (
+                id INT PRIMARY KEY,
+                cpid INT,
+                INDEX idx_gc_cpid (cpid),
+                FOREIGN KEY (cpid) REFERENCES c3(pid) ON UPDATE CASCADE
+            );",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE g3_setnull (
+                id INT PRIMARY KEY,
+                cpid INT,
+                FOREIGN KEY (cpid) REFERENCES c3(pid) ON UPDATE SET NULL
+            );",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO p3 VALUES (1), (2);").unwrap();
+        s.execute_one("INSERT INTO c3 VALUES (10, 1), (20, 2);")
+            .unwrap();
+        s.execute_one("INSERT INTO g3_restrict VALUES (100, 1);")
+            .unwrap();
+        s.execute_one("INSERT INTO g3_cascade VALUES (200, 2);")
+            .unwrap();
+        s.execute_one("INSERT INTO g3_setnull VALUES (300, 2);")
+            .unwrap();
+
+        // DELETE p3(1) -> c3(10).pid SET NULL -> blocked by g3_restrict ON UPDATE RESTRICT (1451)!
+        let err_gc = s.execute_one("DELETE FROM p3 WHERE id = 1;").unwrap_err();
+        assert_eq!(err_gc.errno, 1451, "backend={backend}");
+        assert_eq!(
+            select_rows(s, "SELECT id, pid FROM c3 WHERE id = 10;"),
+            vec![vec![Value::Int(10), Value::Int(1)]],
+            "backend={backend}"
+        );
+
+        // DELETE p3(2) -> c3(20).pid SET NULL -> cascades NULL to g3_cascade & g3_setnull!
+        s.execute_one("DELETE FROM p3 WHERE id = 2;").unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, pid FROM c3 WHERE id = 20;"),
+            vec![vec![Value::Int(20), Value::Null]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, cpid FROM g3_cascade WHERE id = 200;"),
+            vec![vec![Value::Int(200), Value::Null]],
+            "backend={backend}"
+        );
+        assert_eq!(
+            select_rows(s, "SELECT id, cpid FROM g3_setnull WHERE id = 300;"),
+            vec![vec![Value::Int(300), Value::Null]],
+            "backend={backend}"
+        );
+
+        // Finding #5: Binary column width migration must never orphan incoming or outgoing FKs
+        s.execute_one("CREATE TABLE bp1 (k BINARY(2) PRIMARY KEY);")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE bc1 (id INT PRIMARY KEY, pk BINARY(2), FOREIGN KEY (pk) REFERENCES bp1(k));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO bp1 VALUES (X'4142');").unwrap();
+        s.execute_one("INSERT INTO bc1 VALUES (1, X'4142');")
+            .unwrap();
+        let err_b1 = s
+            .execute_one("ALTER TABLE bp1 MODIFY COLUMN k BINARY(4);")
+            .unwrap_err();
+        assert_eq!(err_b1.errno, 3780, "backend={backend}");
+
+        s.execute_one("CREATE TABLE bp2 (k BINARY(2) PRIMARY KEY);")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE bc2 (id INT PRIMARY KEY, pk VARBINARY(16), FOREIGN KEY (pk) REFERENCES bp2(k));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO bp2 VALUES (X'4142');").unwrap();
+        s.execute_one("INSERT INTO bc2 VALUES (1, X'4142');")
+            .unwrap();
+        let err_b2 = s
+            .execute_one("ALTER TABLE bp2 MODIFY COLUMN k BINARY(4);")
+            .unwrap_err();
+        assert_eq!(err_b2.errno, 1451, "backend={backend}");
+        assert_eq!(
+            select_rows(s, "SELECT HEX(k) FROM bp2;"),
+            vec![vec![Value::Text("4142".into())]],
+            "backend={backend}"
+        );
+
+        // Outgoing FK orphan on child BINARY(2) -> BINARY(4) against VARBINARY parent
+        s.execute_one("CREATE TABLE bp3 (k VARBINARY(16) PRIMARY KEY);")
+            .unwrap();
+        s.execute_one(
+            "CREATE TABLE bc3 (id INT PRIMARY KEY, pk BINARY(2), FOREIGN KEY (pk) REFERENCES bp3(k));",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO bp3 VALUES (X'4142');").unwrap();
+        s.execute_one("INSERT INTO bc3 VALUES (1, X'4142');")
+            .unwrap();
+        let err_b3 = s
+            .execute_one("ALTER TABLE bc3 MODIFY COLUMN pk BINARY(4);")
+            .unwrap_err();
+        assert_eq!(err_b3.errno, 1452, "backend={backend}");
+
+        // Finding #6: ALTER TABLE MODIFY/CHANGE with inline REFERENCES installs & validates FK
+        s.execute_one("CREATE TABLE m_parent (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("INSERT INTO m_parent VALUES (1), (2);")
+            .unwrap();
+        s.execute_one("CREATE TABLE m_child (id INT PRIMARY KEY, pid INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO m_child VALUES (10, 999);")
+            .unwrap();
+        // Existing orphan row rejected with 1452
+        let err_mfk = s
+            .execute_one("ALTER TABLE m_child MODIFY COLUMN pid INT REFERENCES m_parent(id);")
+            .unwrap_err();
+        assert_eq!(err_mfk.errno, 1452, "backend={backend}");
+        // Fix row, install inline FK with ON DELETE CASCADE via MODIFY
+        s.execute_one("UPDATE m_child SET pid = 1 WHERE id = 10;")
+            .unwrap();
+        s.execute_one(
+            "ALTER TABLE m_child MODIFY COLUMN pid INT REFERENCES m_parent(id) ON DELETE CASCADE;",
+        )
+        .unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO m_child VALUES (11, 999);")
+                .unwrap_err()
+                .errno,
+            1452,
+            "backend={backend}"
+        );
+        s.execute_one("DELETE FROM m_parent WHERE id = 1;").unwrap();
+        assert!(
+            select_rows(s, "SELECT id FROM m_child;").is_empty(),
+            "backend={backend}"
+        );
+        // Inline FK via CHANGE COLUMN
+        s.execute_one("CREATE TABLE m_child2 (id INT PRIMARY KEY, ref_col INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO m_child2 VALUES (1, 2);")
+            .unwrap();
+        s.execute_one(
+            "ALTER TABLE m_child2 CHANGE COLUMN ref_col parent_id INT REFERENCES m_parent(id) ON DELETE SET NULL;",
+        )
+        .unwrap();
+        s.execute_one("DELETE FROM m_parent WHERE id = 2;").unwrap();
+        assert_eq!(
+            select_rows(s, "SELECT id, parent_id FROM m_child2;"),
+            vec![vec![Value::Int(1), Value::Null]],
+            "backend={backend}"
+        );
+
+        // Finding #7: Renaming CHECK-constrained column to a SQL keyword (`order`, `select`)
+        s.execute_one("CREATE TABLE chk_kw (id INT PRIMARY KEY, x INT, CHECK (x > 0));")
+            .unwrap();
+        s.execute_one("ALTER TABLE chk_kw RENAME COLUMN x TO `order`;")
+            .unwrap();
+        s.execute_one("INSERT INTO chk_kw VALUES (1, 5);").unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO chk_kw VALUES (2, -1);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        s.execute_one("ALTER TABLE chk_kw CHANGE COLUMN `order` `select` INT;")
+            .unwrap();
+        s.execute_one("INSERT INTO chk_kw VALUES (3, 7);").unwrap();
+        assert_eq!(
+            s.execute_one("UPDATE chk_kw SET `select` = 0 WHERE id = 1;")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+
+        // Finding #8: Table rename rewrites qualified table.col CHECK predicates
+        s.execute_one("CREATE TABLE qchk1 (id INT PRIMARY KEY, val INT, CHECK (qchk1.val > 0));")
+            .unwrap();
+        s.execute_one("RENAME TABLE qchk1 TO qchk2;").unwrap();
+        s.execute_one("INSERT INTO qchk2 VALUES (1, 10);").unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO qchk2 VALUES (2, -3);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        s.execute_one("ALTER TABLE qchk2 RENAME TO `select_tbl`;")
+            .unwrap();
+        s.execute_one("INSERT INTO `select_tbl` VALUES (3, 20);")
+            .unwrap();
+        assert_eq!(
+            s.execute_one("INSERT INTO `select_tbl` VALUES (4, 0);")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+
+        // Finding #9: NO_BACKSLASH_ESCAPES mode changes must not alter stored CHECK predicates
+        s.execute_one("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES';")
+            .unwrap();
+        s.execute_one(r"CREATE TABLE chkm (id INT PRIMARY KEY, s VARCHAR(16), CHECK (s = 'a\b'));")
+            .unwrap();
+        s.execute_one("SET SESSION sql_mode = 'STRICT_ALL_TABLES';")
+            .unwrap();
+        // In default mode, 'a\\b' is the 3-char string a, \, b (matches!) while 'a\b' is a, b (fails 3819!)
+        s.execute_one(r"INSERT INTO chkm VALUES (1, 'a\\b');")
+            .unwrap();
+        assert_eq!(
+            s.execute_one(r"INSERT INTO chkm VALUES (2, 'a\b');")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        s.execute_one("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES';")
+            .unwrap();
+        s.execute_one(r"INSERT INTO chkm VALUES (3, 'a\b');")
+            .unwrap();
+        assert_eq!(
+            s.execute_one(r"INSERT INTO chkm VALUES (4, 'a\\b');")
+                .unwrap_err()
+                .errno,
+            3819,
+            "backend={backend}"
+        );
+        s.execute_one("SET SESSION sql_mode = 'STRICT_ALL_TABLES';")
+            .unwrap();
+
+        // Finding #11 (SEC_0002): Wildcard views freeze columns at CREATE VIEW time
+        s.execute_one("CREATE TABLE emp_sec (id INT PRIMARY KEY, name VARCHAR(32));")
+            .unwrap();
+        s.execute_one("INSERT INTO emp_sec VALUES (1, 'Alice');")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_emp_star AS SELECT * FROM emp_sec;")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_emp_qual AS SELECT e.* FROM emp_sec e;")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_emp_sub AS SELECT * FROM (SELECT * FROM emp_sec) sub;")
+            .unwrap();
+        s.execute_one(
+            "ALTER TABLE emp_sec ADD COLUMN secret VARCHAR(32) NOT NULL DEFAULT 'top_secret';",
+        )
+        .unwrap();
+        // None of the views expose the newly added `secret` column!
+        for vname in ["v_emp_star", "v_emp_qual", "v_emp_sub"] {
+            assert_eq!(
+                select_rows(s, &format!("SELECT * FROM {vname};")),
+                vec![vec![Value::Int(1), Value::Text("Alice".into())]],
+                "backend={backend} view={vname}"
+            );
+            assert_eq!(
+                s.execute_one(&format!("SELECT secret FROM {vname};"))
+                    .unwrap_err()
+                    .errno,
+                1054,
+                "backend={backend} view={vname}"
+            );
+        }
+    });
+
+    // Finding #10 (SEC_0001) + Finding #11 (SEC_0002): View privileges
+    let shared = SharedCatalog::new();
+    let accounts = AccountStore::new_in_memory("root", "rootpw").unwrap();
+    let mut root = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("root".to_owned()),
+            current_host: "localhost".to_owned(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(accounts.clone());
+    root.execute_one("CREATE TABLE sec_t (id INT PRIMARY KEY, pub_col VARCHAR(16));")
+        .unwrap();
+    root.execute_one("INSERT INTO sec_t VALUES (1, 'public');")
+        .unwrap();
+    root.execute_one("CREATE VIEW v_pub_star AS SELECT * FROM sec_t;")
+        .unwrap();
+    root.execute_one("ALTER TABLE sec_t ADD COLUMN private_col VARCHAR(16) DEFAULT 'secret';")
+        .unwrap();
+
+    // Creator user has CREATE + SELECT, but NO DROP!
+    root.execute_one("CREATE USER 'creator'@'%' IDENTIFIED BY 'cpw';")
+        .unwrap();
+    root.execute_one("GRANT CREATE, SELECT ON app.* TO 'creator'@'%';")
+        .unwrap();
+    let mut creator = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("creator".to_owned()),
+            current_host: "%".to_owned(),
+            ..SessionConfig::default()
+        },
+        shared.clone(),
+    )
+    .with_account_store(accounts.clone());
+    // Creating a new view succeeds with CREATE + SELECT
+    creator
+        .execute_one("CREATE VIEW v_new_c AS SELECT id FROM sec_t;")
+        .unwrap();
+    // Replacing an existing view WITHOUT DROP privilege MUST fail with 1142 (SEC_0001)!
+    let rep_denied = creator
+        .execute_one("CREATE OR REPLACE VIEW v_pub_star AS SELECT id, private_col FROM sec_t;")
+        .unwrap_err();
+    assert_eq!(rep_denied.errno, 1142);
+    // Granting DROP allows CREATE OR REPLACE VIEW
+    root.execute_one("GRANT DROP ON app.v_new_c TO 'creator'@'%';")
+        .unwrap();
+    creator
+        .execute_one("CREATE OR REPLACE VIEW v_new_c AS SELECT id, pub_col FROM sec_t;")
+        .unwrap();
+
+    // Restricted reader with SELECT only on v_pub_star cannot see private_col (SEC_0002)!
+    root.execute_one("CREATE USER 'lowpriv'@'%' IDENTIFIED BY 'lpw';")
+        .unwrap();
+    root.execute_one("GRANT SELECT ON app.v_pub_star TO 'lowpriv'@'%';")
+        .unwrap();
+    let mut reader = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("lowpriv".to_owned()),
+            current_host: "%".to_owned(),
+            ..SessionConfig::default()
+        },
+        shared,
+    )
+    .with_account_store(accounts);
+    assert_eq!(
+        select_rows(&mut reader, "SELECT * FROM v_pub_star;"),
+        vec![vec![Value::Int(1), Value::Text("public".into())]]
+    );
+    assert_eq!(
+        reader
+            .execute_one("SELECT private_col FROM v_pub_star;")
+            .unwrap_err()
+            .errno,
+        1054
+    );
 }

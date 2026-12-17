@@ -2,7 +2,7 @@
 //! total-order comparator, JSONPath engine, and JSON SQL function helpers.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::error::{ErrorCategory, Span, SqlError};
@@ -10,6 +10,9 @@ use crate::types::{DecimalVal, normalize_f64};
 
 /// Maximum nesting depth permitted for JSON documents (matching MySQL 8.4's limit of 100).
 pub const MAX_JSON_DEPTH: usize = 100;
+
+/// Maximum evaluation steps allowed across a single JSONPath evaluation call (`SEC_0003`).
+pub const MAX_PATH_EVAL_STEPS: usize = 65_536;
 
 /// MySQL 8.4 JSON object key ordered first by UTF-8 byte length, then lexicographically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -979,119 +982,162 @@ pub fn require_single_target_path(path: &JsonPath, span: Option<Span>) -> Result
 }
 
 /// Evaluates `path` against `doc`, pushing references to all matched nodes into `out`.
-pub fn eval_path<'a>(doc: &'a JsonValue, path: &JsonPath, out: &mut Vec<&'a JsonValue>) {
-    eval_path_legs(doc, &path.legs, out);
+///
+/// Uses an explicit heap work stack (zero call-stack recursion), per-path `(node_ptr, leg_idx)`
+/// memoization, and a strict `MAX_PATH_EVAL_STEPS` work budget so recursive-descent paths (`**`)
+/// cannot trigger exponential backtracking or stack overflow (`SEC_0003`).
+pub fn eval_path<'a>(
+    doc: &'a JsonValue,
+    path: &JsonPath,
+    out: &mut Vec<&'a JsonValue>,
+    span: Option<Span>,
+) -> Result<(), SqlError> {
+    let mut steps = 0usize;
+    let mut visited: HashSet<(usize, usize)> = HashSet::new();
+    eval_path_legs(doc, &path.legs, out, &mut visited, &mut steps, span)
 }
 
-fn eval_path_legs<'a>(val: &'a JsonValue, legs: &[PathLeg], out: &mut Vec<&'a JsonValue>) {
-    let Some((first, rest)) = legs.split_first() else {
-        out.push(val);
-        return;
-    };
-    match first {
-        PathLeg::Member(name) => {
-            if let JsonValue::Object(map) = val
-                && let Some(child) = map.get(&JsonKey(name.clone()))
-            {
-                eval_path_legs(child, rest, out);
-            }
+fn eval_path_legs<'a>(
+    root: &'a JsonValue,
+    legs: &[PathLeg],
+    out: &mut Vec<&'a JsonValue>,
+    visited: &mut HashSet<(usize, usize)>,
+    steps: &mut usize,
+    span: Option<Span>,
+) -> Result<(), SqlError> {
+    let mut stack: Vec<(&'a JsonValue, usize)> = vec![(root, 0)];
+    while let Some((val, leg_idx)) = stack.pop() {
+        if !visited.insert((std::ptr::from_ref(val) as usize, leg_idx)) {
+            continue;
         }
-        PathLeg::MemberWildcard => {
-            if let JsonValue::Object(map) = val {
-                for child in map.values() {
-                    eval_path_legs(child, rest, out);
-                }
-            }
+        *steps = steps.saturating_add(1);
+        if *steps > MAX_PATH_EVAL_STEPS {
+            return Err(SqlError::limit_exceeded(
+                format!(
+                    "JSON path evaluation exceeded maximum step budget of {MAX_PATH_EVAL_STEPS}"
+                ),
+                span,
+            ));
         }
-        PathLeg::ArrayIndex(idx) => match val {
-            JsonValue::Array(items) => {
-                if let Some(pos) = idx.resolve_in_bounds(items.len()) {
-                    eval_path_legs(&items[pos], rest, out);
-                }
-            }
-            // MySQL 8.4 auto-wraps a non-array scalar/object as a 1-element array for `[0]`/`[last]`.
-            other => {
-                if idx.resolve_in_bounds(1) == Some(0) {
-                    eval_path_legs(other, rest, out);
-                }
-            }
-        },
-        PathLeg::ArrayRange(start_idx, end_idx) => match val {
-            JsonValue::Array(items) => {
-                if items.is_empty() {
-                    return;
-                }
-                let Some(s) = start_idx.resolve(items.len()) else {
-                    return;
-                };
-                let Some(e) = end_idx.resolve(items.len()) else {
-                    return;
-                };
-                if s <= e && s < items.len() {
-                    let hi = e.min(items.len() - 1);
-                    for item in &items[s..=hi] {
-                        eval_path_legs(item, rest, out);
-                    }
-                }
-            }
-            other => {
-                let s = start_idx.resolve(1);
-                let e = end_idx.resolve(1);
-                if let (Some(sv), Some(ev)) = (s, e)
-                    && sv == 0
-                    && sv <= ev
+        let Some(first) = legs.get(leg_idx) else {
+            out.push(val);
+            continue;
+        };
+        let next_idx = leg_idx + 1;
+        match first {
+            PathLeg::Member(name) => {
+                if let JsonValue::Object(map) = val
+                    && let Some(child) = map.get(&JsonKey(name.clone()))
                 {
-                    eval_path_legs(other, rest, out);
+                    stack.push((child, next_idx));
                 }
             }
-        },
-        PathLeg::ArrayWildcard => {
-            if let JsonValue::Array(items) = val {
-                for item in items {
-                    eval_path_legs(item, rest, out);
+            PathLeg::MemberWildcard => {
+                if let JsonValue::Object(map) = val {
+                    for child in map.values().rev() {
+                        stack.push((child, next_idx));
+                    }
                 }
             }
-        }
-        PathLeg::DoubleAsterisk => {
-            // Match at current node first, then recursively descend into array/object children.
-            eval_path_legs(val, rest, out);
-            match val {
+            PathLeg::ArrayIndex(idx) => match val {
                 JsonValue::Array(items) => {
-                    for item in items {
-                        eval_path_legs(item, legs, out);
+                    if let Some(pos) = idx.resolve_in_bounds(items.len()) {
+                        stack.push((&items[pos], next_idx));
                     }
                 }
-                JsonValue::Object(map) => {
-                    for child in map.values() {
-                        eval_path_legs(child, legs, out);
+                // MySQL 8.4 auto-wraps a non-array scalar/object as a 1-element array for `[0]`/`[last]`.
+                other => {
+                    if idx.resolve_in_bounds(1) == Some(0) {
+                        stack.push((other, next_idx));
                     }
                 }
-                _ => {}
+            },
+            PathLeg::ArrayRange(start_idx, end_idx) => match val {
+                JsonValue::Array(items) => {
+                    if !items.is_empty()
+                        && let (Some(s), Some(e)) =
+                            (start_idx.resolve(items.len()), end_idx.resolve(items.len()))
+                        && s <= e
+                        && s < items.len()
+                    {
+                        let hi = e.min(items.len() - 1);
+                        for item in items[s..=hi].iter().rev() {
+                            stack.push((item, next_idx));
+                        }
+                    }
+                }
+                other => {
+                    if let (Some(sv), Some(ev)) = (start_idx.resolve(1), end_idx.resolve(1))
+                        && sv == 0
+                        && sv <= ev
+                    {
+                        stack.push((other, next_idx));
+                    }
+                }
+            },
+            PathLeg::ArrayWildcard => {
+                if let JsonValue::Array(items) = val {
+                    for item in items.iter().rev() {
+                        stack.push((item, next_idx));
+                    }
+                }
+            }
+            PathLeg::DoubleAsterisk => {
+                // Push children in reverse first, then `(val, next_idx)` last so pre-order visits
+                // the current node first and children left-to-right (matching MySQL 8.4).
+                match val {
+                    JsonValue::Array(items) => {
+                        for item in items.iter().rev() {
+                            stack.push((item, leg_idx));
+                        }
+                    }
+                    JsonValue::Object(map) => {
+                        for child in map.values().rev() {
+                            stack.push((child, leg_idx));
+                        }
+                    }
+                    _ => {}
+                }
+                stack.push((val, next_idx));
             }
         }
     }
+    Ok(())
 }
 
 /// Evaluates `JSON_EXTRACT(doc, paths...)`.
-pub fn json_extract(doc: &JsonValue, paths: &[JsonPath]) -> Option<JsonValue> {
+pub fn json_extract(
+    doc: &JsonValue,
+    paths: &[JsonPath],
+    span: Option<Span>,
+) -> Result<Option<JsonValue>, SqlError> {
     let wrap_array = paths.len() > 1 || paths.iter().any(|p| p.has_wildcard_or_range);
     let mut matches: Vec<&JsonValue> = Vec::new();
+    let mut steps = 0usize;
     for path in paths {
-        eval_path(doc, path, &mut matches);
+        let mut visited: HashSet<(usize, usize)> = HashSet::new();
+        eval_path_legs(
+            doc,
+            &path.legs,
+            &mut matches,
+            &mut visited,
+            &mut steps,
+            span,
+        )?;
     }
     if matches.is_empty() {
-        return None;
+        return Ok(None);
     }
     if wrap_array {
-        Some(JsonValue::Array(
+        Ok(Some(JsonValue::Array(
             matches.into_iter().cloned().collect::<Vec<_>>(),
-        ))
+        )))
     } else if matches.len() == 1 {
-        Some(matches[0].clone())
+        Ok(Some(matches[0].clone()))
     } else {
-        Some(JsonValue::Array(
+        Ok(Some(JsonValue::Array(
             matches.into_iter().cloned().collect::<Vec<_>>(),
-        ))
+        )))
     }
 }
 
@@ -1356,16 +1402,22 @@ mod tests {
 
         let p_name = parse_json_path("$.user.name", None).unwrap();
         assert_eq!(
-            json_extract(&doc, &[p_name]).unwrap(),
+            json_extract(&doc, &[p_name], None).unwrap().unwrap(),
             JsonValue::String("Alice".to_owned())
         );
 
         let p_last = parse_json_path("$.user.scores[last]", None).unwrap();
-        assert_eq!(json_extract(&doc, &[p_last]).unwrap(), JsonValue::Int(30));
+        assert_eq!(
+            json_extract(&doc, &[p_last], None).unwrap().unwrap(),
+            JsonValue::Int(30)
+        );
 
         let p_wild = parse_json_path("$.user.*", None).unwrap();
         assert_eq!(
-            json_extract(&doc, &[p_wild]).unwrap().to_canonical_string(),
+            json_extract(&doc, &[p_wild], None)
+                .unwrap()
+                .unwrap()
+                .to_canonical_string(),
             r#"["Alice", [10, 20, 30]]"#
         );
 
@@ -1385,7 +1437,9 @@ mod tests {
             JsonModifyMode::Insert,
         );
         assert_eq!(
-            json_extract(&doc, std::slice::from_ref(&p_role)).unwrap(),
+            json_extract(&doc, std::slice::from_ref(&p_role), None)
+                .unwrap()
+                .unwrap(),
             JsonValue::String("admin".to_owned())
         );
         json_modify(
@@ -1395,17 +1449,61 @@ mod tests {
             JsonModifyMode::Replace,
         );
         assert_eq!(
-            json_extract(&doc, std::slice::from_ref(&p_role)).unwrap(),
+            json_extract(&doc, std::slice::from_ref(&p_role), None)
+                .unwrap()
+                .unwrap(),
             JsonValue::String("owner".to_owned())
         );
         json_remove(&mut doc, &p_role, None).unwrap();
-        assert!(json_extract(&doc, &[p_role]).is_none());
+        assert!(json_extract(&doc, &[p_role], None).unwrap().is_none());
 
         // JSON_CONTAINS
         let cand = parse_json(r#"{"user": {"scores": [30]}}"#, None).unwrap();
         assert!(json_contains(&doc, &cand));
         let bad_cand = parse_json(r#"{"user": {"scores": [99]}}"#, None).unwrap();
         assert!(!json_contains(&doc, &bad_cand));
+    }
+
+    #[test]
+    fn json_path_repeated_recursive_descent_is_bounded() {
+        // Build a 30-level nested object; without (node, leg_idx) memoization,
+        // repeated `**` legs would revisit nodes exponentially (~2^30 steps).
+        let mut chain = String::from(r#"{"target": 42}"#);
+        for i in 0..30 {
+            chain = format!(r#"{{"n": {chain}, "k": {i}}}"#);
+        }
+        let doc = parse_json(&chain, None).unwrap();
+        // 40 repeated recursive-descent legs: `$**.n**.n...**.target`
+        let mut path_str = String::from("$");
+        for _ in 0..20 {
+            path_str.push_str("**.n");
+        }
+        path_str.push_str("**.target");
+        let path = parse_json_path(&path_str, None).unwrap();
+        let res = json_extract(&doc, &[path], None).unwrap().unwrap();
+        assert_eq!(res.to_canonical_string(), "[42]");
+
+        // Also test consecutive `**` (`$********************.target`)
+        let consec = format!("${}.target", "**".repeat(30));
+        let consec_path = parse_json_path(&consec, None).unwrap();
+        let res2 = json_extract(&doc, &[consec_path], None).unwrap().unwrap();
+        assert_eq!(res2.to_canonical_string(), "[42]");
+
+        // Verify MAX_PATH_EVAL_STEPS hard budget triggers LimitExceeded on massive state space
+        // (150 objects x 600 legs > 65_536 distinct (node, leg_idx) states).
+        let mut arr = String::from("[");
+        for i in 0..150 {
+            if i > 0 {
+                arr.push(',');
+            }
+            arr.push_str(r#"{"x": 1}"#);
+        }
+        arr.push(']');
+        let big_doc = parse_json(&arr, None).unwrap();
+        let huge_path_str = format!("${}.x", "**".repeat(600));
+        let huge_path = parse_json_path(&huge_path_str, None).unwrap();
+        let err = json_extract(&big_doc, &[huge_path], None).unwrap_err();
+        assert_eq!(err.category, ErrorCategory::LimitExceeded);
     }
 
     #[test]

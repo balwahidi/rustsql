@@ -526,9 +526,10 @@ fn decode_binary_param(
         | MYSQL_TYPE_SET => {
             let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
             let raw = take_bytes(pos, len)?;
-            let s = std::str::from_utf8(raw)
-                .map_err(|_| SqlError::invalid_stmt_args("Invalid UTF-8 in string parameter"))?;
-            Ok(Value::Text(s.to_owned()))
+            match std::str::from_utf8(raw) {
+                Ok(s) => Ok(Value::Text(s.to_owned())),
+                Err(_) => Ok(Value::Bytes(raw.to_vec().into_boxed_slice())),
+            }
         }
         other => Err(SqlError::unsupported(
             format!("Unsupported binary parameter field type 0x{other:02X}"),

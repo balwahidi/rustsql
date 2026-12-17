@@ -2703,6 +2703,10 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{old_name}'"),
             })?;
         entry.schema.name = new_name.to_owned();
+        for chk in &mut entry.schema.check_constraints {
+            chk.expr_sql =
+                crate::exec::rewrite_check_constraint_table(&chk.expr_sql, old_name, new_name);
+        }
         entries_mut.insert(new_name.to_owned(), entry);
         for e in entries_mut.values_mut() {
             for fk in &mut e.schema.foreign_keys {
@@ -2967,6 +2971,13 @@ impl PersistentStore {
         for (old_name, new_name) in renames {
             if let Some(mut entry) = entries_mut.remove(old_name) {
                 entry.schema.name = new_name.clone();
+                for chk in &mut entry.schema.check_constraints {
+                    chk.expr_sql = crate::exec::rewrite_check_constraint_table(
+                        &chk.expr_sql,
+                        old_name,
+                        new_name,
+                    );
+                }
                 entries_mut.insert(new_name.clone(), entry);
                 for e in entries_mut.values_mut() {
                     for fk in &mut e.schema.foreign_keys {

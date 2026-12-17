@@ -8506,7 +8506,7 @@ fn eval_scalar_func<'a>(
                 let parsed = parse_json_path(&pstr, Some(path_expr.span))?;
                 paths.push(parsed);
             }
-            match json_extract(&doc, &paths) {
+            match json_extract(&doc, &paths, Some(args[0].span))? {
                 Some(jval) => Ok(EvalValue::Json(Cow::Owned(jval.to_canonical_string()))),
                 None => Ok(EvalValue::Null),
             }
@@ -8564,7 +8564,7 @@ fn eval_scalar_func<'a>(
                 let pstr = eval_value_to_string(&pv);
                 let path = parse_json_path(&pstr, Some(path_expr.span))?;
                 require_single_target_path(&path, Some(path_expr.span))?;
-                match json_extract(&doc, &[path]) {
+                match json_extract(&doc, &[path], Some(path_expr.span))? {
                     Some(node) => Ok(EvalValue::Int(json_node_length(&node) as i128)),
                     None => Ok(EvalValue::Null),
                 }
@@ -8598,7 +8598,7 @@ fn eval_scalar_func<'a>(
                 let pstr = eval_value_to_string(&pv);
                 let path = parse_json_path(&pstr, Some(path_expr.span))?;
                 require_single_target_path(&path, Some(path_expr.span))?;
-                match json_extract(&doc, &[path]) {
+                match json_extract(&doc, &[path], Some(path_expr.span))? {
                     Some(node) => node,
                     None => return Ok(EvalValue::Null),
                 }
@@ -8805,7 +8805,7 @@ fn eval_scalar_func<'a>(
                 let pstr = eval_value_to_string(pv);
                 let path = parse_json_path(&pstr, Some(args[2].span))?;
                 require_single_target_path(&path, Some(args[2].span))?;
-                match json_extract(&target_doc, &[path]) {
+                match json_extract(&target_doc, &[path], Some(args[2].span))? {
                     Some(n) => n,
                     None => return Ok(EvalValue::Null),
                 }
@@ -8874,7 +8874,7 @@ fn eval_scalar_func<'a>(
                 }
                 let pstr = eval_value_to_string(&pv);
                 let path = parse_json_path(&pstr, Some(path_expr.span))?;
-                let matched = json_extract(&doc, &[path]).is_some();
+                let matched = json_extract(&doc, &[path], Some(path_expr.span))?.is_some();
                 if matched {
                     any_match = true;
                 } else {
@@ -19767,21 +19767,654 @@ fn check_expr_disallowed_constructs(
 /// Validates a `CHECK (expr)` definition against `schema` (rejecting disallowed non-deterministic
 /// functions, subqueries, aggregates, placeholders, unknown columns, and cross-column refs in
 /// column-level constraints).
+fn quote_sql_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn format_canonical_sql_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\0' => out.push_str("\\0"),
+            '\x08' => out.push_str("\\b"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x1a' => out.push_str("\\Z"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Canonicalizes string literals in a `CHECK` constraint expression from the creator's
+/// `no_backslash_escapes` SQL mode into standard backslash-escaping mode (`no_backslash_escapes = false`)
+/// so stored `CHECK` predicates are immune to subsequent session `sql_mode` changes (`Finding #9`).
+pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: bool) -> String {
+    let Ok(tokens) = Lexer::new(expr_sql, no_backslash_escapes).tokenize() else {
+        return expr_sql.to_owned();
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for tok in &tokens {
+        if let TokenKind::StrLit(decoded) = &tok.kind {
+            replacements.push((
+                tok.span.start,
+                tok.span.end,
+                format_canonical_sql_string(decoded.as_ref()),
+            ));
+        }
+    }
+    if replacements.is_empty() {
+        return expr_sql.to_owned();
+    }
+    let mut out = String::with_capacity(expr_sql.len() + 16);
+    let mut cursor = 0usize;
+    for (start, end, rep) in replacements {
+        out.push_str(&expr_sql[cursor..start]);
+        out.push_str(&rep);
+        cursor = end;
+    }
+    out.push_str(&expr_sql[cursor..]);
+    out
+}
+
+/// Freezes all `SELECT *` and `table.*` wildcards inside a view definition SQL string into
+/// explicit backtick-quoted column projections at `CREATE [OR REPLACE] VIEW` time (`SEC_0002`),
+/// matching SQL standard and MySQL 8.4 so later `ALTER TABLE ADD COLUMN` cannot expose new columns.
+pub fn freeze_view_definition_wildcards(
+    store: &QueryStore<'_>,
+    definition_sql: &str,
+    ctx: EvalCtx<'_>,
+) -> Result<String, SqlError> {
+    let body = parse_query_body_standalone(definition_sql, ctx.config)?;
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    collect_query_body_wildcard_rewrites(store, &body, ctx, None, 0, &mut replacements)?;
+    if replacements.is_empty() {
+        return Ok(definition_sql.to_owned());
+    }
+    replacements.sort_by_key(|(start, _, _)| *start);
+    let mut out = String::with_capacity(definition_sql.len() + 64);
+    let mut cursor = 0usize;
+    for (start, end, rep) in replacements {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&definition_sql[cursor..start]);
+        out.push_str(&rep);
+        cursor = end;
+    }
+    out.push_str(&definition_sql[cursor..]);
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_query_body_wildcard_rewrites(
+    store: &QueryStore<'_>,
+    body: &QueryBody<'_>,
+    ctx: EvalCtx<'_>,
+    outer_ctes: Option<&CteScope>,
+    depth: usize,
+    replacements: &mut Vec<(usize, usize, String)>,
+) -> Result<(), SqlError> {
+    if depth > ctx.config.max_nesting {
+        return Ok(());
+    }
+    match body {
+        QueryBody::Select(sel) => {
+            collect_select_wildcard_rewrites(store, sel, ctx, outer_ctes, depth, replacements)
+        }
+        QueryBody::Union(u) => {
+            let owned_ctes = if u.ctes.is_empty() {
+                None
+            } else {
+                collect_cte_wildcard_rewrites(
+                    store,
+                    &u.ctes,
+                    ctx,
+                    outer_ctes,
+                    depth,
+                    replacements,
+                )?;
+                Some(materialize_ctes_validate(
+                    store,
+                    &u.ctes,
+                    ctx,
+                    &[],
+                    None,
+                    outer_ctes,
+                    depth,
+                )?)
+            };
+            let active_ctes = owned_ctes.as_ref().or(outer_ctes);
+            collect_select_wildcard_rewrites(
+                store,
+                &u.first,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            for branch in &u.branches {
+                collect_select_wildcard_rewrites(
+                    store,
+                    &branch.select,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn collect_cte_wildcard_rewrites(
+    store: &QueryStore<'_>,
+    ctes: &[CteDef<'_>],
+    ctx: EvalCtx<'_>,
+    outer_ctes: Option<&CteScope>,
+    depth: usize,
+    replacements: &mut Vec<(usize, usize, String)>,
+) -> Result<(), SqlError> {
+    let mut progressive = outer_ctes.cloned().unwrap_or_default();
+    for cte in ctes {
+        collect_query_body_wildcard_rewrites(
+            store,
+            &cte.query,
+            ctx,
+            Some(&progressive),
+            depth + 1,
+            replacements,
+        )?;
+        let single_scope = materialize_ctes_validate(
+            store,
+            std::slice::from_ref(cte),
+            ctx,
+            &[],
+            None,
+            Some(&progressive),
+            depth,
+        )?;
+        progressive = single_scope;
+    }
+    Ok(())
+}
+
+fn collect_expr_subquery_wildcard_rewrites(
+    store: &QueryStore<'_>,
+    expr: &Expr<'_>,
+    ctx: EvalCtx<'_>,
+    active_ctes: Option<&CteScope>,
+    depth: usize,
+    replacements: &mut Vec<(usize, usize, String)>,
+) -> Result<(), SqlError> {
+    match &expr.kind {
+        ExprKind::ScalarSubquery(q) => collect_query_body_wildcard_rewrites(
+            store,
+            q,
+            ctx,
+            active_ctes,
+            depth + 1,
+            replacements,
+        ),
+        ExprKind::InSubquery { expr, query, .. } => {
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                expr,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            collect_query_body_wildcard_rewrites(
+                store,
+                query,
+                ctx,
+                active_ctes,
+                depth + 1,
+                replacements,
+            )
+        }
+        // `EXISTS (SELECT * FROM ...)` never projects columns; leave untouched per MySQL 8.4.
+        ExprKind::Exists { .. } => Ok(()),
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. } => {
+            collect_expr_subquery_wildcard_rewrites(store, e, ctx, active_ctes, depth, replacements)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                left,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                right,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                base,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                amount,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                expr,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                low,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                high,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )
+        }
+        ExprKind::InList { expr, list, .. } => {
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                expr,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            for it in list {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    it,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                expr,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                pattern,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+            if let Some(esc) = escape {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    esc,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    op,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            for (c, r) in when_clauses {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    c,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    r,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            if let Some(el) = else_expr {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    el,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::FuncCall { args, .. } => {
+            for a in args {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    a,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    a,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Window { args, over, .. } => {
+            for a in args {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    a,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            for p in &over.partition_by {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    p,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            for ob in &over.order_by {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    &ob.expr,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::GroupConcat {
+            exprs, order_by, ..
+        } => {
+            for e in exprs {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    e,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            for ob in order_by {
+                collect_expr_subquery_wildcard_rewrites(
+                    store,
+                    &ob.expr,
+                    ctx,
+                    active_ctes,
+                    depth,
+                    replacements,
+                )?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_select_wildcard_rewrites(
+    store: &QueryStore<'_>,
+    sel: &SelectStmt<'_>,
+    ctx: EvalCtx<'_>,
+    outer_ctes: Option<&CteScope>,
+    depth: usize,
+    replacements: &mut Vec<(usize, usize, String)>,
+) -> Result<(), SqlError> {
+    let owned_ctes = if sel.ctes.is_empty() {
+        None
+    } else {
+        collect_cte_wildcard_rewrites(store, &sel.ctes, ctx, outer_ctes, depth, replacements)?;
+        Some(materialize_ctes_validate(
+            store,
+            &sel.ctes,
+            ctx,
+            &[],
+            None,
+            outer_ctes,
+            depth,
+        )?)
+    };
+    let active_ctes = owned_ctes.as_ref().or(outer_ctes);
+
+    if let Some(ref from_ref) = sel.from
+        && let TableSource::Derived(sub) = &from_ref.source
+    {
+        collect_query_body_wildcard_rewrites(
+            store,
+            sub,
+            ctx,
+            active_ctes,
+            depth + 1,
+            replacements,
+        )?;
+    }
+    for j in &sel.joins {
+        if let TableSource::Derived(sub) = &j.table.source {
+            collect_query_body_wildcard_rewrites(
+                store,
+                sub,
+                ctx,
+                active_ctes,
+                depth + 1,
+                replacements,
+            )?;
+        }
+        if let Some(ref on_expr) = j.on {
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                on_expr,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+        }
+    }
+
+    let has_wildcard = sel
+        .projection
+        .iter()
+        .any(|p| matches!(p, SelectProjectionItem::Wildcard { .. }));
+    if has_wildcard {
+        let scope = build_query_scope_readonly(store, active_ctes, sel, ctx, &[], depth)?;
+        for item in &sel.projection {
+            if let SelectProjectionItem::Wildcard { table, span } = item {
+                let mut cols_sql = Vec::new();
+                match table {
+                    None => {
+                        for bt in &scope.tables {
+                            let qtbl = quote_sql_ident(&bt.alias);
+                            for col in &bt.schema.columns {
+                                cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
+                            }
+                        }
+                    }
+                    Some(t_ident) => {
+                        let tname = t_ident.name.as_ref();
+                        if let Some(bt) = scope
+                            .tables
+                            .iter()
+                            .find(|bt| bt.alias.eq_ignore_ascii_case(tname))
+                        {
+                            let qtbl = quote_sql_ident(&bt.alias);
+                            for col in &bt.schema.columns {
+                                cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
+                            }
+                        }
+                    }
+                }
+                if !cols_sql.is_empty() {
+                    replacements.push((span.start, span.end, cols_sql.join(", ")));
+                }
+            }
+        }
+    }
+
+    for item in &sel.projection {
+        if let SelectProjectionItem::Expr { expr, .. } = item {
+            collect_expr_subquery_wildcard_rewrites(
+                store,
+                expr,
+                ctx,
+                active_ctes,
+                depth,
+                replacements,
+            )?;
+        }
+    }
+    if let Some(ref w) = sel.where_clause {
+        collect_expr_subquery_wildcard_rewrites(store, w, ctx, active_ctes, depth, replacements)?;
+    }
+    if let Some(ref h) = sel.having {
+        collect_expr_subquery_wildcard_rewrites(store, h, ctx, active_ctes, depth, replacements)?;
+    }
+    for ob in &sel.order_by {
+        collect_expr_subquery_wildcard_rewrites(
+            store,
+            &ob.expr,
+            ctx,
+            active_ctes,
+            depth,
+            replacements,
+        )?;
+    }
+    Ok(())
+}
+
+/// Validates a `CHECK` constraint expression against `schema` under the creator's SQL mode,
+/// returning the canonicalized (`no_backslash_escapes = false`) SQL string for storage.
 pub fn validate_check_constraint_expr(
     constraint_name: &str,
     expr_sql: &str,
     schema: &TableSchema,
     ctx: EvalCtx<'_>,
     single_col_only: Option<&str>,
-) -> Result<(), SqlError> {
+) -> Result<String, SqlError> {
     let expr = parse_expr_standalone(expr_sql, ctx.config)?;
     check_expr_disallowed_constructs(&expr, constraint_name, single_col_only, &schema.name)?;
     validate_single_table_expr(&expr, Some(schema), ctx, &[], "check constraint")?;
+    Ok(canonicalize_check_constraint_sql(
+        expr_sql,
+        ctx.config.no_backslash_escapes,
+    ))
+}
+
+/// Re-validates an already-stored (canonical `no_backslash_escapes = false`) `CHECK` constraint
+/// expression against `schema` (independent of the caller's live `NO_BACKSLASH_ESCAPES` setting).
+pub fn validate_stored_check_constraint_expr(
+    constraint_name: &str,
+    expr_sql: &str,
+    schema: &TableSchema,
+    ctx: EvalCtx<'_>,
+) -> Result<(), SqlError> {
+    let canonical_cfg = SessionConfig {
+        no_backslash_escapes: false,
+        ..ctx.config.clone()
+    };
+    let canonical_ctx = EvalCtx {
+        config: &canonical_cfg,
+        ..ctx
+    };
+    let expr = parse_expr_standalone(expr_sql, &canonical_cfg)?;
+    check_expr_disallowed_constructs(&expr, constraint_name, None, &schema.name)?;
+    validate_single_table_expr(&expr, Some(schema), canonical_ctx, &[], "check constraint")?;
     Ok(())
 }
 
 /// Evaluates all `CHECK` constraints defined on `schema` against `row`.
 /// Per SQL standard / MySQL 8.4: `TRUE` and `UNKNOWN` (`NULL`) pass; only `FALSE` fails with 3819.
+/// Stored `CHECK` SQL is always parsed under canonical `no_backslash_escapes = false` mode so
+/// changing a writer's session `NO_BACKSLASH_ESCAPES` cannot alter stored predicates.
 pub fn eval_check_constraints(
     schema: &TableSchema,
     row: &[Value],
@@ -19791,15 +20424,23 @@ pub fn eval_check_constraints(
     if schema.check_constraints.is_empty() {
         return Ok(());
     }
+    let canonical_cfg = SessionConfig {
+        no_backslash_escapes: false,
+        ..ctx.config.clone()
+    };
+    let canonical_ctx = EvalCtx {
+        config: &canonical_cfg,
+        ..ctx
+    };
     let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
     for chk in &schema.check_constraints {
-        let expr = parse_expr_standalone(&chk.expr_sql, ctx.config)?;
+        let expr = parse_expr_standalone(&chk.expr_sql, &canonical_cfg)?;
         let res = eval_bool_inner(
             &expr,
             Some(&scope),
             EvalSource::Row(row),
             None,
-            ctx,
+            canonical_ctx,
             &[],
             "check constraint",
         )?;
@@ -19945,18 +20586,52 @@ pub fn rewrite_check_constraint_column(
                 continue;
             }
         }
-        let raw_slice = &expr_sql[tok.span.start..tok.span.end];
-        let replacement = if raw_slice.starts_with('`') {
-            format!("`{}`", new_col.replace('`', "``"))
-        } else {
-            new_col.to_owned()
-        };
+        let replacement = quote_sql_ident(new_col);
         replacements.push((tok.span.start, tok.span.end, replacement));
     }
     if replacements.is_empty() {
         return expr_sql.to_owned();
     }
     let mut out = String::with_capacity(expr_sql.len());
+    let mut cursor = 0usize;
+    for (start, end, rep) in replacements {
+        out.push_str(&expr_sql[cursor..start]);
+        out.push_str(&rep);
+        cursor = end;
+    }
+    out.push_str(&expr_sql[cursor..]);
+    out
+}
+
+/// Token-accurately rewrites table qualifiers (`old_table.col` -> `` `new_table`.col ``) in a
+/// stored canonical `CHECK` expression SQL string on `RENAME TABLE` / `ALTER TABLE ... RENAME TO`.
+pub fn rewrite_check_constraint_table(expr_sql: &str, old_table: &str, new_table: &str) -> String {
+    let Ok(tokens) = Lexer::new(expr_sql, false).tokenize() else {
+        return expr_sql.to_owned();
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        let ident_name: &str = match &tok.kind {
+            TokenKind::Word(s) => s,
+            TokenKind::QuotedIdent(s) => s.as_ref(),
+            _ => continue,
+        };
+        if !ident_name.eq_ignore_ascii_case(old_table) {
+            continue;
+        }
+        // Only rewrite table qualifiers immediately followed by `.` (and not preceded by `.`).
+        if !matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Dot)) {
+            continue;
+        }
+        if i >= 1 && matches!(tokens[i - 1].kind, TokenKind::Dot) {
+            continue;
+        }
+        replacements.push((tok.span.start, tok.span.end, quote_sql_ident(new_table)));
+    }
+    if replacements.is_empty() {
+        return expr_sql.to_owned();
+    }
+    let mut out = String::with_capacity(expr_sql.len() + 16);
     let mut cursor = 0usize;
     for (start, end, rep) in replacements {
         out.push_str(&expr_sql[cursor..start]);
