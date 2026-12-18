@@ -1987,13 +1987,37 @@ impl<'a> EvalSource<'a> {
 /// Optional map from `SELECT` output aliases to their expressions (used in `HAVING` and `ORDER BY`).
 struct AliasMap<'a> {
     items: &'a [ExpandedSelectItem<'a>],
+    projected: Option<&'a [Value]>,
 }
 
 impl<'a> AliasMap<'a> {
+    fn new(items: &'a [ExpandedSelectItem<'a>]) -> Self {
+        Self {
+            items,
+            projected: None,
+        }
+    }
+
+    fn with_projected<'b>(&'b self, projected: &'b [Value]) -> AliasMap<'b>
+    where
+        'a: 'b,
+    {
+        AliasMap {
+            items: self.items,
+            projected: Some(projected),
+        }
+    }
+
     fn find(&self, name: &str) -> Option<&'a ExpandedSelectItem<'a>> {
         self.items
             .iter()
             .find(|it| it.alias_name.eq_ignore_ascii_case(name))
+    }
+
+    fn find_index(&self, name: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .position(|it| it.alias_name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -3846,7 +3870,7 @@ pub fn sort_keyed_join_rows_for_select(
         params,
         0,
     )?;
-    let aliases = AliasMap { items: &expanded };
+    let aliases = AliasMap::new(&expanded);
     let mut uncorrelated = HashSet::new();
     for item in &expanded {
         if let ExpandedSelectKind::Expr(e) = item.kind
@@ -3887,6 +3911,7 @@ pub fn sort_keyed_join_rows_for_select(
             scope,
             EvalSource::Row(&jr.row),
             &aliases,
+            None,
             ctx,
             params,
             Some(&mut sq),
@@ -3936,7 +3961,7 @@ pub fn execute_select_from_locked_rows(
         0,
     )?;
     let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
-    let aliases = AliasMap { items: &expanded };
+    let aliases = AliasMap::new(&expanded);
 
     let has_agg_in_select = expanded.iter().any(|it| match it.kind {
         ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
@@ -4121,7 +4146,16 @@ pub fn execute_select_from_locked_rows(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                eval_order_keys(stmt, scope, src, &aliases, ctx, params, Some(&mut sq))?
+                eval_order_keys(
+                    stmt,
+                    scope,
+                    src,
+                    &aliases,
+                    Some(&proj),
+                    ctx,
+                    params,
+                    Some(&mut sq),
+                )?
             } else {
                 Vec::new()
             };
@@ -4224,7 +4258,16 @@ pub fn execute_select_from_locked_rows(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                eval_order_keys(stmt, scope, src, &aliases, ctx, params, Some(&mut sq))?
+                eval_order_keys(
+                    stmt,
+                    scope,
+                    src,
+                    &aliases,
+                    Some(&proj),
+                    ctx,
+                    params,
+                    Some(&mut sq),
+                )?
             } else {
                 Vec::new()
             };
@@ -11247,9 +11290,12 @@ fn eval_expr_with_upsert<'a>(
             if schema.is_none()
                 && table.is_none()
                 && let Some(am) = aliases
-                && let Some(item) = am.find(column.name.as_ref())
+                && let Some(idx) = am.find_index(column.name.as_ref())
             {
-                return match item.kind {
+                if let Some(val) = am.projected.and_then(|p| p.get(idx)) {
+                    return Ok(value_to_eval(val));
+                }
+                return match am.items[idx].kind {
                     ExpandedSelectKind::ColumnGlobal(g_idx) => match src.base() {
                         BaseEvalSource::Row(r) => Ok(value_to_eval(&r[g_idx])),
                         BaseEvalSource::Group(rows) => match rows.first() {
@@ -12307,9 +12353,12 @@ fn eval_projected_with_subq<'a>(
         if schema.is_none()
             && table.is_none()
             && let Some(am) = aliases
-            && let Some(item) = am.find(column.name.as_ref())
+            && let Some(idx) = am.find_index(column.name.as_ref())
         {
-            return match item.kind {
+            if let Some(val) = am.projected.and_then(|p| p.get(idx)) {
+                return Ok(val.clone());
+            }
+            return match am.items[idx].kind {
                 ExpandedSelectKind::ColumnGlobal(g_idx) => match src.base() {
                     BaseEvalSource::Row(r) => Ok(r[g_idx].clone()),
                     BaseEvalSource::Group(rows) => {
@@ -16617,7 +16666,7 @@ fn collect_all_needed_cols(
     expanded: &[ExpandedSelectItem<'_>],
     scope: &QueryScope,
 ) -> Vec<HashSet<usize>> {
-    let aliases = AliasMap { items: expanded };
+    let aliases = AliasMap::new(expanded);
     let mut needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
 
     for item in expanded {
@@ -16669,7 +16718,7 @@ fn build_plan<'a>(
     params: &[Value],
     depth: usize,
 ) -> Result<QueryPlan<'a>, SqlError> {
-    let aliases = AliasMap { items: expanded };
+    let aliases = AliasMap::new(expanded);
 
     // Validate all clauses upfront before executing any I/O.
     // SQL comma-join precedence: `,` binds looser than explicit `JOIN`, so an `ON` clause only
@@ -17365,7 +17414,7 @@ fn validate_select_inner(
             params,
             depth,
         )?;
-        let aliases = AliasMap { items: &expanded };
+        let aliases = AliasMap::new(&expanded);
         if let Some(ref w) = stmt.where_clause {
             validate_expr_full(
                 w,
@@ -17453,7 +17502,7 @@ fn validate_select_inner(
         params,
         depth,
     )?;
-    let aliases = AliasMap { items: &expanded };
+    let aliases = AliasMap::new(&expanded);
     let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
@@ -17906,7 +17955,7 @@ pub fn try_execute_select_wire_text(
         _ => return Ok(None),
     };
 
-    let aliases = AliasMap { items: &expanded };
+    let aliases = AliasMap::new(&expanded);
     let (order_specs, prefix_group_limit): (Vec<(usize, SortDirection)>, bool) = if range_plan
         .is_unique_const
     {
@@ -18635,7 +18684,7 @@ fn execute_select_inner(
             params,
             depth,
         )?;
-        let aliases = AliasMap { items: &expanded };
+        let aliases = AliasMap::new(&expanded);
         if let Some(ref w) = stmt.where_clause {
             validate_expr_full(
                 w,
@@ -18948,7 +18997,7 @@ fn execute_select_inner(
     )?;
     let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
     let untyped_nulls: Vec<bool> = expanded.iter().map(|it| it.is_untyped_null).collect();
-    let aliases = AliasMap { items: &expanded };
+    let aliases = AliasMap::new(&expanded);
 
     if exists_early_stop && stmt.limit.is_some_and(|l| l.count == 0) {
         return Ok(QueryRows {
@@ -19164,11 +19213,11 @@ fn execute_select_inner(
             .iter()
             .any(|ob| expr_has_user_var_assign(&ob.expr));
 
-    // Check if a 1-to-0/1 PK-ordered join can early-stop once LIMIT rows are produced!
-    let join_early_limit: Option<usize> = if stmt.joins.len() == 1
+    // Check if a 1-to-0/1 PK-ordered join already emits rows in `ORDER BY` order, and whether
+    // it can also early-stop once LIMIT rows are produced (early-stop disabled on @var assignments).
+    let join_preserves_order = stmt.joins.len() == 1
         && outer_ctx.is_none()
         && !single_join_has_subq
-        && !query_has_user_var_assign
         && base_bt.is_user_table()
         && plan.scope.tables[1].is_user_table()
         && post_join_terms.is_empty()
@@ -19184,7 +19233,8 @@ fn execute_select_inner(
             &plan.scope,
             &aliases,
             true,
-        ) {
+        );
+    let join_early_limit: Option<usize> = if join_preserves_order && !query_has_user_var_assign {
         stmt.limit.map(|l| l.offset.saturating_add(l.count))
     } else {
         None
@@ -20390,7 +20440,7 @@ fn execute_select_inner(
     let already_ordered = (base_order_mode == BaseScanOrderMode::ExactOrder
         && !plan.has_group_or_agg
         && !plan.has_window)
-        || join_early_limit.is_some()
+        || join_preserves_order
         || streaming_join_ordered;
 
     // Fast zero-clone move projection when no grouping, no HAVING, no WINDOW, already ordered
@@ -20517,7 +20567,7 @@ fn execute_select_inner(
                         cache: &mut subq_cache,
                         uncorrelated: &uncorrelated,
                     };
-                    let _ = eval_expanded_row(
+                    let proj = eval_expanded_row(
                         &expanded,
                         &plan.scope,
                         EvalSource::Row(row.as_slice()),
@@ -20530,6 +20580,7 @@ fn execute_select_inner(
                         &plan.scope,
                         EvalSource::Row(row.as_slice()),
                         &aliases,
+                        Some(&proj),
                         ctx,
                         params,
                         Some(&mut sq),
@@ -20586,6 +20637,7 @@ fn execute_select_inner(
                         &plan.scope,
                         EvalSource::Row(row.as_slice()),
                         &aliases,
+                        Some(&proj),
                         ctx,
                         params,
                         Some(&mut sq),
@@ -21115,7 +21167,16 @@ fn execute_select_inner(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                eval_order_keys(stmt, &plan.scope, src, &aliases, ctx, params, Some(&mut sq))?
+                eval_order_keys(
+                    stmt,
+                    &plan.scope,
+                    src,
+                    &aliases,
+                    Some(&proj),
+                    ctx,
+                    params,
+                    Some(&mut sq),
+                )?
             };
             rows_with_keys.push((proj, sort_keys));
         }
@@ -21286,7 +21347,16 @@ fn execute_select_inner(
                     cache: &mut subq_cache,
                     uncorrelated: &uncorrelated,
                 };
-                eval_order_keys(stmt, &plan.scope, src, &aliases, ctx, params, Some(&mut sq))?
+                eval_order_keys(
+                    stmt,
+                    &plan.scope,
+                    src,
+                    &aliases,
+                    Some(&proj),
+                    ctx,
+                    params,
+                    Some(&mut sq),
+                )?
             } else {
                 Vec::new()
             };
@@ -22586,11 +22656,13 @@ fn eval_expanded_row(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_order_keys(
     stmt: &SelectStmt<'_>,
     scope: &QueryScope,
     src: EvalSource<'_>,
     aliases: &AliasMap<'_>,
+    projected: Option<&[Value]>,
     ctx: EvalCtx<'_>,
     params: &[Value],
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
@@ -22598,13 +22670,15 @@ fn eval_order_keys(
     if stmt.order_by.is_empty() {
         return Ok(Vec::new());
     }
+    let projected_aliases = projected.map(|proj| aliases.with_projected(proj));
+    let effective_aliases = projected_aliases.as_ref().unwrap_or(aliases);
     let mut keys = Vec::with_capacity(stmt.order_by.len());
     for ob in &stmt.order_by {
         keys.push(eval_projected_with_subq(
             &ob.expr,
             Some(scope),
             src,
-            Some(aliases),
+            Some(effective_aliases),
             ctx,
             params,
             "order clause",
@@ -23527,7 +23601,7 @@ fn collect_table_needed_without_where_filter(
     post_join_terms: &[&Expr<'_>],
     target_table_idx: usize,
 ) -> HashSet<usize> {
-    let aliases = AliasMap { items: expanded };
+    let aliases = AliasMap::new(expanded);
     let mut all_needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
     for item in expanded {
         match item.kind {
@@ -23576,7 +23650,7 @@ fn collect_inner_needed_without_this_on(
     skip_join_idx: usize,
     target_table_idx: usize,
 ) -> HashSet<usize> {
-    let aliases = AliasMap { items: expanded };
+    let aliases = AliasMap::new(expanded);
     let mut all_needed: Vec<HashSet<usize>> = vec![HashSet::new(); scope.tables.len()];
     for item in expanded {
         match item.kind {
@@ -27410,7 +27484,7 @@ fn build_select_plan_tree(
             params,
             depth,
         )?;
-        let aliases = AliasMap { items: &expanded };
+        let aliases = AliasMap::new(&expanded);
         if let Some(ref w) = stmt.where_clause {
             validate_expr_full(
                 w,
@@ -27562,7 +27636,7 @@ fn build_select_plan_tree(
         params,
         depth,
     )?;
-    let aliases = AliasMap { items: &expanded };
+    let aliases = AliasMap::new(&expanded);
 
     let base_bt = &plan.scope.tables[0];
     let base_alias = &base_bt.alias;

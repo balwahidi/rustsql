@@ -2486,7 +2486,7 @@ fn block_p_pr11_devin_review_three_regressions() {
         );
 
         // 2. Indexed join + LIMIT must NOT stop early and skip WHERE user-var assignments.
-        let sql_idx_lim_var = "SELECT a.id, b.id FROM dv_a a JOIN dv_b b ON a.id + 10 = b.id \
+        let sql_idx_lim_var = "SELECT a.id, b.id FROM dv_a a JOIN dv_b b ON a.id * 11 = b.id \
                                WHERE (@lim_cnt := @lim_cnt + 1) > 0 ORDER BY a.id LIMIT 1";
         s.config_mut().force_full_scan = false;
         exec_ok(s, "SET @lim_cnt = 0");
@@ -2499,8 +2499,18 @@ fn block_p_pr11_devin_review_three_regressions() {
         s.config_mut().force_full_scan = false;
         assert_eq!(opt_r3_2, scan_r3_2, "BUG_0003 rows parity on {backend}");
         assert_eq!(
+            opt_r3_2,
+            vec![vec![Value::Int(1), Value::Int(11)]],
+            "BUG_0003 LIMIT 1 row on {backend}"
+        );
+        assert_eq!(
             opt_lim_cnt, scan_lim_cnt,
             "BUG_0003 @lim_cnt parity on {backend}"
+        );
+        assert_eq!(
+            opt_lim_cnt.as_i64(),
+            Some(3),
+            "BUG_0003 @lim_cnt must visit all 3 joined rows despite LIMIT 1 on {backend}"
         );
 
         // 3. Keyed comma join with |left| < |right| and stateful WHERE assignment must still
@@ -2534,5 +2544,105 @@ fn block_p_pr11_devin_review_three_regressions() {
         s.config_mut().force_full_scan = false;
         assert_eq!(opt_r3_3, scan_r3_3, "BUG_0004 rows parity on {backend}");
         assert_eq!(opt_ord, scan_ord, "BUG_0004 @ord parity on {backend}");
+
+        // Round-4 Devin Review regression: ORDER BY outer PK + assignment alias (and ORDER BY
+        // assignment alias alone or inside an expression) must NEVER double-evaluate the SELECT
+        // alias expression!
+        let sql_pk_alias_rn = "SELECT a.id, (@rn := @rn + 1) AS rn FROM dv_a a \
+                               JOIN dv_b b ON a.id * 11 = b.id ORDER BY a.id, rn LIMIT 2";
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @rn = 0");
+        let opt_rn = query_rows(s, sql_pk_alias_rn);
+        let opt_rn_end = query_scalar(s, "SELECT @rn");
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @rn = 0");
+        let scan_rn = query_rows(s, sql_pk_alias_rn);
+        let scan_rn_end = query_scalar(s, "SELECT @rn");
+        s.config_mut().force_full_scan = false;
+        assert_eq!(opt_rn, scan_rn, "PK + alias rn parity on {backend}");
+        assert_eq!(
+            opt_rn_end, scan_rn_end,
+            "PK + alias @rn final parity on {backend}"
+        );
+        assert_eq!(
+            opt_rn,
+            vec![
+                vec![Value::Int(1), Value::BigInt(1)],
+                vec![Value::Int(2), Value::BigInt(2)],
+            ],
+            "PK + alias rn must be 1, 2 (never 1, 3) on {backend}"
+        );
+        assert_eq!(
+            opt_rn_end.as_i64(),
+            Some(3),
+            "PK + alias @rn final value must be 3 (never 6) on {backend}"
+        );
+
+        let sql_alias_desc_rn = "SELECT a.id, (@rn := @rn + 1) AS rn FROM dv_a a \
+                                 JOIN dv_b b ON a.k = b.k ORDER BY rn DESC LIMIT 2";
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @rn = 0");
+        let opt_rn_desc = query_rows(s, sql_alias_desc_rn);
+        let opt_rn_desc_end = query_scalar(s, "SELECT @rn");
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @rn = 0");
+        let scan_rn_desc = query_rows(s, sql_alias_desc_rn);
+        let scan_rn_desc_end = query_scalar(s, "SELECT @rn");
+        s.config_mut().force_full_scan = false;
+        assert_eq!(
+            opt_rn_desc, scan_rn_desc,
+            "alias DESC rn parity on {backend}"
+        );
+        assert_eq!(
+            opt_rn_desc_end, scan_rn_desc_end,
+            "alias DESC @rn final parity on {backend}"
+        );
+        assert_eq!(
+            opt_rn_desc,
+            vec![
+                vec![Value::Int(3), Value::BigInt(3)],
+                vec![Value::Int(2), Value::BigInt(2)],
+            ],
+            "alias DESC rn must be 3, 2 (never 5, 3) on {backend}"
+        );
+        assert_eq!(
+            opt_rn_desc_end.as_i64(),
+            Some(3),
+            "alias DESC @rn final value must be 3 on {backend}"
+        );
+
+        // Expression wrapping a SELECT alias in ORDER BY must also reuse the projected value.
+        let sql_alias_expr_rn = "SELECT a.id, (@rn := @rn + 1) AS rn FROM dv_a a \
+                                 JOIN dv_b b ON a.id * 11 = b.id ORDER BY -rn LIMIT 2";
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @rn = 0");
+        let opt_rn_expr = query_rows(s, sql_alias_expr_rn);
+        let opt_rn_expr_end = query_scalar(s, "SELECT @rn");
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @rn = 0");
+        let scan_rn_expr = query_rows(s, sql_alias_expr_rn);
+        let scan_rn_expr_end = query_scalar(s, "SELECT @rn");
+        s.config_mut().force_full_scan = false;
+        assert_eq!(
+            opt_rn_expr, scan_rn_expr,
+            "ORDER BY -rn parity on {backend}"
+        );
+        assert_eq!(
+            opt_rn_expr_end, scan_rn_expr_end,
+            "ORDER BY -rn @rn final parity on {backend}"
+        );
+        assert_eq!(
+            opt_rn_expr,
+            vec![
+                vec![Value::Int(3), Value::BigInt(3)],
+                vec![Value::Int(2), Value::BigInt(2)],
+            ],
+            "ORDER BY -rn must be 3, 2 (never 5, 3) on {backend}"
+        );
+        assert_eq!(
+            opt_rn_expr_end.as_i64(),
+            Some(3),
+            "ORDER BY -rn @rn final value must be 3 on {backend}"
+        );
     });
 }
