@@ -29,7 +29,7 @@ During initial development, **PR #13 (Block O — Observability)** ran in parall
   - Timeline-bound `24`-byte payload (`encode_checkpoint_with_timeline_frame`): `8`-byte `checkpoint_lsn` followed by the `16`-byte database `timeline_id`.
 - Header & trailer unchanged (`32 B` header + payload + `4 B` generation-salted IEEE CRC32).
 - `Superblock::timeline_id: [u8; 16]` on Page 0 stores the database's CSPRNG 128-bit timeline ID (`[0u8; 16]` for legacy unbound databases).
-- `wal::recover(...)`, `wal::recover_to_target(...)`, and `PitrReplayer` accept both legacy and timeline-bound frames while failing closed on mixed or mismatched timelines and unknown frame kinds (`CorruptWal`).
+- `wal::recover(...)`, `wal::recover_with_expected_timeline(...)`, `wal::recover_to_target(...)`, and `PitrReplayer` accept both legacy and timeline-bound frames while failing closed on mixed or mismatched timelines and unknown frame kinds (`CorruptWal`). On archive-bound databases with torn Page 0 superblocks, `recover_with_expected_timeline` heals Page 0 when the synced WAL holds a matching-timeline Page 0 FPI and rejects timeline-mismatching WAL before mutating disk.
 
 ### 2.2 WAL Archive Directory Layout & Live Tail Snapshots
 Each archived WAL generation `G` is stored as two atomically published files inside `<archive_dir>` (created durably via `create_dir_all_durable`):
@@ -56,8 +56,8 @@ Each archived WAL generation `G` is stored as two atomically published files ins
 
 **Persisted Archive Enforcement (`rustsql.archive.json`) & `archive-disable`:**
 - Opening a persistent database with `wal_archive_dir` writes `rustsql.archive.json` (`WAL_ARCHIVE_CONFIG_FILE`, `PersistedWalArchiveConfig`) atomically inside `data_dir` (never copied into backups).
-- Every subsequent writable opener (`Catalog::open`, `Catalog::open_with_config`, `serve`, `backup`, `import`, writable CLI scripts) loads `rustsql.archive.json` and enforces that exact archive destination (failing closed on destination conflict).
-- Pure read-only standalone CLI scripts (`SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `USE`) against an existing `--data-dir` route through `open_readonly_catalog` without acquiring `rustsql.lock`, modifying files, or recycling WAL.
+- Every subsequent writable opener (`Catalog::open`, `Catalog::open_with_config`, `Catalog::open_with_config_checked`, `serve`, `backup`, `import`, writable CLI scripts) loads `rustsql.archive.json` and enforces that exact archive destination (failing closed on destination conflict). `backup` validates output overlap against the effective archive binding (explicit or persisted) under the exclusive source database lock before WAL recovery/checkpoint or creating output files.
+- Pure read-only standalone CLI scripts (`SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `USE`) against an existing `--data-dir` route through `open_locked_readonly_catalog` — a shared-locked, bounded disk-backed snapshot (`ReadOnlyFileOverlayPageStore` + `ReadOnlyFileWalStore`) with an in-memory overlay solely for WAL-replayed pages (zero full-DB RAM load, refuses concurrent writer locks to eliminate checkpoint torn-snapshot races, never modifies or recycles source files).
 - `rustsql archive-disable --data-dir <DIR> [--force]` (`disable_wal_archiving`) explicitly disables archiving under the exclusive directory lock: cleanly checkpoints and archives pending WAL before removing `rustsql.archive.json` by default, or removes it without checkpointing under `--force` for break-glass recovery.
 
 **Atomic Publish Protocol & Auto-Checkpoint Failure Semantics:**
@@ -95,9 +95,10 @@ Older v1/v2/v3 manifests lacking these optional fields continue parsing and rest
 2. **Cryptographic 128-Bit Timeline Verification & Forking:**
    - `restore_backup_pitr` reads Page 0 `Superblock::timeline_id`, cross-checks `backup-manifest.json`'s `timeline_id` against Page 0, and verifies every archived segment and optional `--live-wal` tail against that timeline ID before touching `target_dir`.
    - Legacy unbound backups (`timeline_id == [0u8; 16]`) fail closed if paired with any timeline-bound archive or live WAL.
-   - `PitrReplayer::finish` stamps a fresh CSPRNG `new_timeline_id` (distinct from the source timeline) onto restored Page 0 (`PitrRestoreReport::new_timeline_id`), isolating the recovered fork from the source archive.
-3. **Bounded-Memory Streaming Replay (`PitrReplayer`):**
-   - `restore_backup_pitr` selects lightweight `&ArchivedSegmentMeta` references up front without buffering archive bytes in RAM, streams one segment file at a time into `PitrReplayer::apply_segment` (re-verifying SHA-256 on load), drops each segment buffer immediately, and calls `PitrReplayer::record_skipped_verified_segment` without reading disk once `PitrReplayer::can_skip_remaining_segments()` is true.
+   - `PitrReplayer::finish` stamps a fresh CSPRNG `new_timeline_id` (distinct from the source timeline) onto restored Page 0 (`PitrRestoreReport::new_timeline_id`), isolating the recovered fork from the source archive. Plain writable `restore_backup` likewise checkpoints recovered pages, forks Page 0 onto a fresh distinct 128-bit timeline ID, and atomically resets `rustsql.wal` cleanly.
+3. **Bounded-Memory Streaming Replay (`PitrReplayer`) & Atomic Preflight (`recover_to_target`):**
+   - `recover_to_target` preflights all segment envelopes and target ordering via `PitrReplayer::preflight_segment` before mutating `PageStore`.
+   - `restore_backup_pitr` selects lightweight `&ArchivedSegmentMeta` references up front without buffering archive bytes in RAM, streams one segment file at a time into `PitrReplayer::apply_segment` directly onto staged/disposable `target_dir` output (re-verifying SHA-256 on load, rolled back cleanly on error), drops each segment buffer immediately, and calls `PitrReplayer::record_skipped_verified_segment` without reading disk once `PitrReplayer::can_skip_remaining_segments()` is true.
    - Optional `--live-wal` tails are metadata/timeline/SHA-256 verified up front (including deduplication against already-archived generations and strict generation ordering) and re-verified on load when streamed at the end.
 4. **Strict Generation & LSN Continuity:**
    - Segments are ordered by `wal_generation` and validated for zero duplicates and zero missing generations (`next.wal_generation == prev.wal_generation + 1`).
@@ -128,6 +129,6 @@ Phase 2 live integration and hardening are complete across the crate:
    - `rustsql archive-verify --wal-archive <A>`
    - `rustsql archive-prune --wal-archive <A> --retain-from-lsn <N>`
    - `rustsql archive-disable --data-dir <D> [--force]`
-   - Standalone CLI script runner (`rustsql --data-dir <D> < script.sql`) routes strictly read-only scripts through `open_readonly_catalog` without locking or recycling WAL, and flushes writable sessions only when write statements execute.
+   - Standalone CLI script runner (`rustsql --data-dir <D> < script.sql`) routes strictly read-only scripts through `open_locked_readonly_catalog` (shared-locked, bounded disk-backed snapshot with an in-memory WAL overlay; refuses concurrent writer locks and never modifies or recycles source WAL), and flushes writable sessions only when write statements execute.
 6. **`src/lib.rs` & `COMPATIBILITY.md`**: Re-export high-level PITR APIs at crate root and document Block R1 in `COMPATIBILITY.md`.
 7. **`tests/stage4_transactions_wal.rs` & `tests/block_r1_pitr.rs`**: Accept `WalFrameKind::Commit | WalFrameKind::CommitTimed` and verify end-to-end PITR & CLI invariants.

@@ -8,12 +8,12 @@ use std::process::ExitCode;
 use std::thread;
 
 use rustsql::ast::Statement;
-use rustsql::storage::pager::DB_FILE_NAME;
+use rustsql::storage::pager::{DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES};
 use rustsql::{
     AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, PitrRestoreOptions, PitrTarget,
     QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir_with_wal_archive,
     check_import_sql, disable_wal_archiving, doctor_report_with_backup,
-    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_readonly_catalog,
+    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_locked_readonly_catalog,
     parse_pitr_timestamp_utc, parse_statement, preview_alter_data_dir, prune_wal_archive_dir,
     restore_backup, restore_backup_pitr, split_statements, status_report, verify_backup,
     verify_wal_archive_dir,
@@ -1260,13 +1260,15 @@ fn main() -> ExitCode {
                 .is_some_and(|dir| dir.join(DB_FILE_NAME).exists())
                 && script_is_strictly_readonly(&statements, &config);
             let mut session = match data_dir {
-                Some(dir) if readonly_dir => match open_readonly_catalog(&dir) {
-                    Ok((catalog, _)) => Session::with_owned_catalog(config, catalog),
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return ExitCode::from(2);
+                Some(dir) if readonly_dir => {
+                    match open_locked_readonly_catalog(&dir, DEFAULT_MAX_CACHED_PAGES) {
+                        Ok((catalog, _)) => Session::with_owned_catalog(config, catalog),
+                        Err(err) => {
+                            eprintln!("{err}");
+                            return ExitCode::from(2);
+                        }
                     }
-                },
+                }
                 Some(dir) => match Session::open_with_config(config, dir) {
                     Ok(s) => s,
                     Err(err) => {

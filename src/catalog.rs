@@ -1531,6 +1531,22 @@ impl Catalog {
         ))
     }
 
+    /// Opens or initializes a persistent catalog with explicit storage configuration, validating
+    /// the resolved effective WAL archive directory while holding `rustsql.lock` and before
+    /// opening the WAL, running recovery/checkpoints, or creating any archive directory.
+    pub(crate) fn open_with_config_checked<F>(
+        data_dir: impl AsRef<Path>,
+        config: PersistentStoreConfig,
+        validate_archive: F,
+    ) -> Result<Self, SqlError>
+    where
+        F: FnOnce(Option<&Path>) -> Result<(), StorageError>,
+    {
+        Ok(Self::from_persistent_store(
+            PersistentStore::open_with_config_checked(data_dir, config, validate_archive)?,
+        ))
+    }
+
     /// Opens or initializes a persistent catalog, preserving structured `StorageError` details.
     pub fn open_storage(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let store = PersistentStore::open(data_dir)?;
@@ -1546,6 +1562,12 @@ impl Catalog {
 
     pub fn is_persistent(&self) -> bool {
         matches!(self.inner, CatalogInner::Persistent(_))
+    }
+
+    /// Returns the effective WAL archive directory bound to this catalog's persistent store, if any.
+    pub fn effective_wal_archive_dir(&self) -> Option<&Path> {
+        self.persistent_store()
+            .and_then(PersistentStore::effective_wal_archive_dir)
     }
 
     pub fn persistent_store(&self) -> Option<&PersistentStore> {

@@ -1073,6 +1073,33 @@ fn existing_page_is_up_to_date(
     }
 }
 
+fn check_recovery_wal_timeline(
+    effective_expected_tid: Option<[u8; 16]>,
+    wal_seen_timeline: &mut Option<[u8; 16]>,
+    wal_tid: [u8; 16],
+    offset: usize,
+    context: &str,
+) -> Result<(), StorageError> {
+    if let Some(exp_tid) = effective_expected_tid
+        && exp_tid != wal_tid
+    {
+        return Err(StorageError::CorruptWal(format!(
+            "WAL timeline mismatch {context} during recovery at offset {offset}: expected '{}', got '{}'",
+            format_timeline_id_hex(exp_tid).unwrap_or_default(),
+            format_timeline_id_hex(wal_tid).unwrap_or_default(),
+        )));
+    }
+    if let Some(seen_tid) = *wal_seen_timeline
+        && seen_tid != wal_tid
+    {
+        return Err(StorageError::CorruptWal(format!(
+            "WAL timeline mismatch {context} during recovery at offset {offset}: conflicting timeline_id values in WAL"
+        )));
+    }
+    *wal_seen_timeline = Some(wal_tid);
+    Ok(())
+}
+
 /// Executes double-crash-safe Redo WAL recovery directly on raw `PageStore` + `WalStore`
 /// BEFORE `Pager::open()` validates Page 0.
 ///
@@ -1086,6 +1113,28 @@ pub fn recover(
     page_store: &mut dyn PageStore,
     wal_store: &mut dyn WalStore,
 ) -> Result<RecoveryReport, StorageError> {
+    recover_with_expected_timeline(page_store, wal_store, None)
+}
+
+/// Executes double-crash-safe Redo WAL recovery directly on raw `PageStore` + `WalStore`
+/// BEFORE `Pager::open()` validates Page 0, optionally enforcing an `expected_timeline_id`
+/// (such as from a persisted `rustsql.archive.json` binding) before mutating `page_store` or
+/// `wal_store`.
+///
+/// If Page 0 is torn or unreadable on disk, recovery can still heal it from a committed Page 0
+/// `FpiPage` in the synced WAL provided its `Superblock.timeline_id` matches
+/// `expected_timeline_id`.
+pub fn recover_with_expected_timeline(
+    page_store: &mut dyn PageStore,
+    wal_store: &mut dyn WalStore,
+    expected_timeline_id: Option<[u8; 16]>,
+) -> Result<RecoveryReport, StorageError> {
+    if expected_timeline_id == Some([0u8; 16]) {
+        return Err(StorageError::CorruptWal(
+            "expected_timeline_id must be non-zero".to_owned(),
+        ));
+    }
+
     let wal_len = wal_store.len()?;
     if wal_len == 0 {
         return Ok(RecoveryReport {
@@ -1129,6 +1178,20 @@ pub fn recover(
         }
     };
 
+    if let Some(exp_tid) = expected_timeline_id
+        && db_checkpoint_lsn.is_some()
+        && db_timeline_id != Some(exp_tid)
+    {
+        return Err(StorageError::CorruptWal(format!(
+            "WAL timeline mismatch during recovery: database Page 0 has '{}', expected '{}'",
+            db_timeline_id
+                .and_then(format_timeline_id_hex)
+                .unwrap_or_else(|| "none".to_owned()),
+            format_timeline_id_hex(exp_tid).unwrap_or_default(),
+        )));
+    }
+    let effective_expected_tid = db_timeline_id.or(expected_timeline_id);
+
     let mut pos = WAL_HEADER_SIZE;
     let mut prev_lsn = 0u64;
     let mut last_committed_lsn = 0u64;
@@ -1138,12 +1201,15 @@ pub fn recover(
     let mut last_valid_commit_end = WAL_HEADER_SIZE;
     let mut trailing_checkpoint_lsn = None;
     let mut last_commit_ts_us: Option<i64> = None;
+    let mut healed_page0_timeline: Option<[u8; 16]> = None;
+    let mut wal_seen_timeline: Option<[u8; 16]> = None;
 
     enum CommittedPageOp {
         Fpi {
             lsn: u64,
             page_id: u32,
             page: Box<[u8; PAGE_SIZE]>,
+            page0_timeline: Option<[u8; 16]>,
         },
         Delta {
             lsn: u64,
@@ -1179,11 +1245,13 @@ pub fn recover(
                             &wal_bytes[frame.payload_start..frame.payload_start + PAGE_SIZE],
                         );
                         // Verify internal page checksum inside the WAL FPI (fail closed!).
-                        if frame.page_id == 0 {
-                            Superblock::decode_without_size_check(&page)?;
+                        let page0_timeline = if frame.page_id == 0 {
+                            let (sb, _) = Superblock::decode_without_size_check(&page)?;
+                            (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id)
                         } else {
                             verify_page(&page, frame.page_id)?;
-                        }
+                            None
+                        };
                         max_tx_id = max_tx_id.max(frame.tx_id);
                         pending_ops
                             .entry(frame.tx_id)
@@ -1192,6 +1260,7 @@ pub fn recover(
                                 lsn: frame.lsn,
                                 page_id: frame.page_id,
                                 page,
+                                page0_timeline,
                             });
                     }
                     WalFrameKind::PageDelta => {
@@ -1224,18 +1293,44 @@ pub fn recover(
                             let p = &wal_bytes
                                 [frame.payload_start..frame.payload_start + frame.payload_len];
                             let (ts, commit_tid) = parse_commit_timed_payload(p, pos)?;
-                            if let (Some(db_tid), Some(wal_tid)) = (db_timeline_id, commit_tid)
-                                && db_tid != wal_tid
-                            {
-                                return Err(StorageError::CorruptWal(format!(
-                                    "WAL timeline mismatch during recovery at offset {pos}"
-                                )));
+                            if let Some(wal_tid) = commit_tid {
+                                check_recovery_wal_timeline(
+                                    effective_expected_tid,
+                                    &mut wal_seen_timeline,
+                                    wal_tid,
+                                    pos,
+                                    "in CommitTimed frame",
+                                )?;
                             }
                             last_commit_ts_us =
                                 Some(last_commit_ts_us.map_or(ts, |prev| prev.max(ts)));
                         }
                         max_tx_id = max_tx_id.max(frame.tx_id);
                         if let Some(ops) = pending_ops.remove(&frame.tx_id) {
+                            for op in &ops {
+                                if let CommittedPageOp::Fpi {
+                                    page_id: 0,
+                                    page0_timeline,
+                                    ..
+                                } = op
+                                {
+                                    if let Some(wal_tid) = *page0_timeline {
+                                        check_recovery_wal_timeline(
+                                            effective_expected_tid,
+                                            &mut wal_seen_timeline,
+                                            wal_tid,
+                                            pos,
+                                            "in committed Page 0 FPI frame",
+                                        )?;
+                                    } else if let Some(exp_tid) = expected_timeline_id {
+                                        return Err(StorageError::CorruptWal(format!(
+                                            "WAL timeline mismatch in committed Page 0 FPI frame during recovery at offset {pos}: Page 0 image is untimelined, expected '{}'",
+                                            format_timeline_id_hex(exp_tid).unwrap_or_default(),
+                                        )));
+                                    }
+                                    healed_page0_timeline = *page0_timeline;
+                                }
+                            }
                             committed_ops.extend(ops);
                             replayed_txs += 1;
                         }
@@ -1264,12 +1359,14 @@ pub fn recover(
                         let p = &wal_bytes
                             [frame.payload_start..frame.payload_start + frame.payload_len];
                         let (cp_lsn, cp_tid) = parse_checkpoint_payload(p, pos)?;
-                        if let (Some(db_tid), Some(wal_tid)) = (db_timeline_id, cp_tid)
-                            && db_tid != wal_tid
-                        {
-                            return Err(StorageError::CorruptWal(format!(
-                                "WAL timeline mismatch in Checkpoint frame during recovery at offset {pos}"
-                            )));
+                        if let Some(wal_tid) = cp_tid {
+                            check_recovery_wal_timeline(
+                                effective_expected_tid,
+                                &mut wal_seen_timeline,
+                                wal_tid,
+                                pos,
+                                "in Checkpoint frame",
+                            )?;
                         }
                         max_wal_cp_lsn = max_wal_cp_lsn.max(cp_lsn);
                         last_committed_lsn = frame.lsn;
@@ -1385,6 +1482,22 @@ pub fn recover(
     let discarded_uncommitted_txs = pending_ops.len() as u64;
     let effective_cp_lsn = db_checkpoint_lsn.unwrap_or(0).max(max_wal_cp_lsn);
 
+    // Enforce expected timeline invariants BEFORE mutating `page_store` or truncating `wal_store`.
+    if let Some(exp_tid) = expected_timeline_id {
+        if db_checkpoint_lsn.is_none() && healed_page0_timeline != Some(exp_tid) {
+            return Err(StorageError::CorruptWal(
+                "torn Page 0 cannot be recovered: WAL does not contain a matching timeline Page 0 image"
+                    .to_owned(),
+            ));
+        }
+        if replayed_txs > 0 && wal_seen_timeline.is_none() {
+            return Err(StorageError::CorruptWal(format!(
+                "WAL timeline mismatch during recovery: untimelined WAL commits cannot replay onto database expecting timeline '{}'",
+                format_timeline_id_hex(exp_tid).unwrap_or_default(),
+            )));
+        }
+    }
+
     // Step 3.1: Replay committed FpiPage and PageDelta ops in strict monotonic LSN order.
     // `in_flight_pages` tracks the exact reconstructed 8 KiB page image across FPI -> Delta chains
     // so repeated crashes mid-replay ALWAYS restart cleanly from the first-touch FPI base!
@@ -1392,7 +1505,9 @@ pub fn recover(
     let mut replayed_pages = 0u64;
     for op in committed_ops {
         match op {
-            CommittedPageOp::Fpi { lsn, page_id, page } => {
+            CommittedPageOp::Fpi {
+                lsn, page_id, page, ..
+            } => {
                 let can_skip = db_checkpoint_lsn.is_some_and(|db_cp| lsn <= db_cp)
                     && existing_page_is_up_to_date(page_store, page_id, lsn);
                 if !can_skip {
@@ -3358,6 +3473,12 @@ fn check_segment_timeline_match(
 /// Incremental, bounded-memory Point-in-Time Recovery (PITR) replayer that streams one WAL
 /// segment at a time directly onto `page_store` without buffering all segments or committed
 /// pages in memory.
+///
+/// Designed for callers that stream segments into a disposable or staged output directory (such as
+/// `restore_backup_pitr`), where [`Self::apply_segment`] mutates `page_store` incrementally as each
+/// segment is processed. Callers that require full validation before mutating `page_store` can run
+/// a zero-mutation preflight pass with [`Self::preflight_segment`] first, or use
+/// [`recover_to_target`].
 pub struct PitrReplayer {
     target: PitrTarget,
     expected_timeline_id: Option<[u8; 16]>,
@@ -3531,11 +3652,26 @@ impl PitrReplayer {
         Ok(())
     }
 
+    /// Validates one WAL segment in ascending `wal_generation` order without allocating page
+    /// buffers or mutating any `PageStore`, enforcing identical envelope, timeline, continuity,
+    /// `tx_id`, timestamp, and target checks as [`Self::apply_segment`].
+    pub fn preflight_segment(&mut self, wal_bytes: &[u8]) -> Result<(), StorageError> {
+        self.process_segment(None, wal_bytes)
+    }
+
     /// Validates one WAL segment in ascending `wal_generation` order and streams qualifying
     /// committed transactions directly onto `page_store` with bounded per-transaction memory.
     pub fn apply_segment(
         &mut self,
         page_store: &mut dyn PageStore,
+        wal_bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.process_segment(Some(page_store), wal_bytes)
+    }
+
+    fn process_segment(
+        &mut self,
+        mut page_store: Option<&mut dyn PageStore>,
         wal_bytes: &[u8],
     ) -> Result<(), StorageError> {
         enum ReplayOp {
@@ -3569,12 +3705,14 @@ impl PitrReplayer {
             return Ok(());
         }
 
-        // Parse validated prefix `WAL_HEADER_SIZE..summary.valid_bytes`, applying each qualifying
-        // committed transaction immediately onto `page_store` using a single reusable 8 KiB buffer.
+        // Parse validated prefix `WAL_HEADER_SIZE..summary.valid_bytes`. In apply mode
+        // (`page_store.is_some()`), apply each qualifying committed transaction immediately using a
+        // reusable 8 KiB buffer; in preflight mode (`page_store.is_none()`), skip all page/delta
+        // allocations and `PageStore` writes while enforcing identical validation and state updates.
         let mut pos = WAL_HEADER_SIZE;
         let mut pending_ops: BTreeMap<u64, Vec<ReplayOp>> = BTreeMap::new();
-        let mut skipped_pending_txs: HashSet<u64> = HashSet::new();
-        let mut delta_buf = Box::new([0u8; PAGE_SIZE]);
+        let mut pending_txs_with_ops: HashSet<u64> = HashSet::new();
+        let mut delta_buf: Option<Box<[u8; PAGE_SIZE]>> = None;
         let mut seg_contributed = false;
 
         while pos < summary.valid_bytes {
@@ -3585,8 +3723,8 @@ impl PitrReplayer {
             };
             match frame.kind {
                 WalFrameKind::FpiPage => {
-                    if self.stopped_by_target {
-                        skipped_pending_txs.insert(frame.tx_id);
+                    if self.stopped_by_target || page_store.is_none() {
+                        pending_txs_with_ops.insert(frame.tx_id);
                     } else {
                         let mut page = Box::new([0u8; PAGE_SIZE]);
                         page.copy_from_slice(
@@ -3602,8 +3740,8 @@ impl PitrReplayer {
                     }
                 }
                 WalFrameKind::PageDelta => {
-                    if self.stopped_by_target {
-                        skipped_pending_txs.insert(frame.tx_id);
+                    if self.stopped_by_target || page_store.is_none() {
+                        pending_txs_with_ops.insert(frame.tx_id);
                     } else {
                         let payload = wal_bytes
                             [frame.payload_start..frame.payload_start + frame.payload_len]
@@ -3627,7 +3765,7 @@ impl PitrReplayer {
                         None
                     };
                     let ops = pending_ops.remove(&frame.tx_id);
-                    let had_ops = ops.is_some() || skipped_pending_txs.remove(&frame.tx_id);
+                    let had_ops = ops.is_some() || pending_txs_with_ops.remove(&frame.tx_id);
 
                     // Transactions at or before the base backup checkpoint are already durable
                     // in the base backup; drop their buffered ops without replaying or counting them.
@@ -3704,21 +3842,28 @@ impl PitrReplayer {
                     };
 
                     if qualifies {
-                        if let Some(tx_ops) = ops {
-                            for op in tx_ops {
-                                match op {
-                                    ReplayOp::Fpi { page_id, page } => {
-                                        page_store.write_page(page_id, &page)?;
-                                        self.replayed_pages += 1;
-                                    }
-                                    ReplayOp::Delta { page_id, payload } => {
-                                        page_store.read_page(page_id, &mut delta_buf)?;
-                                        apply_page_delta(&mut delta_buf, &payload, page_id)?;
-                                        page_store.write_page(page_id, &delta_buf)?;
-                                        self.replayed_pages += 1;
+                        if let Some(ps) = page_store.as_deref_mut() {
+                            if let Some(tx_ops) = ops {
+                                for op in tx_ops {
+                                    match op {
+                                        ReplayOp::Fpi { page_id, page } => {
+                                            ps.write_page(page_id, &page)?;
+                                            self.replayed_pages += 1;
+                                        }
+                                        ReplayOp::Delta { page_id, payload } => {
+                                            let buf: &mut [u8; PAGE_SIZE] = delta_buf
+                                                .get_or_insert_with(|| Box::new([0u8; PAGE_SIZE]));
+                                            ps.read_page(page_id, buf)?;
+                                            apply_page_delta(buf, &payload, page_id)?;
+                                            ps.write_page(page_id, buf)?;
+                                            self.replayed_pages += 1;
+                                        }
                                     }
                                 }
+                                self.replayed_txs += 1;
+                                seg_contributed = true;
                             }
+                        } else if had_ops {
                             self.replayed_txs += 1;
                             seg_contributed = true;
                         }
@@ -3744,7 +3889,7 @@ impl PitrReplayer {
                 }
                 WalFrameKind::Rollback => {
                     pending_ops.remove(&frame.tx_id);
-                    skipped_pending_txs.remove(&frame.tx_id);
+                    pending_txs_with_ops.remove(&frame.tx_id);
                 }
                 WalFrameKind::Checkpoint => {}
             }
@@ -3856,14 +4001,20 @@ impl PitrReplayer {
     }
 }
 
-/// Executes multi-segment Point-in-Time Redo WAL recovery directly onto `page_store` starting
-/// from a verified base backup's `Page 0` Superblock and stopping cleanly at `target`.
+/// Convenience API that executes multi-segment Point-in-Time Redo WAL recovery directly onto
+/// `page_store` starting from a verified base backup's `Page 0` Superblock and stopping cleanly
+/// at `target`.
+///
+/// Runs a complete zero-mutation preflight pass ([`PitrReplayer::preflight_segment`]) across all
+/// supplied segments BEFORE writing any page to `page_store`, so any validation failure leaves
+/// `page_store` completely untouched. For single-pass incremental streaming into a disposable or
+/// staged output directory, use [`PitrReplayer`] directly.
 ///
 /// Safety invariants enforced:
 /// - Rejects any target LSN earlier than the base backup's `checkpoint_lsn`.
 /// - Rejects duplicate or missing WAL generations (zero silent gaps) and cross-segment LSN jumps.
-/// - Rejects interior corruption and fails closed if `TargetTimeUs` encounters untimestamped legacy
-///   `Commit` frames before crossing the target.
+/// - Rejects interior corruption, `tx_id`/timestamp monotonicity violations, timeline mismatches,
+///   and untimestamped legacy `Commit` frames under `TargetTimeUs` before mutating `page_store`.
 /// - Applies only complete transactions that qualify under `target` (zero partial transaction bleed).
 /// - Updates `Page 0` `checkpoint_lsn` and calls `page_store.sync_all()` atomically at completion.
 pub fn recover_to_target(
@@ -3883,7 +4034,7 @@ pub fn recover_to_target(
     let (base_sb, _base_hdr) = Superblock::decode_without_size_check(&base_page0)?;
     let expected_timeline_id = (base_sb.timeline_id != [0u8; 16]).then_some(base_sb.timeline_id);
 
-    let mut replayer = PitrReplayer::new(page_store, target, expected_timeline_id)?;
+    let mut preflight = PitrReplayer::new(page_store, target, expected_timeline_id)?;
 
     // Decode headers, sort strictly by wal_generation, and reject duplicates or gaps up front.
     let mut ordered: Vec<(u64, &[u8])> = Vec::with_capacity(segments.len());
@@ -3909,6 +4060,17 @@ pub fn recover_to_target(
         }
     }
 
+    // Preflight pass: validate every segment without mutating `page_store`.
+    for &(_, wal_bytes) in &ordered {
+        preflight.preflight_segment(wal_bytes)?;
+    }
+    preflight
+        .max_seen_gen
+        .checked_add(1)
+        .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?;
+
+    // Apply pass: stream verified qualifying transactions onto `page_store` and finalize.
+    let mut replayer = PitrReplayer::new(page_store, target, expected_timeline_id)?;
     for (_, wal_bytes) in ordered {
         replayer.apply_segment(page_store, wal_bytes)?;
     }
@@ -4859,6 +5021,8 @@ mod tests {
         encode_commit_timed_frame(&mut seg2_reset, 2, 6, 1, 300);
 
         let mut ps_tx = make_base(0);
+        let ps_tx_before_pages = ps_tx.raw_pages().to_vec();
+        let ps_tx_before_syncs = ps_tx.sync_count();
         let err = recover_to_target(
             &mut ps_tx,
             &[seg1.as_slice(), seg2_reset.as_slice()],
@@ -4873,6 +5037,8 @@ mod tests {
                 .contains("transaction IDs reset or moved backward"),
             "{err}"
         );
+        assert_eq!(ps_tx.raw_pages(), ps_tx_before_pages.as_slice());
+        assert_eq!(ps_tx.sync_count(), ps_tx_before_syncs);
 
         // H4 + C1: Same-microsecond ties replay under TargetTimeUs, and an unrelated post-target
         // backward NTP blip (still > target) does NOT break restoring to the earlier target.
@@ -4906,6 +5072,8 @@ mod tests {
         encode_fpi_frame(&mut seg_bad_blip, 1, 9, 5, 1, &make_valid_leaf(1, 9, 0xA5));
         encode_commit_timed_frame(&mut seg_bad_blip, 1, 10, 5, 90); // falls <= 100!
         let mut ps_t2 = make_base(0);
+        let ps_t2_before_pages = ps_t2.raw_pages().to_vec();
+        let ps_t2_before_syncs = ps_t2.sync_count();
         assert!(
             recover_to_target(
                 &mut ps_t2,
@@ -4917,6 +5085,106 @@ mod tests {
             )
             .is_err()
         );
+        assert_eq!(ps_t2.raw_pages(), ps_t2_before_pages.as_slice());
+        assert_eq!(ps_t2.sync_count(), ps_t2_before_syncs);
+    }
+
+    #[test]
+    fn recover_with_expected_timeline_heals_torn_page0_and_rejects_mismatches() {
+        use crate::storage::format::{generate_distinct_timeline_id, generate_timeline_id};
+
+        let tid_a = generate_timeline_id();
+        let tid_b = generate_distinct_timeline_id(Some(tid_a));
+
+        let mut sb_a = Superblock::new_empty();
+        sb_a.total_pages = 2;
+        sb_a.generation = 2;
+        sb_a.timeline_id = tid_a;
+        let p0_a = sb_a.encode_page_with_lsn(2);
+        let p1_a = make_valid_leaf(1, 2, 0x5A);
+
+        // 1. Torn (unaligned 4096-byte) Page 0 heals cleanly from synced WAL with matching Page 0 FPI.
+        let disk = FaultDiskBackend::new();
+        disk.mutate_durable_db(|db| {
+            db.extend_from_slice(&p0_a[..4096]);
+        });
+        let mut wal_good = Vec::new();
+        wal_good.extend_from_slice(&WalHeader::new(1).encode());
+        encode_fpi_frame(&mut wal_good, 1, 1, 1, 0, &p0_a);
+        encode_fpi_frame(&mut wal_good, 1, 2, 1, 1, &p1_a);
+        encode_commit_timed_with_timeline_frame(&mut wal_good, 1, 3, 1, 1_000, tid_a);
+        disk.append_durable_wal(&wal_good);
+
+        let (mut ps, mut ws) = disk.new_handles();
+        let report = recover_with_expected_timeline(&mut ps, &mut ws, Some(tid_a)).unwrap();
+        assert_eq!(report.replayed_txs, 1);
+        assert_eq!(report.replayed_pages, 2);
+        let mut healed_p0 = [0u8; PAGE_SIZE];
+        ps.read_page(0, &mut healed_p0).unwrap();
+        let (healed_sb, _) = Superblock::decode_without_size_check(&healed_p0).unwrap();
+        assert_eq!(healed_sb.timeline_id, tid_a);
+
+        // 2. Torn Page 0 with WAL missing a Page 0 FPI fails closed BEFORE mutating page_store or wal_store.
+        let mut ps_no_p0 = MemPageStore::new();
+        let mut bad_p0 = p0_a;
+        bad_p0[0] ^= 0xFF;
+        ps_no_p0.write_page(0, &bad_p0).unwrap();
+        ps_no_p0
+            .write_page(1, &make_valid_leaf(1, 1, 0x11))
+            .unwrap();
+        let before_pages = ps_no_p0.raw_pages().to_vec();
+        let mut ws_no_p0 = MemWalStore::new();
+        let mut wal_no_p0 = Vec::new();
+        wal_no_p0.extend_from_slice(&WalHeader::new(1).encode());
+        encode_fpi_frame(&mut wal_no_p0, 1, 2, 1, 1, &p1_a);
+        encode_commit_timed_with_timeline_frame(&mut wal_no_p0, 1, 3, 1, 1_000, tid_a);
+        wal_no_p0.extend_from_slice(&[0u8; 64]); // trailing zero tail must NOT be truncated on failure
+        ws_no_p0.append(&wal_no_p0).unwrap();
+        let before_wal = ws_no_p0.raw_bytes().to_vec();
+
+        let err = recover_with_expected_timeline(&mut ps_no_p0, &mut ws_no_p0, Some(tid_a))
+            .expect_err("torn Page 0 without WAL Page 0 FPI must fail closed");
+        assert!(err.to_string().contains("torn Page 0"), "{err}");
+        assert_eq!(ps_no_p0.raw_pages(), before_pages.as_slice());
+        assert_eq!(ws_no_p0.raw_bytes(), before_wal.as_slice());
+
+        // 3. Torn Page 0 with mismatched timeline WAL fails closed BEFORE mutating page_store or wal_store.
+        let mut sb_b = sb_a;
+        sb_b.timeline_id = tid_b;
+        let p0_b = sb_b.encode_page_with_lsn(2);
+        let mut wal_wrong_tid = Vec::new();
+        wal_wrong_tid.extend_from_slice(&WalHeader::new(1).encode());
+        encode_fpi_frame(&mut wal_wrong_tid, 1, 1, 1, 0, &p0_b);
+        encode_commit_timed_with_timeline_frame(&mut wal_wrong_tid, 1, 2, 1, 1_000, tid_b);
+        let mut ws_wrong = MemWalStore::new();
+        ws_wrong.append(&wal_wrong_tid).unwrap();
+        let err = recover_with_expected_timeline(&mut ps_no_p0, &mut ws_wrong, Some(tid_a))
+            .expect_err("mismatched WAL timeline must fail closed");
+        assert!(err.to_string().contains("WAL timeline mismatch"), "{err}");
+        assert_eq!(ps_no_p0.raw_pages(), before_pages.as_slice());
+
+        // 4. Readable Page 0 expecting tid_a rejects untimelined WAL commits BEFORE mutating page_store.
+        let mut ps_ok = MemPageStore::new();
+        ps_ok.write_page(0, &p0_a).unwrap();
+        ps_ok.write_page(1, &make_valid_leaf(1, 1, 0x22)).unwrap();
+        let before_ok_pages = ps_ok.raw_pages().to_vec();
+        let mut wal_untimelined = Vec::new();
+        wal_untimelined.extend_from_slice(&WalHeader::new(1).encode());
+        encode_fpi_frame(
+            &mut wal_untimelined,
+            1,
+            3,
+            1,
+            1,
+            &make_valid_leaf(1, 3, 0x99),
+        );
+        encode_commit_frame(&mut wal_untimelined, 1, 4, 1);
+        let mut ws_untimelined = MemWalStore::new();
+        ws_untimelined.append(&wal_untimelined).unwrap();
+        let err = recover_with_expected_timeline(&mut ps_ok, &mut ws_untimelined, Some(tid_a))
+            .expect_err("untimelined WAL commits must fail closed on timeline-bound DB");
+        assert!(err.to_string().contains("WAL timeline mismatch"), "{err}");
+        assert_eq!(ps_ok.raw_pages(), before_ok_pages.as_slice());
     }
 
     #[test]

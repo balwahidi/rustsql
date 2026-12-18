@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write as _};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,17 +24,19 @@ use crate::session::{
 use crate::storage::format::{
     PAGE_SIZE, StorageError, Superblock, encode_index_prefix, encode_row,
 };
-use crate::storage::pager::{DB_FILE_NAME, FilePageStore, LOCK_FILE_NAME, PageStore};
+use crate::storage::pager::{
+    DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES, FilePageStore, LOCK_FILE_NAME, PageStore,
+};
 use crate::storage::wal::{
-    ArchivePruneReport, ArchivedSegmentMeta, MemWalStore, PitrRecoveryReport, PitrTarget,
-    RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, inspect_wal_bytes,
+    ArchivePruneReport, ArchivedSegmentMeta, PitrRecoveryReport, PitrTarget, RecoveryReport,
+    WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore, inspect_wal_bytes,
     prune_wal_archive, verify_wal_archive,
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
     archive_live_wal_snapshot_bytes, build_secondary_index_key, format_timeline_id_hex,
     generate_distinct_timeline_id, load_persisted_wal_archive_config, parse_timeline_id_hex,
-    remove_persisted_wal_archive_config, select_layout_mode,
+    remove_persisted_wal_archive_config, select_layout_mode, write_file_atomic_replace,
 };
 use crate::types::{
     ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, format_datetime,
@@ -604,66 +606,95 @@ pub fn redact_secrets(input: &str) -> String {
 }
 
 // ============================================================================
-// Read-Only In-Memory PageStore & Snapshot Loader (Zero Disk Writes!)
+// Read-Only Disk-Backed Overlay PageStore / WalStore & Snapshot Loaders
 // ============================================================================
 
-/// Read-only snapshot `PageStore` backed by an owned byte buffer so `wal::recover`, `Pager::open`,
-/// `verify_integrity`, `status_report`, `doctor_report`, and `migrate-preview` never write a
-/// single byte or touch `rustsql.lock` inside `data_dir`.
-struct ReadOnlyBytesPageStore {
-    bytes: Vec<u8>,
-}
+/// RAII guard holding a shared OS lock on `<data_dir>/rustsql.lock`, explicitly unlocking before
+/// closing the handle so concurrent writers cannot race with read-only snapshots.
+struct SharedDirLock(File);
 
-impl ReadOnlyBytesPageStore {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+impl Drop for SharedDirLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
-impl PageStore for ReadOnlyBytesPageStore {
+/// Bounded-memory read-only `PageStore` backed by a read-only `File` handle on `rustsql.db` with
+/// an in-memory overlay solely for WAL-replayed dirty pages. Never modifies `rustsql.db` on disk.
+struct ReadOnlyFileOverlayPageStore {
+    db_file: File,
+    base_raw_len: u64,
+    logical_raw_len: u64,
+    overlay_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    _lock_file: Option<SharedDirLock>,
+}
+
+impl ReadOnlyFileOverlayPageStore {
+    fn new(db_file: File, base_raw_len: u64, lock_file: Option<SharedDirLock>) -> Self {
+        Self {
+            db_file,
+            base_raw_len,
+            logical_raw_len: base_raw_len,
+            overlay_pages: HashMap::new(),
+            _lock_file: lock_file,
+        }
+    }
+}
+
+impl PageStore for ReadOnlyFileOverlayPageStore {
     fn page_count(&self) -> Result<u32, StorageError> {
-        let len = self.bytes.len() as u64;
+        let len = self.logical_raw_len;
         if len == 0 {
             return Ok(0);
         }
-        if !len.is_multiple_of(PAGE_SIZE as u64) {
+        let page_size = PAGE_SIZE as u64;
+        if !len.is_multiple_of(page_size) {
             return Err(StorageError::TruncatedFile {
                 actual_bytes: len,
-                expected_min_bytes: ((len / PAGE_SIZE as u64) + 1) * PAGE_SIZE as u64,
+                expected_min_bytes: ((len / page_size) + 1) * page_size,
             });
         }
-        u32::try_from(len / PAGE_SIZE as u64).map_err(|_| StorageError::CorruptPage {
+        u32::try_from(len / page_size).map_err(|_| StorageError::CorruptPage {
             page_id: 0,
             reason: "database file page count exceeds u32::MAX".to_owned(),
         })
     }
 
     fn raw_len(&self) -> Result<u64, StorageError> {
-        Ok(self.bytes.len() as u64)
+        Ok(self.logical_raw_len)
     }
 
     fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
-        let start = (page_id as usize).saturating_mul(PAGE_SIZE);
-        let end = start.saturating_add(PAGE_SIZE);
-        let slice = self
-            .bytes
-            .get(start..end)
-            .ok_or(StorageError::TruncatedFile {
-                actual_bytes: self.bytes.len() as u64,
-                expected_min_bytes: end as u64,
-            })?;
-        buf.copy_from_slice(slice);
+        if let Some(page) = self.overlay_pages.get(&page_id) {
+            buf.copy_from_slice(page.as_ref());
+            return Ok(());
+        }
+        let start = u64::from(page_id) * PAGE_SIZE as u64;
+        let end = start + PAGE_SIZE as u64;
+        if end > self.logical_raw_len {
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: self.logical_raw_len,
+                expected_min_bytes: end,
+            });
+        }
+        if end > self.base_raw_len {
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: self.base_raw_len,
+                expected_min_bytes: end,
+            });
+        }
+        self.db_file.seek(SeekFrom::Start(start))?;
+        self.db_file.read_exact(buf)?;
         Ok(())
     }
 
     fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
-        // In-memory only (used when replaying committed WAL frames during read-only inspection).
-        let start = (page_id as usize).saturating_mul(PAGE_SIZE);
-        let end = start.saturating_add(PAGE_SIZE);
-        if end > self.bytes.len() {
-            self.bytes.resize(end, 0);
-        }
-        self.bytes[start..end].copy_from_slice(buf);
+        // Strictly in-memory overlay (used when replaying committed WAL frames on a read-only open).
+        let mut copy = Box::new([0u8; PAGE_SIZE]);
+        copy.copy_from_slice(buf);
+        self.overlay_pages.insert(page_id, copy);
+        let end = (u64::from(page_id) + 1) * PAGE_SIZE as u64;
+        self.logical_raw_len = self.logical_raw_len.max(end);
         Ok(())
     }
 
@@ -672,15 +703,266 @@ impl PageStore for ReadOnlyBytesPageStore {
     }
 
     fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError> {
-        self.bytes.truncate((page_count as usize) * PAGE_SIZE);
+        self.logical_raw_len = u64::from(page_count) * PAGE_SIZE as u64;
+        self.base_raw_len = self.base_raw_len.min(self.logical_raw_len);
+        self.overlay_pages.retain(|&pid, _| pid < page_count);
         Ok(())
     }
 }
 
-/// Opens a persistent data directory strictly read-only in memory without creating, locking, or
+/// Read-only `WalStore` backed by an open read-only `File` handle with a virtual in-memory
+/// fallback for recovery-time truncation or header reset (never writes to `rustsql.wal` on disk).
+struct ReadOnlyFileWalStore {
+    wal_file: Option<File>,
+    file_len: u64,
+    virtual_bytes: Option<Vec<u8>>,
+}
+
+impl ReadOnlyFileWalStore {
+    fn open_if_exists(wal_path: &Path) -> Result<Self, SqlError> {
+        match File::open(wal_path) {
+            Ok(file) => {
+                let file_len = file
+                    .metadata()
+                    .map_err(|e| {
+                        SqlError::storage(format!("failed to stat '{}': {e}", wal_path.display()))
+                    })?
+                    .len();
+                Ok(Self {
+                    wal_file: Some(file),
+                    file_len,
+                    virtual_bytes: None,
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                wal_file: None,
+                file_len: 0,
+                virtual_bytes: None,
+            }),
+            Err(e) => Err(SqlError::storage(format!(
+                "failed to open '{}': {e}",
+                wal_path.display()
+            ))),
+        }
+    }
+
+    fn materialize_virtual(&mut self) -> Result<&mut Vec<u8>, StorageError> {
+        if self.virtual_bytes.is_none() {
+            let len = usize::try_from(self.file_len).map_err(|_| {
+                StorageError::Io(std::io::Error::other("WAL file length exceeds usize::MAX"))
+            })?;
+            let mut buf = vec![0u8; len];
+            if len > 0
+                && let Some(ref mut f) = self.wal_file
+            {
+                f.seek(SeekFrom::Start(0))?;
+                f.read_exact(&mut buf)?;
+            }
+            self.virtual_bytes = Some(buf);
+        }
+        Ok(self
+            .virtual_bytes
+            .as_mut()
+            .expect("virtual_bytes initialized"))
+    }
+}
+
+impl WalStore for ReadOnlyFileWalStore {
+    fn len(&self) -> Result<u64, StorageError> {
+        match &self.virtual_bytes {
+            Some(buf) => Ok(buf.len() as u64),
+            None => Ok(self.file_len),
+        }
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        if let Some(ref vbytes) = self.virtual_bytes {
+            let start = usize::try_from(offset).map_err(|_| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WAL read offset overflow",
+                ))
+            })?;
+            let end = start.checked_add(buf.len()).ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WAL read offset overflow",
+                ))
+            })?;
+            let slice = vbytes.get(start..end).ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WAL read past EOF",
+                ))
+            })?;
+            buf.copy_from_slice(slice);
+            return Ok(());
+        }
+
+        let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "WAL read offset overflow",
+            ))
+        })?;
+        if end > self.file_len {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "WAL read past EOF",
+            )));
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let f = self.wal_file.as_mut().ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "WAL file absent",
+            ))
+        })?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)?;
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        let vbytes = self.materialize_virtual()?;
+        vbytes.extend_from_slice(bytes);
+        Ok(vbytes.len() as u64)
+    }
+
+    fn sync_data(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+        if let Some(ref mut vbytes) = self.virtual_bytes {
+            let trunc = usize::try_from(new_len).unwrap_or(usize::MAX);
+            vbytes.truncate(trunc);
+        } else {
+            self.file_len = self.file_len.min(new_len);
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.virtual_bytes = Some(header.to_vec());
+        Ok(())
+    }
+}
+
+fn acquire_shared_dir_lock(dir: &Path) -> Result<Option<SharedDirLock>, SqlError> {
+    let lock_path = dir.join(LOCK_FILE_NAME);
+    let lock_file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(f) => Some(f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(f) => Some(f),
+                Err(create_err)
+                    if matches!(
+                        create_err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    // Directory is read-only and no `rustsql.lock` existed: retry read-only once
+                    // in case a concurrent writer just created it, otherwise proceed unlocked
+                    // because a read-only mount cannot host an active writer.
+                    match OpenOptions::new().read(true).open(&lock_path) {
+                        Ok(f) => Some(f),
+                        Err(retry_err) if retry_err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(retry_err) => {
+                            return Err(SqlError::from(StorageError::Io(retry_err)));
+                        }
+                    }
+                }
+                Err(create_err) => return Err(SqlError::from(StorageError::Io(create_err))),
+            }
+        }
+        Err(e) => return Err(SqlError::from(StorageError::Io(e))),
+    };
+
+    if let Some(f) = lock_file {
+        match f.try_lock_shared() {
+            Ok(()) => Ok(Some(SharedDirLock(f))),
+            Err(TryLockError::WouldBlock) => Err(SqlError::from(StorageError::DirectoryLocked(
+                dir.to_path_buf(),
+            ))),
+            Err(TryLockError::Error(err)) => Err(SqlError::from(StorageError::Io(err))),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+fn open_readonly_catalog_internal(
+    dir: &Path,
+    max_cached_pages: usize,
+    lock_file: Option<SharedDirLock>,
+) -> Result<(Catalog, RecoveryReport), SqlError> {
+    let db_path = dir.join(DB_FILE_NAME);
+    if !db_path.exists() {
+        return Err(SqlError::storage(format!(
+            "database file '{}' not found",
+            db_path.display()
+        )));
+    }
+    let db_file = File::open(&db_path)
+        .map_err(|e| SqlError::storage(format!("failed to open '{}': {e}", db_path.display())))?;
+    let base_raw_len = db_file
+        .metadata()
+        .map_err(|e| SqlError::storage(format!("failed to stat '{}': {e}", db_path.display())))?
+        .len();
+    if base_raw_len == 0 {
+        return Err(SqlError::storage(format!(
+            "database file '{}' is empty (0 bytes)",
+            db_path.display()
+        )));
+    }
+
+    let wal_store = ReadOnlyFileWalStore::open_if_exists(&dir.join(WAL_FILE_NAME))?;
+    let page_store = ReadOnlyFileOverlayPageStore::new(db_file, base_raw_len, lock_file);
+    let (store, report) = PersistentStore::open_with_stores(
+        Box::new(page_store),
+        Box::new(wal_store),
+        PersistentStoreConfig {
+            max_cached_pages,
+            ..PersistentStoreConfig::default()
+        },
+    )
+    .map_err(SqlError::from)?;
+    Ok((Catalog::from_persistent_store(store), report))
+}
+
+/// Opens a persistent data directory strictly read-only with bounded memory (disk-backed read-only
+/// `File` handles + in-memory overlay for WAL-replayed pages) without creating, locking, or
 /// modifying any file on disk.
 pub fn open_readonly_catalog(
     data_dir: impl AsRef<Path>,
+) -> Result<(Catalog, RecoveryReport), SqlError> {
+    open_readonly_catalog_internal(data_dir.as_ref(), DEFAULT_MAX_CACHED_PAGES, None)
+}
+
+/// Opens a persistent data directory strictly read-only under a shared OS lock on `rustsql.lock`,
+/// using bounded memory (disk-backed read-only `File` handles + in-memory overlay for WAL-replayed
+/// pages) without modifying `rustsql.db` or `rustsql.wal`.
+///
+/// Fails closed with `StorageError::DirectoryLocked` if an active writer/server holds the exclusive
+/// directory lock, preventing checkpoint torn-snapshot races while allowing concurrent read-only
+/// readers.
+pub fn open_locked_readonly_catalog(
+    data_dir: impl AsRef<Path>,
+    max_cached_pages: usize,
 ) -> Result<(Catalog, RecoveryReport), SqlError> {
     let dir = data_dir.as_ref();
     let db_path = dir.join(DB_FILE_NAME);
@@ -690,32 +972,8 @@ pub fn open_readonly_catalog(
             db_path.display()
         )));
     }
-    let db_bytes = fs::read(&db_path)
-        .map_err(|e| SqlError::storage(format!("failed to read '{}': {e}", db_path.display())))?;
-    if db_bytes.is_empty() {
-        return Err(SqlError::storage(format!(
-            "database file '{}' is empty (0 bytes)",
-            db_path.display()
-        )));
-    }
-
-    let wal_path = dir.join(WAL_FILE_NAME);
-    let mut mem_wal = MemWalStore::new();
-    if wal_path.exists() {
-        let wal_bytes = fs::read(&wal_path).map_err(|e| {
-            SqlError::storage(format!("failed to read '{}': {e}", wal_path.display()))
-        })?;
-        *mem_wal.raw_bytes_mut() = wal_bytes;
-    }
-
-    let page_store = ReadOnlyBytesPageStore::new(db_bytes);
-    let (store, report) = PersistentStore::open_with_stores(
-        Box::new(page_store),
-        Box::new(mem_wal),
-        PersistentStoreConfig::default(),
-    )
-    .map_err(SqlError::from)?;
-    Ok((Catalog::from_persistent_store(store), report))
+    let lock_file = acquire_shared_dir_lock(dir)?;
+    open_readonly_catalog_internal(dir, max_cached_pages, lock_file)
 }
 
 // ============================================================================
@@ -3330,17 +3588,31 @@ pub fn backup_data_dir_with_wal_archive(
     }
 
     // 1. Open, checkpoint cleanly so rustsql.db is self-contained, verify integrity + FKs, and digest.
+    //    Validate any effective WAL archive binding (explicit OR persisted `rustsql.archive.json`)
+    //    against `src` and `dst` under the exclusive source lock BEFORE WAL recovery/recycle or
+    //    creating/writing anything inside `dst`.
     let (table_digests, total_rows) = {
-        let mut catalog = match wal_archive_dir {
-            Some(arch) => Catalog::open_with_config(
-                src,
-                PersistentStoreConfig {
-                    wal_archive_dir: Some(arch.to_path_buf()),
-                    ..PersistentStoreConfig::default()
-                },
-            )?,
-            None => Catalog::open(src)?,
+        let cfg = PersistentStoreConfig {
+            wal_archive_dir: wal_archive_dir.map(Path::to_path_buf),
+            ..PersistentStoreConfig::default()
         };
+        let mut catalog = Catalog::open_with_config_checked(src, cfg, |effective_arch| {
+            if let Some(arch) = effective_arch {
+                if paths_overlap(src, arch) {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "WAL archive directory must not overlap the source data directory",
+                    )));
+                }
+                if paths_overlap(dst, arch) {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "WAL archive directory must not overlap the backup directory",
+                    )));
+                }
+            }
+            Ok(())
+        })?;
         catalog.flush()?;
         catalog.verify_integrity().map_err(SqlError::from)?;
         let fk_violations = verify_foreign_keys(&mut catalog)?;
@@ -3429,8 +3701,19 @@ pub fn backup_data_dir_with_wal_archive(
     Ok(manifest)
 }
 
+/// Atomically initializes `<dst>/rustsql.wal` to a fresh synced 32-byte header at
+/// `wal_generation` (`0o600` on Unix, synced temp file + atomic rename + parent directory sync).
+fn write_fresh_wal_header(dst: &Path, wal_generation: u64) -> Result<(), SqlError> {
+    let fresh_hdr = WalHeader::new(wal_generation).encode();
+    write_file_atomic_replace(dst, WAL_FILE_NAME, &fresh_hdr).map_err(SqlError::from)
+}
+
 /// Restores a snapshot backup from `backup_dir` into a fresh empty `target_dir`, failing closed on
 /// non-empty targets, SHA-256 mismatch, page/B+tree/WAL corruption, FK violations, or digest drift.
+///
+/// After verifying integrity and durably checkpointing recovered pages, forks the restored database
+/// onto a fresh distinct 128-bit `timeline_id` and resets `rustsql.wal` cleanly so future writes
+/// and WAL archives from the restored copy can never collide with the source timeline.
 pub fn restore_backup(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
@@ -3478,54 +3761,97 @@ pub fn restore_backup(
         }
     }
 
-    // 2. Copy verified files into target_dir.
+    // 2. Copy verified files into target_dir (cleaning up dst cleanly on any subsequent failure).
+    let dst_existed = dst.exists();
     fs::create_dir_all(dst).map_err(|e| {
         SqlError::storage(format!(
             "failed to create restore target directory '{}': {e}",
             dst.display()
         ))
     })?;
-    for filename in manifest.file_sha256.keys() {
-        copy_and_sync_file(&src.join(filename), &dst.join(filename))?;
-    }
-    sync_dir_if_unix(dst)?;
 
-    // 3. Open restored catalog (running full WAL recovery), verify page/B+tree/index integrity,
-    //    verify FK referential integrity, and recompute & assert 100% digest match!
-    let mut catalog = Catalog::open(dst)?;
-    catalog.verify_integrity().map_err(SqlError::from)?;
-    let fk_violations = verify_foreign_keys(&mut catalog)?;
-    if !fk_violations.is_empty() {
-        return Err(SqlError::storage(format!(
-            "restored database failed foreign key integrity check ({} violations)",
-            fk_violations.len()
-        )));
-    }
-    let actual_digests = compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
-    if actual_digests != manifest.table_digests {
-        return Err(SqlError::storage(
-            "restored database table schema/row digests do not match backup manifest",
-        ));
-    }
-    let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
-    if actual_total_rows != manifest.total_rows {
-        return Err(SqlError::storage(format!(
-            "restored database row count {actual_total_rows} != manifest total_rows {}",
-            manifest.total_rows
-        )));
-    }
+    let restore_result: Result<RestoreReport, SqlError> = (|| {
+        for filename in manifest.file_sha256.keys() {
+            copy_and_sync_file(&src.join(filename), &dst.join(filename))?;
+        }
+        sync_dir_if_unix(dst)?;
 
-    Ok(RestoreReport {
-        backup_dir: src.to_path_buf(),
-        target_dir: dst.to_path_buf(),
-        files_verified: manifest.file_sha256.len(),
-        tables_verified: actual_digests.len(),
-        total_rows: actual_total_rows,
-        table_digests: actual_digests,
-        integrity_ok: true,
-        fk_integrity_ok: true,
-        verified: true,
-    })
+        // 3. Open restored catalog (running full WAL recovery), verify page/B+tree/index integrity,
+        //    verify FK referential integrity, assert 100% digest match, and durably checkpoint!
+        let (actual_digests, actual_total_rows) = {
+            let mut catalog = Catalog::open(dst)?;
+            catalog.verify_integrity().map_err(SqlError::from)?;
+            let fk_violations = verify_foreign_keys(&mut catalog)?;
+            if !fk_violations.is_empty() {
+                return Err(SqlError::storage(format!(
+                    "restored database failed foreign key integrity check ({} violations)",
+                    fk_violations.len()
+                )));
+            }
+            let actual_digests =
+                compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
+            if actual_digests != manifest.table_digests {
+                return Err(SqlError::storage(
+                    "restored database table schema/row digests do not match backup manifest",
+                ));
+            }
+            let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
+            if actual_total_rows != manifest.total_rows {
+                return Err(SqlError::storage(format!(
+                    "restored database row count {actual_total_rows} != manifest total_rows {}",
+                    manifest.total_rows
+                )));
+            }
+            catalog.flush()?;
+            (actual_digests, actual_total_rows)
+        }; // Catalog dropped & OS directory lock released cleanly!
+
+        // 4. Fork restored Page 0 onto a fresh distinct 128-bit timeline ID and reset rustsql.wal
+        //    so this writable restored copy can never mix WAL archives with the source timeline.
+        let dst_wal = dst.join(WAL_FILE_NAME);
+        let disk_wal_gen = if dst_wal.exists() {
+            read_wal_file_generation(&dst_wal)?.unwrap_or(1)
+        } else {
+            1
+        };
+        let next_wal_gen = disk_wal_gen
+            .max(manifest.wal_generation.unwrap_or(1))
+            .checked_add(1)
+            .ok_or_else(|| SqlError::storage("WAL generation overflow"))?
+            .max(2);
+        {
+            let mut page_store = FilePageStore::open(dst).map_err(SqlError::from)?;
+            let mut page0 = Box::new([0u8; PAGE_SIZE]);
+            page_store
+                .read_page(0, &mut page0)
+                .map_err(SqlError::from)?;
+            let (mut sb, hdr) =
+                Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
+            let prev_tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
+            sb.timeline_id = generate_distinct_timeline_id(prev_tid);
+            let stamped = sb.encode_page_with_lsn(hdr.lsn);
+            page_store.write_page(0, &stamped).map_err(SqlError::from)?;
+            page_store.sync_all().map_err(SqlError::from)?;
+            write_fresh_wal_header(dst, next_wal_gen)?;
+        }
+
+        Ok(RestoreReport {
+            backup_dir: src.to_path_buf(),
+            target_dir: dst.to_path_buf(),
+            files_verified: manifest.file_sha256.len(),
+            tables_verified: actual_digests.len(),
+            total_rows: actual_total_rows,
+            table_digests: actual_digests,
+            integrity_ok: true,
+            fk_integrity_ok: true,
+            verified: true,
+        })
+    })();
+
+    if restore_result.is_err() {
+        cleanup_failed_restore_dir(dst, dst_existed);
+    }
+    restore_result
 }
 
 /// Verifies `backup_dir` by restoring it into a fresh temporary directory, validating all file
@@ -4156,47 +4482,7 @@ pub fn restore_backup_pitr(
 
         // 8. Reset target_dir/rustsql.wal to a fresh synced header on `recovery.next_wal_generation`
         //    so opening `target_dir` begins cleanly on the new timeline without replaying old WAL.
-        let dst_wal = dst.join(WAL_FILE_NAME);
-        let fresh_hdr = WalHeader::new(recovery.next_wal_generation).encode();
-        let mut wal_opts = OpenOptions::new();
-        wal_opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            wal_opts.mode(0o600);
-        }
-        let mut wal_file = wal_opts.open(&dst_wal).map_err(|e| {
-            SqlError::storage(format!(
-                "failed to initialize post-PITR WAL '{}': {e}",
-                dst_wal.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            wal_file
-                .set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| {
-                    SqlError::storage(format!(
-                        "failed to set permissions on post-PITR WAL '{}': {e}",
-                        dst_wal.display()
-                    ))
-                })?;
-        }
-        wal_file.write_all(&fresh_hdr).map_err(|e| {
-            SqlError::storage(format!(
-                "failed to write post-PITR WAL header '{}': {e}",
-                dst_wal.display()
-            ))
-        })?;
-        wal_file.sync_all().map_err(|e| {
-            SqlError::storage(format!(
-                "failed to sync post-PITR WAL header '{}': {e}",
-                dst_wal.display()
-            ))
-        })?;
-        drop(wal_file);
-        sync_dir_if_unix(dst)?;
+        write_fresh_wal_header(dst, recovery.next_wal_generation)?;
 
         // 9. Open recovered Catalog and verify full page, B+ tree, secondary index, and FK integrity!
         let mut catalog = Catalog::open(dst)?;
@@ -6223,5 +6509,199 @@ mod tests {
         assert!(forced.disabled);
         assert!(forced.forced);
         assert!(!data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+    }
+
+    #[test]
+    fn restore_backup_forks_timeline_and_resets_wal() {
+        let root = TestTempDir::new("restore_fork");
+        let src = root.path().join("src");
+        let backup = root.path().join("backup");
+        let target = root.path().join("target");
+
+        {
+            let mut s = Session::open(&src).expect("open src");
+            s.execute_one("CREATE TABLE items (id INT PRIMARY KEY, label VARCHAR(32))")
+                .expect("create");
+            s.execute_one("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
+                .expect("insert");
+            s.flush().expect("flush");
+        }
+
+        let manifest = backup_data_dir(&src, &backup).expect("backup");
+        let orig_tid = manifest.timeline_id.clone().expect("source timeline_id");
+        let orig_wal_gen = manifest.wal_generation.expect("source wal_generation");
+
+        let report = restore_backup(&backup, &target).expect("restore");
+        assert!(report.verified);
+        assert_eq!(report.total_rows, 2);
+
+        let restored_sb = read_db_superblock(&target.join(DB_FILE_NAME)).expect("restored sb");
+        let restored_tid = format_timeline_id_hex(restored_sb.timeline_id)
+            .expect("restored DB must have non-zero timeline_id");
+        assert_ne!(
+            restored_tid, orig_tid,
+            "plain restore_backup must fork onto a distinct timeline_id"
+        );
+
+        let wal_bytes = fs::read(target.join(WAL_FILE_NAME)).expect("read restored wal");
+        assert_eq!(wal_bytes.len(), WAL_HEADER_SIZE);
+        let wal_hdr = WalHeader::decode_and_verify(&wal_bytes).expect("valid fresh WAL header");
+        assert!(wal_hdr.wal_generation >= 2);
+        assert!(wal_hdr.wal_generation > orig_wal_gen);
+
+        let mut reopened = Catalog::open(&target).expect("reopen restored");
+        reopened.verify_integrity().expect("integrity ok");
+        assert_eq!(
+            scan_catalog_table_rows(&mut reopened, "items")
+                .expect("scan")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn open_locked_readonly_catalog_enforces_shared_lock_and_zero_writes() {
+        let root = TestTempDir::new("locked_ro");
+        let data = root.path().join("data");
+
+        {
+            let mut s = Session::open(&data).expect("open");
+            s.execute_one("CREATE TABLE kv (k INT PRIMARY KEY, v VARCHAR(32))")
+                .expect("create");
+            s.execute_one("INSERT INTO kv VALUES (1, 'checkpointed')")
+                .expect("insert 1");
+            s.flush().expect("flush");
+            // Leave an uncheckpointed committed row in rustsql.wal to exercise the overlay!
+            s.execute_one("INSERT INTO kv VALUES (2, 'wal_only')")
+                .expect("insert 2");
+        }
+
+        let db_sha_before = sha256_file_hex(&data.join(DB_FILE_NAME)).expect("db sha");
+        let wal_sha_before = sha256_file_hex(&data.join(WAL_FILE_NAME)).expect("wal sha");
+
+        // Two concurrent shared read-only snapshots coexist and see both checkpointed and WAL rows.
+        {
+            let (mut cat1, rep1) =
+                open_locked_readonly_catalog(&data, 16).expect("first shared readonly open");
+            assert!(rep1.replayed_pages > 0);
+            let (mut cat2, _) =
+                open_locked_readonly_catalog(&data, 16).expect("second shared readonly open");
+            assert_eq!(
+                scan_catalog_table_rows(&mut cat1, "kv")
+                    .expect("scan 1")
+                    .len(),
+                2
+            );
+            assert_eq!(
+                scan_catalog_table_rows(&mut cat2, "kv")
+                    .expect("scan 2")
+                    .len(),
+                2
+            );
+
+            // Exclusive writer must fail closed while shared readers hold the lock.
+            let writer_err =
+                Catalog::open(&data).expect_err("exclusive writer must block on shared lock");
+            assert!(
+                writer_err.message.contains("already locked"),
+                "unexpected error: {}",
+                writer_err.message
+            );
+        }
+
+        // Source files must be byte-for-byte untouched.
+        assert_eq!(
+            sha256_file_hex(&data.join(DB_FILE_NAME)).expect("db sha after"),
+            db_sha_before
+        );
+        assert_eq!(
+            sha256_file_hex(&data.join(WAL_FILE_NAME)).expect("wal sha after"),
+            wal_sha_before
+        );
+
+        // Shared reader must fail closed while an exclusive writer holds the lock.
+        {
+            let _writer = Catalog::open(&data).expect("exclusive writer after readers dropped");
+            let ro_err = open_locked_readonly_catalog(&data, 16)
+                .expect_err("shared readonly open must block on exclusive lock");
+            assert!(
+                ro_err.message.contains("already locked"),
+                "unexpected error: {}",
+                ro_err.message
+            );
+        }
+
+        // Shared reader succeeds again once the exclusive writer drops.
+        let (mut cat3, _) =
+            open_locked_readonly_catalog(&data, 16).expect("shared open after writer drop");
+        assert_eq!(
+            scan_catalog_table_rows(&mut cat3, "kv")
+                .expect("scan 3")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn backup_rejects_overlap_with_persisted_wal_archive_under_lock() {
+        let root = TestTempDir::new("bkp_persisted_overlap");
+        let data = root.path().join("data");
+        let arch = root.path().join("arch");
+        let nested_in_arch = arch.join("nested_backup");
+        let disjoint_backup = root.path().join("backup_ok");
+
+        {
+            let mut s = Session::with_owned_catalog(
+                SessionConfig::default(),
+                Catalog::open_with_config(
+                    &data,
+                    PersistentStoreConfig {
+                        wal_archive_dir: Some(arch.clone()),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .expect("open archiving"),
+            );
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            // Drop without flushing so pending WAL remains unarchived before backup runs.
+        }
+        assert!(data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+        let wal_sha_before = sha256_file_hex(&data.join(WAL_FILE_NAME)).expect("wal sha");
+
+        // Plain `backup_data_dir` (wal_archive_dir = None) must load persisted rustsql.archive.json
+        // under the exclusive lock and reject overlap with `arch` BEFORE WAL recovery/recycle or creating dst!
+        let err = backup_data_dir(&data, &nested_in_arch)
+            .expect_err("backup inside persisted WAL archive must fail");
+        assert!(
+            err.message.contains("overlap"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            !nested_in_arch.exists(),
+            "rejected backup must not create output directory"
+        );
+        assert_eq!(
+            sha256_file_hex(&data.join(WAL_FILE_NAME)).expect("wal sha unchanged"),
+            wal_sha_before,
+            "rejected backup must not touch or recycle source WAL"
+        );
+
+        let err_same =
+            backup_data_dir(&data, &arch).expect_err("backup equal to persisted archive must fail");
+        assert!(
+            err_same.message.contains("overlap"),
+            "unexpected error: {}",
+            err_same.message
+        );
+
+        // Disjoint backup target succeeds and archives pending WAL into persisted `arch`.
+        let manifest = backup_data_dir(&data, &disjoint_backup).expect("disjoint backup");
+        assert_eq!(manifest.total_rows, 1);
+        let arch_rep = verify_wal_archive_dir(&arch).expect("verify archive");
+        assert!(arch_rep.verified);
+        assert_eq!(arch_rep.segments.len(), 1);
     }
 }

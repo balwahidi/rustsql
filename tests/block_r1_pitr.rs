@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use rustsql::admin::{
     PitrRestoreOptions, archive_live_wal_snapshot, backup_data_dir,
-    backup_data_dir_with_wal_archive, disable_wal_archiving, parse_pitr_timestamp_utc,
-    prune_wal_archive_dir, restore_backup, restore_backup_pitr, verify_wal_archive_dir,
+    backup_data_dir_with_wal_archive, disable_wal_archiving, open_locked_readonly_catalog,
+    parse_pitr_timestamp_utc, prune_wal_archive_dir, restore_backup, restore_backup_pitr,
+    verify_wal_archive_dir,
 };
 use rustsql::storage::format::{
     PAGE_SIZE, PageHeader, PageType, Superblock, format_timeline_id_hex,
@@ -2450,4 +2451,424 @@ fn test_durable_nested_archive_dir_creation_and_file_collision_failure() {
 
     // Ensure `format_timeline_id_hex` helper works as expected in public exports.
     assert!(format_timeline_id_hex([0u8; 16]).is_none());
+}
+
+// ============================================================================
+// PR #14 Devin Review Round-2 Hardening Regression Tests (Findings R2-1 - R2-6)
+// ============================================================================
+
+/// Finding R2-1: Torn Page 0 superblock on an archive-bound database must still recover cleanly
+/// from a matching synced WAL Page 0 FPI, while rejecting a mismatched foreign WAL without
+/// mutating `rustsql.db` or publishing to the archive.
+#[test]
+fn test_torn_page0_recovers_with_matching_wal_and_rejects_foreign_wal_on_archive_bound_db() {
+    let root = TempDirGuard::new("pitr_torn_p0");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let foreign_data = root.path().join("foreign_data");
+    let foreign_archive = root.path().join("foreign_archive");
+
+    // 1. Create archive-bound DB, checkpoint seed, then commit an uncheckpointed write so
+    //    `rustsql.wal` contains a committed Page 0 FPI with matching timeline_id.
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(
+            &mut s,
+            "CREATE TABLE docs (id INT PRIMARY KEY, body VARCHAR(32))",
+        );
+        exec_ok(&mut s, "INSERT INTO docs VALUES (1, 'seed')");
+        s.flush().unwrap();
+        exec_ok(&mut s, "INSERT INTO docs VALUES (2, 'in_wal')");
+    }
+    let good_wal = fs::read(data.join(WAL_FILE_NAME)).unwrap();
+
+    // Also build a foreign DB with its own uncheckpointed WAL carrying a different timeline_id.
+    {
+        let mut sf = open_archiving_session(&foreign_data, &foreign_archive);
+        exec_ok(
+            &mut sf,
+            "CREATE TABLE docs (id INT PRIMARY KEY, body VARCHAR(32))",
+        );
+        exec_ok(&mut sf, "INSERT INTO docs VALUES (1, 'foreign_seed')");
+        sf.flush().unwrap();
+        exec_ok(&mut sf, "INSERT INTO docs VALUES (2, 'foreign_wal')");
+    }
+    let foreign_wal = fs::read(foreign_data.join(WAL_FILE_NAME)).unwrap();
+
+    // Tear Page 0 on `data/rustsql.db` (simulating power loss mid-checkpoint Page 0 write).
+    let db_path = data.join("rustsql.db");
+    let mut torn_db = fs::read(&db_path).unwrap();
+    for b in &mut torn_db[16..128] {
+        *b ^= 0xA5;
+    }
+    fs::write(&db_path, &torn_db).unwrap();
+
+    // 2a. With foreign WAL swapped in, reopen MUST fail closed and leave torn `rustsql.db` untouched!
+    fs::write(data.join(WAL_FILE_NAME), &foreign_wal).unwrap();
+    let err = Session::open(&data).expect_err("torn Page 0 with foreign WAL must fail closed");
+    assert!(
+        err.to_string().contains("timeline mismatch") || err.to_string().contains("torn Page 0"),
+        "expected timeline/torn-Page-0 error, got: {err}"
+    );
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        torn_db,
+        "failed torn Page 0 recovery against foreign WAL must not overwrite rustsql.db"
+    );
+
+    // 2b. With original matching WAL restored, reopen MUST heal torn Page 0 and recover all rows!
+    fs::write(data.join(WAL_FILE_NAME), &good_wal).unwrap();
+    let mut healed = Session::open(&data).expect("matching WAL must heal torn Page 0");
+    assert_eq!(
+        query_rows(&mut healed, "SELECT id, body FROM docs ORDER BY id"),
+        vec![
+            vec![Value::Int(1), Value::Text("seed".into())],
+            vec![Value::Int(2), Value::Text("in_wal".into())],
+        ]
+    );
+}
+
+/// Finding R2-2: Plain writable `restore_backup` forks a new 128-bit timeline ID and resets WAL,
+/// preventing a diverged copy's backup from accepting the source database's WAL archive.
+#[test]
+fn test_plain_restore_forks_timeline_and_rejects_source_wal_archive() {
+    let root = TempDirGuard::new("pitr_plain_restore_fork");
+    let orig = root.path().join("orig");
+    let orig_arch = root.path().join("orig_arch");
+    let b0 = root.path().join("b0");
+    let copy = root.path().join("copy");
+    let b_copy = root.path().join("b_copy");
+    let bad_target = root.path().join("bad_target");
+
+    {
+        let mut s = open_archiving_session(&orig, &orig_arch);
+        exec_ok(
+            &mut s,
+            "CREATE TABLE kv (id INT PRIMARY KEY, val VARCHAR(32))",
+        );
+        exec_ok(&mut s, "INSERT INTO kv VALUES (1, 'seed')");
+        s.flush().unwrap();
+    }
+    backup_data_dir_with_wal_archive(&orig, &b0, Some(&orig_arch)).unwrap();
+
+    // Plain writable restore into `copy`.
+    let rep = restore_backup(&b0, &copy).expect("plain restore succeeds");
+    assert!(rep.verified);
+
+    // Diverge `orig` and `copy` with identical shape & checkpoint counts, back up `copy`, then
+    // add another committed write on `orig`.
+    {
+        let mut s = open_archiving_session(&orig, &orig_arch);
+        exec_ok(&mut s, "UPDATE kv SET val = 'orig_v1' WHERE id = 1");
+        s.flush().unwrap();
+    }
+    {
+        let mut sc = Session::open(&copy).unwrap();
+        exec_ok(&mut sc, "UPDATE kv SET val = 'copy_v1' WHERE id = 1");
+        sc.flush().unwrap();
+    }
+    backup_data_dir(&copy, &b_copy).unwrap();
+    {
+        let mut s = open_archiving_session(&orig, &orig_arch);
+        exec_ok(&mut s, "INSERT INTO kv VALUES (2, 'orig_v2')");
+        s.flush().unwrap();
+    }
+
+    // PITR from `copy`'s backup against `orig`'s archive MUST fail closed on timeline mismatch!
+    let err = restore_backup_pitr(
+        &b_copy,
+        &orig_arch,
+        &bad_target,
+        &PitrRestoreOptions::latest(),
+    )
+    .expect_err("PITR from plain-restored copy's backup must reject source archive");
+    assert!(
+        err.to_string().contains("timeline mismatch"),
+        "expected timeline mismatch error, got: {err}"
+    );
+    assert!(!bad_target.exists());
+
+    // Opening `copy` directly against `orig_arch` must also fail closed!
+    let err_attach = Catalog::open_with_config(
+        &copy,
+        PersistentStoreConfig {
+            wal_archive_dir: Some(orig_arch.clone()),
+            ..PersistentStoreConfig::default()
+        },
+    )
+    .expect_err("plain-restored copy must not attach to source archive");
+    assert!(
+        err_attach.to_string().contains("timeline mismatch"),
+        "expected attach timeline mismatch, got: {err_attach}"
+    );
+}
+
+/// Finding R2-3: Standalone read-only CLI queries hold a shared OS directory lock and refuse to
+/// run while a live writer/server holds the exclusive lock, eliminating checkpoint snapshot races.
+#[test]
+fn test_standalone_readonly_cli_refuses_live_server_lock_no_checkpoint_race() {
+    let root = TempDirGuard::new("pitr_cli_shared_lock");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+
+    let mut live_session = open_archiving_session(&data, &archive);
+    exec_ok(&mut live_session, "CREATE TABLE t (id INT PRIMARY KEY)");
+    exec_ok(&mut live_session, "INSERT INTO t VALUES (1)");
+    live_session.flush().unwrap();
+    exec_ok(&mut live_session, "INSERT INTO t VALUES (42)");
+
+    // While `live_session` holds exclusive `rustsql.lock`, standalone SELECT MUST refuse!
+    let mut child = cli()
+        .arg("--data-dir")
+        .arg(&data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn locked standalone SELECT");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"SELECT id FROM t ORDER BY id;\n")
+        .unwrap();
+    let locked_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        locked_out.status.code(),
+        Some(2),
+        "standalone SELECT must refuse with exit 2 while writer holds lock: {locked_out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&locked_out.stderr);
+    assert!(
+        stderr.to_lowercase().contains("locked"),
+        "expected directory locked error, got: {stderr}"
+    );
+
+    // Once writer closes (leaving row 42 uncheckpointed in WAL), standalone SELECT succeeds cleanly
+    // without modifying `rustsql.db` or `rustsql.wal`.
+    drop(live_session);
+    let db_before = fs::read(data.join("rustsql.db")).unwrap();
+    let wal_before = fs::read(data.join(WAL_FILE_NAME)).unwrap();
+
+    let mut child2 = cli()
+        .arg("--data-dir")
+        .arg(&data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unlocked standalone SELECT");
+    child2
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"SELECT id FROM t ORDER BY id;\n")
+        .unwrap();
+    let ok_out = child2.wait_with_output().unwrap();
+    assert!(
+        ok_out.status.success(),
+        "unlocked SELECT failed: {ok_out:?}"
+    );
+    let stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(
+        stdout.contains("1\n42\n"),
+        "missing committed WAL row: {stdout}"
+    );
+    assert_eq!(fs::read(data.join("rustsql.db")).unwrap(), db_before);
+    assert_eq!(fs::read(data.join(WAL_FILE_NAME)).unwrap(), wal_before);
+}
+
+/// Finding R2-4: `recover_to_target` convenience API preflights all envelopes and target ordering
+/// before mutating `page_store`, so a rejected post-restart `tx_id` reset leaves `page_store`
+/// byte-for-byte unchanged and safe to retry at an earlier LSN cutoff.
+#[test]
+fn test_recover_to_target_preflight_leaves_page_store_unchanged_on_tx_id_reset() {
+    let mut sb = Superblock::new_empty();
+    sb.total_pages = 4;
+    sb.checkpoint_lsn = 1;
+    let p0 = sb.encode_page_with_lsn(1);
+    let p1_base = make_valid_leaf(1, 1, 0x10);
+    let p2_base = make_valid_leaf(2, 1, 0x20);
+    let p3_base = make_valid_leaf(3, 1, 0x30);
+
+    let mut store = MemPageStore::new();
+    store.write_page(0, &p0).unwrap();
+    store.write_page(1, &p1_base).unwrap();
+    store.write_page(2, &p2_base).unwrap();
+    store.write_page(3, &p3_base).unwrap();
+
+    let p1_tx1 = make_valid_leaf(1, 2, 0x11);
+    let p2_tx2 = make_valid_leaf(2, 4, 0x22);
+    let p3_reset = make_valid_leaf(3, 6, 0x33);
+
+    // Segment 1: tx_id=1 (page 1, commit LSN 3) and tx_id=2 (page 2, commit LSN 5).
+    let mut seg1 = Vec::new();
+    seg1.extend_from_slice(&WalHeader::new(1).encode());
+    encode_fpi_frame(&mut seg1, 1, 2, 1, 1, &p1_tx1);
+    encode_commit_frame(&mut seg1, 1, 3, 1);
+    encode_fpi_frame(&mut seg1, 1, 4, 2, 2, &p2_tx2);
+    encode_commit_frame(&mut seg1, 1, 5, 2);
+
+    // Segment 2: post-restart tx_id resets back to 1 (LSN 6..7)!
+    let mut seg2 = Vec::new();
+    seg2.extend_from_slice(&WalHeader::new(2).encode());
+    encode_fpi_frame(&mut seg2, 2, 6, 1, 3, &p3_reset);
+    encode_commit_frame(&mut seg2, 2, 7, 1);
+
+    let err = recover_to_target(
+        &mut store,
+        &[&seg1, &seg2],
+        PitrTarget::TargetTxId {
+            tx_id: 2,
+            inclusive: true,
+        },
+    )
+    .expect_err("post-restart tx_id reset must fail preflight");
+    assert!(err.to_string().contains("transaction IDs reset"), "{err}");
+
+    // Verify every page in `store` is STILL byte-for-byte identical to base!
+    let mut check = [0u8; PAGE_SIZE];
+    store.read_page(0, &mut check).unwrap();
+    assert_eq!(check, p0);
+    store.read_page(1, &mut check).unwrap();
+    assert_eq!(check, p1_base);
+    store.read_page(2, &mut check).unwrap();
+    assert_eq!(check, p2_base);
+    store.read_page(3, &mut check).unwrap();
+    assert_eq!(check, p3_base);
+
+    // Retrying with TargetLsn(3) (tx 1 only) MUST apply ONLY page 1 and leave page 2 at base!
+    let rep = recover_to_target(
+        &mut store,
+        &[&seg1, &seg2],
+        PitrTarget::TargetLsn {
+            lsn: 3,
+            inclusive: true,
+        },
+    )
+    .expect("retry at tx 1 LSN succeeds cleanly");
+    assert_eq!(rep.replayed_txs, 1);
+    store.read_page(1, &mut check).unwrap();
+    assert_eq!(check, p1_tx1);
+    store.read_page(2, &mut check).unwrap();
+    assert_eq!(check, p2_base, "page 2 must not retain stale tx 2 bytes");
+}
+
+/// Finding R2-5: Bounded disk-backed read-only snapshot executes point lookups inside a strict
+/// page cache budget much smaller than the total database size without mutating source files.
+#[test]
+fn test_bounded_readonly_snapshot_point_lookup_respects_tiny_page_cache_budget() {
+    let root = TempDirGuard::new("pitr_bounded_ro");
+    let data = root.path().join("data");
+
+    // Create a checkpointed database with >150 pages (~1.2+ MiB) plus 1 uncheckpointed WAL update.
+    {
+        let mut s = Session::open(&data).unwrap();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE blobs (id INT PRIMARY KEY, payload VARCHAR(4000) NOT NULL)",
+        );
+        let pad = "x".repeat(3500);
+        exec_ok(&mut s, "BEGIN");
+        for id in 1..=350 {
+            exec_ok(&mut s, &format!("INSERT INTO blobs VALUES ({id}, '{pad}')"));
+        }
+        exec_ok(&mut s, "COMMIT");
+        s.flush().unwrap();
+        // Leave one uncheckpointed WAL update to test overlay merge with disk-backed base.
+        exec_ok(
+            &mut s,
+            "UPDATE blobs SET payload = 'wal_updated_row_7' WHERE id = 7",
+        );
+    }
+
+    let db_path = data.join("rustsql.db");
+    let wal_path = data.join(WAL_FILE_NAME);
+    let db_len = fs::metadata(&db_path).unwrap().len();
+    assert!(
+        db_len >= 150 * PAGE_SIZE as u64,
+        "expected >= 150 pages on disk, got {db_len} bytes"
+    );
+    let db_before = fs::read(&db_path).unwrap();
+    let wal_before = fs::read(&wal_path).unwrap();
+
+    // Open with tiny 8-page cache (64 KiB << 1.2+ MiB database file)!
+    let (catalog, report) =
+        open_locked_readonly_catalog(&data, 8).expect("open bounded locked readonly catalog");
+    assert_eq!(report.replayed_txs, 1);
+    let mut ro_session = Session::with_owned_catalog(SessionConfig::default(), catalog);
+
+    assert_eq!(
+        query_rows(&mut ro_session, "SELECT payload FROM blobs WHERE id = 7"),
+        vec![vec![Value::Text("wal_updated_row_7".into())]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut ro_session,
+            "SELECT LENGTH(payload) FROM blobs WHERE id = 300"
+        ),
+        vec![vec![Value::BigInt(3500)]]
+    );
+
+    let metrics = ro_session.with_catalog(|c| c.persistent_store().unwrap().pager_metrics());
+    assert!(
+        metrics.cached_pages <= 8,
+        "read-only cache must stay bounded by max_cached_pages=8, got {}",
+        metrics.cached_pages
+    );
+    assert!(metrics.total_pages >= 150);
+
+    drop(ro_session);
+    assert_eq!(fs::read(&db_path).unwrap(), db_before);
+    assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+}
+
+/// Finding R2-6: Default `backup_data_dir` (without `--wal-archive-dir`) must reject a backup
+/// output directory that overlaps the database's persisted `rustsql.archive.json` binding—even
+/// when that archive directory is still empty—before any checkpoint or backup file is written.
+#[test]
+fn test_backup_without_archive_flag_rejects_overlap_with_persisted_empty_archive() {
+    let root = TempDirGuard::new("pitr_backup_persisted_overlap");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+
+    // Enable archiving, commit below checkpoint threshold, stop -> archive exists and is EMPTY!
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO t VALUES (1)");
+    }
+    assert!(
+        fs::read_dir(&archive).unwrap().next().is_none(),
+        "archive must still be empty before first checkpoint"
+    );
+
+    // 1. Direct API `backup_data_dir(&data, &archive)` MUST fail closed!
+    let err = backup_data_dir(&data, &archive)
+        .expect_err("backup into empty persisted archive dir must fail closed");
+    assert!(
+        err.to_string().contains("must not overlap"),
+        "expected overlap error, got: {err}"
+    );
+    assert!(
+        fs::read_dir(&archive).unwrap().next().is_none(),
+        "archive dir must remain completely empty after rejected backup"
+    );
+
+    // 2. CLI `rustsql backup --data-dir <data> --output <archive>` MUST also fail closed!
+    cli_fails(
+        cli()
+            .args(["backup", "--data-dir"])
+            .arg(&data)
+            .arg("--output")
+            .arg(&archive)
+            .output()
+            .unwrap(),
+        1,
+        "must not overlap",
+    );
+    assert!(
+        fs::read_dir(&archive).unwrap().next().is_none(),
+        "archive dir must still be completely empty after rejected CLI backup"
+    );
 }

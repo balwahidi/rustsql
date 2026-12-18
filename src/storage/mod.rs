@@ -27,8 +27,9 @@ pub use crate::storage::wal::{
     PersistedWalArchiveConfig, PitrReplayer, WAL_ARCHIVE_CONFIG_FILE, WAL_LIVE_SNAPSHOT_SUFFIX,
     archive_live_wal_snapshot_bytes, create_dir_all_durable, encode_checkpoint_with_timeline_frame,
     encode_commit_timed_with_timeline_frame, load_persisted_wal_archive_config,
-    remove_persisted_wal_archive_config, save_persisted_wal_archive_config, sync_dir_best_effort,
-    wal_live_snapshot_file_name, write_file_atomic_replace,
+    recover_with_expected_timeline, remove_persisted_wal_archive_config,
+    save_persisted_wal_archive_config, sync_dir_best_effort, wal_live_snapshot_file_name,
+    write_file_atomic_replace,
 };
 
 use crate::storage::btree::{BTree, BTreeStats};
@@ -446,6 +447,8 @@ pub struct PersistentStore {
     recovery_metrics: Arc<RecoveryMetrics>,
     /// Block O: lock-free mirror of `halted_error.is_some() || wal.is_halted()` for `/readyz`.
     halted_flag: Arc<AtomicBool>,
+    /// Resolved effective WAL archive directory bound to this store, if archiving is enabled.
+    wal_archive_dir: Option<PathBuf>,
 }
 
 pub(crate) fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
@@ -531,8 +534,22 @@ impl PersistentStore {
     /// Opens or creates a persistent database inside `data_dir` with explicit cache, tx, and WAL config.
     pub fn open_with_config(
         data_dir: impl AsRef<Path>,
-        mut config: PersistentStoreConfig,
+        config: PersistentStoreConfig,
     ) -> Result<Self, StorageError> {
+        Self::open_with_config_checked(data_dir, config, |_| Ok(()))
+    }
+
+    /// Opens or creates a persistent database inside `data_dir`, invoking `validate_archive` with
+    /// the resolved effective WAL archive directory while holding `rustsql.lock` and BEFORE
+    /// opening `rustsql.wal`, running WAL recovery/checkpoints, or creating any archive directory.
+    pub(crate) fn open_with_config_checked<F>(
+        data_dir: impl AsRef<Path>,
+        mut config: PersistentStoreConfig,
+        validate_archive: F,
+    ) -> Result<Self, StorageError>
+    where
+        F: FnOnce(Option<&Path>) -> Result<(), StorageError>,
+    {
         let dir = data_dir.as_ref();
         if let Some(ref archive_dir) = config.wal_archive_dir
             && paths_overlap_resolved(dir, archive_dir)
@@ -547,22 +564,31 @@ impl PersistentStore {
         // `rustsql.archive.json` so concurrent opens cannot race on archive binding state.
         let mut page_store = FilePageStore::open(dir)?;
         let persisted = load_persisted_wal_archive_config(dir)?;
+        let expected_persisted_tid = match persisted.as_ref().and_then(|p| p.timeline_id.as_deref())
+        {
+            Some(ptid) => Some(parse_timeline_id_hex(ptid)?),
+            None => None,
+        };
 
         if let Some(ref p) = persisted {
-            // Fail closed BEFORE WAL recovery/reset if `rustsql.db` Page 0 belongs to a
-            // different database timeline than the persisted `rustsql.archive.json` binding.
+            // Fail closed BEFORE WAL recovery/reset if `rustsql.db` has a readable Page 0
+            // belonging to a different database timeline than the persisted `rustsql.archive.json`
+            // binding. If Page 0 is torn or the file is unaligned (`raw_len`), defer to
+            // `wal::recover_with_expected_timeline` so a synced WAL Page 0 FPI can still heal it.
             if let Some(ref ptid) = p.timeline_id
-                && page_store.page_count()? > 0
+                && page_store.raw_len()? >= PAGE_SIZE as u64
             {
                 let mut page0 = Box::new([0u8; PAGE_SIZE]);
-                page_store.read_page(0, &mut page0)?;
-                let (sb, _) = Superblock::decode_without_size_check(&page0)?;
-                let db_tid_hex = format_timeline_id_hex(sb.timeline_id);
-                if db_tid_hex.as_deref() != Some(ptid.as_str()) {
-                    return Err(StorageError::CorruptWal(format!(
-                        "persisted archive config timeline_id mismatch: {WAL_ARCHIVE_CONFIG_FILE} expects '{ptid}', but database has '{}'",
-                        db_tid_hex.as_deref().unwrap_or("none"),
-                    )));
+                if page_store.read_page(0, &mut page0).is_ok()
+                    && let Ok((sb, _)) = Superblock::decode_without_size_check(&page0)
+                {
+                    let db_tid_hex = format_timeline_id_hex(sb.timeline_id);
+                    if db_tid_hex.as_deref() != Some(ptid.as_str()) {
+                        return Err(StorageError::CorruptWal(format!(
+                            "persisted archive config timeline_id mismatch: {WAL_ARCHIVE_CONFIG_FILE} expects '{ptid}', but database has '{}'",
+                            db_tid_hex.as_deref().unwrap_or("none"),
+                        )));
+                    }
                 }
             }
             match &config.wal_archive_dir {
@@ -594,10 +620,16 @@ impl PersistentStore {
             }
         }
 
+        validate_archive(config.wal_archive_dir.as_deref())?;
+
         let effective_archive_dir = config.wal_archive_dir.clone();
         let wal_store = FileWalStore::open(dir)?;
-        let (store, _report) =
-            Self::open_with_stores(Box::new(page_store), Box::new(wal_store), config)?;
+        let (store, _report) = Self::open_with_stores_inner(
+            Box::new(page_store),
+            Box::new(wal_store),
+            config,
+            expected_persisted_tid,
+        )?;
 
         let store_tid_hex = format_timeline_id_hex(store.timeline_id());
         if let Some(ref p) = persisted
@@ -633,31 +665,61 @@ impl PersistentStore {
     /// Runs Redo WAL recovery on raw `(page_store, wal_store)` BEFORE `Pager::open()`, then opens
     /// the verified database and returns `(PersistentStore, RecoveryReport)`.
     pub fn open_with_stores(
+        page_store: Box<dyn PageStore>,
+        wal_store: Box<dyn WalStore>,
+        config: PersistentStoreConfig,
+    ) -> Result<(Self, RecoveryReport), StorageError> {
+        Self::open_with_stores_inner(page_store, wal_store, config, None)
+    }
+
+    fn open_with_stores_inner(
         mut page_store: Box<dyn PageStore>,
         mut wal_store: Box<dyn WalStore>,
         config: PersistentStoreConfig,
+        expected_timeline_id: Option<[u8; 16]>,
     ) -> Result<(Self, RecoveryReport), StorageError> {
         let wal_archive_dir = config.wal_archive_dir;
         let archiving = wal_archive_dir.is_some();
-        if let Some(ref dir) = wal_archive_dir {
-            wal_store = Box::new(ArchivingWalStore::new(
-                wal_store,
-                WalArchiveConfig::new(dir.clone()),
-            )?);
-        }
+
         // 1. Crash recovery runs on raw stores BEFORE Pager::open() validates Page 0!
         let recovery_start = Instant::now();
-        let report = wal::recover(page_store.as_mut(), wal_store.as_mut())?;
+        let report = wal::recover_with_expected_timeline(
+            page_store.as_mut(),
+            wal_store.as_mut(),
+            expected_timeline_id,
+        )?;
         let recovery_duration_us = recovery_start
             .elapsed()
             .as_micros()
             .min(u128::from(u64::MAX)) as u64;
+
+        // Refuse to let `Pager::open` initialize a fresh random-timeline DB when a persisted
+        // archive config already binds this directory to a specific timeline ID.
+        if let Some(exp_tid) = expected_timeline_id
+            && page_store.raw_len()? == 0
+        {
+            return Err(StorageError::CorruptWal(format!(
+                "persisted archive config timeline_id mismatch: {WAL_ARCHIVE_CONFIG_FILE} expects '{}', but database file is empty",
+                format_timeline_id_hex(exp_tid).unwrap_or_default(),
+            )));
+        }
 
         // 2. Open Pager and verify Page 0 Superblock & catalog chain.
         let mut pager = Pager::open(page_store, config.max_cached_pages)?;
         pager.set_flush_on_drop(false);
         let db_timeline_id = pager.superblock().timeline_id;
         let db_timeline_hex = format_timeline_id_hex(db_timeline_id);
+
+        // Enforce expected timeline BEFORE checking/resetting WAL or publishing to archive.
+        if let Some(exp_tid) = expected_timeline_id
+            && db_timeline_id != exp_tid
+        {
+            return Err(StorageError::CorruptWal(format!(
+                "persisted archive config timeline_id mismatch: {WAL_ARCHIVE_CONFIG_FILE} expects '{}', but database has '{}'",
+                format_timeline_id_hex(exp_tid).unwrap_or_default(),
+                db_timeline_hex.as_deref().unwrap_or("none"),
+            )));
+        }
 
         let catalog_root = pager.superblock().catalog_root_page;
         let total_pages = pager.superblock().total_pages;
@@ -669,7 +731,7 @@ impl PersistentStore {
         };
 
         // Verify existing archive segments against this database's 128-bit timeline BEFORE any
-        // `wal_store.reset(...)` can archive or touch the archive directory.
+        // `ArchivingWalStore::new` or `wal_store.reset(...)` can create or touch the archive directory.
         let existing_archived = if let Some(ref arch) = wal_archive_dir {
             let archived = wal::list_archived_segments(arch)?;
             if report.needs_wal_init
@@ -710,6 +772,13 @@ impl PersistentStore {
         } else {
             None
         };
+
+        if let Some(ref dir) = wal_archive_dir {
+            wal_store = Box::new(ArchivingWalStore::new(
+                wal_store,
+                WalArchiveConfig::new(dir.clone()),
+            )?);
+        }
 
         let mut wal_generation = report.wal_generation;
         let mut seed_commit_ts_us = report.last_commit_ts_us;
@@ -793,6 +862,7 @@ impl PersistentStore {
             last_wal_page0: None,
             recovery_metrics,
             halted_flag: Arc::new(AtomicBool::new(false)),
+            wal_archive_dir,
         };
         if store.has_pending_drops()
             && let Err(err) = store.reclaim_all_pending_drops()
@@ -856,6 +926,7 @@ impl PersistentStore {
             last_wal_page0: None,
             recovery_metrics: Arc::new(RecoveryMetrics::default()),
             halted_flag: Arc::new(AtomicBool::new(false)),
+            wal_archive_dir: None,
         })
     }
 
@@ -866,6 +937,11 @@ impl PersistentStore {
     /// Returns this database's 128-bit timeline identifier (`[0; 16]` for legacy untimelined DBs).
     pub fn timeline_id(&self) -> [u8; 16] {
         self.pager.superblock().timeline_id
+    }
+
+    /// Returns the effective WAL archive directory bound to this store, if archiving is enabled.
+    pub fn effective_wal_archive_dir(&self) -> Option<&Path> {
+        self.wal_archive_dir.as_deref()
     }
 
     pub fn pager_mut(&mut self) -> &mut Pager {
