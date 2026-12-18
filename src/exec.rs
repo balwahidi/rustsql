@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 use crate::ast::{
     AggFunc, BinaryOp, CastType, CteDef, ExplainFormat, ExplainOptions, Expr, ExprKind, Ident,
     IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody, SelectProjectionItem, SelectStmt,
-    SetOpQuery, SortDirection, TableRef, TableSource, WindowFrame, WindowFrameBound,
+    SetOpQuery, SortDirection, SysVarScope, TableRef, TableSource, WindowFrame, WindowFrameBound,
     WindowFrameUnit, WindowFunc,
 };
 use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, Table, TableSchema, ViewDef, encode_storage_table_key,
-    resolve_database_in_set, resolve_table_key_in_map,
+    is_reserved_database_name, resolve_database_in_set, resolve_table_key_in_map,
 };
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::explain::{
@@ -112,13 +112,24 @@ pub struct SnapshotReadCtx<'a> {
     pub write_buf: Option<&'a TxWriteBuffer>,
 }
 
+/// Schema-segregated virtual read-only catalog views (`INFORMATION_SCHEMA` vs `performance_schema`).
+/// Prevents cross-schema leakage (e.g. querying `performance_schema` tables via `information_schema.*`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VirtualSchemas<'a> {
+    pub info_schema: Option<&'a BTreeMap<String, Table>>,
+    pub perf_schema: Option<&'a BTreeMap<String, Table>>,
+    /// When `true`, any direct or view-expanded reference to `performance_schema.*`
+    /// fails closed with `1044 / 42000` (`Access denied ... to database 'performance_schema'`).
+    pub perf_schema_denied: bool,
+}
+
 /// Unified table access facade across persistent (committed or in-memory) catalogs.
 pub enum QueryStore<'a> {
     Persistent {
         store: &'a mut PersistentStore,
         overlay: Option<&'a TxOverlay>,
         snapshot: Option<SnapshotReadCtx<'a>>,
-        virtual_tables: Option<&'a BTreeMap<String, Table>>,
+        virtual_schemas: VirtualSchemas<'a>,
     },
     InMemory {
         tables: &'a BTreeMap<String, Table>,
@@ -126,7 +137,7 @@ pub enum QueryStore<'a> {
         databases: &'a BTreeSet<String>,
         default_db: Option<&'a str>,
         snapshot: Option<SnapshotReadCtx<'a>>,
-        virtual_tables: Option<&'a BTreeMap<String, Table>>,
+        virtual_schemas: VirtualSchemas<'a>,
     },
 }
 
@@ -351,7 +362,7 @@ fn load_bound_table_rows(
             store.full_scan_projected(&bt.table_name, needed_mask, filter, None)
         }
         BoundTableSource::VirtualTable => Ok(store
-            .get_virtual_table(&bt.table_name)
+            .get_bound_virtual_table(bt)
             .map(|t| {
                 t.rows
                     .values()
@@ -397,6 +408,23 @@ fn key_in_bounds(
     true
 }
 
+fn lookup_virtual_table_ci<'a>(map: &'a BTreeMap<String, Table>, name: &str) -> Option<&'a Table> {
+    if let Some(tbl) = map.get(name) {
+        return Some(tbl);
+    }
+    let upper = name.to_ascii_uppercase();
+    if let Some(tbl) = map.get(&upper) {
+        return Some(tbl);
+    }
+    let lower = name.to_ascii_lowercase();
+    if let Some(tbl) = map.get(&lower) {
+        return Some(tbl);
+    }
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
 impl<'a> QueryStore<'a> {
     /// Resolves `req_db` (case-insensitively) to its canonical database name in this store.
     fn resolve_database_name(&self, req_db: &str) -> Option<String> {
@@ -428,23 +456,68 @@ impl<'a> QueryStore<'a> {
         }
     }
 
-    /// Looks up a synthesized `INFORMATION_SCHEMA` virtual table case-insensitively.
-    fn get_virtual_table(&self, name: &str) -> Option<&'a Table> {
-        let vt = match self {
-            Self::Persistent { virtual_tables, .. } | Self::InMemory { virtual_tables, .. } => {
-                (*virtual_tables)?
+    /// Returns the schema-segregated virtual catalog tables attached to this store.
+    #[inline]
+    pub fn virtual_schemas(&self) -> VirtualSchemas<'a> {
+        match self {
+            Self::Persistent {
+                virtual_schemas, ..
             }
-        };
-        if let Some(tbl) = vt.get(name) {
-            return Some(tbl);
+            | Self::InMemory {
+                virtual_schemas, ..
+            } => *virtual_schemas,
         }
-        let upper = name.to_ascii_uppercase();
-        if let Some(tbl) = vt.get(&upper) {
-            return Some(tbl);
+    }
+
+    /// Schema-segregated virtual table lookup with fail-closed `performance_schema` access gating.
+    /// Never resolves `performance_schema` tables under `information_schema` or vice versa, and
+    /// never matches tables in regular user databases.
+    pub fn get_virtual_table_in_schema(
+        &self,
+        schema: &str,
+        name: &str,
+        user: &str,
+        host: &str,
+        span: Option<Span>,
+    ) -> Result<Option<&'a Table>, SqlError> {
+        let vs = self.virtual_schemas();
+        if schema.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+            Ok(vs
+                .info_schema
+                .and_then(|m| lookup_virtual_table_ci(m, name)))
+        } else if schema.eq_ignore_ascii_case("PERFORMANCE_SCHEMA") {
+            if vs.perf_schema_denied {
+                return Err(SqlError::db_access_denied(
+                    user,
+                    host,
+                    "performance_schema",
+                    span,
+                ));
+            }
+            Ok(vs
+                .perf_schema
+                .and_then(|m| lookup_virtual_table_ci(m, name)))
+        } else {
+            Ok(None)
         }
-        vt.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
+    }
+
+    /// Looks up an already-bound virtual table within its bound schema (`bt.db_name`).
+    fn get_bound_virtual_table(&self, bt: &BoundTable) -> Option<&'a Table> {
+        let schema = bt.db_name.as_deref()?;
+        let vs = self.virtual_schemas();
+        if schema.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+            vs.info_schema
+                .and_then(|m| lookup_virtual_table_ci(m, &bt.table_name))
+        } else if schema.eq_ignore_ascii_case("PERFORMANCE_SCHEMA") {
+            if vs.perf_schema_denied {
+                return None;
+            }
+            vs.perf_schema
+                .and_then(|m| lookup_virtual_table_ci(m, &bt.table_name))
+        } else {
+            None
+        }
     }
 
     /// Zero-clone check returning `(table_id, has_local_writes, has_hist_changes, snap)` when a
@@ -2062,8 +2135,15 @@ enum ExpandedSelectKind<'a> {
 // Public Helpers Used by Session (System Vars, Coercion, Validation, DML)
 // ============================================================================
 
+/// Formats a microsecond `long_query_time` threshold as fixed 6-decimal seconds (`"1.000000"`)
+/// using exact integer arithmetic (zero floating-point precision loss).
+pub fn format_long_query_time_us(us: u64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
 pub fn resolve_sysvar(
     name: &str,
+    scope: Option<SysVarScope>,
     ctx: EvalCtx<'_>,
     span: Span,
 ) -> Result<(ColumnType, EvalValue<'static>), SqlError> {
@@ -2200,13 +2280,19 @@ pub fn resolve_sysvar(
             EvalValue::Int(i128::from(ctx.config.information_schema_stats_expiry)),
         ))
     } else if name.eq_ignore_ascii_case("long_query_time") {
-        // Block O: fixed 6-decimal seconds, session override else server default.
-        let ms = ctx
-            .config
-            .long_query_time_ms
-            .unwrap_or(ctx.config.server_long_query_time_ms);
-        let s = format!("{:.6}", ms as f64 / 1_000.0);
-        Ok((ColumnType::Varchar(32), EvalValue::Text(Cow::Owned(s))))
+        // Block O: fixed 6-decimal seconds; GLOBAL reads the live server threshold,
+        // SESSION/unscoped reads session override else server threshold.
+        let us = if scope == Some(SysVarScope::Global) {
+            ctx.config.server_long_query_time_us
+        } else {
+            ctx.config
+                .long_query_time_us
+                .unwrap_or(ctx.config.server_long_query_time_us)
+        };
+        Ok((
+            ColumnType::Varchar(32),
+            EvalValue::Text(Cow::Owned(format_long_query_time_us(us))),
+        ))
     } else if name.eq_ignore_ascii_case("slow_query_log") {
         // Block O: read-only server flag.
         let v: &'static str = if ctx.config.slow_query_log_enabled {
@@ -2226,10 +2312,17 @@ pub fn resolve_sysvar(
 
 /// Returns all known system variables sorted by lowercase name with MySQL 8.4 `SHOW VARIABLES`
 /// string formatting (`"ON"` / `"OFF"` for boolean flags, decimal strings for numeric settings).
-pub fn list_sysvars(ctx: EvalCtx<'_>) -> Vec<(&'static str, String)> {
+pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String)> {
     let on_off = |b: bool| -> String { if b { "ON".to_owned() } else { "OFF".to_owned() } };
     let lock_wait_secs = ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1);
     let iso = ctx.config.isolation_level.sysvar_str().to_owned();
+    let long_query_us = if global {
+        ctx.config.server_long_query_time_us
+    } else {
+        ctx.config
+            .long_query_time_us
+            .unwrap_or(ctx.config.server_long_query_time_us)
+    };
     let mut vars = vec![
         ("auto_increment_increment", "1".to_owned()),
         ("auto_increment_offset", "1".to_owned()),
@@ -2258,17 +2351,8 @@ pub fn list_sysvars(ctx: EvalCtx<'_>) -> Vec<(&'static str, String)> {
             ctx.config.information_schema_stats_expiry.to_string(),
         ),
         ("innodb_lock_wait_timeout", lock_wait_secs.to_string()),
-        (
-            // Block O: fixed 6-decimal seconds (session override else server default).
-            "long_query_time",
-            format!(
-                "{:.6}",
-                ctx.config
-                    .long_query_time_ms
-                    .unwrap_or(ctx.config.server_long_query_time_ms) as f64
-                    / 1_000.0
-            ),
-        ),
+        // Block O: fixed 6-decimal seconds (GLOBAL=server default, SESSION=override else server).
+        ("long_query_time", format_long_query_time_us(long_query_us)),
         ("lower_case_table_names", "0".to_owned()),
         (
             "max_allowed_packet",
@@ -2284,18 +2368,18 @@ pub fn list_sysvars(ctx: EvalCtx<'_>) -> Vec<(&'static str, String)> {
             ctx.config.net_write_timeout.to_string(),
         ),
         ("port", ctx.config.port.to_string()),
+        // Block O: read-only server slow-query log state.
+        ("slow_query_log", on_off(ctx.config.slow_query_log_enabled)),
+        (
+            "slow_query_log_file",
+            ctx.config.slow_query_log_file.clone().unwrap_or_default(),
+        ),
         ("socket", String::new()),
         ("sql_mode", ctx.config.effective_sql_mode()),
         ("sql_notes", on_off(ctx.config.sql_notes)),
         (
             "sql_quote_show_create",
             on_off(ctx.config.sql_quote_show_create),
-        ),
-        // Block O: read-only server slow-query log state.
-        ("slow_query_log", on_off(ctx.config.slow_query_log_enabled)),
-        (
-            "slow_query_log_file",
-            ctx.config.slow_query_log_file.clone().unwrap_or_default(),
         ),
         ("time_zone", "+00:00".to_owned()),
         ("transaction_isolation", iso.clone()),
@@ -3737,16 +3821,10 @@ pub fn eval_keyed_join_with_store(
                     rows.iter().map(|r| (None, r.clone())).collect()
                 }
                 BoundTableSource::Cte { rows } => rows.iter().map(|r| (None, r.clone())).collect(),
-                BoundTableSource::VirtualTable => {
-                    let vt_opt = match store_ref {
-                        QueryStore::InMemory { virtual_tables, .. }
-                        | QueryStore::Persistent { virtual_tables, .. } => *virtual_tables,
-                    };
-                    vt_opt
-                        .and_then(|vt| vt.get(&bt.table_name.to_ascii_lowercase()))
-                        .map(|t| t.rows.values().map(|r| (None, r.clone())).collect())
-                        .unwrap_or_default()
-                }
+                BoundTableSource::VirtualTable => store_ref
+                    .get_bound_virtual_table(bt)
+                    .map(|t| t.rows.values().map(|r| (None, r.clone())).collect())
+                    .unwrap_or_default(),
                 BoundTableSource::UserTable => Vec::new(),
             }
         }
@@ -6235,8 +6313,8 @@ fn validate_expr_full(
             })?;
             Ok(())
         }
-        ExprKind::SysVar { name, .. } => {
-            let _ = resolve_sysvar(name, ctx, expr.span)?;
+        ExprKind::SysVar { name, scope } => {
+            let _ = resolve_sysvar(name, *scope, ctx, expr.span)?;
             Ok(())
         }
         ExprKind::UserVar(_) => Ok(()),
@@ -7206,8 +7284,8 @@ fn infer_expr_type(
         }
         ExprKind::StrLit(s) => Ok((ColumnType::Varchar(s.chars().count() as u32), true)),
         ExprKind::HexLit(bytes) => Ok((ColumnType::VarBinary(bytes.len() as u32), true)),
-        ExprKind::SysVar { name, .. } => {
-            let (ct, _) = resolve_sysvar(name, ctx, expr.span)?;
+        ExprKind::SysVar { name, scope } => {
+            let (ct, _) = resolve_sysvar(name, *scope, ctx, expr.span)?;
             Ok((ct, true))
         }
         ExprKind::UserVar(name) => {
@@ -11660,8 +11738,8 @@ fn eval_expr_with_upsert<'a>(
         }
         ExprKind::StrLit(s) => Ok(EvalValue::Text(Cow::Borrowed(s.as_ref()))),
         ExprKind::HexLit(bytes) => Ok(EvalValue::Bytes(Cow::Borrowed(bytes.as_ref()))),
-        ExprKind::SysVar { name, .. } => {
-            let (_, val) = resolve_sysvar(name, ctx, expr.span)?;
+        ExprKind::SysVar { name, scope } => {
+            let (_, val) = resolve_sysvar(name, *scope, ctx, expr.span)?;
             Ok(val)
         }
         ExprKind::UserVar(name) => {
@@ -15837,29 +15915,39 @@ fn resolve_named_table(
     ctx: EvalCtx<'_>,
 ) -> Result<BoundTable, SqlError> {
     let has_explicit_alias = alias.is_some();
-    if let Some(s) = schema {
-        if s.name.eq_ignore_ascii_case("INFORMATION_SCHEMA")
-            || s.name.eq_ignore_ascii_case("PERFORMANCE_SCHEMA")
-        {
-            let tbl = store.get_virtual_table(name.name.as_ref()).ok_or_else(|| {
-                SqlError::unknown_table(&format!("{}.{}", s.name, name.name), Some(name.span))
+    let bind_virtual = |eff_schema: &str| -> Result<BoundTable, SqlError> {
+        let user = ctx.config.current_user.as_deref().unwrap_or("");
+        let tbl = store
+            .get_virtual_table_in_schema(
+                eff_schema,
+                name.name.as_ref(),
+                user,
+                &ctx.config.current_host,
+                Some(name.span),
+            )?
+            .ok_or_else(|| {
+                SqlError::unknown_table(&format!("{eff_schema}.{}", name.name), Some(name.span))
             })?;
-            let bound_alias = alias.map_or_else(
-                || name.name.as_ref().to_owned(),
-                |a| a.name.as_ref().to_owned(),
-            );
-            return Ok(BoundTable {
-                table_name: tbl.schema.name.clone(),
-                db_name: Some(s.name.as_ref().to_ascii_lowercase()),
-                alias: bound_alias,
-                has_explicit_alias,
-                schema: tbl.schema.clone(),
-                layout_mode: tbl.layout_mode,
-                has_pk_map: false,
-                col_offset,
-                nullable_from_join,
-                source: BoundTableSource::VirtualTable,
-            });
+        let bound_alias = alias.map_or_else(
+            || name.name.as_ref().to_owned(),
+            |a| a.name.as_ref().to_owned(),
+        );
+        Ok(BoundTable {
+            table_name: tbl.schema.name.clone(),
+            db_name: Some(eff_schema.to_ascii_lowercase()),
+            alias: bound_alias,
+            has_explicit_alias,
+            schema: tbl.schema.clone(),
+            layout_mode: tbl.layout_mode,
+            has_pk_map: false,
+            col_offset,
+            nullable_from_join,
+            source: BoundTableSource::VirtualTable,
+        })
+    };
+    if let Some(s) = schema {
+        if is_reserved_database_name(s.name.as_ref()) {
+            return bind_virtual(s.name.as_ref());
         }
         let Some(canonical_db) = store.resolve_database_name(s.name.as_ref()) else {
             return Err(SqlError::unknown_table(
@@ -15920,28 +16008,8 @@ fn resolve_named_table(
     let Some(cur_db) = ctx.config.database.as_deref() else {
         return Err(SqlError::no_database_selected(Some(name.span)));
     };
-    if cur_db.eq_ignore_ascii_case("INFORMATION_SCHEMA")
-        || cur_db.eq_ignore_ascii_case("PERFORMANCE_SCHEMA")
-    {
-        let tbl = store.get_virtual_table(name.name.as_ref()).ok_or_else(|| {
-            SqlError::unknown_table(&format!("{cur_db}.{}", name.name), Some(name.span))
-        })?;
-        let bound_alias = alias.map_or_else(
-            || name.name.as_ref().to_owned(),
-            |a| a.name.as_ref().to_owned(),
-        );
-        return Ok(BoundTable {
-            table_name: tbl.schema.name.clone(),
-            db_name: Some(cur_db.to_ascii_lowercase()),
-            alias: bound_alias,
-            has_explicit_alias,
-            schema: tbl.schema.clone(),
-            layout_mode: tbl.layout_mode,
-            has_pk_map: false,
-            col_offset,
-            nullable_from_join,
-            source: BoundTableSource::VirtualTable,
-        });
+    if is_reserved_database_name(cur_db) {
+        return bind_virtual(cur_db);
     }
     let Some(canonical_db) = store.resolve_database_name(cur_db) else {
         return Err(SqlError::unknown_table(
@@ -15988,7 +16056,7 @@ fn lookup_named_view(
     ctx: EvalCtx<'_>,
 ) -> Option<(String, ViewDef)> {
     let target_db = if let Some(s) = schema {
-        if s.name.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+        if is_reserved_database_name(s.name.as_ref()) {
             return None;
         }
         s.name.as_ref()
@@ -15999,7 +16067,7 @@ fn lookup_named_view(
             return None;
         }
         let cur_db = ctx.config.database.as_deref()?;
-        if cur_db.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+        if is_reserved_database_name(cur_db) {
             return None;
         }
         cur_db
@@ -18483,13 +18551,13 @@ pub fn try_execute_select_wire_text(
             TableSource::Derived(_) => return Ok(None),
             TableSource::Named {
                 schema: Some(s), ..
-            } if s.name.eq_ignore_ascii_case("INFORMATION_SCHEMA") => return Ok(None),
+            } if is_reserved_database_name(s.name.as_ref()) => return Ok(None),
             TableSource::Named { schema: None, .. }
                 if ctx
                     .config
                     .database
                     .as_deref()
-                    .is_some_and(|d| d.eq_ignore_ascii_case("INFORMATION_SCHEMA")) =>
+                    .is_some_and(is_reserved_database_name) =>
             {
                 return Ok(None);
             }
@@ -18535,7 +18603,7 @@ pub fn try_execute_select_wire_text(
             store,
             overlay: None,
             snapshot: None,
-            virtual_tables: None,
+            virtual_schemas: VirtualSchemas::default(),
         };
         let scope = build_query_scope_readonly(&qs, None, stmt, None, ctx, params, 0)?;
         let expanded =
@@ -20209,7 +20277,7 @@ fn execute_select_inner(
                             store.full_scan_projected(&t0_bt.table_name, t0_mask, None, None)?
                         }
                         BoundTableSource::VirtualTable => store
-                            .get_virtual_table(&t0_bt.table_name)
+                            .get_bound_virtual_table(t0_bt)
                             .map(|t| t.rows.values().cloned().collect())
                             .unwrap_or_default(),
                         BoundTableSource::Derived { rows } => rows.clone(),
@@ -20252,7 +20320,7 @@ fn execute_select_inner(
                             None,
                         )?,
                         BoundTableSource::VirtualTable => store
-                            .get_virtual_table(&inner_bt.table_name)
+                            .get_bound_virtual_table(inner_bt)
                             .map(|t| t.rows.values().cloned().collect())
                             .unwrap_or_default(),
                         BoundTableSource::Derived { rows } => rows.clone(),
@@ -27431,7 +27499,7 @@ fn execute_base_access(
     match &bt.source {
         BoundTableSource::VirtualTable => {
             let mut rows: Vec<Vec<Value>> = store
-                .get_virtual_table(&bt.table_name)
+                .get_bound_virtual_table(bt)
                 .map(|t| {
                     t.rows
                         .values()
@@ -27647,7 +27715,7 @@ fn bound_table_row_count(store: &mut QueryStore<'_>, bt: &BoundTable) -> Result<
     match &bt.source {
         BoundTableSource::UserTable => store.table_row_count(&bt.table_name),
         BoundTableSource::VirtualTable => Ok(store
-            .get_virtual_table(&bt.table_name)
+            .get_bound_virtual_table(bt)
             .map_or(0, |t| t.row_count() as u64)),
         BoundTableSource::Derived { rows } => Ok(rows.len() as u64),
         BoundTableSource::Cte { rows } => Ok(rows.len() as u64),
@@ -31145,5 +31213,143 @@ mod tests {
             b"%a%a%a%a%a%a%a%a%b",
             b'\\'
         ));
+    }
+
+    #[test]
+    fn format_long_query_time_us_exact_integer_arithmetic() {
+        assert_eq!(format_long_query_time_us(0), "0.000000");
+        assert_eq!(format_long_query_time_us(1), "0.000001");
+        assert_eq!(format_long_query_time_us(1_500), "0.001500");
+        assert_eq!(format_long_query_time_us(1_000_000), "1.000000");
+        assert_eq!(format_long_query_time_us(2_500_000), "2.500000");
+        assert_eq!(format_long_query_time_us(u64::MAX), "18446744073709.551615");
+    }
+
+    #[test]
+    fn virtual_schemas_enforce_schema_segregation_and_perf_schema_denial() {
+        let make_dummy = |name: &str| {
+            Table::new(TableSchema {
+                name: name.to_owned(),
+                columns: Vec::new(),
+                pk_index: None,
+                pk_columns: Vec::new(),
+                indexes: Vec::new(),
+                column_defaults: Vec::new(),
+                foreign_keys: Vec::new(),
+                check_constraints: Vec::new(),
+            })
+        };
+        let mut info = BTreeMap::new();
+        info.insert("TABLES".to_owned(), make_dummy("TABLES"));
+        let mut perf = BTreeMap::new();
+        perf.insert("data_locks".to_owned(), make_dummy("data_locks"));
+
+        let empty_tables = BTreeMap::new();
+        let dbs = BTreeSet::new();
+
+        // Allowed store: information_schema and performance_schema are strictly segregated.
+        let qs_ok = QueryStore::InMemory {
+            tables: &empty_tables,
+            views: None,
+            databases: &dbs,
+            default_db: None,
+            snapshot: None,
+            virtual_schemas: VirtualSchemas {
+                info_schema: Some(&info),
+                perf_schema: Some(&perf),
+                perf_schema_denied: false,
+            },
+        };
+        assert!(
+            qs_ok
+                .get_virtual_table_in_schema(
+                    "information_schema",
+                    "tables",
+                    "root",
+                    "localhost",
+                    None
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            qs_ok
+                .get_virtual_table_in_schema(
+                    "information_schema",
+                    "data_locks",
+                    "root",
+                    "localhost",
+                    None
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            qs_ok
+                .get_virtual_table_in_schema(
+                    "performance_schema",
+                    "DATA_LOCKS",
+                    "root",
+                    "localhost",
+                    None
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            qs_ok
+                .get_virtual_table_in_schema(
+                    "performance_schema",
+                    "TABLES",
+                    "root",
+                    "localhost",
+                    None
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            qs_ok
+                .get_virtual_table_in_schema("app", "data_locks", "root", "localhost", None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Denied store: performance_schema always fails closed with 1044/42000 while info_schema works.
+        let qs_denied = QueryStore::InMemory {
+            tables: &empty_tables,
+            views: None,
+            databases: &dbs,
+            default_db: None,
+            snapshot: None,
+            virtual_schemas: VirtualSchemas {
+                info_schema: Some(&info),
+                perf_schema: Some(&perf),
+                perf_schema_denied: true,
+            },
+        };
+        let err = qs_denied
+            .get_virtual_table_in_schema(
+                "performance_schema",
+                "data_locks",
+                "app",
+                "127.0.0.1",
+                None,
+            )
+            .expect_err("perf_schema_denied must reject performance_schema");
+        assert_eq!(err.errno, 1044);
+        assert_eq!(err.sqlstate, "42000");
+        assert!(
+            qs_denied
+                .get_virtual_table_in_schema(
+                    "information_schema",
+                    "TABLES",
+                    "app",
+                    "127.0.0.1",
+                    None
+                )
+                .unwrap()
+                .is_some()
+        );
     }
 }

@@ -701,7 +701,7 @@ pub struct WalMetrics {
     pub checkpoint_threshold_bytes: u64,
     /// Uncheckpointed WAL bytes (`0` right after a checkpoint).
     pub checkpoint_age_bytes: u64,
-    /// Wall-clock milliseconds since the last checkpoint while uncheckpointed data exists.
+    /// Wall-clock milliseconds since the oldest uncheckpointed WAL write (`0` when clean).
     pub checkpoint_age_ms: u64,
     pub uncheckpointed_page_frames: u64,
     pub pending_commits: u64,
@@ -766,8 +766,8 @@ struct GroupState {
     pending_bytes: usize,
     last_multi_at: Option<Instant>,
     last_sync_us: u64,
-    /// Block O: wall-clock instant of the last completed checkpoint (for checkpoint-age metrics).
-    last_checkpoint_at: Instant,
+    /// Block O: wall-clock instant of the first uncheckpointed WAL write since last checkpoint.
+    first_uncheckpointed_at: Option<Instant>,
     completed_tickets: HashMap<u64, Result<CommitResult, StorageError>>,
     metrics: WalMetrics,
 }
@@ -830,6 +830,8 @@ pub struct WalCoordinator {
     pending_bytes_atomic: AtomicUsize,
     checkpoint_wal_bytes: AtomicU64,
     checkpoint_in_progress: AtomicBool,
+    /// Block O: lock-free mirror of `state.halted_error.is_some()` so `is_halted()` never takes L3.
+    halted: AtomicBool,
 }
 
 impl fmt::Debug for WalCoordinator {
@@ -873,7 +875,11 @@ impl WalCoordinator {
                 wal_len,
                 uncheckpointed_page_frames: 0,
                 flushing: false,
-                last_checkpoint_at: Instant::now(),
+                first_uncheckpointed_at: if wal_len > WAL_HEADER_SIZE as u64 {
+                    Some(Instant::now())
+                } else {
+                    None
+                },
                 halted_error: None,
                 pending: Vec::new(),
                 pending_bytes: 0,
@@ -891,6 +897,7 @@ impl WalCoordinator {
             pending_bytes_atomic: AtomicUsize::new(0),
             checkpoint_wal_bytes: AtomicU64::new(checkpoint_wal_bytes.max(1)),
             checkpoint_in_progress: AtomicBool::new(false),
+            halted: AtomicBool::new(false),
         }
     }
 
@@ -917,22 +924,17 @@ impl WalCoordinator {
             .wal_len
     }
 
+    /// Lock-free halt check (never acquires `L3` `GroupState` mutex).
     pub fn is_halted(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .halted_error
-            .is_some()
+        self.halted.load(Ordering::Acquire)
     }
 
     pub fn metrics(&self) -> WalMetrics {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let checkpoint_age_bytes = st.wal_len.saturating_sub(WAL_HEADER_SIZE as u64);
-        let checkpoint_age_ms = if st.wal_len <= WAL_HEADER_SIZE as u64 {
-            0
-        } else {
-            st.last_checkpoint_at.elapsed().as_millis() as u64
-        };
+        let checkpoint_age_ms = st.first_uncheckpointed_at.map_or(0, |t| {
+            t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        });
         WalMetrics {
             wal_generation: st.wal_generation,
             wal_len: st.wal_len,
@@ -1117,6 +1119,7 @@ impl WalCoordinator {
     pub fn complete_halt(&self, ticket_ids: Vec<u64>, reason: String) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.halted_error = Some(reason.clone());
+        self.halted.store(true, Ordering::Release);
         for tid in ticket_ids {
             st.completed_tickets
                 .insert(tid, Err(StorageError::WalHalted(reason.clone())));
@@ -1288,7 +1291,8 @@ impl WalCoordinator {
                         },
                     }
                 }; // Release L4 BEFORE acquiring L2 or L3!
-                let io_us = io_start.elapsed().as_micros().clamp(20, 5_000) as u64;
+                let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                let ewma_io_us = raw_io_us.clamp(20, 5_000);
 
                 match io_outcome {
                     WalIoOutcome::Synced {
@@ -1297,14 +1301,17 @@ impl WalCoordinator {
                     } => match apply_action(WalPublishAction::Publish { commit_lsns }) {
                         Ok(dirty_pressure) => {
                             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            st.last_sync_us = (st.last_sync_us * 3 + io_us) / 4;
+                            st.last_sync_us = (st.last_sync_us * 3 + ewma_io_us) / 4;
                             st.synced_lsn = batch_max_lsn;
                             st.wal_len = new_wal_len;
+                            if st.wal_len > WAL_HEADER_SIZE as u64 {
+                                st.first_uncheckpointed_at.get_or_insert_with(Instant::now);
+                            }
                             st.metrics.commits += batch_len as u64;
                             st.metrics.sync_calls += 1;
-                            st.metrics.last_sync_us = io_us;
+                            st.metrics.last_sync_us = raw_io_us;
                             st.metrics.total_sync_us =
-                                st.metrics.total_sync_us.saturating_add(io_us);
+                                st.metrics.total_sync_us.saturating_add(raw_io_us);
                             st.metrics.group_batches += 1;
                             st.metrics.wal_bytes_written += written_bytes;
                             st.metrics.wal_fpi_frames += batch_fpi_frames;
@@ -1424,22 +1431,129 @@ impl WalCoordinator {
         let new_gen = wal_gen.saturating_add(1);
         let new_header = WalHeader::new(new_gen).encode();
 
+        let io_start = Instant::now();
         {
             let mut wal = self.io.lock().unwrap_or_else(PoisonError::into_inner);
             wal.append(&cp_bytes)?;
             wal.sync_data()?; // Checkpoint Sync #2
             wal.reset(&new_header)?; // Truncate + fresh RSQLWAL1 header + sync_all()
         }
+        let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.wal_generation = new_gen;
         st.synced_lsn = cp_frame_lsn;
         st.wal_len = WAL_HEADER_SIZE as u64;
         st.uncheckpointed_page_frames = 0;
-        st.last_checkpoint_at = Instant::now();
+        st.first_uncheckpointed_at = None;
         st.metrics.sync_calls += 1;
+        st.metrics.last_sync_us = raw_io_us;
+        st.metrics.total_sync_us = st.metrics.total_sync_us.saturating_add(raw_io_us);
         st.metrics.wal_bytes_written += cp_bytes.len() as u64;
         st.metrics.checkpoints += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::wal::MemWalStore;
+
+    struct SlowSyncWalStore {
+        inner: MemWalStore,
+        sync_delay: Duration,
+    }
+
+    impl WalStore for SlowSyncWalStore {
+        fn len(&self) -> Result<u64, StorageError> {
+            self.inner.len()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+            self.inner.read_at(offset, buf)
+        }
+        fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+            self.inner.append(bytes)
+        }
+        fn sync_data(&mut self) -> Result<(), StorageError> {
+            std::thread::sleep(self.sync_delay);
+            self.inner.sync_data()
+        }
+        fn sync_all(&mut self) -> Result<(), StorageError> {
+            self.inner.sync_all()
+        }
+        fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+            self.inner.truncate(new_len)
+        }
+        fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+            self.inner.reset(header)
+        }
+    }
+
+    #[test]
+    fn wal_metrics_unclamped_sync_us_idle_checkpoint_age_and_lock_free_halted() {
+        let mut mem = MemWalStore::new();
+        let hdr = WalHeader::new(1).encode();
+        mem.reset(&hdr).unwrap();
+        let store = SlowSyncWalStore {
+            inner: mem,
+            sync_delay: Duration::from_millis(8),
+        };
+        let gate = Arc::new(WriteGate::new());
+        let wal = Arc::new(WalCoordinator::new(
+            Box::new(store),
+            gate,
+            1,
+            1,
+            1,
+            0,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        ));
+
+        // Idle period before any write must NOT accumulate checkpoint_age_ms.
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(wal.metrics().checkpoint_age_ms, 0);
+
+        // Slow sync (> 5ms) must be recorded unclamped in metrics, while EWMA stays clamped.
+        let mut page = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
+        let enq = wal
+            .enqueue_commit(vec![(1, page)], None, None, |_| None)
+            .unwrap();
+        wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
+
+        let m1 = wal.metrics();
+        assert!(
+            m1.last_sync_us > 5_000,
+            "expected unclamped last_sync_us > 5000, got {}",
+            m1.last_sync_us
+        );
+        assert_eq!(m1.total_sync_us, m1.last_sync_us);
+        // Checkpoint age starts at first write, NOT at coordinator construction (80ms earlier).
+        assert!(
+            m1.checkpoint_age_ms < 60,
+            "checkpoint_age_ms spiked after idle: {}",
+            m1.checkpoint_age_ms
+        );
+
+        // Checkpoint recycle times its sync_data/reset and resets checkpoint_age_ms back to 0.
+        let prev_total = m1.total_sync_us;
+        wal.record_checkpoint_and_recycle(enq.commit_lsn).unwrap();
+        let m2 = wal.metrics();
+        assert_eq!(m2.checkpoint_age_ms, 0);
+        assert!(m2.last_sync_us > 5_000);
+        assert!(m2.total_sync_us >= prev_total + m2.last_sync_us);
+
+        // Lock-free is_halted() must NOT acquire L3 state lock.
+        {
+            let _hold_l3 = wal.state.lock().unwrap();
+            assert!(!wal.is_halted());
+        }
+        wal.complete_halt(Vec::new(), "injected halt".to_owned());
+        {
+            let _hold_l3 = wal.state.lock().unwrap();
+            assert!(wal.is_halted());
+        }
     }
 }

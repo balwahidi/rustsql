@@ -291,13 +291,16 @@ impl LoopbackServer {
         let next_conn_id = Arc::new(AtomicU32::new(1));
 
         // Block O: build the observability registry first — fails fast when the slow-query
-        // log path cannot be opened/created.
+        // log path cannot be opened/created. Always apply `config.long_query_time_ms` even
+        // when the slow-query log file is disabled so `Slow_queries` / `@@long_query_time`
+        // honor `--long-query-time-ms` / `with_long_query_time_ms`.
         let slow_cfg = config.slow_query_log.as_ref().map(|path| SlowQueryConfig {
             path: path.clone(),
             long_query_time_ms: config.long_query_time_ms,
             max_file_bytes: DEFAULT_MAX_SLOW_LOG_BYTES,
         });
         let observability = ObservabilityRegistry::new(slow_cfg)?;
+        observability.set_long_query_time_ms(config.long_query_time_ms);
 
         // Block O: optional loopback metrics/health HTTP server (never touches L2 on scrapes).
         let metrics_server = match config.metrics_port {
@@ -336,6 +339,7 @@ impl LoopbackServer {
                             if accept_shutdown.load(Ordering::Acquire) {
                                 break;
                             }
+                            thread::sleep(Duration::from_millis(10));
                             continue;
                         }
                     };
@@ -351,7 +355,9 @@ impl LoopbackServer {
                         let err = SqlError::too_many_connections();
                         let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        let _ = write_packet(&mut stream, 0, &pkt);
+                        if write_packet(&mut stream, 0, &pkt).is_ok() {
+                            accept_observability.record_bytes_out((pkt.len() + 4) as u64);
+                        }
                         let _ = stream.flush();
                         let _ = stream.shutdown(std::net::Shutdown::Write);
                         drop(stream);
@@ -462,13 +468,14 @@ impl LoopbackServer {
     /// Signals the listener to stop accepting new connections, joins the accept thread, and
     /// flushes/syncs the catalog cleanly.
     pub fn shutdown(&mut self) {
-        // Stop the metrics server FIRST so `/readyz` flips to shutting_down and the metrics
-        // port is released immediately.
+        // Flip the shutdown flag FIRST so any concurrent `/readyz` or `/metrics` scrape
+        // observes `shutting_down: true`, then shut down the metrics HTTP server and wake
+        // the blocking MySQL `TcpListener::accept()` call cleanly.
+        let first = !self.shutdown.swap(true, Ordering::AcqRel);
         if let Some(mut m) = self.metrics_server.take() {
             m.shutdown();
         }
-        if !self.shutdown.swap(true, Ordering::AcqRel) {
-            // Wake the blocking `TcpListener::accept()` call cleanly.
+        if first {
             let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(250));
         }
         if let Some(handle) = self.accept_thread.take() {

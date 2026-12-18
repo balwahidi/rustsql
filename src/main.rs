@@ -66,7 +66,7 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR>\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR>\n  \
            rustsql verify --backup-dir <BACKUP_DIR>\n  \
@@ -98,6 +98,9 @@ fn print_root_help() {
     );
 }
 
+/// Maximum allowed `--long-query-time-ms` value (365 days in ms, matching SQL `SET long_query_time`).
+const MAX_LONG_QUERY_TIME_MS: u64 = 31_536_000_000;
+
 fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut port: Option<u16> = None;
     let mut user: Option<String> = None;
@@ -117,195 +120,59 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
-        match arg {
-            "-h" | "--help" => {
-                print_root_help();
-                return Ok(CliCommand::Help);
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--password") || flag_matches(arg, "-p") {
+            return Err(
+                "Password must be supplied via the RUSTSQL_PASSWORD environment variable, not command-line arguments"
+                    .to_owned(),
+            );
+        } else if flag_matches(arg, "--port") {
+            port = Some(parse_flag_num(args, &mut i, "--port")?);
+        } else if flag_matches(arg, "--user") {
+            user = Some(take_raw_flag_value(args, &mut i, "--user")?.to_owned());
+        } else if flag_matches(arg, "--database") {
+            database = Some(take_raw_flag_value(args, &mut i, "--database")?.to_owned());
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--max-connections") {
+            let parsed: usize = parse_flag_num(args, &mut i, "--max-connections")?;
+            if parsed == 0 {
+                return Err("--max-connections must be at least 1".to_owned());
             }
-            "--password" | "-p" => {
-                return Err(
-                    "Password must be supplied via the RUSTSQL_PASSWORD environment variable, not command-line arguments"
-                        .to_owned(),
-                );
+            max_connections = parsed;
+        } else if flag_matches(arg, "--max-packet-bytes") {
+            let parsed: usize = parse_flag_num(args, &mut i, "--max-packet-bytes")?;
+            if parsed < 64 {
+                return Err("--max-packet-bytes must be at least 64".to_owned());
             }
-            "--port" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --port".to_owned())?;
-                let parsed = raw
-                    .parse::<u16>()
-                    .map_err(|_| format!("Invalid --port value: '{raw}'"))?;
-                port = Some(parsed);
+            max_packet_bytes = Some(parsed);
+        } else if flag_matches(arg, "--tls-cert") {
+            tls_cert = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-cert")?));
+        } else if flag_matches(arg, "--tls-key") {
+            tls_key = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-key")?));
+        } else if flag_matches(arg, "--max-execution-time-ms") {
+            let parsed: u64 = parse_flag_num(args, &mut i, "--max-execution-time-ms")?;
+            max_execution_time_ms = (parsed > 0).then_some(parsed);
+        } else if flag_matches(arg, "--metrics-port") {
+            metrics_port = Some(parse_flag_num(args, &mut i, "--metrics-port")?);
+        } else if flag_matches(arg, "--slow-query-log") {
+            slow_query_log = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--slow-query-log",
+            )?));
+        } else if flag_matches(arg, "--long-query-time-ms") {
+            let parsed: u64 = parse_flag_num(args, &mut i, "--long-query-time-ms")?;
+            if parsed > MAX_LONG_QUERY_TIME_MS {
+                return Err(format!(
+                    "--long-query-time-ms must be <= {MAX_LONG_QUERY_TIME_MS}"
+                ));
             }
-            "--user" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --user".to_owned())?;
-                user = Some(raw.clone());
-            }
-            "--database" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --database".to_owned())?;
-                database = Some(raw.clone());
-            }
-            "--data-dir" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --data-dir".to_owned())?;
-                if raw.is_empty() {
-                    return Err("--data-dir must not be empty".to_owned());
-                }
-                data_dir = Some(PathBuf::from(raw));
-            }
-            other if other.starts_with("--data-dir=") => {
-                let raw = &other["--data-dir=".len()..];
-                if raw.is_empty() {
-                    return Err("--data-dir must not be empty".to_owned());
-                }
-                data_dir = Some(PathBuf::from(raw));
-            }
-            "--max-connections" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --max-connections".to_owned())?;
-                let parsed = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("Invalid --max-connections value: '{raw}'"))?;
-                if parsed == 0 {
-                    return Err("--max-connections must be at least 1".to_owned());
-                }
-                max_connections = parsed;
-            }
-            "--max-packet-bytes" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --max-packet-bytes".to_owned())?;
-                let parsed = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("Invalid --max-packet-bytes value: '{raw}'"))?;
-                if parsed < 64 {
-                    return Err("--max-packet-bytes must be at least 64".to_owned());
-                }
-                max_packet_bytes = Some(parsed);
-            }
-            // Stage 7: TLS and max_execution_time_ms flags.
-            "--tls-cert" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --tls-cert".to_owned())?;
-                if raw.is_empty() {
-                    return Err("--tls-cert must not be empty".to_owned());
-                }
-                tls_cert = Some(PathBuf::from(raw));
-            }
-            other if other.starts_with("--tls-cert=") => {
-                let raw = &other["--tls-cert=".len()..];
-                if raw.is_empty() {
-                    return Err("--tls-cert must not be empty".to_owned());
-                }
-                tls_cert = Some(PathBuf::from(raw));
-            }
-            "--tls-key" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --tls-key".to_owned())?;
-                if raw.is_empty() {
-                    return Err("--tls-key must not be empty".to_owned());
-                }
-                tls_key = Some(PathBuf::from(raw));
-            }
-            other if other.starts_with("--tls-key=") => {
-                let raw = &other["--tls-key=".len()..];
-                if raw.is_empty() {
-                    return Err("--tls-key must not be empty".to_owned());
-                }
-                tls_key = Some(PathBuf::from(raw));
-            }
-            "--max-execution-time-ms" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --max-execution-time-ms".to_owned())?;
-                let parsed = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("Invalid --max-execution-time-ms value: '{raw}'"))?;
-                max_execution_time_ms = (parsed > 0).then_some(parsed);
-            }
-            other if other.starts_with("--max-execution-time-ms=") => {
-                let raw = &other["--max-execution-time-ms=".len()..];
-                let parsed = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("Invalid --max-execution-time-ms value: '{raw}'"))?;
-                max_execution_time_ms = (parsed > 0).then_some(parsed);
-            }
-            // Block O: observability flags.
-            "--metrics-port" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --metrics-port".to_owned())?;
-                let parsed = raw
-                    .parse::<u16>()
-                    .map_err(|_| format!("Invalid --metrics-port value: '{raw}'"))?;
-                metrics_port = Some(parsed);
-            }
-            other if other.starts_with("--metrics-port=") => {
-                let raw = &other["--metrics-port=".len()..];
-                let parsed = raw
-                    .parse::<u16>()
-                    .map_err(|_| format!("Invalid --metrics-port value: '{raw}'"))?;
-                metrics_port = Some(parsed);
-            }
-            "--slow-query-log" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --slow-query-log".to_owned())?;
-                if raw.is_empty() {
-                    return Err("--slow-query-log must not be empty".to_owned());
-                }
-                slow_query_log = Some(PathBuf::from(raw));
-            }
-            other if other.starts_with("--slow-query-log=") => {
-                let raw = &other["--slow-query-log=".len()..];
-                if raw.is_empty() {
-                    return Err("--slow-query-log must not be empty".to_owned());
-                }
-                slow_query_log = Some(PathBuf::from(raw));
-            }
-            "--long-query-time-ms" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --long-query-time-ms".to_owned())?;
-                let parsed = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("Invalid --long-query-time-ms value: '{raw}'"))?;
-                long_query_time_ms = Some(parsed);
-            }
-            other if other.starts_with("--long-query-time-ms=") => {
-                let raw = &other["--long-query-time-ms=".len()..];
-                let parsed = raw
-                    .parse::<u64>()
-                    .map_err(|_| format!("Invalid --long-query-time-ms value: '{raw}'"))?;
-                long_query_time_ms = Some(parsed);
-            }
-            other if other.starts_with("--password=") || other.starts_with("-p=") => {
-                return Err(
-                    "Password must be supplied via the RUSTSQL_PASSWORD environment variable, not command-line arguments"
-                        .to_owned(),
-                );
-            }
-            other => return Err(format!("Unknown serve option: {other}")),
+            long_query_time_ms = Some(parsed);
+        } else {
+            return Err(format!("Unknown serve option: {arg}"));
         }
         i += 1;
     }
@@ -359,28 +226,46 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Serve(config))
 }
 
-fn take_flag_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+fn take_raw_flag_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<&'a str, String> {
     if let Some(rest) = args[*idx]
         .strip_prefix(flag)
         .and_then(|s| s.strip_prefix('='))
     {
-        if rest.is_empty() {
-            return Err(format!("{flag} must not be empty"));
-        }
         return Ok(rest);
     }
     *idx += 1;
-    let raw = args
-        .get(*idx)
-        .ok_or_else(|| format!("Missing value for {flag}"))?;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("Missing value for {flag}"))
+}
+
+fn take_flag_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    let raw = take_raw_flag_value(args, idx, flag)?;
     if raw.is_empty() {
         return Err(format!("{flag} must not be empty"));
     }
-    Ok(raw.as_str())
+    Ok(raw)
+}
+
+fn parse_flag_num<T: std::str::FromStr>(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<T, String> {
+    let raw = take_raw_flag_value(args, idx, flag)?;
+    raw.parse::<T>()
+        .map_err(|_| format!("Invalid {flag} value: '{raw}'"))
 }
 
 fn flag_matches(arg: &str, flag: &str) -> bool {
-    arg == flag || arg.starts_with(&format!("{flag}="))
+    arg == flag
+        || arg
+            .strip_prefix(flag)
+            .is_some_and(|rest| rest.starts_with('='))
 }
 
 fn parse_backup_args(args: &[String]) -> Result<CliCommand, String> {
@@ -675,32 +560,20 @@ fn parse_args() -> Result<CliCommand, String> {
 
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--continue-on-error" => continue_on_error = true,
-            "--found-rows" => config.found_rows = true,
-            "--no-backslash-escapes" => config.no_backslash_escapes = true,
-            "--data-dir" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| "Missing value for --data-dir".to_owned())?;
-                if raw.is_empty() {
-                    return Err("--data-dir must not be empty".to_owned());
-                }
-                data_dir = Some(PathBuf::from(raw));
-            }
-            other if other.starts_with("--data-dir=") => {
-                let raw = &other["--data-dir=".len()..];
-                if raw.is_empty() {
-                    return Err("--data-dir must not be empty".to_owned());
-                }
-                data_dir = Some(PathBuf::from(raw));
-            }
-            "-h" | "--help" => {
-                print_root_help();
-                return Ok(CliCommand::Help);
-            }
-            other => return Err(format!("Unknown option: {other}")),
+        let arg = args[i].as_str();
+        if arg == "--continue-on-error" {
+            continue_on_error = true;
+        } else if arg == "--found-rows" {
+            config.found_rows = true;
+        } else if arg == "--no-backslash-escapes" {
+            config.no_backslash_escapes = true;
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(&args, &mut i, "--data-dir")?));
+        } else if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else {
+            return Err(format!("Unknown option: {arg}"));
         }
         i += 1;
     }
@@ -776,25 +649,26 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         }
     };
 
-    let ready_line = format!(
-        "{{\"ready\":true,\"host\":\"127.0.0.1\",\"port\":{},\"database\":\"{}\",\"tls\":{}}}",
+    let mut ready_line = format!(
+        "{{\"ready\":true,\"host\":\"127.0.0.1\",\"port\":{},\"database\":\"{}\",\"tls\":{}",
         server.port(),
         json_escape(server.database()),
         server.tls_enabled()
     );
+    if let Some(maddr) = server.metrics_addr() {
+        use std::fmt::Write as _;
+        let _ = write!(ready_line, ",\"metrics_port\":{}", maddr.port());
+    }
+    ready_line.push('}');
     let stdout = io::stdout();
     let mut handle = stdout.lock();
     if writeln!(handle, "{ready_line}").is_err() || handle.flush().is_err() {
         return ExitCode::from(2);
     }
-    if let Some(maddr) = server.metrics_addr() {
-        let _ = writeln!(
-            handle,
-            "Metrics HTTP: http://{maddr}/metrics (healthz, readyz)"
-        );
-        let _ = handle.flush();
-    }
     drop(handle);
+    if let Some(maddr) = server.metrics_addr() {
+        eprintln!("Metrics HTTP: http://{maddr}/metrics (healthz, readyz)");
+    }
 
     loop {
         thread::park();
@@ -1134,5 +1008,58 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn serve_rejects_out_of_range_long_query_time_ms() {
+        let err = parse_serve_args(&s(&[
+            "--port=0",
+            "--user=root",
+            "--database=db",
+            "--long-query-time-ms=31536000001",
+        ]))
+        .err()
+        .expect("should reject > 31_536_000_000");
+        assert!(err.contains("31536000000"), "unexpected error: {err}");
+
+        let err2 = parse_serve_args(&s(&[
+            "--port",
+            "0",
+            "--user",
+            "root",
+            "--database",
+            "db",
+            "--long-query-time-ms",
+            "999999999999",
+        ]))
+        .err()
+        .expect("should reject space-separated > max");
+        assert!(err2.contains("31536000000"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn flag_helpers_handle_both_forms() {
+        let args = s(&["--metrics-port=9100", "--long-query-time-ms", "250"]);
+        let mut i = 0;
+        assert!(flag_matches(&args[i], "--metrics-port"));
+        assert!(!flag_matches(&args[i], "--metrics"));
+        let port: u16 = parse_flag_num(&args, &mut i, "--metrics-port").unwrap();
+        assert_eq!(port, 9100);
+        assert_eq!(i, 0);
+
+        i += 1;
+        assert!(flag_matches(&args[i], "--long-query-time-ms"));
+        let ms: u64 = parse_flag_num(&args, &mut i, "--long-query-time-ms").unwrap();
+        assert_eq!(ms, 250);
+        assert_eq!(i, 2);
     }
 }

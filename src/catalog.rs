@@ -10,7 +10,9 @@ use crate::storage::format::{
     DecodedLocator, StorageError, decode_secondary_index_key, encode_u64_key, next_prefix_key,
     pack_row_id,
 };
-use crate::storage::lock_mgr::{LockManagerMetrics, RowLockManager, SchemaLock};
+use crate::storage::lock_mgr::{
+    ActiveLockSnapshot, LockManagerMetrics, LockWaitSnapshot, RowLockManager, SchemaLock,
+};
 use crate::storage::mvcc::{
     BeforeImage, MvccMetrics, MvccVersionStore, RowMutation, TxWriteBuffer,
 };
@@ -2537,6 +2539,16 @@ impl SharedCatalog {
 
     pub fn lock_metrics(&self) -> LockManagerMetrics {
         self.lock_mgr.metrics()
+    }
+
+    /// Block O: bounded snapshot of granted + waiting locks for `performance_schema.data_locks`.
+    pub fn snapshot_active_locks(&self, limit: usize) -> Vec<ActiveLockSnapshot> {
+        self.lock_mgr.snapshot_active_locks(limit)
+    }
+
+    /// Block O: bounded snapshot of wait-for edges for `performance_schema.data_lock_waits`.
+    pub fn snapshot_lock_waits(&self, limit: usize) -> Vec<LockWaitSnapshot> {
+        self.lock_mgr.snapshot_lock_waits(limit)
     }
 
     /// Block O: lock-free pager metrics snapshot; `None` for in-memory catalogs. Never takes `L2`.

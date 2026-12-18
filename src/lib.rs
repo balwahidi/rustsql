@@ -15,6 +15,7 @@ pub mod lexer;
 pub mod metrics_http;
 pub mod observability;
 pub mod parser;
+pub mod perf_schema;
 pub mod protocol;
 pub mod regex;
 pub mod server;
@@ -49,8 +50,10 @@ pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;
 pub use metrics_http::MetricsHttpServer;
 pub use observability::{
-    DigestSnapshot, LatencyHistogramSnapshot, ObservabilityRegistry, RegistryCounterSnapshot,
-    SlowQueryConfig,
+    DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_LONG_QUERY_TIME_US, DEFAULT_MAX_SLOW_LOG_BYTES,
+    DigestSnapshot, LatencyHistogramSnapshot, ObservabilityRegistry, QueryEvent,
+    RegistryCounterSnapshot, SimpleCommand, SlowQueryConfig, StatementKind, classify_sql_statement,
+    normalize_sql_digest, normalize_sql_digest_with_mode,
 };
 pub use parser::parse_statement;
 pub use protocol::{

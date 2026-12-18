@@ -15,7 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustsql::MYSQL_TYPE_LONG;
-use rustsql::json::parse_json;
+use rustsql::binary_proto::COM_RESET_CONNECTION;
+use rustsql::json::{JsonKey, JsonValue, parse_json};
 use rustsql::metrics_http::MetricsHttpServer;
 use rustsql::observability::{ObservabilityRegistry, QueryEvent, SlowQueryConfig, StatementKind};
 use rustsql::protocol::{
@@ -139,6 +140,128 @@ fn metric_value_labeled(body: &str, name: &str, label: &str) -> Option<f64> {
         }
     }
     None
+}
+
+fn metric_sum_family(body: &str, name: &str) -> f64 {
+    let mut sum = 0.0;
+    for line in body.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let metric = parts.next().unwrap_or("");
+        let base = metric.split('{').next().unwrap_or("");
+        if base == name
+            && let Some(v) = parts.next().and_then(|s| s.parse::<f64>().ok())
+        {
+            sum += v;
+        }
+    }
+    sum
+}
+
+fn poll_until<F>(timeout: Duration, interval: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(interval);
+    }
+}
+
+fn validate_slow_log_record(line: &str) {
+    let parsed =
+        parse_json(line, None).unwrap_or_else(|e| panic!("invalid JSON line: {line}: {e:?}"));
+    let JsonValue::Object(map) = parsed else {
+        panic!("slow log JSONL entry must be a JSON object: {line}");
+    };
+    let get = |k: &str| {
+        map.get(&JsonKey(k.to_owned()))
+            .unwrap_or_else(|| panic!("missing field '{k}' in slow log entry: {line}"))
+    };
+    let is_nonneg_int = |v: &JsonValue| match v {
+        JsonValue::Int(n) => *n >= 0,
+        JsonValue::UInt(_) => true,
+        _ => false,
+    };
+    let is_nonneg_num = |v: &JsonValue| match v {
+        JsonValue::Int(n) => *n >= 0,
+        JsonValue::UInt(_) => true,
+        JsonValue::Double(f) => f.is_finite() && *f >= 0.0,
+        JsonValue::Decimal(d) => !d.to_string().starts_with('-'),
+        _ => false,
+    };
+
+    match get("ts") {
+        JsonValue::String(ts) => {
+            assert!(
+                ts.len() >= 20 && ts.contains('T') && ts.ends_with('Z'),
+                "invalid ISO-8601 UTC ts '{ts}' in {line}"
+            );
+        }
+        other => panic!("expected string 'ts', got {other:?} in {line}"),
+    }
+    assert!(
+        matches!(get("conn_id"), JsonValue::Int(n) if *n >= 1)
+            || matches!(get("conn_id"), JsonValue::UInt(n) if *n >= 1),
+        "invalid conn_id in {line}"
+    );
+    match get("user") {
+        JsonValue::String(u) => assert!(!u.is_empty(), "empty user in {line}"),
+        other => panic!("expected string 'user', got {other:?} in {line}"),
+    }
+    assert!(
+        matches!(get("db"), JsonValue::String(_) | JsonValue::Null),
+        "invalid db field in {line}"
+    );
+    match get("command") {
+        JsonValue::String(cmd) => {
+            assert!(
+                cmd == "Query" || cmd == "Execute",
+                "unexpected command '{cmd}' in {line}"
+            );
+        }
+        other => panic!("expected string 'command', got {other:?} in {line}"),
+    }
+    assert!(
+        is_nonneg_num(get("duration_ms")),
+        "invalid duration_ms in {line}"
+    );
+    assert!(
+        is_nonneg_num(get("lock_wait_ms")),
+        "invalid lock_wait_ms in {line}"
+    );
+    assert!(
+        is_nonneg_int(get("rows_sent")),
+        "invalid rows_sent in {line}"
+    );
+    assert!(
+        is_nonneg_int(get("rows_affected")),
+        "invalid rows_affected in {line}"
+    );
+    assert!(is_nonneg_int(get("errno")), "invalid errno in {line}");
+    match get("digest") {
+        JsonValue::String(d) => {
+            assert!(
+                d.len() == 32
+                    && d.chars()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "invalid 32-char lowercase hex digest '{d}' in {line}"
+            );
+        }
+        other => panic!("expected string 'digest', got {other:?} in {line}"),
+    }
+    match get("sql") {
+        JsonValue::String(s) => assert!(!s.is_empty(), "empty sql field in {line}"),
+        other => panic!("expected string 'sql', got {other:?} in {line}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +457,53 @@ impl WireClient {
         self.read_reply()
     }
 
+    fn reset_connection(&mut self) -> WireReply {
+        write_packet(&mut self.stream, 0, &[COM_RESET_CONNECTION]).expect("write reset_connection");
+        self.stream.flush().expect("flush");
+        self.read_reply()
+    }
+
+    /// Sends `COM_STMT_PREPARE` and returns the result column names on success (closing the
+    /// prepared statement cleanly), or `(errno, sqlstate, message)` on error.
+    fn prepare_only(&mut self, sql: &str) -> Result<Vec<String>, (u16, String, String)> {
+        let mut prep = Vec::with_capacity(1 + sql.len());
+        prep.push(rustsql::binary_proto::COM_STMT_PREPARE);
+        prep.extend_from_slice(sql.as_bytes());
+        write_packet(&mut self.stream, 0, &prep).expect("send prepare");
+        self.stream.flush().expect("flush");
+        let (_, pp) = read_packet(&mut self.stream, 1024 * 1024).unwrap().unwrap();
+        if pp[0] == 0xFF {
+            let errno = u16::from_le_bytes([pp[1], pp[2]]);
+            let sqlstate = String::from_utf8_lossy(&pp[4..9]).into_owned();
+            let message = String::from_utf8_lossy(&pp[9..]).into_owned();
+            return Err((errno, sqlstate, message));
+        }
+        assert_eq!(pp[0], 0x00, "unexpected prepare packet: {pp:?}");
+        let stmt_id = u32::from_le_bytes(pp[1..5].try_into().unwrap());
+        let num_cols = u16::from_le_bytes(pp[5..7].try_into().unwrap()) as usize;
+        let num_params = u16::from_le_bytes(pp[7..9].try_into().unwrap()) as usize;
+        for _ in 0..num_params {
+            let _ = read_packet(&mut self.stream, 1024 * 1024).unwrap().unwrap();
+        }
+        let mut cols = Vec::with_capacity(num_cols);
+        for _ in 0..num_cols {
+            let (_, col_pkt) = read_packet(&mut self.stream, 1024 * 1024).unwrap().unwrap();
+            let mut cpos = 0;
+            for field_idx in 0..5 {
+                let len = read_lenenc_int(&col_pkt, &mut cpos).unwrap() as usize;
+                if field_idx == 4 {
+                    cols.push(String::from_utf8_lossy(&col_pkt[cpos..cpos + len]).into_owned());
+                }
+                cpos += len;
+            }
+        }
+        let mut close_pkt = vec![rustsql::binary_proto::COM_STMT_CLOSE];
+        close_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+        write_packet(&mut self.stream, 0, &close_pkt).expect("send close");
+        self.stream.flush().expect("flush");
+        Ok(cols)
+    }
+
     fn quit(mut self) {
         let _ = write_packet(&mut self.stream, 0, &[COM_QUIT]);
         let _ = self.stream.flush();
@@ -460,21 +630,78 @@ fn test_prometheus_metrics_format_and_live_counters() {
     let (status2, body) = http_get(metrics_addr, "/metrics");
     assert_eq!(status2, 200);
 
-    // Validate Prometheus exposition grammar on every non-comment line.
-    let mut prev_help_or_type = false;
+    // Validate Prometheus 0.0.4 exposition grammar: EVERY metric family must have `# HELP`
+    // immediately followed by `# TYPE` with matching family name, in strict ASCII alphabetical
+    // family order, and every sample line must belong to the active family.
+    let mut pending_help: Option<String> = None;
+    let mut current_family: Option<(String, String)> = None;
+    let mut seen_sample_in_family = false;
+    let mut family_names: Vec<String> = Vec::new();
     let mut bucket_le: Vec<(f64, f64)> = Vec::new(); // (le, count) for the duration histogram
     let mut hist_count = None;
     let mut hist_sum = None;
     for line in body.lines() {
-        if line.starts_with('#') {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
             assert!(
-                line.starts_with("# HELP ") || line.starts_with("# TYPE "),
-                "bad comment line: {line}"
+                pending_help.is_none(),
+                "duplicate # HELP without # TYPE: {line}"
             );
-            prev_help_or_type = true;
+            if let Some((prev_fam, _)) = &current_family {
+                assert!(
+                    seen_sample_in_family,
+                    "metric family '{prev_fam}' emitted no samples"
+                );
+            }
+            let (name, desc) = rest
+                .split_once(' ')
+                .unwrap_or_else(|| panic!("malformed # HELP line: {line}"));
+            assert!(
+                !name.is_empty() && !desc.trim().is_empty(),
+                "empty HELP: {line}"
+            );
+            if let Some(prev) = family_names.last() {
+                assert!(
+                    prev.as_str() < name,
+                    "Prometheus metric families not in strict alphabetical order: '{prev}' >= '{name}'"
+                );
+            }
+            pending_help = Some(name.to_owned());
             continue;
         }
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let expected = pending_help
+                .take()
+                .unwrap_or_else(|| panic!("# TYPE without preceding # HELP: {line}"));
+            let mut parts = rest.split_whitespace();
+            let name = parts.next().expect("TYPE family name");
+            let ty = parts.next().expect("TYPE metric type");
+            assert!(
+                parts.next().is_none(),
+                "extra tokens on # TYPE line: {line}"
+            );
+            assert_eq!(name, expected, "# TYPE name must match # HELP name: {line}");
+            assert!(
+                matches!(ty, "counter" | "gauge" | "histogram"),
+                "invalid Prometheus TYPE '{ty}': {line}"
+            );
+            family_names.push(name.to_owned());
+            current_family = Some((name.to_owned(), ty.to_owned()));
+            seen_sample_in_family = false;
+            continue;
+        }
+        assert!(
+            !line.starts_with('#'),
+            "unexpected Prometheus comment line: {line}"
+        );
         assert!(!line.is_empty(), "empty line in exposition");
+        assert!(
+            pending_help.is_none(),
+            "sample line appeared between # HELP and # TYPE: {line}"
+        );
+        let (fam, ty) = current_family
+            .as_ref()
+            .unwrap_or_else(|| panic!("sample before # HELP/# TYPE: {line}"));
+
         // grammar: name[{labels}] value — value must parse as finite number
         let mut parts = line.split_whitespace();
         let metric = parts.next().expect("metric token");
@@ -483,13 +710,26 @@ fn test_prometheus_metrics_format_and_live_counters() {
         let v: f64 = value
             .parse()
             .unwrap_or_else(|_| panic!("bad value: {line}"));
-        assert!(!v.is_nan(), "NaN value: {line}");
+        assert!(!v.is_nan() && v.is_finite(), "non-finite value: {line}");
         assert!(
             metric.chars().all(|ch| ch.is_ascii_alphanumeric()
                 || matches!(ch, '_' | ':' | '{' | '}' | '"' | '=' | ',' | '+' | '.')),
             "bad metric token: {metric}"
         );
-        assert!(prev_help_or_type, "sample before HELP/TYPE: {line}");
+        let base = metric.split('{').next().unwrap_or("");
+        let matches_family = if ty == "histogram" {
+            base == format!("{fam}_bucket")
+                || base == format!("{fam}_sum")
+                || base == format!("{fam}_count")
+        } else {
+            base == fam
+        };
+        assert!(
+            matches_family,
+            "sample '{metric}' does not belong to active family '{fam}' ({ty})"
+        );
+        seen_sample_in_family = true;
+
         if let Some(rest) = metric.strip_prefix("rustsql_query_duration_seconds_bucket{le=\"") {
             let le_str = rest.strip_suffix("\"}").expect("le label close");
             if le_str == "+Inf" {
@@ -503,7 +743,20 @@ fn test_prometheus_metrics_format_and_live_counters() {
             hist_sum = Some(v);
         }
     }
-    // Histogram invariants: buckets monotonically non-decreasing, +Inf == count, sum >= 0.
+    assert!(
+        pending_help.is_none(),
+        "dangling # HELP at end of exposition"
+    );
+    assert!(
+        seen_sample_in_family,
+        "last metric family emitted no samples"
+    );
+    assert!(
+        !family_names.is_empty(),
+        "exposition had no metric families"
+    );
+
+    // Histogram invariants: buckets monotonically non-decreasing, +Inf == count >= 7, sum >= 0.
     bucket_le.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     for w in bucket_le.windows(2) {
         assert!(w[0].1 <= w[1].1, "non-monotonic buckets: {bucket_le:?}");
@@ -514,12 +767,32 @@ fn test_prometheus_metrics_format_and_live_counters() {
         .expect("+Inf bucket");
     let count = hist_count.expect("histogram count");
     assert_eq!(inf.1, count, "+Inf bucket must equal _count");
+    assert!(
+        count >= 7.0,
+        "rustsql_query_duration_seconds_count must observe >= 7 executed queries, got {count}"
+    );
     assert!(hist_sum.expect("histogram sum") >= 0.0);
 
-    // Exact live counter assertions.
+    // Exact live counter assertions across every command class + prepared protocol ops.
+    for cmd in ["ddl", "insert", "select", "update", "delete"] {
+        assert!(
+            metric_value_labeled(
+                &body,
+                "rustsql_queries_total",
+                &format!("command=\"{cmd}\"")
+            ) >= Some(1.0),
+            "expected rustsql_queries_total{{command=\"{cmd}\"}} >= 1.0 in:\n{body}"
+        );
+    }
     assert!(
-        metric_value_labeled(&body, "rustsql_queries_total", "command=\"select\"") >= Some(1.0),
-        "select counter"
+        metric_value_labeled(&body, "rustsql_prepared_commands_total", "op=\"prepare\"")
+            >= Some(1.0),
+        "expected prepared_commands_total{{op=\"prepare\"}} >= 1.0"
+    );
+    assert!(
+        metric_value_labeled(&body, "rustsql_prepared_commands_total", "op=\"execute\"")
+            >= Some(1.0),
+        "expected prepared_commands_total{{op=\"execute\"}} >= 1.0"
     );
     assert!(metric_value(&body, "rustsql_query_errors_total") >= Some(1.0));
     assert!(metric_value(&body, "rustsql_connections_total") >= Some(1.0));
@@ -607,12 +880,20 @@ fn test_metrics_http_hardening() {
     let mut srv = LoopbackServer::bind(cfg).expect("bind server");
     let addr = srv.metrics_addr().expect("metrics bound");
 
-    // POST -> 405
+    // POST -> 405 (including binary non-UTF-8 body after header terminator, which must NOT 400).
     let (status, _) = http_raw(
         addr,
         b"POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
     );
     assert_eq!(status, 405, "POST must be 405");
+    let mut bin_post =
+        b"POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n".to_vec();
+    bin_post.extend_from_slice(&[0xff, 0xfe, 0x00, 0x80]);
+    let (status, _) = http_raw(addr, &bin_post);
+    assert_eq!(
+        status, 405,
+        "POST with binary body must be 405 (head-only UTF-8 validation)"
+    );
 
     // unknown route -> 404
     let (status, _) = http_get(addr, "/nonexistent");
@@ -626,11 +907,15 @@ fn test_metrics_http_hardening() {
     let (status, _) = http_raw(addr, &big);
     assert_eq!(status, 431, "oversized request must be 431");
 
-    // malformed request line / invalid UTF-8 -> 400
+    // malformed request line / strict HTTP version & token count / invalid UTF-8 -> 400
     let (status, _) = http_raw(addr, b"\xff\xfe\x00garbage\r\n\r\n");
     assert_eq!(status, 400, "malformed request must be 400");
     let (status, _) = http_raw(addr, b"GET\r\n\r\n");
     assert_eq!(status, 400, "incomplete request line must be 400");
+    let (status, _) = http_raw(addr, b"GET /metrics HTTP/1.1 EXTRA\r\n\r\n");
+    assert_eq!(status, 400, "extra token on request line must be 400");
+    let (status, _) = http_raw(addr, b"GET /metrics HTTP/1.foo\r\n\r\n");
+    assert_eq!(status, 400, "invalid HTTP version must be 400");
 
     // concurrency cap: hold 8 slow connections, 9th must get an immediate 503.
     let mut holders = Vec::new();
@@ -640,21 +925,36 @@ fn test_metrics_http_hardening() {
             .expect("partial write");
         holders.push(s);
     }
-    // give the accept loop a moment to claim slots
-    thread::sleep(Duration::from_millis(200));
-    let start = Instant::now();
-    let (status, _) = http_get(addr, "/metrics");
-    let elapsed = start.elapsed();
-    assert_eq!(status, 503, "over-cap request must be fast 503");
+    // Poll until all 8 holder slots are claimed and an extra request gets an immediate 503.
+    let mut saw_fast_503 = false;
+    let claimed = poll_until(
+        Duration::from_millis(1500),
+        Duration::from_millis(10),
+        || {
+            let start = Instant::now();
+            let (status, _) = http_get(addr, "/metrics");
+            if status == 503 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "over-cap 503 must be immediate"
+                );
+                saw_fast_503 = true;
+                true
+            } else {
+                false
+            }
+        },
+    );
     assert!(
-        elapsed < Duration::from_secs(2),
-        "over-cap response must not deadlock"
+        claimed && saw_fast_503,
+        "over-cap request must return fast 503 while 8 holders occupy all slots"
     );
     drop(holders);
-    thread::sleep(Duration::from_millis(200));
-    // slots freed again
-    let (status, _) = http_get(addr, "/metrics");
-    assert_eq!(status, 200, "slots must be reclaimed");
+    // Poll until slots are reclaimed after holders drop.
+    let reclaimed = poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+        http_get(addr, "/metrics").0 == 200
+    });
+    assert!(reclaimed, "concurrency slots must be reclaimed after drop");
 
     srv.shutdown();
     srv.shutdown(); // idempotent, no thread leak / panic
@@ -690,6 +990,20 @@ fn test_slow_query_log_threshold_jsonl_and_redaction() {
     c.query_ok("SELECT * FROM users WHERE id = 1");
     c.query_ok("CREATE USER 'sec_u'@'127.0.0.1' IDENTIFIED BY 'TopSecretPass#99'");
     c.query_ok("ALTER USER 'sec_u'@'127.0.0.1' IDENTIFIED BY 'NewSecret#88'");
+    // ALTER USER ... REPLACE and IDENTIFIED WITH ... AS forms (even if rejected by parser, they
+    // are recorded in digests + slow log and MUST redact every secret token).
+    let _ = c.query("ALTER USER 'sec_u' IDENTIFIED BY 'NewSecret#88' REPLACE 'ReplaceOld#77'");
+    let _ = c.query(
+        "CREATE USER 'sec_u2'@'127.0.0.1' IDENTIFIED WITH caching_sha2_password AS 'WithAsSecret#66'",
+    );
+    // NO_BACKSLASH_ESCAPES redaction: `'esc_a\'` terminates the string literal under
+    // NO_BACKSLASH_ESCAPES so `IDENTIFIED BY 'BackslashSecret#55'` is real SQL and MUST be
+    // redacted in both slow.jsonl and performance_schema digests!
+    c.query_ok(
+        "SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES'",
+    );
+    let _ = c.query("CREATE USER 'esc_a\\' IDENTIFIED BY 'BackslashSecret#55' /* ' */");
+    c.query_ok("SET SESSION sql_mode = DEFAULT");
     // prepared statement with a sensitive bound parameter — the log must contain the
     // `?` template only, never the inlined value.
     let reply = c.prepare_execute_str("SELECT * FROM users WHERE ssn = ?", "SSN-123-45-6789");
@@ -719,23 +1033,70 @@ fn test_slow_query_log_threshold_jsonl_and_redaction() {
         WireReply::Err { errno: 1238, ref sqlstate, .. } if sqlstate == "HY000"
     ));
 
+    // Verify performance_schema.events_statements_summary_by_digest has ZERO secret / PII leakage.
+    let digest_rows = rows_as_strings(
+        c.query("SELECT DIGEST_TEXT FROM performance_schema.events_statements_summary_by_digest"),
+    );
+    assert!(
+        !digest_rows.is_empty(),
+        "digest table must have recorded statements"
+    );
+    let all_digests: String = digest_rows
+        .iter()
+        .filter_map(|r| r[0].as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let forbidden_secrets = [
+        "TopSecretPass#99",
+        "NewSecret#88",
+        "ReplaceOld#77",
+        "WithAsSecret#66",
+        "BackslashSecret#55",
+        "SSN-000-00-0000",
+        "SSN-123-45-6789",
+    ];
+    for secret in forbidden_secrets {
+        assert!(
+            !all_digests.contains(secret),
+            "performance_schema digest leaked secret/PII '{secret}':\n{all_digests}"
+        );
+    }
+
     c.quit();
     srv.shutdown();
 
-    // Validate every line: valid single-line JSON, and zero secret leakage.
+    // Validate every JSONL line structurally via parse_json and verify zero secret / PII leakage.
     let content = fs::read_to_string(&log_path).expect("read slow log");
     assert!(!content.is_empty(), "slow log must have entries");
+    let mut line_count = 0usize;
     for line in content.lines() {
         assert!(!line.is_empty());
-        let parsed =
-            parse_json(line, None).unwrap_or_else(|e| panic!("invalid JSON line: {line}: {e:?}"));
-        let _ = parsed;
+        validate_slow_log_record(line);
+        line_count += 1;
     }
-    for secret in ["TopSecretPass#99", "NewSecret#88", "SSN-123-45-6789"] {
-        assert!(!content.contains(secret), "slow log leaked secret {secret}");
+    assert!(
+        line_count >= 10,
+        "expected >= 10 slow log entries, got {line_count}"
+    );
+    for secret in forbidden_secrets {
+        assert!(
+            !content.contains(secret),
+            "slow.jsonl leaked secret/PII '{secret}'"
+        );
     }
-    // Sanity: digest text uses ? placeholders and required fields exist.
-    assert!(content.contains("\"digest\""), "digest field present");
+    // Positive checks proving the sensitive statements WERE logged (in redacted/normalized form).
+    assert!(
+        content.contains("IDENTIFIED BY"),
+        "expected redacted CREATE/ALTER USER entry in slow.jsonl"
+    );
+    assert!(
+        content.contains("REPLACE"),
+        "expected redacted ALTER USER ... REPLACE entry in slow.jsonl"
+    );
+    assert!(
+        content.contains("SELECT * FROM users WHERE ssn = ?"),
+        "expected prepared statement template in slow.jsonl"
+    );
     assert!(content.contains('?'), "normalized placeholders present");
 }
 
@@ -759,6 +1120,7 @@ fn test_slow_query_log_rotation_and_non_fatal_io() {
             kind: StatementKind::Select,
             command: "Query",
             sql: &format!("SELECT * FROM t WHERE id = {i}"),
+            no_backslash_escapes: false,
             schema: Some("obsdb"),
             duration_us: 5_000,
             lock_wait_us: 0,
@@ -767,7 +1129,7 @@ fn test_slow_query_log_rotation_and_non_fatal_io() {
             errno: 0,
             conn_id: 1,
             user: "root@localhost",
-            threshold_ms: 0,
+            threshold_us: 0,
         });
     }
 
@@ -776,15 +1138,19 @@ fn test_slow_query_log_rotation_and_non_fatal_io() {
     let main_len = fs::metadata(&log_path).unwrap().len();
     let rot_len = fs::metadata(&rotated).unwrap().len();
     assert!(
-        main_len <= 2048 * 2,
-        "main file bounded: {main_len} (rotated {rot_len})"
+        main_len > 0 && main_len <= 2048,
+        "main file must stay strictly bounded by max_file_bytes (2048): {main_len}"
     );
-    // every line still valid JSON after rotation
-    for line in fs::read_to_string(&log_path).unwrap().lines() {
-        if line.is_empty() {
-            continue;
+    assert!(
+        rot_len > 0 && rot_len <= 2048,
+        "rotated .1 file must stay strictly bounded by max_file_bytes (2048): {rot_len}"
+    );
+    // every line in both active and rotated files is valid JSON
+    for path in [&log_path, &rotated] {
+        for line in fs::read_to_string(path).unwrap().lines() {
+            assert!(!line.is_empty());
+            validate_slow_log_record(line);
         }
-        parse_json(line, None).unwrap_or_else(|e| panic!("bad JSON after rotation: {e:?}"));
     }
 
     // startup open failure fails fast (operator misconfiguration surfaces immediately)...
@@ -796,7 +1162,8 @@ fn test_slow_query_log_rotation_and_non_fatal_io() {
     assert!(bad.is_err(), "unwritable startup path must fail fast");
 
     // ...but post-open sink I/O failures are non-fatal: block rotation by occupying the
-    // generation-1 slot with a directory, then keep recording — no panic, counters advance.
+    // generation-1 slot with a directory, then keep recording — no panic, error counter increments,
+    // and all 40 queries succeed in digest accounting.
     let log2 = dir.path().join("slow2.jsonl");
     fs::create_dir_all(dir.path().join("slow2.jsonl.1")).expect("rotation blocker dir");
     let reg2 = ObservabilityRegistry::new(Some(SlowQueryConfig {
@@ -805,12 +1172,12 @@ fn test_slow_query_log_rotation_and_non_fatal_io() {
         max_file_bytes: 1024,
     }))
     .expect("registry 2");
-    let before = reg2.snapshot_digests().len();
     for i in 0..40u64 {
         reg2.record_query(&QueryEvent {
             kind: StatementKind::Select,
             command: "Query",
             sql: &format!("SELECT * FROM t WHERE id = {i}"),
+            no_backslash_escapes: false,
             schema: None,
             duration_us: 5_000,
             lock_wait_us: 0,
@@ -819,12 +1186,18 @@ fn test_slow_query_log_rotation_and_non_fatal_io() {
             errno: 0,
             conn_id: 2,
             user: "root@localhost",
-            threshold_ms: 0,
+            threshold_us: 0,
         });
     }
     assert!(
-        reg2.snapshot_digests().len() > before,
-        "digest/digest accounting continues despite sink I/O failure"
+        reg2.counter_snapshot().slow_log_write_errors > 0,
+        "blocked rotation must increment slow_log_write_errors"
+    );
+    let digests2 = reg2.snapshot_digests();
+    assert_eq!(digests2.len(), 1, "all 40 queries share one digest");
+    assert_eq!(
+        digests2[0].count_star, 40,
+        "all 40 queries must be recorded in snapshot_digests despite sink I/O failure"
     );
 }
 
@@ -840,6 +1213,7 @@ fn test_sql_digest_normalization_and_bounded_overflow() {
             kind: StatementKind::Select,
             command: "Query",
             sql,
+            no_backslash_escapes: false,
             schema: Some("obsdb"),
             duration_us: 1_000,
             lock_wait_us: 0,
@@ -848,7 +1222,7 @@ fn test_sql_digest_normalization_and_bounded_overflow() {
             errno: 0,
             conn_id: 1,
             user: "root@localhost",
-            threshold_ms: u64::MAX,
+            threshold_us: u64::MAX,
         }
     }
     reg.record_query(&mk(
@@ -875,8 +1249,55 @@ fn test_sql_digest_normalization_and_bounded_overflow() {
     );
     assert!(!d.digest_text.contains("alice@example.com"));
     assert!(!d.digest_text.contains("bob@example.com"));
-    assert!(!d.digest_text.contains('1') || d.digest_text.contains('?'));
+    assert!(
+        !d.digest_text.contains('1'),
+        "numeric literal '1' leaked into digest: {}",
+        d.digest_text
+    );
+    assert!(
+        !d.digest_text.contains('9'),
+        "numeric literal '9' leaked into digest: {}",
+        d.digest_text
+    );
     assert!(d.digest_text.contains('?'), "literals replaced with ?");
+    assert!(
+        d.digest_text.contains("IN ( ...? )"),
+        "IN literal list collapsed: {}",
+        d.digest_text
+    );
+
+    // Hex (0X...), bit (0b...), scientific notation (1e10 / 2.5E-3), and negative IN lists must
+    // normalize identically with zero literal leakage.
+    let reg_lit = ObservabilityRegistry::new_default();
+    reg_lit.record_query(&mk(
+        "SELECT * FROM lit_t WHERE h = 0Xdeadbeef AND b = 0b10101101 AND f = 1e10 AND id IN (-1, -2, -3)",
+    ));
+    reg_lit.record_query(&mk(
+        "SELECT * FROM lit_t WHERE h = 0X01020304 AND b = 0b01010101 AND f = 2.5E-3 AND id IN (-99)",
+    ));
+    let lit_digests = reg_lit.snapshot_digests();
+    assert_eq!(
+        lit_digests.len(),
+        1,
+        "hex/bit/sci/negative-IN variants must collapse to one digest: {lit_digests:?}"
+    );
+    let ld = &lit_digests[0];
+    assert_eq!(ld.count_star, 2);
+    for leaked in [
+        "deadbeef", "0X", "10101101", "0b", "1e10", "e10", "2.5", "E-3", "-1", "-2", "-3", "-99",
+    ] {
+        assert!(
+            !ld.digest_text.contains(leaked),
+            "literal fragment '{leaked}' leaked into digest: {}",
+            ld.digest_text
+        );
+    }
+    assert!(
+        ld.digest_text
+            .contains("h = ? AND b = ? AND f = ? AND id IN ( ...? )"),
+        "unexpected normalized digest text: {}",
+        ld.digest_text
+    );
 
     // bounded table: 1200 distinct digests must fold into <= 1024 + OVERFLOW
     for i in 0..1200u32 {
@@ -958,12 +1379,11 @@ fn test_show_status_global_session_and_like() {
 
     // Rows are sorted alphabetically by Variable_name.
     let all = rows_as_strings(a.query("SHOW SESSION STATUS"));
-    let mut sorted: Vec<String> = all.iter().map(|r| r[0].clone().unwrap()).collect();
-    let mut copy = sorted.clone();
-    copy.sort();
-    sorted.sort();
+    let actual: Vec<String> = all.iter().map(|r| r[0].clone().unwrap()).collect();
+    let mut expected = actual.clone();
+    expected.sort();
     assert_eq!(
-        sorted, copy,
+        actual, expected,
         "SHOW STATUS rows must be alphabetically sorted"
     );
     assert!(all.len() > 20, "full status catalog present");
@@ -1005,9 +1425,45 @@ fn test_performance_schema_tables_and_privilege_isolation() {
     ] {
         let rows = rows_as_strings(root.query(&format!("SELECT * FROM performance_schema.{tbl}")));
         if tbl != "data_locks" && tbl != "data_lock_waits" {
-            assert!(!rows.empty_or_len_zero(), "performance_schema.{tbl} empty");
+            assert!(!rows.is_empty(), "performance_schema.{tbl} empty");
         }
     }
+
+    // H6: SUPER `SELECT ... FOR SHARE` on performance_schema succeeds.
+    let share_rows =
+        rows_as_strings(root.query("SELECT * FROM performance_schema.global_status FOR SHARE"));
+    assert!(
+        !share_rows.is_empty(),
+        "SUPER SELECT * FROM performance_schema.global_status FOR SHARE must succeed"
+    );
+
+    // H5: SUPER `SHOW FULL TABLES FROM performance_schema` returns Table_type == "BASE TABLE",
+    // and `COM_STMT_PREPARE` returns column "Tables_in_performance_schema".
+    let full_tables = rows_as_strings(root.query("SHOW FULL TABLES FROM performance_schema"));
+    assert_eq!(full_tables.len(), 6, "all 6 performance_schema tables");
+    assert!(
+        full_tables
+            .iter()
+            .all(|r| r.get(1).and_then(|v| v.as_deref()) == Some("BASE TABLE")),
+        "SHOW FULL TABLES FROM performance_schema must report BASE TABLE: {full_tables:?}"
+    );
+    let prep_cols = root
+        .prepare_only("SHOW TABLES FROM performance_schema")
+        .expect("SUPER COM_STMT_PREPARE SHOW TABLES FROM performance_schema");
+    assert_eq!(
+        prep_cols.first().map(String::as_str),
+        Some("Tables_in_performance_schema"),
+        "prepared SHOW TABLES column header: {prep_cols:?}"
+    );
+
+    // C2 setup: SUPER creates a view in obsdb over performance_schema.
+    root.query_ok(
+        "CREATE VIEW obsdb.v_ps_digests AS SELECT * FROM performance_schema.events_statements_summary_by_digest",
+    );
+    assert!(
+        !rows_as_strings(root.query("SELECT * FROM obsdb.v_ps_digests")).is_empty(),
+        "SUPER can query view over performance_schema"
+    );
 
     // digest table must contain the normalized SELECT we ran
     let rows = rows_as_strings(root.query(
@@ -1104,6 +1560,55 @@ fn test_performance_schema_tables_and_privilege_isolation() {
         WireReply::Err { errno: 1044, .. }
     ));
 
+    // C1: zero cross-schema leakage between information_schema and performance_schema (1146).
+    assert!(matches!(
+        app.query("SELECT * FROM information_schema.events_statements_summary_by_digest"),
+        WireReply::Err { errno: 1146, .. }
+    ));
+    assert!(matches!(
+        app.query("SELECT * FROM information_schema.data_locks"),
+        WireReply::Err { errno: 1146, .. }
+    ));
+    app.query_ok("USE information_schema");
+    assert!(matches!(
+        app.query("SELECT * FROM data_locks"),
+        WireReply::Err { errno: 1146, .. }
+    ));
+    app.query_ok("USE obsdb");
+
+    // C2: view indirection over performance_schema fails closed with 1044 / 42000 for non-SUPER
+    // even when app_user has GRANT SELECT ON obsdb.*.
+    assert!(matches!(
+        app.query("SELECT * FROM obsdb.v_ps_digests"),
+        WireReply::Err { errno: 1044, ref sqlstate, .. } if sqlstate == "42000"
+    ));
+
+    // C4: initial handshake connect-with-DB to performance_schema fails 1044 / 42000 for
+    // non-SUPER, while SUPER succeeds with DATABASE() == "performance_schema".
+    let app_ps_err = WireClient::connect(port, "app_user", "AppPass#7", Some("performance_schema"));
+    assert!(
+        matches!(app_ps_err, Err((1044, ref ss, _)) if ss == "42000"),
+        "non-SUPER connect with db=performance_schema must fail 1044/42000: {app_ps_err:?}"
+    );
+    let mut root_ps =
+        WireClient::connect(port, "admin", "AdminSecret#1", Some("performance_schema"))
+            .expect("SUPER connect with db=performance_schema");
+    let db_rows = rows_as_strings(root_ps.query("SELECT DATABASE()"));
+    assert_eq!(db_rows[0][0].as_deref(), Some("performance_schema"));
+    root_ps.quit();
+
+    // H5: non-SUPER COM_STMT_PREPARE of performance_schema SHOW/DESCRIBE fails 1044 / 42000.
+    let prep_show_err = app.prepare_only("SHOW TABLES FROM performance_schema");
+    assert!(
+        matches!(prep_show_err, Err((1044, ref ss, _)) if ss == "42000"),
+        "non-SUPER PREPARE SHOW TABLES FROM performance_schema must fail 1044/42000: {prep_show_err:?}"
+    );
+    let prep_desc_err = app.prepare_only("DESCRIBE performance_schema.data_locks");
+    assert!(
+        matches!(prep_desc_err, Err((1044, ref ss, _)) if ss == "42000"),
+        "non-SUPER PREPARE DESCRIBE performance_schema.data_locks must fail 1044/42000: {prep_desc_err:?}"
+    );
+
     // ...while SHOW STATUS / SHOW GLOBAL STATUS remain open to all.
     assert!(matches!(app.query("SHOW STATUS"), WireReply::Rows { .. }));
     assert!(matches!(
@@ -1121,15 +1626,6 @@ fn test_performance_schema_tables_and_privilege_isolation() {
     app.quit();
     root.quit();
     srv.shutdown();
-}
-
-trait EmptyCheck {
-    fn empty_or_len_zero(&self) -> bool;
-}
-impl EmptyCheck for Vec<Vec<Option<String>>> {
-    fn empty_or_len_zero(&self) -> bool {
-        self.is_empty()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,8 +1662,15 @@ fn test_live_lock_waits_and_data_locks_observability() {
         c2.quit();
     });
 
-    // wait until Tx2 is actually blocking
-    thread::sleep(Duration::from_millis(400));
+    // Poll until Tx2 is actually waiting on the row lock (bounded 2s timeout, no fixed sleep).
+    let waiting = poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+        let (_, body) = http_get(metrics_addr, "/metrics");
+        metric_value(&body, "rustsql_locks_waiting") >= Some(1.0)
+    });
+    assert!(
+        waiting,
+        "Tx2 never appeared in rustsql_locks_waiting within 2s"
+    );
     assert!(blocked.load(Ordering::Relaxed));
     assert!(!done.load(Ordering::Relaxed), "Tx2 must still be blocked");
 
@@ -1198,13 +1701,70 @@ fn test_live_lock_waits_and_data_locks_observability() {
     assert!(metric_value(&body, "rustsql_locks_active") >= Some(1.0));
     assert!(metric_value(&body, "rustsql_locks_waiting") >= Some(1.0));
 
+    // Per-session lock wait isolation: run concurrent non-blocking `SELECT 1` on a separate
+    // session across Tx2's wait + commit wakeup; its digest MUST record SUM_LOCK_TIME == 0,
+    // while Tx2's blocked UPDATE records SUM_LOCK_TIME > 0.
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader_ready = Arc::new(AtomicBool::new(false));
+    let stop_reader2 = stop_reader.clone();
+    let reader_ready2 = reader_ready.clone();
+    let reader_handle = thread::spawn(move || {
+        let mut c4 =
+            WireClient::connect(port, "admin", "AdminSecret#1", Some("obsdb")).expect("c4");
+        c4.query_ok("SELECT 1");
+        reader_ready2.store(true, Ordering::Release);
+        while !stop_reader2.load(Ordering::Acquire) {
+            c4.query_ok("SELECT 1");
+        }
+        c4.quit();
+    });
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(5), || {
+            reader_ready.load(Ordering::Acquire)
+        }),
+        "concurrent SELECT 1 reader did not start"
+    );
+
     // release Tx1 -> Tx2 completes
     c1.query_ok("COMMIT");
     handle.join().expect("join tx2");
+    stop_reader.store(true, Ordering::Release);
+    reader_handle.join().expect("join concurrent reader");
     assert!(done.load(Ordering::Relaxed));
 
     let rows = rows_as_strings(c3.query("SELECT v FROM t WHERE id = 1"));
     assert_eq!(rows[0][0].as_deref(), Some("2"), "Tx2 update applied");
+
+    let digest_locks = rows_as_strings(c3.query(
+        "SELECT DIGEST_TEXT, SUM_LOCK_TIME FROM performance_schema.events_statements_summary_by_digest",
+    ));
+    let select_one_lock: u64 = digest_locks
+        .iter()
+        .find(|r| r[0].as_deref() == Some("SELECT ?"))
+        .unwrap_or_else(|| panic!("missing SELECT ? digest in {digest_locks:?}"))[1]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        select_one_lock, 0,
+        "concurrent non-blocking SELECT 1 must have lock_wait_us == 0 (per-session isolation)"
+    );
+    let update_lock: u64 = digest_locks
+        .iter()
+        .find(|r| {
+            r[0].as_deref()
+                .is_some_and(|s| s.starts_with("UPDATE t SET v = ?"))
+        })
+        .unwrap_or_else(|| panic!("missing UPDATE digest in {digest_locks:?}"))[1]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        update_lock > 0,
+        "blocked Tx2 UPDATE must attribute SUM_LOCK_TIME > 0"
+    );
 
     let (_, body) = http_get(metrics_addr, "/metrics");
     assert!(metric_value(&body, "rustsql_lock_waits_total") >= Some(1.0));
@@ -1267,6 +1827,14 @@ fn test_pager_cache_pressure_metrics() {
     assert!(metric_value(&body, "rustsql_pager_cache_misses_total") > Some(0.0));
     assert!(metric_value(&body, "rustsql_pager_cache_hits_total") > Some(0.0));
     assert!(metric_value(&body, "rustsql_pager_evictions_total") > Some(0.0));
+    assert!(
+        metric_value(&body, "rustsql_pager_dirty_evictions_total") > Some(0.0),
+        "dirty_evictions_total must be > 0 under write cache pressure"
+    );
+    assert!(
+        metric_value(&body, "rustsql_pager_total_pages") > Some(8.0),
+        "total_pages must reflect committed pages (> 8)"
+    );
     assert!(metric_value(&body, "rustsql_pager_disk_reads_total") > Some(0.0));
     assert!(metric_value(&body, "rustsql_pager_disk_writes_total") > Some(0.0));
     assert!(metric_value(&body, "rustsql_pager_cached_pages") <= Some(8.0));
@@ -1343,13 +1911,15 @@ fn test_wal_checkpoint_age_and_recovery_duration() {
         "replayed txs in {body}"
     );
     assert!(metric_value(&body, "rustsql_recovery_replayed_pages") >= Some(1.0));
-    assert!(metric_value(&body, "rustsql_recovery_duration_seconds") >= Some(0.0));
+    let recovery_dur = metric_value(&body, "rustsql_recovery_duration_seconds")
+        .expect("rustsql_recovery_duration_seconds present");
+    assert!(
+        recovery_dur.is_finite() && recovery_dur >= 0.0,
+        "recovery duration must be finite and >= 0.0: {recovery_dur}"
+    );
     let rm = sc2.recovery_metrics().expect("recovery metrics recorded");
     assert!(rm.replayed_txs >= 1);
-    assert!(
-        rm.duration_us > 0 || rm.replayed_txs > 0,
-        "duration recorded"
-    );
+    assert!(rm.replayed_pages >= 1);
     msrv.shutdown();
     drop(sc2);
 }
@@ -1411,10 +1981,24 @@ fn test_auth_failure_and_max_connections_metrics() {
     let aborted: u64 = rows[0][1].as_ref().unwrap().parse().unwrap();
     assert!(aborted >= 1, "Aborted_connects >= 1");
 
+    // Wait for the failed-auth connection handler to exit so its drop guard has definitely run,
+    // then assert failed auth increments auth_failures_total / Aborted_connects, NOT aborted_clients_total!
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            let (_, b) = http_get(metrics_addr, "/metrics");
+            metric_value(&b, "rustsql_connections_active") == Some(1.0)
+        }),
+        "failed-auth handler did not release connection slot"
+    );
     let (_, body) = http_get(metrics_addr, "/metrics");
     assert_eq!(
         metric_value(&body, "rustsql_auth_failures_total"),
         Some(1.0)
+    );
+    assert_eq!(
+        metric_value(&body, "rustsql_aborted_clients_total"),
+        Some(0.0),
+        "pre-auth failure (1045) must NOT increment aborted_clients_total"
     );
 
     // fill both connection slots; third must be rejected fast at accept
@@ -1443,9 +2027,36 @@ fn test_auth_failure_and_max_connections_metrics() {
         Some(2.0)
     );
     assert_eq!(metric_value(&body, "rustsql_connections_active"), Some(2.0));
+    assert_eq!(
+        metric_value(&body, "rustsql_aborted_clients_total"),
+        Some(0.0)
+    );
 
+    // Abruptly drop authenticated connection `c2` WITHOUT COM_QUIT -> aborted_clients_total == 1.
+    drop(c2);
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            let (_, b) = http_get(metrics_addr, "/metrics");
+            metric_value(&b, "rustsql_aborted_clients_total") == Some(1.0)
+        }),
+        "abrupt drop of authenticated connection must increment aborted_clients_total to 1"
+    );
+
+    // Clean COM_QUIT on `c1` must NOT increment aborted_clients_total.
     c1.quit();
-    c2.quit();
+    assert!(
+        poll_until(Duration::from_secs(2), Duration::from_millis(10), || {
+            let (_, b) = http_get(metrics_addr, "/metrics");
+            metric_value(&b, "rustsql_connections_active") == Some(0.0)
+        }),
+        "c1 did not drain after COM_QUIT"
+    );
+    let (_, body) = http_get(metrics_addr, "/metrics");
+    assert_eq!(
+        metric_value(&body, "rustsql_aborted_clients_total"),
+        Some(1.0),
+        "clean COM_QUIT must not increment aborted_clients_total"
+    );
     srv.shutdown();
 }
 
@@ -1497,15 +2108,22 @@ fn test_concurrent_scrape_and_oltp_stress() {
         let stop = stop.clone();
         handles.push(thread::spawn(move || {
             let mut last_queries = 0.0f64;
+            let mut last_hist_count = 0.0f64;
             while !stop.load(Ordering::Relaxed) {
                 let (status, body) = http_get(metrics_addr, "/metrics");
                 assert_eq!(status, 200);
-                let q = metric_value(&body, "rustsql_queries_total").unwrap_or(0.0);
+                let q = metric_sum_family(&body, "rustsql_queries_total");
+                let hc = metric_value(&body, "rustsql_query_duration_seconds_count").unwrap_or(0.0);
                 assert!(
                     q >= last_queries,
-                    "counters must be monotonic ({q} < {last_queries})"
+                    "sum(rustsql_queries_total) must be monotonic ({q} < {last_queries})"
+                );
+                assert!(
+                    hc >= last_hist_count,
+                    "rustsql_query_duration_seconds_count must be monotonic ({hc} < {last_hist_count})"
                 );
                 last_queries = q;
+                last_hist_count = hc;
                 thread::sleep(Duration::from_millis(10));
             }
         }));
@@ -1538,20 +2156,174 @@ fn test_concurrent_scrape_and_oltp_stress() {
         h.join().expect("worker must finish without panic/deadlock");
     }
 
-    // after all disconnects, active connections drain to 0
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    // after all disconnects, active connections drain to 0 and query counters advanced cleanly
+    let mut final_body = String::new();
+    let drained = poll_until(Duration::from_secs(5), Duration::from_millis(25), || {
         let (_, body) = http_get(metrics_addr, "/metrics");
         if metric_value(&body, "rustsql_connections_active") == Some(0.0) {
-            break;
+            final_body = body;
+            true
+        } else {
+            false
         }
-        assert!(
-            Instant::now() < deadline,
-            "connections_active never drained"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    });
+    assert!(drained, "connections_active never drained");
+    let total_queries = metric_sum_family(&final_body, "rustsql_queries_total");
+    assert!(
+        total_queries > 0.0,
+        "final sum(rustsql_queries_total) must be > 0.0, got {total_queries}"
+    );
+    assert!(
+        metric_value(&final_body, "rustsql_query_duration_seconds_count") > Some(0.0),
+        "final rustsql_query_duration_seconds_count must be > 0.0"
+    );
     srv.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 15. long_query_time (global/session/reset/errors) & live REVOKE SUPER
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_long_query_time_global_session_reset_and_live_revoke_super() {
+    // Part A: server started with `.with_long_query_time_ms(0)` WITHOUT `--slow-query-log`
+    // must still increment `rustsql_slow_queries_total`, honor live `SET GLOBAL long_query_time`
+    // on already-open sessions, preserve microsecond precision, enforce atomic multi-SET, reset
+    // session overrides on `COM_RESET_CONNECTION`, and return exact MySQL error codes.
+    let dir1 = TempDirGuard::new("lqt_global");
+    let cfg1 = ServerConfig::new(0, "admin", "AdminSecret#1", "obsdb")
+        .with_data_dir(dir1.path())
+        .with_metrics_port(0)
+        .with_long_query_time_ms(0);
+    let mut srv1 = LoopbackServer::bind(cfg1).expect("bind server 1");
+    let port1 = srv1.port();
+    let metrics_addr1 = srv1.metrics_addr().expect("metrics bound");
+
+    let mut root =
+        WireClient::connect(port1, "admin", "AdminSecret#1", Some("obsdb")).expect("root");
+    root.query_ok("CREATE USER 'non_super'@'127.0.0.1' IDENTIFIED BY 'UserPass#1'");
+    root.query_ok("GRANT SELECT ON obsdb.* TO 'non_super'@'127.0.0.1'");
+
+    // Already-open non-SUPER session created BEFORE `SET GLOBAL long_query_time`.
+    let mut observer =
+        WireClient::connect(port1, "non_super", "UserPass#1", Some("obsdb")).expect("observer");
+
+    // H3: without `--slow-query-log`, threshold 0ms still increments `rustsql_slow_queries_total`.
+    root.query_ok("SELECT 1");
+    let (_, body) = http_get(metrics_addr1, "/metrics");
+    assert!(
+        metric_value(&body, "rustsql_slow_queries_total") >= Some(1.0),
+        "rustsql_slow_queries_total must increment at long_query_time_ms=0 even without slow log"
+    );
+
+    // H8: `SET GLOBAL long_query_time = 0.05` immediately updates @@GLOBAL.long_query_time,
+    // @@long_query_time, and SHOW GLOBAL VARIABLES on already-open sessions.
+    root.query_ok("SET GLOBAL long_query_time = 0.05");
+    let obs_vars =
+        rows_as_strings(observer.query("SELECT @@GLOBAL.long_query_time, @@long_query_time"));
+    assert_eq!(obs_vars[0][0].as_deref(), Some("0.050000"));
+    assert_eq!(obs_vars[0][1].as_deref(), Some("0.050000"));
+    let show_global =
+        rows_as_strings(observer.query("SHOW GLOBAL VARIABLES LIKE 'long_query_time'"));
+    assert_eq!(show_global.len(), 1);
+    assert_eq!(show_global[0][0].as_deref(), Some("long_query_time"));
+    assert_eq!(show_global[0][1].as_deref(), Some("0.050000"));
+
+    // Session microsecond precision: `0.0004` -> `"0.000400"`, while global stays `"0.050000"`.
+    observer.query_ok("SET SESSION long_query_time = 0.0004");
+    let obs_micro =
+        rows_as_strings(observer.query("SELECT @@long_query_time, @@GLOBAL.long_query_time"));
+    assert_eq!(obs_micro[0][0].as_deref(), Some("0.000400"));
+    assert_eq!(obs_micro[0][1].as_deref(), Some("0.050000"));
+
+    // Atomic multi-SET: failing second assignment (`sql_mode = ''`) MUST NOT mutate global lqt.
+    assert!(
+        matches!(
+            root.query("SET GLOBAL long_query_time = 9.0, sql_mode = ''"),
+            WireReply::Err { .. }
+        ),
+        "multi-SET with invalid sql_mode must fail"
+    );
+    let global_after = rows_as_strings(root.query("SELECT @@GLOBAL.long_query_time"));
+    assert_eq!(
+        global_after[0][0].as_deref(),
+        Some("0.050000"),
+        "failed multi-SET must leave GLOBAL long_query_time unchanged"
+    );
+
+    // COM_RESET_CONNECTION clears the session override back to global `"0.050000"`.
+    assert!(
+        matches!(observer.reset_connection(), WireReply::Ok { .. }),
+        "COM_RESET_CONNECTION must return OK"
+    );
+    let obs_reset =
+        rows_as_strings(observer.query("SELECT @@long_query_time, @@GLOBAL.long_query_time"));
+    assert_eq!(obs_reset[0][0].as_deref(), Some("0.050000"));
+    assert_eq!(obs_reset[0][1].as_deref(), Some("0.050000"));
+
+    // Exact privilege / read-only / unsupported / syntax error codes:
+    assert!(matches!(
+        observer.query("SET GLOBAL long_query_time = 1"),
+        WireReply::Err { errno: 1227, .. }
+    ));
+    assert!(matches!(
+        root.query("SET GLOBAL version = 'x'"),
+        WireReply::Err { errno: 1238, .. }
+    ));
+    assert!(matches!(
+        root.query("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+        WireReply::Err { errno: 1235, .. }
+    ));
+    assert!(matches!(
+        root.query("SET @@GLOBAL.SESSION.long_query_time = 1"),
+        WireReply::Err { errno: 1064, .. }
+    ));
+
+    observer.quit();
+    root.quit();
+    srv1.shutdown();
+
+    // Part B: live `REVOKE SUPER ON *.* FROM 'ops'@'127.0.0.1'` immediately hides
+    // `@@slow_query_log_file` (`""`) on `'ops'`'s already-open connection.
+    let dir2 = TempDirGuard::new("lqt_revoke");
+    let log_path = dir2.path().join("ops_slow.jsonl");
+    let cfg2 = ServerConfig::new(0, "admin", "AdminSecret#1", "obsdb")
+        .with_data_dir(dir2.path())
+        .with_slow_query_log(&log_path);
+    let mut srv2 = LoopbackServer::bind(cfg2).expect("bind server 2");
+    let port2 = srv2.port();
+
+    let mut admin2 =
+        WireClient::connect(port2, "admin", "AdminSecret#1", Some("obsdb")).expect("admin2");
+    admin2.query_ok("CREATE USER 'ops'@'127.0.0.1' IDENTIFIED BY 'OpsSecret#1'");
+    admin2.query_ok("GRANT SUPER ON *.* TO 'ops'@'127.0.0.1'");
+
+    let mut ops =
+        WireClient::connect(port2, "ops", "OpsSecret#1", Some("obsdb")).expect("ops connect");
+    let expected_path = log_path.display().to_string();
+    let before = rows_as_strings(ops.query("SELECT @@slow_query_log_file"));
+    assert_eq!(
+        before[0][0].as_deref(),
+        Some(expected_path.as_str()),
+        "SUPER session must see configured slow_query_log_file"
+    );
+
+    admin2.query_ok("REVOKE SUPER ON *.* FROM 'ops'@'127.0.0.1'");
+
+    // Already-open `ops` connection immediately stops seeing host path!
+    let after = rows_as_strings(ops.query("SELECT @@slow_query_log_file"));
+    assert_eq!(
+        after[0][0].as_deref(),
+        Some(""),
+        "live REVOKE SUPER must immediately hide @@slow_query_log_file on open session"
+    );
+    let after_show = rows_as_strings(ops.query("SHOW GLOBAL VARIABLES LIKE 'slow_query_log_file'"));
+    assert_eq!(after_show.len(), 1);
+    assert_eq!(after_show[0][1].as_deref(), Some(""));
+
+    ops.quit();
+    admin2.quit();
+    srv2.shutdown();
 }
 
 // keep the re-export import used (compile-time API surface assertion)

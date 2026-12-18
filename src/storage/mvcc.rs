@@ -92,6 +92,7 @@ pub struct MvccMetrics {
     pub retained_chains: usize,
     pub retained_undo_entries: usize,
     pub retained_undo_bytes: usize,
+    pub max_undo_bytes: usize,
     pub staged_commits: usize,
 }
 
@@ -214,6 +215,7 @@ impl MvccVersionStore {
             retained_chains: st.chains.len(),
             retained_undo_entries: st.retained_undo_entries,
             retained_undo_bytes: st.retained_undo_bytes,
+            max_undo_bytes: st.max_undo_bytes,
             staged_commits: st.staged_undo_queue.len(),
         }
     }
@@ -995,5 +997,9 @@ mod tests {
         assert_eq!(mvcc.metrics().staged_commits, 0);
         assert_eq!(mvcc.metrics().retained_undo_entries, 0);
         assert_eq!(mvcc.metrics().retained_undo_bytes, 0);
+        assert_eq!(mvcc.metrics().max_undo_bytes, DEFAULT_MAX_UNDO_BYTES);
+
+        let custom = MvccVersionStore::with_max_undo_bytes(16_384);
+        assert_eq!(custom.metrics().max_undo_bytes, 16_384);
     }
 }

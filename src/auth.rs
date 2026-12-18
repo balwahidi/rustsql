@@ -1342,10 +1342,21 @@ pub struct ProcessInfo {
 
 /// Redacts plaintext credentials from account-management SQL before publishing to the live
 /// processlist (`SHOW [FULL] PROCESSLIST`), preventing even `SUPER` users from reading
-/// plaintext passwords in `CREATE USER`, `ALTER USER`, `GRANT ... IDENTIFIED BY`, or
+/// plaintext passwords in `CREATE USER`, `ALTER USER`, `GRANT ... IDENTIFIED BY/WITH`, or
 /// `SET PASSWORD`.
 pub fn sanitize_sql_for_processlist(sql: &str) -> std::borrow::Cow<'_, str> {
+    sanitize_sql_for_processlist_with_mode(sql, false)
+}
+
+/// Mode-aware variant of [`sanitize_sql_for_processlist`] honoring the session's
+/// `NO_BACKSLASH_ESCAPES` SQL mode so string boundaries match the SQL parser identically.
+pub fn sanitize_sql_for_processlist_with_mode(
+    sql: &str,
+    no_backslash_escapes: bool,
+) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
+
+    use crate::lexer::{Lexer, TokenKind};
 
     let might_have_secret = sql
         .as_bytes()
@@ -1355,57 +1366,237 @@ pub fn sanitize_sql_for_processlist(sql: &str) -> std::borrow::Cow<'_, str> {
         return Cow::Borrowed(sql);
     }
 
-    let mut lexer = crate::lexer::Lexer::new(sql, false);
+    let mut lexer = Lexer::new(sql, no_backslash_escapes);
     let mut tokens = Vec::new();
     loop {
         match lexer.next_token() {
             Ok(tok) => {
-                let is_eof = matches!(tok.kind, crate::lexer::TokenKind::Eof);
+                let is_eof = matches!(tok.kind, TokenKind::Eof);
                 tokens.push(tok);
                 if is_eof {
                     break;
                 }
             }
             Err(_) => {
+                // Fail-closed: lexing failed on a statement mentioning IDENTIFIED/PASSWORD.
                 return Cow::Borrowed("<redacted>");
             }
         }
     }
 
-    let is_set_password = tokens.len() >= 2
-        && matches!(tokens[0].kind, crate::lexer::TokenKind::Word(w) if w.eq_ignore_ascii_case("SET"))
-        && matches!(tokens[1].kind, crate::lexer::TokenKind::Word(w) if w.eq_ignore_ascii_case("PASSWORD"));
+    let is_secret_lit =
+        |kind: &TokenKind<'_>| matches!(kind, TokenKind::StrLit(_) | TokenKind::HexLit(_));
     let mut redact_ranges: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
+
     while i < tokens.len() {
-        match tokens[i].kind {
-            crate::lexer::TokenKind::Word(w) if w.eq_ignore_ascii_case("IDENTIFIED") => {
-                let mut j = i + 1;
+        match &tokens[i].kind {
+            // `SET PASSWORD [FOR user] = <secret> [REPLACE <old>] ...` anywhere in the token
+            // stream (including multi-statement batches like `SELECT 1; SET PASSWORD = 'secret'`).
+            TokenKind::Word(w)
+                if w.eq_ignore_ascii_case("SET")
+                    && tokens.get(i + 1).is_some_and(|t| {
+                        matches!(t.kind, TokenKind::Word(p) if p.eq_ignore_ascii_case("PASSWORD"))
+                    }) =>
+            {
+                let mut j = i + 2;
+                let mut saw_eq = false;
                 while j < tokens.len() {
-                    if matches!(tokens[j].kind, crate::lexer::TokenKind::Word(kw) if kw.eq_ignore_ascii_case("BY"))
-                    {
-                        if let Some(next_tok) = tokens.get(j + 1)
-                            && matches!(next_tok.kind, crate::lexer::TokenKind::StrLit(_))
-                        {
-                            redact_ranges.push((next_tok.span.start, next_tok.span.end));
-                            i = j + 1;
-                            break;
+                    match &tokens[j].kind {
+                        TokenKind::Semicolon | TokenKind::Eof => break,
+                        TokenKind::Word(kw) if kw.eq_ignore_ascii_case("WHERE") && saw_eq => break,
+                        TokenKind::Eq => {
+                            saw_eq = true;
+                            if let Some(val) = tokens.get(j + 1)
+                                && is_secret_lit(&val.kind)
+                            {
+                                redact_ranges.push((val.span.start, val.span.end));
+                                j += 2;
+                                // Also redact adjacent concatenated string/hex literals (`'a' 'b'`).
+                                while let Some(extra) = tokens.get(j)
+                                    && is_secret_lit(&extra.kind)
+                                {
+                                    redact_ranges.push((extra.span.start, extra.span.end));
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            return Cow::Borrowed("<redacted>");
                         }
-                    } else if matches!(
-                        tokens[j].kind,
-                        crate::lexer::TokenKind::Semicolon | crate::lexer::TokenKind::Eof
-                    ) {
-                        break;
+                        TokenKind::Word(kw) if kw.eq_ignore_ascii_case("REPLACE") => {
+                            if let Some(val) = tokens.get(j + 1)
+                                && is_secret_lit(&val.kind)
+                            {
+                                redact_ranges.push((val.span.start, val.span.end));
+                                j += 2;
+                                while let Some(extra) = tokens.get(j)
+                                    && is_secret_lit(&extra.kind)
+                                {
+                                    redact_ranges.push((extra.span.start, extra.span.end));
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            return Cow::Borrowed("<redacted>");
+                        }
+                        kind if saw_eq && is_secret_lit(kind) => {
+                            redact_ranges.push((tokens[j].span.start, tokens[j].span.end));
+                            j += 1;
+                        }
+                        _ => j += 1,
                     }
-                    j += 1;
                 }
+                if !saw_eq {
+                    return Cow::Borrowed("<redacted>");
+                }
+                i = j;
+                continue;
             }
-            crate::lexer::TokenKind::Eq if is_set_password => {
-                if let Some(next_tok) = tokens.get(i + 1)
-                    && matches!(next_tok.kind, crate::lexer::TokenKind::StrLit(_))
-                {
-                    redact_ranges.push((next_tok.span.start, next_tok.span.end));
+            // `IDENTIFIED BY <secret>`, `IDENTIFIED WITH <plugin> [BY|AS <secret>]`, plus
+            // optional `REPLACE <old_secret>` within the same user specification.
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("IDENTIFIED") => {
+                let next_kind = tokens.get(i + 1).map(|t| &t.kind);
+                let is_identified_clause = matches!(
+                    next_kind,
+                    Some(TokenKind::Word(kw))
+                        if kw.eq_ignore_ascii_case("BY") || kw.eq_ignore_ascii_case("WITH")
+                );
+                if !is_identified_clause {
+                    // Fail closed on malformed password clauses like `IDENTIFIED 'secret'` or
+                    // `IDENTIFIED = 'secret'`.
+                    if matches!(
+                        next_kind,
+                        Some(TokenKind::StrLit(_) | TokenKind::HexLit(_) | TokenKind::Eq)
+                    ) || matches!(
+                        next_kind,
+                        Some(TokenKind::Word(kw))
+                            if kw.eq_ignore_ascii_case("AS") || kw.eq_ignore_ascii_case("REPLACE")
+                    ) {
+                        return Cow::Borrowed("<redacted>");
+                    }
+                    i += 1;
+                    continue;
                 }
+
+                let mut j = i + 1;
+                let mut saw_handled_clause = false;
+                while j < tokens.len() {
+                    match &tokens[j].kind {
+                        TokenKind::Semicolon | TokenKind::Comma | TokenKind::Eof => break,
+                        TokenKind::Word(kw) if kw.eq_ignore_ascii_case("IDENTIFIED") => break,
+                        TokenKind::Word(kw) if kw.eq_ignore_ascii_case("BY") => {
+                            if let Some(val) = tokens.get(j + 1)
+                                && is_secret_lit(&val.kind)
+                            {
+                                redact_ranges.push((val.span.start, val.span.end));
+                                saw_handled_clause = true;
+                                j += 2;
+                                while let Some(extra) = tokens.get(j)
+                                    && is_secret_lit(&extra.kind)
+                                {
+                                    redact_ranges.push((extra.span.start, extra.span.end));
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            // `IDENTIFIED BY RANDOM PASSWORD` contains no plaintext secret.
+                            if tokens.get(j + 1).is_some_and(|t| {
+                                matches!(t.kind, TokenKind::Word(r) if r.eq_ignore_ascii_case("RANDOM"))
+                            }) && tokens.get(j + 2).is_some_and(|t| {
+                                matches!(t.kind, TokenKind::Word(p) if p.eq_ignore_ascii_case("PASSWORD"))
+                            }) {
+                                saw_handled_clause = true;
+                                j += 3;
+                                continue;
+                            }
+                            return Cow::Borrowed("<redacted>");
+                        }
+                        TokenKind::Word(kw) if kw.eq_ignore_ascii_case("AS") => {
+                            if let Some(val) = tokens.get(j + 1)
+                                && is_secret_lit(&val.kind)
+                            {
+                                redact_ranges.push((val.span.start, val.span.end));
+                                saw_handled_clause = true;
+                                j += 2;
+                                while let Some(extra) = tokens.get(j)
+                                    && is_secret_lit(&extra.kind)
+                                {
+                                    redact_ranges.push((extra.span.start, extra.span.end));
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            return Cow::Borrowed("<redacted>");
+                        }
+                        TokenKind::Word(kw) if kw.eq_ignore_ascii_case("REPLACE") => {
+                            if let Some(val) = tokens.get(j + 1)
+                                && is_secret_lit(&val.kind)
+                            {
+                                redact_ranges.push((val.span.start, val.span.end));
+                                saw_handled_clause = true;
+                                j += 2;
+                                while let Some(extra) = tokens.get(j)
+                                    && is_secret_lit(&extra.kind)
+                                {
+                                    redact_ranges.push((extra.span.start, extra.span.end));
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            return Cow::Borrowed("<redacted>");
+                        }
+                        TokenKind::Word(kw) if j == i + 1 && kw.eq_ignore_ascii_case("WITH") => {
+                            // `IDENTIFIED WITH <plugin>` is valid even without `BY`/`AS`.
+                            if tokens.get(j + 1).is_some_and(|t| {
+                                matches!(t.kind, TokenKind::Word(_) | TokenKind::StrLit(_))
+                            }) {
+                                saw_handled_clause = true;
+                                j += 2;
+                            } else {
+                                return Cow::Borrowed("<redacted>");
+                            }
+                        }
+                        // Safety net: redact any remaining string/hex literal inside an
+                        // `IDENTIFIED` clause so malformed variants never leak a secret.
+                        kind if is_secret_lit(kind) => {
+                            redact_ranges.push((tokens[j].span.start, tokens[j].span.end));
+                            j += 1;
+                        }
+                        TokenKind::Eq => {
+                            return Cow::Borrowed("<redacted>");
+                        }
+                        _ => j += 1,
+                    }
+                }
+                if !saw_handled_clause {
+                    return Cow::Borrowed("<redacted>");
+                }
+                i = j;
+                continue;
+            }
+            // Legacy `PASSWORD(<secret>)` function call anywhere in the query.
+            TokenKind::Word(w)
+                if w.eq_ignore_ascii_case("PASSWORD")
+                    && tokens
+                        .get(i + 1)
+                        .is_some_and(|t| matches!(t.kind, TokenKind::LParen)) =>
+            {
+                if let Some(arg) = tokens.get(i + 2) {
+                    if matches!(arg.kind, TokenKind::RParen) {
+                        i += 3;
+                        continue;
+                    }
+                    if is_secret_lit(&arg.kind)
+                        && tokens
+                            .get(i + 3)
+                            .is_some_and(|t| matches!(t.kind, TokenKind::RParen))
+                    {
+                        redact_ranges.push((arg.span.start, arg.span.end));
+                        i += 4;
+                        continue;
+                    }
+                }
+                return Cow::Borrowed("<redacted>");
             }
             _ => {}
         }
@@ -1413,15 +1604,6 @@ pub fn sanitize_sql_for_processlist(sql: &str) -> std::borrow::Cow<'_, str> {
     }
 
     if redact_ranges.is_empty() {
-        let has_identified_by = tokens.iter().enumerate().any(|(idx, tok)| {
-            matches!(tok.kind, crate::lexer::TokenKind::Word(a) if a.eq_ignore_ascii_case("IDENTIFIED"))
-                && tokens[idx + 1..].iter().any(|t| {
-                    matches!(t.kind, crate::lexer::TokenKind::Word(b) if b.eq_ignore_ascii_case("BY"))
-                })
-        });
-        if is_set_password || has_identified_by {
-            return Cow::Borrowed("<redacted>");
-        }
         return Cow::Borrowed(sql);
     }
 
@@ -1504,7 +1686,19 @@ impl CancelGuard {
     }
 
     pub fn set_command(&self, command: &str, state: &str, info: Option<&str>) {
-        let sanitized = info.map(|sql| sanitize_sql_for_processlist(sql).into_owned());
+        self.set_command_with_mode(command, state, info, false);
+    }
+
+    pub fn set_command_with_mode(
+        &self,
+        command: &str,
+        state: &str,
+        info: Option<&str>,
+        no_backslash_escapes: bool,
+    ) {
+        let sanitized = info.map(|sql| {
+            sanitize_sql_for_processlist_with_mode(sql, no_backslash_escapes).into_owned()
+        });
         let mut guard = self
             .registry
             .inner
@@ -1974,6 +2168,92 @@ mod tests {
         let info = snap[0].info.as_deref().unwrap_or("");
         assert!(!info.contains("LiveWireSecret99!"), "leaked info: {info:?}");
         assert!(info.contains("<redacted>"), "missing redaction: {info:?}");
+    }
+
+    #[test]
+    fn processlist_redacts_bypass_variants_and_no_backslash_escapes() {
+        // 1. NO_BACKSLASH_ESCAPES desync bypass: `'a\'` closes the string literal under
+        //    NO_BACKSLASH_ESCAPES so `IDENTIFIED BY 'RealSecret123'` is real SQL!
+        let nbe_sql = r"CREATE USER 'a\' IDENTIFIED BY 'RealSecret123' /* ' */";
+        let redacted_nbe = sanitize_sql_for_processlist_with_mode(nbe_sql, true);
+        assert!(
+            !redacted_nbe.contains("RealSecret123"),
+            "NO_BACKSLASH_ESCAPES secret leaked: {redacted_nbe:?}"
+        );
+        assert!(redacted_nbe.contains("<redacted>"));
+
+        // 2. ALTER USER ... IDENTIFIED BY 'new' REPLACE 'old' redacts BOTH secrets.
+        let replace_sql = "ALTER USER 'u'@'127.0.0.1' IDENTIFIED BY 'NewPw#1' REPLACE 'OldPw#0'";
+        let redacted_rep = sanitize_sql_for_processlist(replace_sql);
+        assert!(
+            !redacted_rep.contains("NewPw#1"),
+            "leaked new pw: {redacted_rep:?}"
+        );
+        assert!(
+            !redacted_rep.contains("OldPw#0"),
+            "leaked old pw: {redacted_rep:?}"
+        );
+        assert_eq!(redacted_rep.matches("<redacted>").count(), 2);
+
+        // 3. IDENTIFIED WITH <plugin> AS <lit> and BY <lit>.
+        let with_as = "CREATE USER 'u' IDENTIFIED WITH caching_sha2_password AS 'HashSecret99'";
+        let redacted_as = sanitize_sql_for_processlist(with_as);
+        assert!(
+            !redacted_as.contains("HashSecret99"),
+            "leaked AS secret: {redacted_as:?}"
+        );
+        assert!(redacted_as.contains("<redacted>"));
+
+        let with_by =
+            "ALTER USER 'u' IDENTIFIED WITH caching_sha2_password BY 'BySecret88' REPLACE 'Old88'";
+        let redacted_by = sanitize_sql_for_processlist(with_by);
+        assert!(!redacted_by.contains("BySecret88"));
+        assert!(!redacted_by.contains("Old88"));
+
+        // 4. Hex literals (0x... and X'...') and uppercase 0X... (fail-closed).
+        for (sql, secret) in [
+            (
+                "CREATE USER 'u' IDENTIFIED BY 0x736563726574",
+                "736563726574",
+            ),
+            (
+                "CREATE USER 'u' IDENTIFIED BY X'736563726574'",
+                "736563726574",
+            ),
+            (
+                "CREATE USER 'u' IDENTIFIED BY 0X736563726574",
+                "736563726574",
+            ),
+        ] {
+            let r = sanitize_sql_for_processlist(sql);
+            assert!(!r.contains(secret), "hex secret leaked in {r:?}");
+            assert!(r.contains("<redacted>"));
+        }
+
+        // 5. Multi-statement batch with SET PASSWORD not at token 0.
+        let multi = "SELECT 1; SET PASSWORD = 'BatchSecret!'";
+        let redacted_multi = sanitize_sql_for_processlist(multi);
+        assert!(
+            !redacted_multi.contains("BatchSecret!"),
+            "multi-stmt SET PASSWORD leaked: {redacted_multi:?}"
+        );
+        assert!(redacted_multi.contains("<redacted>"));
+        assert!(redacted_multi.starts_with("SELECT 1;"));
+
+        // 6. Adjacent concatenated string literals + fail-closed unrecognized expressions.
+        let concat_lit = "CREATE USER 'u' IDENTIFIED BY 'PartOne' 'PartTwo'";
+        let redacted_concat = sanitize_sql_for_processlist(concat_lit);
+        assert!(!redacted_concat.contains("PartOne"));
+        assert!(!redacted_concat.contains("PartTwo"));
+
+        let expr_pw = "SET PASSWORD FOR 'u'@'127.0.0.1' = PASSWORD('LegacySecret!')";
+        let redacted_expr = sanitize_sql_for_processlist(expr_pw);
+        assert!(!redacted_expr.contains("LegacySecret!"));
+        assert_eq!(redacted_expr, "<redacted>");
+
+        // 7. Benign queries remain untouched.
+        let benign = "SELECT id, password FROM accounts WHERE id = 1";
+        assert_eq!(sanitize_sql_for_processlist(benign), benign);
     }
 
     #[test]

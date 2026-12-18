@@ -2875,6 +2875,19 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if self.is_kw("GLOBAL")
+            && matches!(
+                self.peek()?.kind,
+                TokenKind::Word(w) if w.eq_ignore_ascii_case("TRANSACTION")
+            )
+        {
+            let span = self.current.span;
+            return Err(SqlError::unsupported(
+                "SET GLOBAL TRANSACTION is not supported",
+                Some(span),
+            ));
+        }
+
         if self.is_kw("TRANSACTION")
             || ((self.is_kw("SESSION") || self.is_kw("LOCAL"))
                 && matches!(
@@ -2972,15 +2985,13 @@ impl<'a> Parser<'a> {
                 }
                 self.advance()?; // '.'
                 at_at_global = true;
-            }
-            if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
+            } else if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
                 let span = self.current.span;
                 return Err(SqlError::unsupported(
                     "SET @@PERSIST is not supported",
                     Some(span),
                 ));
-            }
-            if (self.is_kw("SESSION") || self.is_kw("LOCAL"))
+            } else if (self.is_kw("SESSION") || self.is_kw("LOCAL"))
                 && matches!(self.peek()?.kind, TokenKind::Dot)
             {
                 self.advance()?;
@@ -5895,5 +5906,66 @@ mod stack_and_ast_tests {
         let (_, argc, first_kind) = extract(2);
         assert_eq!(argc, 1);
         assert!(matches!(first_kind, Some(ExprKind::IntLit(3))));
+    }
+
+    #[test]
+    fn set_global_transaction_and_at_at_scope_chaining() {
+        let cfg = SessionConfig::default();
+
+        // SET GLOBAL TRANSACTION must fail with 1235 / 42000 (unsupported), not 1064.
+        let err = parse_statement(
+            "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED;",
+            &cfg,
+        )
+        .expect_err("SET GLOBAL TRANSACTION must be rejected");
+        assert_eq!(err.errno, 1235);
+        assert_eq!(err.sqlstate, "42000");
+
+        // Chained scopes like @@GLOBAL.SESSION.var must be rejected as syntax errors.
+        let err = parse_statement("SET @@GLOBAL.SESSION.long_query_time = 1;", &cfg)
+            .expect_err("malformed double scope must be rejected");
+        assert_eq!(err.errno, 1064);
+
+        // @@GLOBAL.PERSIST must NOT mis-trigger the @@PERSIST unsupported branch.
+        let Statement::Set(SetStmt::Assignments(items)) =
+            parse_statement("SET @@GLOBAL.PERSIST = 1;", &cfg).expect("parses as global sysvar")
+        else {
+            panic!("expected Set::Assignments");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].target,
+            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("PERSIST"))
+        );
+
+        // Real @@PERSIST / @@PERSIST_ONLY remain unsupported (1235).
+        for sql in [
+            "SET @@PERSIST.long_query_time = 1;",
+            "SET @@PERSIST_ONLY.long_query_time = 1;",
+        ] {
+            let err = parse_statement(sql, &cfg).expect_err(sql);
+            assert_eq!(err.errno, 1235, "expected 1235 for: {sql}");
+        }
+
+        // Valid GLOBAL / SESSION assignments continue to parse accurately.
+        let Statement::Set(SetStmt::Assignments(items)) = parse_statement(
+            "SET @@GLOBAL.long_query_time = 1, @@SESSION.long_query_time = 2, GLOBAL long_query_time = 3;",
+            &cfg,
+        )
+        .expect("valid scoped SET assignments") else {
+            panic!("expected Set::Assignments");
+        };
+        assert_eq!(
+            items[0].target,
+            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("long_query_time"))
+        );
+        assert_eq!(
+            items[1].target,
+            SetAssignmentTarget::SysVar(Cow::Borrowed("long_query_time"))
+        );
+        assert_eq!(
+            items[2].target,
+            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("long_query_time"))
+        );
     }
 }
