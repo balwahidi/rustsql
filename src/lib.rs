@@ -24,12 +24,13 @@ pub mod storage;
 pub mod types;
 
 pub use admin::{
-    BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE, BackupManifest, DiagnosticSeverity, DoctorFinding,
-    DoctorReport, DuplicateIndexFinding, ForeignKeyViolation, ImportPrecheck, ImportReport,
-    IntegrityReport, LockRisk, MigrationPreview, PitrRestoreOptions, PitrRestoreReport,
-    RestoreReport, StatusReport, TableDigest, TableStatusSummary, UnsupportedClause,
-    archive_live_wal_snapshot, backup_data_dir, backup_data_dir_with_wal_archive, check_import_sql,
-    compute_table_digests, doctor_report, doctor_report_with_backup, export_logical_sql,
+    ArchiveDisableReport, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE, BackupManifest,
+    DiagnosticSeverity, DoctorFinding, DoctorReport, DuplicateIndexFinding, ForeignKeyViolation,
+    ImportPrecheck, ImportReport, IntegrityReport, LockRisk, MigrationPreview, PitrRestoreOptions,
+    PitrRestoreReport, RestoreReport, StatusReport, TableDigest, TableStatusSummary,
+    UnsupportedClause, archive_live_wal_snapshot, backup_data_dir,
+    backup_data_dir_with_wal_archive, check_import_sql, compute_table_digests,
+    disable_wal_archiving, doctor_report, doctor_report_with_backup, export_logical_sql,
     export_logical_sql_from_dir, import_logical_sql, integrity_check, open_readonly_catalog,
     parse_pitr_timestamp_utc, preview_alter, preview_alter_data_dir, prune_wal_archive_dir,
     redact_secrets, restore_backup, restore_backup_pitr, status_report, verify_backup,
@@ -83,7 +84,13 @@ pub use storage::wal::{
     list_archived_segments, prune_wal_archive, recover_to_target, verify_wal_archive,
 };
 pub use storage::{
-    CatalogEntry, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
+    CatalogEntry, PersistedWalArchiveConfig, PersistentStore, PersistentStoreConfig, PitrReplayer,
+    StoreStats, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE, WAL_LIVE_SNAPSHOT_SUFFIX,
+    archive_live_wal_snapshot_bytes, create_dir_all_durable, encode_checkpoint_with_timeline_frame,
+    encode_commit_timed_with_timeline_frame, format_timeline_id_hex, generate_distinct_timeline_id,
+    generate_timeline_id, load_persisted_wal_archive_config, parse_timeline_id_hex,
+    remove_persisted_wal_archive_config, save_persisted_wal_archive_config, sync_dir_best_effort,
+    wal_live_snapshot_file_name, write_file_atomic_replace,
 };
 pub use types::{
     ColumnMeta, ColumnType, DecimalVal, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME,

@@ -12,8 +12,9 @@ use crate::storage::format::{
 };
 use crate::storage::pager::{PageAccess, Pager};
 use crate::storage::wal::{
-    WAL_HEADER_SIZE, WalHeader, WalStore, encode_checkpoint_frame, encode_commit_timed_frame,
-    encode_fpi_frame, encode_page_delta, encode_page_delta_frame,
+    WAL_HEADER_SIZE, WalHeader, WalStore, encode_checkpoint_with_timeline_frame,
+    encode_commit_timed_with_timeline_frame, encode_fpi_frame, encode_page_delta,
+    encode_page_delta_frame,
 };
 
 /// Default per-transaction dirty page limit (`1024 * 8 KiB = 8 MiB`).
@@ -754,6 +755,7 @@ struct PendingCommit {
 
 struct GroupState {
     wal_generation: u64,
+    timeline_id: [u8; 16],
     next_lsn: u64,
     next_tx_id: u64,
     next_ticket_id: u64,
@@ -870,6 +872,7 @@ impl WalCoordinator {
         Self {
             state: Mutex::new(GroupState {
                 wal_generation,
+                timeline_id: [0u8; 16],
                 next_lsn,
                 next_tx_id,
                 next_ticket_id: 1,
@@ -948,6 +951,13 @@ impl WalCoordinator {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.last_commit_ts_us = Some(st.last_commit_ts_us.map_or(ts, |prev| prev.max(ts)));
         }
+    }
+
+    /// Sets the 128-bit database timeline identifier stamped into `CommitTimed` and `Checkpoint`
+    /// WAL frames (`[0; 16]` emits legacy untimelined frames).
+    pub fn set_timeline_id(&self, timeline_id: [u8; 16]) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.timeline_id = timeline_id;
     }
 
     pub fn metrics(&self) -> WalMetrics {
@@ -1089,7 +1099,14 @@ impl WalCoordinator {
         let commit_ts_us = crate::types::current_utc_datetime_us_precise()
             .max(st.last_commit_ts_us.unwrap_or(i64::MIN));
         st.last_commit_ts_us = Some(commit_ts_us);
-        encode_commit_timed_frame(&mut wal_bytes, wal_gen, commit_lsn, tx_id, commit_ts_us);
+        encode_commit_timed_with_timeline_frame(
+            &mut wal_bytes,
+            wal_gen,
+            commit_lsn,
+            tx_id,
+            commit_ts_us,
+            st.timeline_id,
+        );
 
         let wal_len_added = wal_bytes.len();
         st.pending_bytes += wal_len_added;
@@ -1439,7 +1456,7 @@ impl WalCoordinator {
     /// Caller MUST hold `WriteGate` (L1) and have already completed `Pager::checkpoint_flush()`
     /// (Sync #1) and verified quiescence (`!flushing && pending.is_empty()`).
     pub fn record_checkpoint_and_recycle(&self, checkpoint_lsn: u64) -> Result<(), StorageError> {
-        let (wal_gen, new_gen, cp_frame_lsn) = {
+        let (wal_gen, new_gen, cp_frame_lsn, timeline_id) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(ref halted) = st.halted_error {
                 return Err(StorageError::WalHalted(halted.clone()));
@@ -1451,11 +1468,17 @@ impl WalCoordinator {
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?;
             let lsn = st.next_lsn;
             st.next_lsn += 1;
-            (st.wal_generation, new_gen, lsn)
+            (st.wal_generation, new_gen, lsn, st.timeline_id)
         };
 
-        let mut cp_bytes = Vec::with_capacity(44);
-        encode_checkpoint_frame(&mut cp_bytes, wal_gen, cp_frame_lsn, checkpoint_lsn);
+        let mut cp_bytes = Vec::with_capacity(60);
+        encode_checkpoint_with_timeline_frame(
+            &mut cp_bytes,
+            wal_gen,
+            cp_frame_lsn,
+            checkpoint_lsn,
+            timeline_id,
+        );
         let new_header = WalHeader::new(new_gen).encode();
 
         let io_start = Instant::now();

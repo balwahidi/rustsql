@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -9,20 +9,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustsql::admin::{
-    PitrRestoreOptions, archive_live_wal_snapshot, backup_data_dir, parse_pitr_timestamp_utc,
+    PitrRestoreOptions, archive_live_wal_snapshot, backup_data_dir,
+    backup_data_dir_with_wal_archive, disable_wal_archiving, parse_pitr_timestamp_utc,
     prune_wal_archive_dir, restore_backup, restore_backup_pitr, verify_wal_archive_dir,
 };
 use rustsql::storage::format::{
-    PAGE_SIZE, PageHeader, PageType, Superblock, stamp_page_lsn_and_checksum,
+    PAGE_SIZE, PageHeader, PageType, Superblock, format_timeline_id_hex,
+    stamp_page_lsn_and_checksum,
 };
-use rustsql::storage::pager::{MemPageStore, PageStore};
+use rustsql::storage::pager::{FilePageStore, MemPageStore, PageStore};
 use rustsql::storage::wal::{
-    ArchivingWalStore, MemWalStore, PitrTarget, WAL_FILE_NAME, WAL_FRAME_HEADER_SIZE,
-    WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalArchiveConfig, WalFrameKind, WalHeader, WalStore,
-    archive_wal_bytes, encode_checkpoint_frame, encode_commit_frame, encode_commit_timed_frame,
-    encode_fpi_frame, encode_page_delta, encode_page_delta_frame, inspect_wal_bytes,
-    list_archived_segments, recover, recover_to_target, verify_wal_archive, wal_archive_file_name,
-    wal_archive_meta_name,
+    ArchivingWalStore, MemWalStore, PitrReplayer, PitrTarget, WAL_ARCHIVE_CONFIG_FILE,
+    WAL_FILE_NAME, WAL_FRAME_HEADER_SIZE, WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalArchiveConfig,
+    WalFrameKind, WalHeader, WalStore, archive_wal_bytes, create_dir_all_durable,
+    encode_checkpoint_frame, encode_commit_frame, encode_commit_timed_frame,
+    encode_commit_timed_with_timeline_frame, encode_fpi_frame, encode_page_delta,
+    encode_page_delta_frame, inspect_wal_bytes, list_archived_segments, recover, recover_to_target,
+    verify_wal_archive, wal_archive_file_name, wal_archive_meta_name, wal_live_snapshot_file_name,
 };
 use rustsql::{
     Catalog, LoopbackServer, PersistentStoreConfig, QueryOutput, ServerConfig, Session,
@@ -107,7 +110,15 @@ fn rewrite_commit_timestamps(wal_bytes: &[u8], timestamps: &[Option<i64>]) -> Ve
 
         if matches!(kind, WalFrameKind::Commit | WalFrameKind::CommitTimed) {
             match timestamps[ts_idx] {
-                Some(ts) => encode_commit_timed_frame(&mut out, wal_gen, lsn, tx_id, ts),
+                Some(ts) => {
+                    if let Some(tid) = summary.timeline_id {
+                        encode_commit_timed_with_timeline_frame(
+                            &mut out, wal_gen, lsn, tx_id, ts, tid,
+                        );
+                    } else {
+                        encode_commit_timed_frame(&mut out, wal_gen, lsn, tx_id, ts);
+                    }
+                }
                 None => encode_commit_frame(&mut out, wal_gen, lsn, tx_id),
             }
             ts_idx += 1;
@@ -908,24 +919,37 @@ fn test_wal_archive_verify_snapshot_and_safe_prefix_prune() {
     let snap_meta =
         archive_live_wal_snapshot(data.path(), archive.path()).expect("archive live snapshot");
     assert_eq!(snap_meta.wal_generation, 4);
+    assert_eq!(snap_meta.file_name, wal_live_snapshot_file_name(4));
+    assert!(archive.path().join(&snap_meta.file_name).exists());
+    assert!(!archive.path().join(wal_archive_file_name(4)).exists());
 
-    let before = verify_wal_archive_dir(archive.path()).expect("verify 4 segments");
+    // Live `.live.wal` snapshots do NOT pollute finalized archive generations (only gens 1..=3).
+    let before = verify_wal_archive_dir(archive.path()).expect("verify 3 finalized segments");
     assert!(before.verified);
-    assert_eq!(before.segments.len(), 4);
+    assert_eq!(before.segments.len(), 3);
 
     // Retain from gen 3's first LSN -> ONLY gens 1 and 2 (`last_lsn < retain_from_lsn`) are pruned!
     let retain_from = before.segments[2].first_lsn;
     let pruned = prune_wal_archive_dir(archive.path(), retain_from).expect("prune old prefix");
     assert_eq!(pruned.removed_generations, vec![1, 2]);
-    assert_eq!(pruned.retained_segments, 2);
+    assert_eq!(pruned.retained_segments, 1);
     assert!(pruned.freed_bytes > 0);
 
-    // Remaining archive (gens 3 & 4) is STILL verified & gap-free!
+    // Remaining archive (gen 3) is STILL verified & gap-free, and checkpointing gen 4 succeeds!
     let after = verify_wal_archive_dir(archive.path()).expect("verify post-prune");
     assert!(after.verified);
-    assert_eq!(after.segments.len(), 2);
+    assert_eq!(after.segments.len(), 1);
     assert_eq!(after.segments[0].wal_generation, 3);
-    assert_eq!(after.segments[1].wal_generation, 4);
+
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        s.flush().expect("checkpoint gen 4 after live snapshot");
+    }
+    let final_report = verify_wal_archive_dir(archive.path()).expect("verify gens 3 and 4");
+    assert!(final_report.verified);
+    assert_eq!(final_report.segments.len(), 2);
+    assert_eq!(final_report.segments[0].wal_generation, 3);
+    assert_eq!(final_report.segments[1].wal_generation, 4);
 }
 
 #[test]
@@ -1743,4 +1767,687 @@ fn test_pitr_rejects_post_restart_tx_id_reset() {
         "expected tx_id reset error, got: {err}"
     );
     assert!(!target.exists() || fs::read_dir(&target).unwrap().next().is_none());
+}
+
+// ============================================================================
+// PR #14 Devin Review Hardening Regression Tests (Findings #1 - #8)
+// ============================================================================
+
+/// Finding #1: Two independent databases with identical schema, rows, WAL generation, and LSNs
+/// must never accept each other's WAL archives or live WAL tails, and every PITR restore must
+/// fork onto a brand-new 128-bit timeline identity.
+#[test]
+fn test_pitr_rejects_foreign_database_wal_and_stamps_new_fork_timeline() {
+    let root = TempDirGuard::new("pitr_foreign_timeline");
+    let db1 = root.path().join("db1");
+    let db2 = root.path().join("db2");
+    let arch1 = root.path().join("arch1");
+    let arch2 = root.path().join("arch2");
+    let empty_arch = root.path().join("empty_arch");
+    let b1 = root.path().join("backup1");
+    let b2 = root.path().join("backup2");
+    let bad_target_arch = root.path().join("bad_target_arch");
+    let bad_target_live = root.path().join("bad_target_live");
+    let good_fork = root.path().join("good_fork");
+    fs::create_dir_all(&empty_arch).unwrap();
+
+    // Initialize two independent databases with identical schema & seed rows.
+    for (dir, arch, backup) in [(&db1, &arch1, &b1), (&db2, &arch2, &b2)] {
+        {
+            let mut s = open_archiving_session(dir, arch);
+            exec_ok(
+                &mut s,
+                "CREATE TABLE kv (id INT PRIMARY KEY, val VARCHAR(32))",
+            );
+            exec_ok(&mut s, "INSERT INTO kv VALUES (1, 'seed')");
+            s.flush().unwrap();
+        }
+        backup_data_dir_with_wal_archive(dir, backup, Some(arch)).unwrap();
+    }
+
+    // Apply divergent updates at matching WAL generation & LSNs on both databases.
+    {
+        let mut s1 = open_archiving_session(&db1, &arch1);
+        exec_ok(&mut s1, "UPDATE kv SET val = 'db1_val' WHERE id = 1");
+        s1.flush().unwrap();
+    }
+    {
+        let mut s2 = open_archiving_session(&db2, &arch2);
+        exec_ok(&mut s2, "UPDATE kv SET val = 'db2_val' WHERE id = 1");
+        s2.flush().unwrap();
+        // Also leave an uncheckpointed live tail write in db2.
+        exec_ok(&mut s2, "UPDATE kv SET val = 'db2_live' WHERE id = 1");
+    }
+
+    // 1. Restoring DB1's backup against DB2's WAL archive MUST fail closed!
+    let err_arch =
+        restore_backup_pitr(&b1, &arch2, &bad_target_arch, &PitrRestoreOptions::latest())
+            .expect_err("foreign database archive must be rejected");
+    assert!(
+        err_arch.to_string().contains("timeline mismatch"),
+        "expected timeline mismatch error, got: {err_arch}"
+    );
+    assert!(!bad_target_arch.exists());
+
+    // 2. Restoring DB1's backup with DB2's live WAL tail MUST fail closed!
+    let err_live = restore_backup_pitr(
+        &b1,
+        &empty_arch,
+        &bad_target_live,
+        &PitrRestoreOptions::latest().with_live_wal(db2.join(WAL_FILE_NAME)),
+    )
+    .expect_err("foreign database live WAL must be rejected");
+    assert!(
+        err_live.to_string().contains("timeline mismatch"),
+        "expected live WAL timeline mismatch error, got: {err_live}"
+    );
+    assert!(!bad_target_live.exists());
+
+    // 3. Restoring DB1 with its own archive succeeds and stamps a brand-new fork timeline_id!
+    let report = restore_backup_pitr(&b1, &arch1, &good_fork, &PitrRestoreOptions::latest())
+        .expect("own archive restore succeeds");
+    assert_eq!(report.new_timeline_id.len(), 32);
+
+    let b1_manifest_raw = fs::read_to_string(b1.join("backup-manifest.json")).unwrap();
+    assert!(
+        !b1_manifest_raw.contains(&report.new_timeline_id),
+        "PITR fork must receive a brand-new timeline_id distinct from source backup"
+    );
+
+    let mut fork_s = Session::open(&good_fork).unwrap();
+    assert_eq!(
+        query_rows(&mut fork_s, "SELECT val FROM kv WHERE id = 1"),
+        vec![vec![Value::Text("db1_val".into())]]
+    );
+    drop(fork_s);
+
+    // 4. Opening the PITR fork against DB1's production archive MUST fail closed!
+    let err_reattach = Catalog::open_with_config(
+        &good_fork,
+        PersistentStoreConfig {
+            wal_archive_dir: Some(arch1.clone()),
+            ..PersistentStoreConfig::default()
+        },
+    )
+    .expect_err("PITR fork must not attach to source database's archive");
+    assert!(
+        err_reattach.to_string().contains("timeline mismatch"),
+        "expected fork-vs-archive timeline mismatch, got: {err_reattach}"
+    );
+}
+
+/// Finding #2: Offline standalone `SELECT` queries must never recycle pending WAL or erase
+/// recovery history; writable openers enforce persisted `rustsql.archive.json`; mismatched
+/// archive dirs fail closed; and `rustsql archive-disable` cleanly archives & unbinds.
+#[test]
+fn test_offline_select_preserves_wal_and_persisted_archive_config_enforced() {
+    let root = TempDirGuard::new("pitr_offline_select");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let other_archive = root.path().join("other_archive");
+    let backup = root.path().join("backup");
+    let target = root.path().join("target");
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "CREATE TABLE items (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO items VALUES (1)");
+        s.flush().unwrap();
+    }
+    assert!(
+        data.join(WAL_ARCHIVE_CONFIG_FILE).exists(),
+        "opening with wal_archive_dir must persist rustsql.archive.json"
+    );
+    backup_data_dir_with_wal_archive(&data, &backup, Some(&archive)).unwrap();
+    assert!(
+        !backup.join(WAL_ARCHIVE_CONFIG_FILE).exists(),
+        "backup must NOT copy rustsql.archive.json"
+    );
+
+    // Commit an insert below checkpoint threshold and stop without checkpointing.
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO items VALUES (2)");
+    }
+    let wal_before = fs::read(data.join(WAL_FILE_NAME)).unwrap();
+    let wal_before_summary = inspect_wal_bytes(&wal_before).unwrap();
+    assert_eq!(wal_before_summary.committed_txs, 1);
+
+    // 1. Run an offline standalone `SELECT` via the CLI script runner against `--data-dir`.
+    let mut child = cli()
+        .arg("--data-dir")
+        .arg(&data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn standalone SELECT");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"SELECT id FROM items ORDER BY id;\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "standalone SELECT failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1\n2\n"), "unexpected stdout: {stdout}");
+
+    // Source WAL MUST be byte-identical (not recycled, not truncated)!
+    assert_eq!(
+        fs::read(data.join(WAL_FILE_NAME)).unwrap(),
+        wal_before,
+        "offline SELECT must never touch or recycle pending WAL"
+    );
+
+    // 2. Opening with a DIFFERENT `--wal-archive-dir` MUST fail closed!
+    let err_mismatch = Catalog::open_with_config(
+        &data,
+        PersistentStoreConfig {
+            wal_archive_dir: Some(other_archive.clone()),
+            ..PersistentStoreConfig::default()
+        },
+    )
+    .expect_err("mismatched wal_archive_dir must fail closed");
+    assert!(
+        err_mismatch.to_string().contains("archive-disable"),
+        "expected archive-disable hint, got: {err_mismatch}"
+    );
+
+    // 3. Opening via plain `Session::open(&data)` (no explicit archive flag) MUST still enforce
+    //    the persisted archive config and archive pending gen 2 on flush!
+    {
+        let mut s = Session::open(&data).expect("plain writable open enforces persisted archive");
+        exec_ok(&mut s, "INSERT INTO items VALUES (3)");
+        s.flush().unwrap();
+    }
+    // Verify the full PITR chain from backup still has zero gaps and recovers rows 1, 2, 3!
+    let verified = verify_wal_archive_dir(&archive).unwrap();
+    assert!(
+        verified.verified,
+        "archive must remain gap-free: {verified:?}"
+    );
+    let report = restore_backup_pitr(&backup, &archive, &target, &PitrRestoreOptions::latest())
+        .expect("PITR restore across offline-SELECT + default-open writes succeeds");
+    assert!(report.verified);
+    let mut restored = Session::open(&target).unwrap();
+    assert_eq!(
+        query_rows(&mut restored, "SELECT id FROM items ORDER BY id"),
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)]
+        ]
+    );
+
+    // 4. Leave another pending write, then run `rustsql archive-disable --data-dir <data>`.
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO items VALUES (4)");
+    }
+    let disable_out = cli_ok(
+        cli()
+            .args(["archive-disable", "--data-dir"])
+            .arg(&data)
+            .output()
+            .unwrap(),
+    );
+    assert!(disable_out.contains("disabled: true"), "{disable_out}");
+    assert!(!data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+    // Pending row 4 was archived cleanly before unbinding!
+    assert!(verify_wal_archive_dir(&archive).unwrap().verified);
+
+    // Idempotent second call reports disabled: false.
+    let rep2 = disable_wal_archiving(&data, false).unwrap();
+    assert!(!rep2.disabled);
+}
+
+/// Finding #3: Streaming `PitrReplayer` replays multi-segment archives one segment at a time
+/// with bounded memory and skips post-target segments in O(1) for early `TargetLsn`.
+#[test]
+fn test_pitr_streaming_replayer_multi_segment_and_early_lsn_skip() {
+    let root = TempDirGuard::new("pitr_streaming");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let backup = root.path().join("backup");
+    let target_early = root.path().join("target_early");
+    let target_latest = root.path().join("target_latest");
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "CREATE TABLE seq (id INT PRIMARY KEY, gen INT)");
+        exec_ok(&mut s, "INSERT INTO seq VALUES (0, 0)");
+        s.flush().unwrap();
+    }
+    backup_data_dir_with_wal_archive(&data, &backup, Some(&archive)).unwrap();
+
+    // Generate 5 post-backup archived generations.
+    for g in 1..=5 {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, &format!("INSERT INTO seq VALUES ({g}, {g})"));
+        s.flush().unwrap();
+    }
+
+    let arch_report = verify_wal_archive_dir(&archive).unwrap();
+    assert!(arch_report.verified);
+    let post_segs: Vec<_> = arch_report
+        .segments
+        .iter()
+        .filter(|m| m.wal_generation >= 2)
+        .collect();
+    assert_eq!(post_segs.len(), 5);
+    let early_lsn = post_segs[0].last_commit_lsn;
+
+    // 1. Direct `PitrReplayer` streaming check: feed ONLY segment 1 bytes, verify
+    //    `can_skip_remaining_segments()` becomes true, and skip segments 2..5 from metadata only!
+    let direct_target = root.path().join("direct_stream");
+    fs::create_dir_all(&direct_target).unwrap();
+    fs::copy(backup.join("rustsql.db"), direct_target.join("rustsql.db")).unwrap();
+    {
+        let mut page_store = FilePageStore::open(&direct_target).unwrap();
+        let mut page0 = [0u8; PAGE_SIZE];
+        page_store.read_page(0, &mut page0).unwrap();
+        let (sb, _) = Superblock::decode_without_size_check(&page0).unwrap();
+        let mut replayer = PitrReplayer::new(
+            &mut page_store,
+            PitrTarget::TargetLsn {
+                lsn: early_lsn,
+                inclusive: true,
+            },
+            Some(sb.timeline_id),
+        )
+        .unwrap();
+        let seg1_bytes = fs::read(archive.join(&post_segs[0].file_name)).unwrap();
+        replayer
+            .apply_segment(&mut page_store, &seg1_bytes)
+            .unwrap();
+        assert!(
+            replayer.can_skip_remaining_segments(),
+            "TargetLsn reached in segment 1 must allow O(1) metadata skipping for remaining segments"
+        );
+        for meta in &post_segs[1..] {
+            replayer.record_skipped_verified_segment(meta).unwrap();
+        }
+        let rec = replayer.finish(&mut page_store, None).unwrap();
+        assert_eq!(rec.segments_scanned, 5);
+        assert_eq!(rec.segments_replayed, 1);
+        assert_eq!(rec.replayed_txs, 1);
+        assert_eq!(rec.skipped_txs_after_target, 4);
+        assert_eq!(rec.stopped_at_lsn, early_lsn);
+    }
+
+    // 2. End-to-end `restore_backup_pitr` at early LSN & Latest.
+    let rep_early = restore_backup_pitr(
+        &backup,
+        &archive,
+        &target_early,
+        &PitrRestoreOptions::to_lsn(early_lsn, true),
+    )
+    .unwrap();
+    assert_eq!(rep_early.recovery.replayed_txs, 1);
+    assert_eq!(rep_early.recovery.skipped_txs_after_target, 4);
+    let mut s_early = Session::open(&target_early).unwrap();
+    assert_eq!(
+        query_rows(&mut s_early, "SELECT id FROM seq ORDER BY id"),
+        vec![vec![Value::Int(0)], vec![Value::Int(1)]]
+    );
+
+    let rep_latest = restore_backup_pitr(
+        &backup,
+        &archive,
+        &target_latest,
+        &PitrRestoreOptions::latest(),
+    )
+    .unwrap();
+    assert_eq!(rep_latest.recovery.replayed_txs, 5);
+    let mut s_latest = Session::open(&target_latest).unwrap();
+    assert_eq!(
+        query_rows(&mut s_latest, "SELECT id FROM seq ORDER BY id"),
+        (0..=5).map(|i| vec![Value::Int(i)]).collect::<Vec<_>>()
+    );
+}
+
+/// Finding #4: Timestamp-based PITR MUST fail closed on legacy backups lacking `backup_ts_us`,
+/// directing the operator to `--target-lsn` or a timestamped base backup, while LSN PITR works.
+#[test]
+fn test_pitr_rejects_target_time_on_legacy_backup_without_backup_ts_us() {
+    let root = TempDirGuard::new("pitr_legacy_no_ts");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let backup = root.path().join("backup");
+    let target_time = root.path().join("target_time");
+    let target_lsn = root.path().join("target_lsn");
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO t VALUES (1)");
+        s.flush().unwrap();
+    }
+    backup_data_dir_with_wal_archive(&data, &backup, Some(&archive)).unwrap();
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO t VALUES (2)");
+        s.flush().unwrap();
+    }
+
+    // Strip `backup_ts_us` from backup-manifest.json to simulate a pre-Block-R1 legacy backup.
+    let manifest_path = backup.join("backup-manifest.json");
+    let raw = fs::read_to_string(&manifest_path).unwrap();
+    let stripped: String = raw
+        .lines()
+        .filter(|l| !l.contains("\"backup_ts_us\""))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(",\n}", "\n}");
+    fs::write(&manifest_path, format!("{stripped}\n")).unwrap();
+
+    // Timestamp-based PITR (API and CLI) MUST fail closed!
+    let err = restore_backup_pitr(
+        &backup,
+        &archive,
+        &target_time,
+        &PitrRestoreOptions::to_time_us(
+            parse_pitr_timestamp_utc("2020-01-01 00:00:00").unwrap(),
+            true,
+        ),
+    )
+    .expect_err("TargetTimeUs on legacy backup without backup_ts_us must fail closed");
+    assert!(
+        err.to_string().contains("backup_ts_us") && err.to_string().contains("--target-lsn"),
+        "unexpected error: {err}"
+    );
+    assert!(!target_time.exists());
+
+    cli_fails(
+        restore_command(&backup, &target_time)
+            .arg("--wal-archive")
+            .arg(&archive)
+            .arg("--target-time=2020-01-01T00:00:00Z")
+            .output()
+            .unwrap(),
+        1,
+        "backup_ts_us",
+    );
+
+    // LSN-based PITR on that exact same legacy backup still succeeds!
+    let segs = list_archived_segments(&archive).unwrap();
+    let post_lsn = segs.last().unwrap().last_commit_lsn;
+    let ok = restore_backup_pitr(
+        &backup,
+        &archive,
+        &target_lsn,
+        &PitrRestoreOptions::to_lsn(post_lsn, true),
+    )
+    .expect("TargetLsn on legacy backup without backup_ts_us must succeed");
+    assert!(ok.verified);
+}
+
+/// Finding #5: Live WAL snapshots publish as non-colliding `wal-{gen}.live.wal` recovery tails
+/// usable via `--live-wal` without blocking subsequent checkpoints or quiescent backups!
+#[test]
+fn test_live_wal_snapshot_does_not_block_subsequent_checkpoints_or_backups() {
+    let root = TempDirGuard::new("pitr_live_snap_no_block");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let backup1 = root.path().join("backup1");
+    let backup2 = root.path().join("backup2");
+    let target_from_snap = root.path().join("target_from_snap");
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "CREATE TABLE ledger (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO ledger VALUES (1)");
+        s.flush().unwrap();
+    }
+    backup_data_dir_with_wal_archive(&data, &backup1, Some(&archive)).unwrap();
+
+    // Commit uncheckpointed write in gen 2, then take a live snapshot into the ACTIVE archive!
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO ledger VALUES (2)");
+    }
+    let snap = archive_live_wal_snapshot(&data, &archive).expect("live snapshot succeeds");
+    assert_eq!(snap.wal_generation, 2);
+    assert_eq!(snap.file_name, wal_live_snapshot_file_name(2));
+
+    // Restore using the `.live.wal` snapshot via `--live-wal` recovers row 2!
+    let rep = restore_backup_pitr(
+        &backup1,
+        &archive,
+        &target_from_snap,
+        &PitrRestoreOptions::latest().with_live_wal(archive.join(&snap.file_name)),
+    )
+    .expect("restore with .live.wal recovery tail succeeds");
+    assert!(rep.verified);
+    let mut s_snap = Session::open(&target_from_snap).unwrap();
+    assert_eq!(
+        query_rows(&mut s_snap, "SELECT id FROM ledger ORDER BY id"),
+        vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+    );
+
+    // Taking a quiescent backup (which checkpoints gen 2 into the SAME active archive!) MUST
+    // succeed cleanly with zero divergent-collision error!
+    backup_data_dir_with_wal_archive(&data, &backup2, Some(&archive))
+        .expect("subsequent quiescent backup must not collide with .live.wal snapshot");
+
+    // Subsequent live writes and checkpoints continue cleanly on gen 3!
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO ledger VALUES (3)");
+        s.flush().expect("post-snapshot checkpoint gen 3 succeeds");
+    }
+    let arch_rep = verify_wal_archive_dir(&archive).unwrap();
+    assert!(arch_rep.verified);
+    assert_eq!(
+        arch_rep
+            .segments
+            .iter()
+            .map(|m| m.wal_generation)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+}
+
+/// Finding #6: When an automatic post-commit checkpoint fails during WAL archiving, the already-
+/// committed triggering SQL write MUST still return `Ok` (preventing duplicate client retries),
+/// while the storage engine halts immediately so subsequent writes fail and explicit `flush()`
+/// returns `Err`.
+#[test]
+fn test_auto_checkpoint_archive_failure_preserves_committed_write_ok_and_halts_subsequent() {
+    let root = TempDirGuard::new("pitr_auto_cp_halt");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+
+    let cfg = PersistentStoreConfig {
+        wal_archive_dir: Some(archive.clone()),
+        // Tiny WAL threshold so the 2nd insert triggers an automatic post-commit checkpoint!
+        checkpoint_wal_bytes: 16 * 1024,
+        ..PersistentStoreConfig::default()
+    };
+    let catalog = Catalog::open_with_config(&data, cfg.clone()).unwrap();
+    let mut session = Session::with_owned_catalog(SessionConfig::default(), catalog);
+    exec_ok(
+        &mut session,
+        "CREATE TABLE counters (id INT PRIMARY KEY, n INT NOT NULL)",
+    );
+    exec_ok(&mut session, "INSERT INTO counters VALUES (1, 10)");
+    session.flush().unwrap();
+
+    // Sabotage the archive destination so the next checkpoint's WAL archive step fails!
+    fs::remove_dir_all(&archive).unwrap();
+    fs::write(&archive, b"archive disk full / blocked").unwrap();
+
+    // Perform updates until an automatic post-commit checkpoint triggers and fails archiving!
+    for step in 1..=32 {
+        let sql = "UPDATE counters SET n = n + 1 WHERE id = 1";
+        let res = session.execute_one(sql);
+        let halted =
+            session.with_catalog(|c| c.persistent_store().is_some_and(|s| s.wal_metrics().halted));
+        if halted {
+            // The triggering write MUST have returned Ok (it was already committed before auto-cp!).
+            assert!(
+                res.is_ok(),
+                "triggering write #{step} must return Ok even when post-commit auto-checkpoint fails: {res:?}"
+            );
+            // Verify subsequent writes fail closed with WalHalted!
+            let next_err = session
+                .execute_one("UPDATE counters SET n = n + 1 WHERE id = 1")
+                .expect_err("write after auto-checkpoint halt must fail");
+            assert!(
+                next_err.to_string().to_lowercase().contains("halt"),
+                "expected halt error on subsequent write, got: {next_err}"
+            );
+            // Explicit flush() MUST still report the error!
+            assert!(
+                session.flush().is_err(),
+                "explicit flush() must still return Err when halted"
+            );
+            // Verify counter value was incremented exactly `step` times (not lost or doubled).
+            assert_eq!(
+                query_rows(&mut session, "SELECT n FROM counters WHERE id = 1"),
+                vec![vec![Value::Int(10 + step)]]
+            );
+            // Restore archive dir, reopen cleanly, and verify durability of the triggering write!
+            drop(session);
+            fs::remove_file(&archive).unwrap();
+            fs::create_dir_all(&archive).unwrap();
+            let mut reopened = Session::open(&data).unwrap();
+            assert_eq!(
+                query_rows(&mut reopened, "SELECT n FROM counters WHERE id = 1"),
+                vec![vec![Value::Int(10 + step)]]
+            );
+            return;
+        }
+        assert!(res.is_ok(), "pre-trigger write #{step} failed: {res:?}");
+    }
+    panic!("expected auto-checkpoint threshold to trigger within 32 updates");
+}
+
+/// Finding #7: An interrupted `prune_wal_archive` (leaving `.prune-in-progress` and an orphan
+/// `.wal` file without `.meta.json`) must NOT block archive verification, PITR restore on later
+/// generations, or subsequent prune retries that finish the cleanup.
+#[test]
+fn test_interrupted_prune_marker_allows_verify_restore_and_retry_cleanup() {
+    let root = TempDirGuard::new("pitr_interrupted_prune");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let backup_at_gen3 = root.path().join("backup_gen3");
+    let target = root.path().join("target");
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "CREATE TABLE events (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO events VALUES (1)");
+        s.flush().unwrap(); // gen 1
+        exec_ok(&mut s, "INSERT INTO events VALUES (2)");
+        s.flush().unwrap(); // gen 2
+    }
+    // Base backup at gen 3 boundary.
+    backup_data_dir_with_wal_archive(&data, &backup_at_gen3, Some(&archive)).unwrap();
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO events VALUES (3)");
+        s.flush().unwrap(); // gen 3
+        exec_ok(&mut s, "INSERT INTO events VALUES (4)");
+        s.flush().unwrap(); // gen 4
+    }
+
+    // Simulate crash mid-prune of gens 1..=2: marker written, gen 1 deleted, gen 2's `.meta.json`
+    // deleted, orphan `wal-00000000000000000002.wal` still on disk!
+    fs::write(
+        archive.join(".prune-in-progress"),
+        "{\n  \"format_version\": 1,\n  \"max_pruned_gen\": 2\n}\n",
+    )
+    .unwrap();
+    fs::remove_file(archive.join(wal_archive_meta_name(1))).unwrap();
+    fs::remove_file(archive.join(wal_archive_file_name(1))).unwrap();
+    fs::remove_file(archive.join(wal_archive_meta_name(2))).unwrap();
+    assert!(archive.join(wal_archive_file_name(2)).exists());
+
+    // 1. Read-only verify MUST succeed on surviving gens [3, 4]!
+    let ver = verify_wal_archive_dir(&archive).expect("verify ignores interrupted prune prefix");
+    assert!(ver.verified);
+    assert_eq!(
+        ver.segments
+            .iter()
+            .map(|m| m.wal_generation)
+            .collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+
+    // 2. PITR restore from backup_at_gen3 MUST succeed cleanly despite orphan gen 2 `.wal`!
+    let rep = restore_backup_pitr(
+        &backup_at_gen3,
+        &archive,
+        &target,
+        &PitrRestoreOptions::latest(),
+    )
+    .expect("restore succeeds despite interrupted earlier prune");
+    assert!(rep.verified);
+    let mut restored = Session::open(&target).unwrap();
+    assert_eq!(
+        query_rows(&mut restored, "SELECT id FROM events ORDER BY id"),
+        vec![
+            vec![Value::Int(1)],
+            vec![Value::Int(2)],
+            vec![Value::Int(3)],
+            vec![Value::Int(4)]
+        ]
+    );
+
+    // 3. Re-running `prune_wal_archive_dir` cleans up the leftover orphan gen 2 `.wal` and marker!
+    let gen4_first = ver.segments[1].first_lsn;
+    let pruned =
+        prune_wal_archive_dir(&archive, gen4_first).expect("retry prune completes cleanly");
+    assert_eq!(pruned.removed_generations, vec![3]);
+    assert_eq!(pruned.retained_segments, 1);
+    assert!(!archive.join(wal_archive_file_name(2)).exists());
+    assert!(!archive.join(".prune-in-progress").exists());
+    let final_ver = verify_wal_archive_dir(&archive).unwrap();
+    assert!(final_ver.verified);
+    assert_eq!(final_ver.segments.len(), 1);
+    assert_eq!(final_ver.segments[0].wal_generation, 4);
+}
+
+/// Finding #8: Deeply nested non-existent archive paths are created durably (`create_dir_all_durable`),
+/// work seamlessly across archiving and live snapshots, and fail closed when a regular file blocks.
+#[test]
+fn test_durable_nested_archive_dir_creation_and_file_collision_failure() {
+    let root = TempDirGuard::new("pitr_durable_mkdir");
+    let data = root.path().join("data");
+    let nested_archive = root
+        .path()
+        .join("vol")
+        .join("nested")
+        .join("deep")
+        .join("archive");
+    let nested_snap = root.path().join("snap_vol").join("tails");
+    assert!(!nested_archive.exists());
+
+    {
+        let mut s = open_archiving_session(&data, &nested_archive);
+        exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO t VALUES (1)");
+        s.flush().unwrap();
+        exec_ok(&mut s, "INSERT INTO t VALUES (2)");
+    }
+
+    assert!(nested_archive.is_dir());
+    assert!(verify_wal_archive_dir(&nested_archive).unwrap().verified);
+
+    let snap = archive_live_wal_snapshot(&data, &nested_snap)
+        .expect("live snapshot durably creates nested dirs");
+    assert!(nested_snap.join(&snap.file_name).exists());
+
+    // Regular file at target path MUST fail closed in `create_dir_all_durable`.
+    let blocker = root.path().join("blocker_file");
+    fs::write(&blocker, b"not a dir").unwrap();
+    assert!(
+        create_dir_all_durable(&blocker).is_err(),
+        "create_dir_all_durable must reject non-directory file"
+    );
+
+    // Ensure `format_timeline_id_hex` helper works as expected in public exports.
+    assert!(format_timeline_id_hex([0u8; 16]).is_none());
 }

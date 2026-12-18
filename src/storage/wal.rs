@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
-use crate::storage::format::{PAGE_SIZE, StorageError, Superblock, verify_page};
+use crate::storage::format::{
+    PAGE_SIZE, StorageError, Superblock, format_timeline_id_hex, parse_timeline_id_hex, verify_page,
+};
 use crate::storage::pager::PageStore;
 
 /// WAL file name inside a RustSQL data directory.
@@ -44,6 +46,19 @@ pub const WAL_KIND_COMMIT_TIMED: u8 = 6;
 
 /// Metadata sidecar JSON format version written for each archived WAL segment.
 pub const WAL_ARCHIVE_META_VERSION: u32 = 1;
+
+/// Durable per-data-directory WAL archive binding filename (`<data_dir>/rustsql.archive.json`).
+pub const WAL_ARCHIVE_CONFIG_FILE: &str = "rustsql.archive.json";
+
+/// Format version written inside `rustsql.archive.json`.
+const WAL_ARCHIVE_CONFIG_VERSION: u32 = 1;
+
+/// Filename suffix for live WAL snapshots (`wal-{gen:020}.live.wal`) that never collide with
+/// completed archived WAL segments (`wal-{gen:020}.wal`).
+pub const WAL_LIVE_SNAPSHOT_SUFFIX: &str = ".live.wal";
+
+/// Crash-safe prune marker written atomically before unlinking pruned archive segments.
+const PRUNE_MARKER_FILE: &str = ".prune-in-progress";
 
 /// Maximum accepted `PageDelta` payload length (prevents OOM on corrupt frame headers).
 pub const MAX_PAGE_DELTA_PAYLOAD_LEN: usize = PAGE_SIZE * 2;
@@ -86,9 +101,11 @@ impl WalFrameKind {
     }
 
     pub const fn is_valid_payload_len(self, len: usize) -> bool {
-        match self.expected_payload_len() {
-            Some(expected) => len == expected,
-            None => len >= 2 && len <= MAX_PAGE_DELTA_PAYLOAD_LEN,
+        match self {
+            Self::FpiPage => len == PAGE_SIZE,
+            Self::Commit | Self::Rollback => len == 0,
+            Self::Checkpoint | Self::CommitTimed => len == 8 || len == 24,
+            Self::PageDelta => len >= 2 && len <= MAX_PAGE_DELTA_PAYLOAD_LEN,
         }
     }
 }
@@ -429,6 +446,35 @@ pub fn encode_commit_timed_frame(
     );
 }
 
+/// Appends one UTC-timestamped `CommitTimed` WAL frame carrying an optional non-zero 128-bit
+/// database `timeline_id` (`60` bytes with timeline, or `44` bytes legacy format when `timeline_id`
+/// is all-zero).
+pub fn encode_commit_timed_with_timeline_frame(
+    out: &mut Vec<u8>,
+    wal_generation: u64,
+    lsn: u64,
+    tx_id: u64,
+    commit_ts_us: i64,
+    timeline_id: [u8; 16],
+) {
+    if timeline_id == [0u8; 16] {
+        encode_commit_timed_frame(out, wal_generation, lsn, tx_id, commit_ts_us);
+    } else {
+        let mut payload = [0u8; 24];
+        payload[0..8].copy_from_slice(&commit_ts_us.to_le_bytes());
+        payload[8..24].copy_from_slice(&timeline_id);
+        encode_frame(
+            out,
+            wal_generation,
+            lsn,
+            tx_id,
+            WalFrameKind::CommitTimed,
+            0,
+            &payload,
+        );
+    }
+}
+
 /// Appends one `Rollback` WAL frame (`36` bytes) into `out`.
 pub fn encode_rollback_frame(out: &mut Vec<u8>, wal_generation: u64, lsn: u64, tx_id: u64) {
     encode_frame(
@@ -458,6 +504,78 @@ pub fn encode_checkpoint_frame(
         0,
         &checkpoint_lsn.to_le_bytes(),
     );
+}
+
+/// Appends one `Checkpoint` WAL frame carrying an optional non-zero 128-bit database
+/// `timeline_id` (`60` bytes with timeline, or `44` bytes legacy format when `timeline_id` is
+/// all-zero).
+pub fn encode_checkpoint_with_timeline_frame(
+    out: &mut Vec<u8>,
+    wal_generation: u64,
+    lsn: u64,
+    checkpoint_lsn: u64,
+    timeline_id: [u8; 16],
+) {
+    if timeline_id == [0u8; 16] {
+        encode_checkpoint_frame(out, wal_generation, lsn, checkpoint_lsn);
+    } else {
+        let mut payload = [0u8; 24];
+        payload[0..8].copy_from_slice(&checkpoint_lsn.to_le_bytes());
+        payload[8..24].copy_from_slice(&timeline_id);
+        encode_frame(
+            out,
+            wal_generation,
+            lsn,
+            0,
+            WalFrameKind::Checkpoint,
+            0,
+            &payload,
+        );
+    }
+}
+
+fn parse_commit_timed_payload(
+    payload: &[u8],
+    offset: usize,
+) -> Result<(i64, Option<[u8; 16]>), StorageError> {
+    let ts = i64::from_le_bytes([
+        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+        payload[7],
+    ]);
+    if payload.len() == 8 {
+        return Ok((ts, None));
+    }
+    debug_assert_eq!(payload.len(), 24);
+    let mut tid = [0u8; 16];
+    tid.copy_from_slice(&payload[8..24]);
+    if tid == [0u8; 16] {
+        return Err(StorageError::CorruptWal(format!(
+            "CommitTimed frame has all-zero timeline_id in 24-byte payload at offset {offset}"
+        )));
+    }
+    Ok((ts, Some(tid)))
+}
+
+fn parse_checkpoint_payload(
+    payload: &[u8],
+    offset: usize,
+) -> Result<(u64, Option<[u8; 16]>), StorageError> {
+    let cp_lsn = u64::from_le_bytes([
+        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+        payload[7],
+    ]);
+    if payload.len() == 8 {
+        return Ok((cp_lsn, None));
+    }
+    debug_assert_eq!(payload.len(), 24);
+    let mut tid = [0u8; 16];
+    tid.copy_from_slice(&payload[8..24]);
+    if tid == [0u8; 16] {
+        return Err(StorageError::CorruptWal(format!(
+            "Checkpoint frame has all-zero timeline_id in 24-byte payload at offset {offset}"
+        )));
+    }
+    Ok((cp_lsn, Some(tid)))
 }
 
 /// Backing I/O abstraction for the binary Redo WAL (`FileWalStore`, `MemWalStore`, `FaultWalStore`).
@@ -989,21 +1107,25 @@ pub fn recover(
     let header = WalHeader::decode_and_verify(&wal_bytes)?;
     let wal_gen = header.wal_generation;
 
-    // Best-effort probe of rustsql.db's current Page 0 checkpoint_lsn (Page 0 itself may be
-    // uninitialized or torn mid-checkpoint and about to be healed by WAL FPI replay).
-    let db_checkpoint_lsn: Option<u64> = {
+    // Best-effort probe of rustsql.db's current Page 0 checkpoint_lsn and timeline_id (Page 0
+    // itself may be uninitialized or torn mid-checkpoint and about to be healed by WAL FPI replay).
+    let (db_checkpoint_lsn, db_timeline_id): (Option<u64>, Option<[u8; 16]>) = {
         let raw_len = page_store.raw_len()?;
         if raw_len >= PAGE_SIZE as u64 {
             let mut page0 = Box::new([0u8; PAGE_SIZE]);
             if page_store.read_page(0, &mut page0).is_ok() {
-                Superblock::decode_without_size_check(&page0)
-                    .ok()
-                    .map(|(sb, _)| sb.checkpoint_lsn)
+                Superblock::decode_without_size_check(&page0).ok().map_or(
+                    (None, None),
+                    |(sb, _)| {
+                        let tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
+                        (Some(sb.checkpoint_lsn), tid)
+                    },
+                )
             } else {
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         }
     };
 
@@ -1101,9 +1223,14 @@ pub fn recover(
                         if frame.kind == WalFrameKind::CommitTimed {
                             let p = &wal_bytes
                                 [frame.payload_start..frame.payload_start + frame.payload_len];
-                            let ts = i64::from_le_bytes([
-                                p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
-                            ]);
+                            let (ts, commit_tid) = parse_commit_timed_payload(p, pos)?;
+                            if let (Some(db_tid), Some(wal_tid)) = (db_timeline_id, commit_tid)
+                                && db_tid != wal_tid
+                            {
+                                return Err(StorageError::CorruptWal(format!(
+                                    "WAL timeline mismatch during recovery at offset {pos}"
+                                )));
+                            }
                             last_commit_ts_us =
                                 Some(last_commit_ts_us.map_or(ts, |prev| prev.max(ts)));
                         }
@@ -1136,8 +1263,14 @@ pub fn recover(
                         }
                         let p = &wal_bytes
                             [frame.payload_start..frame.payload_start + frame.payload_len];
-                        let cp_lsn =
-                            u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
+                        let (cp_lsn, cp_tid) = parse_checkpoint_payload(p, pos)?;
+                        if let (Some(db_tid), Some(wal_tid)) = (db_timeline_id, cp_tid)
+                            && db_tid != wal_tid
+                        {
+                            return Err(StorageError::CorruptWal(format!(
+                                "WAL timeline mismatch in Checkpoint frame during recovery at offset {pos}"
+                            )));
+                        }
                         max_wal_cp_lsn = max_wal_cp_lsn.max(cp_lsn);
                         last_committed_lsn = frame.lsn;
                         trailing_checkpoint_lsn = Some(cp_lsn);
@@ -1877,6 +2010,7 @@ pub enum PitrTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalSegmentSummary {
     pub wal_generation: u64,
+    pub timeline_id: Option<[u8; 16]>,
     pub first_lsn: u64,
     pub last_lsn: u64,
     pub first_commit_lsn: u64,
@@ -1923,11 +2057,19 @@ impl WalArchiveConfig {
     }
 }
 
+/// Durable per-data-directory WAL archive binding stored in `<data_dir>/rustsql.archive.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedWalArchiveConfig {
+    pub archive_dir: PathBuf,
+    pub timeline_id: Option<String>,
+}
+
 /// Verified metadata sidecar (`wal-{gen:020}.meta.json`) stored for each archived WAL segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedSegmentMeta {
     pub format_version: u32,
     pub wal_generation: u64,
+    pub timeline_id: Option<String>,
     pub file_name: String,
     pub sha256: String,
     pub byte_len: u64,
@@ -1948,6 +2090,7 @@ impl ArchivedSegmentMeta {
         Self {
             format_version: WAL_ARCHIVE_META_VERSION,
             wal_generation: summary.wal_generation,
+            timeline_id: summary.timeline_id.and_then(format_timeline_id_hex),
             file_name: wal_archive_file_name(summary.wal_generation),
             sha256: sha256.to_owned(),
             byte_len,
@@ -2000,6 +2143,11 @@ pub fn wal_archive_meta_name(wal_generation: u64) -> String {
     format!("wal-{wal_generation:020}.meta.json")
 }
 
+/// Returns the canonical live WAL snapshot filename `wal-{generation:020}.live.wal`.
+pub fn wal_live_snapshot_file_name(wal_generation: u64) -> String {
+    format!("wal-{wal_generation:020}{WAL_LIVE_SNAPSHOT_SUFFIX}")
+}
+
 fn parse_archive_generation(name: &str, suffix: &str) -> Option<u64> {
     let inner = name.strip_prefix("wal-")?.strip_suffix(suffix)?;
     if inner.len() != 20 || !inner.bytes().all(|b| b.is_ascii_digit()) {
@@ -2018,10 +2166,17 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-fn sync_dir_best_effort(dir: &Path) -> Result<(), StorageError> {
+/// Synchronizes directory metadata to stable storage on Unix (`fsync` on the directory FD).
+/// On Windows, directory handles cannot be synced via `File::open`, so this is a no-op.
+pub fn sync_dir_best_effort(dir: &Path) -> Result<(), StorageError> {
     #[cfg(unix)]
     {
-        let f = File::open(dir)?;
+        let target = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let f = File::open(target)?;
         f.sync_all()?;
     }
     #[cfg(not(unix))]
@@ -2031,8 +2186,71 @@ fn sync_dir_best_effort(dir: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn write_file_atomic_new(dir: &Path, final_name: &str, bytes: &[u8]) -> Result<(), StorageError> {
-    fs::create_dir_all(dir)?;
+/// Creates `dir` and all missing ancestor directories top-down, syncing each newly created
+/// directory's parent via [`sync_dir_best_effort`] and ending with a sync of `dir` itself so
+/// newly created directory entries survive abrupt power loss.
+///
+/// Fails with `io::ErrorKind::AlreadyExists` if `dir` (or an ancestor) exists as a non-directory.
+pub fn create_dir_all_durable(dir: &Path) -> Result<(), StorageError> {
+    if dir.as_os_str().is_empty() {
+        return Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path must not be empty",
+        )));
+    }
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut cur: &Path = dir;
+    loop {
+        match fs::metadata(cur) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    break;
+                }
+                return Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("path '{}' exists and is not a directory", cur.display()),
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur);
+                match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+                    _ => break,
+                }
+            }
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+    }
+
+    for target in missing.into_iter().rev() {
+        match fs::create_dir(target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::metadata(target).is_ok_and(|m| m.is_dir()) {
+                    return Err(StorageError::Io(e));
+                }
+            }
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        sync_dir_best_effort(parent)?;
+    }
+
+    sync_dir_best_effort(dir)?;
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `dir/final_name` via a unique temp file (`0o600` on Unix),
+/// `sync_all`, atomic `rename`, and parent directory sync, replacing any existing destination.
+pub fn write_file_atomic_replace(
+    dir: &Path,
+    final_name: &str,
+    bytes: &[u8],
+) -> Result<(), StorageError> {
+    create_dir_all_durable(dir)?;
     let seq = ARCHIVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut rand_bytes = [0u8; 8];
     getrandom::getrandom(&mut rand_bytes).map_err(|e| {
@@ -2080,15 +2298,484 @@ fn write_file_atomic_new(dir: &Path, final_name: &str, bytes: &[u8]) -> Result<(
     write_res
 }
 
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlatJsonVal {
+    Str(String),
+    Int(String),
+    Bool,
+    Null,
+}
+
+fn parse_hex_u16(bytes: &[u8], start: usize, context: &str) -> Result<u16, StorageError> {
+    let slice = start
+        .checked_add(4)
+        .and_then(|end| bytes.get(start..end))
+        .ok_or_else(|| StorageError::CorruptWal(format!("{context}: truncated \\uXXXX escape")))?;
+    let mut val = 0u16;
+    for &b in slice {
+        let digit = match b {
+            b'0'..=b'9' => u16::from(b - b'0'),
+            b'a'..=b'f' => u16::from(b - b'a' + 10),
+            b'A'..=b'F' => u16::from(b - b'A' + 10),
+            _ => {
+                return Err(StorageError::CorruptWal(format!(
+                    "{context}: invalid hex digit in \\uXXXX escape"
+                )));
+            }
+        };
+        val = (val << 4) | digit;
+    }
+    Ok(val)
+}
+
+fn parse_json_string(src: &str, pos: &mut usize, context: &str) -> Result<String, StorageError> {
+    let bytes = src.as_bytes();
+    if bytes.get(*pos) != Some(&b'"') {
+        return Err(StorageError::CorruptWal(format!(
+            "{context}: expected opening '\"'"
+        )));
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while let Some(&b) = bytes.get(*pos) {
+        if b == b'"' {
+            *pos += 1;
+            return Ok(out);
+        }
+        if b < 0x20 {
+            return Err(StorageError::CorruptWal(format!(
+                "{context}: unescaped control character in JSON string"
+            )));
+        }
+        if b == b'\\' {
+            *pos += 1;
+            let esc = *bytes.get(*pos).ok_or_else(|| {
+                StorageError::CorruptWal(format!("{context}: truncated escape sequence"))
+            })?;
+            *pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let code = parse_hex_u16(bytes, *pos, context)?;
+                    *pos += 4;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if pos.checked_add(2).and_then(|end| bytes.get(*pos..end)) != Some(b"\\u") {
+                            return Err(StorageError::CorruptWal(format!(
+                                "{context}: unpaired high surrogate in JSON string"
+                            )));
+                        }
+                        *pos += 2;
+                        let low = parse_hex_u16(bytes, *pos, context)?;
+                        *pos += 4;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(StorageError::CorruptWal(format!(
+                                "{context}: invalid low surrogate in JSON string"
+                            )));
+                        }
+                        let combined =
+                            0x10000 + ((u32::from(code - 0xD800)) << 10) + u32::from(low - 0xDC00);
+                        let ch = char::from_u32(combined).ok_or_else(|| {
+                            StorageError::CorruptWal(format!(
+                                "{context}: invalid Unicode scalar value"
+                            ))
+                        })?;
+                        out.push(ch);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err(StorageError::CorruptWal(format!(
+                            "{context}: unexpected low surrogate in JSON string"
+                        )));
+                    } else {
+                        let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
+                            StorageError::CorruptWal(format!(
+                                "{context}: invalid Unicode scalar value"
+                            ))
+                        })?;
+                        out.push(ch);
+                    }
+                }
+                other => {
+                    return Err(StorageError::CorruptWal(format!(
+                        "{context}: unsupported JSON escape '\\{}'",
+                        other as char
+                    )));
+                }
+            }
+        } else {
+            let ch = src[*pos..].chars().next().ok_or_else(|| {
+                StorageError::CorruptWal(format!("{context}: unexpected EOF in JSON string"))
+            })?;
+            out.push(ch);
+            *pos += ch.len_utf8();
+        }
+    }
+    Err(StorageError::CorruptWal(format!(
+        "{context}: unterminated JSON string"
+    )))
+}
+
+fn parse_flat_json_object(
+    src: &str,
+    context: &str,
+) -> Result<HashMap<String, FlatJsonVal>, StorageError> {
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while matches!(bytes.get(*p), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            *p += 1;
+        }
+    };
+    let is_delim = |p: usize| {
+        matches!(
+            bytes.get(p),
+            None | Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}')
+        )
+    };
+
+    skip_ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return Err(StorageError::CorruptWal(format!(
+            "{context}: expected JSON object"
+        )));
+    }
+    pos += 1;
+    skip_ws(&mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        return Err(StorageError::CorruptWal(format!(
+            "{context}: empty JSON object"
+        )));
+    }
+
+    let mut fields = HashMap::new();
+    loop {
+        let key = parse_json_string(src, &mut pos, context)?;
+        skip_ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return Err(StorageError::CorruptWal(format!(
+                "{context}: expected ':' after key '{key}'"
+            )));
+        }
+        pos += 1;
+        skip_ws(&mut pos);
+
+        let val = match bytes.get(pos).copied() {
+            Some(b'"') => FlatJsonVal::Str(parse_json_string(src, &mut pos, context)?),
+            Some(b'n') if src[pos..].starts_with("null") && is_delim(pos + 4) => {
+                pos += 4;
+                FlatJsonVal::Null
+            }
+            Some(b't') if src[pos..].starts_with("true") && is_delim(pos + 4) => {
+                pos += 4;
+                FlatJsonVal::Bool
+            }
+            Some(b'f') if src[pos..].starts_with("false") && is_delim(pos + 5) => {
+                pos += 5;
+                FlatJsonVal::Bool
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let start = pos;
+                while !is_delim(pos) {
+                    pos += 1;
+                }
+                FlatJsonVal::Int(src[start..pos].to_owned())
+            }
+            _ => {
+                return Err(StorageError::CorruptWal(format!(
+                    "{context}: invalid JSON value for key '{key}'"
+                )));
+            }
+        };
+
+        if fields.insert(key.clone(), val).is_some() {
+            return Err(StorageError::CorruptWal(format!(
+                "{context}: duplicate JSON key '{key}'"
+            )));
+        }
+
+        skip_ws(&mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+                skip_ws(&mut pos);
+                if bytes.get(pos) == Some(&b'}') {
+                    return Err(StorageError::CorruptWal(format!(
+                        "{context}: trailing comma in JSON object"
+                    )));
+                }
+            }
+            Some(&b'}') => {
+                pos += 1;
+                break;
+            }
+            _ => {
+                return Err(StorageError::CorruptWal(format!(
+                    "{context}: expected ',' or '}}' in JSON object"
+                )));
+            }
+        }
+    }
+
+    skip_ws(&mut pos);
+    if pos != bytes.len() {
+        return Err(StorageError::CorruptWal(format!(
+            "{context}: unexpected trailing content after JSON object"
+        )));
+    }
+    Ok(fields)
+}
+
+/// Loads the persisted WAL archive binding from `<data_dir>/rustsql.archive.json`, returning
+/// `Ok(None)` if the file does not exist and failing closed with `StorageError::CorruptWal` if
+/// present but malformed.
+pub fn load_persisted_wal_archive_config(
+    data_dir: &Path,
+) -> Result<Option<PersistedWalArchiveConfig>, StorageError> {
+    let path = data_dir.join(WAL_ARCHIVE_CONFIG_FILE);
+    let raw_bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StorageError::Io(e)),
+    };
+    let src = String::from_utf8(raw_bytes).map_err(|e| {
+        StorageError::CorruptWal(format!(
+            "corrupt {WAL_ARCHIVE_CONFIG_FILE}: invalid UTF-8: {e}"
+        ))
+    })?;
+    let fields = parse_flat_json_object(&src, WAL_ARCHIVE_CONFIG_FILE)?;
+    let has_timeline = fields.contains_key("timeline_id");
+    let expected_fields = if has_timeline { 3 } else { 2 };
+    if fields.len() != expected_fields {
+        return Err(StorageError::CorruptWal(format!(
+            "{WAL_ARCHIVE_CONFIG_FILE} contains unexpected fields (got {}, expected {expected_fields})",
+            fields.len()
+        )));
+    }
+
+    let version_raw = match fields.get("format_version") {
+        Some(FlatJsonVal::Int(s)) => s,
+        _ => {
+            return Err(StorageError::CorruptWal(format!(
+                "{WAL_ARCHIVE_CONFIG_FILE} missing or invalid 'format_version'"
+            )));
+        }
+    };
+    let version =
+        u32::try_from(parse_strict_json_u64(version_raw, "format_version")?).map_err(|_| {
+            StorageError::CorruptWal(format!("{WAL_ARCHIVE_CONFIG_FILE} format_version overflow"))
+        })?;
+    if version != WAL_ARCHIVE_CONFIG_VERSION {
+        return Err(StorageError::CorruptWal(format!(
+            "unsupported {WAL_ARCHIVE_CONFIG_FILE} format_version {version} (expected {WAL_ARCHIVE_CONFIG_VERSION})"
+        )));
+    }
+
+    let archive_dir = match fields.get("archive_dir") {
+        Some(FlatJsonVal::Str(s)) if !s.is_empty() => PathBuf::from(s),
+        _ => {
+            return Err(StorageError::CorruptWal(format!(
+                "{WAL_ARCHIVE_CONFIG_FILE} missing or empty 'archive_dir'"
+            )));
+        }
+    };
+
+    let timeline_id = match fields.get("timeline_id") {
+        None | Some(FlatJsonVal::Null) => None,
+        Some(FlatJsonVal::Str(s)) => {
+            if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(StorageError::CorruptWal(format!(
+                    "{WAL_ARCHIVE_CONFIG_FILE} 'timeline_id' must be lowercase hex: '{s}'"
+                )));
+            }
+            let parsed = parse_timeline_id_hex(s)?;
+            format_timeline_id_hex(parsed)
+        }
+        Some(_) => {
+            return Err(StorageError::CorruptWal(format!(
+                "{WAL_ARCHIVE_CONFIG_FILE} 'timeline_id' must be a string or null"
+            )));
+        }
+    };
+
+    Ok(Some(PersistedWalArchiveConfig {
+        archive_dir,
+        timeline_id,
+    }))
+}
+
+/// Atomically writes `<data_dir>/rustsql.archive.json` with proper JSON escaping, `0o600`
+/// permissions on Unix, `sync_all`, atomic rename, and parent directory sync.
+pub fn save_persisted_wal_archive_config(
+    data_dir: &Path,
+    cfg: &PersistedWalArchiveConfig,
+) -> Result<(), StorageError> {
+    let archive_str = cfg.archive_dir.to_str().ok_or_else(|| {
+        StorageError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "wal_archive_dir path must be valid UTF-8",
+        ))
+    })?;
+    if archive_str.is_empty() {
+        return Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "wal_archive_dir path must not be empty",
+        )));
+    }
+    let tid_json = match cfg.timeline_id.as_deref() {
+        None => "null".to_owned(),
+        Some(raw) => {
+            let parsed = parse_timeline_id_hex(raw)?;
+            let canonical = format_timeline_id_hex(parsed).unwrap_or_default();
+            json_escape_str(&canonical)
+        }
+    };
+
+    let mut out = String::with_capacity(archive_str.len() + 128);
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"format_version\": {WAL_ARCHIVE_CONFIG_VERSION},");
+    let _ = writeln!(out, "  \"archive_dir\": {},", json_escape_str(archive_str));
+    let _ = writeln!(out, "  \"timeline_id\": {tid_json}");
+    out.push_str("}\n");
+
+    write_file_atomic_replace(data_dir, WAL_ARCHIVE_CONFIG_FILE, out.as_bytes())
+}
+
+/// Removes `<data_dir>/rustsql.archive.json` if present and syncs `data_dir`.
+/// Returns `Ok(true)` if the file was removed, or `Ok(false)` if it did not exist.
+pub fn remove_persisted_wal_archive_config(data_dir: &Path) -> Result<bool, StorageError> {
+    let path = data_dir.join(WAL_ARCHIVE_CONFIG_FILE);
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            sync_dir_best_effort(data_dir)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+fn read_prune_marker_if_present(archive_dir: &Path) -> Result<Option<u64>, StorageError> {
+    let path = archive_dir.join(PRUNE_MARKER_FILE);
+    let raw_bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StorageError::Io(e)),
+    };
+    let src = String::from_utf8(raw_bytes).map_err(|e| {
+        StorageError::CorruptWal(format!("corrupt {PRUNE_MARKER_FILE}: invalid UTF-8: {e}"))
+    })?;
+    let fields = parse_flat_json_object(&src, PRUNE_MARKER_FILE)?;
+    if fields.len() != 2 {
+        return Err(StorageError::CorruptWal(format!(
+            "{PRUNE_MARKER_FILE} must contain exactly 2 fields (got {})",
+            fields.len()
+        )));
+    }
+    let version_raw = match fields.get("format_version") {
+        Some(FlatJsonVal::Int(s)) => s,
+        _ => {
+            return Err(StorageError::CorruptWal(format!(
+                "{PRUNE_MARKER_FILE} missing or invalid 'format_version'"
+            )));
+        }
+    };
+    let version = parse_strict_json_u64(version_raw, "format_version")?;
+    if version != 1 {
+        return Err(StorageError::CorruptWal(format!(
+            "unsupported {PRUNE_MARKER_FILE} format_version {version} (expected 1)"
+        )));
+    }
+    let max_gen_raw = match fields.get("max_pruned_gen") {
+        Some(FlatJsonVal::Int(s)) => s,
+        _ => {
+            return Err(StorageError::CorruptWal(format!(
+                "{PRUNE_MARKER_FILE} missing or invalid 'max_pruned_gen'"
+            )));
+        }
+    };
+    let max_pruned_gen = parse_strict_json_u64(max_gen_raw, "max_pruned_gen")?;
+    if max_pruned_gen == 0 {
+        return Err(StorageError::CorruptWal(format!(
+            "{PRUNE_MARKER_FILE} 'max_pruned_gen' must be >= 1"
+        )));
+    }
+    Ok(Some(max_pruned_gen))
+}
+
+fn finish_interrupted_prune(archive_dir: &Path) -> Result<(), StorageError> {
+    let Some(max_pruned_gen) = read_prune_marker_if_present(archive_dir)? else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(archive_dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let seg_gen = parse_archive_generation(&name, ".wal")
+            .or_else(|| parse_archive_generation(&name, ".meta.json"));
+        if let Some(wal_gen) = seg_gen
+            && wal_gen <= max_pruned_gen
+        {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        }
+    }
+    sync_dir_best_effort(archive_dir)?;
+    match fs::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StorageError::Io(e)),
+    }
+    sync_dir_best_effort(archive_dir)?;
+    Ok(())
+}
+
 fn serialize_segment_meta_json(meta: &ArchivedSegmentMeta) -> String {
     let fmt_opt_i64 = |v: Option<i64>| match v {
         Some(n) => n.to_string(),
         None => "null".to_owned(),
     };
-    let mut out = String::with_capacity(512);
+    let fmt_opt_str = |v: Option<&str>| match v {
+        Some(s) => format!("\"{s}\""),
+        None => "null".to_owned(),
+    };
+    let mut out = String::with_capacity(576);
     out.push_str("{\n");
     let _ = writeln!(out, "  \"format_version\": {},", meta.format_version);
     let _ = writeln!(out, "  \"wal_generation\": {},", meta.wal_generation);
+    let _ = writeln!(
+        out,
+        "  \"timeline_id\": {},",
+        fmt_opt_str(meta.timeline_id.as_deref())
+    );
     let _ = writeln!(out, "  \"file_name\": \"{}\",", meta.file_name);
     let _ = writeln!(out, "  \"sha256\": \"{}\",", meta.sha256);
     let _ = writeln!(out, "  \"byte_len\": {},", meta.byte_len);
@@ -2214,9 +2901,11 @@ fn parse_segment_meta_json(src: &str) -> Result<ArchivedSegmentMeta, StorageErro
             )));
         }
     }
-    if fields.len() != 15 {
+    let has_timeline = fields.contains_key("timeline_id");
+    let expected_fields = if has_timeline { 16 } else { 15 };
+    if fields.len() != expected_fields {
         return Err(StorageError::CorruptWal(format!(
-            "WAL archive metadata must contain exactly 15 fields (got {})",
+            "WAL archive metadata must contain exactly 15 or 16 known fields (got {})",
             fields.len()
         )));
     }
@@ -2299,9 +2988,30 @@ fn parse_segment_meta_json(src: &str) -> Result<ArchivedSegmentMeta, StorageErro
         )));
     }
 
+    let timeline_id = match fields.get("timeline_id") {
+        None => None,
+        Some(raw) if raw == "null" => None,
+        Some(raw) => {
+            if !raw.starts_with('"') || !raw.ends_with('"') || raw.len() < 2 {
+                return Err(StorageError::CorruptWal(
+                    "WAL archive metadata 'timeline_id' must be a quoted string or null".to_owned(),
+                ));
+            }
+            let s = &raw[1..raw.len() - 1];
+            if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(StorageError::CorruptWal(format!(
+                    "WAL archive metadata 'timeline_id' must be lowercase hex: '{s}'"
+                )));
+            }
+            let parsed = parse_timeline_id_hex(s)?;
+            format_timeline_id_hex(parsed)
+        }
+    };
+
     Ok(ArchivedSegmentMeta {
         format_version,
         wal_generation,
+        timeline_id,
         file_name,
         sha256,
         byte_len: get_u64("byte_len")?,
@@ -2337,7 +3047,24 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
     let mut last_valid_end = WAL_HEADER_SIZE;
     let mut valid_last_lsn = 0u64;
     let mut has_untimestamped_commits = false;
-    let mut pending_txs: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut segment_timeline_id: Option<[u8; 16]> = None;
+    let mut pending_txs: BTreeMap<u64, (u64, Option<[u8; 16]>)> = BTreeMap::new();
+
+    let mut record_timeline_id = |tid: [u8; 16], offset: usize| -> Result<(), StorageError> {
+        if tid == [0u8; 16] {
+            return Ok(());
+        }
+        if let Some(existing) = segment_timeline_id {
+            if existing != tid {
+                return Err(StorageError::CorruptWal(format!(
+                    "conflicting timeline_id values inside WAL segment generation {wal_gen} at offset {offset}"
+                )));
+            }
+        } else {
+            segment_timeline_id = Some(tid);
+        }
+        Ok(())
+    };
 
     while pos < wal_bytes.len() {
         match try_parse_frame(wal_bytes, pos, wal_gen) {
@@ -2364,12 +3091,25 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                         page.copy_from_slice(
                             &wal_bytes[frame.payload_start..frame.payload_start + PAGE_SIZE],
                         );
-                        if frame.page_id == 0 {
-                            Superblock::decode_without_size_check(&page)?;
+                        let page0_tid = if frame.page_id == 0 {
+                            let (sb, _) = Superblock::decode_without_size_check(&page)?;
+                            (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id)
                         } else {
                             verify_page(&page, frame.page_id)?;
+                            None
+                        };
+                        let entry = pending_txs.entry(frame.tx_id).or_insert((0, None));
+                        entry.0 += 1;
+                        if let Some(tid) = page0_tid {
+                            if let Some(existing) = entry.1
+                                && existing != tid
+                            {
+                                return Err(StorageError::CorruptWal(format!(
+                                    "conflicting timeline_id values inside WAL segment generation {wal_gen} at offset {pos}"
+                                )));
+                            }
+                            entry.1 = Some(tid);
                         }
-                        *pending_txs.entry(frame.tx_id).or_insert(0) += 1;
                     }
                     WalFrameKind::PageDelta => {
                         if frame.tx_id == 0 {
@@ -2377,7 +3117,7 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                                 "PageDelta frame has tx_id=0 at offset {pos}"
                             )));
                         }
-                        *pending_txs.entry(frame.tx_id).or_insert(0) += 1;
+                        pending_txs.entry(frame.tx_id).or_insert((0, None)).0 += 1;
                     }
                     WalFrameKind::Commit | WalFrameKind::CommitTimed => {
                         if frame.tx_id == 0 || frame.page_id != 0 {
@@ -2386,16 +3126,19 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                                 frame.kind, frame.tx_id, frame.page_id
                             )));
                         }
-                        let commit_ts_us = if frame.kind == WalFrameKind::CommitTimed {
+                        let (commit_ts_us, commit_tid) = if frame.kind == WalFrameKind::CommitTimed
+                        {
                             let p = &wal_bytes
                                 [frame.payload_start..frame.payload_start + frame.payload_len];
-                            Some(i64::from_le_bytes([
-                                p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
-                            ]))
+                            let (ts, tid) = parse_commit_timed_payload(p, pos)?;
+                            (Some(ts), tid)
                         } else {
-                            None
+                            (None, None)
                         };
-                        if pending_txs.remove(&frame.tx_id).is_some() {
+                        if let Some((_, tx_tid)) = pending_txs.remove(&frame.tx_id) {
+                            if let Some(tid) = tx_tid {
+                                record_timeline_id(tid, pos)?;
+                            }
                             committed_txs += 1;
                             if first_commit_lsn == 0 {
                                 first_commit_lsn = frame.lsn;
@@ -2410,6 +3153,9 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                                 has_untimestamped_commits = true;
                             }
                         }
+                        if let Some(tid) = commit_tid {
+                            record_timeline_id(tid, pos)?;
+                        }
                         ended_with_checkpoint = false;
                         last_valid_end = pos + frame.total_len;
                         valid_last_lsn = frame.lsn;
@@ -2420,7 +3166,9 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                                 "invalid Rollback frame header at offset {pos}"
                             )));
                         }
-                        pending_txs.remove(&frame.tx_id);
+                        if let Some((_, Some(tid))) = pending_txs.remove(&frame.tx_id) {
+                            record_timeline_id(tid, pos)?;
+                        }
                         ended_with_checkpoint = false;
                         last_valid_end = pos + frame.total_len;
                         valid_last_lsn = frame.lsn;
@@ -2433,8 +3181,10 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
                         }
                         let p = &wal_bytes
                             [frame.payload_start..frame.payload_start + frame.payload_len];
-                        let cp_lsn =
-                            u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
+                        let (cp_lsn, cp_tid) = parse_checkpoint_payload(p, pos)?;
+                        if let Some(tid) = cp_tid {
+                            record_timeline_id(tid, pos)?;
+                        }
                         checkpoint_lsn = checkpoint_lsn.max(cp_lsn);
                         ended_with_checkpoint = true;
                         last_valid_end = pos + frame.total_len;
@@ -2512,6 +3262,7 @@ pub fn inspect_wal_bytes(wal_bytes: &[u8]) -> Result<WalSegmentSummary, StorageE
 
     Ok(WalSegmentSummary {
         wal_generation: wal_gen,
+        timeline_id: segment_timeline_id,
         first_lsn: if valid_last_lsn == 0 { 0 } else { first_lsn },
         last_lsn: valid_last_lsn,
         first_commit_lsn,
@@ -2578,153 +3329,252 @@ fn check_cross_segment_continuity(
     )
 }
 
-/// Executes multi-segment Point-in-Time Redo WAL recovery directly onto `page_store` starting
-/// from a verified base backup's `Page 0` Superblock and stopping cleanly at `target`.
-///
-/// Safety invariants enforced:
-/// - Rejects any target LSN earlier than the base backup's `checkpoint_lsn`.
-/// - Rejects duplicate or missing WAL generations (zero silent gaps) and cross-segment LSN jumps.
-/// - Rejects interior corruption and fails closed if `TargetTimeUs` encounters untimestamped legacy
-///   `Commit` frames before crossing the target.
-/// - Applies only complete transactions that qualify under `target` (zero partial transaction bleed).
-/// - Updates `Page 0` `checkpoint_lsn` and calls `page_store.sync_all()` atomically at completion.
-pub fn recover_to_target(
-    page_store: &mut dyn PageStore,
-    segments: &[&[u8]],
+fn check_segment_timeline_match(
+    expected_timeline_id: Option<[u8; 16]>,
+    wal_gen: u64,
+    actual_timeline_id: Option<[u8; 16]>,
+    has_activity: bool,
+) -> Result<(), StorageError> {
+    match (expected_timeline_id, actual_timeline_id) {
+        (Some(expected), Some(actual)) if expected != actual => {
+            Err(StorageError::CorruptWal(format!(
+                "WAL timeline mismatch: segment generation {wal_gen} has timeline_id '{}', expected '{}'",
+                format_timeline_id_hex(actual).unwrap_or_default(),
+                format_timeline_id_hex(expected).unwrap_or_default(),
+            )))
+        }
+        (Some(expected), None) if has_activity => Err(StorageError::CorruptWal(format!(
+            "WAL timeline mismatch: untimelined segment generation {wal_gen} cannot be replayed onto timeline-bound backup '{}'",
+            format_timeline_id_hex(expected).unwrap_or_default(),
+        ))),
+        (None, Some(actual)) => Err(StorageError::CorruptWal(format!(
+            "WAL timeline mismatch: timeline-bound WAL segment generation {wal_gen} ('{}') cannot be replayed onto legacy unbound backup",
+            format_timeline_id_hex(actual).unwrap_or_default(),
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Incremental, bounded-memory Point-in-Time Recovery (PITR) replayer that streams one WAL
+/// segment at a time directly onto `page_store` without buffering all segments or committed
+/// pages in memory.
+pub struct PitrReplayer {
     target: PitrTarget,
-) -> Result<PitrRecoveryReport, StorageError> {
-    // 1. Verify base backup Page 0 Superblock before touching anything.
-    let raw_len = page_store.raw_len()?;
-    if raw_len < PAGE_SIZE as u64 {
-        return Err(StorageError::TruncatedFile {
-            actual_bytes: raw_len,
-            expected_min_bytes: PAGE_SIZE as u64,
-        });
-    }
-    let mut base_page0 = Box::new([0u8; PAGE_SIZE]);
-    page_store.read_page(0, &mut base_page0)?;
-    let (base_sb, _base_hdr) = Superblock::decode_without_size_check(&base_page0)?;
-    let base_checkpoint_lsn = base_sb.checkpoint_lsn;
+    expected_timeline_id: Option<[u8; 16]>,
+    base_checkpoint_lsn: u64,
+    segments_scanned: usize,
+    segments_replayed: usize,
+    replayed_txs: u64,
+    replayed_pages: u64,
+    skipped_txs_after_target: u64,
+    discarded_uncommitted_txs: u64,
+    stopped_at_lsn: u64,
+    stopped_at_tx_id: u64,
+    stopped_at_ts_us: Option<i64>,
+    stopped_by_target: bool,
+    target_reached: bool,
+    previous_commit_ts: Option<i64>,
+    prev_commit_tx_id: Option<u64>,
+    max_seen_gen: u64,
+    last_applied_gen: Option<u64>,
+    prev_seg_info: Option<(u64, u64, u64, bool)>,
+    checked_base_continuity: bool,
+}
 
-    if let PitrTarget::TargetLsn { lsn, inclusive } = target
-        && (lsn < base_checkpoint_lsn || (!inclusive && lsn == base_checkpoint_lsn))
-    {
-        return Err(StorageError::CorruptWal(format!(
-            "PITR target LSN {lsn} (inclusive={inclusive}) precedes base backup checkpoint_lsn {base_checkpoint_lsn}"
-        )));
-    }
+impl PitrReplayer {
+    /// Validates the base backup's Page 0 Superblock against `target` and `expected_timeline_id`
+    /// and initializes a streaming PITR replayer.
+    pub fn new(
+        page_store: &mut dyn PageStore,
+        target: PitrTarget,
+        expected_timeline_id: Option<[u8; 16]>,
+    ) -> Result<Self, StorageError> {
+        let raw_len = page_store.raw_len()?;
+        if raw_len < PAGE_SIZE as u64 {
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: raw_len,
+                expected_min_bytes: PAGE_SIZE as u64,
+            });
+        }
+        let mut base_page0 = Box::new([0u8; PAGE_SIZE]);
+        page_store.read_page(0, &mut base_page0)?;
+        let (base_sb, _base_hdr) = Superblock::decode_without_size_check(&base_page0)?;
+        let base_checkpoint_lsn = base_sb.checkpoint_lsn;
 
-    // 2. Decode headers, sort strictly by wal_generation, and reject duplicates or gaps.
-    let mut ordered: Vec<(u64, &[u8])> = Vec::with_capacity(segments.len());
-    for seg in segments {
-        let hdr = WalHeader::decode_and_verify(seg)?;
-        ordered.push((hdr.wal_generation, *seg));
-    }
-    ordered.sort_by_key(|(wal_gen, _)| *wal_gen);
-    for w in ordered.windows(2) {
-        if w[0].0 == w[1].0 {
+        if let PitrTarget::TargetLsn { lsn, inclusive } = target
+            && (lsn < base_checkpoint_lsn || (!inclusive && lsn == base_checkpoint_lsn))
+        {
             return Err(StorageError::CorruptWal(format!(
-                "duplicate WAL generation {} supplied to PITR recovery",
-                w[0].0
+                "PITR target LSN {lsn} (inclusive={inclusive}) precedes base backup checkpoint_lsn {base_checkpoint_lsn}"
             )));
         }
-        if w[0].0.checked_add(1) != Some(w[1].0) {
+
+        let base_tid = (base_sb.timeline_id != [0u8; 16]).then_some(base_sb.timeline_id);
+        if let Some(tid) = base_tid {
+            if expected_timeline_id != Some(tid) {
+                return Err(StorageError::CorruptWal(format!(
+                    "PITR base backup timeline mismatch: Page 0 has '{}', expected '{}'",
+                    format_timeline_id_hex(tid).unwrap_or_default(),
+                    expected_timeline_id
+                        .and_then(format_timeline_id_hex)
+                        .unwrap_or_else(|| "none".to_owned()),
+                )));
+            }
+        } else if let Some(exp) = expected_timeline_id {
             return Err(StorageError::CorruptWal(format!(
-                "missing WAL generation {} between {} and {}",
-                w[0].0 + 1,
-                w[0].0,
-                w[1].0
+                "PITR base backup timeline mismatch: legacy Page 0 is untimelined, expected '{}'",
+                format_timeline_id_hex(exp)
+                    .unwrap_or_else(|| "00000000000000000000000000000000".to_owned()),
             )));
         }
+
+        let target_reached = matches!(target, PitrTarget::Latest)
+            || matches!(target, PitrTarget::TargetLsn { lsn, inclusive: true } if lsn == base_checkpoint_lsn);
+
+        Ok(Self {
+            target,
+            expected_timeline_id,
+            base_checkpoint_lsn,
+            segments_scanned: 0,
+            segments_replayed: 0,
+            replayed_txs: 0,
+            replayed_pages: 0,
+            skipped_txs_after_target: 0,
+            discarded_uncommitted_txs: 0,
+            stopped_at_lsn: base_checkpoint_lsn,
+            stopped_at_tx_id: 0,
+            stopped_at_ts_us: None,
+            stopped_by_target: false,
+            target_reached,
+            previous_commit_ts: None,
+            prev_commit_tx_id: None,
+            max_seen_gen: 1,
+            last_applied_gen: None,
+            prev_seg_info: None,
+            checked_base_continuity: false,
+        })
     }
 
-    enum ReplayOp {
-        Fpi {
-            page_id: u32,
-            page: Box<[u8; PAGE_SIZE]>,
-        },
-        Delta {
-            page_id: u32,
-            payload: Vec<u8>,
-        },
-    }
+    #[allow(clippy::too_many_arguments)]
+    fn validate_and_advance_segment_envelope(
+        &mut self,
+        wal_gen: u64,
+        timeline_id: Option<[u8; 16]>,
+        first_lsn: u64,
+        last_lsn: u64,
+        checkpoint_lsn: u64,
+        ended_with_checkpoint: bool,
+        committed_txs: u64,
+    ) -> Result<(), StorageError> {
+        if let Some(prev_g) = self.last_applied_gen {
+            if wal_gen == prev_g {
+                return Err(StorageError::CorruptWal(format!(
+                    "duplicate WAL generation {wal_gen} supplied to PITR recovery"
+                )));
+            }
+            if wal_gen < prev_g {
+                return Err(StorageError::CorruptWal(format!(
+                    "non-ascending WAL generation {wal_gen} after {prev_g} supplied to PITR recovery"
+                )));
+            }
+            if prev_g.checked_add(1) != Some(wal_gen) {
+                return Err(StorageError::CorruptWal(format!(
+                    "missing WAL generation {} between {prev_g} and {wal_gen}",
+                    prev_g + 1
+                )));
+            }
+        }
 
-    let mut committed_ops: Vec<ReplayOp> = Vec::new();
-    let mut segments_scanned = 0usize;
-    let mut segments_replayed = 0usize;
-    let mut replayed_txs = 0u64;
-    let mut skipped_txs_after_target = 0u64;
-    let mut discarded_uncommitted_txs = 0u64;
-    let mut stopped_at_lsn = base_checkpoint_lsn;
-    let mut stopped_at_tx_id = 0u64;
-    let mut stopped_at_ts_us: Option<i64> = None;
-    let mut stopped_by_target = false;
-    let timed_target = matches!(target, PitrTarget::TargetTimeUs { .. });
-    let tx_id_target = matches!(target, PitrTarget::TargetTxId { .. });
-    let mut previous_commit_ts: Option<i64> = None;
-    let mut prev_commit_tx_id: Option<u64> = None;
-    let mut target_reached = matches!(target, PitrTarget::Latest)
-        || matches!(target, PitrTarget::TargetLsn { lsn, inclusive: true } if lsn == base_checkpoint_lsn);
-    let mut max_seen_gen = ordered.last().map_or(1, |(g, _)| *g);
+        let has_activity = committed_txs > 0 || ended_with_checkpoint;
+        check_segment_timeline_match(
+            self.expected_timeline_id,
+            wal_gen,
+            timeline_id,
+            has_activity,
+        )?;
 
-    let mut prev_seg_info: Option<(u64, u64, u64, bool)> = None; // (gen, last_lsn, cp_lsn, ended_with_cp)
-    let mut checked_base_continuity = false;
-
-    for (wal_gen, wal_bytes) in ordered {
-        segments_scanned += 1;
-        max_seen_gen = max_seen_gen.max(wal_gen);
-
-        let summary = inspect_wal_bytes(wal_bytes)?;
-        discarded_uncommitted_txs += summary.uncommitted_txs;
-
-        // Cross-segment continuity check (strict: never skip missing LSNs!).
-        if let Some((prev_gen, prev_last, prev_cp, prev_ended_cp)) = prev_seg_info {
+        if let Some((prev_gen, prev_last, prev_cp, prev_ended_cp)) = self.prev_seg_info {
             check_cross_segment_continuity(
                 prev_gen,
                 prev_last,
                 prev_cp,
                 prev_ended_cp,
                 wal_gen,
-                summary.first_lsn,
+                first_lsn,
             )?;
         }
-        if !checked_base_continuity && summary.first_lsn > 0 {
-            checked_base_continuity = true;
-            if base_checkpoint_lsn == 0 {
-                if summary.first_lsn != 1 {
+        if !self.checked_base_continuity && first_lsn > 0 {
+            self.checked_base_continuity = true;
+            if self.base_checkpoint_lsn == 0 {
+                if first_lsn != 1 {
                     return Err(StorageError::CorruptWal(format!(
-                        "WAL segment generation {wal_gen} starts at LSN {}, leaving a gap after base backup checkpoint_lsn 0",
-                        summary.first_lsn
+                        "WAL segment generation {wal_gen} starts at LSN {first_lsn}, leaving a gap after base backup checkpoint_lsn 0"
                     )));
                 }
-            } else if summary.first_lsn > base_checkpoint_lsn.saturating_add(2) {
+            } else if first_lsn > self.base_checkpoint_lsn.saturating_add(2) {
                 return Err(StorageError::CorruptWal(format!(
-                    "WAL segment generation {wal_gen} starts at LSN {}, leaving a gap after base backup checkpoint_lsn {base_checkpoint_lsn}",
-                    summary.first_lsn
+                    "WAL segment generation {wal_gen} starts at LSN {first_lsn}, leaving a gap after base backup checkpoint_lsn {}",
+                    self.base_checkpoint_lsn
                 )));
             }
         }
-        if summary.last_lsn > 0 {
-            prev_seg_info = Some((
-                wal_gen,
-                summary.last_lsn,
-                summary.checkpoint_lsn,
-                summary.ended_with_checkpoint,
-            ));
-        } else if let Some((_, prev_last, prev_cp, prev_ended_cp)) = prev_seg_info {
+
+        if last_lsn > 0 {
+            self.prev_seg_info = Some((wal_gen, last_lsn, checkpoint_lsn, ended_with_checkpoint));
+        } else if let Some((_, prev_last, prev_cp, prev_ended_cp)) = self.prev_seg_info {
             // Empty header-only generation advances generation counter while preserving LSN anchor.
-            prev_seg_info = Some((wal_gen, prev_last, prev_cp, prev_ended_cp));
+            self.prev_seg_info = Some((wal_gen, prev_last, prev_cp, prev_ended_cp));
+        }
+        self.last_applied_gen = Some(wal_gen);
+        self.segments_scanned += 1;
+        self.max_seen_gen = self.max_seen_gen.max(wal_gen);
+        Ok(())
+    }
+
+    /// Validates one WAL segment in ascending `wal_generation` order and streams qualifying
+    /// committed transactions directly onto `page_store` with bounded per-transaction memory.
+    pub fn apply_segment(
+        &mut self,
+        page_store: &mut dyn PageStore,
+        wal_bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        enum ReplayOp {
+            Fpi {
+                page_id: u32,
+                page: Box<[u8; PAGE_SIZE]>,
+            },
+            Delta {
+                page_id: u32,
+                payload: Vec<u8>,
+            },
         }
 
-        if stopped_by_target && !timed_target && !tx_id_target {
-            skipped_txs_after_target += summary.committed_txs;
-            continue;
+        let summary = inspect_wal_bytes(wal_bytes)?;
+        let wal_gen = summary.wal_generation;
+        self.validate_and_advance_segment_envelope(
+            wal_gen,
+            summary.timeline_id,
+            summary.first_lsn,
+            summary.last_lsn,
+            summary.checkpoint_lsn,
+            summary.ended_with_checkpoint,
+            summary.committed_txs,
+        )?;
+        self.discarded_uncommitted_txs += summary.uncommitted_txs;
+
+        let timed_target = matches!(self.target, PitrTarget::TargetTimeUs { .. });
+        let tx_id_target = matches!(self.target, PitrTarget::TargetTxId { .. });
+        if self.stopped_by_target && !timed_target && !tx_id_target {
+            self.skipped_txs_after_target += summary.committed_txs;
+            return Ok(());
         }
 
-        // Parse validated prefix `WAL_HEADER_SIZE..summary.valid_bytes` and apply target filter.
+        // Parse validated prefix `WAL_HEADER_SIZE..summary.valid_bytes`, applying each qualifying
+        // committed transaction immediately onto `page_store` using a single reusable 8 KiB buffer.
         let mut pos = WAL_HEADER_SIZE;
         let mut pending_ops: BTreeMap<u64, Vec<ReplayOp>> = BTreeMap::new();
         let mut skipped_pending_txs: HashSet<u64> = HashSet::new();
+        let mut delta_buf = Box::new([0u8; PAGE_SIZE]);
         let mut seg_contributed = false;
 
         while pos < summary.valid_bytes {
@@ -2735,7 +3585,7 @@ pub fn recover_to_target(
             };
             match frame.kind {
                 WalFrameKind::FpiPage => {
-                    if stopped_by_target {
+                    if self.stopped_by_target {
                         skipped_pending_txs.insert(frame.tx_id);
                     } else {
                         let mut page = Box::new([0u8; PAGE_SIZE]);
@@ -2752,7 +3602,7 @@ pub fn recover_to_target(
                     }
                 }
                 WalFrameKind::PageDelta => {
-                    if stopped_by_target {
+                    if self.stopped_by_target {
                         skipped_pending_txs.insert(frame.tx_id);
                     } else {
                         let payload = wal_bytes
@@ -2771,9 +3621,8 @@ pub fn recover_to_target(
                     let commit_ts_us = if frame.kind == WalFrameKind::CommitTimed {
                         let p = &wal_bytes
                             [frame.payload_start..frame.payload_start + frame.payload_len];
-                        Some(i64::from_le_bytes([
-                            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
-                        ]))
+                        let (ts, _) = parse_commit_timed_payload(p, pos)?;
+                        Some(ts)
                     } else {
                         None
                     };
@@ -2782,13 +3631,13 @@ pub fn recover_to_target(
 
                     // Transactions at or before the base backup checkpoint are already durable
                     // in the base backup; drop their buffered ops without replaying or counting them.
-                    if frame.lsn <= base_checkpoint_lsn {
+                    if frame.lsn <= self.base_checkpoint_lsn {
                         pos += frame.total_len;
                         continue;
                     }
 
                     if tx_id_target {
-                        if let Some(prev) = prev_commit_tx_id
+                        if let Some(prev) = self.prev_commit_tx_id
                             && frame.tx_id <= prev
                         {
                             return Err(StorageError::CorruptWal(format!(
@@ -2796,34 +3645,34 @@ pub fn recover_to_target(
                                 frame.lsn, frame.tx_id, prev
                             )));
                         }
-                        prev_commit_tx_id = Some(frame.tx_id);
+                        self.prev_commit_tx_id = Some(frame.tx_id);
                     }
 
-                    if let PitrTarget::TargetTimeUs { ts_us, inclusive } = target
+                    if let PitrTarget::TargetTimeUs { ts_us, inclusive } = self.target
                         && let Some(ts) = commit_ts_us
                     {
                         let ts_qualifies = if inclusive { ts <= ts_us } else { ts < ts_us };
-                        if previous_commit_ts.is_some_and(|prev| ts < prev)
-                            && (!stopped_by_target || ts_qualifies)
+                        if self.previous_commit_ts.is_some_and(|prev| ts < prev)
+                            && (!self.stopped_by_target || ts_qualifies)
                         {
                             return Err(StorageError::CorruptWal(format!(
                                 "commit timestamps move backward at LSN {}; use an LSN recovery target",
                                 frame.lsn
                             )));
                         }
-                        previous_commit_ts =
-                            Some(previous_commit_ts.map_or(ts, |prev| prev.max(ts)));
+                        self.previous_commit_ts =
+                            Some(self.previous_commit_ts.map_or(ts, |prev| prev.max(ts)));
                     }
 
-                    if stopped_by_target {
+                    if self.stopped_by_target {
                         if had_ops {
-                            skipped_txs_after_target += 1;
+                            self.skipped_txs_after_target += 1;
                         }
                         pos += frame.total_len;
                         continue;
                     }
 
-                    let (qualifies, exact_match) = match target {
+                    let (qualifies, exact_match) = match self.target {
                         PitrTarget::Latest => (true, false),
                         PitrTarget::TargetLsn { lsn, inclusive } => {
                             if inclusive {
@@ -2856,27 +3705,40 @@ pub fn recover_to_target(
 
                     if qualifies {
                         if let Some(tx_ops) = ops {
-                            committed_ops.extend(tx_ops);
-                            replayed_txs += 1;
+                            for op in tx_ops {
+                                match op {
+                                    ReplayOp::Fpi { page_id, page } => {
+                                        page_store.write_page(page_id, &page)?;
+                                        self.replayed_pages += 1;
+                                    }
+                                    ReplayOp::Delta { page_id, payload } => {
+                                        page_store.read_page(page_id, &mut delta_buf)?;
+                                        apply_page_delta(&mut delta_buf, &payload, page_id)?;
+                                        page_store.write_page(page_id, &delta_buf)?;
+                                        self.replayed_pages += 1;
+                                    }
+                                }
+                            }
+                            self.replayed_txs += 1;
                             seg_contributed = true;
                         }
-                        stopped_at_lsn = frame.lsn;
-                        stopped_at_tx_id = frame.tx_id;
-                        stopped_at_ts_us = commit_ts_us;
+                        self.stopped_at_lsn = frame.lsn;
+                        self.stopped_at_tx_id = frame.tx_id;
+                        self.stopped_at_ts_us = commit_ts_us;
                         if exact_match {
-                            target_reached = true;
+                            self.target_reached = true;
                             if matches!(
-                                target,
+                                self.target,
                                 PitrTarget::TargetLsn { .. } | PitrTarget::TargetTxId { .. }
                             ) {
-                                stopped_by_target = true;
+                                self.stopped_by_target = true;
                             }
                         }
                     } else {
-                        stopped_by_target = true;
-                        target_reached = true;
+                        self.stopped_by_target = true;
+                        self.target_reached = true;
                         if had_ops {
-                            skipped_txs_after_target += 1;
+                            self.skipped_txs_after_target += 1;
                         }
                     }
                 }
@@ -2890,79 +3752,167 @@ pub fn recover_to_target(
         }
 
         if seg_contributed {
-            segments_replayed += 1;
+            self.segments_replayed += 1;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when remaining verified segments can be accounted for in O(1) via
+    /// [`Self::record_skipped_verified_segment`] without reading their `.wal` files.
+    pub fn can_skip_remaining_segments(&self) -> bool {
+        self.stopped_by_target && matches!(self.target, PitrTarget::TargetLsn { .. })
+    }
+
+    /// Accounts for a verified post-target archived segment from its metadata sidecar in O(1)
+    /// without reading the `.wal` file, while still enforcing ascending generation, timeline
+    /// match, and cross-segment LSN continuity.
+    pub fn record_skipped_verified_segment(
+        &mut self,
+        meta: &ArchivedSegmentMeta,
+    ) -> Result<(), StorageError> {
+        if !self.can_skip_remaining_segments() {
+            return Err(StorageError::CorruptWal(
+                "cannot skip WAL segment before TargetLsn recovery has stopped at target"
+                    .to_owned(),
+            ));
+        }
+        let meta_tid = match meta.timeline_id.as_deref() {
+            Some(s) => Some(parse_timeline_id_hex(s)?),
+            None => None,
+        };
+        self.validate_and_advance_segment_envelope(
+            meta.wal_generation,
+            meta_tid,
+            meta.first_lsn,
+            meta.last_lsn,
+            meta.checkpoint_lsn,
+            meta.ended_with_checkpoint,
+            meta.committed_txs,
+        )?;
+        self.skipped_txs_after_target += meta.committed_txs;
+        Ok(())
+    }
+
+    /// Finalizes PITR recovery: aligns file size to `Superblock::total_pages`, stamps
+    /// `checkpoint_lsn` and optional `new_timeline_id` on Page 0, calls `page_store.sync_all()`,
+    /// and returns the [`PitrRecoveryReport`].
+    pub fn finish(
+        self,
+        page_store: &mut dyn PageStore,
+        new_timeline_id: Option<[u8; 16]>,
+    ) -> Result<PitrRecoveryReport, StorageError> {
+        if new_timeline_id == Some([0u8; 16]) {
+            return Err(StorageError::CorruptWal(
+                "PITR finish new_timeline_id must be non-zero".to_owned(),
+            ));
+        }
+        let mut page0 = Box::new([0u8; PAGE_SIZE]);
+        page_store.read_page(0, &mut page0)?;
+        let (mut final_sb, final_hdr) = Superblock::decode_without_size_check(&page0)?;
+        let cur_raw_len = page_store.raw_len()?;
+        let expected_bytes = u64::from(final_sb.total_pages) * PAGE_SIZE as u64;
+        let mut truncated = false;
+        if cur_raw_len > expected_bytes {
+            page_store.truncate_pages(final_sb.total_pages)?;
+            truncated = true;
+        }
+
+        let final_cp_lsn = final_sb.checkpoint_lsn.max(self.stopped_at_lsn);
+        let timeline_changed = new_timeline_id.is_some_and(|tid| final_sb.timeline_id != tid);
+        let updated_page0 =
+            final_sb.checkpoint_lsn != final_cp_lsn || self.replayed_pages > 0 || timeline_changed;
+        if updated_page0 {
+            final_sb.checkpoint_lsn = final_cp_lsn;
+            if let Some(new_tid) = new_timeline_id {
+                final_sb.timeline_id = new_tid;
+            }
+            let stamped = final_sb.encode_page_with_lsn(final_hdr.lsn.max(final_cp_lsn));
+            page_store.write_page(0, &stamped)?;
+        }
+        if updated_page0 || truncated {
+            page_store.sync_all()?;
+        }
+
+        let next_wal_generation = self
+            .max_seen_gen
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?
+            .max(2);
+
+        Ok(PitrRecoveryReport {
+            base_checkpoint_lsn: self.base_checkpoint_lsn,
+            segments_scanned: self.segments_scanned,
+            segments_replayed: self.segments_replayed,
+            replayed_txs: self.replayed_txs,
+            replayed_pages: self.replayed_pages,
+            skipped_txs_after_target: self.skipped_txs_after_target,
+            discarded_uncommitted_txs: self.discarded_uncommitted_txs,
+            stopped_at_lsn: final_cp_lsn,
+            stopped_at_tx_id: self.stopped_at_tx_id,
+            stopped_at_ts_us: self.stopped_at_ts_us,
+            target_reached: self.target_reached,
+            next_wal_generation,
+        })
+    }
+}
+
+/// Executes multi-segment Point-in-Time Redo WAL recovery directly onto `page_store` starting
+/// from a verified base backup's `Page 0` Superblock and stopping cleanly at `target`.
+///
+/// Safety invariants enforced:
+/// - Rejects any target LSN earlier than the base backup's `checkpoint_lsn`.
+/// - Rejects duplicate or missing WAL generations (zero silent gaps) and cross-segment LSN jumps.
+/// - Rejects interior corruption and fails closed if `TargetTimeUs` encounters untimestamped legacy
+///   `Commit` frames before crossing the target.
+/// - Applies only complete transactions that qualify under `target` (zero partial transaction bleed).
+/// - Updates `Page 0` `checkpoint_lsn` and calls `page_store.sync_all()` atomically at completion.
+pub fn recover_to_target(
+    page_store: &mut dyn PageStore,
+    segments: &[&[u8]],
+    target: PitrTarget,
+) -> Result<PitrRecoveryReport, StorageError> {
+    let raw_len = page_store.raw_len()?;
+    if raw_len < PAGE_SIZE as u64 {
+        return Err(StorageError::TruncatedFile {
+            actual_bytes: raw_len,
+            expected_min_bytes: PAGE_SIZE as u64,
+        });
+    }
+    let mut base_page0 = Box::new([0u8; PAGE_SIZE]);
+    page_store.read_page(0, &mut base_page0)?;
+    let (base_sb, _base_hdr) = Superblock::decode_without_size_check(&base_page0)?;
+    let expected_timeline_id = (base_sb.timeline_id != [0u8; 16]).then_some(base_sb.timeline_id);
+
+    let mut replayer = PitrReplayer::new(page_store, target, expected_timeline_id)?;
+
+    // Decode headers, sort strictly by wal_generation, and reject duplicates or gaps up front.
+    let mut ordered: Vec<(u64, &[u8])> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let hdr = WalHeader::decode_and_verify(seg)?;
+        ordered.push((hdr.wal_generation, *seg));
+    }
+    ordered.sort_by_key(|(wal_gen, _)| *wal_gen);
+    for w in ordered.windows(2) {
+        if w[0].0 == w[1].0 {
+            return Err(StorageError::CorruptWal(format!(
+                "duplicate WAL generation {} supplied to PITR recovery",
+                w[0].0
+            )));
+        }
+        if w[0].0.checked_add(1) != Some(w[1].0) {
+            return Err(StorageError::CorruptWal(format!(
+                "missing WAL generation {} between {} and {}",
+                w[0].0 + 1,
+                w[0].0,
+                w[1].0
+            )));
         }
     }
 
-    // 3. Replay all qualifying committed page operations in exact LSN order.
-    let mut in_flight_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>> = HashMap::new();
-    let mut replayed_pages = 0u64;
-    for op in committed_ops {
-        match op {
-            ReplayOp::Fpi { page_id, page } => {
-                page_store.write_page(page_id, &page)?;
-                in_flight_pages.insert(page_id, page);
-                replayed_pages += 1;
-            }
-            ReplayOp::Delta { page_id, payload } => {
-                if let Some(base) = in_flight_pages.get_mut(&page_id) {
-                    apply_page_delta(base, &payload, page_id)?;
-                    page_store.write_page(page_id, base)?;
-                    replayed_pages += 1;
-                } else {
-                    let mut base = Box::new([0u8; PAGE_SIZE]);
-                    page_store.read_page(page_id, &mut base)?;
-                    apply_page_delta(&mut base, &payload, page_id)?;
-                    page_store.write_page(page_id, &base)?;
-                    in_flight_pages.insert(page_id, base);
-                    replayed_pages += 1;
-                }
-            }
-        }
+    for (_, wal_bytes) in ordered {
+        replayer.apply_segment(page_store, wal_bytes)?;
     }
-
-    // 4. Align file size to Superblock.total_pages, stamp checkpoint_lsn on Page 0, and sync_all.
-    let mut page0 = Box::new([0u8; PAGE_SIZE]);
-    page_store.read_page(0, &mut page0)?;
-    let (mut final_sb, final_hdr) = Superblock::decode_without_size_check(&page0)?;
-    let cur_raw_len = page_store.raw_len()?;
-    let expected_bytes = u64::from(final_sb.total_pages) * PAGE_SIZE as u64;
-    let mut truncated = false;
-    if cur_raw_len > expected_bytes {
-        page_store.truncate_pages(final_sb.total_pages)?;
-        truncated = true;
-    }
-
-    let final_cp_lsn = final_sb.checkpoint_lsn.max(stopped_at_lsn);
-    let updated_page0 = final_sb.checkpoint_lsn != final_cp_lsn || replayed_pages > 0;
-    if updated_page0 {
-        final_sb.checkpoint_lsn = final_cp_lsn;
-        let stamped = final_sb.encode_page_with_lsn(final_hdr.lsn.max(final_cp_lsn));
-        page_store.write_page(0, &stamped)?;
-    }
-    if updated_page0 || truncated {
-        page_store.sync_all()?;
-    }
-
-    let next_wal_generation = max_seen_gen
-        .checked_add(1)
-        .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?
-        .max(2);
-
-    Ok(PitrRecoveryReport {
-        base_checkpoint_lsn,
-        segments_scanned,
-        segments_replayed,
-        replayed_txs,
-        replayed_pages,
-        skipped_txs_after_target,
-        discarded_uncommitted_txs,
-        stopped_at_lsn: final_cp_lsn,
-        stopped_at_tx_id,
-        stopped_at_ts_us,
-        target_reached,
-        next_wal_generation,
-    })
+    replayer.finish(page_store, None)
 }
 
 /// Validates and atomically archives a completed WAL byte buffer into `archive_dir` as
@@ -2979,6 +3929,25 @@ pub fn archive_wal_bytes(
     archive_wal_bytes_with_summary(archive_dir, wal_bytes, &summary)
 }
 
+/// Validates and atomically publishes a live (in-progress) WAL snapshot into `snapshot_dir` as
+/// `wal-{gen:020}.live.wal` without creating `.wal` or `.meta.json` archive entries.
+pub fn archive_live_wal_snapshot_bytes(
+    snapshot_dir: &Path,
+    wal_bytes: &[u8],
+) -> Result<ArchivedSegmentMeta, StorageError> {
+    let summary = inspect_wal_bytes(wal_bytes)?;
+    let clean_bytes = &wal_bytes[..summary.valid_bytes];
+    let sha256 = sha256_hex_bytes(clean_bytes);
+    let file_name = wal_live_snapshot_file_name(summary.wal_generation);
+
+    create_dir_all_durable(snapshot_dir)?;
+    write_file_atomic_replace(snapshot_dir, &file_name, clean_bytes)?;
+
+    let mut meta = ArchivedSegmentMeta::from_summary(&summary, &sha256, clean_bytes.len() as u64);
+    meta.file_name = file_name;
+    Ok(meta)
+}
+
 fn archive_wal_bytes_with_summary(
     archive_dir: &Path,
     wal_bytes: &[u8],
@@ -2990,7 +3959,7 @@ fn archive_wal_bytes_with_summary(
     let meta_name = wal_archive_meta_name(summary.wal_generation);
     let meta = ArchivedSegmentMeta::from_summary(summary, &sha256, clean_bytes.len() as u64);
 
-    fs::create_dir_all(archive_dir)?;
+    create_dir_all_durable(archive_dir)?;
     let wal_path = archive_dir.join(&file_name);
     let meta_path = archive_dir.join(&meta_name);
 
@@ -3005,7 +3974,7 @@ fn archive_wal_bytes_with_summary(
         }
         if !meta_path.exists() {
             let meta_json = serialize_segment_meta_json(&meta);
-            write_file_atomic_new(archive_dir, &meta_name, meta_json.as_bytes())?;
+            write_file_atomic_replace(archive_dir, &meta_name, meta_json.as_bytes())?;
         } else if parse_segment_meta_json(&fs::read_to_string(&meta_path)?)? != meta {
             return Err(StorageError::CorruptWal(format!(
                 "archived WAL metadata differs for generation {}",
@@ -3023,25 +3992,30 @@ fn archive_wal_bytes_with_summary(
         )));
     }
 
-    write_file_atomic_new(archive_dir, &file_name, clean_bytes)?;
+    write_file_atomic_replace(archive_dir, &file_name, clean_bytes)?;
     let meta_json = serialize_segment_meta_json(&meta);
-    write_file_atomic_new(archive_dir, &meta_name, meta_json.as_bytes())?;
+    write_file_atomic_replace(archive_dir, &meta_name, meta_json.as_bytes())?;
     Ok(meta)
 }
 
 /// Lists and parses all archived WAL segment metadata sidecars in `archive_dir`, sorted by
-/// ascending `wal_generation`.
+/// ascending `wal_generation`. Strictly read-only (ignores generations covered by an interrupted
+/// `.prune-in-progress` marker).
 pub fn list_archived_segments(
     archive_dir: &Path,
 ) -> Result<Vec<ArchivedSegmentMeta>, StorageError> {
     if !archive_dir.exists() {
         return Ok(Vec::new());
     }
+    let pruned_through = read_prune_marker_if_present(archive_dir)?;
     let mut metas = Vec::new();
     for entry in fs::read_dir(archive_dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(wal_gen) = parse_archive_generation(&name, ".meta.json") {
+            if pruned_through.is_some_and(|max_p| wal_gen <= max_p) {
+                continue;
+            }
             let raw = fs::read_to_string(entry.path())?;
             let meta = parse_segment_meta_json(&raw)?;
             if meta.wal_generation != wal_gen {
@@ -3058,10 +4032,11 @@ pub fn list_archived_segments(
 }
 
 /// Comprehensively verifies every segment in `archive_dir`:
+/// - Strictly read-only (ignores generations covered by an interrupted `.prune-in-progress` marker).
 /// - Ensures every `.wal` has a matching `.meta.json` and vice versa.
 /// - Recomputes SHA-256 of every archived `.wal` and checks exact match against `.meta.json`.
 /// - Runs `inspect_wal_bytes` on every segment to verify header + frame CRCs + LSN monotonicity.
-/// - Checks strict generation and cross-segment LSN continuity.
+/// - Checks strict generation, cross-segment LSN, and cross-segment timeline consistency.
 pub fn verify_wal_archive(archive_dir: &Path) -> Result<WalArchiveReport, StorageError> {
     if !archive_dir.exists() {
         return Err(StorageError::CorruptWal(format!(
@@ -3069,6 +4044,7 @@ pub fn verify_wal_archive(archive_dir: &Path) -> Result<WalArchiveReport, Storag
             archive_dir.display()
         )));
     }
+    let pruned_through = read_prune_marker_if_present(archive_dir)?;
 
     let mut wal_gens: BTreeMap<u64, PathBuf> = BTreeMap::new();
     let mut meta_gens: BTreeMap<u64, PathBuf> = BTreeMap::new();
@@ -3080,8 +4056,14 @@ pub fn verify_wal_archive(archive_dir: &Path) -> Result<WalArchiveReport, Storag
             continue;
         }
         if let Some(wal_gen) = parse_archive_generation(&name, ".wal") {
+            if pruned_through.is_some_and(|max_p| wal_gen <= max_p) {
+                continue;
+            }
             wal_gens.insert(wal_gen, entry.path());
         } else if let Some(wal_gen) = parse_archive_generation(&name, ".meta.json") {
+            if pruned_through.is_some_and(|max_p| wal_gen <= max_p) {
+                continue;
+            }
             meta_gens.insert(wal_gen, entry.path());
         }
     }
@@ -3205,6 +4187,45 @@ pub fn verify_wal_archive(archive_dir: &Path) -> Result<WalArchiveReport, Storag
         }
     }
 
+    // Cross-segment timeline consistency check: every non-empty segment in one archive must
+    // belong to the same 128-bit database timeline (or all be legacy untimelined).
+    let mut anchor_timeline: Option<(u64, &str)> = None;
+    let mut unbound_non_empty_gen: Option<u64> = None;
+    for seg in &segments {
+        let has_frames = seg.last_lsn > 0 || seg.committed_txs > 0 || seg.ended_with_checkpoint;
+        match seg.timeline_id.as_deref() {
+            Some(tid) => {
+                if let Some((prev_gen, prev_tid)) = anchor_timeline {
+                    if prev_tid != tid {
+                        continuity_errors.push(format!(
+                            "WAL archive timeline_id mismatch: generation {} has timeline_id '{tid}', expected '{prev_tid}' (from generation {prev_gen})",
+                            seg.wal_generation
+                        ));
+                    }
+                } else {
+                    anchor_timeline = Some((seg.wal_generation, tid));
+                    if let Some(unbound_gen) = unbound_non_empty_gen {
+                        continuity_errors.push(format!(
+                            "WAL archive timeline_id mismatch: generation {unbound_gen} is untimelined while generation {} has timeline_id '{tid}'",
+                            seg.wal_generation
+                        ));
+                    }
+                }
+            }
+            None if has_frames => {
+                if let Some((anchor_gen, anchor_tid)) = anchor_timeline {
+                    continuity_errors.push(format!(
+                        "WAL archive timeline_id mismatch: generation {} is untimelined while generation {anchor_gen} has timeline_id '{anchor_tid}'",
+                        seg.wal_generation
+                    ));
+                } else if unbound_non_empty_gen.is_none() {
+                    unbound_non_empty_gen = Some(seg.wal_generation);
+                }
+            }
+            None => {}
+        }
+    }
+
     let verified = missing_generations.is_empty() && continuity_errors.is_empty();
     Ok(WalArchiveReport {
         archive_dir: archive_dir.to_path_buf(),
@@ -3223,11 +4244,16 @@ pub fn verify_wal_archive(archive_dir: &Path) -> Result<WalArchiveReport, Storag
 /// Safely removes archived WAL segments whose entire LSN span is strictly older than
 /// `retain_from_lsn` (`meta.last_lsn > 0 && meta.last_lsn < retain_from_lsn`).
 ///
-/// Refuses to prune if `verify_wal_archive` detects corruption or archive gaps.
+/// Crash-safe via an atomic `.prune-in-progress` marker written before unlinking any segment and
+/// cleared only after all pruned files are unlinked and synced. Refuses to prune if
+/// `verify_wal_archive` detects corruption or archive gaps.
 pub fn prune_wal_archive(
     archive_dir: &Path,
     retain_from_lsn: u64,
 ) -> Result<ArchivePruneReport, StorageError> {
+    if archive_dir.exists() {
+        finish_interrupted_prune(archive_dir)?;
+    }
     let report = verify_wal_archive(archive_dir)?;
     if !report.verified {
         return Err(StorageError::CorruptWal(format!(
@@ -3249,25 +4275,52 @@ pub fn prune_wal_archive(
         }
     }
 
-    let mut removed_generations = Vec::new();
+    if prune_prefix_len == 0 {
+        return Ok(ArchivePruneReport {
+            archive_dir: archive_dir.to_path_buf(),
+            retain_from_lsn,
+            removed_generations: Vec::new(),
+            retained_segments: report.segments.len(),
+            freed_bytes: 0,
+        });
+    }
+
+    let max_pruned_gen = report.segments[prune_prefix_len - 1].wal_generation;
+    let marker_json =
+        format!("{{\n  \"format_version\": 1,\n  \"max_pruned_gen\": {max_pruned_gen}\n}}\n");
+    write_file_atomic_replace(archive_dir, PRUNE_MARKER_FILE, marker_json.as_bytes())?;
+
+    let mut removed_generations = Vec::with_capacity(prune_prefix_len);
     let mut freed_bytes = 0u64;
     for meta in &report.segments[..prune_prefix_len] {
         let wal_path = archive_dir.join(&meta.file_name);
         let meta_path = archive_dir.join(wal_archive_meta_name(meta.wal_generation));
-        let meta_len = fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0);
-        // Remove sidecar BEFORE segment (inverse of publish order) so an interrupted prune
-        // never leaves an orphaned `.meta.json` pointing at a deleted `.wal`.
-        fs::remove_file(&meta_path)?;
-        fs::remove_file(&wal_path)?;
+        let meta_len = fs::metadata(&meta_path).map_or(0, |m| m.len());
+        // Remove sidecar BEFORE segment (inverse of publish order); ignore NotFound for crash
+        // recovery idempotency.
+        match fs::remove_file(&meta_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+        match fs::remove_file(&wal_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::Io(e)),
+        }
         removed_generations.push(meta.wal_generation);
         freed_bytes = freed_bytes
             .saturating_add(meta.byte_len)
             .saturating_add(meta_len);
     }
     let retained_segments = report.segments.len().saturating_sub(prune_prefix_len);
-    if !removed_generations.is_empty() {
-        sync_dir_best_effort(archive_dir)?;
+    sync_dir_best_effort(archive_dir)?;
+    match fs::remove_file(archive_dir.join(PRUNE_MARKER_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StorageError::Io(e)),
     }
+    sync_dir_best_effort(archive_dir)?;
 
     Ok(ArchivePruneReport {
         archive_dir: archive_dir.to_path_buf(),
@@ -3290,7 +4343,7 @@ pub struct ArchivingWalStore {
 
 impl ArchivingWalStore {
     pub fn new(inner: Box<dyn WalStore>, config: WalArchiveConfig) -> Result<Self, StorageError> {
-        fs::create_dir_all(&config.archive_dir)?;
+        create_dir_all_durable(&config.archive_dir)?;
         Ok(Self { inner, config })
     }
 }
@@ -3645,6 +4698,7 @@ mod tests {
         let valid_meta = ArchivedSegmentMeta {
             format_version: WAL_ARCHIVE_META_VERSION,
             wal_generation: 3,
+            timeline_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
             file_name: wal_archive_file_name(3),
             sha256: "a".repeat(64),
             byte_len: 128,
@@ -3662,7 +4716,25 @@ mod tests {
         let valid_json = serialize_segment_meta_json(&valid_meta);
         assert_eq!(parse_segment_meta_json(&valid_json).unwrap(), valid_meta);
 
-        // Extra/unknown key rejected (exact 15 fields required).
+        // Legacy 15-field JSON without `timeline_id` decodes as `timeline_id: None`.
+        let legacy_json = valid_json.replace(
+            "  \"timeline_id\": \"0123456789abcdef0123456789abcdef\",\n",
+            "",
+        );
+        let mut legacy_meta = valid_meta.clone();
+        legacy_meta.timeline_id = None;
+        assert_eq!(parse_segment_meta_json(&legacy_json).unwrap(), legacy_meta);
+
+        // Uppercase or all-zero `timeline_id` rejected.
+        let upper_tid = valid_json.replace(
+            "0123456789abcdef0123456789abcdef",
+            "0123456789ABCDEF0123456789ABCDEF",
+        );
+        assert!(parse_segment_meta_json(&upper_tid).is_err());
+        let zero_tid = valid_json.replace("0123456789abcdef0123456789abcdef", &"0".repeat(32));
+        assert!(parse_segment_meta_json(&zero_tid).is_err());
+
+        // Extra/unknown key rejected.
         let extra_key = valid_json.replace(
             "\"has_untimestamped_commits\": false\n}",
             "\"has_untimestamped_commits\": false,\n  \"unknown\": 1\n}",
@@ -3920,6 +4992,134 @@ mod tests {
         let err =
             archive_wal_bytes(&orphan_dir, &g1).expect_err("orphaned sidecar must fail closed");
         assert!(err.to_string().contains("orphaned"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_frames_archive_config_crash_safe_prune_live_snapshot_and_streaming_replayer() {
+        use crate::storage::format::{generate_distinct_timeline_id, generate_timeline_id};
+
+        let dir =
+            std::env::temp_dir().join(format!("rustsql_wal_track1_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        create_dir_all_durable(&dir.join("nested/sub")).unwrap();
+        assert!(dir.join("nested/sub").is_dir());
+
+        // Non-directory blocker fails create_dir_all_durable with AlreadyExists.
+        let blocker = dir.join("blocker_file");
+        fs::write(&blocker, b"x").unwrap();
+        assert!(create_dir_all_durable(&blocker).is_err());
+
+        // 1. Timeline-tagged CommitTimed & Checkpoint frames + conflict detection.
+        let tid_a = generate_timeline_id();
+        let tid_b = generate_distinct_timeline_id(Some(tid_a));
+
+        let mut sb = Superblock::new_empty();
+        sb.total_pages = 2;
+        sb.checkpoint_lsn = 1;
+        sb.timeline_id = tid_a;
+        let p0_base = sb.encode_page_with_lsn(1);
+        let p1_base = make_valid_leaf(1, 1, 0x10);
+
+        let mut seg1 = Vec::new();
+        seg1.extend_from_slice(&WalHeader::new(1).encode());
+        encode_fpi_frame(&mut seg1, 1, 2, 1, 1, &make_valid_leaf(1, 2, 0x20));
+        encode_commit_timed_with_timeline_frame(&mut seg1, 1, 3, 1, 1000, tid_a);
+        encode_checkpoint_with_timeline_frame(&mut seg1, 1, 4, 3, tid_a);
+        let sum1 = inspect_wal_bytes(&seg1).unwrap();
+        assert_eq!(sum1.timeline_id, Some(tid_a));
+        assert!(sum1.ended_with_checkpoint);
+        assert_eq!(sum1.checkpoint_lsn, 3);
+
+        // Conflicting timeline_id inside a single segment fails closed.
+        let mut bad_seg = seg1.clone();
+        encode_fpi_frame(&mut bad_seg, 1, 5, 2, 1, &make_valid_leaf(1, 5, 0x30));
+        encode_commit_timed_with_timeline_frame(&mut bad_seg, 1, 6, 2, 2000, tid_b);
+        assert!(inspect_wal_bytes(&bad_seg).is_err());
+
+        // 2. Streaming PitrReplayer + O(1) record_skipped_verified_segment + timeline switch.
+        let mut seg2 = Vec::new();
+        seg2.extend_from_slice(&WalHeader::new(2).encode());
+        encode_fpi_frame(&mut seg2, 2, 5, 2, 1, &make_valid_leaf(1, 5, 0x40));
+        encode_commit_timed_with_timeline_frame(&mut seg2, 2, 6, 2, 2000, tid_a);
+        encode_checkpoint_with_timeline_frame(&mut seg2, 2, 7, 6, tid_a);
+
+        let arch_dir = dir.join("archive");
+        let meta1 = archive_wal_bytes(&arch_dir, &seg1).unwrap();
+        let meta2 = archive_wal_bytes(&arch_dir, &seg2).unwrap();
+        assert_eq!(meta1.timeline_id, format_timeline_id_hex(tid_a));
+        assert_eq!(meta2.timeline_id, format_timeline_id_hex(tid_a));
+
+        let mut ps = MemPageStore::new();
+        ps.write_page(0, &p0_base).unwrap();
+        ps.write_page(1, &p1_base).unwrap();
+        ps.sync_all().unwrap();
+
+        let mut replayer = PitrReplayer::new(
+            &mut ps,
+            PitrTarget::TargetLsn {
+                lsn: 3,
+                inclusive: true,
+            },
+            Some(tid_a),
+        )
+        .unwrap();
+        replayer.apply_segment(&mut ps, &seg1).unwrap();
+        assert!(replayer.can_skip_remaining_segments());
+        replayer.record_skipped_verified_segment(&meta2).unwrap();
+        let rep = replayer.finish(&mut ps, Some(tid_b)).unwrap();
+        assert_eq!(rep.replayed_txs, 1);
+        assert_eq!(rep.skipped_txs_after_target, 1);
+        assert_eq!(rep.segments_scanned, 2);
+        assert_eq!(rep.segments_replayed, 1);
+
+        let mut out_p0 = [0u8; PAGE_SIZE];
+        ps.read_page(0, &mut out_p0).unwrap();
+        let (out_sb, _) = Superblock::decode_without_size_check(&out_p0).unwrap();
+        assert_eq!(out_sb.timeline_id, tid_b);
+
+        // 3. Live WAL snapshot publishes `.live.wal` without polluting verified archive.
+        let mut seg3 = Vec::new();
+        seg3.extend_from_slice(&WalHeader::new(3).encode());
+        encode_fpi_frame(&mut seg3, 3, 8, 3, 1, &make_valid_leaf(1, 8, 0x50));
+        encode_commit_timed_with_timeline_frame(&mut seg3, 3, 9, 3, 3000, tid_a);
+        let live_meta = archive_live_wal_snapshot_bytes(&arch_dir, &seg3).unwrap();
+        assert_eq!(live_meta.file_name, wal_live_snapshot_file_name(3));
+        assert!(arch_dir.join(&live_meta.file_name).exists());
+        let arch_rep = verify_wal_archive(&arch_dir).unwrap();
+        assert!(arch_rep.verified);
+        assert_eq!(arch_rep.segments.len(), 2);
+
+        // 4. Crash-safe `.prune-in-progress` marker keeps verify/list read-only and finishes on next prune.
+        let marker_json = "{\n  \"format_version\": 1,\n  \"max_pruned_gen\": 1\n}\n";
+        write_file_atomic_replace(&arch_dir, PRUNE_MARKER_FILE, marker_json.as_bytes()).unwrap();
+        // Simulate crash mid-prune: meta1 deleted, wal1 still left behind!
+        fs::remove_file(arch_dir.join(wal_archive_meta_name(1))).unwrap();
+        assert_eq!(list_archived_segments(&arch_dir).unwrap().len(), 1);
+        let mid_rep = verify_wal_archive(&arch_dir).unwrap();
+        assert!(mid_rep.verified);
+        assert_eq!(mid_rep.segments.len(), 1);
+        assert_eq!(mid_rep.segments[0].wal_generation, 2);
+        // Next prune finishes deleting wal1 and clears `.prune-in-progress`.
+        prune_wal_archive(&arch_dir, 1).unwrap();
+        assert!(!arch_dir.join(wal_archive_file_name(1)).exists());
+        assert!(!arch_dir.join(PRUNE_MARKER_FILE).exists());
+
+        // 5. PersistedWalArchiveConfig handles Windows backslashes & quotes cleanly.
+        let cfg_dir = dir.join("cfg");
+        let win_path = PathBuf::from(r#"C:\Users\alice\"quoted"\wal_archive"#);
+        let cfg = PersistedWalArchiveConfig {
+            archive_dir: win_path,
+            timeline_id: format_timeline_id_hex(tid_a),
+        };
+        save_persisted_wal_archive_config(&cfg_dir, &cfg).unwrap();
+        assert_eq!(
+            load_persisted_wal_archive_config(&cfg_dir).unwrap(),
+            Some(cfg)
+        );
+        assert!(remove_persisted_wal_archive_config(&cfg_dir).unwrap());
+        assert_eq!(load_persisted_wal_archive_config(&cfg_dir).unwrap(), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

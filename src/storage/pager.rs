@@ -59,7 +59,7 @@ impl PagerStats {
 
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
-    stamp_page_checksum, verify_page,
+    generate_timeline_id, stamp_page_checksum, verify_page,
 };
 
 /// Default bounded page cache size (`4096 * 8 KiB = 32 MiB`, allocated lazily on touch).
@@ -362,7 +362,8 @@ impl Pager {
         let page_count = store.page_count()?;
 
         let superblock = if page_count == 0 {
-            let sb = Superblock::new_empty();
+            let mut sb = Superblock::new_empty();
+            sb.timeline_id = generate_timeline_id();
             let page0 = sb.encode_page();
             store.write_page(0, &page0)?;
             store.sync_all()?;

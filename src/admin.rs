@@ -27,12 +27,14 @@ use crate::storage::format::{
 use crate::storage::pager::{DB_FILE_NAME, FilePageStore, LOCK_FILE_NAME, PageStore};
 use crate::storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, MemWalStore, PitrRecoveryReport, PitrTarget,
-    RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, archive_wal_bytes,
-    inspect_wal_bytes, prune_wal_archive, recover_to_target, verify_wal_archive,
+    RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, inspect_wal_bytes,
+    prune_wal_archive, verify_wal_archive,
 };
 use crate::storage::{
-    PersistentStore, PersistentStoreConfig, TableLayoutMode, build_secondary_index_key,
-    select_layout_mode,
+    PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
+    archive_live_wal_snapshot_bytes, build_secondary_index_key, format_timeline_id_hex,
+    generate_distinct_timeline_id, load_persisted_wal_archive_config, parse_timeline_id_hex,
+    remove_persisted_wal_archive_config, select_layout_mode,
 };
 use crate::types::{
     ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, format_datetime,
@@ -135,6 +137,8 @@ pub struct BackupManifest {
     pub wal_generation: Option<u64>,
     /// Optional PITR anchor: UTC microsecond timestamp when the snapshot completed (`None` in legacy manifests).
     pub backup_ts_us: Option<i64>,
+    /// Optional PITR anchor: 32-hex-char 128-bit database timeline ID (`None` in legacy manifests or unbound DBs).
+    pub timeline_id: Option<String>,
 }
 
 /// Options controlling Point-in-Time Recovery (`restore_backup_pitr`).
@@ -199,6 +203,8 @@ pub struct PitrRestoreReport {
     pub target_dir: PathBuf,
     pub base_files_verified: usize,
     pub recovery: PitrRecoveryReport,
+    /// Fresh 32-hex-char 128-bit timeline ID stamped onto the restored database.
+    pub new_timeline_id: String,
     pub tables_verified: usize,
     pub total_rows: u64,
     pub table_digests: BTreeMap<String, TableDigest>,
@@ -236,11 +242,43 @@ impl fmt::Display for PitrRestoreReport {
             "next_wal_generation: {}",
             self.recovery.next_wal_generation
         )?;
+        writeln!(f, "new_timeline_id: {}", self.new_timeline_id)?;
         writeln!(f, "tables_verified: {}", self.tables_verified)?;
         writeln!(f, "total_rows: {}", self.total_rows)?;
         writeln!(f, "integrity_ok: {}", self.integrity_ok)?;
         writeln!(f, "fk_integrity_ok: {}", self.fk_integrity_ok)?;
         writeln!(f, "verified: {}", self.verified)
+    }
+}
+
+/// Summary returned by `disable_wal_archiving`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveDisableReport {
+    pub data_dir: PathBuf,
+    pub previous_archive_dir: Option<PathBuf>,
+    pub forced: bool,
+    pub disabled: bool,
+}
+
+impl fmt::Display for ArchiveDisableReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "data_dir: {}", self.data_dir.display())?;
+        if let Some(ref prev) = self.previous_archive_dir {
+            writeln!(f, "previous_archive_dir: {}", prev.display())?;
+        }
+        writeln!(f, "forced: {}", self.forced)?;
+        writeln!(f, "disabled: {}", self.disabled)?;
+        if self.disabled {
+            writeln!(
+                f,
+                "note: WAL archiving is disabled; take a new base backup before starting a new PITR archive chain."
+            )
+        } else {
+            writeln!(
+                f,
+                "note: WAL archiving was not enabled for this data directory."
+            )
+        }
     }
 }
 
@@ -2792,11 +2830,13 @@ fn serialize_manifest_json(m: &BackupManifest) -> String {
     }
     out.push_str("  },\n");
     let _ = writeln!(out, "  \"total_rows\": {},", m.total_rows);
-    let has_pitr_fields =
-        m.backup_lsn.is_some() || m.wal_generation.is_some() || m.backup_ts_us.is_some();
+    let has_pitr_fields = m.backup_lsn.is_some()
+        || m.wal_generation.is_some()
+        || m.backup_ts_us.is_some()
+        || m.timeline_id.is_some();
     if has_pitr_fields {
         let _ = writeln!(out, "  \"verified\": {},", m.verified);
-        let mut extras: Vec<String> = Vec::with_capacity(3);
+        let mut extras: Vec<String> = Vec::with_capacity(4);
         if let Some(lsn) = m.backup_lsn {
             extras.push(format!("  \"backup_lsn\": {lsn}"));
         }
@@ -2805,6 +2845,9 @@ fn serialize_manifest_json(m: &BackupManifest) -> String {
         }
         if let Some(ts) = m.backup_ts_us {
             extras.push(format!("  \"backup_ts_us\": {ts}"));
+        }
+        if let Some(ref tid) = m.timeline_id {
+            extras.push(format!("  \"timeline_id\": \"{}\"", json_escape(tid)));
         }
         for (i, line) in extras.iter().enumerate() {
             let comma = if i + 1 < extras.len() { "," } else { "" };
@@ -3191,6 +3234,25 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
         }
     };
 
+    let timeline_id = match root.get("timeline_id") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Str(s)) => {
+            let parsed = parse_timeline_id_hex(s).map_err(|e| {
+                SqlError::storage(format!(
+                    "corrupt backup manifest: invalid 'timeline_id': {e}"
+                ))
+            })?;
+            Some(format_timeline_id_hex(parsed).ok_or_else(|| {
+                SqlError::storage("corrupt backup manifest: 'timeline_id' must be non-zero")
+            })?)
+        }
+        _ => {
+            return Err(SqlError::storage(
+                "corrupt backup manifest: 'timeline_id' must be a 32-char hex string",
+            ));
+        }
+    };
+
     Ok(BackupManifest {
         format_version,
         file_sha256,
@@ -3200,6 +3262,7 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
         backup_lsn,
         wal_generation,
         backup_ts_us,
+        timeline_id,
     })
 }
 
@@ -3308,7 +3371,9 @@ pub fn backup_data_dir_with_wal_archive(
     copy_and_sync_file(&src_db, &dst_db)?;
     file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db)?);
 
-    let backup_lsn = read_db_checkpoint_lsn(&dst_db)?;
+    let sb = read_db_superblock(&dst_db)?;
+    let backup_lsn = Some(sb.checkpoint_lsn);
+    let timeline_id = format_timeline_id_hex(sb.timeline_id);
 
     let mut wal_generation = None;
     let src_wal = src.join(WAL_FILE_NAME);
@@ -3336,6 +3401,7 @@ pub fn backup_data_dir_with_wal_archive(
         backup_lsn,
         wal_generation,
         backup_ts_us: Some(current_utc_datetime_us_precise()),
+        timeline_id,
     };
 
     let manifest_path = dst.join(BACKUP_MANIFEST_FILE);
@@ -3485,10 +3551,10 @@ pub fn verify_backup(backup_dir: impl AsRef<Path>) -> Result<RestoreReport, SqlE
 // Block R1: Point-in-Time Recovery (PITR) & WAL Archive Operations
 // ============================================================================
 
-fn read_db_checkpoint_lsn(db_path: &Path) -> Result<Option<u64>, SqlError> {
+fn read_db_superblock(db_path: &Path) -> Result<Superblock, SqlError> {
     let mut f = File::open(db_path).map_err(|e| {
         SqlError::storage(format!(
-            "failed to open '{}' to read checkpoint_lsn: {e}",
+            "failed to open '{}' to read superblock: {e}",
             db_path.display()
         ))
     })?;
@@ -3500,7 +3566,7 @@ fn read_db_checkpoint_lsn(db_path: &Path) -> Result<Option<u64>, SqlError> {
         ))
     })?;
     let (sb, _) = Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
-    Ok(Some(sb.checkpoint_lsn))
+    Ok(sb)
 }
 
 fn read_wal_file_generation(wal_path: &Path) -> Result<Option<u64>, SqlError> {
@@ -3524,7 +3590,12 @@ pub fn parse_pitr_timestamp_utc(raw: &str) -> Result<i64, SqlError> {
         .map_err(|e| SqlError::storage(format!("invalid PITR UTC timestamp '{raw}': {e}")))
 }
 
-/// Atomically archives a snapshot of `<data_dir>/rustsql.wal` into `<archive_dir>`.
+/// Atomically snapshots `<data_dir>/rustsql.wal` into `<archive_dir>` as a non-colliding
+/// recovery-tail file (`wal-{gen:020}.live.wal`), suitable for passing via `--live-wal` /
+/// `PitrRestoreOptions::with_live_wal`.
+///
+/// Finalized archive segment names (`wal-{gen:020}.wal`) remain immutable and untouched by live
+/// snapshots so future checkpoints and backups of the same WAL generation never collide.
 pub fn archive_live_wal_snapshot(
     data_dir: impl AsRef<Path>,
     archive_dir: impl AsRef<Path>,
@@ -3543,7 +3614,108 @@ pub fn archive_live_wal_snapshot(
             wal_path.display()
         ))
     })?;
-    archive_wal_bytes(arch, &bytes).map_err(SqlError::from)
+    archive_live_wal_snapshot_bytes(arch, &bytes).map_err(SqlError::from)
+}
+
+/// Disables persisted WAL archiving (`rustsql.archive.json`) for `data_dir`.
+///
+/// - Without `force`: acquires the exclusive directory lock via `Catalog::open(data_dir)` (which
+///   automatically enforces the persisted archive configuration), cleanly checkpoints and archives
+///   any pending WAL via `catalog.flush()`, and removes `rustsql.archive.json` while still holding
+///   the exclusive lock.
+/// - With `force`: acquires the exclusive directory lock via `FilePageStore::open(data_dir)`
+///   (refusing to race a live server) and removes `rustsql.archive.json` without checkpointing
+///   (break-glass when the archive destination is permanently unreachable).
+///
+/// Take a new base backup before starting a new PITR archive chain.
+pub fn disable_wal_archiving(
+    data_dir: impl AsRef<Path>,
+    force: bool,
+) -> Result<ArchiveDisableReport, SqlError> {
+    let dir = data_dir.as_ref();
+    let db_path = dir.join(DB_FILE_NAME);
+    if !dir.is_dir() || !db_path.exists() {
+        return Err(SqlError::storage(format!(
+            "data directory '{}' does not contain an initialized '{DB_FILE_NAME}'",
+            dir.display()
+        )));
+    }
+
+    let persisted = match load_persisted_wal_archive_config(dir) {
+        Ok(cfg) => cfg,
+        Err(err) if force => {
+            if !dir.join(WAL_ARCHIVE_CONFIG_FILE).exists() {
+                return Err(SqlError::from(err));
+            }
+            let lock = FilePageStore::open(dir).map_err(SqlError::from)?;
+            let removed = remove_persisted_wal_archive_config(dir).map_err(SqlError::from)?;
+            drop(lock);
+            return Ok(ArchiveDisableReport {
+                data_dir: dir.to_path_buf(),
+                previous_archive_dir: None,
+                forced: true,
+                disabled: removed,
+            });
+        }
+        Err(err) => return Err(SqlError::from(err)),
+    };
+
+    let Some(cfg) = persisted else {
+        return Ok(ArchiveDisableReport {
+            data_dir: dir.to_path_buf(),
+            previous_archive_dir: None,
+            forced: force,
+            disabled: false,
+        });
+    };
+
+    let removed = if !force {
+        let mut catalog = Catalog::open(dir)?;
+        catalog.flush()?;
+        let removed = remove_persisted_wal_archive_config(dir).map_err(SqlError::from)?;
+        drop(catalog);
+        removed
+    } else {
+        let lock = FilePageStore::open(dir).map_err(SqlError::from)?;
+        let removed = remove_persisted_wal_archive_config(dir).map_err(SqlError::from)?;
+        drop(lock);
+        removed
+    };
+
+    Ok(ArchiveDisableReport {
+        data_dir: dir.to_path_buf(),
+        previous_archive_dir: Some(cfg.archive_dir),
+        forced: force,
+        disabled: removed,
+    })
+}
+
+fn verify_segment_timeline_matches(
+    base_timeline_hex: Option<&str>,
+    seg_timeline_hex: Option<&str>,
+    has_timeline_bearing_frames: bool,
+    source_desc: &str,
+) -> Result<(), SqlError> {
+    match base_timeline_hex {
+        Some(expected_hex) => {
+            if seg_timeline_hex != Some(expected_hex)
+                && (has_timeline_bearing_frames || seg_timeline_hex.is_some())
+            {
+                return Err(SqlError::storage(format!(
+                    "WAL archive timeline mismatch: {source_desc} has timeline_id '{}' but base backup has '{expected_hex}'",
+                    seg_timeline_hex.unwrap_or("<legacy-unbound>")
+                )));
+            }
+        }
+        None => {
+            if let Some(found_hex) = seg_timeline_hex {
+                return Err(SqlError::storage(format!(
+                    "WAL archive timeline mismatch: timeline-bound archive ({source_desc}, timeline_id='{found_hex}') cannot be replayed onto legacy unbound backup"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verifies every archived WAL segment's SHA-256, frame CRCs, and generation/LSN continuity.
@@ -3711,11 +3883,28 @@ pub fn restore_backup_pitr(
         }
     }
 
-    // 2. Determine base backup LSN and WAL generation anchors.
+    // 2. Read base backup Page 0 Superblock and determine LSN, WAL generation, and timeline anchors.
+    let base_sb = read_db_superblock(&src.join(DB_FILE_NAME))?;
     let base_checkpoint_lsn = match manifest.backup_lsn {
         Some(lsn) => lsn,
-        None => read_db_checkpoint_lsn(&src.join(DB_FILE_NAME))?.unwrap_or(0),
+        None => base_sb.checkpoint_lsn,
     };
+    let base_timeline_id: Option<[u8; 16]> = if base_sb.timeline_id == [0u8; 16] {
+        None
+    } else {
+        Some(base_sb.timeline_id)
+    };
+    let base_timeline_hex: Option<String> = format_timeline_id_hex(base_sb.timeline_id);
+    if let Some(ref manifest_tid_hex) = manifest.timeline_id {
+        let parsed_manifest_tid =
+            parse_timeline_id_hex(manifest_tid_hex).map_err(SqlError::from)?;
+        if base_timeline_id != Some(parsed_manifest_tid) {
+            return Err(SqlError::storage(format!(
+                "backup timeline mismatch: {BACKUP_MANIFEST_FILE} declares timeline_id '{manifest_tid_hex}' but '{DB_FILE_NAME}' Page 0 has '{}'",
+                base_timeline_hex.as_deref().unwrap_or("<legacy-unbound>")
+            )));
+        }
+    }
     let base_wal_gen = match manifest.wal_generation {
         Some(g) => Some(g),
         None => {
@@ -3739,21 +3928,32 @@ pub fn restore_backup_pitr(
         )));
     }
 
-    // 4. Older retained segments do not move the base backup's time boundary.
-    if let (PitrTarget::TargetTimeUs { ts_us, inclusive }, Some(backup_ts_us)) =
-        (opts.target, manifest.backup_ts_us)
-        && (ts_us < backup_ts_us || (!inclusive && ts_us == backup_ts_us))
-    {
-        return Err(SqlError::storage(format!(
-            "PITR target timestamp {} precedes base backup timestamp {}",
-            format_datetime(ts_us),
-            format_datetime(backup_ts_us)
-        )));
+    // 4. Timestamp-based PITR requires a timestamped base backup and must not precede backup_ts_us.
+    if let PitrTarget::TargetTimeUs { ts_us, inclusive } = opts.target {
+        let Some(backup_ts_us) = manifest.backup_ts_us else {
+            return Err(SqlError::storage(
+                "cannot perform timestamp-based PITR from a legacy backup without backup_ts_us; use --target-lsn or take a new timestamped base backup",
+            ));
+        };
+        if ts_us < backup_ts_us || (!inclusive && ts_us == backup_ts_us) {
+            return Err(SqlError::storage(format!(
+                "PITR target timestamp {} precedes base backup timestamp {}",
+                format_datetime(ts_us),
+                format_datetime(backup_ts_us)
+            )));
+        }
     }
 
-    // 5. Load qualifying archived WAL segments and reject wrong-timeline segments.
-    let mut segment_buffers: Vec<(u64, Vec<u8>)> = Vec::new();
+    // 5. Select qualifying archived WAL segment metadata (streaming: zero WAL bytes held in RAM)
+    //    and reject wrong-timeline segments before touching target_dir.
+    let mut selected_metas: Vec<&ArchivedSegmentMeta> = Vec::new();
     for meta in &archive_report.segments {
+        verify_segment_timeline_matches(
+            base_timeline_hex.as_deref(),
+            meta.timeline_id.as_deref(),
+            meta.committed_txs > 0 || meta.ended_with_checkpoint,
+            &format!("archived segment '{}'", meta.file_name),
+        )?;
         let include = match base_wal_gen {
             Some(bg) => {
                 if meta.wal_generation < bg && meta.last_commit_lsn > base_checkpoint_lsn {
@@ -3767,24 +3967,14 @@ pub fn restore_backup_pitr(
             None => meta.last_commit_lsn > base_checkpoint_lsn || meta.last_lsn == 0,
         };
         if include {
-            let bytes = fs::read(arch.join(&meta.file_name)).map_err(|e| {
-                SqlError::storage(format!(
-                    "failed to read verified archive segment '{}': {e}",
-                    meta.file_name
-                ))
-            })?;
-            let actual_sha = sha256_hex(&bytes);
-            if actual_sha != meta.sha256 {
-                return Err(SqlError::storage(format!(
-                    "WAL archive segment '{}' SHA-256 mismatch on load: expected {}, got {actual_sha}",
-                    meta.file_name, meta.sha256
-                )));
-            }
-            segment_buffers.push((meta.wal_generation, bytes));
+            selected_metas.push(meta);
         }
     }
+    selected_metas.sort_by_key(|m| m.wal_generation);
 
-    // Optional live uncheckpointed WAL tail.
+    // Optional live uncheckpointed WAL tail: inspect metadata/timeline/SHA-256 upfront and release
+    // bytes before copying base files; re-verified when streamed at the end of replay.
+    let mut live_tail_expected: Option<(PathBuf, u64, String)> = None;
     if let Some(ref live_path) = opts.live_wal_path {
         let live_bytes = fs::read(live_path).map_err(|e| {
             SqlError::storage(format!(
@@ -3802,30 +3992,65 @@ pub fn restore_backup_pitr(
                     live_summary.wal_generation
                 )));
             }
-            let live_clean = &live_bytes[..live_summary.valid_bytes];
-            let already_archived_identical = segment_buffers
+            let live_timeline_hex = live_summary.timeline_id.and_then(format_timeline_id_hex);
+            verify_segment_timeline_matches(
+                base_timeline_hex.as_deref(),
+                live_timeline_hex.as_deref(),
+                live_summary.committed_txs > 0 || live_summary.ended_with_checkpoint,
+                &format!("live WAL '{}'", live_path.display()),
+            )?;
+            let live_sha256 = sha256_hex(&live_bytes[..live_summary.valid_bytes]);
+            if let Some(existing) = selected_metas
                 .iter()
-                .find(|(g, _)| *g == live_summary.wal_generation)
-                .is_some_and(|(_, existing)| {
-                    let mut h1 = Sha256::new();
-                    h1.update(existing);
-                    let mut h2 = Sha256::new();
-                    h2.update(live_clean);
-                    h1.finalize() == h2.finalize()
-                });
-            if !already_archived_identical {
-                segment_buffers.push((live_summary.wal_generation, live_bytes));
+                .find(|m| m.wal_generation == live_summary.wal_generation)
+            {
+                if existing.sha256 != live_sha256 {
+                    return Err(SqlError::storage(format!(
+                        "live WAL generation {} diverges from archived segment '{}' (expected sha256 {}, got {live_sha256})",
+                        live_summary.wal_generation, existing.file_name, existing.sha256
+                    )));
+                }
+                // Identical to an already-archived segment; deduplicate cleanly.
+            } else {
+                if let Some(last) = selected_metas.last() {
+                    if live_summary.wal_generation <= last.wal_generation {
+                        return Err(SqlError::storage(format!(
+                            "live WAL generation {} must be strictly greater than last archived generation {}",
+                            live_summary.wal_generation, last.wal_generation
+                        )));
+                    }
+                    let expected_next = last
+                        .wal_generation
+                        .checked_add(1)
+                        .ok_or_else(|| SqlError::storage("WAL generation overflow"))?;
+                    if live_summary.wal_generation != expected_next {
+                        return Err(SqlError::storage(format!(
+                            "missing WAL generation {expected_next} between last archived segment (wal_generation={}) and live WAL (wal_generation={})",
+                            last.wal_generation, live_summary.wal_generation
+                        )));
+                    }
+                }
+                live_tail_expected =
+                    Some((live_path.clone(), live_summary.wal_generation, live_sha256));
             }
         }
     }
 
     // Ensure no generation gap right after base backup's WAL generation!
-    segment_buffers.sort_by_key(|(g, _)| *g);
-    if let (Some(bg), Some((first_gen, _))) = (base_wal_gen, segment_buffers.first())
-        && *first_gen > bg
+    let first_gen = match (
+        selected_metas.first().map(|m| m.wal_generation),
+        live_tail_expected.as_ref().map(|(_, g, _)| *g),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let (Some(bg), Some(fg)) = (base_wal_gen, first_gen)
+        && fg > bg
     {
         return Err(SqlError::storage(format!(
-            "missing WAL generation {bg} between base backup (wal_generation={bg}) and first available WAL segment (wal_generation={first_gen})"
+            "missing WAL generation {bg} between base backup (wal_generation={bg}) and first available WAL segment (wal_generation={fg})"
         )));
     }
 
@@ -3849,11 +4074,69 @@ pub fn restore_backup_pitr(
         }
         sync_dir_if_unix(dst)?;
 
-        // 7. Replay WAL segments directly onto target_dir/rustsql.db up to opts.target.
+        // 7. Stream WAL segments one at a time directly onto target_dir/rustsql.db up to
+        //    opts.target, forking the restored database onto a fresh distinct timeline ID.
+        let new_timeline_id = generate_distinct_timeline_id(base_timeline_id);
         let mut recovery = {
             let mut page_store = FilePageStore::open(dst).map_err(SqlError::from)?;
-            let slices: Vec<&[u8]> = segment_buffers.iter().map(|(_, b)| b.as_slice()).collect();
-            recover_to_target(&mut page_store, &slices, opts.target).map_err(SqlError::from)?
+            let mut replayer = PitrReplayer::new(&mut page_store, opts.target, base_timeline_id)
+                .map_err(SqlError::from)?;
+
+            for meta in &selected_metas {
+                if replayer.can_skip_remaining_segments() {
+                    replayer
+                        .record_skipped_verified_segment(meta)
+                        .map_err(SqlError::from)?;
+                } else {
+                    let seg_bytes = fs::read(arch.join(&meta.file_name)).map_err(|e| {
+                        SqlError::storage(format!(
+                            "failed to read verified archive segment '{}': {e}",
+                            meta.file_name
+                        ))
+                    })?;
+                    let actual_sha = sha256_hex(&seg_bytes);
+                    if actual_sha != meta.sha256 {
+                        return Err(SqlError::storage(format!(
+                            "WAL archive segment '{}' SHA-256 mismatch on load: expected {}, got {actual_sha}",
+                            meta.file_name, meta.sha256
+                        )));
+                    }
+                    replayer
+                        .apply_segment(&mut page_store, &seg_bytes)
+                        .map_err(SqlError::from)?;
+                }
+            }
+
+            if let Some((ref live_path, expected_gen, ref expected_sha)) = live_tail_expected {
+                let live_bytes = fs::read(live_path).map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to read live WAL '{}': {e}",
+                        live_path.display()
+                    ))
+                })?;
+                let live_summary = inspect_wal_bytes(&live_bytes).map_err(SqlError::from)?;
+                if live_summary.wal_generation != expected_gen {
+                    return Err(SqlError::storage(format!(
+                        "live WAL '{}' changed during restore: expected generation {expected_gen}, got {}",
+                        live_path.display(),
+                        live_summary.wal_generation
+                    )));
+                }
+                let actual_sha = sha256_hex(&live_bytes[..live_summary.valid_bytes]);
+                if actual_sha != *expected_sha {
+                    return Err(SqlError::storage(format!(
+                        "live WAL '{}' changed during restore: expected sha256 {expected_sha}, got {actual_sha}",
+                        live_path.display()
+                    )));
+                }
+                replayer
+                    .apply_segment(&mut page_store, &live_bytes)
+                    .map_err(SqlError::from)?;
+            }
+
+            replayer
+                .finish(&mut page_store, Some(new_timeline_id))
+                .map_err(SqlError::from)?
         };
 
         if opts.require_target_reached && !recovery.target_reached {
@@ -3934,6 +4217,7 @@ pub fn restore_backup_pitr(
             target_dir: dst.to_path_buf(),
             base_files_verified: manifest.file_sha256.len(),
             recovery,
+            new_timeline_id: format_timeline_id_hex(new_timeline_id).unwrap_or_default(),
             tables_verified: table_digests.len(),
             total_rows,
             table_digests,
@@ -5635,6 +5919,7 @@ mod tests {
                 target_reached: true,
                 next_wal_generation: 3,
             },
+            new_timeline_id: "0123456789abcdef0123456789abcdef".to_owned(),
             tables_verified: 0,
             total_rows: 0,
             table_digests: BTreeMap::new(),
@@ -5645,6 +5930,10 @@ mod tests {
         let rendered = report.to_string();
         assert!(
             rendered.contains("stopped_at_time_utc: 2026-12-18T12:34:56.789012Z"),
+            "unexpected display:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("new_timeline_id: 0123456789abcdef0123456789abcdef"),
             "unexpected display:\n{rendered}"
         );
     }
@@ -5686,6 +5975,11 @@ mod tests {
             .expect("backup with wal archive");
         assert!(manifest.backup_lsn.is_some());
         assert!(manifest.wal_generation.is_some());
+        assert!(manifest.timeline_id.is_some());
+        assert!(
+            !backup.join(WAL_ARCHIVE_CONFIG_FILE).exists(),
+            "backup must not copy rustsql.archive.json"
+        );
 
         let report = verify_wal_archive_dir(&archive).expect("verify archive");
         assert!(report.verified);
@@ -5750,6 +6044,11 @@ mod tests {
         .expect("restore with only pre-backup segments");
         assert_eq!(rep.recovery.segments_replayed, 0);
         assert!(rep.recovery.next_wal_generation > base_gen_a);
+        assert!(!rep.new_timeline_id.is_empty());
+        assert_ne!(
+            Some(rep.new_timeline_id.as_str()),
+            manifest_a.timeline_id.as_deref()
+        );
         let post_hdr =
             WalHeader::decode_and_verify(&fs::read(target_zero.join(WAL_FILE_NAME)).expect("wal"))
                 .expect("hdr");
@@ -5807,5 +6106,122 @@ mod tests {
             arch_err.message
         );
         assert!(!target_arch_mismatch.exists());
+    }
+
+    #[test]
+    fn manifest_timeline_id_roundtrip_and_legacy_target_time_rejection() {
+        let root = TestTempDir::new("manifest_tid");
+        let data = root.path().join("data");
+        let backup = root.path().join("backup");
+        let arch = root.path().join("arch");
+        let target = root.path().join("target");
+
+        {
+            let mut s = Session::open(&data).expect("open");
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            s.flush().expect("flush");
+        }
+        let manifest = backup_data_dir(&data, &backup).expect("backup");
+        let tid = manifest.timeline_id.clone().expect("timeline_id");
+        assert_eq!(tid.len(), 32);
+
+        let parsed = parse_manifest_json(&serialize_manifest_json(&manifest)).expect("roundtrip");
+        assert_eq!(parsed, manifest);
+
+        // Corrupt / zero timeline_id must be rejected on parse.
+        let bad_hex = serialize_manifest_json(&manifest).replace(&tid, "not-a-valid-hex");
+        assert!(parse_manifest_json(&bad_hex).is_err());
+        let zero_hex =
+            serialize_manifest_json(&manifest).replace(&tid, "00000000000000000000000000000000");
+        assert!(parse_manifest_json(&zero_hex).is_err());
+
+        // Legacy manifest without backup_ts_us must fail closed on TargetTimeUs.
+        let mut legacy_manifest = manifest.clone();
+        legacy_manifest.backup_ts_us = None;
+        fs::write(
+            backup.join(BACKUP_MANIFEST_FILE),
+            serialize_manifest_json(&legacy_manifest),
+        )
+        .expect("write legacy manifest");
+        fs::create_dir_all(&arch).expect("arch dir");
+        let err = restore_backup_pitr(
+            &backup,
+            &arch,
+            &target,
+            &PitrRestoreOptions::to_time_us(current_utc_datetime_us_precise(), true),
+        )
+        .expect_err("legacy backup without backup_ts_us must reject TargetTimeUs");
+        assert!(
+            err.message.contains("legacy backup without backup_ts_us"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn disable_wal_archiving_flushes_or_forces_cleanly() {
+        let root = TestTempDir::new("disable_arch");
+        let data = root.path().join("data");
+        let arch = root.path().join("arch");
+
+        // Uninitialized dir fails cleanly.
+        assert!(disable_wal_archiving(&data, false).is_err());
+
+        {
+            let mut s = Session::open(&data).expect("open");
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.flush().expect("flush");
+        }
+        // Idempotent when archiving is not enabled.
+        let noop = disable_wal_archiving(&data, false).expect("noop disable");
+        assert!(!noop.disabled);
+        assert!(noop.previous_archive_dir.is_none());
+
+        // Enable archiving via open_with_config, write without flushing, then disable cleanly.
+        {
+            let mut s = Session::with_owned_catalog(
+                SessionConfig::default(),
+                Catalog::open_with_config(
+                    &data,
+                    PersistentStoreConfig {
+                        wal_archive_dir: Some(arch.clone()),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .expect("open archiving"),
+            );
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            // Drop without flushing so pending WAL must be archived by disable_wal_archiving.
+        }
+        assert!(data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+        let rep = disable_wal_archiving(&data, false).expect("clean disable");
+        assert!(rep.disabled);
+        assert!(!rep.forced);
+        assert!(rep.previous_archive_dir.is_some());
+        assert!(!data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+        let arch_rep = verify_wal_archive_dir(&arch).expect("verify arch");
+        assert!(arch_rep.verified);
+        assert!(!arch_rep.segments.is_empty());
+
+        // Re-enable archiving and test --force break-glass disable.
+        {
+            let _cat = Catalog::open_with_config(
+                &data,
+                PersistentStoreConfig {
+                    wal_archive_dir: Some(arch.clone()),
+                    ..PersistentStoreConfig::default()
+                },
+            )
+            .expect("re-enable archiving");
+        }
+        assert!(data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+        let forced = disable_wal_archiving(&data, true).expect("force disable");
+        assert!(forced.disabled);
+        assert!(forced.forced);
+        assert!(!data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
     }
 }

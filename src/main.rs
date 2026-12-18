@@ -7,11 +7,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
+use rustsql::ast::Statement;
+use rustsql::storage::pager::DB_FILE_NAME;
 use rustsql::{
     AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, PitrRestoreOptions, PitrTarget,
     QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir_with_wal_archive,
-    check_import_sql, doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql,
-    integrity_check, parse_pitr_timestamp_utc, preview_alter_data_dir, prune_wal_archive_dir,
+    check_import_sql, disable_wal_archiving, doctor_report_with_backup,
+    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_readonly_catalog,
+    parse_pitr_timestamp_utc, parse_statement, preview_alter_data_dir, prune_wal_archive_dir,
     restore_backup, restore_backup_pitr, split_statements, status_report, verify_backup,
     verify_wal_archive_dir,
 };
@@ -37,6 +40,10 @@ enum CliCommand {
     Archive {
         archive_dir: PathBuf,
         retain_from_lsn: Option<u64>,
+    },
+    ArchiveDisable {
+        data_dir: PathBuf,
+        force: bool,
     },
     Verify {
         backup_dir: PathBuf,
@@ -79,6 +86,7 @@ fn print_root_help() {
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
            rustsql archive-verify --wal-archive <DIR>\n  \
            rustsql archive-prune --wal-archive <DIR> --retain-from-lsn <N>\n  \
+           rustsql archive-disable --data-dir <DIR> [--force]\n  \
            rustsql verify --backup-dir <BACKUP_DIR>\n  \
            rustsql dump --data-dir <DIR> [--output <FILE>]\n  \
            rustsql import --data-dir <DIR> [--input <FILE>] [--check-only]\n  \
@@ -506,6 +514,28 @@ fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String
     })
 }
 
+fn parse_archive_disable_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if arg == "--force" {
+            force = true;
+        } else if flag_matches(arg, "--data-dir") {
+            data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else {
+            return Err(format!("Unknown archive-disable option: {arg}"));
+        }
+        i += 1;
+    }
+    let data_dir = data_dir.ok_or_else(|| "Missing required option --data-dir <DIR>".to_owned())?;
+    Ok(CliCommand::ArchiveDisable { data_dir, force })
+}
+
 fn parse_verify_args(args: &[String]) -> Result<CliCommand, String> {
     let mut backup_dir: Option<PathBuf> = None;
     let mut i = 0;
@@ -696,6 +726,7 @@ fn parse_args() -> Result<CliCommand, String> {
         Some("restore") => return parse_restore_args(&args[1..]),
         Some("archive-verify") => return parse_archive_args(&args[1..], false),
         Some("archive-prune") => return parse_archive_args(&args[1..], true),
+        Some("archive-disable") => return parse_archive_disable_args(&args[1..]),
         Some("verify") => return parse_verify_args(&args[1..]),
         Some("dump") => return parse_dump_args(&args[1..]),
         Some("import") => return parse_import_args(&args[1..]),
@@ -851,6 +882,71 @@ fn print_report(report: Result<impl std::fmt::Display, SqlError>) -> ExitCode {
     }
 }
 
+fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
+    let Ok(stmt) = parse_statement(sql, config) else {
+        return false;
+    };
+    match stmt {
+        Statement::Select(_)
+        | Statement::Union(_)
+        | Statement::Explain { .. }
+        | Statement::ShowWarnings
+        | Statement::ShowCreateTable(_)
+        | Statement::ShowCreateView(_)
+        | Statement::DescribeTable { .. }
+        | Statement::ShowIndexes { .. }
+        | Statement::ShowDatabases { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowTableStatus { .. }
+        | Statement::Use(_)
+        | Statement::EmptyComment
+        | Statement::ShowGrants { .. }
+        | Statement::ShowTables { .. }
+        | Statement::ShowProcesslist { .. } => true,
+        Statement::CreateDatabase { .. }
+        | Statement::DropDatabase { .. }
+        | Statement::CreateTable(_)
+        | Statement::DropTable { .. }
+        | Statement::TruncateTable { .. }
+        | Statement::AlterTable(_)
+        | Statement::RenameTables(_)
+        | Statement::CreateView(_)
+        | Statement::DropView { .. }
+        | Statement::CreateIndex(_)
+        | Statement::DropIndex(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::MultiUpdate(_)
+        | Statement::Delete(_)
+        | Statement::MultiDelete(_)
+        | Statement::Set(_)
+        | Statement::Begin
+        | Statement::BeginConsistentSnapshot
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::RollbackToSavepoint(_)
+        | Statement::ReleaseSavepoint(_)
+        | Statement::LockTables(_)
+        | Statement::UnlockTables
+        | Statement::CreateUser { .. }
+        | Statement::AlterUser { .. }
+        | Statement::DropUser { .. }
+        | Statement::Grant { .. }
+        | Statement::Revoke { .. }
+        | Statement::KillQuery { .. }
+        | Statement::KillConnection { .. } => false,
+    }
+}
+
+fn script_is_strictly_readonly(statements: &[&str], config: &SessionConfig) -> bool {
+    !statements.is_empty()
+        && statements
+            .iter()
+            .all(|sql| stmt_is_strictly_readonly(sql, config))
+}
+
 fn main() -> ExitCode {
     let cmd = match parse_args() {
         Ok(cmd) => cmd,
@@ -884,6 +980,9 @@ fn main() -> ExitCode {
                 if let Some(wal_generation) = manifest.wal_generation {
                     println!("wal_generation: {wal_generation}");
                 }
+                if let Some(ref timeline_id) = manifest.timeline_id {
+                    println!("timeline_id: {timeline_id}");
+                }
                 println!("verified: {}", manifest.verified);
                 ExitCode::SUCCESS
             }
@@ -912,6 +1011,9 @@ fn main() -> ExitCode {
                 }
                 Ok(format!("segments: {}\ntotal_bytes: {}\nverified: true\n", report.segments.len(), report.total_bytes))
             }))
+        }
+        CliCommand::ArchiveDisable { data_dir, force } => {
+            print_report(disable_wal_archiving(&data_dir, force))
         }
         CliCommand::Verify { backup_dir } => match verify_backup(&backup_dir) {
             Ok(report) => {
@@ -1153,7 +1255,18 @@ fn main() -> ExitCode {
             }
 
             let statements = split_statements(&script, config.no_backslash_escapes);
+            let readonly_dir = data_dir
+                .as_ref()
+                .is_some_and(|dir| dir.join(DB_FILE_NAME).exists())
+                && script_is_strictly_readonly(&statements, &config);
             let mut session = match data_dir {
+                Some(dir) if readonly_dir => match open_readonly_catalog(&dir) {
+                    Ok((catalog, _)) => Session::with_owned_catalog(config, catalog),
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::from(2);
+                    }
+                },
                 Some(dir) => match Session::open_with_config(config, dir) {
                     Ok(s) => s,
                     Err(err) => {
@@ -1166,10 +1279,15 @@ fn main() -> ExitCode {
             let stdout = io::stdout();
             let mut out = io::BufWriter::new(stdout.lock());
             let mut had_error = false;
+            let mut executed_any_write = false;
 
             for sql in statements {
+                let is_write = !readonly_dir && !stmt_is_strictly_readonly(sql, session.config());
                 match session.execute_one(sql) {
                     Ok(result) => {
+                        if is_write {
+                            executed_any_write = true;
+                        }
                         if let Err(err) = write_output(&mut out, &result) {
                             eprintln!("error: failed to write stdout: {err}");
                             return ExitCode::from(2);
@@ -1180,14 +1298,19 @@ fn main() -> ExitCode {
                         let _ = out.flush();
                         eprintln!("{err}");
                         if !continue_on_error {
-                            let _ = session.flush();
+                            if !readonly_dir && executed_any_write {
+                                let _ = session.flush();
+                            }
                             return ExitCode::FAILURE;
                         }
                     }
                 }
             }
 
-            if let Err(err) = session.flush() {
+            if !readonly_dir
+                && executed_any_write
+                && let Err(err) = session.flush()
+            {
                 eprintln!("{err}");
                 return ExitCode::from(2);
             }
@@ -1354,5 +1477,61 @@ mod tests {
         .err()
         .expect("must reject --retain-from-lsn 0");
         assert_eq!(prune_zero_err, "--retain-from-lsn must be at least 1");
+
+        // archive-disable parses --data-dir and optional --force
+        let CliCommand::ArchiveDisable { data_dir, force } =
+            parse_archive_disable_args(&s(&["--data-dir=/d", "--force"]))
+                .expect("archive-disable --force")
+        else {
+            panic!("expected ArchiveDisable");
+        };
+        assert_eq!(data_dir, PathBuf::from("/d"));
+        assert!(force);
+
+        let CliCommand::ArchiveDisable { data_dir, force } =
+            parse_archive_disable_args(&s(&["--data-dir", "/d2"]))
+                .expect("archive-disable without --force")
+        else {
+            panic!("expected ArchiveDisable");
+        };
+        assert_eq!(data_dir, PathBuf::from("/d2"));
+        assert!(!force);
+
+        assert!(parse_archive_disable_args(&s(&["--force"])).is_err());
+        assert!(parse_archive_disable_args(&s(&["--data-dir=/d", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn script_readonly_detection_classifies_queries_and_writes() {
+        let cfg = SessionConfig::default();
+        assert!(script_is_strictly_readonly(&["SELECT 1"], &cfg));
+        assert!(script_is_strictly_readonly(
+            &[
+                "USE app",
+                "SHOW TABLES",
+                "SELECT * FROM t",
+                "EXPLAIN SELECT 1"
+            ],
+            &cfg
+        ));
+        assert!(script_is_strictly_readonly(
+            &["DESCRIBE t", "SHOW CREATE TABLE t", "SHOW VARIABLES"],
+            &cfg
+        ));
+        assert!(!script_is_strictly_readonly(&[], &cfg));
+        assert!(!script_is_strictly_readonly(
+            &["SELECT 1", "INSERT INTO t VALUES (1)"],
+            &cfg
+        ));
+        assert!(!script_is_strictly_readonly(
+            &["CREATE TABLE t (id INT PRIMARY KEY)"],
+            &cfg
+        ));
+        assert!(!script_is_strictly_readonly(
+            &["SET GLOBAL long_query_time = 1"],
+            &cfg
+        ));
+        assert!(!script_is_strictly_readonly(&["BEGIN", "SELECT 1"], &cfg));
+        assert!(!script_is_strictly_readonly(&["NOT VALID SQL"], &cfg));
     }
 }

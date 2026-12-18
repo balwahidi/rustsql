@@ -2667,7 +2667,12 @@ impl SharedCatalog {
         let Some(_cp_guard) = wal.try_begin_checkpoint() else {
             return Ok(());
         };
-        self.run_checkpoint_inner(wal)
+        // If the automatic post-commit checkpoint fails, `run_checkpoint_inner` has already
+        // recorded the halt in both `PersistentStore` and `WalCoordinator` so `/readyz` flips to
+        // 503 and all future writes fail with `WalHalted`. The triggering write is already durably
+        // synced in WAL and visible in Pager, so do not misreport it as failed.
+        let _ = self.run_checkpoint_inner(wal);
+        Ok(())
     }
 
     /// Runs a synchronized 2-sync checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint` +
@@ -2689,7 +2694,17 @@ impl SharedCatalog {
         let did_flush = {
             let mut cat = self.lock();
             match cat.persistent_store_mut() {
-                Some(store) => store.checkpoint_flush_only(synced_lsn)?,
+                Some(store) => match store.checkpoint_flush_only(synced_lsn) {
+                    Ok(flushed) => flushed,
+                    Err(err) => {
+                        if !matches!(err, StorageError::WalHalted(_)) {
+                            let reason = err.to_string();
+                            store.mark_halted(reason.clone());
+                            wal.complete_halt(Vec::new(), reason);
+                        }
+                        return Err(err);
+                    }
+                },
                 None => false,
             }
         };
