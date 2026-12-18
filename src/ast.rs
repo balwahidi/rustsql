@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use crate::catalog::OnDeleteAction;
-use crate::error::Span;
-use crate::types::ColumnType;
+use crate::error::{Span, SqlError};
+use crate::types::{ColumnType, Value};
 
 /// Identifier carrying its decoded name, whether it was backtick-quoted, and source span.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,13 +118,25 @@ pub enum Statement<'a> {
     ShowDatabases {
         like: Option<Cow<'a, str>>,
     },
+    ShowVariables {
+        global: bool,
+        like: Option<String>,
+    },
+    ShowTableStatus {
+        database: Option<Ident<'a>>,
+        like: Option<String>,
+    },
     Use(Ident<'a>),
     Begin,
+    BeginConsistentSnapshot,
     Commit,
     Rollback,
     Savepoint(Ident<'a>),
     RollbackToSavepoint(Ident<'a>),
     ReleaseSavepoint(Ident<'a>),
+    LockTables(Vec<TableLockItem<'a>>),
+    UnlockTables,
+    EmptyComment,
     // Stage 7: accounts, grants, metadata, and query cancellation.
     CreateUser {
         if_not_exists: bool,
@@ -214,17 +226,40 @@ pub enum SysVarScope {
     Global,
 }
 
+/// One table lock specification in `LOCK TABLES tbl [AS alias] (READ [LOCAL] | [LOW_PRIORITY] WRITE)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableLockItem<'a> {
+    pub table: QualifiedTable<'a>,
+    pub alias: Option<Ident<'a>>,
+    pub write: bool,
+}
+
+/// Target of a single `SET` variable assignment (`@user_var` or `[SESSION] sysvar`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetAssignmentTarget<'a> {
+    UserVar(Cow<'a, str>),
+    SysVar(Cow<'a, str>),
+}
+
+/// Value of a single `SET` variable assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetAssignmentValue<'a> {
+    Expr(Expr<'a>),
+    Ident(Cow<'a, str>),
+    Default,
+}
+
+/// One assignment item inside `SET ... [, ...]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetAssignment<'a> {
+    pub target: SetAssignmentTarget<'a>,
+    pub value: SetAssignmentValue<'a>,
+    pub span: Span,
+}
+
 /// Supported `SET` statements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetStmt<'a> {
-    SqlMode {
-        value: Cow<'a, str>,
-        span: Span,
-    },
-    TimeZone {
-        value: Cow<'a, str>,
-        span: Span,
-    },
     Names {
         charset: Cow<'a, str>,
         collation: Option<Cow<'a, str>>,
@@ -234,33 +269,7 @@ pub enum SetStmt<'a> {
         level: String,
         span: Span,
     },
-    Autocommit {
-        value: AutocommitValue<'a>,
-        span: Span,
-    },
-    LockWaitTimeout {
-        value: AutocommitValue<'a>,
-        span: Span,
-    },
-    // Stage 7:
-    MaxExecutionTime {
-        value: AutocommitValue<'a>,
-        span: Span,
-    },
-    // Block B6:
-    CteMaxRecursionDepth {
-        value: AutocommitValue<'a>,
-        span: Span,
-    },
-    UserVars(Vec<(Cow<'a, str>, Expr<'a>, Span)>),
-}
-
-/// Value provided to `SET [SESSION] autocommit = ...`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AutocommitValue<'a> {
-    Int(i128),
-    Ident(&'a str),
-    Str(Cow<'a, str>),
+    Assignments(Vec<SetAssignment<'a>>),
 }
 
 /// One item in a `SELECT` projection list (`*`, `alias.*`, `db.table.*`, or `expr [AS alias]`).
@@ -294,6 +303,7 @@ pub enum TableSource<'a> {
 pub struct TableRef<'a> {
     pub source: TableSource<'a>,
     pub alias: Option<Ident<'a>>,
+    pub lateral: bool,
     pub span: Span,
 }
 
@@ -390,9 +400,103 @@ pub struct OrderByItem<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitParam {
+    Lit(usize),
+    Placeholder(usize, Span),
+}
+
+impl LimitParam {
+    pub const fn is_placeholder(self) -> bool {
+        matches!(self, Self::Placeholder(_, _))
+    }
+
+    pub const fn try_static(self) -> Option<usize> {
+        match self {
+            Self::Lit(n) => Some(n),
+            Self::Placeholder(_, _) => None,
+        }
+    }
+
+    pub fn check_bound(self, num_params: usize) -> Result<(), SqlError> {
+        if let Self::Placeholder(idx, span) = self
+            && idx >= num_params
+        {
+            return Err(SqlError::unbound_placeholder(Some(span)));
+        }
+        Ok(())
+    }
+
+    pub fn resolve(self, params: &[Value]) -> Result<usize, SqlError> {
+        match self {
+            Self::Lit(n) => Ok(n),
+            Self::Placeholder(idx, span) => {
+                let val = params
+                    .get(idx)
+                    .ok_or_else(|| SqlError::unbound_placeholder(Some(span)))?;
+                match val {
+                    Value::TinyInt(n) => {
+                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
+                    }
+                    Value::Int(n) => {
+                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
+                    }
+                    Value::BigInt(n) => {
+                        usize::try_from(*n).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
+                    }
+                    Value::Decimal(d) if d.scale() == 0 && d.unscaled() >= 0 => {
+                        usize::try_from(d.unscaled())
+                            .map_err(|_| SqlError::invalid_limit_arg(Some(span)))
+                    }
+                    Value::Text(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                            trimmed
+                                .parse::<usize>()
+                                .map_err(|_| SqlError::invalid_limit_arg(Some(span)))
+                        } else {
+                            Err(SqlError::invalid_limit_arg(Some(span)))
+                        }
+                    }
+                    _ => Err(SqlError::invalid_limit_arg(Some(span))),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LimitClause {
+    pub count: LimitParam,
+    pub offset: LimitParam,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedLimit {
     pub count: usize,
     pub offset: usize,
+}
+
+impl LimitClause {
+    pub const fn try_static(self) -> Option<ResolvedLimit> {
+        match (self.count.try_static(), self.offset.try_static()) {
+            (Some(count), Some(offset)) => Some(ResolvedLimit { count, offset }),
+            _ => None,
+        }
+    }
+
+    pub fn check_bound(self, num_params: usize) -> Result<(), SqlError> {
+        self.count.check_bound(num_params)?;
+        self.offset.check_bound(num_params)?;
+        Ok(())
+    }
+
+    pub fn resolve(self, params: &[Value]) -> Result<ResolvedLimit, SqlError> {
+        self.check_bound(params.len())?;
+        Ok(ResolvedLimit {
+            count: self.count.resolve(params)?,
+            offset: self.offset.resolve(params)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,7 +610,7 @@ pub struct CreateTableStmt<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlterTableStmt<'a> {
     pub table: QualifiedTable<'a>,
-    pub action: AlterTableAction<'a>,
+    pub actions: Vec<AlterTableAction<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,6 +642,8 @@ pub enum AlterTableAction<'a> {
         name: Ident<'a>,
         is_generic_constraint: bool,
     },
+    DisableKeys,
+    EnableKeys,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,7 +699,7 @@ pub struct UpdateStmt<'a> {
     pub assignments: Vec<Assignment<'a>>,
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
-    pub limit: Option<usize>,
+    pub limit: Option<LimitParam>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -609,7 +715,7 @@ pub struct DeleteStmt<'a> {
     pub table: QualifiedTable<'a>,
     pub where_clause: Option<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
-    pub limit: Option<usize>,
+    pub limit: Option<LimitParam>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -651,6 +757,8 @@ pub enum AggFunc {
     Min,
     Max,
     Avg,
+    JsonArrayAgg,
+    JsonObjectAgg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -739,6 +847,7 @@ pub enum ExprKind<'a> {
     },
     UnaryPos(Box<Expr<'a>>),
     UnaryNeg(Box<Expr<'a>>),
+    UnaryBinary(Box<Expr<'a>>),
     Not(Box<Expr<'a>>),
     Binary {
         op: BinaryOp,
@@ -788,7 +897,7 @@ pub enum ExprKind<'a> {
     Aggregate {
         func: AggFunc,
         distinct: bool,
-        arg: Option<Box<Expr<'a>>>,
+        args: Vec<Expr<'a>>,
     },
     Window {
         func: WindowFunc,
@@ -824,4 +933,6 @@ pub enum ExprKind<'a> {
     // Stage 7:
     CurrentUser,
     ConnectionId,
+    // Block T: SQL `DEFAULT` keyword in INSERT VALUES / UPDATE SET / ON DUPLICATE KEY UPDATE.
+    DefaultVal,
 }

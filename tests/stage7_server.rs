@@ -1706,3 +1706,159 @@ fn kill_query_and_max_execution_time_cancel_long_queries_cleanly() {
     );
     bc.quit();
 }
+
+#[test]
+fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
+    let server = LoopbackServer::bind(ServerConfig::new(0, "lab", "secret-7", "appdb")).unwrap();
+    let port = server.port();
+    let mut c = Stage7Client::connect_plain(port, "lab", "secret-7", "appdb", true).unwrap();
+
+    assert!(matches!(
+        c.query(
+            "CREATE TABLE User ( \
+                id INT PRIMARY KEY AUTO_INCREMENT, \
+                name VARCHAR(64) NOT NULL, \
+                active BOOLEAN NOT NULL DEFAULT false, \
+                createdAt DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP \
+             )"
+        ),
+        TextReply::Ok { .. }
+    ));
+    assert!(matches!(
+        c.query("INSERT INTO User (id, name) VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')"),
+        TextReply::Ok {
+            affected_rows: 3,
+            ..
+        }
+    ));
+
+    // 1. Prisma 6 multi-action ALTER TABLE over TCP.
+    assert!(matches!(
+        c.query(
+            "ALTER TABLE User \
+                MODIFY COLUMN active BOOLEAN NOT NULL DEFAULT true, \
+                MODIFY COLUMN createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"
+        ),
+        TextReply::Ok { .. }
+    ));
+    assert!(matches!(
+        c.query("INSERT INTO User (id, name) VALUES (4, 'dave')"),
+        TextReply::Ok {
+            affected_rows: 1,
+            ..
+        }
+    ));
+
+    // 2. INFORMATION_SCHEMA.COLUMNS reports tinyint(1) for BOOLEAN/TINYINT.
+    let TextReply::Rows { rows, .. } = c.query(
+        "SELECT DATA_TYPE, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS \
+         WHERE TABLE_SCHEMA = 'appdb' AND TABLE_NAME = 'User' AND COLUMN_NAME = 'active'",
+    ) else {
+        panic!("expected INFORMATION_SCHEMA.COLUMNS rows");
+    };
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("tinyint".to_owned()),
+            Some("tinyint(1)".to_owned())
+        ]]
+    );
+
+    // 3. Prisma 6 binary prepared statement `WHERE id = ? LIMIT ? OFFSET ?` with [1, 1, 0].
+    let PrepareReply::Ok {
+        stmt_id,
+        num_cols,
+        num_params,
+        ..
+    } = c.prepare("SELECT id, name FROM User WHERE id = ? LIMIT ? OFFSET ?")
+    else {
+        panic!("prepare LIMIT ? OFFSET ? failed");
+    };
+    assert_eq!(num_cols, 2);
+    assert_eq!(num_params, 3);
+
+    let BinReply::Rows { rows, .. } = c.execute(
+        stmt_id,
+        &[
+            BindParam::LongLong(1),
+            BindParam::LongLong(1),
+            BindParam::LongLong(0),
+        ],
+        true,
+    ) else {
+        panic!("execute [1, 1, 0] failed");
+    };
+    assert_eq!(
+        rows,
+        vec![vec![BinVal::Int(1), BinVal::Text("alice".to_owned())]]
+    );
+
+    // Re-execute with OFFSET 1 -> 0 rows.
+    let BinReply::Rows { rows, .. } = c.execute(
+        stmt_id,
+        &[
+            BindParam::LongLong(1),
+            BindParam::LongLong(1),
+            BindParam::LongLong(1),
+        ],
+        false,
+    ) else {
+        panic!("execute [1, 1, 1] failed");
+    };
+    assert!(rows.is_empty());
+
+    // Negative LIMIT param -> 1210 / HY000.
+    assert!(matches!(
+        c.execute(
+            stmt_id,
+            &[
+                BindParam::LongLong(1),
+                BindParam::LongLong(-1),
+                BindParam::LongLong(0),
+            ],
+            true,
+        ),
+        BinReply::Err {
+            errno: 1210,
+            ref sqlstate,
+            ..
+        } if sqlstate == "HY000"
+    ));
+
+    // NULL LIMIT param -> 1210 / HY000.
+    assert!(matches!(
+        c.execute(
+            stmt_id,
+            &[BindParam::LongLong(1), BindParam::Null, BindParam::LongLong(0)],
+            true,
+        ),
+        BinReply::Err {
+            errno: 1210,
+            ref sqlstate,
+            ..
+        } if sqlstate == "HY000"
+    ));
+    c.stmt_close(stmt_id);
+
+    // 4. `LIMIT ?, ?` (offset first, count second) over binary protocol.
+    let PrepareReply::Ok {
+        stmt_id: comma_id,
+        num_params,
+        ..
+    } = c.prepare("SELECT id FROM User ORDER BY id LIMIT ?, ?")
+    else {
+        panic!("prepare LIMIT ?, ? failed");
+    };
+    assert_eq!(num_params, 2);
+    let BinReply::Rows { rows, .. } = c.execute(
+        comma_id,
+        &[BindParam::LongLong(1), BindParam::LongLong(2)],
+        true,
+    ) else {
+        panic!("execute LIMIT ?, ? failed");
+    };
+    assert_eq!(rows, vec![vec![BinVal::Int(2)], vec![BinVal::Int(3)]]);
+    c.stmt_close(comma_id);
+
+    c.quit();
+}

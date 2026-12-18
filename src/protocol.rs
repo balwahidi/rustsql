@@ -985,7 +985,12 @@ pub fn encode_err_packet(errno: u16, sqlstate: &str, message: &str) -> Vec<u8> {
     buf
 }
 
-fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &str) {
+fn encode_column_definition_into_with_charset(
+    buf: &mut Vec<u8>,
+    col: &ColumnMeta,
+    schema: &str,
+    binary_results: bool,
+) {
     write_lenenc_str(buf, b"def");
     let db = match col.schema.as_deref() {
         Some(s) => s,
@@ -1004,6 +1009,12 @@ fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &s
     write_lenenc_str(buf, col.name.as_bytes());
     buf.push(0x0C);
 
+    let text_charset = if binary_results {
+        CHARSET_BINARY
+    } else {
+        CHARSET_UTF8MB4_BIN
+    };
+
     let (charset, column_length, mut flags): (u16, u32, u16) = match col.col_type {
         ColumnType::TinyInt => (CHARSET_BINARY, 4, FIELD_FLAG_NUM),
         ColumnType::BigInt => (CHARSET_BINARY, 2, FIELD_FLAG_NUM),
@@ -1014,17 +1025,9 @@ fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &s
         }
         ColumnType::Date => (CHARSET_BINARY, 10, FIELD_FLAG_BINARY),
         ColumnType::DateTime | ColumnType::Timestamp => (CHARSET_BINARY, 19, FIELD_FLAG_BINARY),
-        ColumnType::Varchar(len) => (
-            CHARSET_UTF8MB4_BIN,
-            len.saturating_mul(4),
-            FIELD_FLAG_BINARY,
-        ),
-        ColumnType::Text => (CHARSET_UTF8MB4_BIN, 65_535 * 4, FIELD_FLAG_BINARY),
-        ColumnType::Json => (
-            CHARSET_UTF8MB4_BIN,
-            u32::MAX,
-            FIELD_FLAG_BINARY | FIELD_FLAG_BLOB,
-        ),
+        ColumnType::Varchar(len) => (text_charset, len.saturating_mul(4), FIELD_FLAG_BINARY),
+        ColumnType::Text => (text_charset, 65_535 * 4, FIELD_FLAG_BINARY),
+        ColumnType::Json => (text_charset, u32::MAX, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
         ColumnType::Blob => (CHARSET_BINARY, 65_535, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
         ColumnType::VarBinary(len) | ColumnType::Binary(len) => {
             (CHARSET_BINARY, len, FIELD_FLAG_BINARY)
@@ -1046,8 +1049,16 @@ fn encode_column_definition_into(buf: &mut Vec<u8>, col: &ColumnMeta, schema: &s
 }
 
 pub fn encode_column_definition(col: &ColumnMeta, schema: &str) -> Vec<u8> {
+    encode_column_definition_with_charset(col, schema, false)
+}
+
+pub fn encode_column_definition_with_charset(
+    col: &ColumnMeta,
+    schema: &str,
+    binary_results: bool,
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
-    encode_column_definition_into(&mut buf, col, schema);
+    encode_column_definition_into_with_charset(&mut buf, col, schema, binary_results);
     buf
 }
 
@@ -1119,6 +1130,7 @@ fn session_status_flags(session: &Session) -> u16 {
     flags
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_text_resultset_into(
     out_buf: &mut Vec<u8>,
     mut seq: u8,
@@ -1127,6 +1139,7 @@ fn write_text_resultset_into(
     schema: &str,
     deprecate_eof: bool,
     status_flags: u16,
+    binary_results: bool,
 ) {
     let col_est = columns.len().saturating_mul(64).min(64 * 1024);
     let row_est = rows
@@ -1141,7 +1154,7 @@ fn write_text_resultset_into(
 
     for col in columns {
         seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_column_definition_into(buf, col, schema);
+            encode_column_definition_into_with_charset(buf, col, schema, binary_results);
         });
     }
 
@@ -1171,6 +1184,7 @@ fn write_text_resultset_into(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_text_resultset_from_wire_batch_into(
     out_buf: &mut Vec<u8>,
     mut seq: u8,
@@ -1179,6 +1193,7 @@ fn write_text_resultset_from_wire_batch_into(
     schema: &str,
     deprecate_eof: bool,
     status_flags: u16,
+    binary_results: bool,
 ) {
     let col_est = columns.len().saturating_mul(64).min(64 * 1024);
     let row_est = batch
@@ -1193,7 +1208,7 @@ fn write_text_resultset_from_wire_batch_into(
 
     for col in columns {
         seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_column_definition_into(buf, col, schema);
+            encode_column_definition_into_with_charset(buf, col, schema, binary_results);
         });
     }
 
@@ -1770,6 +1785,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         current_user: Some(authed_user.username),
         current_host: authed_user.host,
         max_execution_time_ms: ctx.max_execution_time_ms,
+        max_packet_bytes: ctx.max_packet_bytes,
         ..SessionConfig::default()
     };
     let mut session = Session::with_shared_catalog(session_cfg, ctx.catalog)
@@ -1932,6 +1948,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             Ok(WireQueryOutput::Rows { columns, rows }) => {
                                 let status = session_status_flags(&session);
                                 let current_db = session.config().database.as_deref().unwrap_or("");
+                                let binary_results = session
+                                    .config()
+                                    .character_set_results
+                                    .eq_ignore_ascii_case("binary");
                                 write_text_resultset_into(
                                     &mut out_buf,
                                     reply_seq,
@@ -1940,11 +1960,16 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                     current_db,
                                     deprecate_eof,
                                     status,
+                                    binary_results,
                                 );
                             }
                             Ok(WireQueryOutput::WireTextRows { columns, batch }) => {
                                 let status = session_status_flags(&session);
                                 let current_db = session.config().database.as_deref().unwrap_or("");
+                                let binary_results = session
+                                    .config()
+                                    .character_set_results
+                                    .eq_ignore_ascii_case("binary");
                                 write_text_resultset_from_wire_batch_into(
                                     &mut out_buf,
                                     reply_seq,
@@ -1953,6 +1978,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                     current_db,
                                     deprecate_eof,
                                     status,
+                                    binary_results,
                                 );
                             }
                             Err(err) => {
@@ -2002,6 +2028,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                         let status = session_status_flags(&session);
                                         let current_db =
                                             session.config().database.as_deref().unwrap_or("");
+                                        let binary_results = session
+                                            .config()
+                                            .character_set_results
+                                            .eq_ignore_ascii_case("binary");
                                         write_stmt_prepare_response(
                                             &mut out_buf,
                                             reply_seq,
@@ -2011,6 +2041,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                             current_db,
                                             deprecate_eof,
                                             status,
+                                            binary_results,
                                         )
                                         .map(|_| ())
                                     }
@@ -2091,6 +2122,10 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         Ok(QueryOutput::Rows { columns, rows }) => {
                             let status = session_status_flags(&session);
                             let current_db = session.config().database.as_deref().unwrap_or("");
+                            let binary_results = session
+                                .config()
+                                .character_set_results
+                                .eq_ignore_ascii_case("binary");
                             write_binary_resultset(
                                 &mut out_buf,
                                 reply_seq,
@@ -2099,6 +2134,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                 current_db,
                                 deprecate_eof,
                                 status,
+                                binary_results,
                             )
                         }
                         Err(err) => {
@@ -2512,6 +2548,7 @@ mod tests {
                 "app",
                 deprecate_eof,
                 SERVER_STATUS_AUTOCOMMIT,
+                false,
             );
             assert_eq!(actual, expected);
         }
@@ -2756,6 +2793,7 @@ mod tests {
                 "app",
                 deprecate_eof,
                 SERVER_STATUS_AUTOCOMMIT,
+                false,
             );
             write_text_resultset_from_wire_batch_into(
                 &mut fast_buf,
@@ -2765,8 +2803,27 @@ mod tests {
                 "app",
                 deprecate_eof,
                 SERVER_STATUS_AUTOCOMMIT,
+                false,
             );
             assert_eq!(fast_buf, std_buf, "deprecate_eof={deprecate_eof}");
+        }
+    }
+
+    #[test]
+    fn column_definition_uses_binary_charset_when_character_set_results_is_binary() {
+        let col_vc = ColumnMeta::new("ddl", "t", ColumnType::Varchar(1024), true, false);
+        let col_txt = ColumnMeta::new("body", "t", ColumnType::Text, false, false);
+        let col_json = ColumnMeta::new("doc", "t", ColumnType::Json, false, false);
+        for col in [&col_vc, &col_txt, &col_json] {
+            let mut normal = Vec::new();
+            encode_column_definition_into_with_charset(&mut normal, col, "app", false);
+            let mut bin = Vec::new();
+            encode_column_definition_into_with_charset(&mut bin, col, "app", true);
+            let normal_cs =
+                u16::from_le_bytes([normal[normal.len() - 12], normal[normal.len() - 11]]);
+            let bin_cs = u16::from_le_bytes([bin[bin.len() - 12], bin[bin.len() - 11]]);
+            assert_eq!(normal_cs, CHARSET_UTF8MB4_BIN);
+            assert_eq!(bin_cs, CHARSET_BINARY);
         }
     }
 }

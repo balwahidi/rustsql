@@ -94,6 +94,16 @@ impl SqlError {
         )
     }
 
+    pub fn invalid_limit_arg(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1210,
+            "HY000",
+            "Incorrect arguments to LIMIT",
+            span,
+        )
+    }
+
     pub fn duplicate_primary_key(table: &str, key_display: &str) -> Self {
         Self::duplicate_key(table, "PRIMARY", key_display)
     }
@@ -1069,6 +1079,27 @@ impl SqlError {
             1582,
             "42000",
             format!("Incorrect parameter count in the call to native function '{func}'"),
+            span,
+        )
+    }
+
+    // Block T: empty query and JSON aggregate errors.
+    pub fn empty_query(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1065,
+            "42000",
+            "Query was empty",
+            span,
+        )
+    }
+
+    pub fn json_null_member_name(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            3158,
+            "22032",
+            "JSON documents may not contain NULL member names.",
             span,
         )
     }

@@ -1912,6 +1912,9 @@ fn expr_ptr_key(expr: &Expr<'_>) -> usize {
 /// (`expr_ptr_key(window_expr)`) and indexed by post-`HAVING` row/group index `0..N`.
 struct WindowResults {
     values: HashMap<usize, Vec<Value>>,
+    /// Row/group permutation produced by the last window function that specified `PARTITION BY`
+    /// or `ORDER BY` (matching MySQL 8.4's default output order when no outer `ORDER BY` exists).
+    last_order: Option<Vec<usize>>,
 }
 
 #[derive(Clone, Copy)]
@@ -2069,6 +2072,8 @@ pub fn resolve_sysvar(
             ColumnType::BigInt,
             EvalValue::Int(i128::from(ctx.config.port)),
         ))
+    } else if name.eq_ignore_ascii_case("socket") {
+        Ok((ColumnType::Varchar(16), EvalValue::Text(Cow::Borrowed(""))))
     } else if name.eq_ignore_ascii_case("sql_mode") {
         let mode = ctx.config.effective_sql_mode();
         Ok((
@@ -2082,16 +2087,29 @@ pub fn resolve_sysvar(
         ))
     } else if name.eq_ignore_ascii_case("character_set_connection")
         || name.eq_ignore_ascii_case("character_set_client")
-        || name.eq_ignore_ascii_case("character_set_results")
+        || name.eq_ignore_ascii_case("character_set_server")
     {
         Ok((
             ColumnType::Varchar(16),
             EvalValue::Text(Cow::Borrowed("utf8mb4")),
         ))
+    } else if name.eq_ignore_ascii_case("character_set_results") {
+        let csr = ctx.config.character_set_results.clone();
+        Ok((
+            ColumnType::Varchar(csr.chars().count().max(16) as u32),
+            EvalValue::Text(Cow::Owned(csr)),
+        ))
     } else if name.eq_ignore_ascii_case("collation_connection") {
         let coll = ctx.config.collation_connection.clone();
         Ok((ColumnType::Varchar(32), EvalValue::Text(Cow::Owned(coll))))
-    } else if name.eq_ignore_ascii_case("transaction_isolation") {
+    } else if name.eq_ignore_ascii_case("collation_server") {
+        Ok((
+            ColumnType::Varchar(32),
+            EvalValue::Text(Cow::Borrowed("utf8mb4_bin")),
+        ))
+    } else if name.eq_ignore_ascii_case("transaction_isolation")
+        || name.eq_ignore_ascii_case("tx_isolation")
+    {
         Ok((
             ColumnType::Varchar(32),
             EvalValue::Text(Cow::Borrowed(ctx.config.isolation_level.sysvar_str())),
@@ -2118,9 +2136,130 @@ pub fn resolve_sysvar(
             ColumnType::BigInt,
             EvalValue::Int(ctx.config.cte_max_recursion_depth as i128),
         ))
+    } else if name.eq_ignore_ascii_case("max_allowed_packet") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(ctx.config.max_packet_bytes as i128),
+        ))
+    } else if name.eq_ignore_ascii_case("wait_timeout") {
+        Ok((ColumnType::BigInt, EvalValue::Int(28_800)))
+    } else if name.eq_ignore_ascii_case("lower_case_table_names") {
+        Ok((ColumnType::BigInt, EvalValue::Int(0)))
+    } else if name.eq_ignore_ascii_case("foreign_key_checks") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.config.foreign_key_checks))),
+        ))
+    } else if name.eq_ignore_ascii_case("unique_checks") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.config.unique_checks))),
+        ))
+    } else if name.eq_ignore_ascii_case("sql_notes") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.config.sql_notes))),
+        ))
+    } else if name.eq_ignore_ascii_case("gtid_mode") {
+        Ok((
+            ColumnType::Varchar(16),
+            EvalValue::Text(Cow::Borrowed("OFF")),
+        ))
+    } else if name.eq_ignore_ascii_case("auto_increment_increment")
+        || name.eq_ignore_ascii_case("auto_increment_offset")
+    {
+        Ok((ColumnType::BigInt, EvalValue::Int(1)))
+    } else if name.eq_ignore_ascii_case("net_read_timeout") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(ctx.config.net_read_timeout)),
+        ))
+    } else if name.eq_ignore_ascii_case("net_write_timeout") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(ctx.config.net_write_timeout)),
+        ))
+    } else if name.eq_ignore_ascii_case("sql_quote_show_create") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.config.sql_quote_show_create))),
+        ))
+    } else if name.eq_ignore_ascii_case("information_schema_stats_expiry") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(ctx.config.information_schema_stats_expiry)),
+        ))
     } else {
         Err(SqlError::unknown_system_variable(name, Some(span)))
     }
+}
+
+/// Returns all known system variables sorted by lowercase name with MySQL 8.4 `SHOW VARIABLES`
+/// string formatting (`"ON"` / `"OFF"` for boolean flags, decimal strings for numeric settings).
+pub fn list_sysvars(ctx: EvalCtx<'_>) -> Vec<(&'static str, String)> {
+    let on_off = |b: bool| -> String { if b { "ON".to_owned() } else { "OFF".to_owned() } };
+    let lock_wait_secs = ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1);
+    let iso = ctx.config.isolation_level.sysvar_str().to_owned();
+    let mut vars = vec![
+        ("auto_increment_increment", "1".to_owned()),
+        ("auto_increment_offset", "1".to_owned()),
+        ("autocommit", on_off(ctx.autocommit)),
+        ("character_set_client", "utf8mb4".to_owned()),
+        ("character_set_connection", "utf8mb4".to_owned()),
+        (
+            "character_set_results",
+            ctx.config.character_set_results.clone(),
+        ),
+        ("character_set_server", "utf8mb4".to_owned()),
+        (
+            "collation_connection",
+            ctx.config.collation_connection.clone(),
+        ),
+        ("collation_server", "utf8mb4_bin".to_owned()),
+        (
+            "cte_max_recursion_depth",
+            ctx.config.cte_max_recursion_depth.to_string(),
+        ),
+        ("default_storage_engine", "RustSQL".to_owned()),
+        ("foreign_key_checks", on_off(ctx.config.foreign_key_checks)),
+        ("gtid_mode", "OFF".to_owned()),
+        (
+            "information_schema_stats_expiry",
+            ctx.config.information_schema_stats_expiry.to_string(),
+        ),
+        ("innodb_lock_wait_timeout", lock_wait_secs.to_string()),
+        ("lower_case_table_names", "0".to_owned()),
+        (
+            "max_allowed_packet",
+            ctx.config.max_packet_bytes.to_string(),
+        ),
+        (
+            "max_execution_time",
+            ctx.config.max_execution_time_ms.unwrap_or(0).to_string(),
+        ),
+        ("net_read_timeout", ctx.config.net_read_timeout.to_string()),
+        (
+            "net_write_timeout",
+            ctx.config.net_write_timeout.to_string(),
+        ),
+        ("port", ctx.config.port.to_string()),
+        ("socket", String::new()),
+        ("sql_mode", ctx.config.effective_sql_mode()),
+        ("sql_notes", on_off(ctx.config.sql_notes)),
+        (
+            "sql_quote_show_create",
+            on_off(ctx.config.sql_quote_show_create),
+        ),
+        ("time_zone", "+00:00".to_owned()),
+        ("transaction_isolation", iso.clone()),
+        ("tx_isolation", iso),
+        ("unique_checks", on_off(ctx.config.unique_checks)),
+        ("version", SERVER_VERSION.to_owned()),
+        ("version_comment", SERVER_VERSION_COMMENT.to_owned()),
+        ("wait_timeout", "28800".to_owned()),
+    ];
+    vars.sort_unstable_by_key(|(k, _)| *k);
+    vars
 }
 
 const MAX_TEXT_CHARS: usize = 65_535;
@@ -3216,6 +3355,7 @@ pub fn validate_multi_table_join_scope(
         from,
         offset,
         table_nullable_from_joins(joins, 0),
+        None,
         ctx,
         params,
         0,
@@ -3224,6 +3364,12 @@ pub fn validate_multi_table_join_scope(
     tables.push(base_bt);
 
     for (j_idx, join) in joins.iter().enumerate() {
+        if join.table.lateral {
+            return Err(SqlError::unsupported(
+                "LATERAL is not supported in this statement",
+                Some(join.table.span),
+            ));
+        }
         let t_idx = j_idx + 1;
         let bt = bind_table_ref_readonly(
             store,
@@ -3231,6 +3377,7 @@ pub fn validate_multi_table_join_scope(
             &join.table,
             offset,
             table_nullable_from_joins(joins, t_idx),
+            None,
             ctx,
             params,
             0,
@@ -3423,6 +3570,7 @@ pub fn eval_keyed_join_with_store(
         from,
         offset,
         table_nullable_from_joins(joins, 0),
+        None,
         ctx,
         params,
         0,
@@ -3431,6 +3579,12 @@ pub fn eval_keyed_join_with_store(
     tables.push(base_bt);
 
     for (j_idx, join) in joins.iter().enumerate() {
+        if join.table.lateral {
+            return Err(SqlError::unsupported(
+                "LATERAL is not supported in multi-table DML or locking reads",
+                Some(join.table.span),
+            ));
+        }
         let t_idx = j_idx + 1;
         let bt = bind_table_ref_exec(
             store,
@@ -3438,6 +3592,7 @@ pub fn eval_keyed_join_with_store(
             &join.table,
             offset,
             table_nullable_from_joins(joins, t_idx),
+            None,
             ctx,
             params,
             0,
@@ -3950,6 +4105,7 @@ pub fn execute_select_from_locked_rows(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<QueryOutput, SqlError> {
+    let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let expanded = expand_select_projection(
         stmt,
         Some(scope),
@@ -4110,9 +4266,16 @@ pub fn execute_select_from_locked_rows(
             None
         };
 
+        let win_order = if stmt.order_by.is_empty() {
+            win_results.as_ref().and_then(|wr| wr.last_order.as_deref())
+        } else {
+            None
+        };
         rows_with_keys.reserve(surviving_groups.len());
-        for (grp_idx, group_rows) in surviving_groups.iter().enumerate() {
-            if (grp_idx & 0xFF) == 0 {
+        for iter_idx in 0..surviving_groups.len() {
+            let grp_idx = win_order.map_or(iter_idx, |p| p[iter_idx]);
+            let group_rows = &surviving_groups[grp_idx];
+            if (iter_idx & 0xFF) == 0 {
                 ctx.check_cancelled()?;
             }
             let src = if let Some(ref wr) = win_results {
@@ -4222,9 +4385,16 @@ pub fn execute_select_from_locked_rows(
             None
         };
 
+        let win_order = if stmt.order_by.is_empty() {
+            win_results.as_ref().and_then(|wr| wr.last_order.as_deref())
+        } else {
+            None
+        };
         rows_with_keys.reserve(surviving_rows.len());
-        for (row_idx, row) in surviving_rows.iter().enumerate() {
-            if (row_idx & 0xFF) == 0 {
+        for iter_idx in 0..surviving_rows.len() {
+            let row_idx = win_order.map_or(iter_idx, |p| p[iter_idx]);
+            let row = &surviving_rows[row_idx];
+            if (iter_idx & 0xFF) == 0 {
                 ctx.check_cancelled()?;
             }
             let src = if let Some(ref wr) = win_results {
@@ -4308,7 +4478,7 @@ pub fn execute_select_from_locked_rows(
         }
         rows = unique_rows;
     }
-    if let Some(lim) = stmt.limit {
+    if let Some(lim) = resolved_limit {
         rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
     }
     Ok(QueryOutput::Rows { columns, rows })
@@ -4408,9 +4578,11 @@ pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => false,
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -4447,7 +4619,7 @@ pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_subquery)
         }
         ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_subquery),
-        ExprKind::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_has_subquery),
+        ExprKind::Aggregate { args, .. } => args.iter().any(expr_has_subquery),
         ExprKind::Window { args, over, .. } => {
             args.iter().any(expr_has_subquery)
                 || over.partition_by.iter().any(expr_has_subquery)
@@ -4483,9 +4655,11 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => false,
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. } => expr_has_any_column(e),
@@ -4523,7 +4697,7 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_any_column)
         }
         ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_any_column),
-        ExprKind::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_has_any_column),
+        ExprKind::Aggregate { args, .. } => args.iter().any(expr_has_any_column),
         ExprKind::GroupConcat {
             exprs, order_by, ..
         } => {
@@ -4551,10 +4725,12 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
+        | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -4620,10 +4796,12 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
+        | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -4662,7 +4840,7 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_window)
         }
         ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_window),
-        ExprKind::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_has_window),
+        ExprKind::Aggregate { args, .. } => args.iter().any(expr_has_window),
         ExprKind::GroupConcat {
             exprs, order_by, ..
         } => {
@@ -4673,8 +4851,8 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
 
 fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
     match &expr.kind {
-        ExprKind::Aggregate { distinct, arg, .. } => {
-            *distinct || arg.as_deref().is_some_and(expr_has_distinct_aggregate)
+        ExprKind::Aggregate { distinct, args, .. } => {
+            *distinct || args.iter().any(expr_has_distinct_aggregate)
         }
         ExprKind::GroupConcat {
             distinct,
@@ -4700,10 +4878,12 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
+        | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -4830,7 +5010,8 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => false,
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => false,
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
             query_body_has_user_var_assign(q)
         }
@@ -4839,6 +5020,7 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
         } => expr_has_user_var_assign(e) || query_body_has_user_var_assign(q),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. } => expr_has_user_var_assign(e),
@@ -4883,7 +5065,7 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_user_var_assign)
         }
         ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_user_var_assign),
-        ExprKind::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_has_user_var_assign),
+        ExprKind::Aggregate { args, .. } => args.iter().any(expr_has_user_var_assign),
         ExprKind::GroupConcat {
             exprs, order_by, ..
         } => {
@@ -4939,6 +5121,7 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
         }
         ExprKind::UnaryPos(e) => format!("+{}", format_expr_brief(e, scope)),
         ExprKind::UnaryNeg(e) => format!("-{}", format_expr_brief(e, scope)),
+        ExprKind::UnaryBinary(e) => format!("binary {}", format_expr_brief(e, scope)),
         ExprKind::Not(e) => format!("(not {})", format_expr_brief(e, scope)),
         ExprKind::Binary { op, left, right } => {
             let op_str = match op {
@@ -5034,7 +5217,7 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
         ExprKind::Aggregate {
             func,
             distinct,
-            arg,
+            args,
         } => {
             let fname = match func {
                 AggFunc::CountStar => return "count(*)".to_owned(),
@@ -5043,12 +5226,12 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
                 AggFunc::Avg => "avg",
                 AggFunc::Min => "min",
                 AggFunc::Max => "max",
+                AggFunc::JsonArrayAgg => "json_arrayagg",
+                AggFunc::JsonObjectAgg => "json_objectagg",
             };
             let dist = if *distinct { "distinct " } else { "" };
-            let arg_s = arg
-                .as_deref()
-                .map_or_else(String::new, |a| format_expr_brief(a, scope));
-            format!("{fname}({dist}{arg_s})")
+            let arg_s: Vec<String> = args.iter().map(|a| format_expr_brief(a, scope)).collect();
+            format!("{fname}({dist}{})", arg_s.join(", "))
         }
         ExprKind::Window { .. } => "window_func(...)".to_owned(),
         ExprKind::GroupConcat { .. } => "group_concat(...)".to_owned(),
@@ -5073,6 +5256,7 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
         }
         ExprKind::CurrentUser => "current_user()".to_owned(),
         ExprKind::ConnectionId => "connection_id()".to_owned(),
+        ExprKind::DefaultVal => "DEFAULT".to_owned(),
     }
 }
 
@@ -5230,9 +5414,11 @@ fn collect_expr_outer_table_refs_best_effort(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => {}
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -5401,8 +5587,8 @@ fn collect_expr_outer_table_refs_best_effort(
                 );
             }
         }
-        ExprKind::Aggregate { arg, .. } => {
-            if let Some(a) = arg {
+        ExprKind::Aggregate { args, .. } => {
+            for a in args {
                 collect_expr_outer_table_refs_best_effort(
                     a,
                     scope,
@@ -5523,9 +5709,11 @@ fn collect_expr_table_refs(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => Ok(()),
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => Ok(()),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -5590,8 +5778,8 @@ fn collect_expr_table_refs(
             }
             Ok(())
         }
-        ExprKind::Aggregate { arg, .. } => {
-            if let Some(a) = arg {
+        ExprKind::Aggregate { args, .. } => {
+            for a in args {
                 collect_expr_table_refs(a, scope, out_tables, out_cols)?;
             }
             Ok(())
@@ -5676,6 +5864,7 @@ enum ScalarFunc {
     LastInsertId,
     RegexpLike,
     Database,
+    Version,
     // Block B5: binary & JSON functions
     BitLength,
     Hex,
@@ -5777,6 +5966,8 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
         Some(ScalarFunc::RegexpLike)
     } else if name.eq_ignore_ascii_case("DATABASE") || name.eq_ignore_ascii_case("SCHEMA") {
         Some(ScalarFunc::Database)
+    } else if name.eq_ignore_ascii_case("VERSION") {
+        Some(ScalarFunc::Version)
     } else if name.eq_ignore_ascii_case("BIT_LENGTH") {
         Some(ScalarFunc::BitLength)
     } else if name.eq_ignore_ascii_case("HEX") {
@@ -5819,7 +6010,9 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
 impl ScalarFunc {
     fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
         let ok = match self {
-            Self::Now | Self::CurrentDate | Self::LastInsertId | Self::Database => argc == 0,
+            Self::Now | Self::CurrentDate | Self::LastInsertId | Self::Database | Self::Version => {
+                argc == 0
+            }
             Self::Lower
             | Self::Upper
             | Self::Length
@@ -5960,6 +6153,10 @@ fn validate_expr_full(
         | ExprKind::HexLit(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId => Ok(()),
+        ExprKind::DefaultVal => Err(SqlError::syntax(
+            "DEFAULT is only valid in INSERT VALUES or UPDATE SET",
+            Some(expr.span),
+        )),
         ExprKind::DecLit(raw) => {
             DecimalVal::parse_str(raw).map_err(|msg| {
                 SqlError::scalar_out_of_range(
@@ -6065,6 +6262,7 @@ fn validate_expr_full(
         }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. } => validate_expr_full(
             e,
@@ -6454,14 +6652,14 @@ fn validate_expr_full(
             }
             Ok(())
         }
-        ExprKind::Aggregate { arg, .. } => {
+        ExprKind::Aggregate { args, .. } => {
             if !allow_aggregates {
                 return Err(SqlError::syntax(
                     format!("Invalid use of group function in {context}"),
                     Some(expr.span),
                 ));
             }
-            if let Some(a) = arg {
+            for a in args {
                 if expr_has_window(a) {
                     return Err(SqlError::window_not_allowed(
                         "aggregate argument",
@@ -6970,6 +7168,10 @@ fn infer_expr_type(
             ))
         }
         ExprKind::ConnectionId => Ok((ColumnType::BigInt, true)),
+        ExprKind::DefaultVal => Err(SqlError::syntax(
+            "DEFAULT is only valid in INSERT VALUES or UPDATE SET",
+            Some(expr.span),
+        )),
         ExprKind::Placeholder(idx) => {
             let val = params
                 .get(*idx)
@@ -7044,6 +7246,16 @@ fn infer_expr_type(
                     ColumnType::Decimal { precision, scale }
                 }
                 _ => ColumnType::BigInt,
+            };
+            Ok((out_ct, nn))
+        }
+        ExprKind::UnaryBinary(e) => {
+            let (ct, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
+            let out_ct = match ct {
+                ColumnType::Varchar(n) => ColumnType::VarBinary(n.max(1)),
+                ColumnType::VarBinary(n) | ColumnType::Binary(n) => ColumnType::VarBinary(n),
+                ColumnType::Text | ColumnType::Blob => ColumnType::Blob,
+                _ => ColumnType::VarBinary(64),
             };
             Ok((out_ct, nn))
         }
@@ -7427,6 +7639,10 @@ fn infer_expr_type(
                 | ScalarFunc::RegexpLike => Ok((ColumnType::BigInt, false)),
                 ScalarFunc::LastInsertId => Ok((ColumnType::BigInt, true)),
                 ScalarFunc::Database => Ok((ColumnType::Varchar(64), false)),
+                ScalarFunc::Version => Ok((
+                    ColumnType::Varchar(SERVER_VERSION.chars().count() as u32),
+                    true,
+                )),
                 ScalarFunc::BitLength => {
                     let (_, nn) =
                         infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
@@ -7472,11 +7688,11 @@ fn infer_expr_type(
         ExprKind::Aggregate {
             func,
             distinct: _,
-            arg,
+            args,
         } => match func {
             AggFunc::CountStar | AggFunc::Count => Ok((ColumnType::BigInt, true)),
             AggFunc::Sum => {
-                let arg_ct = if let Some(a) = arg {
+                let arg_ct = if let Some(a) = args.first() {
                     infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?.0
                 } else {
                     ColumnType::BigInt
@@ -7492,7 +7708,7 @@ fn infer_expr_type(
                 Ok((out_ct, false))
             }
             AggFunc::Avg => {
-                let arg_ct = if let Some(a) = arg {
+                let arg_ct = if let Some(a) = args.first() {
                     infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?.0
                 } else {
                     ColumnType::Double
@@ -7507,13 +7723,14 @@ fn infer_expr_type(
                 Ok((out_ct, false))
             }
             AggFunc::Min | AggFunc::Max => {
-                let (ct, _) = if let Some(a) = arg {
+                let (ct, _) = if let Some(a) = args.first() {
                     infer_expr_type(a, scope, store, outer, ctes, ctx, params, depth)?
                 } else {
                     (ColumnType::BigInt, false)
                 };
                 Ok((ct, false))
             }
+            AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => Ok((ColumnType::Json, false)),
         },
         ExprKind::Window { func, args, .. } => match func {
             WindowFunc::RowNumber
@@ -8953,9 +9170,11 @@ fn collect_uncorrelated_in_expr(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => {}
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. }
@@ -9016,8 +9235,8 @@ fn collect_uncorrelated_in_expr(
                 collect_uncorrelated_in_expr(a, store, ctes, ctx, params, depth, out);
             }
         }
-        ExprKind::Aggregate { arg, .. } => {
-            if let Some(a) = arg {
+        ExprKind::Aggregate { args, .. } => {
+            for a in args {
                 collect_uncorrelated_in_expr(a, store, ctes, ctx, params, depth, out);
             }
         }
@@ -9344,7 +9563,9 @@ fn eval_bool_with_upsert(
             }
             let text_str = eval_value_to_string(&val);
             let pat_str = eval_value_to_string(&pat);
-            let case_insensitive = ctx.config.collation_connection.ends_with("_ci");
+            let case_insensitive = ctx.config.collation_connection.ends_with("_ci")
+                && !matches!(val, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
+                && !matches!(pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
             let matched = sql_like_match_inner(&text_str, &pat_str, esc_char, case_insensitive);
             Ok(TriBool::from_bool(if *negated {
                 !matched
@@ -9376,7 +9597,10 @@ fn eval_bool_with_upsert(
             }
             let text_str = eval_value_to_string(&val);
             let pat_str = eval_value_to_string(&pat);
-            let default_ci = ctx.config.collation_connection.ends_with("_ci");
+            let is_binary_operand =
+                matches!(val, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
+                    || matches!(pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
+            let default_ci = ctx.config.collation_connection.ends_with("_ci") && !is_binary_operand;
             let flags =
                 RegexFlags::from_collation_and_match_type(default_ci, None, Some(expr.span))?;
             let matched = regex_is_match(&text_str, &pat_str, flags, Some(expr.span))?;
@@ -10684,7 +10908,10 @@ fn eval_scalar_func<'a>(
             let text_str = eval_value_to_string(&v_text);
             let pat_str = eval_value_to_string(&v_pat);
             let mt_str = v_mt.as_ref().map(eval_value_to_string);
-            let default_ci = ctx.config.collation_connection.ends_with("_ci");
+            let is_binary_operand =
+                matches!(v_text, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
+                    || matches!(v_pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
+            let default_ci = ctx.config.collation_connection.ends_with("_ci") && !is_binary_operand;
             let flags = RegexFlags::from_collation_and_match_type(
                 default_ci,
                 mt_str.as_deref(),
@@ -10700,6 +10927,7 @@ fn eval_scalar_func<'a>(
                 None => Ok(EvalValue::Null),
             }
         }
+        ScalarFunc::Version => Ok(EvalValue::Text(Cow::Borrowed(SERVER_VERSION))),
         ScalarFunc::Hex => {
             let v = eval_expr_with_upsert(
                 &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
@@ -11255,6 +11483,10 @@ fn eval_expr_with_upsert<'a>(
             ctx.config.current_user_display(),
         ))),
         ExprKind::ConnectionId => Ok(EvalValue::Int(i128::from(ctx.config.connection_id))),
+        ExprKind::DefaultVal => Err(SqlError::syntax(
+            "DEFAULT is only valid in INSERT VALUES or UPDATE SET",
+            Some(expr.span),
+        )),
         ExprKind::Placeholder(idx) => {
             let val = params
                 .get(*idx)
@@ -11409,6 +11641,21 @@ fn eval_expr_with_upsert<'a>(
                     "Unary '-' requires a numeric operand",
                     Some(expr.span),
                 )),
+            }
+        }
+        ExprKind::UnaryBinary(inner) => {
+            match eval_expr_with_upsert(
+                inner, scope, src, aliases, ctx, params, context, upsert, subq,
+            )? {
+                EvalValue::Null => Ok(EvalValue::Null),
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => Ok(EvalValue::Bytes(b)),
+                EvalValue::Text(Cow::Borrowed(s)) => {
+                    Ok(EvalValue::Bytes(Cow::Borrowed(s.as_bytes())))
+                }
+                EvalValue::Text(Cow::Owned(s)) => Ok(EvalValue::Bytes(Cow::Owned(s.into_bytes()))),
+                other => Ok(EvalValue::Bytes(Cow::Owned(
+                    eval_value_to_string(&other).into_bytes(),
+                ))),
             }
         }
         ExprKind::Cast {
@@ -11715,7 +11962,7 @@ fn eval_expr_with_upsert<'a>(
         ExprKind::Aggregate {
             func,
             distinct,
-            arg,
+            args,
         } => {
             let Some(group_rows) = src.group_rows() else {
                 return Err(SqlError::syntax(
@@ -11724,15 +11971,7 @@ fn eval_expr_with_upsert<'a>(
                 ));
             };
             eval_aggregate(
-                *func,
-                *distinct,
-                arg.as_deref(),
-                group_rows,
-                scope,
-                ctx,
-                params,
-                subq,
-                expr.span,
+                *func, *distinct, args, group_rows, scope, ctx, params, subq, expr.span,
             )
         }
         ExprKind::Window { .. } => {
@@ -12037,7 +12276,7 @@ impl SumAcc {
 fn eval_aggregate(
     func: AggFunc,
     distinct: bool,
-    arg: Option<&Expr<'_>>,
+    args: &[Expr<'_>],
     group_rows: &[Vec<Value>],
     scope: Option<&QueryScope>,
     ctx: EvalCtx<'_>,
@@ -12048,7 +12287,7 @@ fn eval_aggregate(
     match func {
         AggFunc::CountStar => Ok(EvalValue::Int(group_rows.len() as i128)),
         AggFunc::Count => {
-            let arg_expr = arg.expect("COUNT(expr) has argument");
+            let arg_expr = args.first().expect("COUNT(expr) has argument");
             if distinct {
                 let mut seen: BTreeSet<GroupKey> = BTreeSet::new();
                 for (row_idx, r) in group_rows.iter().enumerate() {
@@ -12095,7 +12334,7 @@ fn eval_aggregate(
             }
         }
         AggFunc::Sum => {
-            let arg_expr = arg.expect("SUM(expr) has argument");
+            let arg_expr = args.first().expect("SUM(expr) has argument");
             let mut acc = SumAcc::Empty;
             let mut seen: Option<BTreeSet<GroupKey>> = distinct.then(BTreeSet::new);
             for (row_idx, r) in group_rows.iter().enumerate() {
@@ -12127,7 +12366,7 @@ fn eval_aggregate(
             Ok(acc.finalize_sum_eval())
         }
         AggFunc::Avg => {
-            let arg_expr = arg.expect("AVG(expr) has argument");
+            let arg_expr = args.first().expect("AVG(expr) has argument");
             let mut acc = SumAcc::Empty;
             let mut count = 0u64;
             let mut seen: Option<BTreeSet<GroupKey>> = distinct.then(BTreeSet::new);
@@ -12162,7 +12401,7 @@ fn eval_aggregate(
             acc.finalize_avg_eval(count, span)
         }
         AggFunc::Min | AggFunc::Max => {
-            let arg_expr = arg.expect("MIN/MAX has argument");
+            let arg_expr = args.first().expect("MIN/MAX has argument");
             let mut best: Option<Value> = None;
             for (row_idx, r) in group_rows.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
@@ -12209,6 +12448,75 @@ fn eval_aggregate(
                 Some(Value::Json(s)) => EvalValue::Json(Cow::Owned(s.into_string())),
                 Some(Value::Bytes(b)) => EvalValue::Bytes(Cow::Owned(b.into_vec())),
             })
+        }
+        AggFunc::JsonArrayAgg => {
+            if group_rows.is_empty() {
+                return Ok(EvalValue::Null);
+            }
+            let arg_expr = args.first().expect("JSON_ARRAYAGG(expr) has argument");
+            let mut items = Vec::with_capacity(group_rows.len());
+            for (row_idx, r) in group_rows.iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let v = eval_expr_with_upsert(
+                    arg_expr,
+                    scope,
+                    EvalSource::Row(r),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                    None,
+                    subq.as_deref_mut(),
+                )?;
+                items.push(eval_to_json_value(&v, arg_expr.span)?);
+            }
+            let arr = JsonValue::Array(items);
+            Ok(EvalValue::Json(Cow::Owned(arr.to_canonical_string())))
+        }
+        AggFunc::JsonObjectAgg => {
+            if group_rows.is_empty() {
+                return Ok(EvalValue::Null);
+            }
+            let key_expr = &args[0];
+            let val_expr = &args[1];
+            let mut map = BTreeMap::new();
+            for (row_idx, r) in group_rows.iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let kv = eval_expr_with_upsert(
+                    key_expr,
+                    scope,
+                    EvalSource::Row(r),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                    None,
+                    subq.as_deref_mut(),
+                )?;
+                if matches!(kv, EvalValue::Null) {
+                    return Err(SqlError::json_null_member_name(Some(key_expr.span)));
+                }
+                let key_str = eval_value_to_string(&kv);
+                let vv = eval_expr_with_upsert(
+                    val_expr,
+                    scope,
+                    EvalSource::Row(r),
+                    None,
+                    ctx,
+                    params,
+                    "field list",
+                    None,
+                    subq.as_deref_mut(),
+                )?;
+                let jval = eval_to_json_value(&vv, val_expr.span)?;
+                map.insert(JsonKey(key_str), jval);
+            }
+            let obj = JsonValue::Object(map);
+            Ok(EvalValue::Json(Cow::Owned(obj.to_canonical_string())))
         }
     }
 }
@@ -12427,8 +12735,9 @@ fn eval_projected_with_subq<'a>(
     if let ExprKind::Aggregate {
         func: func @ (AggFunc::Min | AggFunc::Max),
         distinct: _,
-        arg: Some(inner),
+        args,
     } = &expr.kind
+        && let Some(inner) = args.first()
         && let Some(group_rows) = src.group_rows()
     {
         let mut best: Option<Value> = None;
@@ -14171,9 +14480,11 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => false,
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -14222,9 +14533,7 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
                     .is_some_and(|e| expr_references_cte(e, target))
         }
         ExprKind::FuncCall { args, .. } => args.iter().any(|a| expr_references_cte(a, target)),
-        ExprKind::Aggregate { arg, .. } => arg
-            .as_deref()
-            .is_some_and(|a| expr_references_cte(a, target)),
+        ExprKind::Aggregate { args, .. } => args.iter().any(|a| expr_references_cte(a, target)),
         ExprKind::Window { args, over, .. } => {
             args.iter().any(|a| expr_references_cte(a, target))
                 || over
@@ -14548,6 +14857,9 @@ fn validate_or_infer_recursive_cte(
     full_validate: bool,
 ) -> Result<(TableSchema, Vec<ColumnMeta>, Vec<bool>), SqlError> {
     let (u, rec_start) = split_recursive_cte_union(cte)?;
+    if full_validate {
+        u.limit.map(|l| l.check_bound(params.len())).transpose()?;
+    }
     let cte_name = cte.name.name.as_ref();
 
     let owned_inner = if u.ctes.is_empty() {
@@ -14906,6 +15218,7 @@ fn execute_recursive_cte(
     depth: usize,
 ) -> Result<(TableSchema, Vec<Vec<Value>>), SqlError> {
     let (u, rec_start) = split_recursive_cte_union(cte)?;
+    let resolved_limit = u.limit.map(|l| l.resolve(params)).transpose()?;
     let cte_name = cte.name.name.as_ref();
     let outer_scope = outer_ctx.map(OuterScope::Ctx);
 
@@ -15008,7 +15321,7 @@ fn execute_recursive_cte(
     while !working_rows.is_empty() {
         ctx.check_cancelled()?;
         if u.order_by.is_empty()
-            && let Some(lim) = u.limit
+            && let Some(lim) = resolved_limit
             && total_rows.len() >= lim.offset.saturating_add(lim.count)
         {
             break;
@@ -15132,7 +15445,7 @@ fn execute_recursive_cte(
             }
             Ordering::Equal
         };
-        if let Some(lim) = u.limit {
+        if let Some(lim) = resolved_limit {
             top_k_sort_in_place(
                 &mut rows_with_keys,
                 lim.offset.saturating_add(lim.count),
@@ -15143,7 +15456,7 @@ fn execute_recursive_cte(
         }
         total_rows = rows_with_keys.into_iter().map(|(r, _)| r).collect();
     }
-    if let Some(lim) = u.limit {
+    if let Some(lim) = resolved_limit {
         total_rows = total_rows
             .into_iter()
             .skip(lim.offset)
@@ -15579,6 +15892,7 @@ fn bind_table_ref_readonly(
     tref: &TableRef<'_>,
     col_offset: usize,
     nullable_from_join: bool,
+    outer: Option<&OuterScope<'_>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
@@ -15662,7 +15976,7 @@ fn bind_table_ref_readonly(
                 ));
             }
             let cols =
-                validate_query_body_inner(store, query_body, ctx, params, None, ctes, depth + 1)?;
+                validate_query_body_inner(store, query_body, ctx, params, outer, ctes, depth + 1)?;
             let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
             let schema =
                 schema_from_column_metas(alias_ident.name.as_ref(), &metas, Some(tref.span), true)?;
@@ -15690,6 +16004,7 @@ fn bind_table_ref_infer(
     tref: &TableRef<'_>,
     col_offset: usize,
     nullable_from_join: bool,
+    outer: Option<&OuterScope<'_>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
@@ -15773,7 +16088,7 @@ fn bind_table_ref_infer(
                 ));
             }
             let cols =
-                infer_query_body_columns(store, query_body, ctx, params, None, ctes, depth + 1)?;
+                infer_query_body_columns(store, query_body, ctx, params, outer, ctes, depth + 1)?;
             let metas: Vec<ColumnMeta> = cols.into_iter().map(|c| c.meta).collect();
             let schema =
                 schema_from_column_metas(alias_ident.name.as_ref(), &metas, Some(tref.span), true)?;
@@ -15801,6 +16116,7 @@ fn bind_table_ref_exec(
     tref: &TableRef<'_>,
     col_offset: usize,
     nullable_from_join: bool,
+    outer_ctx: Option<&OuterCtx<'_>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
@@ -15895,7 +16211,7 @@ fn bind_table_ref_exec(
                 query_body,
                 ctx,
                 params,
-                None,
+                outer_ctx,
                 ctes,
                 depth + 1,
                 false,
@@ -16007,6 +16323,18 @@ fn table_nullable_from_joins(joins: &[JoinClause<'_>], t_idx: usize) -> bool {
         .any(|j| j.join_type == JoinType::Right)
 }
 
+/// Returns `true` when `joins` contains a comma join followed by a `RIGHT JOIN` in the same
+/// comma-separated join chain (which requires comma-precedence join partitioning).
+fn has_comma_then_right_join(joins: &[JoinClause<'_>]) -> bool {
+    joins.iter().enumerate().any(|(i, j)| {
+        j.is_comma
+            && joins[i + 1..]
+                .iter()
+                .take_while(|k| !k.is_comma)
+                .any(|k| k.join_type == JoinType::Right)
+    })
+}
+
 fn has_duplicate_table_alias(tables: &[BoundTable], candidate: &BoundTable) -> bool {
     tables.iter().any(|prev| {
         if !prev.alias.eq_ignore_ascii_case(&candidate.alias) {
@@ -16022,10 +16350,12 @@ fn has_duplicate_table_alias(tables: &[BoundTable], candidate: &BoundTable) -> b
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_query_scope_readonly(
     store: &QueryStore<'_>,
     ctes: Option<&CteScope>,
     stmt: &SelectStmt<'_>,
+    outer: Option<&OuterScope<'_>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
@@ -16043,6 +16373,7 @@ fn build_query_scope_readonly(
         from_ref,
         offset,
         table_nullable_from_joins(&stmt.joins, 0),
+        outer,
         ctx,
         params,
         depth,
@@ -16050,19 +16381,58 @@ fn build_query_scope_readonly(
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
-        let bt = bind_table_ref_readonly(
-            store,
-            ctes,
-            &join.table,
-            offset,
-            nullable_from_join,
-            ctx,
-            params,
-            depth,
-        )?;
+        let bt = if join.table.lateral {
+            if join.join_type == JoinType::Right {
+                return Err(SqlError::syntax(
+                    "RIGHT JOIN LATERAL is not supported",
+                    Some(join.table.span),
+                ));
+            }
+            if has_comma_then_right {
+                return Err(SqlError::unsupported(
+                    "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
+                    Some(join.table.span),
+                ));
+            }
+            let prefix_scope = QueryScope {
+                tables,
+                total_cols: offset,
+                visible_tables: None,
+            };
+            let lat_outer = OuterScope::Scope {
+                scope: &prefix_scope,
+                parent: outer,
+            };
+            let res = bind_table_ref_readonly(
+                store,
+                ctes,
+                &join.table,
+                offset,
+                nullable_from_join,
+                Some(&lat_outer),
+                ctx,
+                params,
+                depth,
+            );
+            tables = prefix_scope.tables;
+            res?
+        } else {
+            bind_table_ref_readonly(
+                store,
+                ctes,
+                &join.table,
+                offset,
+                nullable_from_join,
+                outer,
+                ctx,
+                params,
+                depth,
+            )?
+        };
         if has_duplicate_table_alias(&tables, &bt) {
             let span = join
                 .table
@@ -16082,10 +16452,12 @@ fn build_query_scope_readonly(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_query_scope_infer(
     store: &QueryStore<'_>,
     ctes: Option<&CteScope>,
     stmt: &SelectStmt<'_>,
+    outer: Option<&OuterScope<'_>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
@@ -16103,6 +16475,7 @@ fn build_query_scope_infer(
         from_ref,
         offset,
         table_nullable_from_joins(&stmt.joins, 0),
+        outer,
         ctx,
         params,
         depth,
@@ -16110,19 +16483,58 @@ fn build_query_scope_infer(
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
-        let bt = bind_table_ref_infer(
-            store,
-            ctes,
-            &join.table,
-            offset,
-            nullable_from_join,
-            ctx,
-            params,
-            depth,
-        )?;
+        let bt = if join.table.lateral {
+            if join.join_type == JoinType::Right {
+                return Err(SqlError::syntax(
+                    "RIGHT JOIN LATERAL is not supported",
+                    Some(join.table.span),
+                ));
+            }
+            if has_comma_then_right {
+                return Err(SqlError::unsupported(
+                    "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
+                    Some(join.table.span),
+                ));
+            }
+            let prefix_scope = QueryScope {
+                tables,
+                total_cols: offset,
+                visible_tables: None,
+            };
+            let lat_outer = OuterScope::Scope {
+                scope: &prefix_scope,
+                parent: outer,
+            };
+            let res = bind_table_ref_infer(
+                store,
+                ctes,
+                &join.table,
+                offset,
+                nullable_from_join,
+                Some(&lat_outer),
+                ctx,
+                params,
+                depth,
+            );
+            tables = prefix_scope.tables;
+            res?
+        } else {
+            bind_table_ref_infer(
+                store,
+                ctes,
+                &join.table,
+                offset,
+                nullable_from_join,
+                outer,
+                ctx,
+                params,
+                depth,
+            )?
+        };
         if has_duplicate_table_alias(&tables, &bt) {
             let span = join
                 .table
@@ -16142,16 +16554,19 @@ fn build_query_scope_infer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_query_scope_exec(
     store: &mut QueryStore<'_>,
     ctes: Option<&CteScope>,
     stmt: &SelectStmt<'_>,
+    outer_ctx: Option<&OuterCtx<'_>>,
     ctx: EvalCtx<'_>,
     params: &[Value],
     depth: usize,
 ) -> Result<QueryScope, SqlError> {
     let mut tables = Vec::with_capacity(1 + stmt.joins.len());
     let mut offset = 0usize;
+    let outer_scope = outer_ctx.map(OuterScope::Ctx);
 
     let from_ref = stmt
         .from
@@ -16163,6 +16578,7 @@ fn build_query_scope_exec(
         from_ref,
         offset,
         table_nullable_from_joins(&stmt.joins, 0),
+        outer_ctx,
         ctx,
         params,
         depth,
@@ -16170,19 +16586,60 @@ fn build_query_scope_exec(
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
-        let bt = bind_table_ref_exec(
-            store,
-            ctes,
-            &join.table,
-            offset,
-            nullable_from_join,
-            ctx,
-            params,
-            depth,
-        )?;
+        let bt = if join.table.lateral {
+            if join.join_type == JoinType::Right {
+                return Err(SqlError::syntax(
+                    "RIGHT JOIN LATERAL is not supported",
+                    Some(join.table.span),
+                ));
+            }
+            if has_comma_then_right {
+                return Err(SqlError::unsupported(
+                    "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
+                    Some(join.table.span),
+                ));
+            }
+            // Do NOT eagerly materialize a LATERAL derived table; validate and bind its schema
+            // against preceding tables so execution can evaluate it per outer row in the join loop.
+            let prefix_scope = QueryScope {
+                tables,
+                total_cols: offset,
+                visible_tables: None,
+            };
+            let lat_outer = OuterScope::Scope {
+                scope: &prefix_scope,
+                parent: outer_scope.as_ref(),
+            };
+            let res = bind_table_ref_readonly(
+                store,
+                ctes,
+                &join.table,
+                offset,
+                nullable_from_join,
+                Some(&lat_outer),
+                ctx,
+                params,
+                depth,
+            );
+            tables = prefix_scope.tables;
+            res?
+        } else {
+            bind_table_ref_exec(
+                store,
+                ctes,
+                &join.table,
+                offset,
+                nullable_from_join,
+                outer_ctx,
+                ctx,
+                params,
+                depth,
+            )?
+        };
         if has_duplicate_table_alias(&tables, &bt) {
             let span = join
                 .table
@@ -16548,9 +17005,11 @@ fn record_expr_deps_with_aliases(
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => {}
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -16611,8 +17070,8 @@ fn record_expr_deps_with_aliases(
                 record_expr_deps_with_aliases(a, scope, aliases, needed);
             }
         }
-        ExprKind::Aggregate { arg, .. } => {
-            if let Some(a) = arg {
+        ExprKind::Aggregate { args, .. } => {
+            for a in args {
                 record_expr_deps_with_aliases(a, scope, None, needed);
             }
         }
@@ -16661,6 +17120,30 @@ fn record_expr_deps_with_aliases(
     }
 }
 
+fn record_lateral_join_deps(
+    j_idx: usize,
+    j: &JoinClause<'_>,
+    scope: &QueryScope,
+    needed: &mut [HashSet<usize>],
+) {
+    if j.table.lateral
+        && let TableSource::Derived(ref qb) = j.table.source
+    {
+        let prefix_scope = on_clause_scope(scope, 0..=j_idx);
+        let mut out_tables = HashSet::new();
+        let mut out_cols = Vec::new();
+        collect_query_body_outer_table_refs(
+            qb,
+            prefix_scope.as_ref(),
+            &mut out_tables,
+            &mut out_cols,
+        );
+        for (ot_idx, local_idx) in out_cols {
+            needed[ot_idx].insert(local_idx);
+        }
+    }
+}
+
 fn collect_all_needed_cols(
     stmt: &SelectStmt<'_>,
     expanded: &[ExpandedSelectItem<'_>],
@@ -16681,6 +17164,7 @@ fn collect_all_needed_cols(
     }
     let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
+        record_lateral_join_deps(j_idx, j, scope, &mut needed);
         let t_idx = j_idx + 1;
         if j.is_comma {
             chain_t0 = t_idx;
@@ -16846,13 +17330,7 @@ fn build_plan<'a>(
         .joins
         .iter()
         .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
-    let has_comma_then_right = stmt.joins.iter().enumerate().any(|(i, j)| {
-        j.is_comma
-            && stmt.joins[i + 1..]
-                .iter()
-                .take_while(|k| !k.is_comma)
-                .any(|k| k.join_type == JoinType::Right)
-    });
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
     let mut where_terms: Vec<&'a Expr<'a>> = Vec::new();
     if all_inner_joins
         && !stmt.joins.is_empty()
@@ -16884,7 +17362,10 @@ fn build_plan<'a>(
             on_scope.as_ref(),
             &scope,
             all_inner_joins,
-            !has_comma_then_right && !seen_on_user_var_assign && !this_on_assigns,
+            !has_comma_then_right
+                && !seen_on_user_var_assign
+                && !this_on_assigns
+                && !join.table.lateral,
             &where_terms,
             &needed[t_idx],
             ctx,
@@ -16994,6 +17475,7 @@ fn infer_select_columns(
             store,
             active_ctes,
             stmt,
+            outer,
             ctx,
             params,
             depth,
@@ -17394,6 +17876,9 @@ fn validate_select_inner(
             None,
         ));
     }
+    stmt.limit
+        .map(|l| l.check_bound(params.len()))
+        .transpose()?;
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {
@@ -17491,7 +17976,7 @@ fn validate_select_inner(
             })
             .collect());
     }
-    let scope = build_query_scope_readonly(store, active_ctes, stmt, ctx, params, depth)?;
+    let scope = build_query_scope_readonly(store, active_ctes, stmt, outer, ctx, params, depth)?;
     let expanded = expand_select_projection(
         stmt,
         Some(&scope),
@@ -17625,6 +18110,9 @@ fn validate_union_inner(
             None,
         ));
     }
+    stmt.limit
+        .map(|l| l.check_bound(params.len()))
+        .transpose()?;
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {
@@ -17846,7 +18334,7 @@ pub fn try_execute_select_wire_text(
             snapshot: None,
             virtual_tables: None,
         };
-        let scope = build_query_scope_readonly(&qs, None, stmt, ctx, params, 0)?;
+        let scope = build_query_scope_readonly(&qs, None, stmt, None, ctx, params, 0)?;
         let expanded =
             expand_select_projection(stmt, Some(&scope), Some(&qs), None, None, ctx, params, 0)?;
         let plan = build_plan(scope, stmt, &expanded, &qs, None, None, ctx, params, 0)?;
@@ -17996,7 +18484,8 @@ pub fn try_execute_select_wire_text(
         }
     };
 
-    let limit_offset = stmt.limit.map(|l| (l.offset, l.count));
+    let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
+    let limit_offset = resolved_limit.map(|l| (l.offset, l.count));
     let batch = store
         .scan_secondary_wire_text(
             &base_bt.table_name,
@@ -18197,16 +18686,17 @@ fn execute_union_inner(
         ));
     }
 
+    let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let collect_timing = telemetry.is_some();
     let outer_scope = outer_ctx.map(OuterScope::Ctx);
 
-    if exists_early_stop && stmt.limit.is_none_or(|l| l.count == 0 || l.offset == 0) {
+    if exists_early_stop && resolved_limit.is_none_or(|l| l.count == 0 || l.offset == 0) {
         let typed_cols =
             validate_union_inner(store, stmt, ctx, params, outer_scope.as_ref(), ctes, depth)?;
         let output_cols: Vec<ColumnMeta> = typed_cols.iter().map(|c| c.meta.clone()).collect();
         let untyped_nulls: Vec<bool> = typed_cols.iter().map(|c| c.is_untyped_null).collect();
         let ncols = output_cols.len();
-        if stmt.limit.is_some_and(|l| l.count == 0) {
+        if resolved_limit.is_some_and(|l| l.count == 0) {
             return Ok(QueryRows {
                 columns: output_cols,
                 untyped_nulls,
@@ -18450,7 +18940,7 @@ fn execute_union_inner(
                 }
                 Ordering::Equal
             };
-            if let Some(lim) = stmt.limit {
+            if let Some(lim) = resolved_limit {
                 let keep_k = lim.offset.saturating_add(lim.count);
                 used_top_k = should_use_top_k(rows_with_keys.len(), keep_k);
                 top_k_sort_in_place(&mut rows_with_keys, keep_k, cmp);
@@ -18469,7 +18959,7 @@ fn execute_union_inner(
         }
     }
 
-    if let Some(lim) = stmt.limit {
+    if let Some(lim) = resolved_limit {
         let t_lim = collect_timing.then(Instant::now);
         rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
         if let (Some(tel), Some(start)) = (telemetry, t_lim) {
@@ -18656,6 +19146,7 @@ fn execute_select_inner(
         ));
     }
 
+    let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let collect_timing = telemetry.is_some();
     let t_query_start = collect_timing.then(Instant::now);
 
@@ -18872,10 +19363,7 @@ fn execute_select_inner(
         }
 
         if exists_early_stop && !has_window {
-            let rows = if stmt
-                .limit
-                .is_some_and(|lim| lim.offset >= 1 || lim.count == 0)
-            {
+            let rows = if resolved_limit.is_some_and(|lim| lim.offset >= 1 || lim.count == 0) {
                 Vec::new()
             } else {
                 vec![vec![Value::Null; columns.len()]]
@@ -18951,7 +19439,7 @@ fn execute_select_inner(
         {
             tel.window = Some(OpTiming::from_elapsed(Duration::ZERO, 1, 1));
         }
-        if let Some(lim) = stmt.limit {
+        if let Some(lim) = resolved_limit {
             let t_lim = collect_timing.then(Instant::now);
             rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_lim) {
@@ -18973,7 +19461,7 @@ fn execute_select_inner(
         });
     }
 
-    let scope = build_query_scope_exec(store, active_ctes, stmt, ctx, params, depth)?;
+    let scope = build_query_scope_exec(store, active_ctes, stmt, outer_ctx, ctx, params, depth)?;
     let expanded = expand_select_projection(
         stmt,
         Some(&scope),
@@ -18999,7 +19487,7 @@ fn execute_select_inner(
     let untyped_nulls: Vec<bool> = expanded.iter().map(|it| it.is_untyped_null).collect();
     let aliases = AliasMap::new(&expanded);
 
-    if exists_early_stop && stmt.limit.is_some_and(|l| l.count == 0) {
+    if exists_early_stop && resolved_limit.is_some_and(|l| l.count == 0) {
         return Ok(QueryRows {
             columns,
             untyped_nulls,
@@ -19023,7 +19511,7 @@ fn execute_select_inner(
                 kind: ExprKind::Aggregate {
                     func: AggFunc::CountStar,
                     distinct: false,
-                    arg: None,
+                    args: _,
                 },
                 ..
             })
@@ -19043,7 +19531,7 @@ fn execute_select_inner(
             ctx.check_cancelled()?;
             let cov_elapsed = t_cov.map_or(Duration::ZERO, |s| s.elapsed());
             let mut rows = vec![vec![Value::BigInt(cnt as i64)]];
-            let lim_timing = if let Some(lim) = stmt.limit {
+            let lim_timing = if let Some(lim) = resolved_limit {
                 let t_lim = collect_timing.then(Instant::now);
                 rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
                 t_lim.map(|s| OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1))
@@ -19098,13 +19586,8 @@ fn execute_select_inner(
         .iter()
         .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
     let has_right_join = stmt.joins.iter().any(|j| j.join_type == JoinType::Right);
-    let has_comma_then_right = stmt.joins.iter().enumerate().any(|(i, j)| {
-        j.is_comma
-            && stmt.joins[i + 1..]
-                .iter()
-                .take_while(|k| !k.is_comma)
-                .any(|k| k.join_type == JoinType::Right)
-    });
+    let has_lateral_join = stmt.joins.iter().any(|j| j.table.lateral);
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
     let on_has_user_var_assign = stmt
         .joins
         .iter()
@@ -19152,10 +19635,13 @@ fn execute_select_inner(
                     } else if all_inner_joins && !has_comma_then_right && trefs.len() == 1 {
                         let only_t = *trefs.iter().next().expect("len == 1");
                         let j_idx = only_t - 1;
-                        if matches!(
-                            plan.joins[j_idx].method,
-                            JoinAccessMethod::HashJoin { .. } | JoinAccessMethod::NestedLoopScan
-                        ) {
+                        if !stmt.joins[j_idx].table.lateral
+                            && matches!(
+                                plan.joins[j_idx].method,
+                                JoinAccessMethod::HashJoin { .. }
+                                    | JoinAccessMethod::NestedLoopScan
+                            )
+                        {
                             inner_only_terms[j_idx].push(term);
                         } else {
                             post_join_terms_indexed.push((w_idx, term));
@@ -19180,7 +19666,7 @@ fn execute_select_inner(
     };
 
     let exists_target_rows: Option<usize> = if exists_early_stop {
-        let offset = stmt.limit.map_or(0, |l| l.offset);
+        let offset = resolved_limit.map_or(0, |l| l.offset);
         if !stmt.distinct || offset == 0 {
             Some(offset.saturating_add(1))
         } else {
@@ -19217,6 +19703,7 @@ fn execute_select_inner(
     // it can also early-stop once LIMIT rows are produced (early-stop disabled on @var assignments).
     let join_preserves_order = stmt.joins.len() == 1
         && outer_ctx.is_none()
+        && !has_lateral_join
         && !single_join_has_subq
         && base_bt.is_user_table()
         && plan.scope.tables[1].is_user_table()
@@ -19235,19 +19722,19 @@ fn execute_select_inner(
             true,
         );
     let join_early_limit: Option<usize> = if join_preserves_order && !query_has_user_var_assign {
-        stmt.limit.map(|l| l.offset.saturating_add(l.count))
+        resolved_limit.map(|l| l.offset.saturating_add(l.count))
     } else {
         None
     };
 
     // For a single-table exact/tie-group query OR a LEFT JOIN with PrimaryEqRef where all base
     // WHERE terms were pushed into the scan filter, push LIMIT into the base B+ tree scan!
-    let mut base_pushdown_limit = if query_has_user_var_assign {
+    let mut base_pushdown_limit = if query_has_user_var_assign || has_lateral_join {
         None
     } else {
         match base_order_mode {
             BaseScanOrderMode::ExactOrder | BaseScanOrderMode::PrefixTieGroup => {
-                stmt.limit.map(|l| l.offset.saturating_add(l.count))
+                resolved_limit.map(|l| l.offset.saturating_add(l.count))
             }
             BaseScanOrderMode::None => {
                 if join_early_limit.is_some()
@@ -19305,6 +19792,7 @@ fn execute_select_inner(
             ));
     let streaming_join_limit: Option<usize> = if stmt.joins.len() == 1
         && outer_ctx.is_none()
+        && !has_lateral_join
         && !single_join_has_subq
         && !query_has_user_var_assign
         && base_bt.is_user_table()
@@ -19332,7 +19820,7 @@ fn execute_select_inner(
         )
         && store.can_fast_chunk_pk(&base_bt.table_name)?
     {
-        stmt.limit.map(|l| l.offset.saturating_add(l.count))
+        resolved_limit.map(|l| l.offset.saturating_add(l.count))
     } else {
         None
     };
@@ -19340,6 +19828,7 @@ fn execute_select_inner(
     // Fast streaming single-join Hash Join + ungrouped aggregate path (avoids materializing joined rows!).
     if stmt.joins.len() == 1
         && outer_ctx.is_none()
+        && !has_lateral_join
         && exists_target_rows.is_none()
         && !query_has_user_var_assign
         && let Some(rows) = try_execute_streaming_hash_join_ungrouped_agg(
@@ -19503,6 +19992,12 @@ fn execute_select_inner(
                 let mut chain_rows: Vec<Vec<Value>> = if c_idx == 0 {
                     std::mem::take(&mut accum_rows)
                 } else {
+                    if stmt.joins[chain_t0 - 1].table.lateral {
+                        return Err(SqlError::unsupported(
+                            "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
+                            Some(stmt.joins[chain_t0 - 1].table.span),
+                        ));
+                    }
                     let t0_bt = &plan.scope.tables[chain_t0];
                     let t0_width = t0_bt.schema.columns.len();
                     let t0_mask = needed_cols_to_mask(&plan.needed[chain_t0], t0_width);
@@ -19538,6 +20033,12 @@ fn execute_select_inner(
                     } else {
                         ScopeRef::Borrowed(&plan.scope)
                     };
+                    if join_clause.table.lateral {
+                        return Err(SqlError::unsupported(
+                            "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
+                            Some(join_clause.table.span),
+                        ));
+                    }
                     let inner_needed_mask =
                         needed_cols_to_mask(&plan.needed[target_idx], inner_width);
                     let right_rows: Vec<Vec<Value>> = match &inner_bt.source {
@@ -19669,9 +20170,119 @@ fn execute_select_inner(
                     .iter()
                     .any(|j| j.join_type == JoinType::Right);
                 let is_anti_join = join_clause.join_type == JoinType::Left
+                    && !join_clause.table.lateral
                     && !has_later_right_join
                     && detect_anti_join_term(&post_join_terms, target_idx, inner_bt, &plan.scope)
                         .is_some();
+
+                if join_clause.table.lateral {
+                    let TableSource::Derived(ref lateral_qb) = join_clause.table.source else {
+                        return Err(SqlError::syntax(
+                            "LATERAL is only supported for derived tables",
+                            Some(join_clause.table.span),
+                        ));
+                    };
+                    if join_clause.join_type == JoinType::Right {
+                        return Err(SqlError::syntax(
+                            "RIGHT JOIN LATERAL is not supported",
+                            Some(join_clause.table.span),
+                        ));
+                    }
+                    let t_probe = collect_timing.then(Instant::now);
+                    let outer_count = combined_rows.len() as u64;
+                    let mut inner_hits: u64 = 0;
+                    let prefix_scope = on_clause_scope(&plan.scope, 0..=step.join_idx);
+                    let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(combined_rows.len());
+                    let mut join_checks: usize = 0;
+
+                    for (outer_idx, outer) in combined_rows.iter().enumerate() {
+                        if (outer_idx & 0xFF) == 0 {
+                            ctx.check_cancelled()?;
+                        }
+                        let lat_outer = OuterCtx {
+                            scope: prefix_scope.as_ref(),
+                            src: EvalSource::Row(outer),
+                            parent: outer_ctx,
+                        };
+                        let inner_qr = execute_query_body_inner(
+                            store,
+                            lateral_qb,
+                            ctx,
+                            params,
+                            Some(&lat_outer),
+                            active_ctes,
+                            depth + 1,
+                            false,
+                        )?;
+                        inner_hits += inner_qr.rows.len() as u64;
+                        let mut matched_any = false;
+                        for cand in inner_qr.rows {
+                            join_checks = join_checks.wrapping_add(1);
+                            if (join_checks & 0xFF) == 0 {
+                                ctx.check_cancelled()?;
+                            }
+                            let mut joined = Vec::with_capacity(outer.len() + inner_width);
+                            joined.extend_from_slice(outer);
+                            joined.extend(cand);
+                            let matched = if let Some(ref on_expr) = join_clause.on {
+                                let mut sq = SubqueryExecCtx {
+                                    store,
+                                    outer: outer_ctx,
+                                    ctes: active_ctes,
+                                    depth,
+                                    cache: &mut subq_cache,
+                                    uncorrelated: &uncorrelated,
+                                };
+                                eval_bool_with_upsert(
+                                    on_expr,
+                                    Some(on_scope.as_ref()),
+                                    EvalSource::Row(&joined),
+                                    None,
+                                    ctx,
+                                    params,
+                                    "on clause",
+                                    None,
+                                    Some(&mut sq),
+                                )?
+                                .is_true()
+                            } else {
+                                true
+                            };
+                            if matched {
+                                matched_any = true;
+                                next_rows.push(joined);
+                            }
+                        }
+                        if !matched_any && join_clause.join_type == JoinType::Left {
+                            let mut padded = Vec::with_capacity(outer.len() + inner_width);
+                            padded.extend_from_slice(outer);
+                            padded.resize(outer.len() + inner_width, Value::Null);
+                            next_rows.push(padded);
+                        }
+                    }
+                    if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
+                        let elapsed = start.elapsed();
+                        tel.joins.push(JoinExecTelemetry {
+                            join_idx: step.join_idx,
+                            build_timing: None,
+                            probe_timing: OpTiming::from_elapsed(
+                                elapsed,
+                                next_rows.len() as u64,
+                                1,
+                            ),
+                            inner_scan_timing: OpTiming::from_elapsed(
+                                elapsed,
+                                inner_hits,
+                                outer_count,
+                            ),
+                            built_on_left: false,
+                            hash_distinct_keys: 0,
+                            fell_back_to_nested_loop: false,
+                        });
+                    }
+                    combined_rows = next_rows;
+                    continue;
+                }
 
                 // Hash Join fast path (supports INNER, LEFT, LEFT ANTI, and RIGHT joins across
                 // UserTable, Derived, CTE, and VirtualTable!).
@@ -20411,7 +21022,7 @@ fn execute_select_inner(
             let group_rows_count = rows.len() as u64;
             let agg_timing =
                 t_agg.map(|s| OpTiming::from_elapsed(s.elapsed(), group_rows_count, 1));
-            let lim_timing = if let Some(lim) = stmt.limit {
+            let lim_timing = if let Some(lim) = resolved_limit {
                 let t_lim = collect_timing.then(Instant::now);
                 rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
                 t_lim.map(|s| OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1))
@@ -20485,7 +21096,7 @@ fn execute_select_inner(
                 ));
             }
         }
-        if let Some(lim) = stmt.limit {
+        if let Some(lim) = resolved_limit {
             let t_lim = collect_timing.then(Instant::now);
             rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
             if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_lim) {
@@ -20548,7 +21159,7 @@ fn execute_select_inner(
         && !plan.has_window
         && stmt.having.is_none()
         && exists_target_rows.is_none()
-        && let Some(lim) = stmt.limit
+        && let Some(lim) = resolved_limit
     {
         if lim.count == 0 {
             let t_sort = collect_timing.then(Instant::now);
@@ -20907,7 +21518,7 @@ fn execute_select_inner(
             Ordering::Equal
         };
         if combined_rows.len() > 1 {
-            if let Some(lim) = stmt.limit {
+            if let Some(lim) = resolved_limit {
                 let keep_k = lim.offset.saturating_add(lim.count);
                 used_top_k = should_use_top_k(combined_rows.len(), keep_k);
                 top_k_sort_in_place(&mut combined_rows, keep_k, cmp);
@@ -20918,7 +21529,7 @@ fn execute_select_inner(
         let sort_timing =
             t_sort.map(|s| OpTiming::from_elapsed(s.elapsed(), combined_rows.len() as u64, 1));
         let t_lim = collect_timing.then(Instant::now);
-        let (start, end) = if let Some(lim) = stmt.limit {
+        let (start, end) = if let Some(lim) = resolved_limit {
             let s = lim.offset.min(combined_rows.len());
             let e = s.saturating_add(lim.count).min(combined_rows.len());
             (s, e)
@@ -20939,7 +21550,7 @@ fn execute_select_inner(
         if let Some(tel) = telemetry.as_deref_mut() {
             tel.sort = sort_timing;
             tel.used_top_k_sort = used_top_k;
-            if stmt.limit.is_some() {
+            if resolved_limit.is_some() {
                 tel.limit =
                     t_lim.map(|s| OpTiming::from_elapsed(s.elapsed(), rows.len() as u64, 1));
             }
@@ -21129,10 +21740,17 @@ fn execute_select_inner(
             None
         };
 
+        let win_order = if stmt.order_by.is_empty() {
+            win_results.as_ref().and_then(|wr| wr.last_order.as_deref())
+        } else {
+            None
+        };
         rows_with_keys.reserve(surviving_groups.len());
-        for (grp_idx, group_rows) in surviving_groups.iter().enumerate() {
+        for iter_idx in 0..surviving_groups.len() {
+            let grp_idx = win_order.map_or(iter_idx, |p| p[iter_idx]);
+            let group_rows = &surviving_groups[grp_idx];
             // Stage 7:
-            if (grp_idx & 0xFF) == 0 {
+            if (iter_idx & 0xFF) == 0 {
                 ctx.check_cancelled()?;
             }
             let src = if let Some(ref wr) = win_results {
@@ -21310,10 +21928,17 @@ fn execute_select_inner(
         };
 
         let need_sort_keys = !already_ordered && !stmt.order_by.is_empty();
+        let win_order = if stmt.order_by.is_empty() {
+            win_results.as_ref().and_then(|wr| wr.last_order.as_deref())
+        } else {
+            None
+        };
         rows_with_keys.reserve(surviving_rows.len());
-        for (row_idx, row) in surviving_rows.iter().enumerate() {
+        for iter_idx in 0..surviving_rows.len() {
+            let row_idx = win_order.map_or(iter_idx, |p| p[iter_idx]);
+            let row = &surviving_rows[row_idx];
             // Stage 7:
-            if (row_idx & 0xFF) == 0 {
+            if (iter_idx & 0xFF) == 0 {
                 ctx.check_cancelled()?;
             }
             let src = if let Some(ref wr) = win_results {
@@ -21384,7 +22009,7 @@ fn execute_select_inner(
                 Ordering::Equal
             };
             if !stmt.distinct
-                && let Some(lim) = stmt.limit
+                && let Some(lim) = resolved_limit
             {
                 let keep_k = lim.offset.saturating_add(lim.count);
                 used_top_k = should_use_top_k(rows_with_keys.len(), keep_k);
@@ -21432,7 +22057,7 @@ fn execute_select_inner(
     }
 
     // 6. LIMIT / OFFSET.
-    if let Some(lim) = stmt.limit {
+    if let Some(lim) = resolved_limit {
         let t_lim = collect_timing.then(Instant::now);
         rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
         if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_lim) {
@@ -21480,12 +22105,14 @@ fn collect_window_exprs<'a>(
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
+        | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
         | ExprKind::Aggregate { .. }
         | ExprKind::GroupConcat { .. } => {}
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -21848,6 +22475,7 @@ fn evaluate_windows<'a>(
 
     let n = sources.len();
     let mut values: HashMap<usize, Vec<Value>> = HashMap::with_capacity(win_exprs.len());
+    let mut last_order: Option<Vec<usize>> = None;
 
     for (win_expr, use_aliases) in win_exprs {
         ctx.check_cancelled()?;
@@ -21867,13 +22495,12 @@ fn evaluate_windows<'a>(
             "field list"
         };
 
-        // 1. Partition row/group indices 0..N by `PARTITION BY` (preserving insertion order,
-        //    with NULLs comparing equal via `GroupKey`).
-        let mut partitions: Vec<Vec<usize>> = Vec::new();
-        if over.partition_by.is_empty() {
-            partitions.push((0..n).collect());
+        // 1. Partition row/group indices 0..N by `PARTITION BY` in ascending partition-key order
+        //    (matching MySQL 8.4 window sorting, with NULLs comparing equal via `GroupKey`).
+        let partitions: Vec<Vec<usize>> = if over.partition_by.is_empty() {
+            vec![(0..n).collect()]
         } else {
-            let mut part_map: BTreeMap<Vec<GroupKey>, usize> = BTreeMap::new();
+            let mut part_map: BTreeMap<Vec<GroupKey>, Vec<usize>> = BTreeMap::new();
             for (row_idx, &src_base) in sources.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
@@ -21900,17 +22527,18 @@ fn evaluate_windows<'a>(
                     )?;
                     pkey.push(GroupKey(pv));
                 }
-                if let Some(&p_idx) = part_map.get(&pkey) {
-                    partitions[p_idx].push(row_idx);
-                } else {
-                    let p_idx = partitions.len();
-                    part_map.insert(pkey, p_idx);
-                    partitions.push(vec![row_idx]);
-                }
+                part_map.entry(pkey).or_default().push(row_idx);
             }
-        }
+            part_map.into_values().collect()
+        };
 
         let dirs: Vec<SortDirection> = over.order_by.iter().map(|o| o.direction).collect();
+        let has_win_order = !over.partition_by.is_empty() || !over.order_by.is_empty();
+        let mut win_perm: Vec<usize> = if has_win_order {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
 
         // 2. Sort each partition stably by `ORDER BY` and evaluate the window function.
         for part in partitions {
@@ -21965,6 +22593,9 @@ fn evaluate_windows<'a>(
                         Ordering::Equal
                     });
                 }
+            }
+            if has_win_order {
+                win_perm.extend(items.iter().map(|&(row_idx, _)| row_idx));
             }
 
             match func {
@@ -22617,9 +23248,12 @@ fn evaluate_windows<'a>(
         }
 
         values.insert(expr_ptr_key(win_expr), out_vals);
+        if has_win_order {
+            last_order = Some(win_perm);
+        }
     }
 
-    Ok(WindowResults { values })
+    Ok(WindowResults { values, last_order })
 }
 
 fn eval_expanded_row(
@@ -23615,6 +24249,7 @@ fn collect_table_needed_without_where_filter(
     }
     let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
+        record_lateral_join_deps(j_idx, j, scope, &mut all_needed);
         let t_idx = j_idx + 1;
         if j.is_comma {
             chain_t0 = t_idx;
@@ -23664,6 +24299,7 @@ fn collect_inner_needed_without_this_on(
     }
     let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
+        record_lateral_join_deps(j_idx, j, scope, &mut all_needed);
         let t_idx = j_idx + 1;
         if j.is_comma {
             chain_t0 = t_idx;
@@ -23892,13 +24528,19 @@ fn try_execute_streaming_group_by(
                 ExprKind::Aggregate {
                     func: AggFunc::CountStar,
                     distinct: false,
-                    arg: None,
-                } => specs.push(StreamProjSpec::CountStar),
+                    args,
+                } if args.is_empty() => specs.push(StreamProjSpec::CountStar),
                 ExprKind::Aggregate {
-                    func,
+                    func:
+                        func @ (AggFunc::Count
+                        | AggFunc::Sum
+                        | AggFunc::Avg
+                        | AggFunc::Min
+                        | AggFunc::Max),
                     distinct: false,
-                    arg: Some(arg_expr),
-                } => {
+                    args,
+                } if args.len() == 1 => {
+                    let arg_expr = &args[0];
                     let ExprKind::Column {
                         schema,
                         table,
@@ -23921,7 +24563,7 @@ fn try_execute_streaming_group_by(
                         AggFunc::Avg => StreamProjSpec::AvgCol(arg_g, e.span),
                         AggFunc::Min => StreamProjSpec::MinCol(arg_g),
                         AggFunc::Max => StreamProjSpec::MaxCol(arg_g),
-                        AggFunc::CountStar => StreamProjSpec::CountStar,
+                        _ => return Ok(None),
                     };
                     specs.push(spec);
                 }
@@ -25510,15 +26152,16 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
         let ExprKind::Aggregate {
             func,
             distinct: false,
-            arg,
+            args,
         } = &e.kind
         else {
             return Ok(None);
         };
         match func {
             AggFunc::CountStar => specs.push(HashAggItemSpec::CountStar),
+            AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => return Ok(None),
             AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
-                let Some(arg_expr) = arg.as_deref() else {
+                let Some(arg_expr) = args.first() else {
                     return Ok(None);
                 };
                 if expr_has_subquery(arg_expr)
@@ -25591,6 +26234,7 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
                     (AggFunc::Max, Some(g)) => HashAggItemSpec::MaxCol(g),
                     (AggFunc::Max, None) => HashAggItemSpec::MaxExpr(arg_expr),
                     (AggFunc::CountStar, _) => HashAggItemSpec::CountStar,
+                    (AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg, _) => unreachable!(),
                 };
                 specs.push(spec);
             }
@@ -26530,7 +27174,7 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
         out_row.push(acc.finalize()?);
     }
     let mut rows = vec![out_row];
-    let limit_timing = if let Some(lim) = stmt.limit {
+    let limit_timing = if let Some(lim) = stmt.limit.map(|l| l.resolve(params)).transpose()? {
         let t_lim = collect_timing.then(Instant::now);
         rows = rows.into_iter().skip(lim.offset).take(lim.count).collect();
         t_lim.map(|start| OpTiming::from_elapsed(start.elapsed(), rows.len() as u64, 1))
@@ -26813,6 +27457,7 @@ fn explain_select_rows(
     stmt: &SelectStmt<'_>,
     next_id: &mut i64,
     select_type: &str,
+    outer: Option<&OuterScope<'_>>,
     ctes: Option<&CteScope>,
     ctx: EvalCtx<'_>,
     params: &[Value],
@@ -26827,11 +27472,12 @@ fn explain_select_rows(
             None,
         ));
     }
+    let _resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {
         Some(materialize_ctes_validate(
-            store, &stmt.ctes, ctx, params, None, ctes, depth,
+            store, &stmt.ctes, ctx, params, outer, ctes, depth,
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
@@ -26848,7 +27494,7 @@ fn explain_select_rows(
             stmt,
             None,
             Some(store),
-            None,
+            outer,
             active_ctes,
             ctx,
             params,
@@ -26867,12 +27513,13 @@ fn explain_select_rows(
             Value::Text("No tables used".to_owned()),
         ]]
     } else {
-        let scope = build_query_scope_readonly(store, active_ctes, stmt, ctx, params, depth)?;
+        let scope =
+            build_query_scope_readonly(store, active_ctes, stmt, outer, ctx, params, depth)?;
         let expanded = expand_select_projection(
             stmt,
             Some(&scope),
             Some(store),
-            None,
+            outer,
             active_ctes,
             ctx,
             params,
@@ -26883,7 +27530,7 @@ fn explain_select_rows(
             stmt,
             &expanded,
             store,
-            None,
+            outer,
             active_ctes,
             ctx,
             params,
@@ -27095,6 +27742,7 @@ fn explain_select_rows(
         ]);
 
         // Joined table EXPLAIN rows.
+        let mut lateral_derived_rows: Vec<Vec<Value>> = Vec::new();
         let mut explain_where_terms: Vec<&Expr<'_>> = Vec::new();
         if let Some(ref w) = stmt.where_clause {
             flatten_and_terms(w, &mut explain_where_terms);
@@ -27111,6 +27759,7 @@ fn explain_select_rows(
                 .iter()
                 .any(|j| j.join_type == JoinType::Right);
             let is_anti = stmt.joins[step.join_idx].join_type == JoinType::Left
+                && !stmt.joins[step.join_idx].table.lateral
                 && !has_later_right
                 && detect_anti_join_term(&explain_where_terms, step.join_idx + 1, bt, &plan.scope)
                     .is_some();
@@ -27182,24 +27831,67 @@ fn explain_select_rows(
                         Value::Text(extra_str.to_owned()),
                     )
                 }
-                JoinAccessMethod::NestedLoopScan => (
-                    "ALL",
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::BigInt(total_inner as i64),
-                    if stmt.joins[step.join_idx].on.is_some() {
-                        Value::Text("Using where; Using join buffer".to_owned())
+                JoinAccessMethod::NestedLoopScan => {
+                    if stmt.joins[step.join_idx].table.lateral {
+                        (
+                            "ALL",
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::BigInt(total_inner.max(1) as i64),
+                            if stmt.joins[step.join_idx].on.is_some() {
+                                Value::Text("Using where; Rematerialize".to_owned())
+                            } else {
+                                Value::Text("Rematerialize".to_owned())
+                            },
+                        )
                     } else {
-                        Value::Text("Using join buffer".to_owned())
-                    },
-                ),
+                        (
+                            "ALL",
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::BigInt(total_inner as i64),
+                            if stmt.joins[step.join_idx].on.is_some() {
+                                Value::Text("Using where; Using join buffer".to_owned())
+                            } else {
+                                Value::Text("Using join buffer".to_owned())
+                            },
+                        )
+                    }
+                }
+            };
+
+            let jtable_name = if stmt.joins[step.join_idx].table.lateral
+                && let TableSource::Derived(ref qb) = stmt.joins[step.join_idx].table.source
+            {
+                let derived_id = *next_id;
+                let prefix_scope = on_clause_scope(&plan.scope, 0..=step.join_idx);
+                let lat_outer = OuterScope::Scope {
+                    scope: prefix_scope.as_ref(),
+                    parent: outer,
+                };
+                let mut sub_rows = explain_query_body_rows(
+                    store,
+                    qb,
+                    next_id,
+                    "DEPENDENT DERIVED",
+                    Some(&lat_outer),
+                    active_ctes,
+                    ctx,
+                    params,
+                    depth + 1,
+                )?;
+                lateral_derived_rows.append(&mut sub_rows);
+                format!("<derived{derived_id}>")
+            } else {
+                bt.alias.clone()
             };
 
             main_rows.push(vec![
                 Value::BigInt(id),
                 Value::Text(eff_select_type.to_owned()),
-                Value::Text(bt.alias.clone()),
+                Value::Text(jtable_name),
                 Value::Text(jtype.to_owned()),
                 jposs,
                 jkey,
@@ -27210,11 +27902,13 @@ fn explain_select_rows(
             ]);
         }
 
+        main_rows.append(&mut lateral_derived_rows);
         main_rows
     };
 
     if !stmt.ctes.is_empty() {
-        let mut cte_rows = explain_cte_list(store, &stmt.ctes, next_id, ctes, ctx, params, depth)?;
+        let mut cte_rows =
+            explain_cte_list(store, &stmt.ctes, next_id, outer, ctes, ctx, params, depth)?;
         out_rows.append(&mut cte_rows);
     }
 
@@ -27226,6 +27920,7 @@ fn explain_cte_list(
     store: &mut QueryStore<'_>,
     ctes: &[CteDef<'_>],
     next_id: &mut i64,
+    outer: Option<&OuterScope<'_>>,
     parent_ctes: Option<&CteScope>,
     ctx: EvalCtx<'_>,
     params: &[Value],
@@ -27236,7 +27931,7 @@ fn explain_cte_list(
     for cte in ctes {
         if cte.recursive && query_body_references_cte(&cte.query, cte.name.name.as_ref()) {
             let (schema, _, _) = validate_or_infer_recursive_cte(
-                store, cte, ctx, params, None, &inc_ctes, depth, true,
+                store, cte, ctx, params, outer, &inc_ctes, depth, true,
             )?;
             inc_ctes.push(CteEntry {
                 name: cte.name.name.as_ref().to_owned(),
@@ -27248,6 +27943,7 @@ fn explain_cte_list(
                 &cte.query,
                 next_id,
                 "DERIVED",
+                outer,
                 Some(&inc_ctes),
                 ctx,
                 params,
@@ -27260,6 +27956,7 @@ fn explain_cte_list(
                 &cte.query,
                 next_id,
                 "DERIVED",
+                outer,
                 Some(&inc_ctes),
                 ctx,
                 params,
@@ -27271,7 +27968,7 @@ fn explain_cte_list(
                 &cte.query,
                 ctx,
                 params,
-                None,
+                outer,
                 Some(&inc_ctes),
                 depth + 1,
             )?;
@@ -27293,6 +27990,7 @@ fn explain_query_body_rows(
     body: &QueryBody<'_>,
     next_id: &mut i64,
     primary_select_type: &str,
+    outer: Option<&OuterScope<'_>>,
     ctes: Option<&CteScope>,
     ctx: EvalCtx<'_>,
     params: &[Value],
@@ -27313,18 +28011,20 @@ fn explain_query_body_rows(
             stmt,
             next_id,
             primary_select_type,
+            outer,
             ctes,
             ctx,
             params,
             depth,
         ),
         QueryBody::Union(u) => {
-            let _ = validate_union_inner(store, u, ctx, params, None, ctes, depth)?;
+            let _resolved_limit = u.limit.map(|l| l.resolve(params)).transpose()?;
+            let _ = validate_union_inner(store, u, ctx, params, outer, ctes, depth)?;
             let owned_ctes = if u.ctes.is_empty() {
                 None
             } else {
                 Some(materialize_ctes_validate(
-                    store, &u.ctes, ctx, params, None, ctes, depth,
+                    store, &u.ctes, ctx, params, outer, ctes, depth,
                 )?)
             };
             let active_ctes = owned_ctes.as_ref().or(ctes);
@@ -27340,6 +28040,7 @@ fn explain_query_body_rows(
                 &u.first,
                 next_id,
                 first_select_type,
+                outer,
                 active_ctes,
                 ctx,
                 params,
@@ -27352,6 +28053,7 @@ fn explain_query_body_rows(
                     &branch.select,
                     next_id,
                     "UNION",
+                    outer,
                     active_ctes,
                     ctx,
                     params,
@@ -27361,7 +28063,7 @@ fn explain_query_body_rows(
             }
             if !u.ctes.is_empty() {
                 let mut cte_rows =
-                    explain_cte_list(store, &u.ctes, next_id, ctes, ctx, params, depth)?;
+                    explain_cte_list(store, &u.ctes, next_id, outer, ctes, ctx, params, depth)?;
                 out.append(&mut cte_rows);
             }
             if u.branches.iter().any(|b| !b.all) {
@@ -27442,6 +28144,7 @@ fn build_select_plan_tree(
     stmt: &SelectStmt<'_>,
     next_id: &mut i64,
     select_type: &str,
+    outer: Option<&OuterScope<'_>>,
     ctes: Option<&CteScope>,
     ctx: EvalCtx<'_>,
     params: &[Value],
@@ -27457,11 +28160,12 @@ fn build_select_plan_tree(
             None,
         ));
     }
+    let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     let owned_ctes = if stmt.ctes.is_empty() {
         None
     } else {
         Some(materialize_ctes_validate(
-            store, &stmt.ctes, ctx, params, None, ctes, depth,
+            store, &stmt.ctes, ctx, params, outer, ctes, depth,
         )?)
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
@@ -27478,7 +28182,7 @@ fn build_select_plan_tree(
             stmt,
             None,
             Some(store),
-            None,
+            outer,
             active_ctes,
             ctx,
             params,
@@ -27491,7 +28195,7 @@ fn build_select_plan_tree(
                 None,
                 None,
                 Some(store),
-                None,
+                outer,
                 active_ctes,
                 ctx,
                 params,
@@ -27508,7 +28212,7 @@ fn build_select_plan_tree(
                 None,
                 Some(&aliases),
                 Some(store),
-                None,
+                outer,
                 active_ctes,
                 ctx,
                 params,
@@ -27525,7 +28229,7 @@ fn build_select_plan_tree(
                 None,
                 Some(&aliases),
                 Some(store),
-                None,
+                outer,
                 active_ctes,
                 ctx,
                 params,
@@ -27542,7 +28246,7 @@ fn build_select_plan_tree(
                 None,
                 Some(&aliases),
                 Some(store),
-                None,
+                outer,
                 active_ctes,
                 ctx,
                 params,
@@ -27599,7 +28303,7 @@ fn build_select_plan_tree(
                 )
                 .with_child(node);
         }
-        if let Some(lim) = stmt.limit {
+        if let Some(lim) = resolved_limit {
             let lim_op = if lim.offset > 0 {
                 format!("Limit/Offset: {}/{} row(s)", lim.count, lim.offset)
             } else {
@@ -27614,12 +28318,12 @@ fn build_select_plan_tree(
         return Ok(node.with_select_meta(id, eff_select_type));
     }
 
-    let scope = build_query_scope_readonly(store, active_ctes, stmt, ctx, params, depth)?;
+    let scope = build_query_scope_readonly(store, active_ctes, stmt, outer, ctx, params, depth)?;
     let expanded = expand_select_projection(
         stmt,
         Some(&scope),
         Some(store),
-        None,
+        outer,
         active_ctes,
         ctx,
         params,
@@ -27630,7 +28334,7 @@ fn build_select_plan_tree(
         stmt,
         &expanded,
         store,
-        None,
+        outer,
         active_ctes,
         ctx,
         params,
@@ -27662,7 +28366,7 @@ fn build_select_plan_tree(
                 kind: ExprKind::Aggregate {
                     func: AggFunc::CountStar,
                     distinct: false,
-                    arg: None,
+                    args: _,
                 },
                 ..
             })
@@ -27753,7 +28457,7 @@ fn build_select_plan_tree(
             .with_possible_keys(plan.base.possible_keys.clone())
             .with_extra(extra)
             .with_actual_opt(telemetry.map(|t| t.base_scan.to_actual_stats()));
-        if let Some(lim) = stmt.limit {
+        if let Some(lim) = resolved_limit {
             let lim_op = if lim.offset > 0 {
                 format!("Limit/Offset: {}/{} row(s)", lim.count, lim.offset)
             } else {
@@ -27796,13 +28500,8 @@ fn build_select_plan_tree(
         .iter()
         .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
     let has_right_join = stmt.joins.iter().any(|j| j.join_type == JoinType::Right);
-    let has_comma_then_right = stmt.joins.iter().enumerate().any(|(i, j)| {
-        j.is_comma
-            && stmt.joins[i + 1..]
-                .iter()
-                .take_while(|k| !k.is_comma)
-                .any(|k| k.join_type == JoinType::Right)
-    });
+    let has_lateral_join = stmt.joins.iter().any(|j| j.table.lateral);
+    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
     let on_has_user_var_assign = stmt
         .joins
         .iter()
@@ -27845,10 +28544,13 @@ fn build_select_plan_tree(
                     } else if all_inner_joins && !has_comma_then_right && trefs.len() == 1 {
                         let only_t = *trefs.iter().next().expect("len == 1");
                         let j_idx = only_t - 1;
-                        if matches!(
-                            plan.joins[j_idx].method,
-                            JoinAccessMethod::HashJoin { .. } | JoinAccessMethod::NestedLoopScan
-                        ) {
+                        if !stmt.joins[j_idx].table.lateral
+                            && matches!(
+                                plan.joins[j_idx].method,
+                                JoinAccessMethod::HashJoin { .. }
+                                    | JoinAccessMethod::NestedLoopScan
+                            )
+                        {
                             inner_only_terms[j_idx].push(term);
                         } else {
                             post_join_terms_indexed.push((w_idx, term));
@@ -28122,6 +28824,7 @@ fn build_select_plan_tree(
             .iter()
             .any(|j| j.join_type == JoinType::Right);
         let is_anti = join_clause.join_type == JoinType::Left
+            && !join_clause.table.lateral
             && !has_later_right
             && detect_anti_join_term(&post_join_terms, target_idx, inner_bt, &plan.scope).is_some();
 
@@ -28302,14 +29005,24 @@ fn build_select_plan_tree(
                     .with_children([probe_child, hash_build]);
             }
             JoinAccessMethod::NestedLoopScan | JoinAccessMethod::HashJoin { .. } => {
-                let mut inner_node = PlanNode::new(
-                    format!("Table scan on {inner_alias}"),
-                    total_inner * 0.35 + 0.25,
-                    total_inner,
-                )
-                .with_table_meta(inner_alias.clone(), "ALL", None, None)
-                .with_extra(vec!["Using join buffer".to_owned()])
-                .with_actual_opt(jtel.map(|j| j.inner_scan_timing.to_per_loop_actual_stats()));
+                let (inner_op, inner_extra) = if join_clause.table.lateral {
+                    (
+                        format!("Lateral derived scan on {inner_alias}"),
+                        vec!["Rematerialize".to_owned()],
+                    )
+                } else {
+                    (
+                        format!("Table scan on {inner_alias}"),
+                        vec!["Using join buffer".to_owned()],
+                    )
+                };
+                let mut inner_node =
+                    PlanNode::new(inner_op, total_inner * 0.35 + 0.25, total_inner)
+                        .with_table_meta(inner_alias.clone(), "ALL", None, None)
+                        .with_extra(inner_extra)
+                        .with_actual_opt(
+                            jtel.map(|j| j.inner_scan_timing.to_per_loop_actual_stats()),
+                        );
 
                 if !inner_only_terms[step.join_idx].is_empty() {
                     let icond =
@@ -28418,6 +29131,7 @@ fn build_select_plan_tree(
         && (stmt.where_clause.as_ref().is_some_and(expr_has_subquery)
             || stmt.joins[0].on.as_ref().is_some_and(expr_has_subquery));
     let join_early_ordered = stmt.joins.len() == 1
+        && !has_lateral_join
         && !single_join_has_subq
         && base_bt.is_user_table()
         && plan.scope.tables[1].is_user_table()
@@ -28435,7 +29149,7 @@ fn build_select_plan_tree(
             &aliases,
             true,
         )
-        && stmt.limit.is_some();
+        && resolved_limit.is_some();
     let already_ordered = (base_order_mode == BaseScanOrderMode::ExactOrder
         && !plan.has_group_or_agg
         && !plan.has_window)
@@ -28451,13 +29165,13 @@ fn build_select_plan_tree(
             Some(t) => t.used_top_k_sort,
             None => {
                 !stmt.distinct
-                    && stmt.limit.is_some_and(|lim| {
+                    && resolved_limit.is_some_and(|lim| {
                         let keep_k = lim.offset.saturating_add(lim.count);
                         keep_k == 0 || should_use_top_k(cur_node.est_rows as usize, keep_k)
                     })
             }
         };
-        let sort_op = if is_top_k && let Some(lim) = stmt.limit {
+        let sort_op = if is_top_k && let Some(lim) = resolved_limit {
             format!(
                 "Top-K sort (limit={})",
                 lim.offset.saturating_add(lim.count)
@@ -28467,7 +29181,7 @@ fn build_select_plan_tree(
         };
         let n = cur_node.est_rows.max(1.0);
         let sort_cost = cur_node.cost + n * n.log2().max(1.0) * 0.05;
-        let sort_est = if is_top_k && let Some(lim) = stmt.limit {
+        let sort_est = if is_top_k && let Some(lim) = resolved_limit {
             cur_node
                 .est_rows
                 .min(lim.offset.saturating_add(lim.count) as f64)
@@ -28493,7 +29207,7 @@ fn build_select_plan_tree(
     }
 
     // 9. Limit.
-    if let Some(lim) = stmt.limit {
+    if let Some(lim) = resolved_limit {
         let lim_op = if lim.offset > 0 {
             format!("Limit/Offset: {}/{} row(s)", lim.count, lim.offset)
         } else {
@@ -28532,6 +29246,7 @@ fn build_union_plan_tree(
             None,
         ));
     }
+    let resolved_limit = u.limit.map(|l| l.resolve(params)).transpose()?;
     let _ = validate_union_inner(store, u, ctx, params, None, ctes, depth)?;
     let owned_ctes = if u.ctes.is_empty() {
         None
@@ -28554,6 +29269,7 @@ fn build_union_plan_tree(
         &u.first,
         next_id,
         first_select_type,
+        None,
         active_ctes,
         ctx,
         params,
@@ -28566,6 +29282,7 @@ fn build_union_plan_tree(
             &branch.select,
             next_id,
             "UNION",
+            None,
             active_ctes,
             ctx,
             params,
@@ -28596,12 +29313,12 @@ fn build_union_plan_tree(
     if show_sort {
         let is_top_k = match telemetry {
             Some(t) => t.used_top_k_sort,
-            None => u.limit.is_some_and(|lim| {
+            None => resolved_limit.is_some_and(|lim| {
                 let keep_k = lim.offset.saturating_add(lim.count);
                 keep_k == 0 || should_use_top_k(node.est_rows as usize, keep_k)
             }),
         };
-        let sort_op = if is_top_k && let Some(lim) = u.limit {
+        let sort_op = if is_top_k && let Some(lim) = resolved_limit {
             format!(
                 "Top-K sort (limit={})",
                 lim.offset.saturating_add(lim.count)
@@ -28617,7 +29334,7 @@ fn build_union_plan_tree(
             .with_child(node);
     }
 
-    if let Some(lim) = u.limit {
+    if let Some(lim) = resolved_limit {
         let lim_op = if lim.offset > 0 {
             format!("Limit/Offset: {}/{} row(s)", lim.count, lim.offset)
         } else {
@@ -28650,6 +29367,7 @@ fn build_query_body_plan_tree(
             stmt,
             next_id,
             primary_select_type,
+            None,
             ctes,
             ctx,
             params,
@@ -28693,8 +29411,17 @@ pub fn execute_explain_with_options(
         ];
 
         let mut next_id = 1i64;
-        let rows =
-            explain_query_body_rows(store, body, &mut next_id, "SIMPLE", None, ctx, params, 0)?;
+        let rows = explain_query_body_rows(
+            store,
+            body,
+            &mut next_id,
+            "SIMPLE",
+            None,
+            None,
+            ctx,
+            params,
+            0,
+        )?;
 
         return Ok(QueryOutput::Rows { columns, rows });
     }
@@ -28720,6 +29447,7 @@ pub fn execute_explain_with_options(
                     stmt,
                     &mut next_id,
                     "SIMPLE",
+                    None,
                     None,
                     ctx,
                     params,
@@ -28816,7 +29544,8 @@ fn check_expr_disallowed_constructs(
         | ExprKind::InSubquery { .. }
         | ExprKind::Aggregate { .. }
         | ExprKind::GroupConcat { .. }
-        | ExprKind::Window { .. } => Err(SqlError::check_constraint_disallowed(
+        | ExprKind::Window { .. }
+        | ExprKind::DefaultVal => Err(SqlError::check_constraint_disallowed(
             constraint_name,
             "expression",
             Some(expr.span),
@@ -28855,6 +29584,7 @@ fn check_expr_disallowed_constructs(
         }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. } => {
@@ -29262,6 +29992,7 @@ fn collect_expr_subquery_wildcard_rewrites(
         }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. } => collect_expr_subquery_wildcard_rewrites(
@@ -29485,8 +30216,8 @@ fn collect_expr_subquery_wildcard_rewrites(
             }
             Ok(())
         }
-        ExprKind::Aggregate { arg, .. } => {
-            if let Some(a) = arg {
+        ExprKind::Aggregate { args, .. } => {
+            for a in args {
                 collect_expr_subquery_wildcard_rewrites(
                     store,
                     a,
@@ -29660,36 +30391,7 @@ fn collect_select_wildcard_rewrites(
                     store,
                     sub,
                     ctx,
-                    None,
-                    active_ctes,
-                    depth + 1,
-                    qualify_db,
-                    false,
-                    replacements,
-                )?;
-            }
-        }
-    }
-    for j in &sel.joins {
-        match &j.table.source {
-            TableSource::Named { schema, name } => {
-                if schema.is_none()
-                    && let Some(sdb) = qualify_db
-                    && !active_ctes.is_some_and(|c| c.find(name.name.as_ref()).is_some())
-                {
-                    replacements.push((
-                        name.span.start,
-                        name.span.start,
-                        format!("{}.", quote_sql_ident(sdb)),
-                    ));
-                }
-            }
-            TableSource::Derived(sub) => {
-                collect_query_body_wildcard_rewrites(
-                    store,
-                    sub,
-                    ctx,
-                    None,
+                    outer,
                     active_ctes,
                     depth + 1,
                     qualify_db,
@@ -29705,6 +30407,7 @@ fn collect_select_wildcard_rewrites(
             store,
             active_ctes,
             sel,
+            outer,
             ctx,
             &[],
             depth,
@@ -29712,6 +30415,57 @@ fn collect_select_wildcard_rewrites(
     } else {
         None
     };
+
+    for (j_idx, j) in sel.joins.iter().enumerate() {
+        match &j.table.source {
+            TableSource::Named { schema, name } => {
+                if schema.is_none()
+                    && let Some(sdb) = qualify_db
+                    && !active_ctes.is_some_and(|c| c.find(name.name.as_ref()).is_some())
+                {
+                    replacements.push((
+                        name.span.start,
+                        name.span.start,
+                        format!("{}.", quote_sql_ident(sdb)),
+                    ));
+                }
+            }
+            TableSource::Derived(sub) => {
+                if j.table.lateral
+                    && let Some(ref sc) = scope_opt
+                {
+                    let prefix_scope = on_clause_scope(sc, 0..=j_idx);
+                    let lat_outer = OuterScope::Scope {
+                        scope: prefix_scope.as_ref(),
+                        parent: outer,
+                    };
+                    collect_query_body_wildcard_rewrites(
+                        store,
+                        sub,
+                        ctx,
+                        Some(&lat_outer),
+                        active_ctes,
+                        depth + 1,
+                        qualify_db,
+                        false,
+                        replacements,
+                    )?;
+                } else {
+                    collect_query_body_wildcard_rewrites(
+                        store,
+                        sub,
+                        ctx,
+                        outer,
+                        active_ctes,
+                        depth + 1,
+                        qualify_db,
+                        false,
+                        replacements,
+                    )?;
+                }
+            }
+        }
+    }
     let child_outer = scope_opt.as_ref().map(|sc| OuterScope::Scope {
         scope: sc,
         parent: outer,
@@ -29976,10 +30730,12 @@ fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
+        | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -30033,9 +30789,9 @@ fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
                     .is_some_and(|e| expr_references_column(e, col_name))
         }
         ExprKind::FuncCall { args, .. } => args.iter().any(|a| expr_references_column(a, col_name)),
-        ExprKind::Aggregate { arg, .. } => arg
-            .as_deref()
-            .is_some_and(|a| expr_references_column(a, col_name)),
+        ExprKind::Aggregate { args, .. } => {
+            args.iter().any(|a| expr_references_column(a, col_name))
+        }
         ExprKind::Window { args, over, .. } => {
             args.iter().any(|a| expr_references_column(a, col_name))
                 || over

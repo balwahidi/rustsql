@@ -109,6 +109,7 @@ const RESERVED_KEYWORDS: &[&str] = &[
     "KEY",
     "KEYS",
     "KILL",
+    "LATERAL",
     "LEADING",
     "LEFT",
     "LIKE",
@@ -242,6 +243,7 @@ pub struct Lexer<'a> {
     col: usize,
     no_backslash_escapes: bool,
     exec_comment_start: Option<Span>,
+    saw_comment: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -254,11 +256,24 @@ impl<'a> Lexer<'a> {
             col: 1,
             no_backslash_escapes,
             exec_comment_start: None,
+            saw_comment: false,
         }
     }
 
     pub fn source(&self) -> &'a str {
         self.src
+    }
+
+    pub fn saw_comment(&self) -> bool {
+        self.saw_comment
+    }
+
+    pub fn in_exec_comment(&self) -> bool {
+        self.exec_comment_start.is_some()
+    }
+
+    pub fn no_backslash_escapes(&self) -> bool {
+        self.no_backslash_escapes
     }
 
     pub fn tokenize(mut self) -> Result<Vec<Token<'a>>, SqlError> {
@@ -324,6 +339,7 @@ impl<'a> Lexer<'a> {
 
             match b {
                 b'#' => {
+                    self.saw_comment = true;
                     while let Some(ch) = self.bump() {
                         if ch == b'\n' {
                             break;
@@ -339,6 +355,7 @@ impl<'a> Lexer<'a> {
                     if !is_comment {
                         return Ok(());
                     }
+                    self.saw_comment = true;
                     self.bump();
                     self.bump();
                     while let Some(ch) = self.bump() {
@@ -364,6 +381,7 @@ impl<'a> Lexer<'a> {
                             Some(Span::new(start, end, start_line, start_col)),
                         ));
                     }
+                    self.saw_comment = true;
                     if self.peek_at(2) == Some(b'!') {
                         if self.exec_comment_start.is_some() {
                             // Nested executable comments are not valid in MySQL; let the outer
