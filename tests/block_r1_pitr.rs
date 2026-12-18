@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rustsql::admin::{
     PitrRestoreOptions, archive_live_wal_snapshot, backup_data_dir, parse_pitr_timestamp_utc,
@@ -11,9 +15,9 @@ use rustsql::admin::{
 use rustsql::storage::format::{
     PAGE_SIZE, PageHeader, PageType, Superblock, stamp_page_lsn_and_checksum,
 };
-use rustsql::storage::pager::{FilePageStore, MemPageStore, PageStore};
+use rustsql::storage::pager::{MemPageStore, PageStore};
 use rustsql::storage::wal::{
-    ArchivingWalStore, FileWalStore, MemWalStore, PitrTarget, WAL_FILE_NAME, WAL_FRAME_HEADER_SIZE,
+    ArchivingWalStore, MemWalStore, PitrTarget, WAL_FILE_NAME, WAL_FRAME_HEADER_SIZE,
     WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalArchiveConfig, WalFrameKind, WalHeader, WalStore,
     archive_wal_bytes, encode_checkpoint_frame, encode_commit_frame, encode_commit_timed_frame,
     encode_fpi_frame, encode_page_delta, encode_page_delta_frame, inspect_wal_bytes,
@@ -21,7 +25,8 @@ use rustsql::storage::wal::{
     wal_archive_meta_name,
 };
 use rustsql::{
-    Catalog, PersistentStore, PersistentStoreConfig, QueryOutput, Session, SessionConfig, Value,
+    Catalog, LoopbackServer, PersistentStoreConfig, QueryOutput, ServerConfig, Session,
+    SessionConfig, Value,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -70,25 +75,19 @@ fn query_rows(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 /// Opens a persistent `Session` whose `FileWalStore` is wrapped in `ArchivingWalStore`,
 /// automatically archiving every WAL generation into `archive_dir` on every checkpoint.
 fn open_archiving_session(data_dir: &Path, archive_dir: &Path) -> Session {
-    let page_store = FilePageStore::open(data_dir).expect("open FilePageStore");
-    let raw_wal = FileWalStore::open(data_dir).expect("open FileWalStore");
-    let archiving_wal =
-        ArchivingWalStore::new(Box::new(raw_wal), WalArchiveConfig::new(archive_dir))
-            .expect("wrap ArchivingWalStore");
-    let (store, _report) = PersistentStore::open_with_stores(
-        Box::new(page_store),
-        Box::new(archiving_wal),
-        PersistentStoreConfig::default(),
+    let catalog = Catalog::open_with_config(
+        data_dir,
+        PersistentStoreConfig {
+            wal_archive_dir: Some(archive_dir.to_owned()),
+            ..PersistentStoreConfig::default()
+        },
     )
-    .expect("open PersistentStore with ArchivingWalStore");
-    let catalog = Catalog::from_persistent_store(store);
+    .expect("open archiving catalog");
     Session::with_owned_catalog(SessionConfig::default(), catalog)
 }
 
-/// Rewrites every legacy `Commit` frame in a valid WAL byte slice into a `CommitTimed` frame
-/// carrying timestamps from `timestamps` (in commit order), recomputing generation-salted CRCs.
-/// Used to deterministically test `--target-time` PITR across real SQL-generated WAL segments.
-fn stamp_wal_commits_with_timestamps(wal_bytes: &[u8], timestamps: &[i64]) -> Vec<u8> {
+/// Re-encodes commits using controlled timestamps or the legacy layout for mixed-version tests.
+fn rewrite_commit_timestamps(wal_bytes: &[u8], timestamps: &[Option<i64>]) -> Vec<u8> {
     let hdr = WalHeader::decode_and_verify(wal_bytes).expect("valid WAL header");
     let wal_gen = hdr.wal_generation;
     let summary = inspect_wal_bytes(wal_bytes).expect("valid WAL");
@@ -106,10 +105,12 @@ fn stamp_wal_commits_with_timestamps(wal_bytes: &[u8], timestamps: &[i64]) -> Ve
             u32::from_le_bytes(wal_bytes[pos + 28..pos + 32].try_into().unwrap()) as usize;
         let total_len = WAL_FRAME_OVERHEAD + payload_len;
 
-        if kind == WalFrameKind::Commit {
-            let ts = timestamps[ts_idx];
+        if matches!(kind, WalFrameKind::Commit | WalFrameKind::CommitTimed) {
+            match timestamps[ts_idx] {
+                Some(ts) => encode_commit_timed_frame(&mut out, wal_gen, lsn, tx_id, ts),
+                None => encode_commit_frame(&mut out, wal_gen, lsn, tx_id),
+            }
             ts_idx += 1;
-            encode_commit_timed_frame(&mut out, wal_gen, lsn, tx_id, ts);
         } else {
             out.extend_from_slice(&wal_bytes[pos..pos + total_len]);
         }
@@ -459,7 +460,10 @@ fn test_pitr_restore_target_time_utc_across_segments() {
         exec_ok(&mut s, "INSERT INTO ledger VALUES (1, 'seed');");
         s.flush().expect("flush seed");
     }
-    backup_data_dir(data.path(), backup.path()).expect("base backup");
+    let backup_ts = backup_data_dir(data.path(), backup.path())
+        .expect("base backup")
+        .backup_ts_us
+        .unwrap();
 
     {
         let mut s = open_archiving_session(data.path(), raw_archive.path());
@@ -475,14 +479,14 @@ fn test_pitr_restore_target_time_utc_across_segments() {
     let raw_metas = list_archived_segments(raw_archive.path()).expect("list raw");
     assert_eq!(raw_metas.len(), 2);
 
-    let t1 = parse_pitr_timestamp_utc("2026-12-18 10:00:01").expect("t1");
-    let t2 = parse_pitr_timestamp_utc("2026-12-18 10:00:05").expect("t2");
-    let t3_bad = parse_pitr_timestamp_utc("2026-12-18 10:00:10").expect("t3");
+    let t1 = backup_ts + 1_000_000;
+    let t2 = backup_ts + 5_000_000;
+    let t3_bad = backup_ts + 10_000_000;
 
     let seg1_raw = fs::read(raw_archive.path().join(&raw_metas[0].file_name)).expect("read seg1");
     let seg2_raw = fs::read(raw_archive.path().join(&raw_metas[1].file_name)).expect("read seg2");
-    let seg1_timed = stamp_wal_commits_with_timestamps(&seg1_raw, &[t1, t2]);
-    let seg2_timed = stamp_wal_commits_with_timestamps(&seg2_raw, &[t3_bad]);
+    let seg1_timed = rewrite_commit_timestamps(&seg1_raw, &[Some(t1), Some(t2)]);
+    let seg2_timed = rewrite_commit_timestamps(&seg2_raw, &[Some(t3_bad)]);
 
     archive_wal_bytes(timed_archive.path(), &seg1_timed).expect("archive timed seg 1");
     archive_wal_bytes(timed_archive.path(), &seg2_timed).expect("archive timed seg 2");
@@ -492,8 +496,8 @@ fn test_pitr_restore_target_time_utc_across_segments() {
     assert_eq!(arch_report.min_commit_ts_us, Some(t1));
     assert_eq!(arch_report.max_commit_ts_us, Some(t3_bad));
 
-    // Restore to midpoint UTC timestamp `2026-12-18T10:00:07Z` (after t2, before t3 DELETE!).
-    let target_ts = parse_pitr_timestamp_utc("2026-12-18T10:00:07Z").expect("target_ts");
+    // Restore between t2 and the DELETE at t3.
+    let target_ts = backup_ts + 7_000_000;
     let report = restore_backup_pitr(
         backup.path(),
         timed_archive.path(),
@@ -517,6 +521,48 @@ fn test_pitr_restore_target_time_utc_across_segments() {
             vec![Value::Int(3), Value::Text("t2_good".into())],
         ]
     );
+    drop(restored);
+
+    // A later commit can carry an earlier wall-clock time after a clock adjustment.
+    let regressed_archive = TempDirGuard::new("pitr_time_regressed");
+    let failed_target = target.path().join("failed");
+    archive_wal_bytes(regressed_archive.path(), &seg1_timed).unwrap();
+    archive_wal_bytes(
+        regressed_archive.path(),
+        &rewrite_commit_timestamps(&seg2_raw, &[Some(t1)]),
+    )
+    .unwrap();
+    let err = restore_backup_pitr(
+        backup.path(),
+        regressed_archive.path(),
+        &failed_target,
+        &PitrRestoreOptions::to_time_us(t1, true),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("commit timestamps move backward"),
+        "{err}"
+    );
+    assert!(!failed_target.exists());
+
+    let earlier_archive = TempDirGuard::new("pitr_time_before_base");
+    archive_wal_bytes(
+        earlier_archive.path(),
+        &rewrite_commit_timestamps(&seg1_raw, &[Some(backup_ts - 2), Some(t2)]),
+    )
+    .unwrap();
+    let err = restore_backup_pitr(
+        backup.path(),
+        earlier_archive.path(),
+        &failed_target,
+        &PitrRestoreOptions::to_time_us(backup_ts - 1, true),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("precedes base backup timestamp"),
+        "{err}"
+    );
+    assert!(!failed_target.exists());
 }
 
 #[test]
@@ -748,10 +794,18 @@ fn test_pitr_fail_closed_target_before_base_backup_and_untimestamped_legacy_wal(
     assert!(fs::read_dir(target.path()).unwrap().next().is_none());
 
     // 2. TargetTimeUs against untimestamped legacy Commit frames MUST fail closed (never guess!).
+    let legacy_archive = TempDirGuard::new("pitr_legacy_archive");
+    let meta = &list_archived_segments(archive.path()).unwrap()[0];
+    let timed = fs::read(archive.path().join(&meta.file_name)).unwrap();
+    archive_wal_bytes(
+        legacy_archive.path(),
+        &rewrite_commit_timestamps(&timed, &[None]),
+    )
+    .unwrap();
     let future_ts = manifest.backup_ts_us.unwrap() + 10_000_000;
     let err_ts = restore_backup_pitr(
         backup.path(),
-        archive.path(),
+        legacy_archive.path(),
         target.path(),
         &PitrRestoreOptions::to_time_us(future_ts, true),
     )
@@ -971,4 +1025,375 @@ fn test_pitr_restore_skips_pre_backup_archived_generations_cleanly() {
             vec![Value::Int(3), Value::Text("post_backup_gen3".into())],
         ]
     );
+}
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rustsql"))
+}
+
+fn cli_ok(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn cli_fails(output: Output, expected_code: i32, message: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(expected_code), "{stderr}");
+    assert!(stderr.contains(message), "{stderr}");
+}
+
+fn restore_command(backup: &Path, target: &Path) -> Command {
+    let mut cmd = cli();
+    cmd.arg("restore")
+        .arg("--backup-dir")
+        .arg(backup)
+        .arg("--target-dir")
+        .arg(target);
+    cmd
+}
+
+fn archive_command(subcommand: &str, archive: &Path) -> Command {
+    let mut cmd = cli();
+    cmd.arg(subcommand).arg("--wal-archive").arg(archive);
+    cmd
+}
+
+fn serve_command(data: &Path, archive: &Path) -> Command {
+    let mut cmd = cli();
+    cmd.args([
+        "serve",
+        "--port",
+        "0",
+        "--user",
+        "lab",
+        "--database",
+        "pitrdb",
+        "--data-dir",
+    ])
+    .arg(data)
+    .arg("--wal-archive-dir")
+    .arg(archive)
+    .env("RUSTSQL_PASSWORD", "pitr-test-password");
+    cmd
+}
+
+struct RunningServer(Child);
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn cli_serve_insert(data: &Path, archive: &Path) {
+    use rustsql::protocol::{
+        CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, COM_QUERY,
+        compute_caching_sha2_scramble, read_packet, write_packet,
+    };
+    let mut child = RunningServer(
+        serve_command(data, archive)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut ready = String::new();
+        let result = BufReader::new(stdout).read_line(&mut ready).map(|_| ready);
+        let _ = send.send(result);
+    });
+    let timeout = Duration::from_secs(10);
+    let ready = recv.recv_timeout(timeout).unwrap().unwrap();
+    let port: u16 = ready
+        .split_once("\"port\":")
+        .unwrap()
+        .1
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    let (_, greeting) = read_packet(&mut stream, 4096).unwrap().unwrap();
+    let nonce_start = greeting[1..].iter().position(|b| *b == 0).unwrap() + 6;
+    let mut nonce = [0; 20];
+    nonce[..8].copy_from_slice(&greeting[nonce_start..nonce_start + 8]);
+    nonce[8..].copy_from_slice(&greeting[nonce_start + 27..nonce_start + 39]);
+    let caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+    let mut auth = caps.to_le_bytes().to_vec();
+    auth.extend_from_slice(&4096u32.to_le_bytes());
+    auth.push(45);
+    auth.resize(32, 0);
+    auth.extend_from_slice(b"lab\0\x20");
+    auth.extend_from_slice(&compute_caching_sha2_scramble("pitr-test-password", &nonce));
+    auth.extend_from_slice(b"caching_sha2_password\0");
+    write_packet(&mut stream, 1, &auth).unwrap();
+    assert_eq!(read_packet(&mut stream, 4096).unwrap().unwrap().1, [1, 3]);
+    assert_eq!(read_packet(&mut stream, 4096).unwrap().unwrap().1[0], 0);
+    let mut query = vec![COM_QUERY];
+    query.extend_from_slice(b"INSERT INTO pitrdb.stock VALUES (4)");
+    write_packet(&mut stream, 0, &query).unwrap();
+    let (_, reply) = read_packet(&mut stream, 4096).unwrap().unwrap();
+    assert_eq!(reply[0], 0, "{}", String::from_utf8_lossy(&reply));
+}
+
+#[test]
+fn cli_pitr_restores_live_commits_by_time_lsn_and_tx_and_manages_archive() {
+    let root = TempDirGuard::new("cli_pitr");
+    let data = root.path().join("data");
+    let backup = root.path().join("backup");
+    let archive = root.path().join("archive");
+    {
+        let mut seed = Session::open(&data).unwrap();
+        exec_ok(&mut seed, "CREATE DATABASE pitrdb");
+        exec_ok(&mut seed, "CREATE TABLE pitrdb.stock (id INT PRIMARY KEY)");
+        exec_ok(&mut seed, "INSERT INTO pitrdb.stock VALUES (1)");
+        seed.flush().unwrap();
+    }
+    cli_ok(
+        cli()
+            .arg("backup")
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--output")
+            .arg(&backup)
+            .output()
+            .unwrap(),
+    );
+    {
+        let mut config =
+            ServerConfig::new(0, "lab", "pitr-test-password", "pitrdb").with_data_dir(&data);
+        config.wal_archive_dir = Some(archive.clone());
+        let server = LoopbackServer::bind(config).unwrap();
+        let mut session =
+            Session::with_shared_catalog(SessionConfig::default(), server.catalog().clone());
+        for sql in [
+            "INSERT INTO pitrdb.stock VALUES (2)",
+            "INSERT INTO pitrdb.stock VALUES (3)",
+        ] {
+            exec_ok(&mut session, sql);
+            session.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    cli_serve_insert(&data, &archive);
+    let live_wal = data.join(WAL_FILE_NAME);
+    let live = inspect_wal_bytes(&fs::read(&live_wal).unwrap()).unwrap();
+    assert_eq!(live.committed_txs, 1);
+    assert!(live.last_commit_ts_us.is_some());
+
+    let segments = list_archived_segments(&archive).unwrap();
+    assert_eq!(segments.len(), 2);
+    assert!(
+        segments
+            .iter()
+            .all(|seg| seg.ended_with_checkpoint && !seg.has_untimestamped_commits)
+    );
+    let first_time = segments[0].last_commit_ts_us.unwrap();
+    assert!(first_time < segments[1].first_commit_ts_us.unwrap());
+    let first_lsn = segments[0].last_commit_lsn.to_string();
+    let second_lsn = segments[1].last_commit_lsn.to_string();
+    let first_time = rustsql::types::format_datetime(first_time).replace(' ', "T") + "Z";
+    for (label, options, count) in [
+        ("time", vec!["--target-time", &first_time], 2),
+        ("lsn", vec!["--target-lsn", &first_lsn], 2),
+        (
+            "exclusive",
+            vec!["--target-lsn", &second_lsn, "--exclusive"],
+            2,
+        ),
+        ("tx", vec!["--target-tx", "1"], 2),
+        ("latest", vec!["--live-wal", live_wal.to_str().unwrap()], 4),
+    ] {
+        let target = root.path().join(label);
+        let stdout = cli_ok(
+            restore_command(&backup, &target)
+                .arg("--wal-archive")
+                .arg(&archive)
+                .args(options)
+                .output()
+                .unwrap(),
+        );
+        assert!(stdout.contains("verified: true"), "{stdout}");
+        let mut session = Session::open(target).unwrap();
+        assert_eq!(
+            query_rows(&mut session, "SELECT id FROM pitrdb.stock ORDER BY id"),
+            (1..=count)
+                .map(|id| vec![Value::Int(id)])
+                .collect::<Vec<_>>(),
+            "{label}",
+        );
+    }
+    let verified = cli_ok(
+        archive_command("archive-verify", &archive)
+            .output()
+            .unwrap(),
+    );
+    assert!(verified.contains("segments: 2"));
+    let pruned = cli_ok(
+        archive_command("archive-prune", &archive)
+            .arg("--retain-from-lsn")
+            .arg(segments[1].first_lsn.to_string())
+            .output()
+            .unwrap(),
+    );
+    assert!(pruned.contains("retained_segments: 1"));
+    assert_eq!(list_archived_segments(&archive).unwrap(), segments[1..]);
+}
+
+#[test]
+fn cli_pitr_rejects_conflicting_flags_and_missing_or_corrupt_archive() {
+    let root = TempDirGuard::new("cli_fail_closed");
+    let data = root.path().join("data");
+    let backup = root.path().join("backup");
+    let archive = root.path().join("archive");
+    let target = root.path().join("target");
+    cli_fails(
+        restore_command(&backup, &target)
+            .arg("--wal-archive")
+            .arg(&archive)
+            .args(["--target-lsn=1", "--target-time=2026-12-17T00:00:00Z"])
+            .output()
+            .unwrap(),
+        2,
+        "mutually exclusive",
+    );
+    cli_fails(
+        restore_command(&backup, &target)
+            .arg("--target-lsn=1")
+            .output()
+            .unwrap(),
+        2,
+        "require --wal-archive",
+    );
+    cli_fails(
+        restore_command(&backup, &target)
+            .arg("--wal-archive")
+            .arg(&archive)
+            .arg("--exclusive")
+            .output()
+            .unwrap(),
+        2,
+        "requires a recovery target",
+    );
+    {
+        let mut s = Session::open(&data).unwrap();
+        exec_ok(&mut s, "CREATE TABLE stock (id INT PRIMARY KEY)");
+        s.flush().unwrap();
+    }
+    cli_ok(
+        cli()
+            .arg("backup")
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--output")
+            .arg(&backup)
+            .output()
+            .unwrap(),
+    );
+    let restore = || {
+        restore_command(&backup, &target)
+            .arg("--wal-archive")
+            .arg(&archive)
+            .output()
+            .unwrap()
+    };
+    cli_fails(restore(), 1, "does not exist");
+    assert!(!target.exists());
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO stock VALUES (1)");
+        s.flush().unwrap();
+    }
+    let [meta] = list_archived_segments(&archive)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let segment = archive.join(&meta.file_name);
+    let mut bytes = fs::read(&segment).unwrap();
+    bytes[WAL_HEADER_SIZE] ^= 1;
+    fs::write(&segment, &bytes).unwrap();
+
+    cli_fails(restore(), 1, "SHA-256");
+    cli_fails(
+        archive_command("archive-verify", &archive)
+            .output()
+            .unwrap(),
+        1,
+        "SHA-256",
+    );
+    cli_fails(
+        archive_command("archive-prune", &archive)
+            .arg("--retain-from-lsn")
+            .arg(u64::MAX.to_string())
+            .output()
+            .unwrap(),
+        1,
+        "SHA-256",
+    );
+    assert!(!target.exists());
+    assert_eq!(fs::read(segment).unwrap(), bytes);
+
+    let bad_dir = root.path().join("not-a-directory");
+    fs::write(&bad_dir, b"file").unwrap();
+    cli_fails(
+        serve_command(&data, &bad_dir).output().unwrap(),
+        2,
+        "failed to start loopback server",
+    );
+}
+
+#[test]
+fn archive_failure_halts_further_live_writes_and_preserves_commit() {
+    let root = TempDirGuard::new("archive_failure");
+    let archive = root.path().join("archive");
+    let data = root.path().join("data");
+    let mut session = open_archiving_session(&data, &archive);
+    exec_ok(&mut session, "CREATE TABLE stock (id INT PRIMARY KEY)");
+    exec_ok(&mut session, "INSERT INTO stock VALUES (1)");
+    fs::remove_dir(&archive).unwrap();
+    fs::write(&archive, b"file blocks WAL archiving").unwrap();
+
+    assert!(session.flush().is_err());
+    let wal_path = data.join(WAL_FILE_NAME);
+    let before = fs::read(&wal_path).unwrap();
+    let summary = inspect_wal_bytes(&before).unwrap();
+    assert_eq!(summary.committed_txs, 2);
+    assert!(summary.ended_with_checkpoint);
+    assert!(session.execute_one("INSERT INTO stock VALUES (2)").is_err());
+    assert_eq!(fs::read(wal_path).unwrap(), before);
+    drop(session);
+
+    // Simulate interruption after the segment was published but before its sidecar or recycle.
+    fs::remove_file(&archive).unwrap();
+    fs::create_dir(&archive).unwrap();
+    fs::write(
+        archive.join(rustsql::wal_archive_file_name(summary.wal_generation)),
+        &before[..summary.valid_bytes],
+    )
+    .unwrap();
+
+    let mut reopened = open_archiving_session(&data, &archive);
+    let report = verify_wal_archive_dir(&archive).unwrap();
+    assert!(report.verified);
+    assert_eq!(report.segments.len(), 1);
+    let header =
+        WalHeader::decode_and_verify(&fs::read(data.join(WAL_FILE_NAME)).unwrap()).unwrap();
+    assert_eq!(header.wal_generation, summary.wal_generation + 1);
+    assert_eq!(
+        query_rows(&mut reopened, "SELECT id FROM stock"),
+        vec![vec![Value::Int(1)]]
+    );
+    exec_ok(&mut reopened, "INSERT INTO stock VALUES (3)");
+    reopened.flush().unwrap();
+    assert!(verify_wal_archive_dir(&archive).unwrap().verified);
 }

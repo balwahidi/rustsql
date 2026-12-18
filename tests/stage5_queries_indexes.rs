@@ -925,7 +925,7 @@ fn secondary_indexes_survive_wal_crash_recovery_and_rollback() {
     // Phase 1: Create both Clustered and RowId wide-PK tables with secondary & unique indexes,
     // commit initial rows, exercise ROLLBACK and statement savepoints, then crash without flush!
     {
-        let (mut s, _) = open_fault_session(&disk, cfg).unwrap();
+        let (mut s, _) = open_fault_session(&disk, cfg.clone()).unwrap();
         s.execute_one(
             "CREATE TABLE ledger (\
                 id INT PRIMARY KEY, \

@@ -20,7 +20,7 @@ use crate::storage::tx::{
     StagedCommitTicket, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
 };
 use crate::storage::{
-    CatalogEntry, KeyedRow, PersistentStore, StoreStats, TableLayoutMode,
+    CatalogEntry, KeyedRow, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
     build_secondary_index_key, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{ColumnMeta, ColumnType, Value, format_date, format_datetime};
@@ -1521,12 +1521,20 @@ impl Catalog {
         Self::open_storage(data_dir).map_err(SqlError::from)
     }
 
+    /// Opens or initializes a persistent catalog with explicit storage configuration.
+    pub fn open_with_config(
+        data_dir: impl AsRef<Path>,
+        config: PersistentStoreConfig,
+    ) -> Result<Self, SqlError> {
+        Ok(Self::from_persistent_store(
+            PersistentStore::open_with_config(data_dir, config)?,
+        ))
+    }
+
     /// Opens or initializes a persistent catalog, preserving structured `StorageError` details.
     pub fn open_storage(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let store = PersistentStore::open(data_dir)?;
-        Ok(Self {
-            inner: CatalogInner::Persistent(Box::new(store)),
-        })
+        Ok(Self::from_persistent_store(store))
     }
 
     /// Wraps an already-opened `PersistentStore` inside a `Catalog`.

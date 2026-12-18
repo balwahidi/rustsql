@@ -12,7 +12,7 @@ use crate::storage::format::{
 };
 use crate::storage::pager::{PageAccess, Pager};
 use crate::storage::wal::{
-    WAL_HEADER_SIZE, WalHeader, WalStore, encode_checkpoint_frame, encode_commit_frame,
+    WAL_HEADER_SIZE, WalHeader, WalStore, encode_checkpoint_frame, encode_commit_timed_frame,
     encode_fpi_frame, encode_page_delta, encode_page_delta_frame,
 };
 
@@ -980,7 +980,7 @@ impl WalCoordinator {
     }
 
     /// Assigns monotonic `tx_id` and LSNs, stamps every dirty page with `commit_lsn` + CRC32,
-    /// encodes WAL `FpiPage`/`PageDelta` + `Commit` frames salted with `wal_generation`, and
+    /// encodes WAL `FpiPage`/`PageDelta` + `CommitTimed` frames salted with `wal_generation`, and
     /// enqueues the commit into the group-commit queue.
     ///
     /// First-touch pages (where `prev_image_for(pid)` returns `None`) ALWAYS emit a full 8 KiB
@@ -1065,7 +1065,13 @@ impl WalCoordinator {
         }
 
         debug_assert_eq!(cur_lsn, commit_lsn);
-        encode_commit_frame(&mut wal_bytes, wal_gen, commit_lsn, tx_id);
+        encode_commit_timed_frame(
+            &mut wal_bytes,
+            wal_gen,
+            commit_lsn,
+            tx_id,
+            crate::types::current_utc_datetime_us_precise(),
+        );
 
         let wal_len_added = wal_bytes.len();
         st.pending_bytes += wal_len_added;
@@ -1432,11 +1438,16 @@ impl WalCoordinator {
         let new_header = WalHeader::new(new_gen).encode();
 
         let io_start = Instant::now();
-        {
+        let recycle = {
             let mut wal = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-            wal.append(&cp_bytes)?;
-            wal.sync_data()?; // Checkpoint Sync #2
-            wal.reset(&new_header)?; // Truncate + fresh RSQLWAL1 header + sync_all()
+            wal.append(&cp_bytes)
+                .and_then(|_| wal.sync_data())
+                .and_then(|()| wal.reset(&new_header))
+        };
+        if let Err(err) = recycle {
+            // Release L4 before halting. The checkpoint may be durable or partially archived.
+            self.complete_halt(Vec::new(), err.to_string());
+            return Err(err);
         }
         let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 

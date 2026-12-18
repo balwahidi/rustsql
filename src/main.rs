@@ -8,10 +8,11 @@ use std::process::ExitCode;
 use std::thread;
 
 use rustsql::{
-    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, QueryOutput, ServerConfig,
-    Session, SessionConfig, backup_data_dir, check_import_sql, doctor_report_with_backup,
-    export_logical_sql_from_dir, import_logical_sql, integrity_check, preview_alter_data_dir,
-    restore_backup, split_statements, status_report, verify_backup,
+    AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, PitrRestoreOptions, PitrTarget,
+    QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir, check_import_sql,
+    doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql, integrity_check,
+    parse_pitr_timestamp_utc, preview_alter_data_dir, prune_wal_archive_dir, restore_backup,
+    restore_backup_pitr, split_statements, status_report, verify_backup, verify_wal_archive_dir,
 };
 
 enum CliCommand {
@@ -29,6 +30,11 @@ enum CliCommand {
     Restore {
         backup_dir: PathBuf,
         target_dir: PathBuf,
+        pitr: Option<(PathBuf, PitrRestoreOptions)>,
+    },
+    Archive {
+        archive_dir: PathBuf,
+        retain_from_lsn: Option<u64>,
     },
     Verify {
         backup_dir: PathBuf,
@@ -66,9 +72,11 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR>\n  \
-           rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR>\n  \
+           rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
+           rustsql archive-verify --wal-archive <DIR>\n  \
+           rustsql archive-prune --wal-archive <DIR> --retain-from-lsn <N>\n  \
            rustsql verify --backup-dir <BACKUP_DIR>\n  \
            rustsql dump --data-dir <DIR> [--output <FILE>]\n  \
            rustsql import --data-dir <DIR> [--input <FILE>] [--check-only]\n  \
@@ -88,6 +96,7 @@ fn print_root_help() {
            --user <USER>            Authenticated username\n  \
            --database <DB>          Database name\n  \
            --data-dir <PATH>        Persist tables, catalog, and accounts in <PATH> across restarts\n  \
+           --wal-archive-dir <DIR>  Archive WAL before checkpoint recycling (requires --data-dir)\n  \
            --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})\n  \
            --tls-cert <PATH>        PEM certificate chain file to enable TLS (requires --tls-key)\n  \
            --tls-key <PATH>         PEM private key file to enable TLS (requires --tls-cert)\n  \
@@ -106,6 +115,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut user: Option<String> = None;
     let mut database: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
+    let mut wal_archive_dir = None;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
     // Stage 7:
@@ -136,6 +146,12 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             database = Some(take_raw_flag_value(args, &mut i, "--database")?.to_owned());
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else if flag_matches(arg, "--max-connections") {
             let parsed: usize = parse_flag_num(args, &mut i, "--max-connections")?;
             if parsed == 0 {
@@ -200,6 +216,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     if let Some(dir) = data_dir {
         config = config.with_data_dir(dir);
     }
+    config.wal_archive_dir = wal_archive_dir;
     // Stage 7:
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
@@ -279,6 +296,12 @@ fn parse_backup_args(args: &[String]) -> Result<CliCommand, String> {
             return Ok(CliCommand::Help);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else if flag_matches(arg, "--output") {
             backup_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--output")?));
         } else if flag_matches(arg, "--backup-dir") {
@@ -306,6 +329,10 @@ fn parse_backup_args(args: &[String]) -> Result<CliCommand, String> {
 fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
     let mut backup_dir: Option<PathBuf> = None;
     let mut target_dir: Option<PathBuf> = None;
+    let mut archive_dir = None;
+    let mut live_wal_path = None;
+    let mut target = PitrTarget::Latest;
+    let mut exclusive = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -330,8 +357,41 @@ fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
             target_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--to")?));
         } else if flag_matches(arg, "--data-dir") {
             target_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive") {
+            archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive",
+            )?));
+        } else if flag_matches(arg, "--live-wal") {
+            live_wal_path = Some(PathBuf::from(take_flag_value(args, &mut i, "--live-wal")?));
+        } else if arg == "--exclusive" {
+            exclusive = true;
         } else {
-            return Err(format!("Unknown restore option: {arg}"));
+            let flag = arg.split_once('=').map_or(arg, |(flag, _)| flag);
+            if !matches!(flag, "--target-lsn" | "--target-time" | "--target-tx") {
+                return Err(format!("Unknown restore option: {arg}"));
+            }
+            if target != PitrTarget::Latest {
+                return Err(
+                    "--target-lsn, --target-time and --target-tx are mutually exclusive".to_owned(),
+                );
+            }
+            target = match flag {
+                "--target-lsn" => PitrTarget::TargetLsn {
+                    lsn: take_u64_flag(args, &mut i, flag)?,
+                    inclusive: true,
+                },
+                "--target-tx" => PitrTarget::TargetTxId {
+                    tx_id: take_u64_flag(args, &mut i, flag)?,
+                    inclusive: true,
+                },
+                _ => PitrTarget::TargetTimeUs {
+                    ts_us: parse_pitr_timestamp_utc(take_flag_value(args, &mut i, flag)?)
+                        .map_err(|err| err.to_string())?,
+                    inclusive: true,
+                },
+            };
         }
         i += 1;
     }
@@ -339,9 +399,70 @@ fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
         backup_dir.ok_or_else(|| "Missing required option --backup-dir <BACKUP_DIR>".to_owned())?;
     let target_dir =
         target_dir.ok_or_else(|| "Missing required option --target-dir <TARGET_DIR>".to_owned())?;
+    let require_target_reached = target != PitrTarget::Latest;
+    if archive_dir.is_none() && (live_wal_path.is_some() || require_target_reached || exclusive) {
+        return Err("PITR restore options require --wal-archive <DIR>".to_owned());
+    }
+    match &mut target {
+        PitrTarget::Latest if exclusive => {
+            return Err("--exclusive requires a recovery target".to_owned());
+        }
+        PitrTarget::Latest => {}
+        PitrTarget::TargetLsn { inclusive, .. }
+        | PitrTarget::TargetTimeUs { inclusive, .. }
+        | PitrTarget::TargetTxId { inclusive, .. } => *inclusive = !exclusive,
+    }
     Ok(CliCommand::Restore {
         backup_dir,
         target_dir,
+        pitr: archive_dir.map(|dir| {
+            (
+                dir,
+                PitrRestoreOptions {
+                    target,
+                    live_wal_path,
+                    require_target_reached,
+                },
+            )
+        }),
+    })
+}
+
+fn take_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, String> {
+    let raw = take_flag_value(args, idx, flag)?;
+    raw.parse()
+        .map_err(|_| format!("Invalid {flag} value: '{raw}'"))
+}
+
+fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String> {
+    let mut archive_dir = None;
+    let mut retain_from_lsn = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--wal-archive") {
+            archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive",
+            )?));
+        } else if prune && flag_matches(arg, "--retain-from-lsn") {
+            retain_from_lsn = Some(take_u64_flag(args, &mut i, "--retain-from-lsn")?);
+        } else {
+            return Err(format!("Unknown archive option: {arg}"));
+        }
+        i += 1;
+    }
+    if prune && retain_from_lsn.is_none() {
+        return Err("Missing required option --retain-from-lsn <N>".to_owned());
+    }
+    Ok(CliCommand::Archive {
+        archive_dir: archive_dir
+            .ok_or_else(|| "Missing required option --wal-archive <DIR>".to_owned())?,
+        retain_from_lsn,
     })
 }
 
@@ -384,6 +505,12 @@ fn parse_dump_args(args: &[String]) -> Result<CliCommand, String> {
             return Ok(CliCommand::Help);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else if flag_matches(arg, "--output") {
             output_file = Some(PathBuf::from(take_flag_value(args, &mut i, "--output")?));
         } else {
@@ -412,6 +539,12 @@ fn parse_import_args(args: &[String]) -> Result<CliCommand, String> {
             check_only = true;
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else if flag_matches(arg, "--input") {
             input_file = Some(PathBuf::from(take_flag_value(args, &mut i, "--input")?));
         } else {
@@ -441,6 +574,12 @@ fn parse_single_data_dir_args(args: &[String], cmd_name: &str) -> Result<Option<
             return Ok(None);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else {
             return Err(format!("Unknown {cmd_name} option: {arg}"));
         }
@@ -461,6 +600,12 @@ fn parse_doctor_args(args: &[String]) -> Result<CliCommand, String> {
             return Ok(CliCommand::Help);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else if flag_matches(arg, "--backup-dir") {
             backup_dir = Some(PathBuf::from(take_flag_value(
                 args,
@@ -490,6 +635,12 @@ fn parse_migrate_preview_args(args: &[String]) -> Result<CliCommand, String> {
             return Ok(CliCommand::Help);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else if flag_matches(arg, "--sql") {
             sql = Some(take_flag_value(args, &mut i, "--sql")?.to_owned());
         } else {
@@ -515,6 +666,12 @@ fn parse_auth_upgrade_args(args: &[String]) -> Result<CliCommand, String> {
             clear_conflicting_grants = true;
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else {
             return Err(format!("Unknown auth-upgrade option: {arg}"));
         }
@@ -533,6 +690,8 @@ fn parse_args() -> Result<CliCommand, String> {
         Some("serve") => return parse_serve_args(&args[1..]),
         Some("backup") => return parse_backup_args(&args[1..]),
         Some("restore") => return parse_restore_args(&args[1..]),
+        Some("archive-verify") => return parse_archive_args(&args[1..], false),
+        Some("archive-prune") => return parse_archive_args(&args[1..], true),
         Some("verify") => return parse_verify_args(&args[1..]),
         Some("dump") => return parse_dump_args(&args[1..]),
         Some("import") => return parse_import_args(&args[1..]),
@@ -675,6 +834,19 @@ fn run_serve(config: ServerConfig) -> ExitCode {
     }
 }
 
+fn print_report(report: Result<impl std::fmt::Display, SqlError>) -> ExitCode {
+    match report {
+        Ok(report) => {
+            print!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cmd = match parse_args() {
         Ok(cmd) => cmd,
@@ -705,19 +877,27 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliCommand::Restore {
-            backup_dir,
-            target_dir,
-        } => match restore_backup(&backup_dir, &target_dir) {
-            Ok(report) => {
-                print!("{report}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
-            }
+        CliCommand::Restore { backup_dir, target_dir, pitr } => match pitr {
+            Some((archive_dir, opts)) => print_report(restore_backup_pitr(backup_dir, archive_dir, target_dir, &opts)),
+            None => print_report(restore_backup(backup_dir, target_dir)),
         },
+        CliCommand::Archive { archive_dir, retain_from_lsn: Some(lsn) } => {
+            print_report(prune_wal_archive_dir(archive_dir, lsn).map(|report| format!(
+                "removed_generations: {:?}\nretained_segments: {}\nfreed_bytes: {}\n",
+                report.removed_generations, report.retained_segments, report.freed_bytes
+            )))
+        }
+        CliCommand::Archive { archive_dir, retain_from_lsn: None } => {
+            print_report(verify_wal_archive_dir(archive_dir).and_then(|report| {
+                if !report.verified {
+                    return Err(SqlError::storage(format!(
+                        "WAL archive failed continuity verification (missing generations: {:?}, errors: {:?})",
+                        report.missing_generations, report.continuity_errors
+                    )));
+                }
+                Ok(format!("segments: {}\ntotal_bytes: {}\nverified: true\n", report.segments.len(), report.total_bytes))
+            }))
+        }
         CliCommand::Verify { backup_dir } => match verify_backup(&backup_dir) {
             Ok(report) => {
                 print!("{report}");

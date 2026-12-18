@@ -7,7 +7,7 @@ pub mod tx;
 pub mod wal;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -39,7 +39,8 @@ use crate::storage::tx::{
     WriteGate,
 };
 use crate::storage::wal::{
-    FileWalStore, MemWalStore, RecoveryReport, WAL_HEADER_SIZE, WalHeader, WalStore,
+    ArchivingWalStore, FileWalStore, MemWalStore, RecoveryReport, WAL_HEADER_SIZE,
+    WalArchiveConfig, WalHeader, WalStore,
 };
 use crate::types::{ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, Value};
 
@@ -296,11 +297,13 @@ pub fn build_secondary_index_key(
 pub type KeyedRow = (Vec<u8>, Vec<Value>);
 
 /// Configuration parameters for opening a persistent Stage 4 store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistentStoreConfig {
     pub max_cached_pages: usize,
     pub max_tx_dirty_pages: usize,
     pub checkpoint_wal_bytes: u64,
+    /// Archive completed WAL generations here before recycling the live WAL.
+    pub wal_archive_dir: Option<PathBuf>,
 }
 
 impl Default for PersistentStoreConfig {
@@ -309,6 +312,7 @@ impl Default for PersistentStoreConfig {
             max_cached_pages: DEFAULT_MAX_CACHED_PAGES,
             max_tx_dirty_pages: DEFAULT_MAX_TX_DIRTY_PAGES,
             checkpoint_wal_bytes: DEFAULT_CHECKPOINT_WAL_BYTES,
+            wal_archive_dir: None,
         }
     }
 }
@@ -473,6 +477,13 @@ impl PersistentStore {
         mut wal_store: Box<dyn WalStore>,
         config: PersistentStoreConfig,
     ) -> Result<(Self, RecoveryReport), StorageError> {
+        let archiving = config.wal_archive_dir.is_some();
+        if let Some(dir) = config.wal_archive_dir {
+            wal_store = Box::new(ArchivingWalStore::new(
+                wal_store,
+                WalArchiveConfig::new(dir),
+            )?);
+        }
         // 1. Crash recovery runs on raw stores BEFORE Pager::open() validates Page 0!
         let recovery_start = Instant::now();
         let report = wal::recover(page_store.as_mut(), wal_store.as_mut())?;
@@ -494,10 +505,20 @@ impl PersistentStore {
             decode_catalog(&payload, total_pages, catalog_root)?
         };
 
-        // 3. Initialize a fresh 32-byte WAL header if the WAL file was newly created or 0 bytes.
+        let mut wal_generation = report.wal_generation;
         if report.needs_wal_init {
-            let hdr = WalHeader::new(report.wal_generation).encode();
-            wal_store.reset(&hdr)?;
+            wal_store.reset(&WalHeader::new(wal_generation).encode())?;
+        } else if archiving
+            && report
+                .trailing_checkpoint_lsn
+                .is_some_and(|lsn| lsn == pager.superblock().checkpoint_lsn)
+        {
+            // A crash can leave a synced checkpoint and a fully or partially published archive.
+            // Finish that recycle before a new writer can change the generation's bytes.
+            wal_generation = wal_generation
+                .checked_add(1)
+                .ok_or_else(|| StorageError::CorruptWal("WAL generation exhausted".into()))?;
+            wal_store.reset(&WalHeader::new(wal_generation).encode())?;
         }
 
         let wal_len = wal_store.len()?;
@@ -508,7 +529,7 @@ impl PersistentStore {
         let wal = Arc::new(WalCoordinator::new(
             wal_store,
             Arc::clone(&write_gate),
-            report.wal_generation,
+            wal_generation,
             next_lsn,
             next_tx_id,
             synced_lsn,
@@ -7354,7 +7375,7 @@ mod tests {
             ..PersistentStoreConfig::default()
         };
         {
-            let mut store = PersistentStore::open_with_config(&dir.0, tiny_cfg)
+            let mut store = PersistentStore::open_with_config(&dir.0, tiny_cfg.clone())
                 .expect("open with 2-page dirty limit");
             let mut ov = store.begin_overlay().expect("begin drop overlay");
             store

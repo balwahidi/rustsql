@@ -1,6 +1,7 @@
 # Block R1 — Point-in-Time Recovery (PITR) & WAL Archiving
 
-> **Status:** Phase 1 Core Implemented in Draft PR #14 (Zero File Overlap with PR #13 / Block O)  
+> **Status** — Phases 1 and 2 implemented in Draft PR #14.
+>
 > **Base Commit:** `main` @ `40ae719`  
 > **Target Crate:** `rustsql` (`edition = "2024"`, `#![forbid(unsafe_code)]`, `--locked`)  
 > **Roadmap Ref:** Tier 3 — Block R1 (*Continuous WAL Archiving & Point-in-Time Recovery*)
@@ -14,7 +15,7 @@ Because **PR #13 (Block O — Observability)** is actively executing in parallel
 | Phase | Files Touched | Overlap with PR #13 | Scope |
 |---|---|---|---|
 | **Phase 1 (Implemented in PR #14 Draft now)** | `docs/BLOCK_R1_PITR_PLAN.md`, `src/storage/wal.rs`, `src/admin.rs`, `tests/block_r1_pitr.rs` | **0 files** | Complete WAL `CommitTimed` frame codec, `ArchivingWalStore` decorator, atomic SHA-256 segment archiver/verifier/pruner, multi-segment `recover_to_target` PITR engine, backward-compatible `BackupManifest` PITR metadata, end-to-end `restore_backup_pitr`, and 12+ integration/fault-injection tests. |
-| **Phase 2 (Post-PR #13 rebase onto `main`)** | `src/storage/tx.rs`, `src/storage/mod.rs`, `src/server.rs`, `src/main.rs`, `src/lib.rs`, `COMPATIBILITY.md`, `tests/stage4_transactions_wal.rs` | Wired after PR #13 merges | Emit `CommitTimed` on live commits in `WalCoordinator`, add `PersistentStoreConfig::wal_archive_dir`, wire `rustsql serve --wal-archive-dir`, `rustsql restore --wal-archive --target-lsn/--target-time/--target-tx`, `rustsql archive-verify`, `rustsql archive-prune`, re-export public symbols in `src/lib.rs`, update `COMPATIBILITY.md`. |
+| **Phase 2 (Live integration)** | `src/storage/tx.rs`, `src/storage/mod.rs`, `src/server.rs`, `src/main.rs`, `src/lib.rs`, `COMPATIBILITY.md`, `tests/stage4_transactions_wal.rs` | Shared integration files | Emit `CommitTimed` on live commits in `WalCoordinator`, add `PersistentStoreConfig::wal_archive_dir`, wire `rustsql serve --wal-archive-dir`, `rustsql restore --wal-archive --target-lsn/--target-time/--target-tx`, `rustsql archive-verify`, `rustsql archive-prune`, re-export public symbols in `src/lib.rs`, update `COMPATIBILITY.md`. |
 
 ---
 
@@ -67,7 +68,7 @@ Older v1/v2/v3 manifests lacking these optional fields continue parsing and rest
 - `PitrTarget::Latest` — replay all valid committed transactions across every contiguous archived segment (plus optional live WAL tail).
 - `PitrTarget::TargetLsn { lsn: u64, inclusive: bool }` — stop at the last committed transaction whose `commit_lsn <= lsn` (or `< lsn` when `inclusive == false`).
 - `PitrTarget::TargetTimeUs { ts_us: i64, inclusive: bool }` — stop at the last committed transaction whose `commit_ts_us <= ts_us` (or `< ts_us` when `inclusive == false`).
-- `PitrTarget::TargetTxId { tx_id: u64, inclusive: bool }` — stop at the last committed transaction whose `tx_id <= tx_id` (or `< tx_id` when `inclusive == false`). *(Note: `TargetLsn` and `TargetTimeUs` are globally monotonic across restarts; `TargetTxId` is monotonic within a single continuous server lifetime.)*
+- `PitrTarget::TargetTxId { tx_id: u64, inclusive: bool }` — stop at the last committed transaction whose `tx_id <= tx_id` (or `< tx_id` when `inclusive == false`). LSNs order the timeline across restarts. UTC timestamps come from the wall clock and time recovery rejects detected clock regressions. Transaction IDs are scoped to one continuous server lifetime.
 
 ### 3.2 Fail-Closed Safety Invariants
 1. **No Backward Rollback Past Base Backup:** If `TargetLsn` is `< base_checkpoint_lsn` (or `TargetTimeUs` is strictly `< backup_ts_us` when known), fail closed rather than silently returning a later state.
@@ -86,9 +87,9 @@ Older v1/v2/v3 manifests lacking these optional fields continue parsing and rest
 
 ---
 
-## 4. Phase 2 Checklist (After PR #13 Merges to `main`)
+## 4. Phase 2 Integration
 
-Once PR #13 is merged into `main`, rebase `feat/block-r1-pitr-wal-archiving` onto `main` and add the final ~80 lines of CLI/Server wiring:
+Phase 2 was implemented directly on the feature branch while PR #13 was open. Integration points follow.
 1. **`src/storage/tx.rs`**: Switch `encode_commit_frame` -> `encode_commit_timed_frame(..., current_utc_datetime_us_precise())` so every live commit automatically carries a microsecond UTC timestamp for `--target-time` PITR.
 2. **`src/storage/mod.rs`**: Add `pub wal_archive_dir: Option<PathBuf>` to `PersistentStoreConfig` and wrap `FileWalStore` with `ArchivingWalStore` when `Some`.
 3. **`src/server.rs`**: Add `pub wal_archive_dir: Option<PathBuf>` to `ServerConfig` and forward to `Catalog::open_with_config`.

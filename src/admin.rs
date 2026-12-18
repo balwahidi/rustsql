@@ -3626,13 +3626,9 @@ pub fn restore_backup_pitr(
         )));
     }
 
-    // 4. Reject target timestamp strictly before base backup timestamp (when commit timestamps
-    //    follow the backup wall clock monotonically).
+    // 4. Older retained segments do not move the base backup's time boundary.
     if let (PitrTarget::TargetTimeUs { ts_us, inclusive }, Some(backup_ts_us)) =
         (opts.target, manifest.backup_ts_us)
-        && archive_report
-            .min_commit_ts_us
-            .is_none_or(|min_ts| min_ts >= backup_ts_us)
         && (ts_us < backup_ts_us || (!inclusive && ts_us == backup_ts_us))
     {
         return Err(SqlError::storage(format!(

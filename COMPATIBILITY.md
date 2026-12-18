@@ -275,7 +275,19 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 
 ---
 
-## 7. Explicit Unsupported List
+## 7. Point-in-time recovery and WAL archiving
+
+RustSQL uses its own WAL and backup format. This workflow requires a RustSQL base backup and WAL from the same timeline.
+
+- Start a persistent server with `rustsql serve ... --data-dir <DIR> --wal-archive-dir <ARCHIVE>`. Checkpoint recycling publishes a generation and its SHA-256 sidecar before resetting the live WAL. An archive error leaves the live WAL in place and halts further writes. Address the archive error before reopening with the same configuration.
+- Create a quiescent base backup with `rustsql backup --data-dir <DIR> --output <BACKUP>`. The offline backup command may checkpoint the source using its default configuration. If retaining an earlier PITR chain, finish the pending checkpoint through an archive-enabled catalog before running the backup.
+- Restore into a fresh or empty target with `rustsql restore --backup-dir <BACKUP> --target-dir <TARGET> --wal-archive <ARCHIVE>`. Omit the recovery target to replay all supplied generations. Add `--live-wal <PATH>` to include a quiescent copy of the uncheckpointed tail.
+- Choose at most one of `--target-lsn <N>`, `--target-time <UTC>` and `--target-tx <N>`. Targets are inclusive by default. Use `--exclusive` to stop before the boundary. Supply enough WAL to reach the requested boundary. UTC timestamps accept `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`. Time recovery rejects legacy commits without timestamps before the boundary and detected backward clock steps in the replay range. Use transaction IDs within one continuous server lifetime and use LSNs for an unambiguous target across restarts.
+- Use `rustsql archive-verify --wal-archive <ARCHIVE>` to check the sidecars, contents and continuity. Use `rustsql archive-prune --wal-archive <ARCHIVE> --retain-from-lsn <N>` to remove verified whole generations strictly older than the cutoff. Choose the cutoff using the oldest base backup you intend to restore. Use a separate archive for each timeline, including a database resumed from a PITR restore, and quiesce archive writes during restore, verification or pruning.
+
+Plain `rustsql restore` without an archive continues to restore the base backup alone.
+
+## 8. Explicit Unsupported List
 
 The following MySQL 8.4 features are **currently unsupported** and fail explicitly where encountered:
 

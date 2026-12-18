@@ -763,6 +763,8 @@ pub struct RecoveryReport {
     pub discarded_uncommitted_txs: u64,
     pub truncated_tail_bytes: u64,
     pub needs_wal_init: bool,
+    /// If the recovered WAL ends in a checkpoint, the LSN stored in that frame.
+    pub trailing_checkpoint_lsn: Option<u64>,
 }
 
 struct ParsedFrame {
@@ -976,6 +978,7 @@ pub fn recover(
             discarded_uncommitted_txs: 0,
             truncated_tail_bytes: 0,
             needs_wal_init: true,
+            trailing_checkpoint_lsn: None,
         });
     }
 
@@ -1008,6 +1011,7 @@ pub fn recover(
     let mut max_tx_id = 0u64;
     let mut max_wal_cp_lsn = 0u64;
     let mut last_valid_commit_end = WAL_HEADER_SIZE;
+    let mut trailing_checkpoint_lsn = None;
 
     enum CommittedPageOp {
         Fpi {
@@ -1096,6 +1100,7 @@ pub fn recover(
                             replayed_txs += 1;
                         }
                         last_committed_lsn = frame.lsn;
+                        trailing_checkpoint_lsn = None;
                         last_valid_commit_end = pos + frame.total_len;
                     }
                     WalFrameKind::Rollback => {
@@ -1107,6 +1112,7 @@ pub fn recover(
                         max_tx_id = max_tx_id.max(frame.tx_id);
                         pending_ops.remove(&frame.tx_id);
                         last_committed_lsn = frame.lsn;
+                        trailing_checkpoint_lsn = None;
                         last_valid_commit_end = pos + frame.total_len;
                     }
                     WalFrameKind::Checkpoint => {
@@ -1121,6 +1127,7 @@ pub fn recover(
                             u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
                         max_wal_cp_lsn = max_wal_cp_lsn.max(cp_lsn);
                         last_committed_lsn = frame.lsn;
+                        trailing_checkpoint_lsn = Some(cp_lsn);
                         last_valid_commit_end = pos + frame.total_len;
                     }
                 }
@@ -1313,6 +1320,7 @@ pub fn recover(
         discarded_uncommitted_txs,
         truncated_tail_bytes,
         needs_wal_init: false,
+        trailing_checkpoint_lsn,
     })
 }
 
@@ -2516,6 +2524,8 @@ pub fn recover_to_target(
     let mut stopped_at_tx_id = 0u64;
     let mut stopped_at_ts_us: Option<i64> = None;
     let mut stopped_by_target = false;
+    let timed_target = matches!(target, PitrTarget::TargetTimeUs { .. });
+    let mut previous_commit_ts = None;
     let mut target_reached = matches!(target, PitrTarget::Latest)
         || matches!(target, PitrTarget::TargetLsn { lsn, inclusive: true } if lsn == base_checkpoint_lsn);
     let mut max_seen_gen = ordered.last().map_or(1, |(g, _)| *g);
@@ -2531,9 +2541,7 @@ pub fn recover_to_target(
         discarded_uncommitted_txs += summary.uncommitted_txs;
 
         // Cross-segment continuity check (strict: never skip missing LSNs!).
-        if let Some((prev_gen, prev_last, prev_cp, prev_ended_cp)) = prev_seg_info
-            && !stopped_by_target
-        {
+        if let Some((prev_gen, prev_last, prev_cp, prev_ended_cp)) = prev_seg_info {
             check_cross_segment_continuity(
                 prev_gen,
                 prev_last,
@@ -2570,7 +2578,7 @@ pub fn recover_to_target(
             prev_seg_info = Some((wal_gen, prev_last, prev_cp, prev_ended_cp));
         }
 
-        if stopped_by_target {
+        if stopped_by_target && !timed_target {
             skipped_txs_after_target += summary.committed_txs;
             continue;
         }
@@ -2586,6 +2594,12 @@ pub fn recover_to_target(
                     "unexpected frame parse error inside validated WAL generation {wal_gen} at offset {pos}"
                 )));
             };
+            if stopped_by_target
+                && !matches!(frame.kind, WalFrameKind::Commit | WalFrameKind::CommitTimed)
+            {
+                pos += frame.total_len;
+                continue;
+            }
             match frame.kind {
                 WalFrameKind::FpiPage => {
                     let mut page = Box::new([0u8; PAGE_SIZE]);
@@ -2632,10 +2646,17 @@ pub fn recover_to_target(
                         continue;
                     }
 
-                    if stopped_by_target {
-                        if ops.is_some() {
-                            skipped_txs_after_target += 1;
+                    if timed_target && let Some(ts) = commit_ts_us {
+                        if previous_commit_ts.is_some_and(|prev| ts < prev) {
+                            return Err(StorageError::CorruptWal(format!(
+                                "commit timestamps move backward at LSN {}; use an LSN recovery target",
+                                frame.lsn
+                            )));
                         }
+                        previous_commit_ts = Some(ts);
+                    }
+                    if stopped_by_target {
+                        skipped_txs_after_target += 1;
                         pos += frame.total_len;
                         continue;
                     }
@@ -2815,7 +2836,13 @@ pub fn archive_wal_bytes(
         if !meta_path.exists() {
             let meta_json = serialize_segment_meta_json(&meta);
             write_file_atomic_new(archive_dir, &meta_name, meta_json.as_bytes())?;
+        } else if parse_segment_meta_json(&fs::read_to_string(&meta_path)?)? != meta {
+            return Err(StorageError::CorruptWal(format!(
+                "archived WAL metadata differs for generation {}",
+                summary.wal_generation
+            )));
         }
+        sync_dir_best_effort(archive_dir)?;
         return Ok(meta);
     }
 
