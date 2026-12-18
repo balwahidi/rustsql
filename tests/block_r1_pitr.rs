@@ -1,0 +1,974 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustsql::admin::{
+    PitrRestoreOptions, archive_live_wal_snapshot, backup_data_dir, parse_pitr_timestamp_utc,
+    prune_wal_archive_dir, restore_backup, restore_backup_pitr, verify_wal_archive_dir,
+};
+use rustsql::storage::format::{
+    PAGE_SIZE, PageHeader, PageType, Superblock, stamp_page_lsn_and_checksum,
+};
+use rustsql::storage::pager::{FilePageStore, MemPageStore, PageStore};
+use rustsql::storage::wal::{
+    ArchivingWalStore, FileWalStore, MemWalStore, PitrTarget, WAL_FILE_NAME, WAL_FRAME_HEADER_SIZE,
+    WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalArchiveConfig, WalFrameKind, WalHeader, WalStore,
+    archive_wal_bytes, encode_checkpoint_frame, encode_commit_frame, encode_commit_timed_frame,
+    encode_fpi_frame, encode_page_delta, encode_page_delta_frame, inspect_wal_bytes,
+    list_archived_segments, recover, recover_to_target, verify_wal_archive, wal_archive_file_name,
+    wal_archive_meta_name,
+};
+use rustsql::{
+    Catalog, PersistentStore, PersistentStoreConfig, QueryOutput, Session, SessionConfig, Value,
+};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("rustsql_r1_{prefix}_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn exec_ok(session: &mut Session, sql: &str) {
+    session
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("SQL failed: `{sql}` -> {e}"));
+}
+
+fn query_rows(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+    match session
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("SQL query failed: `{sql}` -> {e}"))
+    {
+        QueryOutput::Rows { rows, .. } => rows,
+        other => panic!("expected Rows for `{sql}`, got {other:?}"),
+    }
+}
+
+/// Opens a persistent `Session` whose `FileWalStore` is wrapped in `ArchivingWalStore`,
+/// automatically archiving every WAL generation into `archive_dir` on every checkpoint.
+fn open_archiving_session(data_dir: &Path, archive_dir: &Path) -> Session {
+    let page_store = FilePageStore::open(data_dir).expect("open FilePageStore");
+    let raw_wal = FileWalStore::open(data_dir).expect("open FileWalStore");
+    let archiving_wal =
+        ArchivingWalStore::new(Box::new(raw_wal), WalArchiveConfig::new(archive_dir))
+            .expect("wrap ArchivingWalStore");
+    let (store, _report) = PersistentStore::open_with_stores(
+        Box::new(page_store),
+        Box::new(archiving_wal),
+        PersistentStoreConfig::default(),
+    )
+    .expect("open PersistentStore with ArchivingWalStore");
+    let catalog = Catalog::from_persistent_store(store);
+    Session::with_owned_catalog(SessionConfig::default(), catalog)
+}
+
+/// Rewrites every legacy `Commit` frame in a valid WAL byte slice into a `CommitTimed` frame
+/// carrying timestamps from `timestamps` (in commit order), recomputing generation-salted CRCs.
+/// Used to deterministically test `--target-time` PITR across real SQL-generated WAL segments.
+fn stamp_wal_commits_with_timestamps(wal_bytes: &[u8], timestamps: &[i64]) -> Vec<u8> {
+    let hdr = WalHeader::decode_and_verify(wal_bytes).expect("valid WAL header");
+    let wal_gen = hdr.wal_generation;
+    let summary = inspect_wal_bytes(wal_bytes).expect("valid WAL");
+
+    let mut out = Vec::with_capacity(summary.valid_bytes + timestamps.len() * 8);
+    out.extend_from_slice(&wal_bytes[..WAL_HEADER_SIZE]);
+
+    let mut pos = WAL_HEADER_SIZE;
+    let mut ts_idx = 0usize;
+    while pos < summary.valid_bytes {
+        let lsn = u64::from_le_bytes(wal_bytes[pos + 4..pos + 12].try_into().unwrap());
+        let tx_id = u64::from_le_bytes(wal_bytes[pos + 12..pos + 20].try_into().unwrap());
+        let kind = WalFrameKind::from_u8(wal_bytes[pos + 20]).expect("valid kind");
+        let payload_len =
+            u32::from_le_bytes(wal_bytes[pos + 28..pos + 32].try_into().unwrap()) as usize;
+        let total_len = WAL_FRAME_OVERHEAD + payload_len;
+
+        if kind == WalFrameKind::Commit {
+            let ts = timestamps[ts_idx];
+            ts_idx += 1;
+            encode_commit_timed_frame(&mut out, wal_gen, lsn, tx_id, ts);
+        } else {
+            out.extend_from_slice(&wal_bytes[pos..pos + total_len]);
+        }
+        pos += total_len;
+    }
+    assert_eq!(
+        ts_idx,
+        timestamps.len(),
+        "timestamp count must match commit count"
+    );
+    out
+}
+
+fn make_valid_leaf(page_id: u32, lsn: u64, fill: u8) -> [u8; PAGE_SIZE] {
+    let mut page = [fill; PAGE_SIZE];
+    let mut hdr = PageHeader::new(PageType::BTreeLeaf, page_id);
+    hdr.lsn = lsn;
+    hdr.encode(&mut page);
+    stamp_page_lsn_and_checksum(&mut page, lsn);
+    page
+}
+
+#[test]
+fn test_commit_timed_frame_encode_decode_and_legacy_compat() {
+    let mut ps = MemPageStore::new();
+    let mut sb = Superblock::new_empty();
+    sb.total_pages = 2;
+    let p0 = sb.encode_page_with_lsn(1);
+    let p1_v1 = make_valid_leaf(1, 2, 0xAA);
+    let p1_v2 = make_valid_leaf(1, 4, 0xBB);
+
+    let mut wal_bytes = Vec::new();
+    wal_bytes.extend_from_slice(&WalHeader::new(1).encode());
+    // Tx 1: legacy untimestamped Commit
+    encode_fpi_frame(&mut wal_bytes, 1, 1, 1, 0, &p0);
+    encode_fpi_frame(&mut wal_bytes, 1, 2, 1, 1, &p1_v1);
+    encode_commit_frame(&mut wal_bytes, 1, 3, 1);
+    // Tx 2: CommitTimed with exact UTC timestamp
+    let ts_2 = parse_pitr_timestamp_utc("2026-12-18T12:00:00.123456Z").expect("parse UTC");
+    encode_fpi_frame(&mut wal_bytes, 1, 4, 2, 1, &p1_v2);
+    encode_commit_timed_frame(&mut wal_bytes, 1, 5, 2, ts_2);
+
+    let summary = inspect_wal_bytes(&wal_bytes).expect("inspect mixed WAL");
+    assert_eq!(summary.wal_generation, 1);
+    assert_eq!(summary.first_lsn, 1);
+    assert_eq!(summary.last_lsn, 5);
+    assert_eq!(summary.committed_txs, 2);
+    assert_eq!(summary.first_commit_lsn, 3);
+    assert_eq!(summary.last_commit_lsn, 5);
+    assert_eq!(summary.first_commit_ts_us, Some(ts_2));
+    assert_eq!(summary.last_commit_ts_us, Some(ts_2));
+    assert!(summary.has_untimestamped_commits);
+
+    // Standard crash recovery must replay BOTH legacy Commit and CommitTimed frames!
+    let mut ws = MemWalStore::new();
+    ws.append(&wal_bytes).expect("append wal");
+    let report = recover(&mut ps, &mut ws).expect("recover mixed WAL");
+    assert_eq!(report.replayed_txs, 2);
+    assert_eq!(report.last_lsn, 5);
+
+    let mut got_p1 = [0u8; PAGE_SIZE];
+    ps.read_page(1, &mut got_p1).expect("read p1");
+    assert_eq!(got_p1, p1_v2);
+}
+
+#[test]
+fn test_archiving_wal_store_multi_generation_checkpoint_archiving() {
+    let data = TempDirGuard::new("arch_multi_data");
+    let archive = TempDirGuard::new("arch_multi_wal");
+
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        exec_ok(
+            &mut s,
+            "CREATE TABLE accounts (id INT PRIMARY KEY, balance INT NOT NULL);",
+        );
+        exec_ok(&mut s, "INSERT INTO accounts VALUES (1, 100), (2, 200);");
+        s.flush().expect("checkpoint gen 1 -> archives gen 1");
+
+        exec_ok(&mut s, "UPDATE accounts SET balance = 150 WHERE id = 1;");
+        s.flush().expect("checkpoint gen 2 -> archives gen 2");
+
+        exec_ok(&mut s, "INSERT INTO accounts VALUES (3, 300);");
+        s.flush().expect("checkpoint gen 3 -> archives gen 3");
+    }
+
+    let report = verify_wal_archive_dir(archive.path()).expect("verify archive");
+    assert!(report.verified, "archive should be continuous and verified");
+    assert!(report.missing_generations.is_empty());
+    assert!(report.continuity_errors.is_empty());
+    assert_eq!(report.segments.len(), 3);
+    assert_eq!(report.segments[0].wal_generation, 1);
+    assert_eq!(report.segments[1].wal_generation, 2);
+    assert_eq!(report.segments[2].wal_generation, 3);
+    assert!(report.segments.iter().all(|m| m.ended_with_checkpoint));
+    assert!(report.min_lsn.unwrap() >= 1);
+    assert!(report.max_lsn.unwrap() > report.min_lsn.unwrap());
+}
+
+#[test]
+fn test_archiving_wal_store_fail_closed_on_archive_error() {
+    let tmp = TempDirGuard::new("arch_fail_closed");
+    // Create a regular FILE where `archive_dir` is expected -> writing inside it MUST fail!
+    let bad_archive_path = tmp.path().join("not_a_directory");
+    fs::write(&bad_archive_path, b"blocker file").expect("write blocker");
+
+    // Constructor itself fails closed when archive_dir is not a directory.
+    let err = ArchivingWalStore::new(
+        Box::new(MemWalStore::new()),
+        WalArchiveConfig::new(&bad_archive_path),
+    );
+    assert!(err.is_err(), "non-directory archive path must fail");
+
+    // Now test failure DURING reset() after construction:
+    let archive_dir = tmp.path().join("archive");
+    let mut mem_wal = MemWalStore::new();
+    let mut sb = Superblock::new_empty();
+    sb.total_pages = 2;
+    let p0 = sb.encode_page_with_lsn(1);
+    let mut wal_bytes = Vec::new();
+    wal_bytes.extend_from_slice(&WalHeader::new(1).encode());
+    encode_fpi_frame(&mut wal_bytes, 1, 1, 1, 0, &p0);
+    encode_commit_frame(&mut wal_bytes, 1, 2, 1);
+    mem_wal.append(&wal_bytes).expect("append valid WAL");
+
+    let mut store = ArchivingWalStore::new(Box::new(mem_wal), WalArchiveConfig::new(&archive_dir))
+        .expect("init archiving store");
+
+    // Replace archive_dir with a regular file BEFORE reset() to simulate archive failure!
+    fs::remove_dir_all(&archive_dir).expect("remove dir");
+    fs::write(&archive_dir, b"corrupt target").expect("replace with file");
+
+    let new_hdr = WalHeader::new(2).encode();
+    let reset_err = store.reset(&new_hdr);
+    assert!(
+        reset_err.is_err(),
+        "reset MUST fail closed when archiving fails"
+    );
+
+    // Live WAL MUST NOT have been truncated or reset!
+    assert_eq!(
+        store.len().expect("live wal len"),
+        wal_bytes.len() as u64,
+        "live WAL must remain intact after failed archive"
+    );
+    let live_after = store.read_all().expect("read intact live WAL");
+    assert_eq!(live_after, wal_bytes);
+}
+
+#[test]
+fn test_archiving_wal_store_rejects_divergent_generation_overwrite() {
+    let archive = TempDirGuard::new("arch_divergent");
+    let mut sb = Superblock::new_empty();
+    sb.total_pages = 2;
+    let p0 = sb.encode_page_with_lsn(1);
+    let leaf_a = make_valid_leaf(1, 2, 0x11);
+    let leaf_b = make_valid_leaf(1, 2, 0x22);
+
+    let mut wal_a = Vec::new();
+    wal_a.extend_from_slice(&WalHeader::new(1).encode());
+    encode_fpi_frame(&mut wal_a, 1, 1, 1, 0, &p0);
+    encode_fpi_frame(&mut wal_a, 1, 2, 1, 1, &leaf_a);
+    encode_commit_frame(&mut wal_a, 1, 3, 1);
+
+    let mut wal_b = Vec::new();
+    wal_b.extend_from_slice(&WalHeader::new(1).encode());
+    encode_fpi_frame(&mut wal_b, 1, 1, 1, 0, &p0);
+    encode_fpi_frame(&mut wal_b, 1, 2, 1, 1, &leaf_b);
+    encode_commit_frame(&mut wal_b, 1, 3, 1);
+
+    // First archive succeeds.
+    let meta1 = archive_wal_bytes(archive.path(), &wal_a).expect("archive gen 1");
+    // Idempotent retry with identical bytes succeeds.
+    let meta2 = archive_wal_bytes(archive.path(), &wal_a).expect("idempotent retry");
+    assert_eq!(meta1.sha256, meta2.sha256);
+
+    // Divergent timeline with the SAME generation MUST fail closed!
+    let err = archive_wal_bytes(archive.path(), &wal_b)
+        .expect_err("divergent generation overwrite must fail closed");
+    assert!(
+        err.to_string().contains("divergent"),
+        "expected divergent error, got: {err}"
+    );
+}
+
+#[test]
+fn test_pitr_restore_target_lsn_inclusive_and_exclusive_recovers_accidental_drop() {
+    let data = TempDirGuard::new("pitr_lsn_data");
+    let backup = TempDirGuard::new("pitr_lsn_backup");
+    let archive = TempDirGuard::new("pitr_lsn_archive");
+    let target_incl = TempDirGuard::new("pitr_lsn_target_incl");
+    let target_excl = TempDirGuard::new("pitr_lsn_target_excl");
+
+    // 1. Seed initial database (parent + child FK + secondary index) and take base backup.
+    {
+        let mut s = Session::open(data.path()).expect("open seed session");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE users (id INT PRIMARY KEY, email VARCHAR(64) NOT NULL, INDEX idx_email (email));",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NOT NULL, amount INT NOT NULL, FOREIGN KEY (user_id) REFERENCES users(id));",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO users VALUES (1, 'alice@example.com'), (2, 'bob@example.com');",
+        );
+        exec_ok(&mut s, "INSERT INTO orders VALUES (10, 1, 500);");
+        s.flush().expect("flush seed");
+    }
+
+    let manifest = backup_data_dir(data.path(), backup.path()).expect("take base backup");
+    assert!(manifest.backup_lsn.unwrap_or(0) > 0);
+    assert!(manifest.wal_generation.unwrap_or(0) >= 2);
+    assert!(manifest.backup_ts_us.is_some());
+
+    // 2. Run 4 post-backup transactions across 3 archived WAL generations — tx #4 is an accidental DROP TABLE!
+    let lsn_after_tx1;
+    let lsn_after_tx2;
+    let lsn_after_tx3;
+    let lsn_after_drop;
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        // Generation G_base: tx 1 + tx 2
+        exec_ok(&mut s, "INSERT INTO orders VALUES (11, 2, 750);");
+        lsn_after_tx1 = s
+            .catalog()
+            .persistent_store()
+            .expect("wal")
+            .wal_metrics()
+            .synced_lsn;
+        exec_ok(&mut s, "UPDATE orders SET amount = 550 WHERE id = 10;");
+        lsn_after_tx2 = s
+            .catalog()
+            .persistent_store()
+            .expect("wal")
+            .wal_metrics()
+            .synced_lsn;
+        s.flush().expect("checkpoint #1 -> archives base gen");
+
+        // Generation G_base + 1: tx 3
+        exec_ok(&mut s, "INSERT INTO users VALUES (3, 'carol@example.com');");
+        exec_ok(&mut s, "INSERT INTO orders VALUES (12, 3, 999);");
+        lsn_after_tx3 = s
+            .catalog()
+            .persistent_store()
+            .expect("wal")
+            .wal_metrics()
+            .synced_lsn;
+        s.flush().expect("checkpoint #2 -> archives gen+1");
+
+        // Generation G_base + 2: accidental DROP TABLE orders!
+        exec_ok(&mut s, "DROP TABLE orders;");
+        lsn_after_drop = s
+            .catalog()
+            .persistent_store()
+            .expect("wal")
+            .wal_metrics()
+            .synced_lsn;
+        s.flush().expect("checkpoint #3 -> archives gen+2");
+    }
+    assert!(
+        lsn_after_tx1 < lsn_after_tx2
+            && lsn_after_tx2 < lsn_after_tx3
+            && lsn_after_tx3 < lsn_after_drop
+    );
+
+    // 3. PITR restore INCLUSIVE to `lsn_after_tx3` (immediately before accidental DROP TABLE!).
+    let report_incl = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target_incl.path(),
+        &PitrRestoreOptions::to_lsn(lsn_after_tx3, true),
+    )
+    .expect("PITR restore inclusive to before DROP TABLE");
+
+    assert!(report_incl.verified);
+    assert!(report_incl.integrity_ok);
+    assert!(report_incl.fk_integrity_ok);
+    assert!(report_incl.recovery.target_reached);
+    assert_eq!(report_incl.recovery.stopped_at_lsn, lsn_after_tx3);
+    assert!(
+        report_incl.recovery.skipped_txs_after_target >= 1,
+        "DROP TABLE commits (catalog drop + deferred page reclaim) must be skipped after target"
+    );
+
+    let mut restored_incl = Session::open(target_incl.path()).expect("open PITR restored DB");
+    let orders_rows = query_rows(
+        &mut restored_incl,
+        "SELECT id, user_id, amount FROM orders ORDER BY id;",
+    );
+    assert_eq!(
+        orders_rows,
+        vec![
+            vec![Value::Int(10), Value::Int(1), Value::Int(550)],
+            vec![Value::Int(11), Value::Int(2), Value::Int(750)],
+            vec![Value::Int(12), Value::Int(3), Value::Int(999)],
+        ]
+    );
+    // Secondary index lookup on users(email) works identically!
+    let carol = query_rows(
+        &mut restored_incl,
+        "SELECT id FROM users WHERE email = 'carol@example.com';",
+    );
+    assert_eq!(carol, vec![vec![Value::Int(3)]]);
+
+    // 4. PITR restore EXCLUSIVE to `lsn_after_tx2` (so tx1 IS replayed, tx2 UPDATE is NOT!).
+    let report_excl = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target_excl.path(),
+        &PitrRestoreOptions::to_lsn(lsn_after_tx2, false),
+    )
+    .expect("PITR restore exclusive to tx2");
+
+    assert!(report_excl.verified);
+    assert_eq!(report_excl.recovery.stopped_at_lsn, lsn_after_tx1);
+    let mut restored_excl = Session::open(target_excl.path()).expect("open exclusive restored DB");
+    let excl_orders = query_rows(
+        &mut restored_excl,
+        "SELECT id, amount FROM orders ORDER BY id;",
+    );
+    assert_eq!(
+        excl_orders,
+        vec![
+            vec![Value::Int(10), Value::Int(500)], // NOT updated to 550!
+            vec![Value::Int(11), Value::Int(750)], // tx1 IS present!
+        ]
+    );
+}
+
+#[test]
+fn test_pitr_restore_target_time_utc_across_segments() {
+    let data = TempDirGuard::new("pitr_time_data");
+    let backup = TempDirGuard::new("pitr_time_backup");
+    let raw_archive = TempDirGuard::new("pitr_time_raw_arch");
+    let timed_archive = TempDirGuard::new("pitr_time_timed_arch");
+    let target = TempDirGuard::new("pitr_time_target");
+
+    {
+        let mut s = Session::open(data.path()).expect("open seed");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ledger (id INT PRIMARY KEY, note VARCHAR(32));",
+        );
+        exec_ok(&mut s, "INSERT INTO ledger VALUES (1, 'seed');");
+        s.flush().expect("flush seed");
+    }
+    backup_data_dir(data.path(), backup.path()).expect("base backup");
+
+    {
+        let mut s = open_archiving_session(data.path(), raw_archive.path());
+        exec_ok(&mut s, "INSERT INTO ledger VALUES (2, 't1_good');");
+        exec_ok(&mut s, "INSERT INTO ledger VALUES (3, 't2_good');");
+        s.flush().expect("checkpoint seg 1");
+
+        exec_ok(&mut s, "DELETE FROM ledger;");
+        s.flush().expect("checkpoint seg 2");
+    }
+
+    // Re-archive both segments with deterministic UTC CommitTimed timestamps.
+    let raw_metas = list_archived_segments(raw_archive.path()).expect("list raw");
+    assert_eq!(raw_metas.len(), 2);
+
+    let t1 = parse_pitr_timestamp_utc("2026-12-18 10:00:01").expect("t1");
+    let t2 = parse_pitr_timestamp_utc("2026-12-18 10:00:05").expect("t2");
+    let t3_bad = parse_pitr_timestamp_utc("2026-12-18 10:00:10").expect("t3");
+
+    let seg1_raw = fs::read(raw_archive.path().join(&raw_metas[0].file_name)).expect("read seg1");
+    let seg2_raw = fs::read(raw_archive.path().join(&raw_metas[1].file_name)).expect("read seg2");
+    let seg1_timed = stamp_wal_commits_with_timestamps(&seg1_raw, &[t1, t2]);
+    let seg2_timed = stamp_wal_commits_with_timestamps(&seg2_raw, &[t3_bad]);
+
+    archive_wal_bytes(timed_archive.path(), &seg1_timed).expect("archive timed seg 1");
+    archive_wal_bytes(timed_archive.path(), &seg2_timed).expect("archive timed seg 2");
+
+    let arch_report = verify_wal_archive_dir(timed_archive.path()).expect("verify timed archive");
+    assert!(arch_report.verified);
+    assert_eq!(arch_report.min_commit_ts_us, Some(t1));
+    assert_eq!(arch_report.max_commit_ts_us, Some(t3_bad));
+
+    // Restore to midpoint UTC timestamp `2026-12-18T10:00:07Z` (after t2, before t3 DELETE!).
+    let target_ts = parse_pitr_timestamp_utc("2026-12-18T10:00:07Z").expect("target_ts");
+    let report = restore_backup_pitr(
+        backup.path(),
+        timed_archive.path(),
+        target.path(),
+        &PitrRestoreOptions::to_time_us(target_ts, true).with_require_target_reached(true),
+    )
+    .expect("PITR restore by UTC timestamp");
+
+    assert!(report.verified);
+    assert_eq!(report.recovery.stopped_at_ts_us, Some(t2));
+    assert_eq!(report.recovery.replayed_txs, 2);
+    assert_eq!(report.recovery.skipped_txs_after_target, 1);
+
+    let mut restored = Session::open(target.path()).expect("open restored");
+    let rows = query_rows(&mut restored, "SELECT id, note FROM ledger ORDER BY id;");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(1), Value::Text("seed".into())],
+            vec![Value::Int(2), Value::Text("t1_good".into())],
+            vec![Value::Int(3), Value::Text("t2_good".into())],
+        ]
+    );
+}
+
+#[test]
+fn test_pitr_restore_latest_with_uncheckpointed_live_wal_tail() {
+    let data = TempDirGuard::new("pitr_live_data");
+    let backup = TempDirGuard::new("pitr_live_backup");
+    let archive = TempDirGuard::new("pitr_live_archive");
+    let target = TempDirGuard::new("pitr_live_target");
+
+    {
+        let mut s = Session::open(data.path()).expect("seed");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE kv (k INT PRIMARY KEY, v VARCHAR(32));",
+        );
+        exec_ok(&mut s, "INSERT INTO kv VALUES (1, 'base');");
+        s.flush().expect("flush seed");
+    }
+    backup_data_dir(data.path(), backup.path()).expect("backup");
+
+    // Gen G_base archived via checkpoint, then gen G_base+1 stays ONLY in live `rustsql.wal` (NO flush!).
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        exec_ok(&mut s, "INSERT INTO kv VALUES (2, 'archived_gen');");
+        s.flush()
+            .expect("checkpoint & archive first post-backup gen");
+
+        // Commit into live WAL WITHOUT checkpointing (simulating crash right after commit!).
+        exec_ok(&mut s, "INSERT INTO kv VALUES (3, 'live_tail_only');");
+        // Drop `s` WITHOUT calling `s.flush()` — `PersistentStore` has flush_on_drop = false!
+    }
+
+    let report = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target.path(),
+        &PitrRestoreOptions::latest().with_live_wal(data.path().join(WAL_FILE_NAME)),
+    )
+    .expect("PITR restore with archived + live WAL tail");
+
+    assert!(report.verified);
+    assert_eq!(report.recovery.replayed_txs, 2);
+
+    let mut restored = Session::open(target.path()).expect("open restored");
+    let rows = query_rows(&mut restored, "SELECT k, v FROM kv ORDER BY k;");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(1), Value::Text("base".into())],
+            vec![Value::Int(2), Value::Text("archived_gen".into())],
+            vec![Value::Int(3), Value::Text("live_tail_only".into())],
+        ]
+    );
+}
+
+#[test]
+fn test_pitr_restore_with_page_delta_frames_across_segments() {
+    let mut ps = MemPageStore::new();
+    let mut sb = Superblock::new_empty();
+    sb.total_pages = 2;
+    sb.checkpoint_lsn = 1;
+    let p0_base = sb.encode_page_with_lsn(1);
+    let p1_base = make_valid_leaf(1, 1, 0x10);
+    ps.write_page(0, &p0_base).unwrap();
+    ps.write_page(1, &p1_base).unwrap();
+    ps.sync_all().unwrap();
+
+    // Segment gen 2: modifies page 1 via FPI then PageDelta, then checkpoint.
+    let mut p1_tx1 = p1_base;
+    p1_tx1[100..116].copy_from_slice(&[0x55; 16]);
+    stamp_page_lsn_and_checksum(&mut p1_tx1, 2);
+
+    let mut p1_tx2 = p1_tx1;
+    p1_tx2[200..216].copy_from_slice(&[0x66; 16]);
+    stamp_page_lsn_and_checksum(&mut p1_tx2, 4);
+    let delta_tx2 = encode_page_delta(&p1_tx1, &p1_tx2);
+
+    let mut seg2 = Vec::new();
+    seg2.extend_from_slice(&WalHeader::new(2).encode());
+    encode_fpi_frame(&mut seg2, 2, 2, 10, 1, &p1_tx1);
+    encode_commit_frame(&mut seg2, 2, 3, 10);
+    encode_page_delta_frame(&mut seg2, 2, 4, 11, 1, &delta_tx2);
+    encode_commit_frame(&mut seg2, 2, 5, 11);
+    encode_checkpoint_frame(&mut seg2, 2, 6, 5);
+
+    // Segment gen 3: modifies page 1 via PageDelta on top of gen 2's reconstructed state!
+    let mut p1_tx3 = p1_tx2;
+    p1_tx3[300..316].copy_from_slice(&[0x77; 16]);
+    stamp_page_lsn_and_checksum(&mut p1_tx3, 7);
+    let delta_tx3 = encode_page_delta(&p1_tx2, &p1_tx3);
+
+    let mut seg3 = Vec::new();
+    seg3.extend_from_slice(&WalHeader::new(3).encode());
+    encode_page_delta_frame(&mut seg3, 3, 7, 12, 1, &delta_tx3);
+    encode_commit_frame(&mut seg3, 3, 8, 12);
+
+    // Replay to TargetTxId(12) across both segments.
+    let report = recover_to_target(
+        &mut ps,
+        &[seg2.as_slice(), seg3.as_slice()],
+        PitrTarget::TargetTxId {
+            tx_id: 12,
+            inclusive: true,
+        },
+    )
+    .expect("multi-segment PageDelta PITR");
+
+    assert_eq!(report.replayed_txs, 3);
+    assert_eq!(report.stopped_at_lsn, 8);
+    assert_eq!(report.stopped_at_tx_id, 12);
+    assert!(report.target_reached);
+
+    let mut final_p1 = [0u8; PAGE_SIZE];
+    ps.read_page(1, &mut final_p1).unwrap();
+    assert_eq!(final_p1, p1_tx3);
+}
+
+#[test]
+fn test_pitr_fail_closed_on_missing_segment_gap_and_corrupt_sha256() {
+    let data = TempDirGuard::new("pitr_gap_data");
+    let backup = TempDirGuard::new("pitr_gap_backup");
+    let archive = TempDirGuard::new("pitr_gap_archive");
+    let target_gap = TempDirGuard::new("pitr_gap_target");
+    let target_tamper = TempDirGuard::new("pitr_tamper_target");
+
+    {
+        let mut s = Session::open(data.path()).expect("seed");
+        exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY);");
+        exec_ok(&mut s, "INSERT INTO t VALUES (1);");
+        s.flush().expect("flush");
+    }
+    backup_data_dir(data.path(), backup.path()).expect("backup");
+
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        exec_ok(&mut s, "INSERT INTO t VALUES (2);");
+        s.flush().expect("cp 1");
+        exec_ok(&mut s, "INSERT INTO t VALUES (3);");
+        s.flush().expect("cp 2");
+        exec_ok(&mut s, "INSERT INTO t VALUES (4);");
+        s.flush().expect("cp 3");
+    }
+
+    let metas = list_archived_segments(archive.path()).expect("list");
+    assert_eq!(metas.len(), 3);
+    let mid_gen = metas[1].wal_generation;
+
+    // 1. Delete middle segment -> verify_wal_archive reports missing_generations & restore fails closed!
+    let mid_wal = archive.path().join(wal_archive_file_name(mid_gen));
+    let mid_meta = archive.path().join(wal_archive_meta_name(mid_gen));
+    let saved_mid_wal = fs::read(&mid_wal).expect("save mid wal");
+    let saved_mid_meta = fs::read(&mid_meta).expect("save mid meta");
+    fs::remove_file(&mid_wal).expect("remove mid wal");
+    fs::remove_file(&mid_meta).expect("remove mid meta");
+
+    let arch_rep = verify_wal_archive(archive.path()).expect("verify with gap");
+    assert!(!arch_rep.verified);
+    assert_eq!(arch_rep.missing_generations, vec![mid_gen]);
+
+    let gap_err = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target_gap.path(),
+        &PitrRestoreOptions::latest(),
+    )
+    .expect_err("restore MUST fail closed on missing segment gap");
+    assert!(gap_err.to_string().contains("missing generations"));
+    assert!(
+        fs::read_dir(target_gap.path()).unwrap().next().is_none(),
+        "failed PITR restore must leave target_dir spotless"
+    );
+
+    // 2. Restore middle segment, then flip 1 byte inside it -> SHA-256 check MUST fail closed!
+    let mut tampered = saved_mid_wal;
+    let flip_idx = WAL_HEADER_SIZE + WAL_FRAME_HEADER_SIZE + 5;
+    tampered[flip_idx] ^= 0xFF;
+    fs::write(&mid_wal, &tampered).expect("write tampered wal");
+    fs::write(&mid_meta, &saved_mid_meta).expect("restore mid meta");
+
+    let tamper_err = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target_tamper.path(),
+        &PitrRestoreOptions::latest(),
+    )
+    .expect_err("restore MUST fail closed on SHA-256 mismatch");
+    assert!(
+        tamper_err.to_string().contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch, got: {tamper_err}"
+    );
+    assert!(
+        fs::read_dir(target_tamper.path()).unwrap().next().is_none(),
+        "tamper failure must leave target_dir spotless"
+    );
+}
+
+#[test]
+fn test_pitr_fail_closed_target_before_base_backup_and_untimestamped_legacy_wal() {
+    let data = TempDirGuard::new("pitr_neg_data");
+    let backup = TempDirGuard::new("pitr_neg_backup");
+    let archive = TempDirGuard::new("pitr_neg_archive");
+    let target = TempDirGuard::new("pitr_neg_target");
+
+    {
+        let mut s = Session::open(data.path()).expect("seed");
+        exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY);");
+        exec_ok(&mut s, "INSERT INTO t VALUES (1);");
+        s.flush().expect("flush");
+    }
+    let manifest = backup_data_dir(data.path(), backup.path()).expect("backup");
+    let base_lsn = manifest.backup_lsn.expect("backup_lsn");
+    assert!(base_lsn > 1);
+
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        exec_ok(&mut s, "INSERT INTO t VALUES (2);");
+        s.flush().expect("cp");
+    }
+
+    // 1. Target LSN strictly earlier than base backup checkpoint_lsn MUST fail closed.
+    let err_lsn = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target.path(),
+        &PitrRestoreOptions::to_lsn(base_lsn - 1, true),
+    )
+    .expect_err("target LSN before base backup must fail");
+    assert!(err_lsn.to_string().contains("precedes base backup"));
+    assert!(fs::read_dir(target.path()).unwrap().next().is_none());
+
+    // 2. TargetTimeUs against untimestamped legacy Commit frames MUST fail closed (never guess!).
+    let future_ts = manifest.backup_ts_us.unwrap() + 10_000_000;
+    let err_ts = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target.path(),
+        &PitrRestoreOptions::to_time_us(future_ts, true),
+    )
+    .expect_err("TargetTimeUs on untimestamped legacy Commit frame must fail closed");
+    assert!(
+        err_ts.to_string().contains("untimestamped legacy Commit"),
+        "unexpected error: {err_ts}"
+    );
+    assert!(fs::read_dir(target.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn test_pitr_recovery_idempotency_and_post_restore_writes_survive_reopen() {
+    let data = TempDirGuard::new("pitr_reopen_data");
+    let backup = TempDirGuard::new("pitr_reopen_backup");
+    let archive = TempDirGuard::new("pitr_reopen_archive");
+    let target_a = TempDirGuard::new("pitr_reopen_target_a");
+    let target_b = TempDirGuard::new("pitr_reopen_target_b");
+
+    {
+        let mut s = Session::open(data.path()).expect("seed");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE items (id INT PRIMARY KEY, qty INT NOT NULL);",
+        );
+        exec_ok(&mut s, "INSERT INTO items VALUES (1, 10);");
+        s.flush().expect("flush");
+    }
+    backup_data_dir(data.path(), backup.path()).expect("backup");
+
+    let target_lsn;
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        exec_ok(&mut s, "UPDATE items SET qty = 25 WHERE id = 1;");
+        target_lsn = s
+            .catalog()
+            .persistent_store()
+            .expect("wal")
+            .wal_metrics()
+            .synced_lsn;
+        s.flush().expect("cp 1");
+        exec_ok(&mut s, "UPDATE items SET qty = 999 WHERE id = 1;");
+        s.flush().expect("cp 2");
+    }
+
+    // Two independent PITR restores to the same target must yield 100% identical table digests!
+    let rep_a = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target_a.path(),
+        &PitrRestoreOptions::to_lsn(target_lsn, true),
+    )
+    .expect("restore A");
+    let rep_b = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target_b.path(),
+        &PitrRestoreOptions::to_lsn(target_lsn, true),
+    )
+    .expect("restore B");
+    assert_eq!(rep_a.table_digests, rep_b.table_digests);
+
+    // Recovered database must accept new writes on its new WAL timeline and survive restart!
+    {
+        let mut s = Session::open(target_a.path()).expect("open restored A");
+        exec_ok(&mut s, "INSERT INTO items VALUES (2, 50);");
+        s.flush().expect("flush post-PITR write");
+    }
+    {
+        let mut s = Session::open(target_a.path()).expect("reopen restored A");
+        let rows = query_rows(&mut s, "SELECT id, qty FROM items ORDER BY id;");
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(1), Value::Int(25)],
+                vec![Value::Int(2), Value::Int(50)],
+            ]
+        );
+    }
+}
+
+#[test]
+fn test_wal_archive_verify_snapshot_and_safe_prefix_prune() {
+    let data = TempDirGuard::new("pitr_prune_data");
+    let archive = TempDirGuard::new("pitr_prune_archive");
+
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        exec_ok(&mut s, "CREATE TABLE log (id INT PRIMARY KEY);");
+        exec_ok(&mut s, "INSERT INTO log VALUES (1);");
+        s.flush().expect("cp gen 1");
+        exec_ok(&mut s, "INSERT INTO log VALUES (2);");
+        s.flush().expect("cp gen 2");
+        exec_ok(&mut s, "INSERT INTO log VALUES (3);");
+        s.flush().expect("cp gen 3");
+        // Leave gen 4 live without checkpointing, then archive via `archive_live_wal_snapshot`.
+        exec_ok(&mut s, "INSERT INTO log VALUES (4);");
+    }
+
+    let snap_meta =
+        archive_live_wal_snapshot(data.path(), archive.path()).expect("archive live snapshot");
+    assert_eq!(snap_meta.wal_generation, 4);
+
+    let before = verify_wal_archive_dir(archive.path()).expect("verify 4 segments");
+    assert!(before.verified);
+    assert_eq!(before.segments.len(), 4);
+
+    // Retain from gen 3's first LSN -> ONLY gens 1 and 2 (`last_lsn < retain_from_lsn`) are pruned!
+    let retain_from = before.segments[2].first_lsn;
+    let pruned = prune_wal_archive_dir(archive.path(), retain_from).expect("prune old prefix");
+    assert_eq!(pruned.removed_generations, vec![1, 2]);
+    assert_eq!(pruned.retained_segments, 2);
+    assert!(pruned.freed_bytes > 0);
+
+    // Remaining archive (gens 3 & 4) is STILL verified & gap-free!
+    let after = verify_wal_archive_dir(archive.path()).expect("verify post-prune");
+    assert!(after.verified);
+    assert_eq!(after.segments.len(), 2);
+    assert_eq!(after.segments[0].wal_generation, 3);
+    assert_eq!(after.segments[1].wal_generation, 4);
+}
+
+#[test]
+fn test_backup_manifest_pitr_fields_backward_compatible_with_standard_restore() {
+    let data = TempDirGuard::new("pitr_compat_data");
+    let backup = TempDirGuard::new("pitr_compat_backup");
+    let target = TempDirGuard::new("pitr_compat_target");
+
+    {
+        let mut s = Session::open(data.path()).expect("seed");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(32));",
+        );
+        exec_ok(&mut s, "INSERT INTO t VALUES (1, 'ok');");
+        s.flush().expect("flush");
+    }
+
+    let manifest = backup_data_dir(data.path(), backup.path()).expect("backup");
+    assert!(manifest.backup_lsn.is_some());
+    assert!(manifest.wal_generation.is_some());
+    assert!(manifest.backup_ts_us.is_some());
+
+    // Existing standard `restore_backup` must continue working seamlessly with the extended manifest!
+    let rep = restore_backup(backup.path(), target.path()).expect("standard restore");
+    assert!(rep.verified);
+    assert_eq!(rep.total_rows, 1);
+}
+
+#[test]
+fn test_pitr_restore_skips_pre_backup_archived_generations_cleanly() {
+    let data = TempDirGuard::new("pitr_pregen_data");
+    let backup = TempDirGuard::new("pitr_pregen_backup");
+    let archive = TempDirGuard::new("pitr_pregen_archive");
+    let target = TempDirGuard::new("pitr_pregen_target");
+
+    // 1. Archive is ALREADY active BEFORE the base backup is taken (gens 1 & 2 archived pre-backup).
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        exec_ok(
+            &mut s,
+            "CREATE TABLE events (id INT PRIMARY KEY, tag VARCHAR(32));",
+        );
+        exec_ok(&mut s, "INSERT INTO events VALUES (1, 'pre_backup_gen1');");
+        s.flush().expect("cp gen 1");
+        exec_ok(&mut s, "INSERT INTO events VALUES (2, 'pre_backup_gen2');");
+        s.flush().expect("cp gen 2");
+    }
+
+    // 2. Take base backup at gen 3!
+    let manifest = backup_data_dir(data.path(), backup.path()).expect("backup at gen 3");
+    assert_eq!(manifest.wal_generation, Some(3));
+
+    // 3. Continue archiving post-backup gens 3 & 4 into the SAME archive directory!
+    let lsn_after_gen3;
+    {
+        let mut s = open_archiving_session(data.path(), archive.path());
+        exec_ok(&mut s, "INSERT INTO events VALUES (3, 'post_backup_gen3');");
+        lsn_after_gen3 = s
+            .catalog()
+            .persistent_store()
+            .expect("wal")
+            .wal_metrics()
+            .synced_lsn;
+        s.flush().expect("cp gen 3");
+        exec_ok(
+            &mut s,
+            "INSERT INTO events VALUES (4, 'post_backup_gen4_skip');",
+        );
+        s.flush().expect("cp gen 4");
+    }
+
+    let arch_rep = verify_wal_archive_dir(archive.path()).expect("verify all 4 gens");
+    assert!(arch_rep.verified);
+    assert_eq!(arch_rep.segments.len(), 4);
+
+    // 4. PITR restore to lsn_after_gen3 skips pre-backup gens 1 & 2 and replays only gen 3!
+    let rep = restore_backup_pitr(
+        backup.path(),
+        archive.path(),
+        target.path(),
+        &PitrRestoreOptions::to_lsn(lsn_after_gen3, true),
+    )
+    .expect("PITR restore with pre-backup archive segments");
+    assert!(rep.verified);
+    assert_eq!(rep.recovery.segments_replayed, 1);
+    assert_eq!(rep.recovery.replayed_txs, 1);
+    assert_eq!(rep.recovery.skipped_txs_after_target, 1);
+
+    let mut restored = Session::open(target.path()).expect("open restored");
+    let rows = query_rows(&mut restored, "SELECT id, tag FROM events ORDER BY id;");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(1), Value::Text("pre_backup_gen1".into())],
+            vec![Value::Int(2), Value::Text("pre_backup_gen2".into())],
+            vec![Value::Int(3), Value::Text("post_backup_gen3".into())],
+        ]
+    );
+}

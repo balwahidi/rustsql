@@ -21,16 +21,22 @@ use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
 };
-use crate::storage::format::{PAGE_SIZE, StorageError, encode_index_prefix, encode_row};
-use crate::storage::pager::{DB_FILE_NAME, LOCK_FILE_NAME, PageStore};
-use crate::storage::wal::{MemWalStore, RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE};
+use crate::storage::format::{
+    PAGE_SIZE, StorageError, Superblock, encode_index_prefix, encode_row,
+};
+use crate::storage::pager::{DB_FILE_NAME, FilePageStore, LOCK_FILE_NAME, PageStore};
+use crate::storage::wal::{
+    ArchivePruneReport, ArchivedSegmentMeta, MemWalStore, PitrRecoveryReport, PitrTarget,
+    RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, archive_wal_bytes,
+    inspect_wal_bytes, prune_wal_archive, recover_to_target, verify_wal_archive,
+};
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, TableLayoutMode, build_secondary_index_key,
     select_layout_mode,
 };
 use crate::types::{
-    ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, normalize_f64,
-    truncate_datetime_us_to_fsp,
+    ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, format_datetime,
+    normalize_f64, parse_datetime_str, truncate_datetime_us_to_fsp,
 };
 
 /// Manifest filename written inside every RustSQL snapshot backup directory.
@@ -123,6 +129,115 @@ pub struct BackupManifest {
     pub table_digests: BTreeMap<String, TableDigest>,
     pub total_rows: u64,
     pub verified: bool,
+    /// Optional PITR anchor: `Superblock.checkpoint_lsn` at backup time (`None` in legacy manifests).
+    pub backup_lsn: Option<u64>,
+    /// Optional PITR anchor: `WalHeader.wal_generation` of the backed-up WAL (`None` in legacy manifests).
+    pub wal_generation: Option<u64>,
+    /// Optional PITR anchor: UTC microsecond timestamp when the snapshot completed (`None` in legacy manifests).
+    pub backup_ts_us: Option<i64>,
+}
+
+/// Options controlling Point-in-Time Recovery (`restore_backup_pitr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PitrRestoreOptions {
+    pub target: PitrTarget,
+    /// Optional live uncheckpointed `rustsql.wal` file appended after archived segments.
+    pub live_wal_path: Option<PathBuf>,
+    /// When `true`, fail closed if the target LSN/tx/time was not reached in the supplied WAL.
+    pub require_target_reached: bool,
+}
+
+impl PitrRestoreOptions {
+    pub fn latest() -> Self {
+        Self {
+            target: PitrTarget::Latest,
+            live_wal_path: None,
+            require_target_reached: false,
+        }
+    }
+
+    pub fn to_lsn(lsn: u64, inclusive: bool) -> Self {
+        Self {
+            target: PitrTarget::TargetLsn { lsn, inclusive },
+            live_wal_path: None,
+            require_target_reached: true,
+        }
+    }
+
+    pub fn to_time_us(ts_us: i64, inclusive: bool) -> Self {
+        Self {
+            target: PitrTarget::TargetTimeUs { ts_us, inclusive },
+            live_wal_path: None,
+            require_target_reached: false,
+        }
+    }
+
+    pub fn to_tx_id(tx_id: u64, inclusive: bool) -> Self {
+        Self {
+            target: PitrTarget::TargetTxId { tx_id, inclusive },
+            live_wal_path: None,
+            require_target_reached: true,
+        }
+    }
+
+    pub fn with_live_wal(mut self, path: impl Into<PathBuf>) -> Self {
+        self.live_wal_path = Some(path.into());
+        self
+    }
+
+    pub fn with_require_target_reached(mut self, required: bool) -> Self {
+        self.require_target_reached = required;
+        self
+    }
+}
+
+/// Verification and replay summary returned by `restore_backup_pitr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PitrRestoreReport {
+    pub backup_dir: PathBuf,
+    pub archive_dir: PathBuf,
+    pub target_dir: PathBuf,
+    pub base_files_verified: usize,
+    pub recovery: PitrRecoveryReport,
+    pub tables_verified: usize,
+    pub total_rows: u64,
+    pub table_digests: BTreeMap<String, TableDigest>,
+    pub integrity_ok: bool,
+    pub fk_integrity_ok: bool,
+    pub verified: bool,
+}
+
+impl fmt::Display for PitrRestoreReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "backup_dir: {}", self.backup_dir.display())?;
+        writeln!(f, "archive_dir: {}", self.archive_dir.display())?;
+        writeln!(f, "target_dir: {}", self.target_dir.display())?;
+        writeln!(f, "base_files_verified: {}", self.base_files_verified)?;
+        writeln!(f, "segments_scanned: {}", self.recovery.segments_scanned)?;
+        writeln!(f, "segments_replayed: {}", self.recovery.segments_replayed)?;
+        writeln!(f, "replayed_txs: {}", self.recovery.replayed_txs)?;
+        writeln!(f, "replayed_pages: {}", self.recovery.replayed_pages)?;
+        writeln!(
+            f,
+            "skipped_txs_after_target: {}",
+            self.recovery.skipped_txs_after_target
+        )?;
+        writeln!(f, "stopped_at_lsn: {}", self.recovery.stopped_at_lsn)?;
+        if let Some(ts) = self.recovery.stopped_at_ts_us {
+            writeln!(f, "stopped_at_time_utc: {}", format_datetime(ts))?;
+        }
+        writeln!(f, "target_reached: {}", self.recovery.target_reached)?;
+        writeln!(
+            f,
+            "next_wal_generation: {}",
+            self.recovery.next_wal_generation
+        )?;
+        writeln!(f, "tables_verified: {}", self.tables_verified)?;
+        writeln!(f, "total_rows: {}", self.total_rows)?;
+        writeln!(f, "integrity_ok: {}", self.integrity_ok)?;
+        writeln!(f, "fk_integrity_ok: {}", self.fk_integrity_ok)?;
+        writeln!(f, "verified: {}", self.verified)
+    }
 }
 
 /// Verification summary returned by `restore_backup` and `verify_backup`.
@@ -2673,7 +2788,27 @@ fn serialize_manifest_json(m: &BackupManifest) -> String {
     }
     out.push_str("  },\n");
     let _ = writeln!(out, "  \"total_rows\": {},", m.total_rows);
-    let _ = writeln!(out, "  \"verified\": {}", m.verified);
+    let has_pitr_fields =
+        m.backup_lsn.is_some() || m.wal_generation.is_some() || m.backup_ts_us.is_some();
+    if has_pitr_fields {
+        let _ = writeln!(out, "  \"verified\": {},", m.verified);
+        let mut extras: Vec<String> = Vec::with_capacity(3);
+        if let Some(lsn) = m.backup_lsn {
+            extras.push(format!("  \"backup_lsn\": {lsn}"));
+        }
+        if let Some(wal_gen) = m.wal_generation {
+            extras.push(format!("  \"wal_generation\": {wal_gen}"));
+        }
+        if let Some(ts) = m.backup_ts_us {
+            extras.push(format!("  \"backup_ts_us\": {ts}"));
+        }
+        for (i, line) in extras.iter().enumerate() {
+            let comma = if i + 1 < extras.len() { "," } else { "" };
+            let _ = writeln!(out, "{line}{comma}");
+        }
+    } else {
+        let _ = writeln!(out, "  \"verified\": {}", m.verified);
+    }
     out.push_str("}\n");
     out
 }
@@ -2684,6 +2819,7 @@ enum JsonVal {
     Null,
     Bool(bool),
     Num(u64),
+    NegNum(i64),
     Str(String),
     Arr,
     Obj(BTreeMap<String, JsonVal>),
@@ -2764,6 +2900,7 @@ impl<'a> StrictJsonParser<'a> {
                 }
             }
             b'0'..=b'9' => self.parse_u64(),
+            b'-' => self.parse_neg_i64(),
             other => Err(format!(
                 "unexpected JSON byte 0x{other:02x} at {}",
                 self.pos
@@ -2886,6 +3023,24 @@ impl<'a> StrictJsonParser<'a> {
             .map_err(|e| format!("invalid integer '{s}': {e}"))?;
         Ok(JsonVal::Num(n))
     }
+
+    fn parse_neg_i64(&mut self) -> Result<JsonVal, String> {
+        let start = self.pos;
+        self.pos += 1; // '-'
+        let digit_start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == digit_start {
+            return Err(format!("invalid negative integer at offset {start}"));
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|e| format!("invalid negative integer bytes: {e}"))?;
+        let n = s
+            .parse::<i64>()
+            .map_err(|e| format!("invalid negative integer '{s}': {e}"))?;
+        Ok(JsonVal::NegNum(n))
+    }
 }
 
 fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
@@ -3001,12 +3156,46 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
         }
     };
 
+    let backup_lsn = match root.get("backup_lsn") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) => Some(*n),
+        _ => {
+            return Err(SqlError::storage(
+                "corrupt backup manifest: 'backup_lsn' must be an integer",
+            ));
+        }
+    };
+    let wal_generation = match root.get("wal_generation") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) => Some(*n),
+        _ => {
+            return Err(SqlError::storage(
+                "corrupt backup manifest: 'wal_generation' must be an integer",
+            ));
+        }
+    };
+    let backup_ts_us = match root.get("backup_ts_us") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) => Some(i64::try_from(*n).map_err(|_| {
+            SqlError::storage("corrupt backup manifest: 'backup_ts_us' exceeds i64::MAX")
+        })?),
+        Some(JsonVal::NegNum(n)) => Some(*n),
+        _ => {
+            return Err(SqlError::storage(
+                "corrupt backup manifest: 'backup_ts_us' must be an integer",
+            ));
+        }
+    };
+
     Ok(BackupManifest {
         format_version,
         file_sha256,
         table_digests,
         total_rows,
         verified,
+        backup_lsn,
+        wal_generation,
+        backup_ts_us,
     })
 }
 
@@ -3082,11 +3271,15 @@ pub fn backup_data_dir(
     copy_and_sync_file(&src_db, &dst_db)?;
     file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db)?);
 
+    let backup_lsn = read_db_checkpoint_lsn(&dst_db)?;
+
+    let mut wal_generation = None;
     let src_wal = src.join(WAL_FILE_NAME);
     if src_wal.exists() {
         let dst_wal = dst.join(WAL_FILE_NAME);
         copy_and_sync_file(&src_wal, &dst_wal)?;
         file_sha256.insert(WAL_FILE_NAME.to_owned(), sha256_file_hex(&dst_wal)?);
+        wal_generation = read_wal_file_generation(&dst_wal)?;
     }
 
     let auth_file = "rustsql.auth";
@@ -3103,6 +3296,9 @@ pub fn backup_data_dir(
         table_digests,
         total_rows,
         verified: false,
+        backup_lsn,
+        wal_generation,
+        backup_ts_us: Some(current_utc_datetime_us_precise()),
     };
 
     let manifest_path = dst.join(BACKUP_MANIFEST_FILE);
@@ -3241,6 +3437,357 @@ pub fn verify_backup(backup_dir: impl AsRef<Path>) -> Result<RestoreReport, SqlE
     let res = restore_backup(backup_dir, &temp_dir);
     let _ = fs::remove_dir_all(&temp_dir);
     res
+}
+
+// ============================================================================
+// Block R1: Point-in-Time Recovery (PITR) & WAL Archive Operations
+// ============================================================================
+
+fn read_db_checkpoint_lsn(db_path: &Path) -> Result<Option<u64>, SqlError> {
+    let mut f = File::open(db_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to open '{}' to read checkpoint_lsn: {e}",
+            db_path.display()
+        ))
+    })?;
+    let mut page0 = [0u8; PAGE_SIZE];
+    f.read_exact(&mut page0).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read Page 0 of '{}': {e}",
+            db_path.display()
+        ))
+    })?;
+    let (sb, _) = Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
+    Ok(Some(sb.checkpoint_lsn))
+}
+
+fn read_wal_file_generation(wal_path: &Path) -> Result<Option<u64>, SqlError> {
+    let bytes = fs::read(wal_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read WAL file '{}': {e}",
+            wal_path.display()
+        ))
+    })?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let hdr = WalHeader::decode_and_verify(&bytes).map_err(SqlError::from)?;
+    Ok(Some(hdr.wal_generation))
+}
+
+/// Parses an ISO-8601 / RFC 3339 UTC timestamp string (`YYYY-MM-DD HH:MM:SS[.ffffff]` or
+/// `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`) into UTC microseconds since Unix epoch for `--target-time`.
+pub fn parse_pitr_timestamp_utc(raw: &str) -> Result<i64, SqlError> {
+    parse_datetime_str(raw)
+        .map_err(|e| SqlError::storage(format!("invalid PITR UTC timestamp '{raw}': {e}")))
+}
+
+/// Atomically archives a snapshot of `<data_dir>/rustsql.wal` into `<archive_dir>`.
+pub fn archive_live_wal_snapshot(
+    data_dir: impl AsRef<Path>,
+    archive_dir: impl AsRef<Path>,
+) -> Result<ArchivedSegmentMeta, SqlError> {
+    let wal_path = data_dir.as_ref().join(WAL_FILE_NAME);
+    let bytes = fs::read(&wal_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read live WAL '{}': {e}",
+            wal_path.display()
+        ))
+    })?;
+    archive_wal_bytes(archive_dir.as_ref(), &bytes).map_err(SqlError::from)
+}
+
+/// Verifies every archived WAL segment's SHA-256, frame CRCs, and generation/LSN continuity.
+pub fn verify_wal_archive_dir(archive_dir: impl AsRef<Path>) -> Result<WalArchiveReport, SqlError> {
+    verify_wal_archive(archive_dir.as_ref()).map_err(SqlError::from)
+}
+
+/// Safely removes the oldest contiguous prefix of archived WAL segments strictly older than
+/// `retain_from_lsn`, refusing to prune corrupt or gap-containing archives.
+pub fn prune_wal_archive_dir(
+    archive_dir: impl AsRef<Path>,
+    retain_from_lsn: u64,
+) -> Result<ArchivePruneReport, SqlError> {
+    prune_wal_archive(archive_dir.as_ref(), retain_from_lsn).map_err(SqlError::from)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca);
+    }
+    a == b
+}
+
+fn cleanup_failed_restore_dir(dst: &Path, dst_existed: bool) {
+    if !dst_existed {
+        let _ = fs::remove_dir_all(dst);
+    } else if let Ok(entries) = fs::read_dir(dst) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(p);
+            } else {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// Restores a verified base backup from `backup_dir` into a fresh empty `target_dir` and replays
+/// contiguous archived WAL segments from `archive_dir` (plus an optional `live_wal_path` tail)
+/// up to `opts.target` (LSN, UTC timestamp, tx ID, or Latest).
+///
+/// Fail-closed invariants:
+/// - Verifies base backup manifest & SHA-256 checksums before modifying `target_dir`.
+/// - Verifies WAL archive SHA-256 checksums, frame CRCs, and strict generation/LSN continuity.
+/// - Refuses targets earlier than the base backup snapshot.
+/// - Cleans up `target_dir` on any failure so half-recovered directories are never left behind.
+/// - Resets `target_dir/rustsql.wal` to a fresh synced header at `next_wal_generation`.
+/// - Runs full `Catalog::verify_integrity()` and `verify_foreign_keys()` on the recovered DB.
+pub fn restore_backup_pitr(
+    backup_dir: impl AsRef<Path>,
+    archive_dir: impl AsRef<Path>,
+    target_dir: impl AsRef<Path>,
+    opts: &PitrRestoreOptions,
+) -> Result<PitrRestoreReport, SqlError> {
+    let src = backup_dir.as_ref();
+    let arch = archive_dir.as_ref();
+    let dst = target_dir.as_ref();
+
+    ensure_empty_or_creatable_dir(dst, "PITR restore target directory")?;
+    if paths_overlap(src, dst) {
+        return Err(SqlError::storage(
+            "PITR restore target directory must not overlap backup directory",
+        ));
+    }
+    if paths_overlap(arch, dst) {
+        return Err(SqlError::storage(
+            "PITR restore target directory must not overlap WAL archive directory",
+        ));
+    }
+
+    // 1. Read & verify base backup manifest and every backed-up file's SHA-256 BEFORE touching dst.
+    let manifest_path = src.join(BACKUP_MANIFEST_FILE);
+    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read backup manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest = parse_manifest_json(&manifest_raw)?;
+
+    if !manifest.file_sha256.contains_key(DB_FILE_NAME) {
+        return Err(SqlError::storage(format!(
+            "backup manifest is missing required '{DB_FILE_NAME}' entry"
+        )));
+    }
+    for (filename, expected_sha) in &manifest.file_sha256 {
+        validate_safe_backup_filename(filename)?;
+        let file_path = src.join(filename);
+        if !file_path.exists() {
+            return Err(SqlError::storage(format!(
+                "backup file '{}' listed in manifest is missing",
+                file_path.display()
+            )));
+        }
+        let actual_sha = sha256_file_hex(&file_path)?;
+        if actual_sha != *expected_sha {
+            return Err(SqlError::storage(format!(
+                "backup checksum mismatch for '{filename}': expected {expected_sha}, got {actual_sha}"
+            )));
+        }
+    }
+
+    // 2. Determine base backup LSN and WAL generation anchors.
+    let base_checkpoint_lsn = match manifest.backup_lsn {
+        Some(lsn) => lsn,
+        None => read_db_checkpoint_lsn(&src.join(DB_FILE_NAME))?.unwrap_or(0),
+    };
+    let base_wal_gen = match manifest.wal_generation {
+        Some(g) => Some(g),
+        None => {
+            let bw = src.join(WAL_FILE_NAME);
+            if bw.exists() {
+                read_wal_file_generation(&bw)?
+            } else {
+                None
+            }
+        }
+    };
+
+    // 3. Verify the WAL archive integrity & continuity BEFORE writing anything into target_dir.
+    let archive_report = verify_wal_archive(arch).map_err(SqlError::from)?;
+    if !archive_report.verified {
+        return Err(SqlError::storage(format!(
+            "WAL archive '{}' failed continuity verification (missing generations: {:?}, errors: {:?})",
+            arch.display(),
+            archive_report.missing_generations,
+            archive_report.continuity_errors
+        )));
+    }
+
+    // 4. Reject target timestamp strictly before base backup timestamp (when commit timestamps
+    //    follow the backup wall clock monotonically).
+    if let (PitrTarget::TargetTimeUs { ts_us, inclusive }, Some(backup_ts_us)) =
+        (opts.target, manifest.backup_ts_us)
+        && archive_report
+            .min_commit_ts_us
+            .is_none_or(|min_ts| min_ts >= backup_ts_us)
+        && (ts_us < backup_ts_us || (!inclusive && ts_us == backup_ts_us))
+    {
+        return Err(SqlError::storage(format!(
+            "PITR target timestamp {} precedes base backup timestamp {}",
+            format_datetime(ts_us),
+            format_datetime(backup_ts_us)
+        )));
+    }
+
+    // 5. Load qualifying archived WAL segments (>= base_wal_gen or committing past base_checkpoint_lsn).
+    let mut segment_buffers: Vec<(u64, Vec<u8>)> = Vec::new();
+    for meta in &archive_report.segments {
+        let include = match base_wal_gen {
+            Some(bg) => meta.wal_generation >= bg || meta.last_commit_lsn > base_checkpoint_lsn,
+            None => meta.last_commit_lsn > base_checkpoint_lsn || meta.last_lsn == 0,
+        };
+        if include {
+            let bytes = fs::read(arch.join(&meta.file_name)).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to read verified archive segment '{}': {e}",
+                    meta.file_name
+                ))
+            })?;
+            segment_buffers.push((meta.wal_generation, bytes));
+        }
+    }
+
+    // Optional live uncheckpointed WAL tail.
+    if let Some(ref live_path) = opts.live_wal_path {
+        let live_bytes = fs::read(live_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to read live WAL '{}': {e}",
+                live_path.display()
+            ))
+        })?;
+        if !live_bytes.is_empty() {
+            let live_summary = inspect_wal_bytes(&live_bytes).map_err(SqlError::from)?;
+            let live_clean = &live_bytes[..live_summary.valid_bytes];
+            let already_archived_identical = segment_buffers
+                .iter()
+                .find(|(g, _)| *g == live_summary.wal_generation)
+                .is_some_and(|(_, existing)| {
+                    let mut h1 = Sha256::new();
+                    h1.update(existing);
+                    let mut h2 = Sha256::new();
+                    h2.update(live_clean);
+                    h1.finalize() == h2.finalize()
+                });
+            if !already_archived_identical {
+                segment_buffers.push((live_summary.wal_generation, live_bytes));
+            }
+        }
+    }
+
+    // Ensure no generation gap right after base backup's WAL generation!
+    segment_buffers.sort_by_key(|(g, _)| *g);
+    if let (Some(bg), Some((first_gen, _))) = (base_wal_gen, segment_buffers.first())
+        && *first_gen > bg
+    {
+        return Err(SqlError::storage(format!(
+            "missing WAL generation {bg} between base backup (wal_generation={bg}) and first available WAL segment (wal_generation={first_gen})"
+        )));
+    }
+
+    // 6. Copy verified base files into target_dir (with full cleanup rollback on any error!).
+    let dst_existed = dst.exists();
+    fs::create_dir_all(dst).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to create PITR restore target directory '{}': {e}",
+            dst.display()
+        ))
+    })?;
+
+    let restore_result: Result<PitrRestoreReport, SqlError> = (|| {
+        for filename in manifest.file_sha256.keys() {
+            copy_and_sync_file(&src.join(filename), &dst.join(filename))?;
+        }
+        sync_dir_if_unix(dst)?;
+
+        // 7. Replay WAL segments directly onto target_dir/rustsql.db up to opts.target.
+        let recovery = {
+            let mut page_store = FilePageStore::open(dst).map_err(SqlError::from)?;
+            let slices: Vec<&[u8]> = segment_buffers.iter().map(|(_, b)| b.as_slice()).collect();
+            recover_to_target(&mut page_store, &slices, opts.target).map_err(SqlError::from)?
+        };
+
+        if opts.require_target_reached && !recovery.target_reached {
+            return Err(SqlError::storage(format!(
+                "PITR target {:?} was not reached in supplied WAL archive (stopped at LSN {})",
+                opts.target, recovery.stopped_at_lsn
+            )));
+        }
+
+        // 8. Reset target_dir/rustsql.wal to a fresh synced header on `recovery.next_wal_generation`
+        //    so opening `target_dir` begins cleanly on the new timeline without replaying old WAL.
+        let dst_wal = dst.join(WAL_FILE_NAME);
+        let fresh_hdr = WalHeader::new(recovery.next_wal_generation).encode();
+        let mut wal_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&dst_wal)
+            .map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to initialize post-PITR WAL '{}': {e}",
+                    dst_wal.display()
+                ))
+            })?;
+        wal_file.write_all(&fresh_hdr).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to write post-PITR WAL header '{}': {e}",
+                dst_wal.display()
+            ))
+        })?;
+        wal_file.sync_all().map_err(|e| {
+            SqlError::storage(format!(
+                "failed to sync post-PITR WAL header '{}': {e}",
+                dst_wal.display()
+            ))
+        })?;
+        drop(wal_file);
+        sync_dir_if_unix(dst)?;
+
+        // 9. Open recovered Catalog and verify full page, B+ tree, secondary index, and FK integrity!
+        let mut catalog = Catalog::open(dst)?;
+        catalog.verify_integrity().map_err(SqlError::from)?;
+        let fk_violations = verify_foreign_keys(&mut catalog)?;
+        if !fk_violations.is_empty() {
+            return Err(SqlError::storage(format!(
+                "PITR-restored database failed foreign key integrity check ({} violations)",
+                fk_violations.len()
+            )));
+        }
+        let table_digests = compute_table_digests(&mut catalog)?;
+        let total_rows: u64 = table_digests.values().map(|d| d.row_count).sum();
+
+        Ok(PitrRestoreReport {
+            backup_dir: src.to_path_buf(),
+            archive_dir: arch.to_path_buf(),
+            target_dir: dst.to_path_buf(),
+            base_files_verified: manifest.file_sha256.len(),
+            recovery,
+            tables_verified: table_digests.len(),
+            total_rows,
+            table_digests,
+            integrity_ok: true,
+            fk_integrity_ok: true,
+            verified: true,
+        })
+    })();
+
+    if restore_result.is_err() {
+        cleanup_failed_restore_dir(dst, dst_existed);
+    }
+    restore_result
 }
 
 // ============================================================================
