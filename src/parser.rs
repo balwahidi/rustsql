@@ -2875,10 +2875,15 @@ impl<'a> Parser<'a> {
             });
         }
 
-        if self.is_kw("GLOBAL") {
+        if self.is_kw("GLOBAL")
+            && matches!(
+                self.peek()?.kind,
+                TokenKind::Word(w) if w.eq_ignore_ascii_case("TRANSACTION")
+            )
+        {
             let span = self.current.span;
             return Err(SqlError::unsupported(
-                "SET GLOBAL is not supported",
+                "SET GLOBAL TRANSACTION is not supported",
                 Some(span),
             ));
         }
@@ -2920,8 +2925,11 @@ impl<'a> Parser<'a> {
         }
 
         let mut assignments = Vec::with_capacity(2);
+        // MySQL 8.4: `GLOBAL` / `SESSION` / `LOCAL` keyword scope carries forward to subsequent
+        // unqualified bare system-variable assignments until overridden by another scope keyword.
+        let mut default_global = false;
         loop {
-            assignments.push(self.parse_set_assignment_item()?);
+            assignments.push(self.parse_set_assignment_item(&mut default_global)?);
             if matches!(self.current.kind, TokenKind::Comma) {
                 self.advance()?;
             } else {
@@ -2931,7 +2939,10 @@ impl<'a> Parser<'a> {
         Ok(SetStmt::Assignments(assignments))
     }
 
-    fn parse_set_assignment_item(&mut self) -> Result<SetAssignment<'a>, SqlError> {
+    fn parse_set_assignment_item(
+        &mut self,
+        default_global: &mut bool,
+    ) -> Result<SetAssignment<'a>, SqlError> {
         if matches!(self.current.kind, TokenKind::At) {
             let (name, var_span) = self.parse_user_var_name()?;
             if matches!(self.current.kind, TokenKind::Eq | TokenKind::ColonEq) {
@@ -2953,13 +2964,6 @@ impl<'a> Parser<'a> {
             });
         }
 
-        if self.is_kw("GLOBAL") {
-            let span = self.current.span;
-            return Err(SqlError::unsupported(
-                "SET GLOBAL is not supported",
-                Some(span),
-            ));
-        }
         if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
             let span = self.current.span;
             return Err(SqlError::unsupported(
@@ -2967,29 +2971,40 @@ impl<'a> Parser<'a> {
                 Some(span),
             ));
         }
-        let had_session_kw = self.consume_kw("SESSION")? || self.consume_kw("LOCAL")?;
+        // Block O: `SET GLOBAL var = ...` enables GLOBAL scope and carries it forward to later
+        // bare unqualified sysvars until `SESSION`/`LOCAL` overrides it (explicit `@@` targets do
+        // not modify the carried keyword scope, matching MySQL 8.4).
+        let had_global_kw = self.consume_kw("GLOBAL")?;
+        let had_session_kw =
+            !had_global_kw && (self.consume_kw("SESSION")? || self.consume_kw("LOCAL")?);
+        if had_global_kw {
+            *default_global = true;
+        } else if had_session_kw {
+            *default_global = false;
+        }
         let mut had_at_at = false;
+        let mut at_at_global = false;
         if matches!(self.current.kind, TokenKind::AtAt) {
-            if had_session_kw {
+            if had_session_kw || had_global_kw {
                 return Err(self.unexpected_token("system variable name"));
             }
             had_at_at = true;
             self.advance()?;
             if self.is_kw("GLOBAL") {
-                let span = self.current.span;
-                return Err(SqlError::unsupported(
-                    "SET @@GLOBAL is not supported",
-                    Some(span),
-                ));
-            }
-            if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
+                // `SET @@GLOBAL.var = ...` — allowed for whitelisted sysvars.
+                self.advance()?;
+                if !matches!(self.current.kind, TokenKind::Dot) {
+                    return Err(self.unexpected_token("'.' after @@GLOBAL"));
+                }
+                self.advance()?; // '.'
+                at_at_global = true;
+            } else if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
                 let span = self.current.span;
                 return Err(SqlError::unsupported(
                     "SET @@PERSIST is not supported",
                     Some(span),
                 ));
-            }
-            if (self.is_kw("SESSION") || self.is_kw("LOCAL"))
+            } else if (self.is_kw("SESSION") || self.is_kw("LOCAL"))
                 && matches!(self.peek()?.kind, TokenKind::Dot)
             {
                 self.advance()?;
@@ -3055,8 +3070,18 @@ impl<'a> Parser<'a> {
                 (SetAssignmentValue::Expr(expr), sp)
             };
 
+        let is_global = if had_at_at {
+            at_at_global
+        } else {
+            had_global_kw || (!had_session_kw && *default_global)
+        };
+        let target = if is_global {
+            SetAssignmentTarget::SysVarGlobal(var_name)
+        } else {
+            SetAssignmentTarget::SysVar(var_name)
+        };
         Ok(SetAssignment {
-            target: SetAssignmentTarget::SysVar(var_name),
+            target,
             value,
             span: Span::new(var_span.start, val_span.end, var_span.line, var_span.column),
         })
@@ -3144,21 +3169,32 @@ impl<'a> Parser<'a> {
                 None
             };
             Ok(Statement::ShowGrants { for_user })
-        } else if self.is_kw("VARIABLES") || self.is_kw("SESSION") || self.is_kw("GLOBAL") {
+        } else if self.is_kw("VARIABLES")
+            || self.is_kw("SESSION")
+            || self.is_kw("GLOBAL")
+            || self.is_kw("LOCAL")
+            || self.is_kw("STATUS")
+        {
             let global = if self.consume_kw("GLOBAL")? {
                 true
             } else {
-                let _ = self.consume_kw("SESSION")?;
+                // `LOCAL` is a MySQL alias for `SESSION`.
+                let _ = self.consume_kw("SESSION")? || self.consume_kw("LOCAL")?;
                 false
             };
-            if !self.consume_kw("VARIABLES")? {
-                return Err(SqlError::unsupported(
-                    "Unsupported SHOW statement; expected VARIABLES after SESSION/GLOBAL",
+            if self.consume_kw("VARIABLES")? {
+                let like = self.parse_optional_like_pattern()?.map(Cow::into_owned);
+                Ok(Statement::ShowVariables { global, like })
+            } else if self.consume_kw("STATUS")? {
+                // Block O: SHOW [GLOBAL|SESSION|LOCAL] STATUS [LIKE 'pattern'].
+                let like = self.parse_optional_like_pattern()?.map(Cow::into_owned);
+                Ok(Statement::ShowStatus { global, like })
+            } else {
+                Err(SqlError::unsupported(
+                    "Unsupported SHOW statement; expected VARIABLES or STATUS after SESSION/GLOBAL/LOCAL",
                     Some(self.current.span),
-                ));
+                ))
             }
-            let like = self.parse_optional_like_pattern()?.map(Cow::into_owned);
-            Ok(Statement::ShowVariables { global, like })
         } else if self.consume_kw("TABLE")? {
             self.expect_kw("STATUS")?;
             let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
@@ -3170,7 +3206,7 @@ impl<'a> Parser<'a> {
             Ok(Statement::ShowTableStatus { database, like })
         } else {
             Err(SqlError::unsupported(
-                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW TABLES, SHOW TABLE STATUS, SHOW DATABASES, SHOW COLUMNS, SHOW INDEXES, SHOW GRANTS, SHOW VARIABLES",
+                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW TABLES, SHOW TABLE STATUS, SHOW DATABASES, SHOW COLUMNS, SHOW INDEXES, SHOW GRANTS, SHOW VARIABLES, SHOW STATUS",
                 Some(self.current.span),
             ))
         }
@@ -5698,24 +5734,31 @@ mod stack_and_ast_tests {
             )
             .is_ok()
         );
-        assert_eq!(
-            parse_statement("SET GLOBAL autocommit = 1;", &cfg)
-                .unwrap_err()
-                .errno,
-            1235
-        );
-        assert_eq!(
-            parse_statement("SET @@GLOBAL.sql_mode = '';", &cfg)
-                .unwrap_err()
-                .errno,
-            1235
-        );
-        assert_eq!(
-            parse_statement("SET @a = 1, GLOBAL autocommit = 1;", &cfg)
-                .unwrap_err()
-                .errno,
-            1235
-        );
+        // Block O: SET GLOBAL now parses (executor enforces per-variable GLOBAL support).
+        let g1 = parse_statement("SET GLOBAL autocommit = 1;", &cfg).unwrap();
+        let Statement::Set(SetStmt::Assignments(gitems)) = g1 else {
+            panic!("expected SET assignments");
+        };
+        assert!(matches!(
+            gitems[0].target,
+            SetAssignmentTarget::SysVarGlobal(_)
+        ));
+        let g2 = parse_statement("SET @@GLOBAL.sql_mode = '';", &cfg).unwrap();
+        let Statement::Set(SetStmt::Assignments(gitems2)) = g2 else {
+            panic!("expected SET assignments");
+        };
+        assert!(matches!(
+            gitems2[0].target,
+            SetAssignmentTarget::SysVarGlobal(_)
+        ));
+        let g3 = parse_statement("SET @a = 1, GLOBAL autocommit = 1;", &cfg).unwrap();
+        let Statement::Set(SetStmt::Assignments(gitems3)) = g3 else {
+            panic!("expected SET assignments");
+        };
+        assert!(matches!(
+            gitems3[1].target,
+            SetAssignmentTarget::SysVarGlobal(_)
+        ));
         assert!(parse_statement("SET SESSION sql_mode = '';", &cfg).is_ok());
 
         // 9. FK referential actions in both orders + Prisma/SQLAlchemy idioms.
@@ -5881,5 +5924,66 @@ mod stack_and_ast_tests {
         let (_, argc, first_kind) = extract(2);
         assert_eq!(argc, 1);
         assert!(matches!(first_kind, Some(ExprKind::IntLit(3))));
+    }
+
+    #[test]
+    fn set_global_transaction_and_at_at_scope_chaining() {
+        let cfg = SessionConfig::default();
+
+        // SET GLOBAL TRANSACTION must fail with 1235 / 42000 (unsupported), not 1064.
+        let err = parse_statement(
+            "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED;",
+            &cfg,
+        )
+        .expect_err("SET GLOBAL TRANSACTION must be rejected");
+        assert_eq!(err.errno, 1235);
+        assert_eq!(err.sqlstate, "42000");
+
+        // Chained scopes like @@GLOBAL.SESSION.var must be rejected as syntax errors.
+        let err = parse_statement("SET @@GLOBAL.SESSION.long_query_time = 1;", &cfg)
+            .expect_err("malformed double scope must be rejected");
+        assert_eq!(err.errno, 1064);
+
+        // @@GLOBAL.PERSIST must NOT mis-trigger the @@PERSIST unsupported branch.
+        let Statement::Set(SetStmt::Assignments(items)) =
+            parse_statement("SET @@GLOBAL.PERSIST = 1;", &cfg).expect("parses as global sysvar")
+        else {
+            panic!("expected Set::Assignments");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].target,
+            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("PERSIST"))
+        );
+
+        // Real @@PERSIST / @@PERSIST_ONLY remain unsupported (1235).
+        for sql in [
+            "SET @@PERSIST.long_query_time = 1;",
+            "SET @@PERSIST_ONLY.long_query_time = 1;",
+        ] {
+            let err = parse_statement(sql, &cfg).expect_err(sql);
+            assert_eq!(err.errno, 1235, "expected 1235 for: {sql}");
+        }
+
+        // Valid GLOBAL / SESSION assignments continue to parse accurately.
+        let Statement::Set(SetStmt::Assignments(items)) = parse_statement(
+            "SET @@GLOBAL.long_query_time = 1, @@SESSION.long_query_time = 2, GLOBAL long_query_time = 3;",
+            &cfg,
+        )
+        .expect("valid scoped SET assignments") else {
+            panic!("expected Set::Assignments");
+        };
+        assert_eq!(
+            items[0].target,
+            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("long_query_time"))
+        );
+        assert_eq!(
+            items[1].target,
+            SetAssignmentTarget::SysVar(Cow::Borrowed("long_query_time"))
+        );
+        assert_eq!(
+            items[2].target,
+            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("long_query_time"))
+        );
     }
 }

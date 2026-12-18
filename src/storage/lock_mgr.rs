@@ -164,6 +164,10 @@ pub struct LockManagerMetrics {
     pub deadlocks_detected: u64,
     pub lock_wait_timeouts: u64,
     pub total_lock_waits: u64,
+    /// Block O: cumulative microseconds transactions spent blocked on row locks.
+    pub total_lock_wait_us: u64,
+    /// Block O: worst single lock wait in microseconds.
+    pub max_lock_wait_us: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +245,73 @@ struct LockManagerState {
     deadlocks_detected: u64,
     lock_wait_timeouts: u64,
     total_lock_waits: u64,
+    /// Block O: cumulative blocked microseconds across all transactions.
+    total_lock_wait_us: u64,
+    max_lock_wait_us: u64,
+}
+
+/// Block O: bounded point-in-time row for `performance_schema.data_locks`.
+#[derive(Debug, Clone)]
+pub struct ActiveLockSnapshot {
+    pub tx_id: u64,
+    pub table_id: u32,
+    /// Hex-encoded canonical key bytes (prefixed with `idx=<id>:` for unique keys), truncated to <= 128 chars.
+    pub pk_display: String,
+    pub mode: LockMode,
+    pub status: &'static str, // "GRANTED" or "WAITING"
+}
+
+/// Block O: bounded point-in-time row for `performance_schema.data_lock_waits`.
+#[derive(Debug, Clone)]
+pub struct LockWaitSnapshot {
+    pub requesting_tx_id: u64,
+    pub blocking_tx_id: u64,
+    pub table_id: u32,
+    pub pk_display: String,
+}
+
+fn lock_key_display(key: &LockKey) -> (u32, String) {
+    const MAX_DISPLAY_LEN: usize = 128;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let (table_id, raw, mut out) = match key {
+        LockKey::PrimaryRow { table_id, key } => {
+            let cap = key.len().saturating_mul(2).min(MAX_DISPLAY_LEN);
+            (*table_id, key.as_slice(), String::with_capacity(cap))
+        }
+        LockKey::UniqueKey {
+            table_id,
+            index_id,
+            key,
+        } => {
+            use std::fmt::Write as _;
+            // Max prefix "idx=4294967295:" is 15 bytes.
+            let cap = 15usize
+                .saturating_add(key.len().saturating_mul(2))
+                .min(MAX_DISPLAY_LEN);
+            let mut s = String::with_capacity(cap);
+            let _ = write!(s, "idx={index_id}:");
+            (*table_id, key.as_slice(), s)
+        }
+    };
+
+    let rem = MAX_DISPLAY_LEN.saturating_sub(out.len());
+    let max_full_bytes = rem / 2;
+    let (encode_len, truncated) = if raw.len() <= max_full_bytes {
+        (raw.len(), false)
+    } else {
+        (rem.saturating_sub(2) / 2, true)
+    };
+
+    for &b in &raw[..encode_len] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    if truncated {
+        out.push_str("..");
+    }
+    debug_assert!(out.len() <= MAX_DISPLAY_LEN);
+    (table_id, out)
 }
 
 /// Pessimistic per-row & unique-key shared/exclusive lock manager with:
@@ -291,7 +362,124 @@ impl RowLockManager {
             deadlocks_detected: st.deadlocks_detected,
             lock_wait_timeouts: st.lock_wait_timeouts,
             total_lock_waits: st.total_lock_waits,
+            total_lock_wait_us: st.total_lock_wait_us,
+            max_lock_wait_us: st.max_lock_wait_us,
         }
+    }
+
+    /// Records one completed wait episode (leaf update under L1; caller must not hold L1 or
+    /// any `WaiterSlot::outcome` lock).
+    fn record_lock_wait(&self, waited_us: u64) {
+        if waited_us == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        record_lock_wait_locked(&mut st, waited_us);
+    }
+
+    /// Block O: bounded snapshot of granted + waiting locks for `performance_schema.data_locks`.
+    /// Takes `L1` once, copies at most `limit` rows, drops `L1`.
+    pub fn snapshot_active_locks(&self, limit: usize) -> Vec<ActiveLockSnapshot> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::with_capacity(limit.min(64));
+        for (key, entry) in &st.locks {
+            let (table_id, pk_display) = lock_key_display(key);
+            for (&tx_id, &mode) in &entry.holders {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(ActiveLockSnapshot {
+                    tx_id,
+                    table_id,
+                    pk_display: pk_display.clone(),
+                    mode,
+                    status: "GRANTED",
+                });
+            }
+            for waiter in &entry.waiters {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(ActiveLockSnapshot {
+                    tx_id: waiter.tx_id,
+                    table_id,
+                    pk_display: pk_display.clone(),
+                    mode: waiter.mode,
+                    status: "WAITING",
+                });
+            }
+        }
+        out
+    }
+
+    /// Block O: bounded snapshot of wait-for edges for `performance_schema.data_lock_waits`.
+    /// Takes `L1` once, copies at most `limit` rows, drops `L1`.
+    pub fn snapshot_lock_waits(&self, limit: usize) -> Vec<LockWaitSnapshot> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::with_capacity(limit.min(64));
+        for (&requesting, key) in &st.waiting_for {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(entry) = st.locks.get(key) else {
+                continue;
+            };
+            let Some(waiter_pos) = entry.waiters.iter().position(|w| w.tx_id == requesting) else {
+                continue;
+            };
+            let waiter_mode = entry.waiters[waiter_pos].mode;
+            let (table_id, pk_display) = lock_key_display(key);
+            // 1. Conflicting active holders (excluding self).
+            for (&holder, &holder_mode) in &entry.holders {
+                let compatible = waiter_mode == LockMode::Shared && holder_mode == LockMode::Shared;
+                if compatible || holder == requesting {
+                    continue;
+                }
+                out.push(LockWaitSnapshot {
+                    requesting_tx_id: requesting,
+                    blocking_tx_id: holder,
+                    table_id,
+                    pk_display: pk_display.clone(),
+                });
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+            // 2. Conflicting earlier waiters in FIFO queue order (deduped against conflicting holders).
+            for earlier in entry.waiters.iter().take(waiter_pos) {
+                if earlier.tx_id == requesting {
+                    continue;
+                }
+                let compatible =
+                    waiter_mode == LockMode::Shared && earlier.mode == LockMode::Shared;
+                if compatible {
+                    continue;
+                }
+                let already_emitted_as_holder =
+                    entry.holders.get(&earlier.tx_id).is_some_and(|&hm| {
+                        waiter_mode == LockMode::Exclusive || hm == LockMode::Exclusive
+                    });
+                if already_emitted_as_holder {
+                    continue;
+                }
+                out.push(LockWaitSnapshot {
+                    requesting_tx_id: requesting,
+                    blocking_tx_id: earlier.tx_id,
+                    table_id,
+                    pk_display: pk_display.clone(),
+                });
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        out
     }
 
     /// Non-blocking lock acquisition for `NOWAIT` and `SKIP LOCKED`.
@@ -378,10 +566,26 @@ impl RowLockManager {
         timeout: Duration,
         cancel_flag: Option<&AtomicBool>,
     ) -> Result<AcquireResult, SqlError> {
+        self.acquire_mode_cancellable_timed(tx_id, key, mode, timeout, cancel_flag)
+            .0
+    }
+
+    /// Acquires a `Shared` or `Exclusive` lock with optional cooperative query cancellation,
+    /// returning `(result, waited_us)` where `waited_us` is `0` on uncontended fast-paths and
+    /// exact elapsed wait microseconds on any contended wait (granted, timeout, deadlock, or
+    /// cancelled).
+    pub fn acquire_mode_cancellable_timed(
+        &self,
+        tx_id: u64,
+        key: LockKey,
+        mode: LockMode,
+        timeout: Duration,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> (Result<AcquireResult, SqlError>, u64) {
         if let Some(flag) = cancel_flag
             && flag.load(Ordering::Relaxed)
         {
-            return Err(SqlError::query_interrupted());
+            return (Err(SqlError::query_interrupted()), 0);
         }
 
         let (slot, is_upgrade, to_notify) = {
@@ -391,19 +595,19 @@ impl RowLockManager {
             if let Some(entry) = st.locks.get_mut(&key) {
                 if let Some(&cur_mode) = entry.holders.get(&tx_id) {
                     if cur_mode == LockMode::Exclusive || mode == LockMode::Shared {
-                        return Ok(AcquireResult::AlreadyHeld);
+                        return (Ok(AcquireResult::AlreadyHeld), 0);
                     }
                     // Shared -> Exclusive lock upgrade.
                     if entry.holders.len() == 1 {
                         entry.holders.insert(tx_id, LockMode::Exclusive);
-                        return Ok(AcquireResult::Upgraded);
+                        return (Ok(AcquireResult::Upgraded), 0);
                     }
                     is_upgrade = true;
                 } else if mode == LockMode::Shared && entry.waiters.is_empty() && entry.all_shared()
                 {
                     let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
                     if held_count >= self.max_locks_per_tx {
-                        return Err(SqlError::lock_table_full());
+                        return (Err(SqlError::lock_table_full()), 0);
                     }
                     st.locks
                         .get_mut(&key)
@@ -411,24 +615,24 @@ impl RowLockManager {
                         .holders
                         .insert(tx_id, LockMode::Shared);
                     st.held_by.entry(tx_id).or_default().push(key);
-                    return Ok(AcquireResult::NewlyAcquired);
+                    return (Ok(AcquireResult::NewlyAcquired), 0);
                 }
             } else {
                 let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
                 if held_count >= self.max_locks_per_tx {
-                    return Err(SqlError::lock_table_full());
+                    return (Err(SqlError::lock_table_full()), 0);
                 }
                 st.locks
                     .insert(key.clone(), RowLockEntry::single(tx_id, mode));
                 st.held_by.entry(tx_id).or_default().push(key);
-                return Ok(AcquireResult::NewlyAcquired);
+                return (Ok(AcquireResult::NewlyAcquired), 0);
             }
 
             // Contended: verify per-tx lock cap before waiting (upgrades keep same key count).
             if !is_upgrade {
                 let held_count = st.held_by.get(&tx_id).map_or(0, Vec::len);
                 if held_count >= self.max_locks_per_tx {
-                    return Err(SqlError::lock_table_full());
+                    return (Err(SqlError::lock_table_full()), 0);
                 }
             }
 
@@ -467,7 +671,7 @@ impl RowLockManager {
                 for v_slot in to_notify {
                     v_slot.cvar.notify_one();
                 }
-                return Err(SqlError::deadlock());
+                return (Err(SqlError::deadlock()), 0);
             }
 
             // Re-check immediate grant fast path after removing any remote deadlock victims.
@@ -480,7 +684,7 @@ impl RowLockManager {
                     for s in to_notify {
                         s.cvar.notify_one();
                     }
-                    return Ok(AcquireResult::NewlyAcquired);
+                    return (Ok(AcquireResult::NewlyAcquired), 0);
                 }
                 Some(entry)
                     if is_upgrade
@@ -492,7 +696,7 @@ impl RowLockManager {
                     for s in to_notify {
                         s.cvar.notify_one();
                     }
-                    return Ok(AcquireResult::Upgraded);
+                    return (Ok(AcquireResult::Upgraded), 0);
                 }
                 Some(entry)
                     if !is_upgrade
@@ -506,7 +710,7 @@ impl RowLockManager {
                     for s in to_notify {
                         s.cvar.notify_one();
                     }
-                    return Ok(AcquireResult::NewlyAcquired);
+                    return (Ok(AcquireResult::NewlyAcquired), 0);
                 }
                 Some(entry) => {
                     let slot = Arc::new(WaiterSlot::new(tx_id, mode, is_upgrade));
@@ -535,21 +739,42 @@ impl RowLockManager {
         }
 
         // Sleep on our dedicated WaiterSlot Condvar with bounded timeout (and cancellation polling).
-        let deadline = Instant::now() + timeout;
+        let wait_start = Instant::now();
+        let deadline = wait_start + timeout;
         let mut interrupted = false;
         {
             let mut out = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 match *out {
                     WaitOutcome::Granted => {
-                        return Ok(if is_upgrade {
-                            AcquireResult::Upgraded
-                        } else {
-                            AcquireResult::NewlyAcquired
-                        });
+                        // Drop `slot.outcome` BEFORE acquiring `self.state` (strict order: state -> outcome)!
+                        drop(out);
+                        let waited_us =
+                            wait_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        self.record_lock_wait(waited_us);
+                        return (
+                            Ok(if is_upgrade {
+                                AcquireResult::Upgraded
+                            } else {
+                                AcquireResult::NewlyAcquired
+                            }),
+                            waited_us,
+                        );
                     }
-                    WaitOutcome::DeadlockVictim => return Err(SqlError::deadlock()),
-                    WaitOutcome::Aborted => return Err(SqlError::lock_wait_timeout()),
+                    WaitOutcome::DeadlockVictim => {
+                        drop(out);
+                        let waited_us =
+                            wait_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        self.record_lock_wait(waited_us);
+                        return (Err(SqlError::deadlock()), waited_us);
+                    }
+                    WaitOutcome::Aborted => {
+                        drop(out);
+                        let waited_us =
+                            wait_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        self.record_lock_wait(waited_us);
+                        return (Err(SqlError::lock_wait_timeout()), waited_us);
+                    }
                     WaitOutcome::Waiting => {
                         if let Some(flag) = cancel_flag
                             && flag.load(Ordering::Relaxed)
@@ -578,20 +803,27 @@ impl RowLockManager {
         } // Drop `slot.outcome` BEFORE acquiring `self.state` (strict internal order: state -> outcome)!
 
         // Timeout / cancellation cleanup: re-check `slot.outcome` under `self.state` to close the
-        // grant/timeout race!
+        // grant/timeout race, and record wait time under the same `self.state` acquisition.
+        let waited_us = wait_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         let (res, woken_after_cancel) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut out = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
-            match *out {
-                WaitOutcome::Granted => (
-                    Ok(if is_upgrade {
-                        AcquireResult::Upgraded
-                    } else {
-                        AcquireResult::NewlyAcquired
-                    }),
-                    Vec::new(),
-                ),
-                WaitOutcome::DeadlockVictim => (Err(SqlError::deadlock()), Vec::new()),
+            let (res, woken) = match *out {
+                WaitOutcome::Granted => {
+                    drop(out);
+                    (
+                        Ok(if is_upgrade {
+                            AcquireResult::Upgraded
+                        } else {
+                            AcquireResult::NewlyAcquired
+                        }),
+                        Vec::new(),
+                    )
+                }
+                WaitOutcome::DeadlockVictim => {
+                    drop(out);
+                    (Err(SqlError::deadlock()), Vec::new())
+                }
                 WaitOutcome::Waiting | WaitOutcome::Aborted => {
                     *out = WaitOutcome::Aborted;
                     drop(out);
@@ -610,12 +842,14 @@ impl RowLockManager {
                         (Err(SqlError::lock_wait_timeout()), woken)
                     }
                 }
-            }
+            };
+            record_lock_wait_locked(&mut st, waited_us);
+            (res, woken)
         };
         for s in woken_after_cancel {
             s.cvar.notify_one();
         }
-        res
+        (res, waited_us)
     }
 
     /// Releases a single lock `key` held by `tx_id` (used for statement-level savepoint rollback
@@ -670,6 +904,15 @@ impl RowLockManager {
             slot.cvar.notify_one();
         }
     }
+}
+
+/// Records one completed lock-wait duration while the caller already holds `LockManagerState` (L1).
+fn record_lock_wait_locked(st: &mut LockManagerState, waited_us: u64) {
+    if waited_us == 0 {
+        return;
+    }
+    st.total_lock_wait_us = st.total_lock_wait_us.saturating_add(waited_us);
+    st.max_lock_wait_us = st.max_lock_wait_us.max(waited_us);
 }
 
 /// Removes `tx_id` from `key`'s holder set and wakes all newly compatible FIFO waiters (or removes
@@ -1185,5 +1428,128 @@ mod tests {
         mgr.release_all(tx_s2);
         assert_eq!(mgr.metrics().active_locks, 0);
         assert_eq!(mgr.metrics().active_waiters, 0);
+    }
+
+    #[test]
+    fn lock_key_display_enforces_128_char_bound_and_unique_prefix() {
+        let exact_64 = LockKey::PrimaryRow {
+            table_id: 7,
+            key: vec![0xab; 64],
+        };
+        let (tid, disp) = lock_key_display(&exact_64);
+        assert_eq!(tid, 7);
+        assert_eq!(disp.len(), 128);
+        assert!(!disp.ends_with(".."));
+
+        let over_64 = LockKey::PrimaryRow {
+            table_id: 7,
+            key: vec![0xcd; 65],
+        };
+        let (_, disp_over) = lock_key_display(&over_64);
+        assert_eq!(disp_over.len(), 128);
+        assert!(disp_over.ends_with(".."));
+        assert!(disp_over[..126].bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let uk_short = LockKey::UniqueKey {
+            table_id: 9,
+            index_id: 3,
+            key: vec![0x01, 0x2a],
+        };
+        let (uk_tid, uk_disp) = lock_key_display(&uk_short);
+        assert_eq!(uk_tid, 9);
+        assert_eq!(uk_disp, "idx=3:012a");
+
+        let uk_long = LockKey::UniqueKey {
+            table_id: 9,
+            index_id: 12,
+            key: vec![0xef; 100],
+        };
+        let (_, uk_long_disp) = lock_key_display(&uk_long);
+        assert!(uk_long_disp.starts_with("idx=12:"));
+        assert!(uk_long_disp.len() <= 128);
+        assert!(uk_long_disp.ends_with(".."));
+    }
+
+    #[test]
+    fn snapshot_zero_limit_and_fifo_waiter_blocks_waiter_edges() {
+        let mgr = Arc::new(RowLockManager::new());
+        let tx_s1 = mgr.alloc_tx_id();
+        let tx_x = mgr.alloc_tx_id();
+        let tx_s2 = mgr.alloc_tx_id();
+
+        mgr.acquire_mode(tx_s1, pk(42), LockMode::Shared, Duration::from_secs(1))
+            .unwrap();
+        assert!(mgr.snapshot_active_locks(0).is_empty());
+        assert!(mgr.snapshot_lock_waits(0).is_empty());
+
+        let m_x = Arc::clone(&mgr);
+        let h_x = thread::spawn(move || {
+            m_x.acquire_mode(tx_x, pk(42), LockMode::Exclusive, Duration::from_secs(2))
+        });
+        while mgr.metrics().active_waiters < 1 {
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let m_s2 = Arc::clone(&mgr);
+        let h_s2 = thread::spawn(move || {
+            m_s2.acquire_mode(tx_s2, pk(42), LockMode::Shared, Duration::from_secs(2))
+        });
+        while mgr.metrics().active_waiters < 2 {
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let waits = mgr.snapshot_lock_waits(16);
+        assert!(
+            waits
+                .iter()
+                .any(|w| w.requesting_tx_id == tx_x && w.blocking_tx_id == tx_s1),
+            "expected holder-blocks-waiter edge (tx_x -> tx_s1), got {waits:?}"
+        );
+        assert!(
+            waits
+                .iter()
+                .any(|w| w.requesting_tx_id == tx_s2 && w.blocking_tx_id == tx_x),
+            "expected FIFO waiter-blocks-waiter edge (tx_s2 -> tx_x), got {waits:?}"
+        );
+        assert_eq!(mgr.snapshot_lock_waits(1).len(), 1);
+
+        mgr.release_all(tx_s1);
+        assert_eq!(h_x.join().unwrap().unwrap(), AcquireResult::NewlyAcquired);
+        mgr.release_all(tx_x);
+        assert_eq!(h_s2.join().unwrap().unwrap(), AcquireResult::NewlyAcquired);
+        mgr.release_all(tx_s2);
+    }
+
+    #[test]
+    fn acquire_mode_cancellable_timed_reports_fast_path_and_contended_waits() {
+        let mgr = Arc::new(RowLockManager::new());
+        let tx1 = mgr.alloc_tx_id();
+        let tx2 = mgr.alloc_tx_id();
+
+        let (res, waited_us) = mgr.acquire_mode_cancellable_timed(
+            tx1,
+            pk(99),
+            LockMode::Exclusive,
+            Duration::from_secs(1),
+            None,
+        );
+        assert_eq!(res.unwrap(), AcquireResult::NewlyAcquired);
+        assert_eq!(waited_us, 0);
+
+        let (res_to, waited_to) = mgr.acquire_mode_cancellable_timed(
+            tx2,
+            pk(99),
+            LockMode::Exclusive,
+            Duration::from_millis(25),
+            None,
+        );
+        assert_eq!(res_to.unwrap_err().errno, 1205);
+        assert!(
+            waited_to >= 10_000,
+            "expected >=10ms wait, got {waited_to}us"
+        );
+        assert!(mgr.metrics().total_lock_wait_us >= waited_to);
+
+        mgr.release_all(tx1);
     }
 }

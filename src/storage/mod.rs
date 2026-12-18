@@ -9,13 +9,15 @@ pub mod wal;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::ast::SortDirection;
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction,
     TABLE_KEY_SEP, TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
-    is_empty_default_catalog_state, is_reserved_database_name, resolve_database_in_set,
-    resolve_table_key_in_map, split_storage_table_key,
+    is_empty_default_catalog_state, is_information_schema_name, is_reserved_database_name,
+    resolve_database_in_set, resolve_table_key_in_map, split_storage_table_key,
 };
 use crate::storage::btree::{BTree, BTreeStats};
 use crate::storage::format::{
@@ -390,6 +392,19 @@ struct StagedTx {
     pending_drop_roots: Option<Vec<u32>>,
 }
 
+/// Block O: crash-recovery telemetry snapshot recorded once during `open_with_stores`.
+/// Stored behind `Arc` so observability scrapes read it without acquiring any storage lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecoveryMetrics {
+    pub duration_us: u64,
+    pub wal_generation: u64,
+    pub checkpoint_lsn: u64,
+    pub replayed_txs: u64,
+    pub replayed_pages: u64,
+    pub discarded_uncommitted_txs: u64,
+    pub truncated_tail_bytes: u64,
+}
+
 /// Persistent table and catalog storage engine backed by checksummed 8 KiB B+ tree pages,
 /// a binary Redo WAL with `0.25 ms` adaptive bounded group commit, and private `TxOverlay` buffers.
 #[derive(Debug)]
@@ -411,6 +426,10 @@ pub struct PersistentStore {
     needs_page0_in_wal: bool,
     fpi_logged_pages: HashSet<u32>,
     last_wal_page0: Option<Box<[u8; PAGE_SIZE]>>,
+    /// Block O: immutable recovery telemetry captured at open time.
+    recovery_metrics: Arc<RecoveryMetrics>,
+    /// Block O: lock-free mirror of `halted_error.is_some() || wal.is_halted()` for `/readyz`.
+    halted_flag: Arc<AtomicBool>,
 }
 
 impl PersistentStore {
@@ -455,7 +474,12 @@ impl PersistentStore {
         config: PersistentStoreConfig,
     ) -> Result<(Self, RecoveryReport), StorageError> {
         // 1. Crash recovery runs on raw stores BEFORE Pager::open() validates Page 0!
+        let recovery_start = Instant::now();
         let report = wal::recover(page_store.as_mut(), wal_store.as_mut())?;
+        let recovery_duration_us = recovery_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
 
         // 2. Open Pager and verify Page 0 Superblock & catalog chain.
         let mut pager = Pager::open(page_store, config.max_cached_pages)?;
@@ -492,6 +516,15 @@ impl PersistentStore {
             config.checkpoint_wal_bytes,
         ));
 
+        let recovery_metrics = Arc::new(RecoveryMetrics {
+            duration_us: recovery_duration_us,
+            wal_generation: report.wal_generation,
+            checkpoint_lsn: report.checkpoint_lsn,
+            replayed_txs: report.replayed_txs,
+            replayed_pages: report.replayed_pages,
+            discarded_uncommitted_txs: report.discarded_uncommitted_txs,
+            truncated_tail_bytes: report.truncated_tail_bytes,
+        });
         let mut store = Self {
             pager,
             entries: Arc::new(decoded.entries),
@@ -510,6 +543,8 @@ impl PersistentStore {
             needs_page0_in_wal: wal_len <= WAL_HEADER_SIZE as u64,
             fpi_logged_pages: HashSet::new(),
             last_wal_page0: None,
+            recovery_metrics,
+            halted_flag: Arc::new(AtomicBool::new(false)),
         };
         if store.has_pending_drops()
             && let Err(err) = store.reclaim_all_pending_drops()
@@ -570,6 +605,8 @@ impl PersistentStore {
             needs_page0_in_wal: true,
             fpi_logged_pages: HashSet::new(),
             last_wal_page0: None,
+            recovery_metrics: Arc::new(RecoveryMetrics::default()),
+            halted_flag: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -595,6 +632,31 @@ impl PersistentStore {
 
     pub fn is_halted(&self) -> bool {
         self.halted_error.is_some() || self.wal.is_halted()
+    }
+
+    /// Block O: lock-free pager telemetry handle (`Arc<PagerStats>`, zero storage locks on read).
+    pub fn pager_stats_handle(&self) -> Arc<crate::storage::pager::PagerStats> {
+        self.pager.stats_handle()
+    }
+
+    /// Block O: point-in-time pager telemetry copy.
+    pub fn pager_metrics(&self) -> crate::storage::pager::PagerMetrics {
+        self.pager.metrics()
+    }
+
+    /// Block O: crash-recovery telemetry recorded at open time.
+    pub fn recovery_metrics(&self) -> RecoveryMetrics {
+        *self.recovery_metrics
+    }
+
+    /// Block O: shared handle to the immutable recovery telemetry snapshot.
+    pub fn recovery_metrics_handle(&self) -> Arc<RecoveryMetrics> {
+        Arc::clone(&self.recovery_metrics)
+    }
+
+    /// Block O: lock-free halt mirror for `/readyz` (no storage locks needed).
+    pub fn halted_flag_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.halted_flag)
     }
 
     pub fn staged_epoch(&self) -> u64 {
@@ -4058,6 +4120,7 @@ impl PersistentStore {
             }
             WalPublishAction::Halt { ticket_ids, reason } => {
                 self.halted_error = Some(reason.clone());
+                self.halted_flag.store(true, Ordering::Release);
                 self.staged.clear();
                 self.staged_pages.clear();
                 self.fpi_logged_pages.clear();
@@ -5910,7 +5973,9 @@ fn decode_catalog(
             let def_s = std::str::from_utf8(def_bytes)
                 .map_err(|err| corrupt(format!("invalid UTF-8 default_db in catalog: {err}")))?
                 .to_owned();
-            if def_s.contains(TABLE_KEY_SEP) || is_reserved_database_name(&def_s) {
+            // Only `information_schema` has always been forbidden on disk; permit a legacy
+            // pre-Block-O physical `performance_schema` entry so upgraded data dirs still open.
+            if def_s.contains(TABLE_KEY_SEP) || is_information_schema_name(&def_s) {
                 return Err(corrupt(format!("invalid default_db '{def_s}' in catalog")));
             }
             Some(def_s)
@@ -5937,7 +6002,7 @@ fn decode_catalog(
             let db_name = std::str::from_utf8(dbytes)
                 .map_err(|err| corrupt(format!("invalid UTF-8 database name in catalog: {err}")))?
                 .to_owned();
-            if db_name.contains(TABLE_KEY_SEP) || is_reserved_database_name(&db_name) {
+            if db_name.contains(TABLE_KEY_SEP) || is_information_schema_name(&db_name) {
                 return Err(corrupt(format!(
                     "invalid database name '{db_name}' in catalog payload"
                 )));
@@ -7371,5 +7436,23 @@ mod tests {
             ddl.contains("`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
             "expected valid re-importable DDL, got:\n{ddl}"
         );
+    }
+
+    #[test]
+    fn decode_catalog_accepts_legacy_physical_performance_schema_db() {
+        let entries = BTreeMap::new();
+        let dbs = BTreeSet::from(["app".to_owned(), "performance_schema".to_owned()]);
+        let encoded = encode_catalog(&entries, &[], &BTreeMap::new(), Some("app"), &dbs, true);
+        let decoded = decode_catalog(&encoded, 16, 1)
+            .expect("upgraded decoder must open legacy dir containing performance_schema");
+        assert!(decoded.databases.contains("app"));
+        assert!(decoded.databases.contains("performance_schema"));
+        assert_eq!(decoded.default_db.as_deref(), Some("app"));
+
+        // `information_schema` remains strictly rejected on disk.
+        let bad_dbs = BTreeSet::from(["app".to_owned(), "information_schema".to_owned()]);
+        let bad_encoded =
+            encode_catalog(&entries, &[], &BTreeMap::new(), Some("app"), &bad_dbs, true);
+        assert!(decode_catalog(&bad_encoded, 16, 1).is_err());
     }
 }

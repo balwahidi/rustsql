@@ -1777,7 +1777,7 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
         assert_eq!(query_rows(s, "SELECT id FROM md_src ORDER BY id").len(), 2);
         exec_ok(s, "COMMIT");
 
-        // 7. Strict-mode safety invariant: versioned comment sql_mode weakening -> 1231 / 42000; SET GLOBAL -> 1235.
+        // 7. Strict-mode safety invariant: versioned comment sql_mode weakening -> 1231 / 42000; SET GLOBAL of session vars -> 1228.
         assert_err(s, "/*!40100 SET @@SQL_MODE='' */", 1231, "42000");
         assert_err(
             s,
@@ -1790,9 +1790,11 @@ fn block_t_mysqldump_cli_sysvars_fk_checks_locks_and_strict_mode() {
             Value::Null,
             "[{backend}] failed multi-SET must not populate @OLD_SQL_MODE"
         );
-        assert_err_code(s, "SET GLOBAL autocommit = 1", 1235);
-        assert_err_code(s, "SET @@GLOBAL.sql_mode = ''", 1235);
-        assert_err_code(s, "SET @a = 1, GLOBAL foreign_key_checks = 0", 1235);
+        // Block O: SET GLOBAL is supported for global-scope sysvars; session-only variables
+        // now fail precisely with 1228 / HY000 instead of the blanket 1235.
+        assert_err_code(s, "SET GLOBAL autocommit = 1", 1228);
+        assert_err_code(s, "SET @@GLOBAL.sql_mode = ''", 1228);
+        assert_err_code(s, "SET @a = 1, GLOBAL foreign_key_checks = 0", 1228);
     });
 
     // 8. Eager MVCC snapshot proof for `START TRANSACTION WITH CONSISTENT SNAPSHOT` on BOTH concurrent backends!

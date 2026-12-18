@@ -149,6 +149,7 @@ fn block_b4_database_ddl_session_and_errors_all_backends() {
             dbs,
             vec![
                 vec![Value::Text("information_schema".into())],
+                vec![Value::Text("performance_schema".into())],
                 vec![Value::Text("alpha".into())],
                 vec![Value::Text("beta".into())],
                 vec![Value::Text("default".into())],
@@ -262,6 +263,7 @@ fn block_b4_database_ddl_session_and_errors_all_backends() {
             query_rows(&mut p, "SHOW DATABASES"),
             vec![
                 vec![Value::Text("information_schema".into())],
+                vec![Value::Text("performance_schema".into())],
                 vec![Value::Text("alpha".into())],
                 vec![Value::Text("default".into())],
             ]
@@ -291,7 +293,10 @@ fn block_b4_database_ddl_session_and_errors_all_backends() {
         );
         assert_eq!(
             query_rows(&mut p, "SHOW DATABASES"),
-            vec![vec![Value::Text("information_schema".into())]]
+            vec![
+                vec![Value::Text("information_schema".into())],
+                vec![Value::Text("performance_schema".into())],
+            ]
         );
         assert_err_code(&mut p, "CREATE TABLE x (id INT PRIMARY KEY)", 1046, "3D000");
     }
@@ -1971,6 +1976,7 @@ fn block_b4_pr9_v5_pending_drops_recovery_and_script_runner_db_adoption() {
             rows,
             vec![
                 vec![Some("information_schema".into())],
+                vec![Some("performance_schema".into())],
                 vec![Some("app".into())],
             ],
             "no phantom default database must remain after V5 pending-drop recovery"
@@ -2463,6 +2469,7 @@ fn block_b4_pr9_round2_default_db_restart_preview_ci_prep_use_and_self_fk() {
                 rows,
                 vec![
                     vec![Some("information_schema".into())],
+                    vec![Some("performance_schema".into())],
                     vec![Some("app".into())],
                     vec![Some("default".into())],
                 ],
@@ -2508,6 +2515,7 @@ fn block_b4_pr9_round2_default_db_restart_preview_ci_prep_use_and_self_fk() {
                 rows,
                 vec![
                     vec![Some("information_schema".into())],
+                    vec![Some("performance_schema".into())],
                     vec![Some("app".into())],
                     vec![Some("default".into())],
                 ]

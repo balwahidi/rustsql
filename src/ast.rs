@@ -122,6 +122,11 @@ pub enum Statement<'a> {
         global: bool,
         like: Option<String>,
     },
+    // Block O: `SHOW [GLOBAL|SESSION|LOCAL] STATUS [LIKE 'pattern']`.
+    ShowStatus {
+        global: bool,
+        like: Option<String>,
+    },
     ShowTableStatus {
         database: Option<Ident<'a>>,
         like: Option<String>,
@@ -234,11 +239,14 @@ pub struct TableLockItem<'a> {
     pub write: bool,
 }
 
-/// Target of a single `SET` variable assignment (`@user_var` or `[SESSION] sysvar`).
+/// Target of a single `SET` variable assignment (`@user_var` or `[SESSION|GLOBAL] sysvar`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAssignmentTarget<'a> {
     UserVar(Cow<'a, str>),
     SysVar(Cow<'a, str>),
+    /// Block O: `SET GLOBAL var = ...` / `SET @@GLOBAL.var = ...` (only allowed for sysvars
+    /// explicitly supporting the GLOBAL scope; enforced in the executor).
+    SysVarGlobal(Cow<'a, str>),
 }
 
 /// Value of a single `SET` variable assignment.

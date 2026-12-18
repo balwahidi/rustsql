@@ -12,7 +12,10 @@ pub mod explain;
 pub mod hash_join;
 pub mod json;
 pub mod lexer;
+pub mod metrics_http;
+pub mod observability;
 pub mod parser;
+pub mod perf_schema;
 pub mod protocol;
 pub mod regex;
 pub mod server;
@@ -45,6 +48,13 @@ pub use catalog::{
 };
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;
+pub use metrics_http::MetricsHttpServer;
+pub use observability::{
+    DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_LONG_QUERY_TIME_US, DEFAULT_MAX_SLOW_LOG_BYTES,
+    DigestSnapshot, LatencyHistogramSnapshot, ObservabilityRegistry, QueryEvent,
+    RegistryCounterSnapshot, SimpleCommand, SlowQueryConfig, StatementKind, classify_sql_statement,
+    normalize_sql_digest, normalize_sql_digest_with_mode,
+};
 pub use parser::parse_statement;
 pub use protocol::{
     ConnectionTelemetry, SERVER_CAPABILITIES, SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS,
@@ -54,6 +64,7 @@ pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
 pub use session::{
     CatalogGuard, SERVER_VERSION, SERVER_VERSION_COMMENT, Session, SessionConfig, WarningEntry,
 };
+pub use storage::RecoveryMetrics;
 pub use storage::btree::BTreeStats;
 pub use storage::format::StorageError;
 pub use storage::lock_mgr::{
@@ -61,6 +72,7 @@ pub use storage::lock_mgr::{
     LockManagerMetrics, LockMode, RowLockManager, TryLockResult,
 };
 pub use storage::mvcc::{DEFAULT_MAX_UNDO_BYTES, IsolationLevel, MvccMetrics, MvccVersionStore};
+pub use storage::pager::PagerMetrics;
 pub use storage::tx::WalMetrics;
 pub use storage::wal::{FaultDiskBackend, FaultPageStore, FaultWalStore, RecoveryReport};
 pub use storage::{

@@ -3,6 +3,59 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Lock-free pager telemetry counters, shared outside the pager mutex hierarchy so metrics
+/// scrapes never need storage locks.
+#[derive(Debug, Default)]
+pub struct PagerStats {
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
+    pub evictions: AtomicU64,
+    pub dirty_evictions: AtomicU64,
+    pub disk_reads: AtomicU64,
+    pub disk_writes: AtomicU64,
+    pub cached_pages: AtomicU64,
+    pub max_cached_pages: AtomicU64,
+    pub dirty_pages: AtomicU64,
+    pub total_pages: AtomicU64,
+    pub estimated_memory_bytes: AtomicU64,
+}
+
+/// Point-in-time copy of [`PagerStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PagerMetrics {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub evictions: u64,
+    pub dirty_evictions: u64,
+    pub disk_reads: u64,
+    pub disk_writes: u64,
+    pub cached_pages: u64,
+    pub max_cached_pages: u64,
+    pub dirty_pages: u64,
+    pub total_pages: u64,
+    pub estimated_memory_bytes: u64,
+}
+
+impl PagerStats {
+    pub fn metrics(&self) -> PagerMetrics {
+        PagerMetrics {
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            dirty_evictions: self.dirty_evictions.load(Ordering::Relaxed),
+            disk_reads: self.disk_reads.load(Ordering::Relaxed),
+            disk_writes: self.disk_writes.load(Ordering::Relaxed),
+            cached_pages: self.cached_pages.load(Ordering::Relaxed),
+            max_cached_pages: self.max_cached_pages.load(Ordering::Relaxed),
+            dirty_pages: self.dirty_pages.load(Ordering::Relaxed),
+            total_pages: self.total_pages.load(Ordering::Relaxed),
+            estimated_memory_bytes: self.estimated_memory_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
 
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
@@ -282,6 +335,10 @@ pub struct Pager {
     clock_hand: usize,
     max_cached_pages: usize,
     flush_on_drop: bool,
+    /// Exact count of dirty data frames (mirrored into `stats.dirty_pages` on transitions).
+    dirty_count: usize,
+    /// Lock-free telemetry shared with observability scrapes (no `L2` needed).
+    stats: Arc<PagerStats>,
 }
 
 impl fmt::Debug for Pager {
@@ -317,7 +374,14 @@ impl Pager {
         };
 
         let init_slots = (superblock.total_pages as usize).min(capacity.saturating_mul(2).max(64));
-        Ok(Self {
+        let stats = Arc::new(PagerStats::default());
+        stats
+            .max_cached_pages
+            .store(capacity as u64, Ordering::Relaxed);
+        stats
+            .total_pages
+            .store(u64::from(superblock.total_pages), Ordering::Relaxed);
+        let pager = Self {
             store,
             superblock,
             superblock_dirty: false,
@@ -326,7 +390,34 @@ impl Pager {
             clock_hand: 0,
             max_cached_pages: capacity,
             flush_on_drop: true,
-        })
+            dirty_count: 0,
+            stats,
+        };
+        pager.publish_cache_gauges();
+        Ok(pager)
+    }
+
+    /// Lock-free telemetry handle (read without any storage lock).
+    pub fn stats_handle(&self) -> Arc<PagerStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Point-in-time copy of pager telemetry counters.
+    pub fn metrics(&self) -> PagerMetrics {
+        self.stats.metrics()
+    }
+
+    #[inline]
+    fn publish_cache_gauges(&self) {
+        self.stats
+            .cached_pages
+            .store(self.frames.len() as u64, Ordering::Relaxed);
+        self.stats
+            .dirty_pages
+            .store(self.dirty_count as u64, Ordering::Relaxed);
+        self.stats
+            .estimated_memory_bytes
+            .store(self.estimated_memory_bytes() as u64, Ordering::Relaxed);
     }
 
     #[inline]
@@ -360,11 +451,11 @@ impl Pager {
     }
 
     pub fn dirty_page_count(&self) -> usize {
-        self.frames.iter().filter(|e| e.dirty).count()
+        self.dirty_count
     }
 
     pub fn has_dirty_pages(&self) -> bool {
-        self.superblock_dirty || self.frames.iter().any(|e| e.dirty)
+        self.superblock_dirty || self.dirty_count > 0
     }
 
     pub fn superblock(&self) -> &Superblock {
@@ -400,7 +491,11 @@ impl Pager {
                 dirty,
                 ref_bit: true,
             });
+            if dirty {
+                self.dirty_count += 1;
+            }
             self.set_slot(page_id, idx);
+            self.publish_cache_gauges();
             return Ok(idx);
         }
 
@@ -419,7 +514,11 @@ impl Pager {
             let old_pid = self.frames[h].page_id;
             if self.frames[h].dirty {
                 self.store.write_page(old_pid, &self.frames[h].data)?;
+                self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+                self.stats.dirty_evictions.fetch_add(1, Ordering::Relaxed);
+                self.dirty_count -= 1;
             }
+            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             if (old_pid as usize) < self.page_slots.len() {
                 self.page_slots[old_pid as usize] = 0;
             }
@@ -429,8 +528,12 @@ impl Pager {
                 dirty,
                 ref_bit: true,
             };
+            if dirty {
+                self.dirty_count += 1;
+            }
             self.set_slot(page_id, h);
             self.clock_hand = (h + 1) % self.frames.len();
+            self.publish_cache_gauges();
             return Ok(h);
         }
     }
@@ -448,13 +551,16 @@ impl Pager {
         }
 
         if let Some(idx) = self.slot_index(page_id) {
+            self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
             let entry = &mut self.frames[idx];
             entry.ref_bit = true;
             return Ok(&entry.data);
         }
 
+        self.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
         let mut buf = Box::new([0u8; PAGE_SIZE]);
         self.store.read_page(page_id, &mut buf)?;
+        self.stats.disk_reads.fetch_add(1, Ordering::Relaxed);
         verify_page(&buf, page_id)?;
 
         let idx = self.insert_frame(page_id, buf, false)?;
@@ -505,6 +611,12 @@ impl Pager {
         if let Some(idx) = self.slot_index(page_id) {
             let entry = &mut self.frames[idx];
             entry.data = data;
+            if !entry.dirty {
+                self.dirty_count += 1;
+                self.stats
+                    .dirty_pages
+                    .store(self.dirty_count as u64, Ordering::Relaxed);
+            }
             entry.dirty = true;
             entry.ref_bit = true;
             return Ok(());
@@ -565,6 +677,9 @@ impl Pager {
                     page_id: new_id,
                     reason: "database exceeded maximum page count (u32::MAX)".to_owned(),
                 })?;
+        self.stats
+            .total_pages
+            .store(u64::from(self.superblock.total_pages), Ordering::Relaxed);
         self.superblock_dirty = true;
 
         // Seed cache with a valid checksummed placeholder page until caller writes actual content.
@@ -630,6 +745,8 @@ impl Pager {
                 entry.dirty = false;
             }
         }
+        self.dirty_count = 0;
+        self.stats.dirty_pages.store(0, Ordering::Relaxed);
         if self.superblock_dirty {
             self.superblock.generation = self.superblock.generation.saturating_add(1);
             out.push((0, self.superblock.encode_page()));
@@ -652,13 +769,19 @@ impl Pager {
         for (pid, idx) in dirty_slots {
             let entry = &mut self.frames[idx];
             self.store.write_page(pid, &entry.data)?;
+            self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
             entry.dirty = false;
+            self.dirty_count -= 1;
+            self.stats
+                .dirty_pages
+                .store(self.dirty_count as u64, Ordering::Relaxed);
         }
 
         if self.superblock_dirty {
             self.superblock.generation = self.superblock.generation.saturating_add(1);
             let page0 = self.superblock.encode_page();
             self.store.write_page(0, &page0)?;
+            self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
             self.superblock_dirty = false;
         }
         Ok(())
@@ -674,6 +797,9 @@ impl Pager {
         if let Some(sb) = superblock {
             self.superblock = sb;
             self.superblock_dirty = true;
+            self.stats
+                .total_pages
+                .store(u64::from(self.superblock.total_pages), Ordering::Relaxed);
         }
 
         for (page_id, data) in dirty_pages {
@@ -692,8 +818,14 @@ impl Pager {
             if let Some(idx) = self.slot_index(page_id) {
                 let entry = &mut self.frames[idx];
                 entry.data = data;
+                if !entry.dirty {
+                    self.dirty_count += 1;
+                }
                 entry.dirty = true;
                 entry.ref_bit = true;
+                self.stats
+                    .dirty_pages
+                    .store(self.dirty_count as u64, Ordering::Relaxed);
             } else {
                 let _ = self.insert_frame(page_id, data, true)?;
             }
@@ -716,7 +848,12 @@ impl Pager {
         for (pid, idx) in dirty_slots {
             let entry = &mut self.frames[idx];
             self.store.write_page(pid, &entry.data)?;
+            self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
             entry.dirty = false;
+            self.dirty_count -= 1;
+            self.stats
+                .dirty_pages
+                .store(self.dirty_count as u64, Ordering::Relaxed);
         }
 
         let cp_advanced = checkpoint_lsn > self.superblock.checkpoint_lsn;
@@ -727,6 +864,7 @@ impl Pager {
             self.superblock.generation = self.superblock.generation.saturating_add(1);
             let page0 = self.superblock.encode_page();
             self.store.write_page(0, &page0)?;
+            self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
             self.superblock_dirty = false;
         }
 
@@ -822,7 +960,7 @@ impl PageAccess for Pager {
 
 impl Drop for Pager {
     fn drop(&mut self) {
-        if self.flush_on_drop && (self.superblock_dirty || self.frames.iter().any(|e| e.dirty)) {
+        if self.flush_on_drop && self.has_dirty_pages() {
             let _ = self.flush_and_sync();
         }
     }
@@ -865,5 +1003,79 @@ mod tests {
         assert_eq!(pager.superblock().free_page_count, 0);
 
         pager.flush_and_sync().unwrap();
+    }
+
+    #[test]
+    fn pager_stats_reflect_open_gauges_committed_batch_and_partial_flush() {
+        struct FailAfterNStore {
+            inner: MemPageStore,
+            fail_on_write_idx: Option<usize>,
+            writes: usize,
+        }
+        impl PageStore for FailAfterNStore {
+            fn page_count(&self) -> Result<u32, StorageError> {
+                self.inner.page_count()
+            }
+            fn read_page(
+                &mut self,
+                page_id: u32,
+                buf: &mut [u8; PAGE_SIZE],
+            ) -> Result<(), StorageError> {
+                self.inner.read_page(page_id, buf)
+            }
+            fn write_page(
+                &mut self,
+                page_id: u32,
+                buf: &[u8; PAGE_SIZE],
+            ) -> Result<(), StorageError> {
+                if self.fail_on_write_idx == Some(self.writes) {
+                    return Err(StorageError::DiskFull(
+                        "injected partial write error".to_owned(),
+                    ));
+                }
+                self.writes += 1;
+                self.inner.write_page(page_id, buf)
+            }
+            fn sync_all(&mut self) -> Result<(), StorageError> {
+                self.inner.sync_all()
+            }
+            fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError> {
+                self.inner.truncate_pages(page_count)
+            }
+        }
+
+        // Open publishes initial estimated_memory_bytes for page_slots.
+        let store = FailAfterNStore {
+            inner: MemPageStore::new(),
+            fail_on_write_idx: Some(2), // allow Page 0 init (0) + first dirty page (1), fail on second (2)
+            writes: 0,
+        };
+        let mut pager = Pager::open(Box::new(store), 8).unwrap();
+        pager.set_flush_on_drop(false);
+        assert_eq!(
+            pager.metrics().estimated_memory_bytes,
+            pager.estimated_memory_bytes() as u64
+        );
+        assert!(pager.metrics().estimated_memory_bytes > 0);
+
+        // apply_committed_batch updates stats.total_pages when superblock advances.
+        let mut sb = *pager.superblock();
+        sb.total_pages = 3;
+        let mut p1 = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::BTreeLeaf, 1).encode(p1.as_mut());
+        stamp_page_checksum(&mut p1);
+        let mut p2 = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::BTreeLeaf, 2).encode(p2.as_mut());
+        stamp_page_checksum(&mut p2);
+        pager
+            .apply_committed_batch(vec![(1, p1), (2, p2)], Some(sb))
+            .unwrap();
+        assert_eq!(pager.metrics().total_pages, 3);
+        assert_eq!(pager.metrics().dirty_pages, 2);
+
+        // Partial flush failure after writing 1 of 2 dirty pages must keep stats.dirty_pages in sync.
+        assert!(pager.flush_dirty_pages().is_err());
+        assert_eq!(pager.dirty_page_count(), 1);
+        assert_eq!(pager.metrics().dirty_pages, 1);
     }
 }

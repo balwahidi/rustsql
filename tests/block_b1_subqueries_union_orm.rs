@@ -787,6 +787,7 @@ fn block_b1_orm_introspection_and_privileges() {
         dbs,
         vec![
             vec![Value::Text("information_schema".to_owned())],
+            vec![Value::Text("performance_schema".to_owned())],
             vec![Value::Text("appdb".to_owned())],
         ]
     );
