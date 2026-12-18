@@ -8,6 +8,8 @@ pub mod binary_proto;
 pub mod catalog;
 pub mod error;
 pub mod exec;
+pub mod explain;
+pub mod hash_join;
 pub mod json;
 pub mod lexer;
 pub mod parser;

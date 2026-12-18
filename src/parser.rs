@@ -3,13 +3,13 @@ use std::borrow::Cow;
 use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, AutocommitValue, BinaryOp, CastType,
     CheckConstraintAst, ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef,
-    DeleteStmt, DropIndexStmt, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident,
-    InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause, JoinType,
-    LimitClause, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
-    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, SortDirection, Statement, SysVarScope,
-    TableIndexAst, TableRef, TableSource, UnionBranch, UpdateStmt, UserSpec, WindowFrame,
-    WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
+    DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst,
+    GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
+    JoinClause, JoinType, LimitClause, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt,
+    OrderByItem, PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
+    SelectLockWait, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, SortDirection,
+    Statement, SysVarScope, TableIndexAst, TableRef, TableSource, UnionBranch, UpdateStmt,
+    UserSpec, WindowFrame, WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::OnDeleteAction;
 use crate::error::{Span, SqlError};
@@ -315,32 +315,12 @@ impl<'a> Parser<'a> {
                 QueryBody::Select(s) => Ok(Statement::Select(s)),
                 QueryBody::Union(u) => Ok(Statement::Union(u)),
             },
-            TokenKind::Word(w) if w.eq_ignore_ascii_case("EXPLAIN") => {
-                self.advance()?;
-                if self.is_kw("SELECT")
-                    || self.is_kw("WITH")
-                    || matches!(self.current.kind, TokenKind::LParen)
-                {
-                    self.parse_query_body().map(|q| Statement::Explain(Box::new(q)))
-                } else {
-                    let table = self.parse_qualified_table()?;
-                    Ok(Statement::DescribeTable {
-                        table,
-                        full: false,
-                        like: None,
-                    })
-                }
-            }
             TokenKind::Word(w)
-                if w.eq_ignore_ascii_case("DESCRIBE") || w.eq_ignore_ascii_case("DESC") =>
+                if w.eq_ignore_ascii_case("EXPLAIN")
+                    || w.eq_ignore_ascii_case("DESCRIBE")
+                    || w.eq_ignore_ascii_case("DESC") =>
             {
-                self.advance()?;
-                let table = self.parse_qualified_table()?;
-                Ok(Statement::DescribeTable {
-                    table,
-                    full: false,
-                    like: None,
-                })
+                self.parse_explain_or_describe()
             }
             TokenKind::Word(w) if w.eq_ignore_ascii_case("TRUNCATE") => {
                 self.advance()?;
@@ -380,6 +360,76 @@ impl<'a> Parser<'a> {
             _ => Err(self.unexpected_token(
                 "SQL statement (SELECT, WITH, EXPLAIN, DESCRIBE, CREATE, ALTER, DROP, TRUNCATE, GRANT, REVOKE, INSERT, REPLACE, UPDATE, DELETE, SET, SHOW, USE, KILL, BEGIN, START TRANSACTION, COMMIT, ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT)",
             )),
+        }
+    }
+
+    fn parse_explain_or_describe(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.advance()?;
+        let analyze = if self.is_kw("ANALYZE") && !matches!(self.peek()?.kind, TokenKind::Dot) {
+            self.advance()?;
+            true
+        } else {
+            false
+        };
+        let explicit_format =
+            if self.is_kw("FORMAT") && (analyze || matches!(self.peek()?.kind, TokenKind::Eq)) {
+                self.advance()?;
+                self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+                let fmt_ident = self.parse_ident()?;
+                let fmt_name = fmt_ident.name.as_ref();
+                let parsed_fmt = if fmt_name.eq_ignore_ascii_case("TRADITIONAL") {
+                    ExplainFormat::Traditional
+                } else if fmt_name.eq_ignore_ascii_case("TREE") {
+                    ExplainFormat::Tree
+                } else if fmt_name.eq_ignore_ascii_case("JSON") {
+                    ExplainFormat::Json
+                } else {
+                    return Err(SqlError::unknown_explain_format(
+                        fmt_name,
+                        Some(fmt_ident.span),
+                    ));
+                };
+                Some((parsed_fmt, fmt_ident.span))
+            } else {
+                None
+            };
+        let format = if analyze {
+            match explicit_format {
+                Some((ExplainFormat::Json, sp)) => {
+                    return Err(SqlError::unsupported(
+                        "EXPLAIN ANALYZE with JSON format",
+                        Some(sp),
+                    ));
+                }
+                Some((ExplainFormat::Traditional, sp)) => {
+                    return Err(SqlError::unsupported(
+                        "EXPLAIN ANALYZE with TRADITIONAL format",
+                        Some(sp),
+                    ));
+                }
+                None | Some((ExplainFormat::Tree, _)) => ExplainFormat::Tree,
+            }
+        } else {
+            explicit_format.map_or(ExplainFormat::Traditional, |(f, _)| f)
+        };
+        if analyze
+            || explicit_format.is_some()
+            || self.is_kw("SELECT")
+            || self.is_kw("WITH")
+            || matches!(self.current.kind, TokenKind::LParen)
+        {
+            let q = self.parse_query_body()?;
+            Ok(Statement::Explain {
+                options: ExplainOptions { analyze, format },
+                body: Box::new(q),
+            })
+        } else {
+            let table = self.parse_qualified_table()?;
+            Ok(Statement::DescribeTable {
+                table,
+                full: false,
+                like: None,
+            })
         }
     }
 
