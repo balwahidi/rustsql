@@ -5065,8 +5065,8 @@ fn encode_catalog(
                     (u32::from(precision) << 8) | u32::from(scale),
                 ),
                 ColumnType::Date => (COL_TYPE_DATE, 0u32),
-                ColumnType::DateTime => (COL_TYPE_DATETIME, 0u32),
-                ColumnType::Timestamp => (COL_TYPE_TIMESTAMP, 0u32),
+                ColumnType::DateTime => (COL_TYPE_DATETIME, u32::from(col.temporal_fsp.min(6))),
+                ColumnType::Timestamp => (COL_TYPE_TIMESTAMP, u32::from(col.temporal_fsp.min(6))),
                 ColumnType::Text => (COL_TYPE_TEXT, 0u32),
                 ColumnType::Json => (COL_TYPE_JSON, 0u32),
                 ColumnType::Blob => (COL_TYPE_BLOB, 0u32),
@@ -5379,6 +5379,7 @@ fn decode_catalog(
             let type_arg_b = read_exact_slice(&mut pos, 4)?;
             let type_arg =
                 u32::from_le_bytes([type_arg_b[0], type_arg_b[1], type_arg_b[2], type_arg_b[3]]);
+            let mut temporal_fsp = 0u8;
             let col_type = match type_tag {
                 COL_TYPE_INT => ColumnType::Int,
                 COL_TYPE_BIGINT => ColumnType::BigInt,
@@ -5411,8 +5412,24 @@ fn decode_catalog(
                     }
                 }
                 COL_TYPE_DATE => ColumnType::Date,
-                COL_TYPE_DATETIME => ColumnType::DateTime,
-                COL_TYPE_TIMESTAMP => ColumnType::Timestamp,
+                COL_TYPE_DATETIME => {
+                    if type_arg > 6 {
+                        return Err(corrupt(format!(
+                            "invalid catalog DATETIME precision {type_arg} for column '{cname}'"
+                        )));
+                    }
+                    temporal_fsp = type_arg as u8;
+                    ColumnType::DateTime
+                }
+                COL_TYPE_TIMESTAMP => {
+                    if type_arg > 6 {
+                        return Err(corrupt(format!(
+                            "invalid catalog TIMESTAMP precision {type_arg} for column '{cname}'"
+                        )));
+                    }
+                    temporal_fsp = type_arg as u8;
+                    ColumnType::Timestamp
+                }
                 COL_TYPE_TEXT => ColumnType::Text,
                 COL_TYPE_JSON => ColumnType::Json,
                 COL_TYPE_BLOB => ColumnType::Blob,
@@ -5451,6 +5468,7 @@ fn decode_catalog(
             columns.push(ColumnDef {
                 name: cname,
                 col_type,
+                temporal_fsp,
                 not_null: (flags & COL_FLAG_NOT_NULL) != 0,
                 primary_key: (flags & COL_FLAG_PRIMARY_KEY) != 0,
                 auto_increment: (flags & COL_FLAG_AUTO_INCREMENT) != 0,
@@ -6236,6 +6254,7 @@ mod tests {
                 ColumnDef {
                     name: "id".to_owned(),
                     col_type: ColumnType::BigInt,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: true,
                     auto_increment: true,
@@ -6245,6 +6264,7 @@ mod tests {
                 ColumnDef {
                     name: "active".to_owned(),
                     col_type: ColumnType::TinyInt,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: false,
                     auto_increment: false,
@@ -6257,6 +6277,7 @@ mod tests {
                         precision: 12,
                         scale: 2,
                     },
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: false,
                     auto_increment: false,
@@ -6266,6 +6287,7 @@ mod tests {
                 ColumnDef {
                     name: "order_date".to_owned(),
                     col_type: ColumnType::Date,
+                    temporal_fsp: 0,
                     not_null: false,
                     primary_key: false,
                     auto_increment: false,
@@ -6275,6 +6297,7 @@ mod tests {
                 ColumnDef {
                     name: "updated_at".to_owned(),
                     col_type: ColumnType::DateTime,
+                    temporal_fsp: 6,
                     not_null: false,
                     primary_key: false,
                     auto_increment: false,
@@ -6284,6 +6307,7 @@ mod tests {
                 ColumnDef {
                     name: "created_at".to_owned(),
                     col_type: ColumnType::Timestamp,
+                    temporal_fsp: 3,
                     not_null: true,
                     primary_key: false,
                     auto_increment: false,
@@ -6293,6 +6317,7 @@ mod tests {
                 ColumnDef {
                     name: "notes".to_owned(),
                     col_type: ColumnType::Text,
+                    temporal_fsp: 0,
                     not_null: false,
                     primary_key: false,
                     auto_increment: false,
@@ -6344,6 +6369,7 @@ mod tests {
                 ColumnDef {
                     name: "tenant_id".to_owned(),
                     col_type: ColumnType::Int,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: true,
                     auto_increment: false,
@@ -6353,6 +6379,7 @@ mod tests {
                 ColumnDef {
                     name: "member_id".to_owned(),
                     col_type: ColumnType::Varchar(32),
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: true,
                     auto_increment: false,
@@ -6362,6 +6389,7 @@ mod tests {
                 ColumnDef {
                     name: "role".to_owned(),
                     col_type: ColumnType::Varchar(16),
+                    temporal_fsp: 0,
                     not_null: false,
                     primary_key: false,
                     auto_increment: false,
@@ -6393,6 +6421,7 @@ mod tests {
             columns: vec![ColumnDef {
                 name: "msg".to_owned(),
                 col_type: ColumnType::Text,
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -6441,6 +6470,45 @@ mod tests {
         let encoded_v7 = encode_catalog(&v5_entries, &[], &v7_views, None, &default_dbs, true);
         let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
         assert_eq!(decoded_v7.entries, v5_entries);
+        let orders_dec = &decoded_v7.entries["orders"].schema;
+        assert_eq!(orders_dec.columns[4].temporal_fsp, 6);
+        assert_eq!(orders_dec.columns[5].temporal_fsp, 3);
+        assert_eq!(orders_dec.columns[5].default_current_timestamp_fsp, 3);
+        let orders_ddl = orders_dec.render_create_table_ddl_with_auto_inc(true, None);
+        assert!(
+            orders_ddl.contains("`updated_at` datetime(6)"),
+            "unexpected ddl:\n{orders_ddl}"
+        );
+        assert!(
+            orders_ddl.contains("`created_at` timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
+            "unexpected ddl:\n{orders_ddl}"
+        );
+
+        // Corrupt catalog temporal_fsp (> 6) must be rejected cleanly on decode.
+        for bad_tag in [COL_TYPE_DATETIME, COL_TYPE_TIMESTAMP] {
+            let mut bad_payload = Vec::new();
+            bad_payload.extend_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
+            bad_payload.extend_from_slice(&1u32.to_le_bytes());
+            bad_payload.extend_from_slice(&1u32.to_le_bytes());
+            bad_payload.push(TableLayoutMode::RowId as u8);
+            bad_payload.extend_from_slice(&2u32.to_le_bytes());
+            bad_payload.extend_from_slice(&0u32.to_le_bytes());
+            bad_payload.extend_from_slice(&1u64.to_le_bytes());
+            bad_payload.extend_from_slice(&1u64.to_le_bytes());
+            bad_payload.extend_from_slice(&3u16.to_le_bytes());
+            bad_payload.extend_from_slice(b"bad");
+            bad_payload.extend_from_slice(&0u16.to_le_bytes()); // 0 pk cols
+            bad_payload.extend_from_slice(&1u16.to_le_bytes()); // 1 col
+            bad_payload.extend_from_slice(&2u16.to_le_bytes());
+            bad_payload.extend_from_slice(b"ts");
+            bad_payload.push(bad_tag);
+            bad_payload.extend_from_slice(&7u32.to_le_bytes()); // invalid fsp = 7
+            bad_payload.push(0u8);
+            assert!(
+                decode_catalog(&bad_payload, 8, 1).is_err(),
+                "expected corrupt error for temporal tag {bad_tag} with fsp=7"
+            );
+        }
         assert!(decoded_v7.pending_drop_roots.is_empty());
         assert_eq!(decoded_v7.databases, default_dbs);
         assert!(decoded_v7.databases_explicit);
@@ -6610,6 +6678,7 @@ mod tests {
                 ColumnDef {
                     name: "pad".to_owned(),
                     col_type: ColumnType::Int,
+                    temporal_fsp: 0,
                     not_null: false,
                     primary_key: false,
                     auto_increment: false,
@@ -6619,6 +6688,7 @@ mod tests {
                 ColumnDef {
                     name: "tenant_id".to_owned(),
                     col_type: ColumnType::Int,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: true,
                     auto_increment: false,
@@ -6628,6 +6698,7 @@ mod tests {
                 ColumnDef {
                     name: "member_id".to_owned(),
                     col_type: ColumnType::Int,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: true,
                     auto_increment: false,
@@ -6637,6 +6708,7 @@ mod tests {
                 ColumnDef {
                     name: "email".to_owned(),
                     col_type: ColumnType::Varchar(64),
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: false,
                     auto_increment: false,
@@ -6845,6 +6917,7 @@ mod tests {
                 ColumnDef {
                     name: "id".to_owned(),
                     col_type: ColumnType::BigInt,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: true,
                     auto_increment: true,
@@ -6854,6 +6927,7 @@ mod tests {
                 ColumnDef {
                     name: "tag".to_owned(),
                     col_type: ColumnType::Varchar(32),
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: false,
                     auto_increment: false,
@@ -6863,6 +6937,7 @@ mod tests {
                 ColumnDef {
                     name: "body".to_owned(),
                     col_type: ColumnType::Text,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: false,
                     auto_increment: false,
@@ -7078,6 +7153,7 @@ mod tests {
                     ColumnDef {
                         name: "id".to_owned(),
                         col_type: ColumnType::Int,
+                        temporal_fsp: 0,
                         not_null: true,
                         primary_key: true,
                         auto_increment: false,
@@ -7087,6 +7163,7 @@ mod tests {
                     ColumnDef {
                         name: "pad".to_owned(),
                         col_type: ColumnType::Varchar(2048),
+                        temporal_fsp: 0,
                         not_null: true,
                         primary_key: false,
                         auto_increment: false,
@@ -7139,6 +7216,7 @@ mod tests {
                         ColumnDef {
                             name: "id".to_owned(),
                             col_type: ColumnType::Int,
+                            temporal_fsp: 0,
                             not_null: true,
                             primary_key: true,
                             auto_increment: false,
@@ -7148,6 +7226,7 @@ mod tests {
                         ColumnDef {
                             name: "c1".to_owned(),
                             col_type: ColumnType::Varchar(64),
+                            temporal_fsp: 0,
                             not_null: false,
                             primary_key: false,
                             auto_increment: false,
@@ -7157,6 +7236,7 @@ mod tests {
                         ColumnDef {
                             name: "c2".to_owned(),
                             col_type: ColumnType::Varchar(64),
+                            temporal_fsp: 0,
                             not_null: false,
                             primary_key: false,
                             auto_increment: false,

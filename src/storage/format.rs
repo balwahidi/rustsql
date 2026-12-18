@@ -2582,6 +2582,7 @@ mod tests {
             ColumnDef {
                 name: "id".to_owned(),
                 col_type: ColumnType::Int,
+                temporal_fsp: 0,
                 not_null: true,
                 primary_key: true,
                 auto_increment: false,
@@ -2591,6 +2592,7 @@ mod tests {
             ColumnDef {
                 name: "label".to_owned(),
                 col_type: ColumnType::Varchar(64),
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -2600,6 +2602,7 @@ mod tests {
             ColumnDef {
                 name: "big".to_owned(),
                 col_type: ColumnType::BigInt,
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -2639,6 +2642,7 @@ mod tests {
             ColumnDef {
                 name: "k".to_owned(),
                 col_type: ColumnType::Varchar(32),
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -2648,6 +2652,7 @@ mod tests {
             ColumnDef {
                 name: "n".to_owned(),
                 col_type: ColumnType::Int,
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -2740,6 +2745,7 @@ mod tests {
             ColumnDef {
                 name: "flag".to_owned(),
                 col_type: ColumnType::TinyInt,
+                temporal_fsp: 0,
                 not_null: true,
                 primary_key: false,
                 auto_increment: false,
@@ -2752,6 +2758,7 @@ mod tests {
                     precision: 12,
                     scale: 2,
                 },
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -2761,6 +2768,7 @@ mod tests {
             ColumnDef {
                 name: "d".to_owned(),
                 col_type: ColumnType::Date,
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -2770,6 +2778,7 @@ mod tests {
             ColumnDef {
                 name: "dt".to_owned(),
                 col_type: ColumnType::DateTime,
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -2779,6 +2788,7 @@ mod tests {
             ColumnDef {
                 name: "ts".to_owned(),
                 col_type: ColumnType::Timestamp,
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,
@@ -2788,6 +2798,7 @@ mod tests {
             ColumnDef {
                 name: "body".to_owned(),
                 col_type: ColumnType::Text,
+                temporal_fsp: 0,
                 not_null: false,
                 primary_key: false,
                 auto_increment: false,

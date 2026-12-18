@@ -1753,6 +1753,7 @@ fn schema_from_column_metas(
         col_defs.push(ColumnDef {
             name: col.name.clone(),
             col_type: col.col_type,
+            temporal_fsp: 0,
             not_null: col.not_null,
             primary_key: false,
             auto_increment: false,

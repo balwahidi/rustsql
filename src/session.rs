@@ -4872,6 +4872,7 @@ impl Session {
                     .map(|m| ColumnDef {
                         name: m.name,
                         col_type: m.col_type,
+                        temporal_fsp: 0,
                         not_null: m.not_null,
                         primary_key: false,
                         auto_increment: false,
@@ -4900,7 +4901,7 @@ impl Session {
                 continue;
             }
             let field = Value::Text(col.name.clone());
-            let col_type = Value::Text(format_mysql_column_type(col.col_type));
+            let col_type = Value::Text(format_mysql_column_def_type(col));
             let null_flag = Value::Text(if col.not_null { "NO" } else { "YES" }.to_owned());
             let key_flag = Value::Text(compute_column_key_flag(&schema, col_idx).to_owned());
             let default_val = format_column_default(&schema, col_idx);
@@ -9109,6 +9110,16 @@ fn format_mysql_column_type(col_type: ColumnType) -> String {
     }
 }
 
+fn format_mysql_column_def_type(col: &ColumnDef) -> String {
+    match col.col_type {
+        ColumnType::DateTime if col.temporal_fsp > 0 => format!("datetime({})", col.temporal_fsp),
+        ColumnType::Timestamp if col.temporal_fsp > 0 => {
+            format!("timestamp({})", col.temporal_fsp)
+        }
+        other => format_mysql_column_type(other),
+    }
+}
+
 const fn format_mysql_data_type(col_type: ColumnType) -> &'static str {
     match col_type {
         ColumnType::TinyInt => "tinyint",
@@ -9662,6 +9673,7 @@ fn make_virtual_table(
         .map(|&(cname, col_type, not_null)| ColumnDef {
             name: cname.to_owned(),
             col_type,
+            temporal_fsp: 0,
             not_null,
             primary_key: false,
             auto_increment: false,
@@ -9820,7 +9832,9 @@ fn build_information_schema_tables(
                 _ => (Value::Null, Value::Null),
             };
             let dt_prec = match col.col_type {
-                ColumnType::DateTime | ColumnType::Timestamp => Value::BigInt(0),
+                ColumnType::DateTime | ColumnType::Timestamp => {
+                    Value::BigInt(i64::from(col.temporal_fsp))
+                }
                 _ => Value::Null,
             };
             let (charset, collation) = match col.col_type {
@@ -9846,7 +9860,7 @@ fn build_information_schema_tables(
                 dt_prec,
                 charset,
                 collation,
-                Value::Text(format_mysql_column_type(col.col_type)),
+                Value::Text(format_mysql_column_def_type(col)),
                 Value::Text(compute_column_key_flag(schema, col_idx).to_owned()),
                 Value::Text(format_column_extra(col).to_owned()),
                 Value::Text("select,insert,update,references".to_owned()),
@@ -11008,7 +11022,8 @@ fn validate_create_table_local<'a>(
         }
         if col.default_current_timestamp
             && (!matches!(col.col_type, ColumnType::DateTime | ColumnType::Timestamp)
-                || col.default_value.is_some())
+                || col.default_value.is_some()
+                || col.default_current_timestamp_fsp != col.temporal_fsp)
         {
             return Err(SqlError::invalid_default(name, Some(col.name.span)));
         }
@@ -11054,6 +11069,7 @@ fn validate_create_table_local<'a>(
         let col_def = ColumnDef {
             name: name.to_owned(),
             col_type: col.col_type,
+            temporal_fsp: col.temporal_fsp,
             not_null: col.not_null || col.primary_key || col.auto_increment,
             primary_key: col.primary_key,
             auto_increment: col.auto_increment,
@@ -11844,7 +11860,8 @@ pub(crate) fn plan_modify_or_change_column(
         && (!matches!(
             new_col_ast.col_type,
             ColumnType::DateTime | ColumnType::Timestamp
-        ) || new_col_ast.default_value.is_some())
+        ) || new_col_ast.default_value.is_some()
+            || new_col_ast.default_current_timestamp_fsp != new_col_ast.temporal_fsp)
     {
         return Err(SqlError::invalid_default(
             new_name,
@@ -11904,6 +11921,7 @@ pub(crate) fn plan_modify_or_change_column(
     let new_col_def = ColumnDef {
         name: new_name.to_owned(),
         col_type: new_col_ast.col_type,
+        temporal_fsp: new_col_ast.temporal_fsp,
         not_null: new_col_ast.not_null || col_is_pk || new_col_ast.auto_increment,
         primary_key: col_is_pk,
         auto_increment: new_col_ast.auto_increment,
@@ -12574,13 +12592,15 @@ fn exec_alter_table_action_persistent(
                     && (!matches!(
                         col_ast.col_type,
                         ColumnType::DateTime | ColumnType::Timestamp
-                    ) || col_ast.default_value.is_some())
+                    ) || col_ast.default_value.is_some()
+                        || col_ast.default_current_timestamp_fsp != col_ast.temporal_fsp)
                 {
                     return Err(SqlError::invalid_default(col_name, Some(col_ast.name.span)));
                 }
                 let col_def = ColumnDef {
                     name: col_name.to_owned(),
                     col_type: col_ast.col_type,
+                    temporal_fsp: col_ast.temporal_fsp,
                     not_null: col_ast.not_null,
                     primary_key: false,
                     auto_increment: false,
@@ -13301,13 +13321,15 @@ fn exec_alter_table_action_in_memory(
                     && (!matches!(
                         col_ast.col_type,
                         ColumnType::DateTime | ColumnType::Timestamp
-                    ) || col_ast.default_value.is_some())
+                    ) || col_ast.default_value.is_some()
+                        || col_ast.default_current_timestamp_fsp != col_ast.temporal_fsp)
                 {
                     return Err(SqlError::invalid_default(col_name, Some(col_ast.name.span)));
                 }
                 let col_def = ColumnDef {
                     name: col_name.to_owned(),
                     col_type: col_ast.col_type,
+                    temporal_fsp: col_ast.temporal_fsp,
                     not_null: col_ast.not_null,
                     primary_key: false,
                     auto_increment: false,

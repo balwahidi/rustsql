@@ -587,6 +587,7 @@ pub struct ForeignKeyAst<'a> {
 pub struct ColumnDefAst<'a> {
     pub name: Ident<'a>,
     pub col_type: ColumnType,
+    pub temporal_fsp: u8,
     pub not_null: bool,
     pub explicit_null: bool,
     pub primary_key: bool,

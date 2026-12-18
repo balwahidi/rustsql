@@ -1406,7 +1406,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
                 vec![
                     Value::Text("createdAt".to_owned()),
                     Value::Text("datetime".to_owned()),
-                    Value::Text("datetime".to_owned()),
+                    Value::Text("datetime(3)".to_owned()),
                     Value::Text("CURRENT_TIMESTAMP".to_owned()),
                     Value::Text("NO".to_owned()),
                     Value::Text("DEFAULT_GENERATED".to_owned()),
@@ -2763,4 +2763,323 @@ fn block_t_pr12_devin_review_regressions() {
         .lock()
         .verify_integrity()
         .expect("shared persistent integrity after BUG_0006");
+}
+
+#[test]
+fn pr12_bug0002_temporal_fsp_ddl_introspection_validation_and_persistence() {
+    let check_metadata = |s: &mut Session, backend: &str| {
+        // 1. SHOW CREATE TABLE emits valid MySQL 8.4 DDL with matching temporal_fsp.
+        let show_rows = query_rows(s, "SHOW CREATE TABLE events");
+        assert_eq!(
+            show_rows.len(),
+            1,
+            "[{backend}] SHOW CREATE TABLE row count"
+        );
+        let ddl = show_rows[0][1].as_str().expect("DDL string").to_owned();
+        assert!(
+            ddl.contains("`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
+            "[{backend}] expected datetime(3) with DEFAULT CURRENT_TIMESTAMP(3), got:\n{ddl}"
+        );
+        assert!(
+            ddl.contains("`updated_at` timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)"),
+            "[{backend}] expected timestamp(6) with DEFAULT CURRENT_TIMESTAMP(6), got:\n{ddl}"
+        );
+        assert!(
+            ddl.contains("`logged_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,")
+                || ddl.contains("`logged_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP\n"),
+            "[{backend}] expected bare datetime with DEFAULT CURRENT_TIMESTAMP, got:\n{ddl}"
+        );
+        assert!(
+            ddl.contains("`plain_dt3` datetime(3),") || ddl.contains("`plain_dt3` datetime(3)\n"),
+            "[{backend}] expected nullable datetime(3), got:\n{ddl}"
+        );
+        assert!(
+            ddl.contains("`zero_ts` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,")
+                || ddl.contains("`zero_ts` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP\n"),
+            "[{backend}] expected timestamp(0) normalized to timestamp, got:\n{ddl}"
+        );
+
+        // 2. DESCRIBE / SHOW COLUMNS reflects datetime(3) and timestamp(6).
+        let desc_rows = query_rows(s, "DESCRIBE events");
+        let desc_types: Vec<(&str, &str)> = desc_rows
+            .iter()
+            .map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            desc_types,
+            vec![
+                ("id", "int"),
+                ("created_at", "datetime(3)"),
+                ("updated_at", "timestamp(6)"),
+                ("logged_at", "datetime"),
+                ("plain_dt3", "datetime(3)"),
+                ("zero_ts", "timestamp"),
+            ],
+            "[{backend}] DESCRIBE types mismatch"
+        );
+
+        // 3. INFORMATION_SCHEMA.COLUMNS reflects DATA_TYPE, COLUMN_TYPE, DATETIME_PRECISION, COLUMN_DEFAULT, EXTRA.
+        let is_rows = query_rows(
+            s,
+            "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, DATETIME_PRECISION, COLUMN_DEFAULT, EXTRA \
+             FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'events' \
+             ORDER BY ORDINAL_POSITION",
+        );
+        assert_eq!(
+            is_rows,
+            vec![
+                vec![
+                    Value::Text("id".to_owned()),
+                    Value::Text("int".to_owned()),
+                    Value::Text("int".to_owned()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Text(String::new()),
+                ],
+                vec![
+                    Value::Text("created_at".to_owned()),
+                    Value::Text("datetime".to_owned()),
+                    Value::Text("datetime(3)".to_owned()),
+                    Value::BigInt(3),
+                    Value::Text("CURRENT_TIMESTAMP".to_owned()),
+                    Value::Text("DEFAULT_GENERATED".to_owned()),
+                ],
+                vec![
+                    Value::Text("updated_at".to_owned()),
+                    Value::Text("timestamp".to_owned()),
+                    Value::Text("timestamp(6)".to_owned()),
+                    Value::BigInt(6),
+                    Value::Text("CURRENT_TIMESTAMP".to_owned()),
+                    Value::Text("DEFAULT_GENERATED".to_owned()),
+                ],
+                vec![
+                    Value::Text("logged_at".to_owned()),
+                    Value::Text("datetime".to_owned()),
+                    Value::Text("datetime".to_owned()),
+                    Value::BigInt(0),
+                    Value::Text("CURRENT_TIMESTAMP".to_owned()),
+                    Value::Text("DEFAULT_GENERATED".to_owned()),
+                ],
+                vec![
+                    Value::Text("plain_dt3".to_owned()),
+                    Value::Text("datetime".to_owned()),
+                    Value::Text("datetime(3)".to_owned()),
+                    Value::BigInt(3),
+                    Value::Null,
+                    Value::Text(String::new()),
+                ],
+                vec![
+                    Value::Text("zero_ts".to_owned()),
+                    Value::Text("timestamp".to_owned()),
+                    Value::Text("timestamp".to_owned()),
+                    Value::BigInt(0),
+                    Value::Text("CURRENT_TIMESTAMP".to_owned()),
+                    Value::Text("DEFAULT_GENERATED".to_owned()),
+                ],
+            ],
+            "[{backend}] INFORMATION_SCHEMA.COLUMNS mismatch"
+        );
+
+        ddl
+    };
+
+    run_on_all_backends("pr12_bug0002_temporal_fsp", |s, backend| {
+        // Valid DDL with matching fsp (including 0 == 0 via DATETIME(0)/CURRENT_TIMESTAMP(0)).
+        exec_ok(
+            s,
+            "CREATE TABLE events ( \
+                id INT PRIMARY KEY, \
+                created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), \
+                updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), \
+                logged_at DATETIME(0) NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                plain_dt3 DATETIME(3) NULL, \
+                zero_ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(0) \
+             )",
+        );
+
+        let ddl = check_metadata(s, backend);
+
+        // 4. DDL round-trip: re-executing SHOW CREATE TABLE output in a new database succeeds cleanly!
+        exec_ok(s, "CREATE DATABASE replay_db");
+        exec_ok(s, "USE replay_db");
+        exec_ok(s, &ddl);
+        let replay_ddl = check_metadata(s, &format!("{backend}/replay_db"));
+        assert_eq!(
+            ddl, replay_ddl,
+            "[{backend}] DDL round-trip must be idempotent"
+        );
+        exec_ok(s, "USE `default`");
+
+        // 5. Mismatched precision in CREATE TABLE must fail with MySQL errno 1067 / 42000.
+        for bad_sql in [
+            "CREATE TABLE bad1 (id INT PRIMARY KEY, c DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP(3))",
+            "CREATE TABLE bad2 (id INT PRIMARY KEY, c DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TABLE bad3 (id INT PRIMARY KEY, c DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(6))",
+            "CREATE TABLE bad4 (id INT PRIMARY KEY, c TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(1))",
+            "CREATE TABLE bad5 (id INT PRIMARY KEY, c TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(3))",
+            "CREATE TABLE bad6 (id INT PRIMARY KEY, c TIMESTAMP(2) NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        ] {
+            assert_err(s, bad_sql, 1067, "42000");
+        }
+
+        // 6. Mismatched precision in ALTER TABLE ADD / MODIFY / CHANGE must fail with 1067 / 42000.
+        for bad_alter in [
+            "ALTER TABLE events ADD COLUMN bad_a DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+            "ALTER TABLE events ADD COLUMN bad_b DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "ALTER TABLE events ADD COLUMN bad_c TIMESTAMP(2) NOT NULL DEFAULT CURRENT_TIMESTAMP(4)",
+            "ALTER TABLE events MODIFY COLUMN created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+            "ALTER TABLE events MODIFY COLUMN created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            "ALTER TABLE events CHANGE COLUMN updated_at updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+            "ALTER TABLE events CHANGE COLUMN updated_at updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+        ] {
+            assert_err(s, bad_alter, 1067, "42000");
+        }
+
+        // 7. preview_alter rejects mismatched precision and accepts matching precision.
+        let p_bad_add = s
+            .with_catalog_mut(|c| {
+                preview_alter(
+                    c,
+                    "ALTER TABLE events ADD COLUMN bad_p DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+                )
+            })
+            .expect("preview_alter bad ADD");
+        assert!(
+            !p_bad_add.safe_to_execute,
+            "[{backend}] preview_alter must reject mismatched ADD COLUMN fsp"
+        );
+        let p_bad_mod = s
+            .with_catalog_mut(|c| {
+                preview_alter(
+                    c,
+                    "ALTER TABLE events MODIFY COLUMN created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                )
+            })
+            .expect("preview_alter bad MODIFY");
+        assert!(
+            !p_bad_mod.safe_to_execute,
+            "[{backend}] preview_alter must reject mismatched MODIFY COLUMN fsp"
+        );
+        let p_bad_chg = s
+            .with_catalog_mut(|c| {
+                preview_alter(
+                    c,
+                    "ALTER TABLE events CHANGE COLUMN updated_at upd TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)",
+                )
+            })
+            .expect("preview_alter bad CHANGE");
+        assert!(
+            !p_bad_chg.safe_to_execute,
+            "[{backend}] preview_alter must reject mismatched CHANGE COLUMN fsp"
+        );
+        let p_ok_add = s
+            .with_catalog_mut(|c| {
+                preview_alter(
+                    c,
+                    "ALTER TABLE events ADD COLUMN ok_ts TIMESTAMP(4) NOT NULL DEFAULT CURRENT_TIMESTAMP(4)",
+                )
+            })
+            .expect("preview_alter valid ADD");
+        assert!(
+            p_ok_add.safe_to_execute,
+            "[{backend}] preview_alter must accept matching fsp, errors: {:?}",
+            p_ok_add.precheck_errors
+        );
+
+        // 8. Matching ALTER TABLE ADD / MODIFY / CHANGE updates temporal_fsp cleanly.
+        exec_ok(
+            s,
+            "ALTER TABLE events ADD COLUMN added_ts TIMESTAMP(4) NOT NULL DEFAULT CURRENT_TIMESTAMP(4)",
+        );
+        exec_ok(
+            s,
+            "ALTER TABLE events MODIFY COLUMN plain_dt3 DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+        );
+        exec_ok(
+            s,
+            "ALTER TABLE events CHANGE COLUMN added_ts renamed_ts DATETIME(2) NOT NULL DEFAULT CURRENT_TIMESTAMP(2)",
+        );
+        let altered_meta = query_rows(
+            s,
+            "SELECT COLUMN_NAME, COLUMN_TYPE, DATETIME_PRECISION \
+             FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'events' \
+               AND COLUMN_NAME IN ('plain_dt3', 'renamed_ts') \
+             ORDER BY COLUMN_NAME",
+        );
+        assert_eq!(
+            altered_meta,
+            vec![
+                vec![
+                    Value::Text("plain_dt3".to_owned()),
+                    Value::Text("datetime(6)".to_owned()),
+                    Value::BigInt(6),
+                ],
+                vec![
+                    Value::Text("renamed_ts".to_owned()),
+                    Value::Text("datetime(2)".to_owned()),
+                    Value::BigInt(2),
+                ],
+            ],
+            "[{backend}] ALTER TABLE temporal_fsp propagation mismatch"
+        );
+    });
+
+    // 9. Persistent reopen preserves temporal_fsp across SHOW CREATE TABLE, DESCRIBE,
+    //    INFORMATION_SCHEMA.COLUMNS, and logical SQL export/import.
+    let dir = TempDirGuard::new("pr12_bug0002_reopen");
+    let expected_ddl: String;
+    {
+        let mut s = Session::open(dir.path()).expect("open persistent");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE events ( \
+                id INT PRIMARY KEY, \
+                created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), \
+                updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), \
+                logged_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                plain_dt3 DATETIME(3) NULL, \
+                zero_ts TIMESTAMP(0) NOT NULL DEFAULT CURRENT_TIMESTAMP(0) \
+             )",
+        );
+        exec_ok(&mut s, "INSERT INTO events (id) VALUES (1)");
+        expected_ddl = check_metadata(&mut s, "persistent_before_reopen");
+        s.flush().expect("flush persistent");
+    }
+    {
+        let mut s = Session::open(dir.path()).expect("reopen persistent");
+        let reopened_ddl = check_metadata(&mut s, "persistent_after_reopen");
+        assert_eq!(
+            expected_ddl, reopened_ddl,
+            "SHOW CREATE TABLE must match identically after persistent reopen"
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT COUNT(*) FROM events"),
+            Value::BigInt(1)
+        );
+        // Logical SQL dump + re-import into a fresh catalog must succeed cleanly!
+        let dump_sql = s
+            .with_catalog_mut(rustsql::export_logical_sql)
+            .expect("export_logical_sql");
+        assert!(
+            dump_sql.contains("`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
+            "dump missing datetime(3):\n{dump_sql}"
+        );
+        assert!(
+            dump_sql.contains("`updated_at` timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)"),
+            "dump missing timestamp(6):\n{dump_sql}"
+        );
+        let import_dir = TempDirGuard::new("pr12_bug0002_import");
+        let mut s_imp = Session::open(import_dir.path()).expect("open import target");
+        rustsql::import_logical_sql(&mut s_imp, &dump_sql)
+            .expect("import_logical_sql must replay fractional temporal DDL cleanly");
+        let imported_ddl = check_metadata(&mut s_imp, "persistent_after_import");
+        assert_eq!(expected_ddl, imported_ddl);
+        s_imp
+            .with_catalog_mut(|c| c.verify_integrity())
+            .expect("import target integrity");
+        s.with_catalog_mut(|c| c.verify_integrity())
+            .expect("reopened store integrity");
+    }
 }

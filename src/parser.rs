@@ -2100,7 +2100,7 @@ impl<'a> Parser<'a> {
 
     fn parse_column_def(&mut self) -> Result<ColumnDefAst<'a>, SqlError> {
         let name = self.parse_ident()?;
-        let col_type = self.parse_column_type()?;
+        let (col_type, temporal_fsp) = self.parse_column_type()?;
         let mut explicit_not_null = false;
         let mut explicit_null = false;
         let mut primary_key = false;
@@ -2230,6 +2230,7 @@ impl<'a> Parser<'a> {
         Ok(ColumnDefAst {
             name,
             col_type,
+            temporal_fsp,
             not_null: explicit_not_null || primary_key || auto_increment,
             explicit_null,
             primary_key,
@@ -2254,21 +2255,21 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_column_type(&mut self) -> Result<ColumnType, SqlError> {
+    fn parse_column_type(&mut self) -> Result<(ColumnType, u8), SqlError> {
         if self.consume_kw("INT")? || self.consume_kw("INTEGER")? {
             self.consume_optional_display_width()?;
-            Ok(ColumnType::Int)
+            Ok((ColumnType::Int, 0))
         } else if self.consume_kw("BIGINT")? {
             self.consume_optional_display_width()?;
-            Ok(ColumnType::BigInt)
+            Ok((ColumnType::BigInt, 0))
         } else if self.consume_kw("TINYINT")? {
             self.consume_optional_display_width()?;
-            Ok(ColumnType::TinyInt)
+            Ok((ColumnType::TinyInt, 0))
         } else if self.consume_kw("BOOLEAN")? || self.consume_kw("BOOL")? {
-            Ok(ColumnType::TinyInt)
+            Ok((ColumnType::TinyInt, 0))
         } else if self.consume_kw("DOUBLE")? {
             let _ = self.consume_kw("PRECISION")?;
-            Ok(ColumnType::Double)
+            Ok((ColumnType::Double, 0))
         } else if self.consume_kw("DECIMAL")? || self.consume_kw("NUMERIC")? {
             let (precision, scale) = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -2313,10 +2314,11 @@ impl<'a> Parser<'a> {
             } else {
                 (10, 0)
             };
-            Ok(ColumnType::Decimal { precision, scale })
+            Ok((ColumnType::Decimal { precision, scale }, 0))
         } else if self.consume_kw("DATE")? {
-            Ok(ColumnType::Date)
+            Ok((ColumnType::Date, 0))
         } else if self.consume_kw("DATETIME")? {
+            let mut fsp_val = 0u8;
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
                 let tok = self.expect_kind("DATETIME fractional precision", |k| {
@@ -2331,10 +2333,12 @@ impl<'a> Parser<'a> {
                         Some(tok.span),
                     ));
                 }
+                fsp_val = fsp as u8;
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok(ColumnType::DateTime)
+            Ok((ColumnType::DateTime, fsp_val))
         } else if self.consume_kw("TIMESTAMP")? {
+            let mut fsp_val = 0u8;
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
                 let tok = self.expect_kind("TIMESTAMP fractional precision", |k| {
@@ -2349,9 +2353,10 @@ impl<'a> Parser<'a> {
                         Some(tok.span),
                     ));
                 }
+                fsp_val = fsp as u8;
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok(ColumnType::Timestamp)
+            Ok((ColumnType::Timestamp, fsp_val))
         } else if self.consume_kw("VARCHAR")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -2367,15 +2372,15 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            Ok(ColumnType::Varchar(raw_len as u32))
+            Ok((ColumnType::Varchar(raw_len as u32), 0))
         } else if self.consume_kw("TEXT")?
             || self.consume_kw("TINYTEXT")?
             || self.consume_kw("MEDIUMTEXT")?
             || self.consume_kw("LONGTEXT")?
         {
-            Ok(ColumnType::Text)
+            Ok((ColumnType::Text, 0))
         } else if self.consume_kw("JSON")? {
-            Ok(ColumnType::Json)
+            Ok((ColumnType::Json, 0))
         } else if self.consume_kw("BLOB")? {
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -2393,12 +2398,12 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok(ColumnType::Blob)
+            Ok((ColumnType::Blob, 0))
         } else if self.consume_kw("TINYBLOB")?
             || self.consume_kw("MEDIUMBLOB")?
             || self.consume_kw("LONGBLOB")?
         {
-            Ok(ColumnType::Blob)
+            Ok((ColumnType::Blob, 0))
         } else if self.consume_kw("VARBINARY")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -2414,7 +2419,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            Ok(ColumnType::VarBinary(raw_len as u32))
+            Ok((ColumnType::VarBinary(raw_len as u32), 0))
         } else if self.consume_kw("BINARY")? {
             let len = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -2435,7 +2440,7 @@ impl<'a> Parser<'a> {
             } else {
                 1
             };
-            Ok(ColumnType::Binary(len))
+            Ok((ColumnType::Binary(len), 0))
         } else {
             Err(SqlError::syntax(
                 format!(
@@ -5835,19 +5840,25 @@ mod stack_and_ast_tests {
     fn current_timestamp_fsp_preserved_in_ast() {
         let cfg = SessionConfig::default();
         let Statement::CreateTable(ct) = parse_statement(
-            "CREATE TABLE t (a DATETIME DEFAULT CURRENT_TIMESTAMP, b DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3), c DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6));",
+            "CREATE TABLE t (a DATETIME DEFAULT CURRENT_TIMESTAMP, b DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3), c DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), d TIMESTAMP(4) DEFAULT CURRENT_TIMESTAMP(4));",
             &cfg,
         )
         .unwrap()
         else {
             panic!("expected CreateTable");
         };
+        assert_eq!(ct.columns[0].temporal_fsp, 0);
         assert!(ct.columns[0].default_current_timestamp);
         assert_eq!(ct.columns[0].default_current_timestamp_fsp, 0);
+        assert_eq!(ct.columns[1].temporal_fsp, 3);
         assert!(ct.columns[1].default_current_timestamp);
         assert_eq!(ct.columns[1].default_current_timestamp_fsp, 3);
+        assert_eq!(ct.columns[2].temporal_fsp, 6);
         assert!(ct.columns[2].default_current_timestamp);
         assert_eq!(ct.columns[2].default_current_timestamp_fsp, 6);
+        assert_eq!(ct.columns[3].temporal_fsp, 4);
+        assert!(ct.columns[3].default_current_timestamp);
+        assert_eq!(ct.columns[3].default_current_timestamp_fsp, 4);
 
         let Statement::Select(sel) = parse_statement(
             "SELECT CURRENT_TIMESTAMP, CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(3);",

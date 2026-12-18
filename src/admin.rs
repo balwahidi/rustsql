@@ -728,8 +728,8 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             ColumnType::TinyInt => h.update([5u8, 0, 0, 0, 0]),
             ColumnType::Decimal { precision, scale } => h.update([6u8, precision, scale, 0, 0]),
             ColumnType::Date => h.update([7u8, 0, 0, 0, 0]),
-            ColumnType::DateTime => h.update([8u8, 0, 0, 0, 0]),
-            ColumnType::Timestamp => h.update([9u8, 0, 0, 0, 0]),
+            ColumnType::DateTime => h.update([8u8, col.temporal_fsp.min(6), 0, 0, 0]),
+            ColumnType::Timestamp => h.update([9u8, col.temporal_fsp.min(6), 0, 0, 0]),
             ColumnType::Text => h.update([10u8, 0, 0, 0, 0]),
             ColumnType::Json => h.update([11u8, 0, 0, 0, 0]),
             ColumnType::Blob => h.update([12u8, 0, 0, 0, 0]),
@@ -1129,6 +1129,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 let col_def = ColumnDef {
                     name: col_name.to_owned(),
                     col_type: col_ast.col_type,
+                    temporal_fsp: col_ast.temporal_fsp,
                     not_null: col_ast.not_null,
                     primary_key: false,
                     auto_increment: col_ast.auto_increment,
@@ -1162,15 +1163,17 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     );
                     }
                 }
-                if col_ast.default_current_timestamp
-                    && !matches!(
+                if col_ast.default_current_timestamp {
+                    if !matches!(
                         col_ast.col_type,
                         ColumnType::DateTime | ColumnType::Timestamp
-                    )
-                {
-                    precheck_errors.push(format!(
-                    "Invalid default value for '{col_name}': DEFAULT CURRENT_TIMESTAMP requires DATETIME or TIMESTAMP"
-                ));
+                    ) {
+                        precheck_errors.push(format!(
+                            "Invalid default value for '{col_name}': DEFAULT CURRENT_TIMESTAMP requires DATETIME or TIMESTAMP"
+                        ));
+                    } else if col_ast.default_current_timestamp_fsp != col_ast.temporal_fsp {
+                        precheck_errors.push(format!("Invalid default value for '{col_name}'"));
+                    }
                 }
                 let mut default_val: Option<Value> = None;
                 if let Some(ref expr) = col_ast.default_value {
@@ -4615,6 +4618,7 @@ mod tests {
                 ColumnDef {
                     name: "tenant_id".to_owned(),
                     col_type: ColumnType::Int,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: pk0,
                     auto_increment: false,
@@ -4624,6 +4628,7 @@ mod tests {
                 ColumnDef {
                     name: "member_id".to_owned(),
                     col_type: ColumnType::Int,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: pk1,
                     auto_increment: false,
@@ -4633,6 +4638,7 @@ mod tests {
                 ColumnDef {
                     name: "role".to_owned(),
                     col_type: ColumnType::Varchar(32),
+                    temporal_fsp: 0,
                     not_null: false,
                     primary_key: false,
                     auto_increment: false,
@@ -4660,6 +4666,42 @@ mod tests {
         assert_ne!(heap, comp_ab);
         assert_ne!(single, comp_ab);
         assert_ne!(comp_ab, comp_ba);
+    }
+
+    #[test]
+    fn schema_hash_distinguishes_temporal_fsp() {
+        let make_ts_schema = |col_type: ColumnType, fsp: u8| TableSchema {
+            name: "events".to_owned(),
+            columns: vec![ColumnDef {
+                name: "created_at".to_owned(),
+                col_type,
+                temporal_fsp: fsp,
+                not_null: true,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
+            }],
+            pk_index: None,
+            pk_columns: Vec::new(),
+            indexes: Vec::new(),
+            column_defaults: vec![None],
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+        };
+
+        let dt0 = make_ts_schema(ColumnType::DateTime, 0);
+        let dt3 = make_ts_schema(ColumnType::DateTime, 3);
+        let dt6 = make_ts_schema(ColumnType::DateTime, 6);
+        let ts0 = make_ts_schema(ColumnType::Timestamp, 0);
+        let ts3 = make_ts_schema(ColumnType::Timestamp, 3);
+
+        assert_ne!(hash_logical_schema(&dt0), hash_logical_schema(&dt3));
+        assert_ne!(hash_logical_schema(&dt3), hash_logical_schema(&dt6));
+        assert_ne!(hash_logical_schema(&ts0), hash_logical_schema(&ts3));
+        assert_ne!(hash_logical_schema(&dt3), hash_logical_schema(&ts3));
+        // V1 hash stays untouched for legacy backup manifest compatibility.
+        assert_eq!(hash_logical_schema_v1(&dt0), hash_logical_schema_v1(&dt3));
     }
 
     #[test]

@@ -2707,6 +2707,7 @@ mod tests {
         let col = |name: &str, col_type: ColumnType, not_null: bool, primary_key: bool| ColumnDef {
             name: name.to_owned(),
             col_type,
+            temporal_fsp: 0,
             not_null,
             primary_key,
             auto_increment: false,
