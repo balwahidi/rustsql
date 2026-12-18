@@ -19,7 +19,7 @@ use crate::lexer::split_statements;
 use crate::parser::parse_statement;
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
-    evaluate_column_default, fk_column_types_compatible,
+    evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
 };
 use crate::storage::format::{PAGE_SIZE, StorageError, encode_index_prefix, encode_row};
 use crate::storage::pager::{DB_FILE_NAME, LOCK_FILE_NAME, PageStore};
@@ -28,7 +28,10 @@ use crate::storage::{
     PersistentStore, PersistentStoreConfig, TableLayoutMode, build_secondary_index_key,
     select_layout_mode,
 };
-use crate::types::{ColumnType, QueryOutput, Value, current_utc_datetime_us, normalize_f64};
+use crate::types::{
+    ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, normalize_f64,
+    truncate_datetime_us_to_fsp,
+};
 
 /// Manifest filename written inside every RustSQL snapshot backup directory.
 pub const BACKUP_MANIFEST_FILE: &str = "backup-manifest.json";
@@ -745,6 +748,9 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             u8::from(col.auto_increment),
             u8::from(col.default_current_timestamp),
         ]);
+        if col.default_current_timestamp && col.default_current_timestamp_fsp > 0 {
+            h.update([col.default_current_timestamp_fsp]);
+        }
         match schema.column_default(idx) {
             None => h.update([0u8]),
             Some(v) => {
@@ -1075,7 +1081,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
         sim_all_tables.push((n.clone(), catalog.get_schema(n)?.clone()));
     }
     let mut sim_rows = scan_catalog_table_rows(catalog, &sim_table_key)?;
-    let now_utc_us = crate::types::current_utc_datetime_us();
+    let now_utc_us = current_utc_datetime_us_precise();
 
     let mut operations = Vec::with_capacity(alter.actions.len());
     let mut agg_requires_rewrite = false;
@@ -1127,6 +1133,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     primary_key: false,
                     auto_increment: col_ast.auto_increment,
                     default_current_timestamp: col_ast.default_current_timestamp,
+                    default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
                 };
                 if col_ast.auto_increment {
                     if !matches!(
@@ -1181,7 +1188,10 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 let backfill = if let Some(ref v) = default_val {
                     v.clone()
                 } else if col_def.default_current_timestamp {
-                    Value::DateTime(current_utc_datetime_us())
+                    Value::DateTime(truncate_datetime_us_to_fsp(
+                        now_utc_us,
+                        col_def.default_current_timestamp_fsp,
+                    ))
                 } else if col_def.auto_increment {
                     match col_def.col_type {
                         ColumnType::TinyInt => Value::TinyInt(1),
@@ -1347,13 +1357,17 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     for (other_key, other) in &sim_all_tables {
                         let (other_db, _) = split_storage_table_key(other_key, &eff_default);
                         for fk in &other.foreign_keys {
-                            let fk_parent_db = fk.ref_db.as_deref().unwrap_or(other_db);
-                            if fk_parent_db.eq_ignore_ascii_case(&sim_db)
-                                && fk.ref_table == sim_schema.name
-                                && fk
-                                    .ref_columns
-                                    .iter()
-                                    .any(|rc| rc.eq_ignore_ascii_case(&col_def.name))
+                            if fk_targets_table_in_schemas(
+                                &sim_all_tables,
+                                other_db,
+                                fk,
+                                &sim_db,
+                                &sim_schema.name,
+                                &eff_default,
+                            ) && fk
+                                .ref_columns
+                                .iter()
+                                .any(|rc| rc.eq_ignore_ascii_case(&col_def.name))
                             {
                                 precheck_errors.push(format!(
                                 "Cannot drop column '{col_name}': referenced by foreign key '{}.{}'",
@@ -1513,10 +1527,14 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 for (other_key, other) in &sim_all_tables {
                     let (other_db, _) = split_storage_table_key(other_key, &eff_default);
                     for fk in &other.foreign_keys {
-                        let fk_parent_db = fk.ref_db.as_deref().unwrap_or(other_db);
-                        if fk_parent_db.eq_ignore_ascii_case(&sim_db)
-                            && fk.ref_table == sim_schema.name
-                        {
+                        if fk_targets_table_in_schemas(
+                            &sim_all_tables,
+                            other_db,
+                            fk,
+                            &sim_db,
+                            &sim_schema.name,
+                            &eff_default,
+                        ) {
                             warnings.push(format!(
                                 "Foreign key '{}.{}' will be updated to reference '{new_name}'",
                                 other.name, fk.name
@@ -1527,6 +1545,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 if precheck_errors.is_empty()
                     && let Some(new_db) = canonical_new_db
                 {
+                    let pre_rename_tables = sim_all_tables.clone();
                     let old_db = sim_db.clone();
                     let old_name = sim_schema.name.clone();
                     let old_key = sim_table_key.clone();
@@ -1535,8 +1554,14 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     sim_schema.name = new_name.to_owned();
                     sim_table_key = encode_storage_table_key(&sim_db, &sim_table, &eff_default);
                     for fk in &mut sim_schema.foreign_keys {
-                        let fk_parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
-                        if fk_parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_name {
+                        if fk_targets_table_in_schemas(
+                            &pre_rename_tables,
+                            &old_db,
+                            fk,
+                            &old_db,
+                            &old_name,
+                            &eff_default,
+                        ) {
                             fk.ref_table = sim_schema.name.clone();
                             fk.ref_db = None;
                         } else if fk.ref_db.is_none() && !old_db.eq_ignore_ascii_case(&sim_db) {
@@ -1558,10 +1583,14 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         let (other_db, _) = split_storage_table_key(other_key, &eff_default);
                         let other_db = other_db.to_owned();
                         for fk in &mut other.foreign_keys {
-                            let fk_parent_db = fk.ref_db.as_deref().unwrap_or(&other_db);
-                            if fk_parent_db.eq_ignore_ascii_case(&old_db)
-                                && fk.ref_table == old_name
-                            {
+                            if fk_targets_table_in_schemas(
+                                &pre_rename_tables,
+                                &other_db,
+                                fk,
+                                &old_db,
+                                &old_name,
+                                &eff_default,
+                            ) {
                                 fk.ref_table = sim_schema.name.clone();
                                 fk.ref_db = if other_db.eq_ignore_ascii_case(&sim_db) {
                                     None
@@ -2282,9 +2311,16 @@ fn update_sim_fk_ref_column(
     old_col: &str,
     new_col: &str,
 ) {
+    let snapshot: Vec<(String, TableSchema)> = sim_all_tables.to_vec();
     for fk in &mut sim_schema.foreign_keys {
-        let fk_parent_db = fk.ref_db.as_deref().unwrap_or(target_db);
-        if fk_parent_db.eq_ignore_ascii_case(target_db) && fk.ref_table == sim_schema.name {
+        if fk_targets_table_in_schemas(
+            &snapshot,
+            target_db,
+            fk,
+            target_db,
+            &sim_schema.name,
+            eff_default,
+        ) {
             for rc in &mut fk.ref_columns {
                 if rc.eq_ignore_ascii_case(old_col) {
                     *rc = new_col.to_owned();
@@ -2296,8 +2332,14 @@ fn update_sim_fk_ref_column(
         let (other_db, _) = split_storage_table_key(other_key, eff_default);
         let other_db = other_db.to_owned();
         for fk in &mut other.foreign_keys {
-            let fk_parent_db = fk.ref_db.as_deref().unwrap_or(&other_db);
-            if fk_parent_db.eq_ignore_ascii_case(target_db) && fk.ref_table == sim_schema.name {
+            if fk_targets_table_in_schemas(
+                &snapshot,
+                &other_db,
+                fk,
+                target_db,
+                &sim_schema.name,
+                eff_default,
+            ) {
                 for rc in &mut fk.ref_columns {
                     if rc.eq_ignore_ascii_case(old_col) {
                         *rc = new_col.to_owned();
@@ -4577,6 +4619,7 @@ mod tests {
                     primary_key: pk0,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -4585,6 +4628,7 @@ mod tests {
                     primary_key: pk1,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -4593,6 +4637,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
             ],
             pk_index,

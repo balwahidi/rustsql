@@ -2586,6 +2586,7 @@ mod tests {
                 primary_key: true,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
             ColumnDef {
                 name: "label".to_owned(),
@@ -2594,6 +2595,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
             ColumnDef {
                 name: "big".to_owned(),
@@ -2602,6 +2604,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
         ];
 
@@ -2640,6 +2643,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
             ColumnDef {
                 name: "n".to_owned(),
@@ -2648,6 +2652,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
         ];
         let samples = vec![
@@ -2739,6 +2744,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
             ColumnDef {
                 name: "price".to_owned(),
@@ -2750,6 +2756,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
             ColumnDef {
                 name: "d".to_owned(),
@@ -2758,6 +2765,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
             ColumnDef {
                 name: "dt".to_owned(),
@@ -2766,6 +2774,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
             ColumnDef {
                 name: "ts".to_owned(),
@@ -2774,6 +2783,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: true,
+                default_current_timestamp_fsp: 0,
             },
             ColumnDef {
                 name: "body".to_owned(),
@@ -2782,6 +2792,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             },
         ];
 

@@ -1740,16 +1740,30 @@ impl<'a> Parser<'a> {
         false
     }
 
+    fn is_explicit_join_start(&self) -> bool {
+        self.is_kw("INNER")
+            || self.is_kw("LEFT")
+            || self.is_kw("RIGHT")
+            || self.is_kw("CROSS")
+            || self.is_kw("JOIN")
+    }
+
     fn parse_from_table_and_joins(
         &mut self,
     ) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>), SqlError> {
-        let (from, mut joins) = self.parse_from_factor()?;
+        let (from, mut joins, has_comma_in_paren) = self.parse_from_factor()?;
+        if has_comma_in_paren && self.is_explicit_join_start() {
+            return Err(SqlError::unsupported(
+                "Parenthesized comma join followed by explicit JOIN is not supported",
+                Some(self.current.span),
+            ));
+        }
         let more_joins = self.parse_joins()?;
         joins.extend(more_joins);
         Ok((from, joins))
     }
 
-    fn parse_from_factor(&mut self) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>), SqlError> {
+    fn parse_from_factor(&mut self) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>, bool), SqlError> {
         if matches!(self.current.kind, TokenKind::LParen) && !self.lparen_starts_query() {
             let open = self.advance()?;
             self.enter_nesting(open.span)?;
@@ -1757,10 +1771,11 @@ impl<'a> Parser<'a> {
             self.leave_nesting();
             let (from, joins) = res?;
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            return Ok((from, joins));
+            let has_comma_in_paren = joins.iter().any(|j| j.is_comma);
+            return Ok((from, joins, has_comma_in_paren));
         }
         let from = self.parse_table_ref()?;
-        Ok((from, Vec::new()))
+        Ok((from, Vec::new(), false))
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef<'a>, SqlError> {
@@ -2092,6 +2107,7 @@ impl<'a> Parser<'a> {
         let mut unique = false;
         let mut auto_increment = false;
         let mut default_current_timestamp = false;
+        let mut default_current_timestamp_fsp: u8 = 0;
         let mut default_value: Option<Expr<'a>> = None;
         let mut references: Option<InlineForeignKeyAst<'a>> = None;
         let mut checks: Vec<CheckConstraintAst<'a>> = Vec::new();
@@ -2143,6 +2159,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 if self.consume_kw("CURRENT_TIMESTAMP")? {
+                    let mut fsp_val = 0u8;
                     if matches!(self.current.kind, TokenKind::LParen) {
                         self.advance()?;
                         if !matches!(self.current.kind, TokenKind::RParen) {
@@ -2161,10 +2178,12 @@ impl<'a> Parser<'a> {
                                     Some(tok.span),
                                 ));
                             }
+                            fsp_val = fsp as u8;
                         }
                         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
                     }
                     default_current_timestamp = true;
+                    default_current_timestamp_fsp = fsp_val;
                 } else {
                     default_value = Some(self.parse_default_literal()?);
                 }
@@ -2217,6 +2236,7 @@ impl<'a> Parser<'a> {
             unique,
             auto_increment,
             default_current_timestamp,
+            default_current_timestamp_fsp,
             default_value,
             references,
             checks,
@@ -4393,6 +4413,7 @@ impl<'a> Parser<'a> {
                 unreachable!();
             };
             let mut end = tok.span.end;
+            let mut args = Vec::new();
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
                 if is_ts && !matches!(self.current.kind, TokenKind::RParen) {
@@ -4409,15 +4430,16 @@ impl<'a> Parser<'a> {
                             Some(fsp_tok.span),
                         ));
                     }
+                    args.push(Expr {
+                        kind: ExprKind::IntLit(i128::from(fsp as u8)),
+                        span: fsp_tok.span,
+                    });
                 }
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
                 end = close.span.end;
             }
             return Ok(Expr {
-                kind: ExprKind::FuncCall {
-                    name,
-                    args: Vec::new(),
-                },
+                kind: ExprKind::FuncCall { name, args },
                 span: Span::new(tok.span.start, end, tok.span.line, tok.span.column),
             });
         }
@@ -5773,5 +5795,80 @@ mod stack_and_ast_tests {
                 .errno,
             1064
         );
+    }
+
+    #[test]
+    fn parenthesized_comma_join_followed_by_explicit_join_rejected() {
+        let cfg = SessionConfig::default();
+        for sql in [
+            "SELECT * FROM (a, b) RIGHT JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) LEFT JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) LEFT OUTER JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) RIGHT OUTER JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) INNER JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) CROSS JOIN c;",
+            "SELECT * FROM (a, b) JOIN c ON TRUE;",
+            "SELECT * FROM ((a, b)) RIGHT JOIN c ON TRUE;",
+            "SELECT * FROM (((a, b))) LEFT JOIN c ON TRUE;",
+            "SELECT * FROM ((a, b), c) RIGHT JOIN d ON TRUE;",
+            "SELECT * FROM (a JOIN b ON a.id = b.id, c) RIGHT JOIN d ON TRUE;",
+            "SELECT * FROM ((a, b) RIGHT JOIN c ON TRUE);",
+        ] {
+            let err = parse_statement(sql, &cfg).expect_err(sql);
+            assert_eq!(err.errno, 1235, "expected 1235 for: {sql}");
+        }
+
+        // Normal MySQL SHOW CREATE VIEW parenthesized joins without comma-then-JOIN continue to work.
+        for sql in [
+            "SELECT * FROM (users u LEFT JOIN orders o ON o.user_id = u.id);",
+            "SELECT * FROM ((a JOIN b ON a.id = b.id) LEFT JOIN c ON c.id = b.id);",
+            "SELECT * FROM (a LEFT JOIN b ON a.id = b.id) RIGHT JOIN c ON c.id = a.id;",
+            "SELECT * FROM (a, b);",
+            "SELECT * FROM (a, b), c;",
+            "SELECT * FROM ((a, b)), c;",
+        ] {
+            assert!(parse_statement(sql, &cfg).is_ok(), "expected Ok for: {sql}");
+        }
+    }
+
+    #[test]
+    fn current_timestamp_fsp_preserved_in_ast() {
+        let cfg = SessionConfig::default();
+        let Statement::CreateTable(ct) = parse_statement(
+            "CREATE TABLE t (a DATETIME DEFAULT CURRENT_TIMESTAMP, b DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3), c DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6));",
+            &cfg,
+        )
+        .unwrap()
+        else {
+            panic!("expected CreateTable");
+        };
+        assert!(ct.columns[0].default_current_timestamp);
+        assert_eq!(ct.columns[0].default_current_timestamp_fsp, 0);
+        assert!(ct.columns[1].default_current_timestamp);
+        assert_eq!(ct.columns[1].default_current_timestamp_fsp, 3);
+        assert!(ct.columns[2].default_current_timestamp);
+        assert_eq!(ct.columns[2].default_current_timestamp_fsp, 6);
+
+        let Statement::Select(sel) = parse_statement(
+            "SELECT CURRENT_TIMESTAMP, CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(3);",
+            &cfg,
+        )
+        .unwrap() else {
+            panic!("expected Select");
+        };
+        let extract = |idx: usize| match &sel.projection[idx] {
+            SelectProjectionItem::Expr { expr, .. } => match &expr.kind {
+                ExprKind::FuncCall { name, args } => {
+                    (*name, args.len(), args.first().map(|e| &e.kind))
+                }
+                other => panic!("unexpected expr {other:?}"),
+            },
+            other => panic!("unexpected proj {other:?}"),
+        };
+        assert_eq!(extract(0).1, 0);
+        assert_eq!(extract(1).1, 0);
+        let (_, argc, first_kind) = extract(2);
+        assert_eq!(argc, 1);
+        assert!(matches!(first_kind, Some(ExprKind::IntLit(3))));
     }
 }

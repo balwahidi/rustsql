@@ -447,6 +447,17 @@ impl LimitParam {
                         usize::try_from(d.unscaled())
                             .map_err(|_| SqlError::invalid_limit_arg(Some(span)))
                     }
+                    Value::Float(f) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 => {
+                        // 2^53 is the exact-integer boundary of IEEE-754 f64; also ensure exact u64->f64 round-trip & fits usize.
+                        if *f > 9_007_199_254_740_992.0 {
+                            return Err(SqlError::invalid_limit_arg(Some(span)));
+                        }
+                        let u = *f as u64;
+                        if (u as f64) != *f {
+                            return Err(SqlError::invalid_limit_arg(Some(span)));
+                        }
+                        usize::try_from(u).map_err(|_| SqlError::invalid_limit_arg(Some(span)))
+                    }
                     Value::Text(s) => {
                         let trimmed = s.trim();
                         if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -582,6 +593,7 @@ pub struct ColumnDefAst<'a> {
     pub unique: bool,
     pub auto_increment: bool,
     pub default_current_timestamp: bool,
+    pub default_current_timestamp_fsp: u8,
     pub default_value: Option<Expr<'a>>,
     pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
@@ -935,4 +947,35 @@ pub enum ExprKind<'a> {
     ConnectionId,
     // Block T: SQL `DEFAULT` keyword in INSERT VALUES / UPDATE SET / ON DUPLICATE KEY UPDATE.
     DefaultVal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_param_accepts_exact_non_negative_floats_and_rejects_invalid() {
+        let span = Span::new(0, 1, 1, 1);
+        let p = LimitParam::Placeholder(0, span);
+
+        assert_eq!(p.resolve(&[Value::Float(0.0)]).unwrap(), 0);
+        assert_eq!(p.resolve(&[Value::Float(-0.0)]).unwrap(), 0);
+        assert_eq!(p.resolve(&[Value::Float(42.0)]).unwrap(), 42);
+        assert_eq!(
+            p.resolve(&[Value::Float(9_007_199_254_740_992.0)]).unwrap(),
+            9_007_199_254_740_992
+        );
+
+        for bad in [
+            Value::Float(-1.0),
+            Value::Float(1.5),
+            Value::Float(f64::NAN),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(9_007_199_254_740_994.0),
+            Value::Float(1e20),
+        ] {
+            assert_eq!(p.resolve(&[bad]).unwrap_err().errno, 1210);
+        }
+    }
 }

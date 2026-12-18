@@ -61,7 +61,8 @@ use crate::storage::{
     build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us, sql_cmp_values,
+    ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
+    sql_cmp_values, truncate_datetime_us_to_fsp,
 };
 
 /// Server version string advertised in `HandshakeV10` and `SELECT @@version`.
@@ -725,14 +726,140 @@ fn resolve_qualified_table_in_set(
     })
 }
 
-fn fk_targets_table(
+/// Returns `true` iff foreign key `fk` (on a child table in `child_db`) resolves to
+/// `(target_db, target_display)` given the canonical catalog table list `iter_tables`
+/// (yielding `(db, display_name)` pairs in `BTreeMap` key order).
+///
+/// Matches `resolve_table_key_ci_in_map` and `parent_has_tuple_*` identically:
+/// exact-case matches always win; when `fk.ref_table` differs from `target_display` only in
+/// ASCII case (e.g., a forward FK created under `FOREIGN_KEY_CHECKS = 0` before the parent
+/// table was created with different casing), it resolves to the first CI match in `parent_db`
+/// whenever no exact-case sibling table exists.
+fn fk_targets_table_with_iter<'a, I>(
+    child_db: &str,
+    fk: &ForeignKeyDef,
+    target_db: &str,
+    target_display: &str,
+    iter_tables: impl FnOnce() -> I,
+) -> bool
+where
+    I: Iterator<Item = (&'a str, &'a str)>,
+{
+    let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
+    if !parent_db.eq_ignore_ascii_case(target_db)
+        || !fk.ref_table.eq_ignore_ascii_case(target_display)
+    {
+        return false;
+    }
+    if fk.ref_table == target_display {
+        return true;
+    }
+    let mut first_ci: Option<&'a str> = None;
+    for (db, tbl_name) in iter_tables() {
+        if !db.eq_ignore_ascii_case(parent_db) {
+            continue;
+        }
+        if tbl_name == fk.ref_table {
+            return false;
+        }
+        if first_ci.is_none() && tbl_name.eq_ignore_ascii_case(&fk.ref_table) {
+            first_ci = Some(tbl_name);
+        }
+    }
+    first_ci == Some(target_display)
+}
+
+fn fk_targets_table_in_map<V>(
+    tables: &BTreeMap<String, V>,
+    child_db: &str,
+    fk: &ForeignKeyDef,
+    target_db: &str,
+    target_display: &str,
+    eff_default: &str,
+) -> bool {
+    fk_targets_table_with_iter(child_db, fk, target_db, target_display, || {
+        tables
+            .keys()
+            .map(|k| split_storage_table_key(k, eff_default))
+    })
+}
+
+fn fk_targets_table_in_keys(
+    keys: &[String],
+    child_db: &str,
+    fk: &ForeignKeyDef,
+    target_db: &str,
+    target_display: &str,
+    eff_default: &str,
+) -> bool {
+    fk_targets_table_with_iter(child_db, fk, target_db, target_display, || {
+        keys.iter().map(|k| split_storage_table_key(k, eff_default))
+    })
+}
+
+pub(crate) fn fk_targets_table_in_schemas(
+    all_tables: &[(String, TableSchema)],
+    child_db: &str,
+    fk: &ForeignKeyDef,
+    target_db: &str,
+    target_display: &str,
+    eff_default: &str,
+) -> bool {
+    fk_targets_table_with_iter(child_db, fk, target_db, target_display, || {
+        all_tables
+            .iter()
+            .map(|(k, s)| (split_storage_table_key(k, eff_default).0, s.name.as_str()))
+    })
+}
+
+fn fk_targets_table_in_entries(
+    all_entries: &[(String, TableSchema, TableLayoutMode)],
+    child_db: &str,
+    fk: &ForeignKeyDef,
+    target_db: &str,
+    target_display: &str,
+    eff_default: &str,
+) -> bool {
+    fk_targets_table_with_iter(child_db, fk, target_db, target_display, || {
+        all_entries
+            .iter()
+            .map(|(k, s, _)| (split_storage_table_key(k, eff_default).0, s.name.as_str()))
+    })
+}
+
+fn fk_targets_table_in_metas(
+    all_metas: &[(String, String, u32, TableSchema, TableLayoutMode)],
     child_db: &str,
     fk: &ForeignKeyDef,
     target_db: &str,
     target_display: &str,
 ) -> bool {
-    let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-    parent_db.eq_ignore_ascii_case(target_db) && fk.ref_table == target_display
+    fk_targets_table_with_iter(child_db, fk, target_db, target_display, || {
+        all_metas
+            .iter()
+            .map(|(_, db, _, s, _)| (db.as_str(), s.name.as_str()))
+    })
+}
+
+fn fk_targets_table_in_catalog(
+    cat: &Catalog,
+    child_db: &str,
+    fk: &ForeignKeyDef,
+    target_db: &str,
+    target_display: &str,
+) -> bool {
+    let eff_default = cat.effective_default_db();
+    if let Some(store) = cat.persistent_store() {
+        fk_targets_table_with_iter(child_db, fk, target_db, target_display, || {
+            store
+                .table_names()
+                .map(|k| split_storage_table_key(k, eff_default))
+        })
+    } else if let Some(tables) = cat.in_memory_tables() {
+        fk_targets_table_in_map(tables, child_db, fk, target_db, target_display, eff_default)
+    } else {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1180,7 +1307,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline: self.compute_deadline(),
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -3147,7 +3274,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -3330,7 +3457,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -3555,6 +3682,8 @@ impl Session {
                 if self.active_tx.is_some() {
                     self.commit_active_tx()?;
                 }
+                // MySQL 8.4 parity: starting an explicit transaction implicitly releases LOCK TABLES.
+                self.locked_tables.clear();
                 self.active_tx = Some(match &self.catalog {
                     CatalogBackend::Owned(_) => ActiveTx::read_only(),
                     CatalogBackend::Shared(sc) => ActiveTx::concurrent(sc),
@@ -3569,12 +3698,19 @@ impl Session {
                 if self.active_tx.is_some() {
                     self.commit_active_tx()?;
                 }
+                // MySQL 8.4 parity: starting an explicit transaction implicitly releases LOCK TABLES.
+                self.locked_tables.clear();
                 self.active_tx = Some(match &self.catalog {
                     CatalogBackend::Owned(_) => ActiveTx::read_only(),
                     CatalogBackend::Shared(sc) => {
                         let mut tx = ConcurrentTx::new(sc);
-                        tx.ensure_schema_read(sc);
-                        tx.read_view = Some(sc.mvcc().register_snapshot());
+                        // Under READ COMMITTED, statements use statement-scoped snapshots and never
+                        // read `tx.read_view`, so eagerly pinning a transaction-level ReadView here
+                        // would block MVCC undo reclamation until transaction end.
+                        if self.config.isolation_level == IsolationLevel::RepeatableRead {
+                            tx.ensure_schema_read(sc);
+                            tx.read_view = Some(sc.mvcc().register_snapshot());
+                        }
                         ActiveTx {
                             state: ActiveTxState::Concurrent(Box::new(tx)),
                             savepoints: Vec::new(),
@@ -3952,7 +4088,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -4740,6 +4876,7 @@ impl Session {
                         primary_key: false,
                         auto_increment: false,
                         default_current_timestamp: false,
+                        default_current_timestamp_fsp: 0,
                     })
                     .collect();
                 let defaults = vec![None; col_defs.len()];
@@ -5007,6 +5144,23 @@ impl Session {
             }
         }
 
+        let account_store = self.account_store.as_ref();
+        let current_user = self.config.current_user.as_deref();
+        let current_host = self.config.current_host.as_str();
+        let include_name = |name: &str| -> bool {
+            if let Some(pat) = like
+                && !sql_like_match(name, pat, '\\')
+            {
+                return false;
+            }
+            if let (Some(store), Some(user)) = (account_store, current_user)
+                && !store.has_any_table_privilege(user, current_host, &canonical_db, name)
+            {
+                return false;
+            }
+            true
+        };
+
         let mut entries: Vec<StatusEntry> = match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::InMemory { tables, .. }) => {
                 let (eff_default, view_entries) = self.with_catalog(|cat| {
@@ -5020,6 +5174,7 @@ impl Session {
                     if split_storage_table_key(k, &eff_default)
                         .0
                         .eq_ignore_ascii_case(&canonical_db)
+                        && include_name(&t.schema.name)
                     {
                         v.push(StatusEntry::Table {
                             name: t.schema.name.clone(),
@@ -5035,6 +5190,7 @@ impl Session {
                     if split_storage_table_key(&vk, &eff_default)
                         .0
                         .eq_ignore_ascii_case(&canonical_db)
+                        && include_name(&vd.name)
                     {
                         v.push(StatusEntry::View { name: vd.name });
                     }
@@ -5056,6 +5212,7 @@ impl Session {
                     if split_storage_table_key(k, &eff_default)
                         .0
                         .eq_ignore_ascii_case(&canonical_db)
+                        && include_name(&e.schema.name)
                     {
                         let row_count = store
                             .table_entry_count_in_tx(Some(overlay), k)
@@ -5074,6 +5231,7 @@ impl Session {
                     if split_storage_table_key(vk, &eff_default)
                         .0
                         .eq_ignore_ascii_case(&canonical_db)
+                        && include_name(&vd.name)
                     {
                         v.push(StatusEntry::View {
                             name: vd.name.clone(),
@@ -5088,12 +5246,17 @@ impl Session {
                     let views = cat.views_entries_cloned();
                     let mut v = Vec::new();
                     if let Some(store) = cat.persistent_store_mut() {
-                        let keys: Vec<String> = store.table_names().map(str::to_owned).collect();
+                        let keys: Vec<String> = store
+                            .table_names()
+                            .filter(|k| {
+                                let (db, tbl_name) = split_storage_table_key(k, &eff_default);
+                                db.eq_ignore_ascii_case(&canonical_db) && include_name(tbl_name)
+                            })
+                            .map(str::to_owned)
+                            .collect();
                         for k in keys {
-                            if split_storage_table_key(&k, &eff_default)
-                                .0
-                                .eq_ignore_ascii_case(&canonical_db)
-                                && let Some(e) = store.get_latest_entry(&k).cloned()
+                            if let Some(e) = store.get_latest_entry(&k).cloned()
+                                && include_name(&e.schema.name)
                             {
                                 let row_count = store
                                     .table_entry_count_in_tx(None, &k)
@@ -5114,6 +5277,7 @@ impl Session {
                             if split_storage_table_key(k, &eff_default)
                                 .0
                                 .eq_ignore_ascii_case(&canonical_db)
+                                && include_name(&t.schema.name)
                             {
                                 v.push(StatusEntry::Table {
                                     name: t.schema.name.clone(),
@@ -5130,6 +5294,7 @@ impl Session {
                         if split_storage_table_key(&vk, &eff_default)
                             .0
                             .eq_ignore_ascii_case(&canonical_db)
+                            && include_name(&vd.name)
                         {
                             v.push(StatusEntry::View { name: vd.name });
                         }
@@ -5153,12 +5318,17 @@ impl Session {
                     let views = cat.views_entries_cloned();
                     let mut v = Vec::new();
                     if let Some(store) = cat.persistent_store_mut() {
-                        let keys: Vec<String> = store.table_names().map(str::to_owned).collect();
+                        let keys: Vec<String> = store
+                            .table_names()
+                            .filter(|k| {
+                                let (db, tbl_name) = split_storage_table_key(k, &eff_default);
+                                db.eq_ignore_ascii_case(&canonical_db) && include_name(tbl_name)
+                            })
+                            .map(str::to_owned)
+                            .collect();
                         for k in keys {
-                            if split_storage_table_key(&k, &eff_default)
-                                .0
-                                .eq_ignore_ascii_case(&canonical_db)
-                                && let Some(e) = store.get_latest_entry(&k).cloned()
+                            if let Some(e) = store.get_latest_entry(&k).cloned()
+                                && include_name(&e.schema.name)
                             {
                                 let row_count = store
                                     .table_entry_count_in_tx(None, &k)
@@ -5178,6 +5348,7 @@ impl Session {
                             if split_storage_table_key(k, &eff_default)
                                 .0
                                 .eq_ignore_ascii_case(&canonical_db)
+                                && include_name(&t.schema.name)
                             {
                                 let auto_inc = t.schema.auto_increment_index().map(|_| {
                                     t.next_auto_inc.max(sc.current_auto_inc(t.table_id)).max(1)
@@ -5194,6 +5365,7 @@ impl Session {
                         if split_storage_table_key(&vk, &eff_default)
                             .0
                             .eq_ignore_ascii_case(&canonical_db)
+                            && include_name(&vd.name)
                         {
                             v.push(StatusEntry::View { name: vd.name });
                         }
@@ -5204,15 +5376,6 @@ impl Session {
         };
 
         entries.sort_by(|a, b| a.name().cmp(b.name()));
-        if let (Some(store), Some(user)) =
-            (&self.account_store, self.config.current_user.as_deref())
-        {
-            let host = self.config.current_host.as_str();
-            entries.retain(|e| store.has_any_table_privilege(user, host, &canonical_db, e.name()));
-        }
-        if let Some(pat) = like {
-            entries.retain(|e| sql_like_match(e.name(), pat, '\\'));
-        }
 
         let rows = entries
             .into_iter()
@@ -5317,7 +5480,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -5695,7 +5858,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -5887,7 +6050,7 @@ impl Session {
                 cancel_flag: self.cancel_flag.as_deref(),
                 deadline,
                 last_insert_id: self.last_insert_id,
-                now_utc_us: current_utc_datetime_us(),
+                now_utc_us: current_utc_datetime_us_precise(),
                 active_views: &[],
                 string_wire_params: &[],
                 user_vars: Some(&self.user_vars),
@@ -6555,7 +6718,7 @@ impl Session {
                 cancel_flag: self.cancel_flag.as_deref(),
                 deadline,
                 last_insert_id: self.last_insert_id,
-                now_utc_us: current_utc_datetime_us(),
+                now_utc_us: current_utc_datetime_us_precise(),
                 active_views: &active_views,
                 string_wire_params: &[],
                 user_vars: None,
@@ -6883,6 +7046,7 @@ impl Session {
                     let (new_db_ref, new_disp_ref) = split_storage_table_key(new_key, eff_default);
                     let new_db = new_db_ref.to_owned();
                     let new_display = new_disp_ref.to_owned();
+                    let pre_rename_keys: Vec<String> = tables.keys().cloned().collect();
                     let mut tbl = tables.remove(old_key).expect("validated table exists");
                     tbl.schema.name = new_display.clone();
                     for chk in &mut tbl.schema.check_constraints {
@@ -6895,9 +7059,14 @@ impl Session {
                     if !old_db.eq_ignore_ascii_case(&new_db) {
                         for fk in &mut tbl.schema.foreign_keys {
                             let parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
-                            if parent_db.eq_ignore_ascii_case(&old_db)
-                                && fk.ref_table == old_display
-                            {
+                            if fk_targets_table_in_keys(
+                                &pre_rename_keys,
+                                &old_db,
+                                fk,
+                                &old_db,
+                                &old_display,
+                                eff_default,
+                            ) {
                                 fk.ref_db = None;
                                 fk.ref_table = new_display.clone();
                             } else if parent_db.eq_ignore_ascii_case(&new_db) {
@@ -6914,10 +7083,14 @@ impl Session {
                         }
                         let (child_db, _) = split_storage_table_key(child_key, eff_default);
                         for fk in &mut t.schema.foreign_keys {
-                            let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-                            if parent_db.eq_ignore_ascii_case(&old_db)
-                                && fk.ref_table == old_display
-                            {
+                            if fk_targets_table_in_keys(
+                                &pre_rename_keys,
+                                child_db,
+                                fk,
+                                &old_db,
+                                &old_display,
+                                eff_default,
+                            ) {
                                 fk.ref_table = new_display.clone();
                                 fk.ref_db = if new_db.eq_ignore_ascii_case(child_db) {
                                     None
@@ -7038,7 +7211,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -7671,7 +7844,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -7763,7 +7936,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -7906,7 +8079,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -8202,7 +8375,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -8412,7 +8585,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -8502,7 +8675,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -8554,7 +8727,7 @@ impl Session {
             cancel_flag: self.cancel_flag.as_deref(),
             deadline,
             last_insert_id: self.last_insert_id,
-            now_utc_us: current_utc_datetime_us(),
+            now_utc_us: current_utc_datetime_us_precise(),
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
@@ -9439,7 +9612,10 @@ fn resolve_insert_default_eval_value(
         // requesting the next generated sequence ID (even under NO_AUTO_VALUE_ON_ZERO).
         Ok(EvalValue::Null)
     } else if col.default_current_timestamp {
-        Ok(EvalValue::DateTime(ctx.now_utc_us))
+        Ok(EvalValue::DateTime(truncate_datetime_us_to_fsp(
+            ctx.now_utc_us,
+            col.default_current_timestamp_fsp,
+        )))
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(sql_value_to_eval_value(def.clone()))
     } else if !col.not_null {
@@ -9463,7 +9639,10 @@ fn resolve_update_default_value(
             _ => Value::Int(0),
         })
     } else if col.default_current_timestamp {
-        Ok(Value::DateTime(ctx.now_utc_us))
+        Ok(Value::DateTime(truncate_datetime_us_to_fsp(
+            ctx.now_utc_us,
+            col.default_current_timestamp_fsp,
+        )))
     } else if let Some(def) = schema.column_default(col_idx) {
         Ok(def.clone())
     } else if !col.not_null {
@@ -9487,6 +9666,7 @@ fn make_virtual_table(
             primary_key: false,
             auto_increment: false,
             default_current_timestamp: false,
+            default_current_timestamp_fsp: 0,
         })
         .collect();
     let column_defaults = vec![None; columns.len()];
@@ -10413,21 +10593,14 @@ fn validate_truncate_table_safety(
         }
         let (other_db, _) = split_storage_table_key(other_key, eff_default);
         for fk in &other.foreign_keys {
-            let parent_db = fk.ref_db.as_deref().unwrap_or(other_db);
-            if !parent_db.eq_ignore_ascii_case(&target.db) {
-                continue;
-            }
-            let exact_ref_target = fk.ref_table == target_schema.name;
-            let exact_ref_other = all_tables.iter().any(|(k, s)| {
-                k != &target.storage_key
-                    && split_storage_table_key(k, eff_default)
-                        .0
-                        .eq_ignore_ascii_case(&target.db)
-                    && s.name == fk.ref_table
-            });
-            let ci_ref_target =
-                !exact_ref_other && fk.ref_table.eq_ignore_ascii_case(&target_schema.name);
-            if exact_ref_target || ci_ref_target {
+            if fk_targets_table_in_schemas(
+                all_tables,
+                other_db,
+                fk,
+                &target.db,
+                &target_schema.name,
+                eff_default,
+            ) {
                 return Err(SqlError::cannot_truncate_fk_parent(&target_schema.name));
             }
         }
@@ -10885,6 +11058,7 @@ fn validate_create_table_local<'a>(
             primary_key: col.primary_key,
             auto_increment: col.auto_increment,
             default_current_timestamp: col.default_current_timestamp,
+            default_current_timestamp_fsp: col.default_current_timestamp_fsp,
         };
         if col.primary_key || col.unique {
             validate_key_column_type(&col_def, Some(col.name.span))?;
@@ -11303,11 +11477,17 @@ fn validate_drop_column_safety(
     for (other_key, other) in all_tables {
         let (other_db, _) = split_storage_table_key(other_key, eff_default);
         for fk in &other.foreign_keys {
-            if fk_targets_table(other_db, fk, target_db, &schema.name)
-                && fk
-                    .ref_columns
-                    .iter()
-                    .any(|rc| rc.eq_ignore_ascii_case(&col_def.name))
+            if fk_targets_table_in_schemas(
+                all_tables,
+                other_db,
+                fk,
+                target_db,
+                &schema.name,
+                eff_default,
+            ) && fk
+                .ref_columns
+                .iter()
+                .any(|rc| rc.eq_ignore_ascii_case(&col_def.name))
             {
                 return Err(SqlError::cannot_drop_fk_column(
                     &col_def.name,
@@ -11728,6 +11908,7 @@ pub(crate) fn plan_modify_or_change_column(
         primary_key: col_is_pk,
         auto_increment: new_col_ast.auto_increment,
         default_current_timestamp: new_col_ast.default_current_timestamp,
+        default_current_timestamp_fsp: new_col_ast.default_current_timestamp_fsp,
     };
 
     let used_in_key = col_is_pk
@@ -11797,7 +11978,14 @@ pub(crate) fn plan_modify_or_change_column(
     for (other_key, other) in all_tables {
         let (other_db, _) = split_storage_table_key(other_key, eff_default);
         for fk in &other.foreign_keys {
-            if !fk_targets_table(other_db, fk, target_db, &schema.name) {
+            if !fk_targets_table_in_schemas(
+                all_tables,
+                other_db,
+                fk,
+                target_db,
+                &schema.name,
+                eff_default,
+            ) {
                 continue;
             }
             for (&child_cidx, ref_cname) in fk.columns.iter().zip(fk.ref_columns.iter()) {
@@ -11900,7 +12088,14 @@ pub(crate) fn plan_modify_or_change_column(
         }
         // Update self-referencing FK ref_columns on `new_schema`.
         for fk in &mut new_schema.foreign_keys {
-            if fk_targets_table(target_db, fk, target_db, &schema.name) {
+            if fk_targets_table_in_schemas(
+                all_tables,
+                target_db,
+                fk,
+                target_db,
+                &schema.name,
+                eff_default,
+            ) {
                 for rc in &mut fk.ref_columns {
                     if rc.eq_ignore_ascii_case(&old_col.name) {
                         *rc = new_col_def.name.clone();
@@ -12124,7 +12319,14 @@ where
         }
         let (other_db, _) = split_storage_table_key(other_key, eff_default);
         for fk in &other.foreign_keys {
-            if !fk_targets_table(other_db, fk, target_db, &old_schema.name) {
+            if !fk_targets_table_in_schemas(
+                all_tables,
+                other_db,
+                fk,
+                target_db,
+                &old_schema.name,
+                eff_default,
+            ) {
                 continue;
             }
             if !fk
@@ -12224,7 +12426,14 @@ fn validate_drop_primary_key(
     for (other_key, other) in all_tables {
         let (other_db, _) = split_storage_table_key(other_key, eff_default);
         for fk in &other.foreign_keys {
-            if !fk_targets_table(other_db, fk, target_db, &schema.name) {
+            if !fk_targets_table_in_schemas(
+                all_tables,
+                other_db,
+                fk,
+                target_db,
+                &schema.name,
+                eff_default,
+            ) {
                 continue;
             }
             let ref_idxs: Vec<usize> = fk
@@ -12376,6 +12585,7 @@ fn exec_alter_table_action_persistent(
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: col_ast.default_current_timestamp,
+                    default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
                 };
                 if col_ast.unique {
                     validate_key_column_type(&col_def, Some(col_ast.name.span))?;
@@ -12401,7 +12611,10 @@ fn exec_alter_table_action_persistent(
                     ));
                 }
                 let backfill = if col_def.default_current_timestamp {
-                    Value::DateTime(ctx.now_utc_us)
+                    Value::DateTime(truncate_datetime_us_to_fsp(
+                        ctx.now_utc_us,
+                        col_def.default_current_timestamp_fsp,
+                    ))
                 } else {
                     default_val.clone().unwrap_or(Value::Null)
                 };
@@ -13099,6 +13312,7 @@ fn exec_alter_table_action_in_memory(
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: col_ast.default_current_timestamp,
+                    default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
                 };
                 if col_ast.unique {
                     validate_key_column_type(&col_def, Some(col_ast.name.span))?;
@@ -13122,7 +13336,10 @@ fn exec_alter_table_action_in_memory(
                     ));
                 }
                 let backfill = if col_def.default_current_timestamp {
-                    Value::DateTime(ctx.now_utc_us)
+                    Value::DateTime(truncate_datetime_us_to_fsp(
+                        ctx.now_utc_us,
+                        col_def.default_current_timestamp_fsp,
+                    ))
                 } else {
                     default_val.clone().unwrap_or(Value::Null)
                 };
@@ -13312,6 +13529,7 @@ fn exec_alter_table_action_in_memory(
                     }) {
                         return Err(SqlError::duplicate_table(new_name, Some(new_target.span())));
                     }
+                    let pre_rename_keys: Vec<String> = tables.keys().cloned().collect();
                     let mut tbl = tables.remove(&storage_key).expect("table exists");
                     tbl.schema.name = new_name.to_owned();
                     for chk in &mut tbl.schema.check_constraints {
@@ -13322,9 +13540,14 @@ fn exec_alter_table_action_in_memory(
                     if cross_db_move {
                         for fk in &mut tbl.schema.foreign_keys {
                             let parent_db = fk.ref_db.as_deref().unwrap_or(&target_db);
-                            if parent_db.eq_ignore_ascii_case(&target_db)
-                                && fk.ref_table == schema.name
-                            {
+                            if fk_targets_table_in_keys(
+                                &pre_rename_keys,
+                                &target_db,
+                                fk,
+                                &target_db,
+                                &schema.name,
+                                eff_default,
+                            ) {
                                 fk.ref_db = None;
                                 fk.ref_table = new_name.to_owned();
                             } else if parent_db.eq_ignore_ascii_case(&new_db) {
@@ -13341,7 +13564,14 @@ fn exec_alter_table_action_in_memory(
                         }
                         let (child_db, _) = split_storage_table_key(child_key, eff_default);
                         for fk in &mut t.schema.foreign_keys {
-                            if fk_targets_table(child_db, fk, &target_db, &schema.name) {
+                            if fk_targets_table_in_keys(
+                                &pre_rename_keys,
+                                child_db,
+                                fk,
+                                &target_db,
+                                &schema.name,
+                                eff_default,
+                            ) {
                                 fk.ref_table = new_name.to_owned();
                                 fk.ref_db = if child_db.eq_ignore_ascii_case(&new_db) {
                                     None
@@ -13561,7 +13791,14 @@ fn exec_alter_table_action_in_memory(
                     for (other_key, other_tbl) in tables.iter_mut() {
                         let (other_db, _) = split_storage_table_key(other_key, eff_default);
                         for fk in &mut other_tbl.schema.foreign_keys {
-                            if fk_targets_table(other_db, fk, &target_db, &schema.name) {
+                            if fk_targets_table_in_schemas(
+                                &all_tables,
+                                other_db,
+                                fk,
+                                &target_db,
+                                &schema.name,
+                                eff_default,
+                            ) {
                                 for rc in &mut fk.ref_columns {
                                     if rc.eq_ignore_ascii_case(&old_cname) {
                                         *rc = new_cname.clone();
@@ -13602,10 +13839,18 @@ fn exec_alter_table_action_in_memory(
                             new_cname,
                         );
                     }
+                    let all_keys: Vec<String> = tables.keys().cloned().collect();
                     for (other_key, other_tbl) in tables.iter_mut() {
                         let (other_db, _) = split_storage_table_key(other_key, eff_default);
                         for fk in &mut other_tbl.schema.foreign_keys {
-                            if fk_targets_table(other_db, fk, &target_db, &schema.name) {
+                            if fk_targets_table_in_keys(
+                                &all_keys,
+                                other_db,
+                                fk,
+                                &target_db,
+                                &schema.name,
+                                eff_default,
+                            ) {
                                 for rc in &mut fk.ref_columns {
                                     if rc.eq_ignore_ascii_case(&old_cname) {
                                         *rc = new_cname.to_owned();
@@ -13770,7 +14015,8 @@ fn check_insert_fks_in_memory(
     }
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db) && fk.ref_table == schema.name;
+        let is_self_ref =
+            fk_targets_table_in_map(tables, child_db, fk, child_db, &schema.name, eff_default);
         let self_ref_cols = if is_self_ref {
             resolve_fk_ref_indices(schema, &fk.ref_columns)
         } else {
@@ -13819,9 +14065,20 @@ fn check_insert_fks_persistent(
     if !foreign_key_checks || schema.foreign_keys.is_empty() {
         return Ok(());
     }
+    let eff_default = overlay
+        .staged_default_db
+        .as_deref()
+        .unwrap_or(DEFAULT_DATABASE);
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db) && fk.ref_table == schema.name;
+        let is_self_ref = fk_targets_table_in_map(
+            &overlay.staged_entries,
+            child_db,
+            fk,
+            child_db,
+            &schema.name,
+            eff_default,
+        );
         let self_ref_cols = if is_self_ref {
             resolve_fk_ref_indices(schema, &fk.ref_columns)
         } else {
@@ -13911,7 +14168,14 @@ fn plan_update_with_fks_in_memory(
             let (child_db, _) = split_storage_table_key(child_key, eff_default);
             let child_schema = &child_table.schema;
             for fk in &child_schema.foreign_keys {
-                if !fk_targets_table(child_db, fk, parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_map(
+                    tables,
+                    child_db,
+                    fk,
+                    parent_db,
+                    &parent_schema.name,
+                    eff_default,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
@@ -14221,7 +14485,14 @@ fn plan_update_with_fks_persistent(
         for (child_key, child_schema, child_layout) in &all_entries {
             let (child_db, _) = split_storage_table_key(child_key, eff_default);
             for fk in &child_schema.foreign_keys {
-                if !fk_targets_table(child_db, fk, parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_entries(
+                    &all_entries,
+                    child_db,
+                    fk,
+                    parent_db,
+                    &parent_schema.name,
+                    eff_default,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
@@ -14581,7 +14852,14 @@ fn plan_multi_delete_with_fks_in_memory(
         for (child_key, child_table) in tables {
             let (child_db, _) = split_storage_table_key(child_key, eff_default);
             for fk in &child_table.schema.foreign_keys {
-                if !fk_targets_table(child_db, fk, parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_map(
+                    tables,
+                    child_db,
+                    fk,
+                    parent_db,
+                    &parent_schema.name,
+                    eff_default,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
@@ -14710,7 +14988,14 @@ fn plan_multi_delete_with_fks_in_memory(
             let (gc_db, _) = split_storage_table_key(gc_key, eff_default);
             let gc_schema = &gc_table.schema;
             for fk in &gc_schema.foreign_keys {
-                if !fk_targets_table(gc_db, fk, parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_map(
+                    tables,
+                    gc_db,
+                    fk,
+                    parent_db,
+                    &parent_schema.name,
+                    eff_default,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
@@ -14949,7 +15234,14 @@ fn plan_multi_delete_with_fks_persistent(
         for (child_key, child_schema) in &all_schemas {
             let (child_db, _) = split_storage_table_key(child_key, eff_default);
             for fk in &child_schema.foreign_keys {
-                if !fk_targets_table(child_db, fk, parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_schemas(
+                    &all_schemas,
+                    child_db,
+                    fk,
+                    parent_db,
+                    &parent_schema.name,
+                    eff_default,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
@@ -15094,7 +15386,14 @@ fn plan_multi_delete_with_fks_persistent(
         for (gc_key, gc_schema) in &all_schemas {
             let (gc_db, _) = split_storage_table_key(gc_key, eff_default);
             for fk in &gc_schema.foreign_keys {
-                if !fk_targets_table(gc_db, fk, parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_schemas(
+                    &all_schemas,
+                    gc_db,
+                    fk,
+                    parent_db,
+                    &parent_schema.name,
+                    eff_default,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
@@ -15669,7 +15968,10 @@ fn stage_one_insert_row<'a>(
     let mut row: Vec<Value> = (0..schema.columns.len())
         .map(|idx| {
             if schema.columns[idx].default_current_timestamp {
-                Value::DateTime(ctx.now_utc_us)
+                Value::DateTime(truncate_datetime_us_to_fsp(
+                    ctx.now_utc_us,
+                    schema.columns[idx].default_current_timestamp_fsp,
+                ))
             } else {
                 schema.column_default(idx).cloned().unwrap_or(Value::Null)
             }
@@ -19675,7 +19977,13 @@ fn exec_insert_ignore_concurrent(
                     } else if !schema.foreign_keys.is_empty()
                         && !schema.foreign_keys.iter().any(|fk| {
                             fk.columns.contains(&ai_idx)
-                                || fk_targets_table(target_db, fk, target_db, &schema.name)
+                                || fk_targets_table_in_catalog(
+                                    &cat,
+                                    target_db,
+                                    fk,
+                                    target_db,
+                                    &schema.name,
+                                )
                         })
                     {
                         let single = [(maybe_pk.clone(), proposed_row.clone())];
@@ -20730,7 +21038,8 @@ fn exec_insert_concurrent(
                             } else if !schema.foreign_keys.is_empty()
                                 && !schema.foreign_keys.iter().any(|fk| {
                                     fk.columns.contains(&ai_idx)
-                                        || fk_targets_table(
+                                        || fk_targets_table_in_catalog(
+                                            &cat,
                                             &target_db,
                                             fk,
                                             &target_db,
@@ -22342,13 +22651,12 @@ fn catalog_all_table_metas(
 }
 
 fn catalog_has_referencing_fks(cat: &Catalog, parent_db: &str, parent_table: &str) -> bool {
-    catalog_all_table_metas(cat)
-        .iter()
-        .any(|(_, child_db, _, s, _)| {
-            s.foreign_keys
-                .iter()
-                .any(|fk| fk_targets_table(child_db, fk, parent_db, parent_table))
-        })
+    let all_metas = catalog_all_table_metas(cat);
+    all_metas.iter().any(|(_, child_db, _, s, _)| {
+        s.foreign_keys
+            .iter()
+            .any(|fk| fk_targets_table_in_metas(&all_metas, child_db, fk, parent_db, parent_table))
+    })
 }
 
 fn parent_has_tuple_concurrent(
@@ -22415,7 +22723,7 @@ fn check_insert_fks_concurrent(
     }
     for fk in &schema.foreign_keys {
         let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-        let is_self_ref = parent_db.eq_ignore_ascii_case(child_db) && fk.ref_table == schema.name;
+        let is_self_ref = fk_targets_table_in_catalog(cat, child_db, fk, child_db, &schema.name);
         let self_ref_cols = if is_self_ref {
             resolve_fk_ref_indices(schema, &fk.ref_columns)
         } else {
@@ -22553,7 +22861,13 @@ fn plan_and_lock_update_fks_concurrent(
 
                 for (child_key, child_db, child_tid, child_schema, child_layout) in &all_metas {
                     for fk in &child_schema.foreign_keys {
-                        if !fk_targets_table(child_db, fk, &parent_db, &parent_schema.name) {
+                        if !fk_targets_table_in_metas(
+                            &all_metas,
+                            child_db,
+                            fk,
+                            &parent_db,
+                            &parent_schema.name,
+                        ) {
                             continue;
                         }
                         let Some(pcol_indices) =
@@ -23055,7 +23369,13 @@ fn plan_multi_delete_with_fks_concurrent(
         let mut cached_parent: Option<Vec<KeyedRow>> = None;
         for (child_key, child_db, child_tid, child_schema, child_layout) in &all_metas {
             for fk in &child_schema.foreign_keys {
-                if !fk_targets_table(child_db, fk, &parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_metas(
+                    &all_metas,
+                    child_db,
+                    fk,
+                    &parent_db,
+                    &parent_schema.name,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(&parent_schema, &fk.ref_columns)
@@ -23211,7 +23531,13 @@ fn plan_multi_delete_with_fks_concurrent(
 
         for (gc_key, gc_db, gc_tid, gc_schema, gc_layout) in &all_metas {
             for fk in &gc_schema.foreign_keys {
-                if !fk_targets_table(gc_db, fk, &parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_metas(
+                    &all_metas,
+                    gc_db,
+                    fk,
+                    &parent_db,
+                    &parent_schema.name,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(&parent_schema, &fk.ref_columns)
@@ -25149,7 +25475,14 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                 ) {
                     continue;
                 }
-                if !fk_targets_table(&child_db, fk, &parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_map(
+                    tables,
+                    &child_db,
+                    fk,
+                    &parent_db,
+                    &parent_schema.name,
+                    eff_default,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(&parent_schema, &fk.ref_columns)
@@ -25329,9 +25662,9 @@ fn verify_and_cascade_multi_update_fks_in_memory(
         for fk in &child_tbl.schema.foreign_keys {
             let Some((parent_key, preps)) = all_modified.iter().find(|(k, _)| {
                 let (pdb, _) = split_storage_table_key(k, eff_default);
-                tables
-                    .get(*k)
-                    .is_some_and(|pt| fk_targets_table(child_db, fk, pdb, &pt.schema.name))
+                tables.get(*k).is_some_and(|pt| {
+                    fk_targets_table_in_map(tables, child_db, fk, pdb, &pt.schema.name, eff_default)
+                })
             }) else {
                 continue;
             };
@@ -25444,7 +25777,14 @@ fn verify_and_cascade_multi_update_fks_persistent(
                 ) {
                     continue;
                 }
-                if !fk_targets_table(child_db, fk, parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_entries(
+                    &all_schemas,
+                    child_db,
+                    fk,
+                    parent_db,
+                    &parent_schema.name,
+                    &eff_default,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(parent_schema, &fk.ref_columns)
@@ -25622,10 +25962,16 @@ fn verify_and_cascade_multi_update_fks_persistent(
         for fk in &child_schema.foreign_keys {
             let Some((parent_key, preps)) = all_modified.iter().find(|(k, _)| {
                 let (pdb, _) = split_storage_table_key(k, &eff_default);
-                overlay
-                    .staged_entries
-                    .get(*k)
-                    .is_some_and(|e| fk_targets_table(child_db, fk, pdb, &e.schema.name))
+                overlay.staged_entries.get(*k).is_some_and(|e| {
+                    fk_targets_table_in_map(
+                        &overlay.staged_entries,
+                        child_db,
+                        fk,
+                        pdb,
+                        &e.schema.name,
+                        &eff_default,
+                    )
+                })
             }) else {
                 continue;
             };
@@ -25767,7 +26113,13 @@ fn apply_and_verify_multi_update_fks_concurrent(
                 ) {
                     continue;
                 }
-                if !fk_targets_table(child_db, fk, &parent_db, &parent_schema.name) {
+                if !fk_targets_table_in_metas(
+                    &all_metas,
+                    child_db,
+                    fk,
+                    &parent_db,
+                    &parent_schema.name,
+                ) {
                     continue;
                 }
                 let Some(pcol_indices) = resolve_fk_ref_indices(&parent_schema, &fk.ref_columns)
@@ -26077,11 +26429,12 @@ fn apply_and_verify_multi_update_fks_concurrent(
     }
 
     let all_metas = catalog_all_table_metas(&cat);
-    for (child_key, child_db, child_tid, child_schema, child_layout) in all_metas {
+    for (child_key, child_db, child_tid, child_schema, child_layout) in &all_metas {
         for fk in &child_schema.foreign_keys {
-            let Some((_, (parent_db, _, parent_schema, preps))) = all_modified
-                .iter()
-                .find(|(_, (pdb, _, ps, _))| fk_targets_table(&child_db, fk, pdb, &ps.name))
+            let Some((_, (parent_db, _, parent_schema, preps))) =
+                all_modified.iter().find(|(_, (pdb, _, ps, _))| {
+                    fk_targets_table_in_metas(&all_metas, child_db, fk, pdb, &ps.name)
+                })
             else {
                 continue;
             };
@@ -26117,10 +26470,10 @@ fn apply_and_verify_multi_update_fks_concurrent(
             }
             let child_rows = scan_latest_canonical_rows(
                 &mut cat,
-                &child_key,
-                &child_schema,
-                child_layout,
-                child_tid,
+                child_key,
+                child_schema,
+                *child_layout,
+                *child_tid,
                 &tx.write_buf,
             )?;
             if child_rows.iter().any(|(_, r)| {
@@ -26129,7 +26482,7 @@ fn apply_and_verify_multi_update_fks_concurrent(
                 return Err(SqlError::cannot_delete_or_update_parent_row(
                     &child_schema.name,
                     &fk.name,
-                    &format_fk_col_names(&child_schema, &fk.columns),
+                    &format_fk_col_names(child_schema, &fk.columns),
                     &parent_schema.name,
                     &fk.ref_columns.join(", "),
                 ));
@@ -26287,11 +26640,16 @@ fn exec_multi_update_in_memory(
             !t.schema.foreign_keys.is_empty()
                 || tables.iter().any(|(other_key, other)| {
                     let (other_db, _) = split_storage_table_key(other_key, eff_default);
-                    other
-                        .schema
-                        .foreign_keys
-                        .iter()
-                        .any(|fk| fk_targets_table(other_db, fk, t_db, &t.schema.name))
+                    other.schema.foreign_keys.iter().any(|fk| {
+                        fk_targets_table_in_map(
+                            tables,
+                            other_db,
+                            fk,
+                            t_db,
+                            &t.schema.name,
+                            eff_default,
+                        )
+                    })
                 })
         });
         let backup = needs_fk_check.then(|| tables.clone());

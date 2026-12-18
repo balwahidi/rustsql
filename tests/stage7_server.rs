@@ -1860,5 +1860,76 @@ fn prisma_binary_prepared_limit_and_multi_alter_over_tcp() {
     assert_eq!(rows, vec![vec![BinVal::Int(2)], vec![BinVal::Int(3)]]);
     c.stmt_close(comma_id);
 
+    // 5. BUG_0004: Node `mysql2` / Prisma wire encoding sends JS numbers as `MYSQL_TYPE_DOUBLE`
+    //    for `LIMIT ? OFFSET ?`. Exact non-negative integral doubles must succeed; fractional or
+    //    negative doubles must still return 1210 / HY000.
+    let PrepareReply::Ok {
+        stmt_id: dbl_id,
+        num_params,
+        ..
+    } = c.prepare("SELECT id, name FROM User ORDER BY id LIMIT ? OFFSET ?")
+    else {
+        panic!("prepare DOUBLE LIMIT ? OFFSET ? failed");
+    };
+    assert_eq!(num_params, 2);
+
+    let BinReply::Rows { rows, .. } = c.execute(
+        dbl_id,
+        &[BindParam::Double(25.0), BindParam::Double(0.0)],
+        true,
+    ) else {
+        panic!("execute DOUBLE [25.0, 0.0] failed");
+    };
+    assert_eq!(
+        rows,
+        vec![
+            vec![BinVal::Int(1), BinVal::Text("alice".to_owned())],
+            vec![BinVal::Int(2), BinVal::Text("bob".to_owned())],
+            vec![BinVal::Int(3), BinVal::Text("carol".to_owned())],
+            vec![BinVal::Int(4), BinVal::Text("dave".to_owned())],
+        ]
+    );
+
+    let BinReply::Rows { rows, .. } = c.execute(
+        dbl_id,
+        &[BindParam::Double(2.0), BindParam::Double(1.0)],
+        false,
+    ) else {
+        panic!("execute DOUBLE [2.0, 1.0] failed");
+    };
+    assert_eq!(
+        rows,
+        vec![
+            vec![BinVal::Int(2), BinVal::Text("bob".to_owned())],
+            vec![BinVal::Int(3), BinVal::Text("carol".to_owned())],
+        ]
+    );
+
+    assert!(matches!(
+        c.execute(
+            dbl_id,
+            &[BindParam::Double(1.5), BindParam::Double(0.0)],
+            true,
+        ),
+        BinReply::Err {
+            errno: 1210,
+            ref sqlstate,
+            ..
+        } if sqlstate == "HY000"
+    ));
+    assert!(matches!(
+        c.execute(
+            dbl_id,
+            &[BindParam::Double(-1.0), BindParam::Double(0.0)],
+            true,
+        ),
+        BinReply::Err {
+            errno: 1210,
+            ref sqlstate,
+            ..
+        } if sqlstate == "HY000"
+    ));
+    c.stmt_close(dbl_id);
+
     c.quit();
 }

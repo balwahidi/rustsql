@@ -67,6 +67,8 @@ const COL_FLAG_NOT_NULL: u8 = 0x01;
 const COL_FLAG_PRIMARY_KEY: u8 = 0x02;
 const COL_FLAG_AUTO_INCREMENT: u8 = 0x04;
 const COL_FLAG_DEFAULT_CURRENT_TIMESTAMP: u8 = 0x08;
+const COL_FLAG_DEFAULT_TS_FSP_SHIFT: u8 = 4;
+const COL_FLAG_DEFAULT_TS_FSP_MASK: u8 = 0x70;
 const DEF_TAG_NONE: u8 = 0;
 const DEF_TAG_NULL: u8 = 1;
 const DEF_TAG_INT: u8 = 2;
@@ -5086,6 +5088,9 @@ fn encode_catalog(
             }
             if col.default_current_timestamp {
                 flags |= COL_FLAG_DEFAULT_CURRENT_TIMESTAMP;
+                flags |= (col.default_current_timestamp_fsp.min(6)
+                    << COL_FLAG_DEFAULT_TS_FSP_SHIFT)
+                    & COL_FLAG_DEFAULT_TS_FSP_MASK;
             }
             out.push(flags);
         }
@@ -5435,13 +5440,26 @@ fn decode_catalog(
             };
 
             let flags = read_exact_slice(&mut pos, 1)?[0];
+            let default_ts_fsp =
+                (flags & COL_FLAG_DEFAULT_TS_FSP_MASK) >> COL_FLAG_DEFAULT_TS_FSP_SHIFT;
+            if default_ts_fsp > 6 {
+                return Err(corrupt(format!(
+                    "invalid catalog CURRENT_TIMESTAMP precision {default_ts_fsp} for column '{cname}'"
+                )));
+            }
+            let default_current_timestamp = (flags & COL_FLAG_DEFAULT_CURRENT_TIMESTAMP) != 0;
             columns.push(ColumnDef {
                 name: cname,
                 col_type,
                 not_null: (flags & COL_FLAG_NOT_NULL) != 0,
                 primary_key: (flags & COL_FLAG_PRIMARY_KEY) != 0,
                 auto_increment: (flags & COL_FLAG_AUTO_INCREMENT) != 0,
-                default_current_timestamp: (flags & COL_FLAG_DEFAULT_CURRENT_TIMESTAMP) != 0,
+                default_current_timestamp,
+                default_current_timestamp_fsp: if default_current_timestamp {
+                    default_ts_fsp
+                } else {
+                    0
+                },
             });
         }
 
@@ -6125,6 +6143,7 @@ mod tests {
         assert_eq!(entry.next_auto_inc, 1);
         assert!(!entry.schema.columns[0].auto_increment);
         assert!(!entry.schema.columns[0].default_current_timestamp);
+        assert_eq!(entry.schema.columns[0].default_current_timestamp_fsp, 0);
 
         // 2. Construct a synthetic v3 catalog payload (with text default tag=5 and foreign key, no next_auto_inc).
         let mut v3 = Vec::new();
@@ -6221,6 +6240,7 @@ mod tests {
                     primary_key: true,
                     auto_increment: true,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "active".to_owned(),
@@ -6229,6 +6249,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "amount".to_owned(),
@@ -6240,6 +6261,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "order_date".to_owned(),
@@ -6248,6 +6270,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "updated_at".to_owned(),
@@ -6256,6 +6279,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "created_at".to_owned(),
@@ -6264,6 +6288,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: true,
+                    default_current_timestamp_fsp: 3,
                 },
                 ColumnDef {
                     name: "notes".to_owned(),
@@ -6272,6 +6297,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
             ],
             pk_index: Some(0),
@@ -6322,6 +6348,7 @@ mod tests {
                     primary_key: true,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -6330,6 +6357,7 @@ mod tests {
                     primary_key: true,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -6338,6 +6366,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
             ],
             pk_index: None,
@@ -6368,6 +6397,7 @@ mod tests {
                 primary_key: false,
                 auto_increment: false,
                 default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
             }],
             pk_index: None,
             pk_columns: Vec::new(),
@@ -6584,6 +6614,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "tenant_id".to_owned(),
@@ -6592,6 +6623,7 @@ mod tests {
                     primary_key: true,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -6600,6 +6632,7 @@ mod tests {
                     primary_key: true,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "email".to_owned(),
@@ -6608,6 +6641,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
             ],
             pk_index: None,
@@ -6815,6 +6849,7 @@ mod tests {
                     primary_key: true,
                     auto_increment: true,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "tag".to_owned(),
@@ -6823,6 +6858,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "body".to_owned(),
@@ -6831,6 +6867,7 @@ mod tests {
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
             ],
             pk_index: Some(0),
@@ -7045,6 +7082,7 @@ mod tests {
                         primary_key: true,
                         auto_increment: false,
                         default_current_timestamp: false,
+                        default_current_timestamp_fsp: 0,
                     },
                     ColumnDef {
                         name: "pad".to_owned(),
@@ -7053,6 +7091,7 @@ mod tests {
                         primary_key: false,
                         auto_increment: false,
                         default_current_timestamp: false,
+                        default_current_timestamp_fsp: 0,
                     },
                 ],
                 pk_index: Some(0),
@@ -7104,6 +7143,7 @@ mod tests {
                             primary_key: true,
                             auto_increment: false,
                             default_current_timestamp: false,
+                            default_current_timestamp_fsp: 0,
                         },
                         ColumnDef {
                             name: "c1".to_owned(),
@@ -7112,6 +7152,7 @@ mod tests {
                             primary_key: false,
                             auto_increment: false,
                             default_current_timestamp: false,
+                            default_current_timestamp_fsp: 0,
                         },
                         ColumnDef {
                             name: "c2".to_owned(),
@@ -7120,6 +7161,7 @@ mod tests {
                             primary_key: false,
                             auto_increment: false,
                             default_current_timestamp: false,
+                            default_current_timestamp_fsp: 0,
                         },
                     ],
                     pk_index: Some(0),

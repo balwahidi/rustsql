@@ -38,6 +38,7 @@ pub struct ColumnDef {
     pub primary_key: bool,
     pub auto_increment: bool,
     pub default_current_timestamp: bool,
+    pub default_current_timestamp_fsp: u8,
 }
 
 /// Definition of a secondary or unique index on a table.
@@ -481,7 +482,14 @@ impl TableSchema {
             };
             let null_sql = if col.not_null { " NOT NULL" } else { "" };
             let default_sql = if col.default_current_timestamp {
-                " DEFAULT CURRENT_TIMESTAMP".to_owned()
+                if col.default_current_timestamp_fsp > 0 {
+                    format!(
+                        " DEFAULT CURRENT_TIMESTAMP({})",
+                        col.default_current_timestamp_fsp
+                    )
+                } else {
+                    " DEFAULT CURRENT_TIMESTAMP".to_owned()
+                }
             } else {
                 match self.column_default(idx) {
                     Some(val) => format!(" DEFAULT {}", format_sql_literal(val)),
@@ -2743,4 +2751,57 @@ pub fn validate_drop_database_fk_safety<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_create_table_ddl_preserves_current_timestamp_fsp() {
+        let schema = TableSchema {
+            name: "events".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    col_type: ColumnType::Int,
+                    not_null: true,
+                    primary_key: true,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
+                },
+                ColumnDef {
+                    name: "ts0".to_owned(),
+                    col_type: ColumnType::Timestamp,
+                    not_null: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: true,
+                    default_current_timestamp_fsp: 0,
+                },
+                ColumnDef {
+                    name: "ts3".to_owned(),
+                    col_type: ColumnType::DateTime,
+                    not_null: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: true,
+                    default_current_timestamp_fsp: 3,
+                },
+            ],
+            pk_index: Some(0),
+            pk_columns: vec![0],
+            indexes: Vec::new(),
+            column_defaults: vec![None, None, None],
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+        };
+        let ddl = schema.render_create_table_ddl_with_auto_inc(true, None);
+        assert!(
+            ddl.contains("`ts0` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP\n")
+                || ddl.contains("`ts0` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,")
+        );
+        assert!(ddl.contains("`ts3` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"));
+    }
 }

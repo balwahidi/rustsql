@@ -48,7 +48,7 @@ use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MICROS_PER_DAY,
     MICROS_PER_SEC, QueryOutput, TriBool, Value, datetime_to_ymdhms_us, days_in_month, days_to_ymd,
     format_date, format_datetime, normalize_f64, parse_date_str, parse_datetime_str, pow10_i128,
-    sql_cmp_values, ymd_to_days, ymdhms_us_to_datetime,
+    sql_cmp_values, truncate_datetime_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 /// Read-only execution context carrying session flags and session-scoped user variables.
@@ -1447,6 +1447,14 @@ fn eval_value_to_string(val: &EvalValue<'_>) -> String {
     }
 }
 
+fn eval_value_to_bytes<'a>(val: &'a EvalValue<'_>) -> Cow<'a, [u8]> {
+    match val {
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => Cow::Borrowed(b.as_ref()),
+        EvalValue::Text(s) | EvalValue::Json(s) => Cow::Borrowed(s.as_bytes()),
+        other => Cow::Owned(eval_value_to_string(other).into_bytes()),
+    }
+}
+
 /// Storage backing of a bound table inside a `SELECT` / `UPDATE` / `DELETE` scope.
 #[derive(Debug, Clone)]
 pub enum BoundTableSource {
@@ -1749,6 +1757,7 @@ fn schema_from_column_metas(
             primary_key: false,
             auto_increment: false,
             default_current_timestamp: false,
+            default_current_timestamp_fsp: 0,
         });
     }
     let defaults = vec![None; col_defs.len()];
@@ -6010,9 +6019,8 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
 impl ScalarFunc {
     fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
         let ok = match self {
-            Self::Now | Self::CurrentDate | Self::LastInsertId | Self::Database | Self::Version => {
-                argc == 0
-            }
+            Self::CurrentDate | Self::LastInsertId | Self::Database | Self::Version => argc == 0,
+            Self::Now => matches!(argc, 0 | 1),
             Self::Lower
             | Self::Upper
             | Self::Length
@@ -6062,6 +6070,29 @@ impl ScalarFunc {
         } else {
             Err(SqlError::incorrect_param_count(name, Some(span)))
         }
+    }
+}
+
+fn parse_now_fsp_arg(name: &str, args: &[Expr<'_>], span: Span) -> Result<u8, SqlError> {
+    if args.is_empty() {
+        return Ok(0);
+    }
+    if args.len() != 1 {
+        return Err(SqlError::incorrect_param_count(name, Some(span)));
+    }
+    match &args[0].kind {
+        ExprKind::IntLit(v) if (0..=6).contains(v) => Ok(*v as u8),
+        ExprKind::IntLit(v) if *v > 6 => Err(SqlError::new(
+            ErrorCategory::Syntax,
+            1426,
+            "42000",
+            format!("Too-big precision {v} specified for '{name}'. Maximum is 6."),
+            Some(args[0].span),
+        )),
+        _ => Err(SqlError::syntax(
+            format!("Invalid {name} fractional seconds precision; expected integer literal 0..=6"),
+            Some(args[0].span),
+        )),
     }
 }
 
@@ -6633,6 +6664,9 @@ fn validate_expr_full(
             let func =
                 resolve_scalar_func(name).ok_or_else(|| unknown_function_error(name, expr.span))?;
             func.validate_arity(name, args.len(), expr.span)?;
+            if func == ScalarFunc::Now {
+                parse_now_fsp_arg(name, args, expr.span)?;
+            }
             for a in args {
                 validate_expr_full(
                     a,
@@ -7627,7 +7661,10 @@ fn infer_expr_type(
                     };
                     Ok((out_ct, false))
                 }
-                ScalarFunc::Now => Ok((ColumnType::DateTime, true)),
+                ScalarFunc::Now => {
+                    parse_now_fsp_arg(name, args, expr.span)?;
+                    Ok((ColumnType::DateTime, true))
+                }
                 ScalarFunc::CurrentDate => Ok((ColumnType::Date, true)),
                 ScalarFunc::Year
                 | ScalarFunc::Month
@@ -8330,6 +8367,90 @@ fn sql_like_match_inner(
 /// Public O(N*M) UTF-8 SQL `LIKE` matcher (ASCII case-insensitive, used by `SHOW ... LIKE`).
 pub fn sql_like_match(text: &str, pattern: &str, escape: char) -> bool {
     sql_like_match_inner(text, pattern, Some(escape), true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikeByteToken {
+    AnySeq,
+    AnyByte,
+    Literal(u8),
+}
+
+fn parse_like_byte_tokens(pat: &[u8], escape: Option<u8>) -> Vec<LikeByteToken> {
+    let mut tokens = Vec::with_capacity(pat.len());
+    let mut i = 0usize;
+    while i < pat.len() {
+        let b = pat[i];
+        i += 1;
+        if Some(b) == escape {
+            if i < pat.len() {
+                tokens.push(LikeByteToken::Literal(pat[i]));
+                i += 1;
+            } else {
+                tokens.push(LikeByteToken::Literal(b));
+            }
+        } else if b == b'%' {
+            if tokens.last() != Some(&LikeByteToken::AnySeq) {
+                tokens.push(LikeByteToken::AnySeq);
+            }
+        } else if b == b'_' {
+            tokens.push(LikeByteToken::AnyByte);
+        } else {
+            tokens.push(LikeByteToken::Literal(b));
+        }
+    }
+    tokens
+}
+
+/// Iterative O(N*M) two-pointer byte-wise SQL `LIKE` matcher (zero recursion, zero exponential
+/// backtracking on repeated `%` wildcards).
+fn sql_like_match_bytes_inner(haystack: &[u8], pattern: &[u8], escape: Option<u8>) -> bool {
+    let p = parse_like_byte_tokens(pattern, escape);
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < haystack.len() {
+        if pi < p.len() {
+            match p[pi] {
+                LikeByteToken::AnySeq => {
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                LikeByteToken::AnyByte => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                LikeByteToken::Literal(pb) if haystack[ti] == pb => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == LikeByteToken::AnySeq {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Public O(N*M) byte-wise SQL `LIKE` matcher (exact byte semantics for binary operands).
+pub fn sql_like_match_bytes(haystack: &[u8], pattern: &[u8], escape: u8) -> bool {
+    sql_like_match_bytes_inner(haystack, pattern, Some(escape))
 }
 
 fn parse_leading_int_nonstrict(s: &str) -> i128 {
@@ -9538,35 +9659,67 @@ fn eval_bool_with_upsert(
             if matches!(esc_val, Some(EvalValue::Null)) {
                 return Ok(TriBool::Unknown);
             }
-            let esc_char = match esc_val {
-                None => Some('\\'),
-                Some(ref ev) => {
-                    let es = eval_value_to_string(ev);
-                    let mut chars = es.chars();
-                    match (chars.next(), chars.next()) {
-                        (None, _) => None,
-                        (Some(c), None) => Some(c),
-                        (Some(_), Some(_)) => {
-                            return Err(SqlError::new(
-                                ErrorCategory::Syntax,
-                                1210,
-                                "HY000",
-                                "Incorrect arguments to ESCAPE",
-                                Some(expr.span),
-                            ));
+            let is_binary_operand =
+                matches!(val, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
+                    || matches!(pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
+            let matched = if is_binary_operand {
+                let esc_byte = match esc_val {
+                    None => Some(b'\\'),
+                    Some(ref ev) => {
+                        let eb = eval_value_to_bytes(ev);
+                        match eb.len() {
+                            0 => None,
+                            1 => Some(eb[0]),
+                            _ => {
+                                return Err(SqlError::new(
+                                    ErrorCategory::Syntax,
+                                    1210,
+                                    "HY000",
+                                    "Incorrect arguments to ESCAPE",
+                                    Some(expr.span),
+                                ));
+                            }
                         }
                     }
+                };
+                if matches!(val, EvalValue::Null) || matches!(pat, EvalValue::Null) {
+                    return Ok(TriBool::Unknown);
                 }
+                let text_bytes = eval_value_to_bytes(&val);
+                let pat_bytes = eval_value_to_bytes(&pat);
+                match esc_byte {
+                    Some(eb) => sql_like_match_bytes(&text_bytes, &pat_bytes, eb),
+                    None => sql_like_match_bytes_inner(&text_bytes, &pat_bytes, None),
+                }
+            } else {
+                let esc_char = match esc_val {
+                    None => Some('\\'),
+                    Some(ref ev) => {
+                        let es = eval_value_to_string(ev);
+                        let mut chars = es.chars();
+                        match (chars.next(), chars.next()) {
+                            (None, _) => None,
+                            (Some(c), None) => Some(c),
+                            (Some(_), Some(_)) => {
+                                return Err(SqlError::new(
+                                    ErrorCategory::Syntax,
+                                    1210,
+                                    "HY000",
+                                    "Incorrect arguments to ESCAPE",
+                                    Some(expr.span),
+                                ));
+                            }
+                        }
+                    }
+                };
+                if matches!(val, EvalValue::Null) || matches!(pat, EvalValue::Null) {
+                    return Ok(TriBool::Unknown);
+                }
+                let text_str = eval_value_to_string(&val);
+                let pat_str = eval_value_to_string(&pat);
+                let case_insensitive = ctx.config.collation_connection.ends_with("_ci");
+                sql_like_match_inner(&text_str, &pat_str, esc_char, case_insensitive)
             };
-            if matches!(val, EvalValue::Null) || matches!(pat, EvalValue::Null) {
-                return Ok(TriBool::Unknown);
-            }
-            let text_str = eval_value_to_string(&val);
-            let pat_str = eval_value_to_string(&pat);
-            let case_insensitive = ctx.config.collation_connection.ends_with("_ci")
-                && !matches!(val, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
-                && !matches!(pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
-            let matched = sql_like_match_inner(&text_str, &pat_str, esc_char, case_insensitive);
             Ok(TriBool::from_bool(if *negated {
                 !matched
             } else {
@@ -10114,6 +10267,7 @@ fn eval_mod_values<'a>(
 #[allow(clippy::too_many_arguments)]
 fn eval_scalar_func<'a>(
     func: ScalarFunc,
+    name: &str,
     args: &'a [Expr<'a>],
     scope: Option<&QueryScope>,
     src: EvalSource<'a>,
@@ -10809,7 +10963,13 @@ fn eval_scalar_func<'a>(
             )?;
             eval_mod_values(l, r, span)
         }
-        ScalarFunc::Now => Ok(EvalValue::DateTime(ctx.now_utc_us)),
+        ScalarFunc::Now => {
+            let fsp = parse_now_fsp_arg(name, args, span)?;
+            Ok(EvalValue::DateTime(truncate_datetime_us_to_fsp(
+                ctx.now_utc_us,
+                fsp,
+            )))
+        }
         ScalarFunc::CurrentDate => Ok(EvalValue::Date(
             ctx.now_utc_us.div_euclid(MICROS_PER_DAY) as i32
         )),
@@ -11801,7 +11961,8 @@ fn eval_expr_with_upsert<'a>(
                 resolve_scalar_func(name).ok_or_else(|| unknown_function_error(name, expr.span))?;
             func.validate_arity(name, args.len(), expr.span)?;
             eval_scalar_func(
-                func, args, scope, src, aliases, ctx, params, context, upsert, subq, expr.span,
+                func, name, args, scope, src, aliases, ctx, params, context, upsert, subq,
+                expr.span,
             )
         }
         ExprKind::Binary { op, left, right } => match op {
@@ -30912,4 +31073,35 @@ pub fn rewrite_check_constraint_table(expr_sql: &str, old_table: &str, new_table
     }
     out.push_str(&expr_sql[cursor..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sql_like_match_bytes_matches_raw_bytes_not_chars() {
+        // 'é' is 2 UTF-8 bytes (0xC3 0xA9): matches `__` (2 bytes), not `_` (1 byte).
+        let e_acute = "é".as_bytes();
+        assert!(!sql_like_match_bytes(e_acute, b"_", b'\\'));
+        assert!(sql_like_match_bytes(e_acute, b"__", b'\\'));
+        assert!(sql_like_match_bytes(e_acute, b"\xC3_", b'\\'));
+        assert!(sql_like_match_bytes(e_acute, b"%_", b'\\'));
+
+        // Exact case-sensitive & non-UTF-8 byte semantics.
+        assert!(!sql_like_match_bytes(b"a", b"A", b'\\'));
+        assert!(!sql_like_match_bytes(&[0xFF], &[0xFE], b'\\'));
+        assert!(sql_like_match_bytes(&[0xFF, 0x01], &[0xFF, b'_'], b'\\'));
+        assert!(sql_like_match_bytes(b"a%b", b"a\\%b", b'\\'));
+        assert!(!sql_like_match_bytes(b"axxb", b"a\\%b", b'\\'));
+        assert!(!sql_like_match_bytes_inner(b"a%b", b"a\\%b", None));
+
+        // Non-exponential pathological wildcard pattern.
+        let haystack = vec![b'a'; 64];
+        assert!(!sql_like_match_bytes(
+            &haystack,
+            b"%a%a%a%a%a%a%a%a%b",
+            b'\\'
+        ));
+    }
 }

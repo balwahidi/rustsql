@@ -2711,6 +2711,7 @@ mod tests {
             primary_key,
             auto_increment: false,
             default_current_timestamp: false,
+            default_current_timestamp_fsp: 0,
         };
         let schema_cols = vec![
             col("id", ColumnType::BigInt, true, true),

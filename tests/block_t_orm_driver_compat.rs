@@ -2410,3 +2410,357 @@ fn block_t_adversarial_review_regressions() {
         "duplicate column added twice in one ALTER must fail precheck"
     );
 }
+
+// ============================================================================
+// 6. PR #12 Devin Review Regression Suite (BUG_0001..BUG_0008)
+// ============================================================================
+
+#[test]
+fn block_t_pr12_devin_review_regressions() {
+    run_on_all_backends("pr12_devin_review", |s, backend| {
+        // ------------------------------------------------------------------
+        // BUG_0001: BEGIN / START TRANSACTION [WITH CONSISTENT SNAPSHOT] must
+        // implicitly release LOCK TABLES so a subsequent UNLOCK TABLES does
+        // NOT commit the new transaction!
+        // ------------------------------------------------------------------
+        exec_ok(s, "CREATE TABLE bug1_t (id INT PRIMARY KEY)");
+        exec_ok(s, "LOCK TABLES bug1_t WRITE");
+        exec_ok(s, "BEGIN");
+        exec_ok(s, "INSERT INTO bug1_t VALUES (1)");
+        exec_ok(s, "UNLOCK TABLES");
+        exec_ok(s, "ROLLBACK");
+        assert_eq!(
+            query_scalar(s, "SELECT COUNT(*) FROM bug1_t"),
+            Value::BigInt(0),
+            "[{backend}] BUG_0001: BEGIN must clear locked_tables so UNLOCK TABLES does not commit before ROLLBACK"
+        );
+
+        exec_ok(s, "LOCK TABLES bug1_t WRITE");
+        exec_ok(s, "START TRANSACTION WITH CONSISTENT SNAPSHOT");
+        exec_ok(s, "INSERT INTO bug1_t VALUES (2)");
+        exec_ok(s, "UNLOCK TABLES");
+        exec_ok(s, "ROLLBACK");
+        assert_eq!(
+            query_scalar(s, "SELECT COUNT(*) FROM bug1_t"),
+            Value::BigInt(0),
+            "[{backend}] BUG_0001: START TRANSACTION WITH CONSISTENT SNAPSHOT must clear locked_tables"
+        );
+
+        // Positive MySQL 8.4 parity: WITHOUT an intervening BEGIN, UNLOCK TABLES commits
+        // an implicit autocommit=0 transaction started while table locks are still active.
+        exec_ok(s, "SET autocommit = 0");
+        exec_ok(s, "LOCK TABLES bug1_t WRITE");
+        exec_ok(s, "INSERT INTO bug1_t VALUES (3)");
+        exec_ok(s, "UNLOCK TABLES");
+        exec_ok(s, "ROLLBACK");
+        exec_ok(s, "SET autocommit = 1");
+        assert_eq!(
+            query_rows(s, "SELECT id FROM bug1_t ORDER BY id"),
+            vec![vec![Value::Int(3)]],
+            "[{backend}] BUG_0001 parity: UNLOCK TABLES must still commit active tx when LOCK TABLES is held"
+        );
+
+        // ------------------------------------------------------------------
+        // BUG_0002: Forward foreign keys created under FOREIGN_KEY_CHECKS = 0
+        // with different casing than the later-created parent table must be
+        // enforced consistently on DELETE / UPDATE / multi-UPDATE / DROP / TRUNCATE!
+        // ------------------------------------------------------------------
+        exec_ok(s, "SET FOREIGN_KEY_CHECKS = 0");
+        exec_ok(
+            s,
+            "CREATE TABLE ch ( \
+                id INT PRIMARY KEY, \
+                pid INT, \
+                FOREIGN KEY (pid) REFERENCES ParentTbl(id) \
+             )",
+        );
+        exec_ok(s, "CREATE TABLE parenttbl (id INT PRIMARY KEY)");
+        exec_ok(s, "SET FOREIGN_KEY_CHECKS = 1");
+        exec_ok(s, "INSERT INTO parenttbl VALUES (1)");
+        exec_ok(s, "INSERT INTO ch VALUES (10, 1)");
+        assert_err(s, "DELETE FROM parenttbl WHERE id = 1", 1451, "23000");
+        assert_err(s, "UPDATE parenttbl SET id = 2 WHERE id = 1", 1451, "23000");
+        assert_err(
+            s,
+            "UPDATE parenttbl p JOIN ch c ON p.id = c.pid SET p.id = 99 WHERE p.id = 1",
+            1451,
+            "23000",
+        );
+        assert_err_code(s, "DROP TABLE parenttbl", 3730);
+        assert_err_code(s, "TRUNCATE TABLE parenttbl", 1701);
+        assert_eq!(
+            query_rows(s, "SELECT id, pid FROM ch"),
+            vec![vec![Value::Int(10), Value::Int(1)]],
+            "[{backend}] BUG_0002: child row must remain intact and never orphaned"
+        );
+
+        // ------------------------------------------------------------------
+        // BUG_0003: Parenthesized join followed by RIGHT JOIN must fail cleanly
+        // with 1235 rather than silently dropping right-side rows, while valid
+        // parenthesized joins continue to work.
+        // ------------------------------------------------------------------
+        exec_ok(s, "CREATE TABLE pj_a (id INT PRIMARY KEY)");
+        exec_ok(s, "CREATE TABLE pj_b (id INT PRIMARY KEY)");
+        exec_ok(s, "CREATE TABLE pj_c (id INT PRIMARY KEY)");
+        exec_ok(s, "INSERT INTO pj_a VALUES (1)");
+        exec_ok(s, "INSERT INTO pj_b VALUES (1)");
+        exec_ok(s, "INSERT INTO pj_c VALUES (1), (2)");
+        assert_err_code(
+            s,
+            "SELECT * FROM (pj_a, pj_b) RIGHT JOIN pj_c ON TRUE",
+            1235,
+        );
+        assert_err_code(
+            s,
+            "SELECT * FROM (pj_a, pj_b) RIGHT JOIN pj_c ON pj_a.id = pj_c.id",
+            1235,
+        );
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT pj_a.id, pj_b.id FROM (pj_a LEFT JOIN pj_b ON pj_a.id = pj_b.id)"
+            ),
+            vec![vec![Value::Int(1), Value::Int(1)]],
+            "[{backend}] BUG_0003: parenthesized LEFT JOIN must still work"
+        );
+
+        // ------------------------------------------------------------------
+        // BUG_0005: Filtered SHOW TABLE STATUS LIKE '...' returns only matching
+        // tables with accurate row counts across all backends.
+        // ------------------------------------------------------------------
+        exec_ok(s, "CREATE TABLE target_only (id INT PRIMARY KEY)");
+        exec_ok(s, "INSERT INTO target_only VALUES (1), (2)");
+        exec_ok(s, "CREATE TABLE unrelated_tbl (id INT PRIMARY KEY)");
+        exec_ok(s, "INSERT INTO unrelated_tbl VALUES (1), (2), (3)");
+        let status_rows = query_rows(s, "SHOW TABLE STATUS LIKE 'target_only'");
+        assert_eq!(status_rows.len(), 1, "[{backend}] BUG_0005");
+        assert_eq!(
+            status_rows[0][0],
+            Value::Text("target_only".to_owned()),
+            "[{backend}] BUG_0005"
+        );
+        assert_eq!(
+            status_rows[0][4],
+            Value::BigInt(2),
+            "[{backend}] BUG_0005 row count"
+        );
+
+        // ------------------------------------------------------------------
+        // BUG_0007: CURRENT_TIMESTAMP(fsp), NOW(fsp), and DEFAULT CURRENT_TIMESTAMP(fsp)
+        // preserve real fractional precision truncated to fsp (0..=6) and reject > 6.
+        // ------------------------------------------------------------------
+        assert_err(s, "SELECT NOW(7)", 1426, "42000");
+        assert_err(s, "SELECT CURRENT_TIMESTAMP(7)", 1064, "42000");
+
+        exec_ok(
+            s,
+            "CREATE TABLE ts_p ( \
+                id INT PRIMARY KEY, \
+                t0 DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                t3 DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), \
+                t6 DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) \
+             )",
+        );
+        let mut saw_subsec_expr6 = false;
+        let mut saw_subsec_col3 = false;
+        let mut saw_subsec_col6 = false;
+        for attempt in 1..=25i32 {
+            let expr0 = match query_scalar(s, "SELECT CURRENT_TIMESTAMP(0)") {
+                Value::DateTime(us) => us,
+                other => {
+                    panic!("[{backend}] expected DateTime for CURRENT_TIMESTAMP(0), got {other:?}")
+                }
+            };
+            assert_eq!(
+                expr0 % 1_000_000,
+                0,
+                "[{backend}] BUG_0007: CURRENT_TIMESTAMP(0) must have 0 fractional micros"
+            );
+
+            let expr3 = match query_scalar(s, "SELECT NOW(3)") {
+                Value::DateTime(us) => us,
+                other => panic!("[{backend}] expected DateTime for NOW(3), got {other:?}"),
+            };
+            assert_eq!(
+                expr3 % 1_000,
+                0,
+                "[{backend}] BUG_0007: NOW(3) must truncate sub-millisecond micros"
+            );
+
+            let expr6 = match query_scalar(s, "SELECT CURRENT_TIMESTAMP(6)") {
+                Value::DateTime(us) => us,
+                other => {
+                    panic!("[{backend}] expected DateTime for CURRENT_TIMESTAMP(6), got {other:?}")
+                }
+            };
+            if expr6 % 1_000_000 != 0 {
+                saw_subsec_expr6 = true;
+            }
+
+            exec_ok(s, &format!("INSERT INTO ts_p (id) VALUES ({attempt})"));
+            let rows = query_rows(
+                s,
+                &format!("SELECT t0, t3, t6 FROM ts_p WHERE id = {attempt}"),
+            );
+            let (Value::DateTime(t0), Value::DateTime(t3), Value::DateTime(t6)) =
+                (&rows[0][0], &rows[0][1], &rows[0][2])
+            else {
+                panic!(
+                    "[{backend}] expected DateTime default values, got {:?}",
+                    rows[0]
+                );
+            };
+            assert_eq!(
+                t0 % 1_000_000,
+                0,
+                "[{backend}] BUG_0007: DEFAULT CURRENT_TIMESTAMP must truncate to whole seconds"
+            );
+            assert_eq!(
+                t3 % 1_000,
+                0,
+                "[{backend}] BUG_0007: DEFAULT CURRENT_TIMESTAMP(3) must truncate to milliseconds"
+            );
+            if t3 % 1_000_000 != 0 {
+                saw_subsec_col3 = true;
+            }
+            if t6 % 1_000_000 != 0 {
+                saw_subsec_col6 = true;
+            }
+            if saw_subsec_expr6 && saw_subsec_col3 && saw_subsec_col6 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            saw_subsec_expr6,
+            "[{backend}] BUG_0007: CURRENT_TIMESTAMP(6) must capture sub-second precision"
+        );
+        assert!(
+            saw_subsec_col3,
+            "[{backend}] BUG_0007: DEFAULT CURRENT_TIMESTAMP(3) must capture millisecond precision"
+        );
+        assert!(
+            saw_subsec_col6,
+            "[{backend}] BUG_0007: DEFAULT CURRENT_TIMESTAMP(6) must capture microsecond precision"
+        );
+
+        // Verify SHOW CREATE TABLE / INFORMATION_SCHEMA.COLUMNS metadata stays Prisma-compatible.
+        let is_def = query_rows(
+            s,
+            "SELECT COLUMN_DEFAULT, EXTRA FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ts_p' AND COLUMN_NAME = 't3'",
+        );
+        assert_eq!(
+            is_def,
+            vec![vec![
+                Value::Text("CURRENT_TIMESTAMP".to_owned()),
+                Value::Text("DEFAULT_GENERATED".to_owned()),
+            ]],
+            "[{backend}] BUG_0007: INFORMATION_SCHEMA.COLUMNS metadata parity"
+        );
+
+        // ------------------------------------------------------------------
+        // BUG_0008: LIKE BINARY / BINARY ... LIKE must use byte-level `_`
+        // matching (UTF-8 'é' is 2 bytes: `_` -> 0, `__` -> 1), while plain
+        // character LIKE keeps Unicode codepoint `_` matching (`_` -> 1).
+        // ------------------------------------------------------------------
+        assert_eq!(
+            query_scalar(s, "SELECT 'é' LIKE BINARY '_'"),
+            Value::BigInt(0),
+            "[{backend}] BUG_0008: LIKE BINARY '_' matches 1 byte, not 2-byte 'é'"
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT 'é' LIKE BINARY '__'"),
+            Value::BigInt(1),
+            "[{backend}] BUG_0008: LIKE BINARY '__' matches 2-byte 'é'"
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT BINARY 'é' LIKE '_'"),
+            Value::BigInt(0),
+            "[{backend}] BUG_0008: BINARY 'é' LIKE '_' matches 1 byte"
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT BINARY 'é' LIKE '__'"),
+            Value::BigInt(1),
+            "[{backend}] BUG_0008: BINARY 'é' LIKE '__' matches 2-byte 'é'"
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT 'é' LIKE '_'"),
+            Value::BigInt(1),
+            "[{backend}] BUG_0008: non-BINARY LIKE '_' matches 1 Unicode char"
+        );
+    });
+
+    // ------------------------------------------------------------------
+    // BUG_0006: Under READ COMMITTED, START TRANSACTION WITH CONSISTENT SNAPSHOT
+    // must NOT pin an unused transaction-level MVCC ReadView or block undo
+    // reclamation while the transaction remains open!
+    // ------------------------------------------------------------------
+    let verify_rc_no_pinned_snapshot = |sc: SharedCatalog, label: &str| {
+        let mut s_rc = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+        let mut s_writer = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+
+        exec_ok(
+            &mut s_writer,
+            "CREATE TABLE rc_undo (id INT PRIMARY KEY, val VARCHAR(64) NOT NULL)",
+        );
+        exec_ok(&mut s_writer, "INSERT INTO rc_undo VALUES (1, 'v0')");
+
+        exec_ok(
+            &mut s_rc,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        );
+        exec_ok(&mut s_rc, "START TRANSACTION WITH CONSISTENT SNAPSHOT");
+        assert_eq!(
+            sc.mvcc().metrics().active_snapshots,
+            0,
+            "[{label}] BUG_0006: READ COMMITTED + WITH CONSISTENT SNAPSHOT must not pin a snapshot"
+        );
+
+        // Concurrent churn on another session BEFORE the RC transaction commits:
+        // undo history MUST reclaim back to 0 bytes immediately!
+        for i in 1..=10 {
+            exec_ok(
+                &mut s_writer,
+                &format!("UPDATE rc_undo SET val = 'churn_{i:02}' WHERE id = 1"),
+            );
+        }
+        let metrics_before_commit = sc.mvcc().metrics();
+        assert_eq!(
+            metrics_before_commit.active_snapshots, 0,
+            "[{label}] BUG_0006: active_snapshots must stay 0 under READ COMMITTED"
+        );
+        assert_eq!(
+            metrics_before_commit.retained_undo_bytes, 0,
+            "[{label}] BUG_0006: undo bytes must reclaim to 0 BEFORE RC tx commits"
+        );
+
+        // RC transaction still reads the latest committed value via statement snapshot,
+        // and releases that statement snapshot immediately when the SELECT completes.
+        assert_eq!(
+            query_scalar(&mut s_rc, "SELECT val FROM rc_undo WHERE id = 1"),
+            Value::Text("churn_10".to_owned()),
+            "[{label}] BUG_0006: RC tx sees latest committed state"
+        );
+        assert_eq!(
+            sc.mvcc().metrics().active_snapshots,
+            0,
+            "[{label}] BUG_0006: statement snapshot released after SELECT"
+        );
+        assert_eq!(
+            sc.mvcc().metrics().retained_undo_bytes,
+            0,
+            "[{label}] BUG_0006: retained_undo_bytes stays 0 after SELECT"
+        );
+        exec_ok(&mut s_rc, "COMMIT");
+    };
+
+    verify_rc_no_pinned_snapshot(SharedCatalog::new(), "shared_in_memory");
+    let rc_dir = TempDirGuard::new("pr12_bug6_rc_snapshot");
+    let sc_rc_pers = SharedCatalog::open(rc_dir.path()).expect("open shared persistent");
+    verify_rc_no_pinned_snapshot(sc_rc_pers.clone(), "shared_persistent");
+    sc_rc_pers
+        .lock()
+        .verify_integrity()
+        .expect("shared persistent integrity after BUG_0006");
+}

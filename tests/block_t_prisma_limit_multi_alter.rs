@@ -86,11 +86,13 @@ fn parameterized_limit_select_union_cte_explain_and_errors() {
         Vec::<Vec<Value>>::new()
     );
 
-    // 2. All valid parameter value types for LIMIT ?
+    // 2. All valid parameter value types for LIMIT ? (including exact non-negative integral DOUBLE,
+    //    matching Node `mysql2` / Prisma JS number wire encoding).
     for val in [
         Value::TinyInt(2),
         Value::Int(2),
         Value::BigInt(2),
+        Value::Float(2.0),
         Value::Decimal(DecimalVal::from_i128(2)),
         Value::Text(" 2 ".to_owned()),
     ] {
@@ -106,6 +108,22 @@ fn parameterized_limit_select_union_cte_explain_and_errors() {
             &[Value::BigInt(0)],
         ),
         Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows_params(
+            &mut s,
+            "SELECT id FROM items ORDER BY id LIMIT ?",
+            &[Value::Float(0.0)],
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        query_rows_params(
+            &mut s,
+            "SELECT id FROM items ORDER BY id LIMIT ? OFFSET ?",
+            &[Value::Float(2.0), Value::Float(1.0)],
+        ),
+        vec![vec![Value::Int(2)], vec![Value::Int(3)]]
     );
 
     // 3. LIMIT ? OFFSET ? (count, offset) vs LIMIT ?, ? (offset, count)
@@ -271,7 +289,12 @@ fn parameterized_limit_select_union_cte_explain_and_errors() {
         Value::Int(-1),
         Value::BigInt(-5),
         Value::Null,
-        Value::float(2.0),
+        Value::Float(1.5),
+        Value::Float(-1.0),
+        Value::Float(f64::NAN),
+        Value::Float(f64::INFINITY),
+        Value::Float(f64::NEG_INFINITY),
+        Value::Float(1e20),
         Value::Decimal(DecimalVal::new(15, 1)),
         Value::Decimal(DecimalVal::from_i128(-1)),
         Value::Text(String::new()),
