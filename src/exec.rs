@@ -4858,6 +4858,124 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
     }
 }
 
+fn table_ref_reads_user_var(tr: &TableRef<'_>) -> bool {
+    match &tr.source {
+        TableSource::Named { .. } => false,
+        TableSource::Derived(q) => query_body_reads_user_var(q),
+    }
+}
+
+fn select_stmt_reads_user_var(stmt: &SelectStmt<'_>) -> bool {
+    stmt.ctes
+        .iter()
+        .any(|cte| query_body_reads_user_var(&cte.query))
+        || stmt.from.as_ref().is_some_and(table_ref_reads_user_var)
+        || stmt.joins.iter().any(|j| {
+            table_ref_reads_user_var(&j.table) || j.on.as_ref().is_some_and(expr_reads_user_var)
+        })
+        || stmt.projection.iter().any(|item| match item {
+            SelectProjectionItem::Wildcard { .. } => false,
+            SelectProjectionItem::Expr { expr, .. } => expr_reads_user_var(expr),
+        })
+        || stmt.where_clause.as_ref().is_some_and(expr_reads_user_var)
+        || stmt.group_by.iter().any(expr_reads_user_var)
+        || stmt.having.as_ref().is_some_and(expr_reads_user_var)
+        || stmt.order_by.iter().any(|ob| expr_reads_user_var(&ob.expr))
+}
+
+fn query_body_reads_user_var(body: &QueryBody<'_>) -> bool {
+    match body {
+        QueryBody::Select(s) => select_stmt_reads_user_var(s),
+        QueryBody::Union(u) => {
+            u.ctes
+                .iter()
+                .any(|cte| query_body_reads_user_var(&cte.query))
+                || select_stmt_reads_user_var(&u.first)
+                || u.branches
+                    .iter()
+                    .any(|b| select_stmt_reads_user_var(&b.select))
+                || u.order_by.iter().any(|ob| expr_reads_user_var(&ob.expr))
+        }
+    }
+}
+
+fn expr_reads_user_var(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => true,
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::HexLit(_)
+        | ExprKind::Placeholder(_)
+        | ExprKind::Column { .. }
+        | ExprKind::SysVar { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId => false,
+        ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
+            query_body_reads_user_var(q)
+        }
+        ExprKind::InSubquery {
+            expr: e, query: q, ..
+        } => expr_reads_user_var(e) || query_body_reads_user_var(q),
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. } => expr_reads_user_var(e),
+        ExprKind::Binary { left, right, .. } => {
+            expr_reads_user_var(left) || expr_reads_user_var(right)
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            expr_reads_user_var(base) || expr_reads_user_var(amount)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => expr_reads_user_var(expr) || expr_reads_user_var(low) || expr_reads_user_var(high),
+        ExprKind::InList { expr, list, .. } => {
+            expr_reads_user_var(expr) || list.iter().any(expr_reads_user_var)
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_reads_user_var(expr)
+                || expr_reads_user_var(pattern)
+                || escape.as_deref().is_some_and(expr_reads_user_var)
+        }
+        ExprKind::Regexp { expr, pattern, .. } => {
+            expr_reads_user_var(expr) || expr_reads_user_var(pattern)
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_reads_user_var)
+                || when_clauses
+                    .iter()
+                    .any(|(c, r)| expr_reads_user_var(c) || expr_reads_user_var(r))
+                || else_expr.as_deref().is_some_and(expr_reads_user_var)
+        }
+        ExprKind::FuncCall { args, .. } => args.iter().any(expr_reads_user_var),
+        ExprKind::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_reads_user_var),
+        ExprKind::GroupConcat {
+            exprs, order_by, ..
+        } => {
+            exprs.iter().any(expr_reads_user_var)
+                || order_by.iter().any(|ob| expr_reads_user_var(&ob.expr))
+        }
+        ExprKind::Window { args, over, .. } => {
+            args.iter().any(expr_reads_user_var)
+                || over.partition_by.iter().any(expr_reads_user_var)
+                || over.order_by.iter().any(|ob| expr_reads_user_var(&ob.expr))
+        }
+    }
+}
+
 fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
     match &expr.kind {
         ExprKind::NullLit => "NULL".to_owned(),
@@ -13730,9 +13848,10 @@ fn plan_join_step<'a>(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<JoinStepPlan<'a>, SqlError> {
-    let has_user_var_assign = on_expr.is_some_and(expr_has_user_var_assign)
-        || (all_inner_joins && where_terms.iter().any(|t| expr_has_user_var_assign(t)));
-    if ctx.config.force_full_scan || !allow_optimized_join || has_user_var_assign {
+    if ctx.config.force_full_scan
+        || !allow_optimized_join
+        || on_expr.is_some_and(expr_has_user_var_assign)
+    {
         return Ok(JoinStepPlan {
             join_idx,
             on_chain_start,
@@ -13752,6 +13871,9 @@ fn plan_join_step<'a>(
     let single_on_term = on_terms_count == 1;
 
     // Candidate terms: `(term, from_where_idx, term_scope, clause_ctx, min_outer_table)`.
+    // Only promote WHERE conjuncts that strictly precede the first WHERE user-variable assignment
+    // (so keyed comma joins like `FROM a, b WHERE a.k = b.k AND (@t := a.v) > 0` still use HashJoin
+    // without materializing Cartesian products, while later predicates stay strictly ordered!).
     let mut candidate_terms: Vec<(&'a Expr<'a>, Option<usize>, &QueryScope, &str, usize)> =
         Vec::with_capacity(
             on_terms.len()
@@ -13766,6 +13888,9 @@ fn plan_join_step<'a>(
     }
     if all_inner_joins {
         for (w_idx, &term) in where_terms.iter().enumerate() {
+            if expr_has_user_var_assign(term) {
+                break;
+            }
             candidate_terms.push((term, Some(w_idx), full_scope, "where clause", 0));
         }
     }
@@ -16807,11 +16932,13 @@ fn build_plan<'a>(
 
     let mut joins = Vec::with_capacity(stmt.joins.len());
     let mut plan_chain_t0 = 0usize;
+    let mut seen_on_user_var_assign = false;
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
         if join.is_comma {
             plan_chain_t0 = t_idx;
         }
+        let this_on_assigns = join.on.as_ref().is_some_and(expr_has_user_var_assign);
         let on_scope = if join.on.is_some() {
             on_clause_scope(&scope, plan_chain_t0..=t_idx)
         } else {
@@ -16826,12 +16953,15 @@ fn build_plan<'a>(
             on_scope.as_ref(),
             &scope,
             all_inner_joins,
-            !has_comma_then_right && !has_join_or_where_user_var_assign,
+            !has_comma_then_right && !seen_on_user_var_assign && !this_on_assigns,
             &where_terms,
             &needed[t_idx],
             ctx,
             params,
         )?);
+        if this_on_assigns {
+            seen_on_user_var_assign = true;
+        }
     }
 
     let has_agg_in_select = expanded.iter().any(|it| match it.kind {
@@ -18536,6 +18666,41 @@ impl PartialOrd for ExprTopKEntry<'_> {
     }
 }
 
+struct EagerTopKEntry<'a> {
+    keys: Vec<Value>,
+    proj: Vec<Value>,
+    row_idx: usize,
+    dirs: &'a [SortDirection],
+}
+
+impl PartialEq for EagerTopKEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.row_idx == other.row_idx
+    }
+}
+
+impl Eq for EagerTopKEntry<'_> {}
+
+impl Ord for EagerTopKEntry<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        ExprTopKEntry::cmp_keys(
+            &self.keys,
+            self.row_idx,
+            &other.keys,
+            other.row_idx,
+            self.dirs,
+        )
+    }
+}
+
+impl PartialOrd for EagerTopKEntry<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_select_inner(
     store: &mut QueryStore<'_>,
@@ -19009,10 +19174,11 @@ fn execute_select_inner(
                 .take_while(|k| !k.is_comma)
                 .any(|k| k.join_type == JoinType::Right)
     });
-    let has_join_or_where_user_var_assign = stmt
+    let on_has_user_var_assign = stmt
         .joins
         .iter()
-        .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign))
+        .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign));
+    let has_join_or_where_user_var_assign = on_has_user_var_assign
         || stmt
             .where_clause
             .as_ref()
@@ -19025,7 +19191,7 @@ fn execute_select_inner(
             if base_order_mode == BaseScanOrderMode::None {
                 flatten_and_terms(w, &mut base_only_terms);
             }
-        } else if has_right_join || has_join_or_where_user_var_assign {
+        } else if has_right_join {
             let mut terms = Vec::new();
             flatten_and_terms(w, &mut terms);
             for (w_idx, term) in terms.into_iter().enumerate() {
@@ -19034,11 +19200,20 @@ fn execute_select_inner(
         } else {
             let mut terms = Vec::new();
             flatten_and_terms(w, &mut terms);
+            let mut seen_where_var_assign = false;
             for (w_idx, term) in terms.into_iter().enumerate() {
+                if expr_has_user_var_assign(term) {
+                    seen_where_var_assign = true;
+                    post_join_terms_indexed.push((w_idx, term));
+                    continue;
+                }
+                if seen_where_var_assign || (on_has_user_var_assign && expr_reads_user_var(term)) {
+                    post_join_terms_indexed.push((w_idx, term));
+                    continue;
+                }
                 let mut trefs = HashSet::new();
                 let mut cols = Vec::new();
                 if !expr_has_subquery(term)
-                    && !expr_has_user_var_assign(term)
                     && collect_expr_table_refs(term, &plan.scope, &mut trefs, &mut cols).is_ok()
                 {
                     if trefs.iter().all(|&t| t == 0) {
@@ -20423,13 +20598,47 @@ fn execute_select_inner(
         && !plan.has_window
         && stmt.having.is_none()
         && exists_target_rows.is_none()
-        && select_projection_safe_to_defer
-        && !order_has_user_var_assign
         && let Some(lim) = stmt.limit
     {
-        if lim.count == 0 && order_by_safe_to_skip {
+        if lim.count == 0 {
+            let t_sort = collect_timing.then(Instant::now);
+            if !(select_projection_safe_to_defer && order_by_safe_to_skip) {
+                // Evaluate projections and ORDER BY keys eagerly to preserve runtime errors
+                // (e.g. scalar subquery 1242) and user-var assignments while keeping O(1) memory!
+                for (row_idx, row) in combined_rows.iter().enumerate() {
+                    if (row_idx & 0xFF) == 0 {
+                        ctx.check_cancelled()?;
+                    }
+                    let mut sq = SubqueryExecCtx {
+                        store,
+                        outer: outer_ctx,
+                        ctes: active_ctes,
+                        depth,
+                        cache: &mut subq_cache,
+                        uncorrelated: &uncorrelated,
+                    };
+                    let _ = eval_expanded_row(
+                        &expanded,
+                        &plan.scope,
+                        EvalSource::Row(row.as_slice()),
+                        ctx,
+                        params,
+                        Some(&mut sq),
+                    )?;
+                    let _ = eval_order_keys(
+                        stmt,
+                        &plan.scope,
+                        EvalSource::Row(row.as_slice()),
+                        &aliases,
+                        ctx,
+                        params,
+                        Some(&mut sq),
+                    )?;
+                }
+            }
             if let Some(tel) = telemetry.as_deref_mut() {
-                tel.sort = Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1));
+                let elapsed = t_sort.map_or(Duration::ZERO, |s| s.elapsed());
+                tel.sort = Some(OpTiming::from_elapsed(elapsed, 0, 1));
                 tel.used_top_k_sort = true;
                 tel.limit = Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1));
                 tel.total_output_rows = 0;
@@ -20444,6 +20653,96 @@ fn execute_select_inner(
         let keep_k = lim.offset.saturating_add(lim.count);
         if should_use_top_k(combined_rows.len(), keep_k) && keep_k <= 8192 {
             let t_sort = collect_timing.then(Instant::now);
+            if !(select_projection_safe_to_defer && !order_has_user_var_assign) {
+                // Bounded-memory eager Top-K heap: evaluates EVERY row's SELECT & ORDER BY
+                // (preserving all subquery/cast/arithmetic errors and @user_var assignments)
+                // while retaining at most `keep_k` projected rows in memory instead of O(N)!
+                let dirs: Vec<SortDirection> =
+                    stmt.order_by.iter().map(|ob| ob.direction).collect();
+                let mut heap: BinaryHeap<EagerTopKEntry<'_>> =
+                    BinaryHeap::with_capacity(keep_k + 1);
+                for (row_idx, row) in combined_rows.iter().enumerate() {
+                    if (row_idx & 0xFF) == 0 {
+                        ctx.check_cancelled()?;
+                    }
+                    let mut sq = SubqueryExecCtx {
+                        store,
+                        outer: outer_ctx,
+                        ctes: active_ctes,
+                        depth,
+                        cache: &mut subq_cache,
+                        uncorrelated: &uncorrelated,
+                    };
+                    let proj = eval_expanded_row(
+                        &expanded,
+                        &plan.scope,
+                        EvalSource::Row(row.as_slice()),
+                        ctx,
+                        params,
+                        Some(&mut sq),
+                    )?;
+                    let sort_keys = eval_order_keys(
+                        stmt,
+                        &plan.scope,
+                        EvalSource::Row(row.as_slice()),
+                        &aliases,
+                        ctx,
+                        params,
+                        Some(&mut sq),
+                    )?;
+                    if heap.len() < keep_k {
+                        heap.push(EagerTopKEntry {
+                            keys: sort_keys,
+                            proj,
+                            row_idx,
+                            dirs: &dirs,
+                        });
+                    } else {
+                        let beats = {
+                            let worst = heap.peek().expect("heap non-empty");
+                            ExprTopKEntry::cmp_keys(
+                                &sort_keys,
+                                row_idx,
+                                &worst.keys,
+                                worst.row_idx,
+                                &dirs,
+                            ) == Ordering::Less
+                        };
+                        if beats {
+                            let mut worst = heap.peek_mut().expect("heap non-empty");
+                            worst.keys = sort_keys;
+                            worst.proj = proj;
+                            worst.row_idx = row_idx;
+                        }
+                    }
+                }
+                let sort_elapsed = t_sort.map_or(Duration::ZERO, |s| s.elapsed());
+                let t_lim = collect_timing.then(Instant::now);
+                let rows: Vec<Vec<Value>> = heap
+                    .into_sorted_vec()
+                    .into_iter()
+                    .skip(lim.offset)
+                    .take(lim.count)
+                    .map(|e| e.proj)
+                    .collect();
+                if let Some(tel) = telemetry.as_deref_mut() {
+                    let lim_elapsed = t_lim.map_or(Duration::ZERO, |s| s.elapsed());
+                    tel.sort = Some(OpTiming::from_elapsed(
+                        sort_elapsed,
+                        keep_k.min(combined_rows.len()) as u64,
+                        1,
+                    ));
+                    tel.used_top_k_sort = true;
+                    tel.limit = Some(OpTiming::from_elapsed(lim_elapsed, rows.len() as u64, 1));
+                    tel.total_output_rows = rows.len() as u64;
+                    tel.total_ms = t_query_start.map_or(0.0, |s| duration_ms(s.elapsed()));
+                }
+                return Ok(QueryRows {
+                    columns,
+                    untyped_nulls,
+                    rows,
+                });
+            }
             let order_cols: Vec<Option<usize>> = stmt
                 .order_by
                 .iter()
@@ -27525,14 +27824,10 @@ fn build_select_plan_tree(
                 .take_while(|k| !k.is_comma)
                 .any(|k| k.join_type == JoinType::Right)
     });
-    let has_join_or_where_user_var_assign = stmt
+    let on_has_user_var_assign = stmt
         .joins
         .iter()
-        .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign))
-        || stmt
-            .where_clause
-            .as_ref()
-            .is_some_and(expr_has_user_var_assign);
+        .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign));
     let mut base_only_terms: Vec<&Expr<'_>> = Vec::new();
     let mut inner_only_terms: Vec<Vec<&Expr<'_>>> = vec![Vec::new(); stmt.joins.len()];
     let mut post_join_terms_indexed: Vec<(usize, &Expr<'_>)> = Vec::new();
@@ -27541,7 +27836,7 @@ fn build_select_plan_tree(
             if base_order_mode == BaseScanOrderMode::None {
                 flatten_and_terms(w, &mut base_only_terms);
             }
-        } else if has_right_join || has_join_or_where_user_var_assign {
+        } else if has_right_join {
             let mut terms = Vec::new();
             flatten_and_terms(w, &mut terms);
             for (w_idx, term) in terms.into_iter().enumerate() {
@@ -27550,11 +27845,20 @@ fn build_select_plan_tree(
         } else {
             let mut terms = Vec::new();
             flatten_and_terms(w, &mut terms);
+            let mut seen_where_var_assign = false;
             for (w_idx, term) in terms.into_iter().enumerate() {
+                if expr_has_user_var_assign(term) {
+                    seen_where_var_assign = true;
+                    post_join_terms_indexed.push((w_idx, term));
+                    continue;
+                }
+                if seen_where_var_assign || (on_has_user_var_assign && expr_reads_user_var(term)) {
+                    post_join_terms_indexed.push((w_idx, term));
+                    continue;
+                }
                 let mut trefs = HashSet::new();
                 let mut cols = Vec::new();
                 if !expr_has_subquery(term)
-                    && !expr_has_user_var_assign(term)
                     && collect_expr_table_refs(term, &plan.scope, &mut trefs, &mut cols).is_ok()
                 {
                     if trefs.iter().all(|&t| t == 0) {

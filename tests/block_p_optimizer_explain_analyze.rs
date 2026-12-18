@@ -2339,6 +2339,39 @@ fn block_p_pr11_devin_review_three_regressions() {
             "BUG_0001 expected rows on {backend}"
         );
 
+        // Comma join with WHERE equality BEFORE a user-variable assignment must still choose
+        // HashJoin (never materialize a Cartesian product) while keeping post-assignment filters
+        // in strict left-to-right order!
+        let sql_comma_where_var = "SELECT a.id, b.id FROM dv_a a, dv_b b \
+                                   WHERE a.k = b.k AND (@target := a.val) > 0 AND b.val = @target ORDER BY a.id";
+        let comma_exp = query_rows(s, &format!("EXPLAIN {sql_comma_where_var}"));
+        assert!(
+            comma_exp.iter().any(|r| matches!(
+                r.last(),
+                Some(Value::Text(ex)) if ex.contains("Using join buffer (hash join)")
+            )),
+            "keyed comma join preceding @var assignment must still use HashJoin on {backend}: {comma_exp:?}"
+        );
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @target = 0");
+        let opt_comma = query_rows(s, sql_comma_where_var);
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @target = 0");
+        let scan_comma = query_rows(s, sql_comma_where_var);
+        s.config_mut().force_full_scan = false;
+        assert_eq!(
+            opt_comma, scan_comma,
+            "keyed comma join + @var parity on {backend}"
+        );
+        assert_eq!(
+            opt_comma,
+            vec![
+                vec![Value::Int(1), Value::Int(11)],
+                vec![Value::Int(3), Value::Int(33)],
+            ],
+            "keyed comma join + @var expected rows on {backend}"
+        );
+
         // BUG_0002: Hash probe must NOT run before an ON conjunct that assigns @k.
         let sql_on_var = "SELECT a.id, b.id FROM dv_a a JOIN dv_b b \
                           ON (@k := a.k) > 0 AND b.k = @k ORDER BY a.id";
@@ -2396,5 +2429,35 @@ fn block_p_pr11_devin_review_three_regressions() {
                 "BUG_0003 error parity for `{lim_sql}` on {backend}"
             );
         }
+
+        // Bounded-memory eager Top-K heap must still engage for computed SELECT expressions
+        // under `ORDER BY ... LIMIT 1` while returning exact results!
+        let computed_tk_sql = "SELECT id, score * 2 AS doubled, CONCAT('row-', id) AS lbl FROM dv_tk ORDER BY score DESC LIMIT 1";
+        let computed_tk_analyze =
+            query_single_explain_text(s, &format!("EXPLAIN ANALYZE {computed_tk_sql}"));
+        let computed_sort_line = find_line_containing(
+            &computed_tk_analyze,
+            "-> Top-K sort",
+            "computed_topk_eager_heap",
+        );
+        assert!(
+            computed_sort_line.contains("rows=1 loops=1"),
+            "computed SELECT under ORDER BY ... LIMIT 1 must use bounded Top-K sort on {backend}:\n{computed_tk_analyze}"
+        );
+        s.config_mut().force_full_scan = false;
+        let opt_comp = query_rows(s, computed_tk_sql);
+        s.config_mut().force_full_scan = true;
+        let scan_comp = query_rows(s, computed_tk_sql);
+        s.config_mut().force_full_scan = false;
+        assert_eq!(opt_comp, scan_comp, "computed Top-K parity on {backend}");
+        assert_eq!(
+            opt_comp,
+            vec![vec![
+                Value::Int(1),
+                Value::BigInt(200),
+                Value::Text("row-1".into())
+            ]],
+            "computed Top-K result on {backend}"
+        );
     });
 }
