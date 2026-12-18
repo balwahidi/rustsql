@@ -5465,6 +5465,22 @@ fn decode_catalog(
                 )));
             }
             let default_current_timestamp = (flags & COL_FLAG_DEFAULT_CURRENT_TIMESTAMP) != 0;
+            let default_current_timestamp_fsp = if default_current_timestamp {
+                default_ts_fsp
+            } else {
+                0
+            };
+            // Backwards compatibility for catalogs created before `temporal_fsp` was persisted in
+            // `type_arg`: promote a zero column precision to match a non-zero `CURRENT_TIMESTAMP(fsp)`
+            // default so `SHOW CREATE TABLE` and logical dumps always re-import cleanly.
+            let temporal_fsp = if matches!(col_type, ColumnType::DateTime | ColumnType::Timestamp)
+                && temporal_fsp == 0
+                && default_current_timestamp_fsp > 0
+            {
+                default_current_timestamp_fsp
+            } else {
+                temporal_fsp
+            };
             columns.push(ColumnDef {
                 name: cname,
                 col_type,
@@ -5473,11 +5489,7 @@ fn decode_catalog(
                 primary_key: (flags & COL_FLAG_PRIMARY_KEY) != 0,
                 auto_increment: (flags & COL_FLAG_AUTO_INCREMENT) != 0,
                 default_current_timestamp,
-                default_current_timestamp_fsp: if default_current_timestamp {
-                    default_ts_fsp
-                } else {
-                    0
-                },
+                default_current_timestamp_fsp,
             });
         }
 
@@ -7299,5 +7311,65 @@ mod tests {
             .verify_integrity()
             .expect("verify_integrity after 2-page dirty limit reclamation");
         assert!(!final_stats.tables.contains_key("drop_me"));
+    }
+
+    #[test]
+    fn decode_catalog_promotes_legacy_zero_temporal_fsp_for_fractional_default() {
+        let legacy_entry = CatalogEntry {
+            table_id: 42,
+            root_page_id: 2,
+            pk_index_root_page: 0,
+            layout_mode: TableLayoutMode::Clustered,
+            next_row_id: 1,
+            next_auto_inc: 1,
+            schema: TableSchema {
+                name: "legacy_ts".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        col_type: ColumnType::Int,
+                        temporal_fsp: 0,
+                        not_null: true,
+                        primary_key: true,
+                        auto_increment: false,
+                        default_current_timestamp: false,
+                        default_current_timestamp_fsp: 0,
+                    },
+                    ColumnDef {
+                        name: "created_at".to_owned(),
+                        col_type: ColumnType::DateTime,
+                        // Simulate pre-fix catalog where `type_arg` was 0 while `flags` had fsp=3.
+                        temporal_fsp: 0,
+                        not_null: true,
+                        primary_key: false,
+                        auto_increment: false,
+                        default_current_timestamp: true,
+                        default_current_timestamp_fsp: 3,
+                    },
+                ],
+                pk_index: Some(0),
+                pk_columns: vec![0],
+                indexes: Vec::new(),
+                column_defaults: vec![None, None],
+                foreign_keys: Vec::new(),
+                check_constraints: Vec::new(),
+            },
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert("legacy_ts".to_owned(), legacy_entry);
+        let dbs = BTreeSet::from(["test".to_owned()]);
+        let encoded = encode_catalog(&entries, &[], &BTreeMap::new(), Some("test"), &dbs, true);
+        let decoded =
+            decode_catalog(&encoded, 16, 1).expect("decode legacy fractional default catalog");
+        let col = &decoded.entries["legacy_ts"].schema.columns[1];
+        assert_eq!(col.temporal_fsp, 3);
+        assert_eq!(col.default_current_timestamp_fsp, 3);
+        let ddl = decoded.entries["legacy_ts"]
+            .schema
+            .render_create_table_ddl_with_auto_inc(true, None);
+        assert!(
+            ddl.contains("`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
+            "expected valid re-importable DDL, got:\n{ddl}"
+        );
     }
 }

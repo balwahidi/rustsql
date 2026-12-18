@@ -473,15 +473,25 @@ impl TableSchema {
                 ColumnType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
                 ColumnType::Date => "date".to_owned(),
                 ColumnType::DateTime => {
-                    if col.temporal_fsp > 0 {
-                        format!("datetime({})", col.temporal_fsp)
+                    let fsp = if col.default_current_timestamp {
+                        col.temporal_fsp.max(col.default_current_timestamp_fsp)
+                    } else {
+                        col.temporal_fsp
+                    };
+                    if fsp > 0 {
+                        format!("datetime({fsp})")
                     } else {
                         "datetime".to_owned()
                     }
                 }
                 ColumnType::Timestamp => {
-                    if col.temporal_fsp > 0 {
-                        format!("timestamp({})", col.temporal_fsp)
+                    let fsp = if col.default_current_timestamp {
+                        col.temporal_fsp.max(col.default_current_timestamp_fsp)
+                    } else {
+                        col.temporal_fsp
+                    };
+                    if fsp > 0 {
+                        format!("timestamp({fsp})")
                     } else {
                         "timestamp".to_owned()
                     }
@@ -495,11 +505,9 @@ impl TableSchema {
             };
             let null_sql = if col.not_null { " NOT NULL" } else { "" };
             let default_sql = if col.default_current_timestamp {
-                if col.default_current_timestamp_fsp > 0 {
-                    format!(
-                        " DEFAULT CURRENT_TIMESTAMP({})",
-                        col.default_current_timestamp_fsp
-                    )
+                let eff_fsp = col.temporal_fsp.max(col.default_current_timestamp_fsp);
+                if eff_fsp > 0 {
+                    format!(" DEFAULT CURRENT_TIMESTAMP({eff_fsp})")
                 } else {
                     " DEFAULT CURRENT_TIMESTAMP".to_owned()
                 }
