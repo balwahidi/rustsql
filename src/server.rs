@@ -133,6 +133,13 @@ impl ServerConfig {
         self
     }
 
+    /// Block R1: archives completed WAL generations into `dir` before checkpoint recycling
+    /// (requires `with_data_dir`).
+    pub fn with_wal_archive_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.wal_archive_dir = Some(dir.into());
+        self
+    }
+
     // Stage 7:
     pub fn with_tls_files(mut self, cert: impl Into<PathBuf>, key: impl Into<PathBuf>) -> Self {
         self.tls_cert = Some(cert.into());

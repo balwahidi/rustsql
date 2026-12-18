@@ -28,11 +28,12 @@ pub use admin::{
     DoctorReport, DuplicateIndexFinding, ForeignKeyViolation, ImportPrecheck, ImportReport,
     IntegrityReport, LockRisk, MigrationPreview, PitrRestoreOptions, PitrRestoreReport,
     RestoreReport, StatusReport, TableDigest, TableStatusSummary, UnsupportedClause,
-    archive_live_wal_snapshot, backup_data_dir, check_import_sql, compute_table_digests,
-    doctor_report, doctor_report_with_backup, export_logical_sql, export_logical_sql_from_dir,
-    import_logical_sql, integrity_check, open_readonly_catalog, parse_pitr_timestamp_utc,
-    preview_alter, preview_alter_data_dir, prune_wal_archive_dir, redact_secrets, restore_backup,
-    restore_backup_pitr, status_report, verify_backup, verify_foreign_keys, verify_wal_archive_dir,
+    archive_live_wal_snapshot, backup_data_dir, backup_data_dir_with_wal_archive, check_import_sql,
+    compute_table_digests, doctor_report, doctor_report_with_backup, export_logical_sql,
+    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_readonly_catalog,
+    parse_pitr_timestamp_utc, preview_alter, preview_alter_data_dir, prune_wal_archive_dir,
+    redact_secrets, restore_backup, restore_backup_pitr, status_report, verify_backup,
+    verify_foreign_keys, verify_wal_archive_dir,
 };
 pub use auth::{
     AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Account, AccountStore, AuthenticatedUser, CancelGuard,
@@ -78,9 +79,8 @@ pub use storage::tx::WalMetrics;
 pub use storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, ArchivingWalStore, FaultDiskBackend, FaultPageStore,
     FaultWalStore, PitrRecoveryReport, PitrTarget, RecoveryReport, WalArchiveConfig,
-    WalArchiveReport, WalSegmentSummary, archive_wal_bytes, encode_commit_timed_frame,
-    inspect_wal_bytes, list_archived_segments, prune_wal_archive, recover_to_target,
-    verify_wal_archive, wal_archive_file_name, wal_archive_meta_name,
+    WalArchiveReport, WalSegmentSummary, archive_wal_bytes, inspect_wal_bytes,
+    list_archived_segments, prune_wal_archive, recover_to_target, verify_wal_archive,
 };
 pub use storage::{
     CatalogEntry, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,

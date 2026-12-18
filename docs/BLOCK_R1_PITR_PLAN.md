@@ -1,21 +1,20 @@
 # Block R1 — Point-in-Time Recovery (PITR) & WAL Archiving
 
-> **Status** — Phases 1 and 2 implemented in Draft PR #14.
+> **Status** — PR #13 (Block O — Observability) is merged into `main`; Phase 1, Phase 2, and hardening pass are complete in PR #14.
 >
-> **Base Commit:** `main` @ `40ae719`  
 > **Target Crate:** `rustsql` (`edition = "2024"`, `#![forbid(unsafe_code)]`, `--locked`)  
 > **Roadmap Ref:** Tier 3 — Block R1 (*Continuous WAL Archiving & Point-in-Time Recovery*)
 
 ---
 
-## 1. Conflict-Free Staging Strategy (Parallel with PR #13)
+## 1. Staging History (Merged with PR #13)
 
-Because **PR #13 (Block O — Observability)** is actively executing in parallel and modifies `src/storage/pager.rs`, `src/storage/tx.rs`, `src/storage/mod.rs`, `src/storage/lock_mgr.rs`, `src/catalog.rs`, `src/server.rs`, `src/protocol.rs`, `src/main.rs`, `src/ast.rs`, `src/parser.rs`, `src/exec.rs`, `src/session.rs`, `src/lib.rs`, and `COMPATIBILITY.md`, **PR #14 Draft intentionally isolates Phase 1 to strictly disjoint files (0% merge conflict with PR #13)**:
+During initial development, **PR #13 (Block O — Observability)** ran in parallel and touched shared integration files (`src/storage/pager.rs`, `src/storage/tx.rs`, `src/storage/mod.rs`, `src/storage/lock_mgr.rs`, `src/catalog.rs`, `src/server.rs`, `src/protocol.rs`, `src/main.rs`, `src/ast.rs`, `src/parser.rs`, `src/exec.rs`, `src/session.rs`, `src/lib.rs`, and `COMPATIBILITY.md`). PR #13 has since been merged into `main`, and both phases of Block R1 are complete:
 
-| Phase | Files Touched | Overlap with PR #13 | Scope |
+| Phase | Files Touched | Status | Scope |
 |---|---|---|---|
-| **Phase 1 (Implemented in PR #14 Draft now)** | `docs/BLOCK_R1_PITR_PLAN.md`, `src/storage/wal.rs`, `src/admin.rs`, `tests/block_r1_pitr.rs` | **0 files** | Complete WAL `CommitTimed` frame codec, `ArchivingWalStore` decorator, atomic SHA-256 segment archiver/verifier/pruner, multi-segment `recover_to_target` PITR engine, backward-compatible `BackupManifest` PITR metadata, end-to-end `restore_backup_pitr`, and 12+ integration/fault-injection tests. |
-| **Phase 2 (Live integration)** | `src/storage/tx.rs`, `src/storage/mod.rs`, `src/server.rs`, `src/main.rs`, `src/lib.rs`, `COMPATIBILITY.md`, `tests/stage4_transactions_wal.rs` | Shared integration files | Emit `CommitTimed` on live commits in `WalCoordinator`, add `PersistentStoreConfig::wal_archive_dir`, wire `rustsql serve --wal-archive-dir`, `rustsql restore --wal-archive --target-lsn/--target-time/--target-tx`, `rustsql archive-verify`, `rustsql archive-prune`, re-export public symbols in `src/lib.rs`, update `COMPATIBILITY.md`. |
+| **Phase 1 (Core engine)** | `docs/BLOCK_R1_PITR_PLAN.md`, `src/storage/wal.rs`, `src/admin.rs`, `tests/block_r1_pitr.rs` | **Complete** | Complete WAL `CommitTimed` frame codec, `ArchivingWalStore` decorator, atomic SHA-256 segment archiver/verifier/pruner, multi-segment `recover_to_target` PITR engine, backward-compatible `BackupManifest` PITR metadata, end-to-end `restore_backup_pitr`, and integration/fault-injection tests. |
+| **Phase 2 (Live integration & hardening)** | `src/storage/tx.rs`, `src/storage/mod.rs`, `src/admin.rs`, `src/server.rs`, `src/main.rs`, `src/lib.rs`, `COMPATIBILITY.md`, `tests/stage4_transactions_wal.rs`, `tests/block_r1_pitr.rs` | **Complete** | Emit `CommitTimed` on live commits in `WalCoordinator`, add `PersistentStoreConfig::wal_archive_dir`, `ServerConfig::with_wal_archive_dir`, `backup_data_dir_with_wal_archive`, wire `rustsql serve --wal-archive-dir`, `rustsql backup --wal-archive-dir`, `rustsql restore --wal-archive --target-lsn/--target-time/--target-tx`, `rustsql archive-verify`, `rustsql archive-prune`, re-export high-level PITR symbols in `src/lib.rs`, and update `COMPATIBILITY.md`. |
 
 ---
 
@@ -34,11 +33,13 @@ Each archived WAL generation `G` is stored as two atomically published files ins
 - `wal-{G:020}.meta.json` — checksummed metadata sidecar containing:
   - `format_version`: `1`
   - `wal_generation`: `u64`
+  - `file_name`: `String` (`wal-{G:020}.wal`)
   - `sha256`: 64-char lowercase hex SHA-256 of `wal-{G:020}.wal`
   - `byte_len`: `u64`
   - `first_lsn`, `last_lsn`, `first_commit_lsn`, `last_commit_lsn`, `checkpoint_lsn`: `u64`
   - `first_commit_ts_us`, `last_commit_ts_us`: `Option<i64>`
   - `committed_txs`: `u64`
+  - `ended_with_checkpoint`: `bool`
   - `has_untimestamped_commits`: `bool`
 
 **Atomic Publish Protocol:**
@@ -87,16 +88,18 @@ Older v1/v2/v3 manifests lacking these optional fields continue parsing and rest
 
 ---
 
-## 4. Phase 2 Integration
+## 4. Phase 2 Integration (Complete)
 
-Phase 2 was implemented directly on the feature branch while PR #13 was open. Integration points follow.
+Phase 2 live integration and hardening are complete across the crate:
 1. **`src/storage/tx.rs`**: Switch `encode_commit_frame` -> `encode_commit_timed_frame(..., current_utc_datetime_us_precise())` so every live commit automatically carries a microsecond UTC timestamp for `--target-time` PITR.
 2. **`src/storage/mod.rs`**: Add `pub wal_archive_dir: Option<PathBuf>` to `PersistentStoreConfig` and wrap `FileWalStore` with `ArchivingWalStore` when `Some`.
-3. **`src/server.rs`**: Add `pub wal_archive_dir: Option<PathBuf>` to `ServerConfig` and forward to `Catalog::open_with_config`.
-4. **`src/main.rs`**:
-   - `rustsql serve --wal-archive-dir <DIR>`
+3. **`src/admin.rs`**: Add `backup_data_dir_with_wal_archive`, robust canonical/ancestor overlap checks across backup/restore/archive paths, timeline mismatch rejection, TOCTOU-free segment SHA-256 verification on load, read-only backup WAL skip + `0o600` post-PITR WAL creation, `next_wal_generation` lower-bound clamping, and strict `to_time_us` + ISO-8601 UTC formatting.
+4. **`src/server.rs`**: Add `pub wal_archive_dir: Option<PathBuf>` and `with_wal_archive_dir(...)` to `ServerConfig` and forward to `Catalog::open_with_config`.
+5. **`src/main.rs`**:
+   - `rustsql serve --wal-archive-dir <DIR>` (alias `--wal-archive`)
+   - `rustsql backup --data-dir <D> --output <B> [--wal-archive-dir <A>]` (prints `backup_lsn` & `wal_generation`)
    - `rustsql restore --backup-dir <B> --target-dir <T> [--wal-archive <A>] [--live-wal <W>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]`
    - `rustsql archive-verify --wal-archive <A>`
    - `rustsql archive-prune --wal-archive <A> --retain-from-lsn <N>`
-5. **`src/lib.rs` & `COMPATIBILITY.md`**: Re-export PITR types at crate root and document Block R1 in `COMPATIBILITY.md`.
-6. **`tests/stage4_transactions_wal.rs`**: Update line `1153` to accept `WalFrameKind::Commit | WalFrameKind::CommitTimed`.
+6. **`src/lib.rs` & `COMPATIBILITY.md`**: Re-export high-level PITR APIs at crate root and document Block R1 in `COMPATIBILITY.md`.
+7. **`tests/stage4_transactions_wal.rs` & `tests/block_r1_pitr.rs`**: Accept `WalFrameKind::Commit | WalFrameKind::CommitTimed` and verify end-to-end PITR & CLI invariants.

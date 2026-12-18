@@ -2697,7 +2697,13 @@ impl SharedCatalog {
             return Ok(());
         }
 
-        wal.record_checkpoint_and_recycle(synced_lsn)?;
+        if let Err(err) = wal.record_checkpoint_and_recycle(synced_lsn) {
+            let mut cat = self.lock();
+            if let Some(store) = cat.persistent_store_mut() {
+                store.mark_halted(err.to_string());
+            }
+            return Err(err);
+        }
         {
             let mut cat = self.lock();
             if let Some(store) = cat.persistent_store_mut() {

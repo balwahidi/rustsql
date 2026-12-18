@@ -168,7 +168,7 @@ impl PitrRestoreOptions {
         Self {
             target: PitrTarget::TargetTimeUs { ts_us, inclusive },
             live_wal_path: None,
-            require_target_reached: false,
+            require_target_reached: true,
         }
     }
 
@@ -224,7 +224,11 @@ impl fmt::Display for PitrRestoreReport {
         )?;
         writeln!(f, "stopped_at_lsn: {}", self.recovery.stopped_at_lsn)?;
         if let Some(ts) = self.recovery.stopped_at_ts_us {
-            writeln!(f, "stopped_at_time_utc: {}", format_datetime(ts))?;
+            writeln!(
+                f,
+                "stopped_at_time_utc: {}Z",
+                format_datetime(ts).replacen(' ', "T", 1)
+            )?;
         }
         writeln!(f, "target_reached: {}", self.recovery.target_reached)?;
         writeln!(
@@ -3219,6 +3223,20 @@ pub fn backup_data_dir(
     src_dir: impl AsRef<Path>,
     backup_dir: impl AsRef<Path>,
 ) -> Result<BackupManifest, SqlError> {
+    backup_data_dir_with_wal_archive(src_dir, backup_dir, None)
+}
+
+/// Creates a quiescent, checksummed snapshot backup of `src_dir` into a fresh empty `backup_dir`,
+/// writing `backup-manifest.json` with `verified: false` (never claiming verified without a restore check).
+///
+/// When `wal_archive_dir` is `Some(arch)`, opens the source catalog with WAL archiving enabled so
+/// the pre-backup checkpoint archives any pending uncheckpointed WAL generation into `arch` before
+/// recycling `rustsql.wal`, preventing archive gaps in an active PITR chain.
+pub fn backup_data_dir_with_wal_archive(
+    src_dir: impl AsRef<Path>,
+    backup_dir: impl AsRef<Path>,
+    wal_archive_dir: Option<&Path>,
+) -> Result<BackupManifest, SqlError> {
     let src = src_dir.as_ref();
     let dst = backup_dir.as_ref();
 
@@ -3230,17 +3248,36 @@ pub fn backup_data_dir(
         )));
     }
     ensure_empty_or_creatable_dir(dst, "backup directory")?;
-    if let (Ok(c_src), Ok(c_dst)) = (fs::canonicalize(src), fs::canonicalize(dst))
-        && (c_dst == c_src || c_dst.starts_with(&c_src))
-    {
+    if paths_overlap(src, dst) {
         return Err(SqlError::storage(
-            "backup directory must not be inside the source data directory",
+            "backup directory must not overlap the source data directory",
         ));
+    }
+    if let Some(arch) = wal_archive_dir {
+        if paths_overlap(src, arch) {
+            return Err(SqlError::storage(
+                "WAL archive directory must not overlap the source data directory",
+            ));
+        }
+        if paths_overlap(dst, arch) {
+            return Err(SqlError::storage(
+                "WAL archive directory must not overlap the backup directory",
+            ));
+        }
     }
 
     // 1. Open, checkpoint cleanly so rustsql.db is self-contained, verify integrity + FKs, and digest.
     let (table_digests, total_rows) = {
-        let mut catalog = Catalog::open(src)?;
+        let mut catalog = match wal_archive_dir {
+            Some(arch) => Catalog::open_with_config(
+                src,
+                PersistentStoreConfig {
+                    wal_archive_dir: Some(arch.to_path_buf()),
+                    ..PersistentStoreConfig::default()
+                },
+            )?,
+            None => Catalog::open(src)?,
+        };
         catalog.flush()?;
         catalog.verify_integrity().map_err(SqlError::from)?;
         let fk_violations = verify_foreign_keys(&mut catalog)?;
@@ -3336,6 +3373,11 @@ pub fn restore_backup(
     let dst = target_dir.as_ref();
 
     ensure_empty_or_creatable_dir(dst, "restore target directory")?;
+    if paths_overlap(src, dst) {
+        return Err(SqlError::storage(
+            "restore target directory must not overlap backup directory",
+        ));
+    }
 
     let manifest_path = src.join(BACKUP_MANIFEST_FILE);
     let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
@@ -3487,14 +3529,21 @@ pub fn archive_live_wal_snapshot(
     data_dir: impl AsRef<Path>,
     archive_dir: impl AsRef<Path>,
 ) -> Result<ArchivedSegmentMeta, SqlError> {
-    let wal_path = data_dir.as_ref().join(WAL_FILE_NAME);
+    let data = data_dir.as_ref();
+    let arch = archive_dir.as_ref();
+    if paths_overlap(data, arch) {
+        return Err(SqlError::storage(
+            "WAL archive directory must not overlap the source data directory",
+        ));
+    }
+    let wal_path = data.join(WAL_FILE_NAME);
     let bytes = fs::read(&wal_path).map_err(|e| {
         SqlError::storage(format!(
             "failed to read live WAL '{}': {e}",
             wal_path.display()
         ))
     })?;
-    archive_wal_bytes(archive_dir.as_ref(), &bytes).map_err(SqlError::from)
+    archive_wal_bytes(arch, &bytes).map_err(SqlError::from)
 }
 
 /// Verifies every archived WAL segment's SHA-256, frame CRCs, and generation/LSN continuity.
@@ -3511,11 +3560,67 @@ pub fn prune_wal_archive_dir(
     prune_wal_archive(archive_dir.as_ref(), retain_from_lsn).map_err(SqlError::from)
 }
 
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        return ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca);
+fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
     }
-    a == b
+
+    let mut comps: Vec<Component<'_>> = abs.components().collect();
+    let mut trailing: Vec<Component<'_>> = Vec::new();
+    let mut base = PathBuf::new();
+
+    while let Some(last) = comps.pop() {
+        trailing.push(last);
+        if comps.is_empty() {
+            break;
+        }
+        let candidate: PathBuf = comps.iter().collect();
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            base = canon;
+            break;
+        }
+    }
+
+    for comp in trailing.into_iter().rev() {
+        match comp {
+            Component::Prefix(p) => base.push(p.as_os_str()),
+            Component::RootDir => base.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(base.components().next_back(), Some(Component::Normal(_))) {
+                    base.pop();
+                } else if base.as_os_str().is_empty()
+                    || matches!(base.components().next_back(), Some(Component::ParentDir))
+                {
+                    base.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => {
+                base.push(s);
+                if let Ok(canon) = fs::canonicalize(&base) {
+                    base = canon;
+                }
+            }
+        }
+    }
+
+    base
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = resolve_canonical_or_ancestor(a);
+    let cb = resolve_canonical_or_ancestor(b);
+    ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
 }
 
 fn cleanup_failed_restore_dir(dst: &Path, dst_existed: bool) {
@@ -3563,6 +3668,14 @@ pub fn restore_backup_pitr(
     if paths_overlap(arch, dst) {
         return Err(SqlError::storage(
             "PITR restore target directory must not overlap WAL archive directory",
+        ));
+    }
+    if let Some(ref live_wal) = opts.live_wal_path
+        && let Some(live_parent) = live_wal.parent()
+        && paths_overlap(live_parent, dst)
+    {
+        return Err(SqlError::storage(
+            "PITR restore target directory must not overlap live WAL directory",
         ));
     }
 
@@ -3638,11 +3751,19 @@ pub fn restore_backup_pitr(
         )));
     }
 
-    // 5. Load qualifying archived WAL segments (>= base_wal_gen or committing past base_checkpoint_lsn).
+    // 5. Load qualifying archived WAL segments and reject wrong-timeline segments.
     let mut segment_buffers: Vec<(u64, Vec<u8>)> = Vec::new();
     for meta in &archive_report.segments {
         let include = match base_wal_gen {
-            Some(bg) => meta.wal_generation >= bg || meta.last_commit_lsn > base_checkpoint_lsn,
+            Some(bg) => {
+                if meta.wal_generation < bg && meta.last_commit_lsn > base_checkpoint_lsn {
+                    return Err(SqlError::storage(format!(
+                        "WAL archive timeline mismatch: generation {} precedes backup wal_generation {bg} yet commits past backup LSN {base_checkpoint_lsn}",
+                        meta.wal_generation
+                    )));
+                }
+                meta.wal_generation >= bg
+            }
             None => meta.last_commit_lsn > base_checkpoint_lsn || meta.last_lsn == 0,
         };
         if include {
@@ -3652,6 +3773,13 @@ pub fn restore_backup_pitr(
                     meta.file_name
                 ))
             })?;
+            let actual_sha = sha256_hex(&bytes);
+            if actual_sha != meta.sha256 {
+                return Err(SqlError::storage(format!(
+                    "WAL archive segment '{}' SHA-256 mismatch on load: expected {}, got {actual_sha}",
+                    meta.file_name, meta.sha256
+                )));
+            }
             segment_buffers.push((meta.wal_generation, bytes));
         }
     }
@@ -3666,6 +3794,14 @@ pub fn restore_backup_pitr(
         })?;
         if !live_bytes.is_empty() {
             let live_summary = inspect_wal_bytes(&live_bytes).map_err(SqlError::from)?;
+            if let Some(bg) = base_wal_gen
+                && live_summary.wal_generation < bg
+            {
+                return Err(SqlError::storage(format!(
+                    "live WAL timeline mismatch: generation {} precedes backup wal_generation {bg}",
+                    live_summary.wal_generation
+                )));
+            }
             let live_clean = &live_bytes[..live_summary.valid_bytes];
             let already_archived_identical = segment_buffers
                 .iter()
@@ -3704,12 +3840,17 @@ pub fn restore_backup_pitr(
 
     let restore_result: Result<PitrRestoreReport, SqlError> = (|| {
         for filename in manifest.file_sha256.keys() {
+            // WAL_FILE_NAME was already SHA-256 verified in Step 1 and is freshly initialized
+            // in Step 8; skipping avoids redundant I/O and PermissionDenied on read-only backups.
+            if filename == WAL_FILE_NAME {
+                continue;
+            }
             copy_and_sync_file(&src.join(filename), &dst.join(filename))?;
         }
         sync_dir_if_unix(dst)?;
 
         // 7. Replay WAL segments directly onto target_dir/rustsql.db up to opts.target.
-        let recovery = {
+        let mut recovery = {
             let mut page_store = FilePageStore::open(dst).map_err(SqlError::from)?;
             let slices: Vec<&[u8]> = segment_buffers.iter().map(|(_, b)| b.as_slice()).collect();
             recover_to_target(&mut page_store, &slices, opts.target).map_err(SqlError::from)?
@@ -3722,21 +3863,43 @@ pub fn restore_backup_pitr(
             )));
         }
 
+        let min_next_gen = base_wal_gen
+            .unwrap_or(1)
+            .checked_add(1)
+            .ok_or_else(|| SqlError::storage("WAL generation overflow"))?;
+        if recovery.next_wal_generation < min_next_gen {
+            recovery.next_wal_generation = min_next_gen;
+        }
+
         // 8. Reset target_dir/rustsql.wal to a fresh synced header on `recovery.next_wal_generation`
         //    so opening `target_dir` begins cleanly on the new timeline without replaying old WAL.
         let dst_wal = dst.join(WAL_FILE_NAME);
         let fresh_hdr = WalHeader::new(recovery.next_wal_generation).encode();
-        let mut wal_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&dst_wal)
-            .map_err(|e| {
-                SqlError::storage(format!(
-                    "failed to initialize post-PITR WAL '{}': {e}",
-                    dst_wal.display()
-                ))
-            })?;
+        let mut wal_opts = OpenOptions::new();
+        wal_opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            wal_opts.mode(0o600);
+        }
+        let mut wal_file = wal_opts.open(&dst_wal).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to initialize post-PITR WAL '{}': {e}",
+                dst_wal.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            wal_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to set permissions on post-PITR WAL '{}': {e}",
+                        dst_wal.display()
+                    ))
+                })?;
+        }
         wal_file.write_all(&fresh_hdr).map_err(|e| {
             SqlError::storage(format!(
                 "failed to write post-PITR WAL header '{}': {e}",
@@ -5415,5 +5578,234 @@ mod tests {
             .execute_one("INSERT INTO seq_t (label) VALUES ('three')")
             .expect("insert post-restore");
         assert_eq!(restored.last_insert_id(), 3);
+    }
+
+    #[test]
+    fn paths_overlap_catches_nonexistent_subpaths_and_parent_traversal() {
+        let root = TestTempDir::new("overlap");
+        let backup = root.path().join("backup");
+        let sibling = root.path().join("backup_2");
+        fs::create_dir_all(&backup).expect("create backup");
+        fs::create_dir_all(&sibling).expect("create sibling");
+
+        // Existing vs nonexistent child subpath inside it.
+        assert!(paths_overlap(&backup, &backup.join("nonexistent/nested")));
+        assert!(paths_overlap(&backup.join("nonexistent/nested"), &backup));
+        // Nonexistent path traversing back into backup via `..`.
+        assert!(paths_overlap(
+            &backup,
+            &sibling.join("..").join("backup").join("sub")
+        ));
+        // Nonexistent subpath escaping backup via `..` into sibling does NOT overlap backup.
+        assert!(!paths_overlap(
+            &backup,
+            &backup
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("backup_2")
+        ));
+        // Sibling with shared prefix string does NOT overlap.
+        assert!(!paths_overlap(&backup, &sibling));
+        assert!(!paths_overlap(&backup, &sibling.join("sub")));
+    }
+
+    #[test]
+    fn pitr_to_time_us_default_and_report_iso_utc_format() {
+        let ts = parse_pitr_timestamp_utc("2026-12-18T12:34:56.789012Z").expect("parse");
+        let opts = PitrRestoreOptions::to_time_us(ts, true);
+        assert!(opts.require_target_reached);
+
+        let report = PitrRestoreReport {
+            backup_dir: PathBuf::from("backup"),
+            archive_dir: PathBuf::from("archive"),
+            target_dir: PathBuf::from("target"),
+            base_files_verified: 2,
+            recovery: PitrRecoveryReport {
+                base_checkpoint_lsn: 1,
+                segments_scanned: 1,
+                segments_replayed: 1,
+                replayed_txs: 1,
+                replayed_pages: 1,
+                skipped_txs_after_target: 0,
+                discarded_uncommitted_txs: 0,
+                stopped_at_lsn: 5,
+                stopped_at_tx_id: 1,
+                stopped_at_ts_us: Some(ts),
+                target_reached: true,
+                next_wal_generation: 3,
+            },
+            tables_verified: 0,
+            total_rows: 0,
+            table_digests: BTreeMap::new(),
+            integrity_ok: true,
+            fk_integrity_ok: true,
+            verified: true,
+        };
+        let rendered = report.to_string();
+        assert!(
+            rendered.contains("stopped_at_time_utc: 2026-12-18T12:34:56.789012Z"),
+            "unexpected display:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn backup_with_wal_archive_rejects_overlaps_and_archives_pending_wal() {
+        let root = TestTempDir::new("bkp_arch");
+        let data = root.path().join("data");
+        let backup = root.path().join("backup");
+        let archive = root.path().join("archive");
+
+        {
+            let mut s = Session::open(&data).expect("open");
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            // Intentionally drop without flush so WAL has uncheckpointed frames!
+        }
+
+        // Nonexistent nested overlap checks fail closed before touching disk.
+        let err = backup_data_dir_with_wal_archive(&data, data.join("sub/bkp"), None)
+            .expect_err("dst inside src must fail");
+        assert!(err.message.contains("overlap"), "{}", err.message);
+
+        let err2 = backup_data_dir_with_wal_archive(&data, &backup, Some(&data.join("arch")))
+            .expect_err("arch inside src must fail");
+        assert!(err2.message.contains("overlap"), "{}", err2.message);
+
+        let err3 = backup_data_dir_with_wal_archive(&data, &backup, Some(&backup.join("arch")))
+            .expect_err("arch inside dst must fail");
+        assert!(err3.message.contains("overlap"), "{}", err3.message);
+
+        let err4 = archive_live_wal_snapshot(&data, data.join("nested_arch"))
+            .expect_err("archive_live_wal_snapshot overlap must fail");
+        assert!(err4.message.contains("overlap"), "{}", err4.message);
+
+        // Valid backup with wal_archive_dir archives the pending WAL generation cleanly.
+        let manifest = backup_data_dir_with_wal_archive(&data, &backup, Some(&archive))
+            .expect("backup with wal archive");
+        assert!(manifest.backup_lsn.is_some());
+        assert!(manifest.wal_generation.is_some());
+
+        let report = verify_wal_archive_dir(&archive).expect("verify archive");
+        assert!(report.verified);
+        assert_eq!(report.segments.len(), 1);
+    }
+
+    #[test]
+    fn pitr_restore_enforces_live_wal_overlap_timeline_mismatch_and_min_next_gen() {
+        let root = TestTempDir::new("pitr_harden");
+        let data_a = root.path().join("data_a");
+        let backup_a = root.path().join("backup_a");
+        let arch_a = root.path().join("arch_a");
+        let data_b = root.path().join("data_b");
+        let arch_b = root.path().join("arch_b");
+
+        // Advance DB A to wal_generation >= 3 with small LSN, archiving gens 1 & 2.
+        {
+            let mut s = Session::with_owned_catalog(
+                SessionConfig::default(),
+                Catalog::open_with_config(
+                    &data_a,
+                    PersistentStoreConfig {
+                        wal_archive_dir: Some(arch_a.clone()),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .expect("open A"),
+            );
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.flush().expect("cp 1");
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            s.flush().expect("cp 2");
+        }
+        let manifest_a =
+            backup_data_dir_with_wal_archive(&data_a, &backup_a, Some(&arch_a)).expect("backup A");
+        let base_gen_a = manifest_a.wal_generation.expect("wal_generation");
+        assert!(base_gen_a >= 3);
+
+        // 1. Live WAL overlap check rejects target inside live WAL's parent dir.
+        let overlap_err = restore_backup_pitr(
+            &backup_a,
+            &arch_a,
+            data_a.join("nested_restore"),
+            &PitrRestoreOptions::latest().with_live_wal(data_a.join(WAL_FILE_NAME)),
+        )
+        .expect_err("target inside live WAL parent must fail");
+        assert!(
+            overlap_err.message.contains("live WAL directory"),
+            "{}",
+            overlap_err.message
+        );
+
+        // 2. M2: Restoring with 0 post-backup segments still advances next_wal_generation >= base_gen + 1.
+        let target_zero = root.path().join("target_zero");
+        let rep = restore_backup_pitr(
+            &backup_a,
+            &arch_a,
+            &target_zero,
+            &PitrRestoreOptions::latest(),
+        )
+        .expect("restore with only pre-backup segments");
+        assert_eq!(rep.recovery.segments_replayed, 0);
+        assert!(rep.recovery.next_wal_generation > base_gen_a);
+        let post_hdr =
+            WalHeader::decode_and_verify(&fs::read(target_zero.join(WAL_FILE_NAME)).expect("wal"))
+                .expect("hdr");
+        assert_eq!(post_hdr.wal_generation, rep.recovery.next_wal_generation);
+
+        // 3. H2: Separate timeline DB B (wal_generation = 1) committing past A's backup_lsn must fail closed!
+        {
+            let mut s = Session::with_owned_catalog(
+                SessionConfig::default(),
+                Catalog::open_with_config(
+                    &data_b,
+                    PersistentStoreConfig {
+                        wal_archive_dir: Some(arch_b.clone()),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .expect("open B"),
+            );
+            s.execute_one("CREATE TABLE other (id INT PRIMARY KEY)")
+                .expect("create B");
+            for i in 1..=12 {
+                s.execute_one(&format!("INSERT INTO other VALUES ({i})"))
+                    .expect("insert B");
+            }
+            // Test live WAL mismatch BEFORE flushing gen 1 of B.
+            let target_live_mismatch = root.path().join("target_live_mismatch");
+            let live_err = restore_backup_pitr(
+                &backup_a,
+                &arch_a,
+                &target_live_mismatch,
+                &PitrRestoreOptions::latest().with_live_wal(data_b.join(WAL_FILE_NAME)),
+            )
+            .expect_err("wrong-timeline live WAL must fail");
+            assert!(
+                live_err.message.contains("timeline mismatch"),
+                "{}",
+                live_err.message
+            );
+            assert!(!target_live_mismatch.exists());
+
+            // Flush B so gen 1 is archived in arch_b with last_commit_lsn > A's backup_lsn.
+            s.flush().expect("flush B");
+        }
+        let target_arch_mismatch = root.path().join("target_arch_mismatch");
+        let arch_err = restore_backup_pitr(
+            &backup_a,
+            &arch_b,
+            &target_arch_mismatch,
+            &PitrRestoreOptions::latest(),
+        )
+        .expect_err("wrong-timeline archived WAL must fail");
+        assert!(
+            arch_err.message.contains("timeline mismatch"),
+            "{}",
+            arch_err.message
+        );
+        assert!(!target_arch_mismatch.exists());
     }
 }

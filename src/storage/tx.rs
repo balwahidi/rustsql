@@ -766,6 +766,8 @@ struct GroupState {
     pending_bytes: usize,
     last_multi_at: Option<Instant>,
     last_sync_us: u64,
+    /// Monotonic UTC microsecond commit-timestamp floor (prevents NTP step-backs from breaking PITR).
+    last_commit_ts_us: Option<i64>,
     /// Block O: wall-clock instant of the first uncheckpointed WAL write since last checkpoint.
     first_uncheckpointed_at: Option<Instant>,
     completed_tickets: HashMap<u64, Result<CommitResult, StorageError>>,
@@ -885,6 +887,7 @@ impl WalCoordinator {
                 pending_bytes: 0,
                 last_multi_at: None,
                 last_sync_us: 150,
+                last_commit_ts_us: None,
                 completed_tickets: HashMap::new(),
                 metrics,
             }),
@@ -927,6 +930,24 @@ impl WalCoordinator {
     /// Lock-free halt check (never acquires `L3` `GroupState` mutex).
     pub fn is_halted(&self) -> bool {
         self.halted.load(Ordering::Acquire)
+    }
+
+    /// Returns the halt reason if the WAL coordinator has fault-halted (acquires `L3`).
+    pub fn halted_reason(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .halted_error
+            .clone()
+    }
+
+    /// Seeds the monotonic UTC commit-timestamp floor (e.g. from crash recovery or WAL archive)
+    /// so post-restart commits never emit timestamps earlier than already-committed history.
+    pub fn seed_last_commit_ts_us(&self, ts_us: Option<i64>) {
+        if let Some(ts) = ts_us {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.last_commit_ts_us = Some(st.last_commit_ts_us.map_or(ts, |prev| prev.max(ts)));
+        }
     }
 
     pub fn metrics(&self) -> WalMetrics {
@@ -1065,13 +1086,10 @@ impl WalCoordinator {
         }
 
         debug_assert_eq!(cur_lsn, commit_lsn);
-        encode_commit_timed_frame(
-            &mut wal_bytes,
-            wal_gen,
-            commit_lsn,
-            tx_id,
-            crate::types::current_utc_datetime_us_precise(),
-        );
+        let commit_ts_us = crate::types::current_utc_datetime_us_precise()
+            .max(st.last_commit_ts_us.unwrap_or(i64::MIN));
+        st.last_commit_ts_us = Some(commit_ts_us);
+        encode_commit_timed_frame(&mut wal_bytes, wal_gen, commit_lsn, tx_id, commit_ts_us);
 
         let wal_len_added = wal_bytes.len();
         st.pending_bytes += wal_len_added;
@@ -1421,20 +1439,23 @@ impl WalCoordinator {
     /// Caller MUST hold `WriteGate` (L1) and have already completed `Pager::checkpoint_flush()`
     /// (Sync #1) and verified quiescence (`!flushing && pending.is_empty()`).
     pub fn record_checkpoint_and_recycle(&self, checkpoint_lsn: u64) -> Result<(), StorageError> {
-        let (wal_gen, cp_frame_lsn) = {
+        let (wal_gen, new_gen, cp_frame_lsn) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(ref halted) = st.halted_error {
                 return Err(StorageError::WalHalted(halted.clone()));
             }
             debug_assert!(!st.flushing && st.pending.is_empty());
+            let new_gen = st
+                .wal_generation
+                .checked_add(1)
+                .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?;
             let lsn = st.next_lsn;
             st.next_lsn += 1;
-            (st.wal_generation, lsn)
+            (st.wal_generation, new_gen, lsn)
         };
 
         let mut cp_bytes = Vec::with_capacity(44);
         encode_checkpoint_frame(&mut cp_bytes, wal_gen, cp_frame_lsn, checkpoint_lsn);
-        let new_gen = wal_gen.saturating_add(1);
         let new_header = WalHeader::new(new_gen).encode();
 
         let io_start = Instant::now();
@@ -1566,5 +1587,48 @@ mod tests {
             let _hold_l3 = wal.state.lock().unwrap();
             assert!(wal.is_halted());
         }
+        assert_eq!(wal.halted_reason().as_deref(), Some("injected halt"));
+    }
+
+    #[test]
+    fn wal_coordinator_clamps_commit_timestamps_monotonically_and_rejects_gen_overflow() {
+        let mut mem = MemWalStore::new();
+        mem.reset(&WalHeader::new(u64::MAX).encode()).unwrap();
+        let gate = Arc::new(WriteGate::new());
+        let wal = Arc::new(WalCoordinator::new(
+            Box::new(mem),
+            gate,
+            u64::MAX,
+            1,
+            1,
+            0,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        ));
+
+        // Seed far-future floor (year ~2286) so real wall clock is strictly behind it.
+        let future_floor = 10_000_000_000_000_000i64;
+        wal.seed_last_commit_ts_us(Some(future_floor));
+
+        let mut page = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::BTreeLeaf, 1).encode(page.as_mut());
+        let enq = wal
+            .enqueue_commit(vec![(1, page)], None, None, |_| None)
+            .unwrap();
+        wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
+
+        let wal_bytes = {
+            let mut io = wal.io.lock().unwrap();
+            io.read_all().unwrap()
+        };
+        let summary = crate::storage::wal::inspect_wal_bytes(&wal_bytes).unwrap();
+        assert_eq!(summary.first_commit_ts_us, Some(future_floor));
+        assert_eq!(summary.last_commit_ts_us, Some(future_floor));
+
+        // M2: generation u64::MAX must fail closed with overflow instead of saturating.
+        let err = wal
+            .record_checkpoint_and_recycle(enq.commit_lsn)
+            .expect_err("u64::MAX generation recycle must fail");
+        assert!(err.to_string().contains("WAL generation overflow"), "{err}");
     }
 }

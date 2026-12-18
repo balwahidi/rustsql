@@ -7,7 +7,7 @@ pub mod tx;
 pub mod wal;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -436,6 +436,53 @@ pub struct PersistentStore {
     halted_flag: Arc<AtomicBool>,
 }
 
+fn resolve_path_for_overlap(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let comps: Vec<Component<'_>> = abs.components().collect();
+    let mut resolved = PathBuf::new();
+    let mut matched = 0usize;
+    for k in (1..=comps.len()).rev() {
+        let prefix: PathBuf = comps[..k].iter().collect();
+        if let Ok(canon) = std::fs::canonicalize(&prefix) {
+            resolved = canon;
+            matched = k;
+            break;
+        }
+    }
+    for comp in &comps[matched..] {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(seg) => {
+                resolved.push(seg);
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(comp.as_os_str());
+            }
+        }
+    }
+    resolved
+}
+
+/// Returns `true` if `a` and `b` resolve to the same path or one contains the other,
+/// normalizing relative paths, `.`/`..`, symlinks, and non-existent leaf paths.
+pub(crate) fn paths_overlap_resolved(a: &Path, b: &Path) -> bool {
+    let ca = resolve_path_for_overlap(a);
+    let cb = resolve_path_for_overlap(b);
+    ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
+}
+
 impl PersistentStore {
     /// Opens or creates a persistent database inside `data_dir` with default cache and WAL bounds,
     /// running crash recovery BEFORE `Pager::open()`.
@@ -463,6 +510,14 @@ impl PersistentStore {
         config: PersistentStoreConfig,
     ) -> Result<Self, StorageError> {
         let dir = data_dir.as_ref();
+        if let Some(ref archive_dir) = config.wal_archive_dir
+            && paths_overlap_resolved(dir, archive_dir)
+        {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "wal_archive_dir must not overlap data_dir",
+            )));
+        }
         let page_store = FilePageStore::open(dir)?;
         let wal_store = FileWalStore::open(dir)?;
         let (store, _report) =
@@ -477,11 +532,12 @@ impl PersistentStore {
         mut wal_store: Box<dyn WalStore>,
         config: PersistentStoreConfig,
     ) -> Result<(Self, RecoveryReport), StorageError> {
-        let archiving = config.wal_archive_dir.is_some();
-        if let Some(dir) = config.wal_archive_dir {
+        let wal_archive_dir = config.wal_archive_dir;
+        let archiving = wal_archive_dir.is_some();
+        if let Some(ref dir) = wal_archive_dir {
             wal_store = Box::new(ArchivingWalStore::new(
                 wal_store,
-                WalArchiveConfig::new(dir),
+                WalArchiveConfig::new(dir.clone()),
             )?);
         }
         // 1. Crash recovery runs on raw stores BEFORE Pager::open() validates Page 0!
@@ -506,7 +562,28 @@ impl PersistentStore {
         };
 
         let mut wal_generation = report.wal_generation;
+        let mut seed_commit_ts_us = report.last_commit_ts_us;
         if report.needs_wal_init {
+            if let Some(ref arch) = wal_archive_dir {
+                let archived = wal::list_archived_segments(arch)?;
+                if pager.superblock().checkpoint_lsn == 0 && !archived.is_empty() {
+                    return Err(StorageError::CorruptWal(
+                        "refusing to initialize a new database against a non-empty WAL archive directory"
+                            .to_owned(),
+                    ));
+                }
+                if pager.superblock().checkpoint_lsn > 0
+                    && let Some(last) = archived.last()
+                {
+                    wal_generation = last.wal_generation.checked_add(1).ok_or_else(|| {
+                        StorageError::CorruptWal("WAL generation overflow".to_owned())
+                    })?;
+                    if let Some(arch_ts) = archived.iter().rev().find_map(|m| m.last_commit_ts_us) {
+                        seed_commit_ts_us =
+                            Some(seed_commit_ts_us.map_or(arch_ts, |cur| cur.max(arch_ts)));
+                    }
+                }
+            }
             wal_store.reset(&WalHeader::new(wal_generation).encode())?;
         } else if archiving
             && report
@@ -519,6 +596,13 @@ impl PersistentStore {
                 .checked_add(1)
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation exhausted".into()))?;
             wal_store.reset(&WalHeader::new(wal_generation).encode())?;
+        }
+        if seed_commit_ts_us.is_none()
+            && let Some(ref arch) = wal_archive_dir
+            && let Ok(archived) = wal::list_archived_segments(arch)
+            && let Some(arch_ts) = archived.iter().rev().find_map(|m| m.last_commit_ts_us)
+        {
+            seed_commit_ts_us = Some(arch_ts);
         }
 
         let wal_len = wal_store.len()?;
@@ -536,6 +620,7 @@ impl PersistentStore {
             wal_len,
             config.checkpoint_wal_bytes,
         ));
+        wal.seed_last_commit_ts_us(seed_commit_ts_us);
 
         let recovery_metrics = Arc::new(RecoveryMetrics {
             duration_us: recovery_duration_us,
@@ -572,7 +657,7 @@ impl PersistentStore {
         {
             match err {
                 StorageError::DiskFull(_) | StorageError::TransactionTooLarge { .. }
-                    if store.halted_error.is_none() => {}
+                    if !store.is_halted() => {}
                 other => return Err(other),
             }
         }
@@ -653,6 +738,26 @@ impl PersistentStore {
 
     pub fn is_halted(&self) -> bool {
         self.halted_error.is_some() || self.wal.is_halted()
+    }
+
+    /// Permanently mirrors a fault-halt onto this store and its lock-free `/readyz` flag.
+    pub fn mark_halted(&mut self, reason: String) {
+        self.halted_error = Some(reason);
+        self.halted_flag.store(true, Ordering::Release);
+    }
+
+    fn check_halted(&self) -> Result<(), StorageError> {
+        if let Some(ref halted) = self.halted_error {
+            return Err(StorageError::WalHalted(halted.clone()));
+        }
+        if self.wal.is_halted() {
+            return Err(StorageError::WalHalted(
+                self.wal
+                    .halted_reason()
+                    .unwrap_or_else(|| "WAL halted after uncertain sync failure".to_owned()),
+            ));
+        }
+        Ok(())
     }
 
     /// Block O: lock-free pager telemetry handle (`Arc<PagerStats>`, zero storage locks on read).
@@ -893,14 +998,7 @@ impl PersistentStore {
     /// Creates a new private `TxOverlay` snapshotting the latest committed/staged state in O(1)
     /// via copy-on-write `Arc::clone` of the catalog map.
     pub fn begin_overlay(&self) -> Result<TxOverlay, StorageError> {
-        if let Some(ref halted) = self.halted_error {
-            return Err(StorageError::WalHalted(halted.clone()));
-        }
-        if self.wal.is_halted() {
-            return Err(StorageError::WalHalted(
-                "WAL halted after uncertain sync failure".to_owned(),
-            ));
-        }
+        self.check_halted()?;
         Ok(TxOverlay::new(
             self.latest_superblock_for_writer(),
             Arc::clone(self.latest_entries_for_writer()),
@@ -3989,9 +4087,7 @@ impl PersistentStore {
         if overlay.is_clean() {
             return Ok(None);
         }
-        if let Some(ref halted) = self.halted_error {
-            return Err(StorageError::WalHalted(halted.clone()));
-        }
+        self.check_halted()?;
         if overlay.base_epoch != self.staged_epoch {
             return Err(StorageError::DiskFull(
                 "transaction aborted because an earlier staged WAL batch failed".to_owned(),
@@ -4140,8 +4236,7 @@ impl PersistentStore {
                 Ok(false)
             }
             WalPublishAction::Halt { ticket_ids, reason } => {
-                self.halted_error = Some(reason.clone());
-                self.halted_flag.store(true, Ordering::Release);
+                self.mark_halted(reason.clone());
                 self.staged.clear();
                 self.staged_pages.clear();
                 self.fpi_logged_pages.clear();
@@ -4171,9 +4266,7 @@ impl PersistentStore {
     /// Returns `Ok(true)` if a checkpoint occurred and the caller should record the WAL `Checkpoint`
     /// frame + recycle WAL (Sync #2), or `Ok(false)` if the store was already clean.
     pub fn checkpoint_flush_only(&mut self, checkpoint_lsn: u64) -> Result<bool, StorageError> {
-        if let Some(ref halted) = self.halted_error {
-            return Err(StorageError::WalHalted(halted.clone()));
-        }
+        self.check_halted()?;
         let needs_work =
             self.pager.has_dirty_pages() || self.wal.wal_len() > WAL_HEADER_SIZE as u64;
         if !needs_work {
@@ -4194,14 +4287,15 @@ impl PersistentStore {
     /// Performs a complete 2-sync checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint` frame +
     /// recycle) on a single-owner `&mut PersistentStore`.
     pub fn checkpoint(&mut self) -> Result<(), StorageError> {
-        if let Some(ref halted) = self.halted_error {
-            return Err(StorageError::WalHalted(halted.clone()));
-        }
+        self.check_halted()?;
         let synced_lsn = self.wal.synced_lsn();
         if !self.checkpoint_flush_only(synced_lsn)? {
             return Ok(());
         }
-        self.wal.record_checkpoint_and_recycle(synced_lsn)?;
+        if let Err(err) = self.wal.record_checkpoint_and_recycle(synced_lsn) {
+            self.mark_halted(err.to_string());
+            return Err(err);
+        }
         self.mark_wal_recycled();
         Ok(())
     }
@@ -7475,5 +7569,162 @@ mod tests {
         let bad_encoded =
             encode_catalog(&entries, &[], &BTreeMap::new(), Some("app"), &bad_dbs, true);
         assert!(decode_catalog(&bad_encoded, 16, 1).is_err());
+    }
+
+    #[test]
+    fn paths_overlap_resolved_handles_nonexistent_relative_dotdot_and_siblings() {
+        let base_dir =
+            std::env::temp_dir().join(format!("rustsql_overlap_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).expect("create temp test root");
+
+        let data = base_dir.join("data");
+        let nested_new = data.join("sub").join("archive");
+        let dotdot_same = base_dir.join("other").join("..").join("data");
+        let dotdot_nested = data.join("ghost").join("..").join("wal_archive");
+        let sibling_prefix = base_dir.join("data_archive");
+        let sibling = base_dir.join("archive");
+
+        assert!(paths_overlap_resolved(&data, &data));
+        assert!(paths_overlap_resolved(&data, &nested_new));
+        assert!(paths_overlap_resolved(&nested_new, &data));
+        assert!(paths_overlap_resolved(&data, &dotdot_same));
+        assert!(paths_overlap_resolved(&data, &dotdot_nested));
+        assert!(!paths_overlap_resolved(&data, &sibling_prefix));
+        assert!(!paths_overlap_resolved(&data, &sibling));
+
+        // Relative paths normalize cleanly against cwd without needing either path to exist.
+        assert!(paths_overlap_resolved(
+            Path::new("rel_data_probe"),
+            Path::new("./rel_data_probe/sub/../wal")
+        ));
+        assert!(!paths_overlap_resolved(
+            Path::new("rel_data_probe"),
+            Path::new("rel_data_probe_archive")
+        ));
+
+        // `PersistentStore::open_with_config` rejects overlapping archive BEFORE creating dirs.
+        let fresh_data = base_dir.join("fresh_data");
+        let nested_archive = fresh_data.join("wal_archive");
+        let err = PersistentStore::open_with_config(
+            &fresh_data,
+            PersistentStoreConfig {
+                wal_archive_dir: Some(nested_archive.clone()),
+                ..PersistentStoreConfig::default()
+            },
+        )
+        .expect_err("overlapping wal_archive_dir must fail");
+        assert!(err.to_string().contains("must not overlap"), "{err}");
+        assert!(!fresh_data.exists());
+        assert!(!nested_archive.exists());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn open_with_config_guards_needs_wal_init_against_existing_archive_and_mirrors_checkpoint_halt()
+    {
+        let root_dir =
+            std::env::temp_dir().join(format!("rustsql_h3_h6_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).expect("create temp test root");
+        let data_a = root_dir.join("data_a");
+        let data_new = root_dir.join("data_new");
+        let archive = root_dir.join("archive");
+
+        // 1. Seed a real database with 2 archived WAL generations (gens 1 and 2).
+        {
+            let mut store = PersistentStore::open_with_config(
+                &data_a,
+                PersistentStoreConfig {
+                    wal_archive_dir: Some(archive.clone()),
+                    ..PersistentStoreConfig::default()
+                },
+            )
+            .expect("open seed store");
+            store
+                .create_table(TableSchema {
+                    name: "t".to_owned(),
+                    columns: vec![ColumnDef {
+                        name: "id".to_owned(),
+                        col_type: ColumnType::Int,
+                        temporal_fsp: 0,
+                        not_null: true,
+                        primary_key: true,
+                        auto_increment: false,
+                        default_current_timestamp: false,
+                        default_current_timestamp_fsp: 0,
+                    }],
+                    pk_index: Some(0),
+                    pk_columns: vec![0],
+                    indexes: Vec::new(),
+                    column_defaults: vec![None],
+                    foreign_keys: Vec::new(),
+                    check_constraints: Vec::new(),
+                })
+                .expect("create table");
+            store.checkpoint().expect("archive gen 1");
+            store
+                .insert_rows(
+                    "t",
+                    vec![(Some(encode_i32_key(1).to_vec()), vec![Value::Int(1)])],
+                )
+                .expect("insert");
+            store.checkpoint().expect("archive gen 2");
+        }
+
+        // H6a: Initializing a brand-new DB (checkpoint_lsn == 0) against non-empty archive MUST fail.
+        let err = PersistentStore::open_with_config(
+            &data_new,
+            PersistentStoreConfig {
+                wal_archive_dir: Some(archive.clone()),
+                ..PersistentStoreConfig::default()
+            },
+        )
+        .expect_err("fresh DB against non-empty archive must fail");
+        assert!(
+            err.to_string().contains("non-empty WAL archive directory"),
+            "{err}"
+        );
+
+        // H6b: Existing DB (checkpoint_lsn > 0) with missing live WAL resumes at last_gen + 1 = 3.
+        std::fs::remove_file(data_a.join(wal::WAL_FILE_NAME)).expect("remove live wal");
+        let mut reopened = PersistentStore::open_with_config(
+            &data_a,
+            PersistentStoreConfig {
+                wal_archive_dir: Some(archive.clone()),
+                ..PersistentStoreConfig::default()
+            },
+        )
+        .expect("existing DB with missing WAL resumes at last_gen + 1");
+        assert_eq!(reopened.wal_metrics().wal_generation, 3);
+
+        // H3: Failing checkpoint recycle mirrors halt onto PersistentStore + halted_flag + reason.
+        reopened
+            .insert_rows(
+                "t",
+                vec![(Some(encode_i32_key(2).to_vec()), vec![Value::Int(2)])],
+            )
+            .expect("insert gen 3");
+        std::fs::remove_dir_all(&archive).expect("remove archive dir");
+        std::fs::write(&archive, b"blocker").expect("replace archive with file");
+        let cp_err = reopened
+            .checkpoint()
+            .expect_err("checkpoint against blocked archive must fail");
+        assert!(reopened.is_halted());
+        assert!(reopened.halted_flag_handle().load(Ordering::Acquire));
+        let ov_err = reopened
+            .begin_overlay()
+            .expect_err("begin_overlay after checkpoint halt must fail");
+        assert!(
+            matches!(ov_err, StorageError::WalHalted(ref msg) if msg == &cp_err.to_string()),
+            "expected WalHalted with original error '{cp_err}', got {ov_err:?}"
+        );
+        assert!(matches!(
+            reopened.checkpoint_flush_only(0),
+            Err(StorageError::WalHalted(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

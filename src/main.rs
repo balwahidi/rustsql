@@ -9,10 +9,11 @@ use std::thread;
 
 use rustsql::{
     AccountStore, Catalog, DEFAULT_MAX_CONNECTIONS, LoopbackServer, PitrRestoreOptions, PitrTarget,
-    QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir, check_import_sql,
-    doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql, integrity_check,
-    parse_pitr_timestamp_utc, preview_alter_data_dir, prune_wal_archive_dir, restore_backup,
-    restore_backup_pitr, split_statements, status_report, verify_backup, verify_wal_archive_dir,
+    QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir_with_wal_archive,
+    check_import_sql, doctor_report_with_backup, export_logical_sql_from_dir, import_logical_sql,
+    integrity_check, parse_pitr_timestamp_utc, preview_alter_data_dir, prune_wal_archive_dir,
+    restore_backup, restore_backup_pitr, split_statements, status_report, verify_backup,
+    verify_wal_archive_dir,
 };
 
 enum CliCommand {
@@ -26,6 +27,7 @@ enum CliCommand {
     Backup {
         data_dir: PathBuf,
         backup_dir: PathBuf,
+        wal_archive_dir: Option<PathBuf>,
     },
     Restore {
         backup_dir: PathBuf,
@@ -73,7 +75,7 @@ fn print_root_help() {
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
            rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
-           rustsql backup --data-dir <DIR> --output <BACKUP_DIR>\n  \
+           rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
            rustsql archive-verify --wal-archive <DIR>\n  \
            rustsql archive-prune --wal-archive <DIR> --retain-from-lsn <N>\n  \
@@ -152,6 +154,12 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                 &mut i,
                 "--wal-archive-dir",
             )?));
+        } else if flag_matches(arg, "--wal-archive") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive",
+            )?));
         } else if flag_matches(arg, "--max-connections") {
             let parsed: usize = parse_flag_num(args, &mut i, "--max-connections")?;
             if parsed == 0 {
@@ -216,7 +224,9 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     if let Some(dir) = data_dir {
         config = config.with_data_dir(dir);
     }
-    config.wal_archive_dir = wal_archive_dir;
+    if let Some(dir) = wal_archive_dir {
+        config = config.with_wal_archive_dir(dir);
+    }
     // Stage 7:
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
@@ -288,6 +298,7 @@ fn flag_matches(arg: &str, flag: &str) -> bool {
 fn parse_backup_args(args: &[String]) -> Result<CliCommand, String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut backup_dir: Option<PathBuf> = None;
+    let mut wal_archive_dir: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -296,12 +307,6 @@ fn parse_backup_args(args: &[String]) -> Result<CliCommand, String> {
             return Ok(CliCommand::Help);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
-        } else if flag_matches(arg, "--wal-archive-dir") {
-            wal_archive_dir = Some(PathBuf::from(take_flag_value(
-                args,
-                &mut i,
-                "--wal-archive-dir",
-            )?));
         } else if flag_matches(arg, "--output") {
             backup_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--output")?));
         } else if flag_matches(arg, "--backup-dir") {
@@ -312,6 +317,18 @@ fn parse_backup_args(args: &[String]) -> Result<CliCommand, String> {
             )?));
         } else if flag_matches(arg, "--to") {
             backup_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--to")?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
+        } else if flag_matches(arg, "--wal-archive") {
+            wal_archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive",
+            )?));
         } else {
             return Err(format!("Unknown backup option: {arg}"));
         }
@@ -323,6 +340,7 @@ fn parse_backup_args(args: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Backup {
         data_dir,
         backup_dir,
+        wal_archive_dir,
     })
 }
 
@@ -363,35 +381,53 @@ fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
                 &mut i,
                 "--wal-archive",
             )?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else if flag_matches(arg, "--live-wal") {
             live_wal_path = Some(PathBuf::from(take_flag_value(args, &mut i, "--live-wal")?));
         } else if arg == "--exclusive" {
             exclusive = true;
-        } else {
-            let flag = arg.split_once('=').map_or(arg, |(flag, _)| flag);
-            if !matches!(flag, "--target-lsn" | "--target-time" | "--target-tx") {
-                return Err(format!("Unknown restore option: {arg}"));
-            }
+        } else if flag_matches(arg, "--target-lsn") {
             if target != PitrTarget::Latest {
                 return Err(
                     "--target-lsn, --target-time and --target-tx are mutually exclusive".to_owned(),
                 );
             }
-            target = match flag {
-                "--target-lsn" => PitrTarget::TargetLsn {
-                    lsn: take_u64_flag(args, &mut i, flag)?,
-                    inclusive: true,
-                },
-                "--target-tx" => PitrTarget::TargetTxId {
-                    tx_id: take_u64_flag(args, &mut i, flag)?,
-                    inclusive: true,
-                },
-                _ => PitrTarget::TargetTimeUs {
-                    ts_us: parse_pitr_timestamp_utc(take_flag_value(args, &mut i, flag)?)
-                        .map_err(|err| err.to_string())?,
-                    inclusive: true,
-                },
+            target = PitrTarget::TargetLsn {
+                lsn: parse_flag_num::<u64>(args, &mut i, "--target-lsn")?,
+                inclusive: true,
             };
+        } else if flag_matches(arg, "--target-tx") {
+            if target != PitrTarget::Latest {
+                return Err(
+                    "--target-lsn, --target-time and --target-tx are mutually exclusive".to_owned(),
+                );
+            }
+            let tx_id: u64 = parse_flag_num(args, &mut i, "--target-tx")?;
+            if tx_id == 0 {
+                return Err("--target-tx must be at least 1".to_owned());
+            }
+            target = PitrTarget::TargetTxId {
+                tx_id,
+                inclusive: true,
+            };
+        } else if flag_matches(arg, "--target-time") {
+            if target != PitrTarget::Latest {
+                return Err(
+                    "--target-lsn, --target-time and --target-tx are mutually exclusive".to_owned(),
+                );
+            }
+            target = PitrTarget::TargetTimeUs {
+                ts_us: parse_pitr_timestamp_utc(take_flag_value(args, &mut i, "--target-time")?)
+                    .map_err(|err| err.to_string())?,
+                inclusive: true,
+            };
+        } else {
+            return Err(format!("Unknown restore option: {arg}"));
         }
         i += 1;
     }
@@ -428,12 +464,6 @@ fn parse_restore_args(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
-fn take_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, String> {
-    let raw = take_flag_value(args, idx, flag)?;
-    raw.parse()
-        .map_err(|_| format!("Invalid {flag} value: '{raw}'"))
-}
-
 fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String> {
     let mut archive_dir = None;
     let mut retain_from_lsn = None;
@@ -449,8 +479,18 @@ fn parse_archive_args(args: &[String], prune: bool) -> Result<CliCommand, String
                 &mut i,
                 "--wal-archive",
             )?));
+        } else if flag_matches(arg, "--wal-archive-dir") {
+            archive_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--wal-archive-dir",
+            )?));
         } else if prune && flag_matches(arg, "--retain-from-lsn") {
-            retain_from_lsn = Some(take_u64_flag(args, &mut i, "--retain-from-lsn")?);
+            let lsn: u64 = parse_flag_num(args, &mut i, "--retain-from-lsn")?;
+            if lsn == 0 {
+                return Err("--retain-from-lsn must be at least 1".to_owned());
+            }
+            retain_from_lsn = Some(lsn);
         } else {
             return Err(format!("Unknown archive option: {arg}"));
         }
@@ -505,12 +545,6 @@ fn parse_dump_args(args: &[String]) -> Result<CliCommand, String> {
             return Ok(CliCommand::Help);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
-        } else if flag_matches(arg, "--wal-archive-dir") {
-            wal_archive_dir = Some(PathBuf::from(take_flag_value(
-                args,
-                &mut i,
-                "--wal-archive-dir",
-            )?));
         } else if flag_matches(arg, "--output") {
             output_file = Some(PathBuf::from(take_flag_value(args, &mut i, "--output")?));
         } else {
@@ -539,12 +573,6 @@ fn parse_import_args(args: &[String]) -> Result<CliCommand, String> {
             check_only = true;
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
-        } else if flag_matches(arg, "--wal-archive-dir") {
-            wal_archive_dir = Some(PathBuf::from(take_flag_value(
-                args,
-                &mut i,
-                "--wal-archive-dir",
-            )?));
         } else if flag_matches(arg, "--input") {
             input_file = Some(PathBuf::from(take_flag_value(args, &mut i, "--input")?));
         } else {
@@ -574,12 +602,6 @@ fn parse_single_data_dir_args(args: &[String], cmd_name: &str) -> Result<Option<
             return Ok(None);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
-        } else if flag_matches(arg, "--wal-archive-dir") {
-            wal_archive_dir = Some(PathBuf::from(take_flag_value(
-                args,
-                &mut i,
-                "--wal-archive-dir",
-            )?));
         } else {
             return Err(format!("Unknown {cmd_name} option: {arg}"));
         }
@@ -600,12 +622,6 @@ fn parse_doctor_args(args: &[String]) -> Result<CliCommand, String> {
             return Ok(CliCommand::Help);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
-        } else if flag_matches(arg, "--wal-archive-dir") {
-            wal_archive_dir = Some(PathBuf::from(take_flag_value(
-                args,
-                &mut i,
-                "--wal-archive-dir",
-            )?));
         } else if flag_matches(arg, "--backup-dir") {
             backup_dir = Some(PathBuf::from(take_flag_value(
                 args,
@@ -635,12 +651,6 @@ fn parse_migrate_preview_args(args: &[String]) -> Result<CliCommand, String> {
             return Ok(CliCommand::Help);
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
-        } else if flag_matches(arg, "--wal-archive-dir") {
-            wal_archive_dir = Some(PathBuf::from(take_flag_value(
-                args,
-                &mut i,
-                "--wal-archive-dir",
-            )?));
         } else if flag_matches(arg, "--sql") {
             sql = Some(take_flag_value(args, &mut i, "--sql")?.to_owned());
         } else {
@@ -666,12 +676,6 @@ fn parse_auth_upgrade_args(args: &[String]) -> Result<CliCommand, String> {
             clear_conflicting_grants = true;
         } else if flag_matches(arg, "--data-dir") {
             data_dir = Some(PathBuf::from(take_flag_value(args, &mut i, "--data-dir")?));
-        } else if flag_matches(arg, "--wal-archive-dir") {
-            wal_archive_dir = Some(PathBuf::from(take_flag_value(
-                args,
-                &mut i,
-                "--wal-archive-dir",
-            )?));
         } else {
             return Err(format!("Unknown auth-upgrade option: {arg}"));
         }
@@ -862,13 +866,24 @@ fn main() -> ExitCode {
         CliCommand::Backup {
             data_dir,
             backup_dir,
-        } => match backup_data_dir(&data_dir, &backup_dir) {
+            wal_archive_dir,
+        } => match backup_data_dir_with_wal_archive(
+            &data_dir,
+            &backup_dir,
+            wal_archive_dir.as_deref(),
+        ) {
             Ok(manifest) => {
                 println!("backup_dir: {}", backup_dir.display());
                 println!("format_version: {}", manifest.format_version);
                 println!("files: {}", manifest.file_sha256.len());
                 println!("tables: {}", manifest.table_digests.len());
                 println!("total_rows: {}", manifest.total_rows);
+                if let Some(backup_lsn) = manifest.backup_lsn {
+                    println!("backup_lsn: {backup_lsn}");
+                }
+                if let Some(wal_generation) = manifest.wal_generation {
+                    println!("wal_generation: {wal_generation}");
+                }
                 println!("verified: {}", manifest.verified);
                 ExitCode::SUCCESS
             }
@@ -1241,5 +1256,103 @@ mod tests {
         let ms: u64 = parse_flag_num(&args, &mut i, "--long-query-time-ms").unwrap();
         assert_eq!(ms, 250);
         assert_eq!(i, 2);
+    }
+
+    #[test]
+    fn cli_pitr_flags_and_aliases_parse_and_reject_zero_bounds() {
+        // backup accepts --wal-archive-dir and --wal-archive alias
+        let CliCommand::Backup {
+            wal_archive_dir, ..
+        } = parse_backup_args(&s(&[
+            "--data-dir=/d",
+            "--output=/b",
+            "--wal-archive-dir=/a",
+        ]))
+        .expect("backup --wal-archive-dir")
+        else {
+            panic!("expected Backup");
+        };
+        assert_eq!(wal_archive_dir, Some(PathBuf::from("/a")));
+
+        let CliCommand::Backup {
+            wal_archive_dir, ..
+        } = parse_backup_args(&s(&[
+            "--data-dir",
+            "/d",
+            "--output",
+            "/b",
+            "--wal-archive",
+            "/a2",
+        ]))
+        .expect("backup --wal-archive alias")
+        else {
+            panic!("expected Backup");
+        };
+        assert_eq!(wal_archive_dir, Some(PathBuf::from("/a2")));
+
+        // restore accepts --wal-archive-dir alias and rejects --target-tx 0
+        let CliCommand::Restore { pitr, .. } = parse_restore_args(&s(&[
+            "--backup-dir=/b",
+            "--target-dir=/t",
+            "--wal-archive-dir=/a",
+            "--target-tx=7",
+        ]))
+        .expect("restore with --wal-archive-dir") else {
+            panic!("expected Restore");
+        };
+        let (arch, opts) = pitr.expect("pitr opts");
+        assert_eq!(arch, PathBuf::from("/a"));
+        assert_eq!(
+            opts.target,
+            PitrTarget::TargetTxId {
+                tx_id: 7,
+                inclusive: true,
+            }
+        );
+
+        let tx_zero_err = parse_restore_args(&s(&[
+            "--backup-dir=/b",
+            "--target-dir=/t",
+            "--wal-archive=/a",
+            "--target-tx=0",
+        ]))
+        .err()
+        .expect("must reject --target-tx 0");
+        assert_eq!(tx_zero_err, "--target-tx must be at least 1");
+
+        // serve accepts --wal-archive alias (tested via builder + flag recognition)
+        let cfg = ServerConfig::new(0, "u", "p", "db").with_wal_archive_dir("/arch");
+        assert_eq!(cfg.wal_archive_dir, Some(PathBuf::from("/arch")));
+        if let Err(err) = parse_serve_args(&s(&[
+            "--port=0",
+            "--user=u",
+            "--database=db",
+            "--wal-archive=/arch",
+        ])) {
+            assert!(
+                !err.contains("Unknown serve option"),
+                "serve must accept --wal-archive alias, got: {err}"
+            );
+        }
+
+        // archive-verify and archive-prune accept --wal-archive-dir alias and reject --retain-from-lsn 0
+        let CliCommand::Archive {
+            archive_dir,
+            retain_from_lsn,
+        } = parse_archive_args(&s(&["--wal-archive-dir=/a"]), false)
+            .expect("archive-verify --wal-archive-dir")
+        else {
+            panic!("expected Archive");
+        };
+        assert_eq!(archive_dir, PathBuf::from("/a"));
+        assert_eq!(retain_from_lsn, None);
+
+        let prune_zero_err = parse_archive_args(
+            &s(&["--wal-archive-dir=/a", "--retain-from-lsn", "0"]),
+            true,
+        )
+        .err()
+        .expect("must reject --retain-from-lsn 0");
+        assert_eq!(prune_zero_err, "--retain-from-lsn must be at least 1");
     }
 }

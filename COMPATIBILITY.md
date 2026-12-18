@@ -275,17 +275,20 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 
 ---
 
-## 7. Point-in-time recovery and WAL archiving
+## 7. Point-in-Time Recovery (PITR) & WAL Archiving
 
-RustSQL uses its own WAL and backup format. This workflow requires a RustSQL base backup and WAL from the same timeline.
+RustSQL uses its own WAL and backup format. This workflow requires a RustSQL base backup and archived WAL segments from the same timeline.
 
-- Start a persistent server with `rustsql serve ... --data-dir <DIR> --wal-archive-dir <ARCHIVE>`. Checkpoint recycling publishes a generation and its SHA-256 sidecar before resetting the live WAL. An archive error leaves the live WAL in place and halts further writes. Address the archive error before reopening with the same configuration.
-- Create a quiescent base backup with `rustsql backup --data-dir <DIR> --output <BACKUP>`. The offline backup command may checkpoint the source using its default configuration. If retaining an earlier PITR chain, finish the pending checkpoint through an archive-enabled catalog before running the backup.
-- Restore into a fresh or empty target with `rustsql restore --backup-dir <BACKUP> --target-dir <TARGET> --wal-archive <ARCHIVE>`. Omit the recovery target to replay all supplied generations. Add `--live-wal <PATH>` to include a quiescent copy of the uncheckpointed tail.
-- Choose at most one of `--target-lsn <N>`, `--target-time <UTC>` and `--target-tx <N>`. Targets are inclusive by default. Use `--exclusive` to stop before the boundary. Supply enough WAL to reach the requested boundary. UTC timestamps accept `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`. Time recovery rejects legacy commits without timestamps before the boundary and detected backward clock steps in the replay range. Use transaction IDs within one continuous server lifetime and use LSNs for an unambiguous target across restarts.
-- Use `rustsql archive-verify --wal-archive <ARCHIVE>` to check the sidecars, contents and continuity. Use `rustsql archive-prune --wal-archive <ARCHIVE> --retain-from-lsn <N>` to remove verified whole generations strictly older than the cutoff. Choose the cutoff using the oldest base backup you intend to restore. Use a separate archive for each timeline, including a database resumed from a PITR restore, and quiesce archive writes during restore, verification or pruning.
+- Start a persistent server with `rustsql serve ... --data-dir <DIR> --wal-archive-dir <ARCHIVE_DIR>` (alias `--wal-archive`). Checkpoint recycling atomically publishes each completed WAL generation and its SHA-256 sidecar before resetting the live WAL. An archive error leaves the live WAL intact and halts further writes until the archive issue is resolved and the server is reopened with the same configuration.
+- Create a quiescent base backup with `rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <ARCHIVE_DIR>]`. Passing `--wal-archive-dir <ARCHIVE_DIR>` (alias `--wal-archive`) opens the source with WAL archiving enabled so the pre-backup checkpoint archives any pending uncheckpointed WAL generation before recycling `rustsql.wal`, preventing archive gaps in an active PITR chain. Backup output prints `backup_lsn` and `wal_generation` PITR anchors when present.
+- Restore into a fresh or empty, non-overlapping target directory with `rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> --wal-archive <ARCHIVE_DIR>` (alias `--wal-archive-dir`). Omit the recovery target to replay all supplied generations. Add `--live-wal <PATH>` to include a quiescent copy of the uncheckpointed tail.
+- Choose at most one of `--target-lsn <N>`, `--target-time <UTC>`, and `--target-tx <N>` (`N >= 1`). Targets are inclusive by default; pass `--exclusive` to stop strictly before the boundary. Supply enough WAL to reach the requested boundary. `--target-time <UTC>` uses `parse_pitr_timestamp_utc` and accepts UTC timestamps in `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`, `YYYY-MM-DD HH:MM:SS[.ffffff]`, or `YYYY-MM-DD` (all interpreted as UTC; numeric timezone offsets are rejected). Time recovery rejects legacy untimestamped commits before the boundary and detected backward clock steps in the replay range. Use transaction IDs within one continuous server lifetime and use LSNs for an unambiguous target across restarts.
+- **Credential & Grant Scope (`rustsql.auth`):** `rustsql.auth` is **not** WAL-logged. PITR replays database pages from WAL up to the requested target, while `rustsql.auth` restores to the base backup's account, password, and grant state; any post-backup user or grant changes must be reapplied or backed up separately.
+- Use `rustsql archive-verify --wal-archive <ARCHIVE_DIR>` to verify sidecars, SHA-256 digests, frame CRCs, and generation/LSN continuity. Use `rustsql archive-prune --wal-archive <ARCHIVE_DIR> --retain-from-lsn <N>` (`N >= 1`) to remove verified whole generations strictly older than the cutoff (choose the cutoff from the oldest base backup you intend to retain). Use a separate archive directory for each timeline, including any database resumed from a PITR restore, and quiesce archive writes during restore, verification, or pruning.
 
-Plain `rustsql restore` without an archive continues to restore the base backup alone.
+Plain `rustsql restore` without `--wal-archive` continues to restore the base backup alone.
+
+---
 
 ## 8. Explicit Unsupported List
 
@@ -298,14 +301,14 @@ The following MySQL 8.4 features are **currently unsupported** and fail explicit
 - **Non-Strict `sql_mode` & Direct `mysqldump` Export:** Disabling `STRICT_ALL_TABLES` (including `SET @@SQL_MODE=''` and `NO_AUTO_VALUE_ON_ZERO` without `STRICT_ALL_TABLES`) is intentionally rejected (`1231 / 42000`), which blocks direct export via Oracle `mysqldump`. Use `rustsql dump` and `rustsql import` for logical SQL backup and migration.
 - **Programmability & Schema Objects:** No stored procedures, stored functions, triggers, scheduled events, materialized views, partitioned tables, or generated (`STORED`/`VIRTUAL`) columns.
 - **Specialized Indexes:** No `FULLTEXT`, spatial (`SPATIAL` / GIS), hash, prefix-length (`col(N)`), or functional/expression indexes.
-- **Replication & Distributed Systems:** No binary log (`binlog`), GTID replication, read replicas, point-in-time recovery (PITR), clustering, or distributed (`XA`) transactions.
+- **Replication & Distributed Systems:** No binary log (`binlog`), GTID replication, read replicas, clustering, or distributed (`XA`) transactions.
 - **Storage Engines & Upstream Files:** No MyISAM, MEMORY, or direct opening of upstream MySQL `datadir` / `.ibd` / `ibdata1` files. Migration from MySQL is **logical SQL only** (`rustsql dump` / `rustsql import`).
 - **Protocol & Extensions:** No wire compression (`zlib` / `zstd`), no `LOAD DATA LOCAL INFILE`, no `CLIENT_MULTI_STATEMENTS`, no X Protocol (`mysqlx`), no loadable plugins or UDFs, and no MariaDB `/*M!...*/` executable comments.
 - **Online Hot Backups:** No live streaming/hot backups; use offline/quiescent `rustsql backup` / `rustsql restore` / `rustsql verify` snapshots or `rustsql dump` / `rustsql import`.
 
 ---
 
-## 8. Observability & Diagnostics
+## 9. Observability & Diagnostics
 
 - **Loopback Metrics Server:** `--metrics-port <port>` starts a zero-dependency HTTP listener bound exclusively to `127.0.0.1` (never exposed externally). Routes: `GET /metrics` (Prometheus text exposition `0.0.4`, strictly alphabetical metric families, base SI units, `+Inf` histogram buckets), `GET /healthz` (liveness), and `GET /readyz` (readiness — returns `503` when the WAL/storage engine is fault-halted or the server is shutting down). Request heads are capped at `8 KiB` (`431`), in-flight concurrency at `8` connections (`503`), and read/write timeouts at `2 s`. Metrics scrapes read exclusively from lock-free / non-`L2` handles and never acquire the catalog `L2` lock.
 - **Metric Catalog (Prometheus `rustsql_*`):**

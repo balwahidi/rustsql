@@ -1377,7 +1377,7 @@ fn archive_failure_halts_further_live_writes_and_preserves_commit() {
     fs::remove_file(&archive).unwrap();
     fs::create_dir(&archive).unwrap();
     fs::write(
-        archive.join(rustsql::wal_archive_file_name(summary.wal_generation)),
+        archive.join(wal_archive_file_name(summary.wal_generation)),
         &before[..summary.valid_bytes],
     )
     .unwrap();
@@ -1396,4 +1396,351 @@ fn archive_failure_halts_further_live_writes_and_preserves_commit() {
     exec_ok(&mut reopened, "INSERT INTO stock VALUES (3)");
     reopened.flush().unwrap();
     assert!(verify_wal_archive_dir(&archive).unwrap().verified);
+}
+
+#[test]
+fn test_cli_backup_with_wal_archive_preserves_continuous_pitr_chain() {
+    let root = TempDirGuard::new("cli_backup_arch_chain");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let backup0 = root.path().join("backup0");
+    let backup1 = root.path().join("backup1");
+    let target_from_b0 = root.path().join("target_b0");
+    let target_from_b1 = root.path().join("target_b1");
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ledger (id INT PRIMARY KEY, note VARCHAR(32))",
+        );
+        exec_ok(&mut s, "INSERT INTO ledger VALUES (1, 'seed')");
+        s.flush().unwrap();
+    }
+    // Base backup B0 (with --wal-archive-dir): verifies backup prints backup_lsn & wal_generation.
+    let b0_out = cli()
+        .args(["backup", "--data-dir"])
+        .arg(&data)
+        .arg("--output")
+        .arg(&backup0)
+        .arg("--wal-archive-dir")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(b0_out.status.success(), "B0 backup failed: {b0_out:?}");
+    let b0_stdout = String::from_utf8_lossy(&b0_out.stdout);
+    assert!(
+        b0_stdout.contains("backup_lsn:"),
+        "missing backup_lsn: {b0_stdout}"
+    );
+    assert!(
+        b0_stdout.contains("wal_generation:"),
+        "missing wal_generation: {b0_stdout}"
+    );
+
+    // Write uncheckpointed commits into live WAL (simulating SIGINT stop before checkpoint!).
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(
+            &mut s,
+            "INSERT INTO ledger VALUES (2, 'uncheckpointed_before_b1')",
+        );
+        // Intentionally drop WITHOUT flush!
+    }
+
+    // Take backup B1 WITH `--wal-archive-dir` — MUST archive the pending generation cleanly!
+    let b1_out = cli()
+        .args(["backup", "--data-dir"])
+        .arg(&data)
+        .arg("--output")
+        .arg(&backup1)
+        .arg("--wal-archive-dir")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(b1_out.status.success(), "B1 backup failed: {b1_out:?}");
+
+    // Write post-B1 commit and checkpoint into the SAME archive.
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO ledger VALUES (3, 'after_b1')");
+        s.flush().unwrap();
+    }
+
+    // Archive MUST have zero gaps and BOTH B0 and B1 must restore cleanly!
+    let arch_rep = verify_wal_archive_dir(&archive).unwrap();
+    assert!(
+        arch_rep.verified,
+        "archive must remain gap-free after backup --wal-archive-dir: {arch_rep:?}"
+    );
+    assert!(arch_rep.missing_generations.is_empty());
+
+    let rep_b0 = restore_backup_pitr(
+        &backup0,
+        &archive,
+        &target_from_b0,
+        &PitrRestoreOptions::latest(),
+    )
+    .expect("PITR from earlier backup B0 must succeed without gaps");
+    assert_eq!(rep_b0.total_rows, 3);
+
+    let rep_b1 = restore_backup_pitr(
+        &backup1,
+        &archive,
+        &target_from_b1,
+        &PitrRestoreOptions::latest(),
+    )
+    .expect("PITR from newer backup B1 must succeed");
+    assert_eq!(rep_b1.total_rows, 3);
+}
+
+#[test]
+fn test_pitr_empty_archive_with_live_wal_tail_and_auth_preservation() {
+    let root = TempDirGuard::new("pitr_empty_arch_auth");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let backup = root.path().join("backup");
+    let target = root.path().join("target");
+    fs::create_dir_all(&archive).unwrap();
+
+    // Seed database + create `rustsql.auth` via LoopbackServer.
+    {
+        let cfg = rustsql::ServerConfig::new(0, "admin", "AdminSecret#1", "appdb")
+            .with_data_dir(&data)
+            .with_wal_archive_dir(&archive);
+        let mut srv = rustsql::LoopbackServer::bind(cfg).expect("bind server");
+        let mut s = Session::with_shared_catalog(
+            SessionConfig {
+                database: Some("appdb".to_owned()),
+                ..SessionConfig::default()
+            },
+            srv.catalog().clone(),
+        );
+        exec_ok(&mut s, "CREATE TABLE kv (k INT PRIMARY KEY, v VARCHAR(32))");
+        exec_ok(&mut s, "INSERT INTO kv VALUES (1, 'base')");
+        srv.shutdown();
+    }
+    assert!(data.join("rustsql.auth").exists());
+    let base_manifest = rustsql::backup_data_dir_with_wal_archive(&data, &backup, Some(&archive))
+        .expect("base backup");
+    assert!(base_manifest.file_sha256.contains_key("rustsql.auth"));
+
+    // Clear archive to test empty-archive + live-WAL-only recovery!
+    for entry in fs::read_dir(&archive).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "USE appdb");
+        exec_ok(&mut s, "INSERT INTO kv VALUES (2, 'live_only')");
+        // Drop without flushing -> archive stays empty, commit is ONLY in live WAL!
+    }
+    assert!(list_archived_segments(&archive).unwrap().is_empty());
+
+    let rep = restore_backup_pitr(
+        &backup,
+        &archive,
+        &target,
+        &PitrRestoreOptions::latest().with_live_wal(data.join(WAL_FILE_NAME)),
+    )
+    .expect("PITR restore with empty archive + live WAL must succeed");
+    assert!(rep.verified);
+    assert_eq!(rep.recovery.replayed_txs, 1);
+    assert!(
+        target.join("rustsql.auth").exists(),
+        "rustsql.auth must be preserved"
+    );
+
+    let mut restored = Session::open(&target).unwrap();
+    exec_ok(&mut restored, "USE appdb");
+    assert_eq!(
+        query_rows(&mut restored, "SELECT k, v FROM kv ORDER BY k"),
+        vec![
+            vec![Value::Int(1), Value::Text("base".into())],
+            vec![Value::Int(2), Value::Text("live_only".into())],
+        ]
+    );
+}
+
+#[test]
+fn test_cli_pitr_hardening_overlap_and_gap_exit_codes() {
+    let root = TempDirGuard::new("cli_pitr_hardening");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let backup = root.path().join("backup");
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO t VALUES (1)");
+        s.flush().unwrap();
+    }
+    rustsql::backup_data_dir_with_wal_archive(&data, &backup, Some(&archive)).unwrap();
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO t VALUES (2)");
+        s.flush().unwrap();
+        exec_ok(&mut s, "INSERT INTO t VALUES (3)");
+        s.flush().unwrap();
+        exec_ok(&mut s, "INSERT INTO t VALUES (4)");
+        s.flush().unwrap();
+    }
+
+    // 1. Non-existent target_dir nested inside backup_dir or archive_dir MUST be rejected!
+    let err_in_backup = restore_backup_pitr(
+        &backup,
+        &archive,
+        backup.join("nested_nonexistent"),
+        &PitrRestoreOptions::latest(),
+    )
+    .expect_err("target inside backup_dir must fail");
+    assert!(err_in_backup.to_string().contains("overlap"));
+
+    let err_in_archive = restore_backup_pitr(
+        &backup,
+        &archive,
+        archive.join("nested_nonexistent"),
+        &PitrRestoreOptions::latest(),
+    )
+    .expect_err("target inside archive_dir must fail");
+    assert!(err_in_archive.to_string().contains("overlap"));
+
+    // 2. `--wal-archive-dir` overlapping `--data-dir` or missing `--data-dir` MUST fail!
+    cli_fails(
+        serve_command(&data, &data.join("sub_archive"))
+            .output()
+            .unwrap(),
+        2,
+        "must not overlap",
+    );
+    cli_fails(
+        cli()
+            .env("RUSTSQL_PASSWORD", "AdminSecret#1")
+            .args([
+                "serve",
+                "--port",
+                "0",
+                "--user",
+                "admin",
+                "--database",
+                "app",
+                "--wal-archive-dir",
+            ])
+            .arg(&archive)
+            .output()
+            .unwrap(),
+        2,
+        "--data-dir",
+    );
+
+    // 3. CLI flag validation: `--target-tx 0`, `--retain-from-lsn 0`, trailing-dot timestamp,
+    //    `--live-wal` / `--exclusive` without `--wal-archive`, and non-empty target refusal.
+    let target = root.path().join("target_err");
+    cli_fails(
+        cli()
+            .args(["restore", "--backup-dir"])
+            .arg(&backup)
+            .arg("--target-dir")
+            .arg(&target)
+            .arg("--wal-archive")
+            .arg(&archive)
+            .args(["--target-tx", "0"])
+            .output()
+            .unwrap(),
+        2,
+        "--target-tx must be at least 1",
+    );
+    cli_fails(
+        archive_command("archive-prune", &archive)
+            .args(["--retain-from-lsn", "0"])
+            .output()
+            .unwrap(),
+        2,
+        "--retain-from-lsn must be at least 1",
+    );
+    cli_fails(
+        cli()
+            .args(["restore", "--backup-dir"])
+            .arg(&backup)
+            .arg("--target-dir")
+            .arg(&target)
+            .arg("--wal-archive")
+            .arg(&archive)
+            .args(["--target-time", "2026-12-18T12:00:00.Z"])
+            .output()
+            .unwrap(),
+        2,
+        "empty fractional seconds",
+    );
+    cli_fails(
+        cli()
+            .args(["restore", "--backup-dir"])
+            .arg(&backup)
+            .arg("--target-dir")
+            .arg(&target)
+            .arg("--live-wal")
+            .arg(data.join(WAL_FILE_NAME))
+            .output()
+            .unwrap(),
+        2,
+        "--wal-archive",
+    );
+
+    // 4. Missing-generation gap makes CLI `archive-verify` exit non-zero (1)!
+    let metas = list_archived_segments(&archive).unwrap();
+    let mid = metas[metas.len() / 2].wal_generation;
+    fs::remove_file(archive.join(wal_archive_file_name(mid))).unwrap();
+    fs::remove_file(archive.join(wal_archive_meta_name(mid))).unwrap();
+    cli_fails(
+        archive_command("archive-verify", &archive)
+            .output()
+            .unwrap(),
+        1,
+        "missing generations",
+    );
+}
+
+#[test]
+fn test_pitr_rejects_post_restart_tx_id_reset() {
+    let root = TempDirGuard::new("pitr_txid_reset");
+    let data = root.path().join("data");
+    let archive = root.path().join("archive");
+    let backup = root.path().join("backup");
+    let target = root.path().join("target");
+
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "CREATE TABLE orders (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO orders VALUES (1)");
+        s.flush().unwrap();
+    }
+    rustsql::backup_data_dir_with_wal_archive(&data, &backup, Some(&archive)).unwrap();
+
+    // Process 1: commits tx_id=1 and tx_id=2, then checkpoints & exits cleanly.
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "INSERT INTO orders VALUES (2)");
+        exec_ok(&mut s, "INSERT INTO orders VALUES (3)");
+        s.flush().unwrap();
+    }
+    // Process 2 (fresh restart after empty WAL recycle): next_tx_id resets to 1, drops table!
+    {
+        let mut s = open_archiving_session(&data, &archive);
+        exec_ok(&mut s, "DROP TABLE orders");
+        s.flush().unwrap();
+    }
+
+    // Restoring with TargetTxId(2) MUST fail closed instead of replaying Process 2's tx_id=1 DROP!
+    let err = restore_backup_pitr(
+        &backup,
+        &archive,
+        &target,
+        &PitrRestoreOptions::to_tx_id(2, true),
+    )
+    .expect_err("post-restart tx_id reset must fail closed under TargetTxId");
+    assert!(
+        err.to_string().contains("transaction IDs reset"),
+        "expected tx_id reset error, got: {err}"
+    );
+    assert!(!target.exists() || fs::read_dir(&target).unwrap().next().is_none());
 }
