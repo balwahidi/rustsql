@@ -67,7 +67,6 @@ pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
 pub use session::{
     CatalogGuard, SERVER_VERSION, SERVER_VERSION_COMMENT, Session, SessionConfig, WarningEntry,
 };
-pub use storage::RecoveryMetrics;
 pub use storage::btree::BTreeStats;
 pub use storage::format::StorageError;
 pub use storage::lock_mgr::{
@@ -93,6 +92,7 @@ pub use storage::{
     save_persisted_wal_archive_config, sync_dir_best_effort, wal_live_snapshot_file_name,
     write_file_atomic_replace,
 };
+pub use storage::{RESTORE_IN_PROGRESS_MARKER, RecoveryMetrics};
 pub use types::{
     ColumnMeta, ColumnType, DecimalVal, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME,
     MYSQL_TYPE_DOUBLE, MYSQL_TYPE_JSON, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG,

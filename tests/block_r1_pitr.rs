@@ -19,7 +19,7 @@ use rustsql::storage::format::{
     PAGE_SIZE, PageHeader, PageType, Superblock, format_timeline_id_hex,
     stamp_page_lsn_and_checksum,
 };
-use rustsql::storage::pager::{FilePageStore, MemPageStore, PageStore};
+use rustsql::storage::pager::{FilePageStore, MemPageStore, PageStore, RESTORE_IN_PROGRESS_MARKER};
 use rustsql::storage::wal::{
     ArchivingWalStore, MemWalStore, PitrReplayer, PitrTarget, WAL_ARCHIVE_CONFIG_FILE,
     WAL_FILE_NAME, WAL_FRAME_HEADER_SIZE, WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalArchiveConfig,
@@ -3045,5 +3045,93 @@ fn test_restore_staging_never_deletes_live_target_files_when_locked_or_nonempty(
     assert!(
         fs::read_dir(&failed_empty).unwrap().next().is_none(),
         "failed restore into pre-existing empty dir must leave it empty"
+    );
+}
+
+/// Findings R4-1 & R4-2: Relative single-segment restore target (`restored`) publishes and syncs
+/// cleanly, and an interrupted publish into an existing target (`.rustsql-restore-in-progress`
+/// present before `rustsql.auth` is moved) fails closed on server startup, `Session::open`, and
+/// `open_readonly_catalog` without bootstrapping fresh accounts.
+#[test]
+fn test_restore_relative_target_and_interrupted_publish_marker_blocks_account_bootstrap() {
+    let root = TempDirGuard::new("pitr_restore_marker");
+    let src = root.path().join("src");
+    let backup = root.path().join("backup");
+    let interrupted = root.path().join("interrupted");
+    fs::create_dir_all(&interrupted).unwrap();
+
+    // 1. Seed a database with a custom account (`app_reader`) in `rustsql.auth` and back it up.
+    {
+        let mut srv = LoopbackServer::bind(
+            ServerConfig::new(0, "root", "rootpw", "app").with_data_dir(src.clone()),
+        )
+        .expect("start seed server");
+        let mut s = Session::with_shared_catalog(SessionConfig::default(), srv.catalog().clone());
+        exec_ok(&mut s, "CREATE TABLE secrets (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO secrets VALUES (7)");
+        s.flush().unwrap();
+        srv.shutdown();
+    }
+    assert!(src.join("rustsql.auth").exists());
+    backup_data_dir(&src, &backup).unwrap();
+
+    // 2. Relative single-segment target (`--to restored` with cwd = root) succeeds cleanly!
+    cli_ok(
+        restore_command(&backup, Path::new("restored"))
+            .current_dir(root.path())
+            .output()
+            .unwrap(),
+    );
+    let rel_restored = root.path().join("restored");
+    assert!(rel_restored.join("rustsql.db").exists());
+    assert!(rel_restored.join("rustsql.auth").exists());
+    assert!(!rel_restored.join(RESTORE_IN_PROGRESS_MARKER).exists());
+
+    // 3. Simulate crash mid-publish into `interrupted`: `.rustsql-restore-in-progress`,
+    //    `rustsql.db`, and `rustsql.wal` exist, while `rustsql.auth` has NOT been moved yet!
+    fs::copy(
+        rel_restored.join("rustsql.db"),
+        interrupted.join("rustsql.db"),
+    )
+    .unwrap();
+    fs::copy(
+        rel_restored.join(WAL_FILE_NAME),
+        interrupted.join(WAL_FILE_NAME),
+    )
+    .unwrap();
+    fs::write(
+        interrupted.join(RESTORE_IN_PROGRESS_MARKER),
+        b"restore-in-progress\n",
+    )
+    .unwrap();
+    assert!(!interrupted.join("rustsql.auth").exists());
+
+    // Server startup MUST fail closed and MUST NOT bootstrap a fresh `rustsql.auth`!
+    let srv_err = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "new_bootstrap_pw", "app").with_data_dir(interrupted.clone()),
+    )
+    .err()
+    .expect("server startup must refuse incomplete restore directory");
+    assert!(
+        srv_err.to_string().contains("incomplete restore"),
+        "expected incomplete restore error, got: {srv_err}"
+    );
+    assert!(
+        !interrupted.join("rustsql.auth").exists(),
+        "server must not bootstrap accounts when restore marker is present"
+    );
+
+    // Direct writable open and read-only open MUST also fail closed!
+    let sess_err = Session::open(&interrupted)
+        .expect_err("Session::open must refuse incomplete restore directory");
+    assert!(
+        sess_err.to_string().contains("incomplete restore"),
+        "{sess_err}"
+    );
+    let ro_err = open_readonly_catalog(&interrupted)
+        .expect_err("open_readonly_catalog must refuse incomplete restore directory");
+    assert!(
+        ro_err.to_string().contains("incomplete restore"),
+        "{ro_err}"
     );
 }

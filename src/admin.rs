@@ -26,6 +26,7 @@ use crate::storage::format::{
 };
 use crate::storage::pager::{
     DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES, FilePageStore, LOCK_FILE_NAME, PageStore,
+    RESTORE_IN_PROGRESS_MARKER,
 };
 use crate::storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, PitrRecoveryReport, PitrTarget, RecoveryReport,
@@ -37,7 +38,7 @@ use crate::storage::{
     archive_live_wal_snapshot_bytes, build_secondary_index_key, create_dir_all_durable,
     format_timeline_id_hex, generate_distinct_timeline_id, load_persisted_wal_archive_config,
     parse_timeline_id_hex, remove_persisted_wal_archive_config, select_layout_mode,
-    write_file_atomic_replace,
+    sync_dir_best_effort, write_file_atomic_replace,
 };
 use crate::types::{
     ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, format_datetime,
@@ -911,6 +912,12 @@ fn open_readonly_catalog_internal(
     max_cached_pages: usize,
     lock_file: Option<SharedDirLock>,
 ) -> Result<(Catalog, RecoveryReport), SqlError> {
+    if dir.join(RESTORE_IN_PROGRESS_MARKER).exists() {
+        return Err(SqlError::from(StorageError::CorruptWal(format!(
+            "data directory '{}' has an incomplete restore ({RESTORE_IN_PROGRESS_MARKER}); discard it and restore into a fresh directory",
+            dir.display()
+        ))));
+    }
     let db_path = dir.join(DB_FILE_NAME);
     if !db_path.exists() {
         return Err(SqlError::storage(format!(
@@ -4261,15 +4268,21 @@ impl RestoreStaging {
                     self.dst.display()
                 ))
             })?;
-            if let Some(parent) = self.dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-                sync_dir_if_unix(parent)?;
-            }
+            let parent = self
+                .dst
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            sync_dir_best_effort(parent).map_err(SqlError::from)?;
             self.published = true;
             return Ok(());
         }
 
-        // Pre-existing empty directory: move each verified file into `dst` while holding the
-        // exclusive `dst/rustsql.lock`. Roll back only files we moved if any rename fails.
+        // Pre-existing empty directory: write a durable `.rustsql-restore-in-progress` marker
+        // BEFORE moving any file so an interrupted publish fails closed on every storage/server
+        // open (never omitting `rustsql.auth` or exposing partial files). Move auxiliary files
+        // (`rustsql.auth`, `rustsql.wal`) before `rustsql.db`, sync the target directory, and
+        // clear the marker only after all files are durably in place.
         let mut entries: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(&self.staging_dir).map_err(|e| {
             SqlError::storage(format!(
@@ -4285,6 +4298,22 @@ impl RestoreStaging {
             })?;
             entries.push(entry.path());
         }
+        // Deterministic publish order: auxiliary files (e.g. `rustsql.auth`, `rustsql.wal`) first,
+        // `rustsql.db` last.
+        entries.sort_by(|a, b| {
+            let a_is_db = a.file_name().is_some_and(|n| n == DB_FILE_NAME);
+            let b_is_db = b.file_name().is_some_and(|n| n == DB_FILE_NAME);
+            a_is_db
+                .cmp(&b_is_db)
+                .then_with(|| a.file_name().cmp(&b.file_name()))
+        });
+
+        write_file_atomic_replace(
+            &self.dst,
+            RESTORE_IN_PROGRESS_MARKER,
+            b"restore-in-progress\n",
+        )
+        .map_err(SqlError::from)?;
 
         let mut moved: Vec<PathBuf> = Vec::with_capacity(entries.len());
         for src_path in entries {
@@ -4293,8 +4322,16 @@ impl RestoreStaging {
             };
             let dst_path = self.dst.join(name);
             if let Err(e) = fs::rename(&src_path, &dst_path) {
+                let mut all_rolled_back = true;
                 for prev in moved.iter().rev() {
-                    let _ = fs::remove_file(prev);
+                    if fs::remove_file(prev).is_err() {
+                        all_rolled_back = false;
+                    }
+                }
+                if all_rolled_back {
+                    let _ = sync_dir_best_effort(&self.dst);
+                    let _ = fs::remove_file(self.dst.join(RESTORE_IN_PROGRESS_MARKER));
+                    let _ = sync_dir_best_effort(&self.dst);
                 }
                 return Err(SqlError::storage(format!(
                     "failed to publish '{}' into '{}': {e}",
@@ -4305,7 +4342,15 @@ impl RestoreStaging {
             moved.push(dst_path);
         }
         let _ = fs::remove_dir(&self.staging_dir);
-        sync_dir_if_unix(&self.dst)?;
+        sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
+        fs::remove_file(self.dst.join(RESTORE_IN_PROGRESS_MARKER)).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to clear restore marker '{}' in '{}': {e}",
+                RESTORE_IN_PROGRESS_MARKER,
+                self.dst.display()
+            ))
+        })?;
+        sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
         self.published = true;
         if let Some(lock_file) = self.dst_lock.take() {
             let _ = lock_file.unlock();

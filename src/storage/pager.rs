@@ -74,6 +74,11 @@ pub const DB_FILE_NAME: &str = "rustsql.db";
 /// Exclusive directory lock file name inside a RustSQL data directory.
 pub const LOCK_FILE_NAME: &str = "rustsql.lock";
 
+/// Durable marker placed inside a pre-existing restore target directory while restored files
+/// (such as `rustsql.auth`, `rustsql.wal`, and `rustsql.db`) are being published into place.
+/// Any storage open that observes this marker under the directory lock fails closed.
+pub const RESTORE_IN_PROGRESS_MARKER: &str = ".rustsql-restore-in-progress";
+
 /// Clean page-level I/O abstraction so Stage 4's Redo WAL and deterministic `FaultDisk`
 /// slot cleanly underneath `Pager` without changing storage engine logic.
 pub trait PageStore: Send {
@@ -151,6 +156,14 @@ impl FilePageStore {
             Err(TryLockError::Error(err)) => {
                 return Err(StorageError::Io(err));
             }
+        }
+
+        if dir.join(RESTORE_IN_PROGRESS_MARKER).exists() {
+            let _ = lock_file.unlock();
+            return Err(StorageError::CorruptWal(format!(
+                "data directory '{}' has an incomplete restore ({RESTORE_IN_PROGRESS_MARKER}); discard it and restore into a fresh directory",
+                dir.display()
+            )));
         }
 
         // Write diagnostic PID into the lock file (best-effort; OS lock enforces exclusivity).

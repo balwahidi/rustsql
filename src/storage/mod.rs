@@ -23,6 +23,7 @@ pub use crate::storage::format::{
     format_timeline_id_hex, generate_distinct_timeline_id, generate_timeline_id,
     parse_timeline_id_hex,
 };
+pub use crate::storage::pager::RESTORE_IN_PROGRESS_MARKER;
 pub use crate::storage::wal::{
     PersistedWalArchiveConfig, PitrReplayer, WAL_ARCHIVE_CONFIG_FILE, WAL_LIVE_SNAPSHOT_SUFFIX,
     archive_live_wal_snapshot_bytes, create_dir_all_durable, encode_checkpoint_with_timeline_frame,
