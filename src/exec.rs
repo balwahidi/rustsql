@@ -13730,7 +13730,9 @@ fn plan_join_step<'a>(
     ctx: EvalCtx<'_>,
     params: &[Value],
 ) -> Result<JoinStepPlan<'a>, SqlError> {
-    if ctx.config.force_full_scan || !allow_optimized_join {
+    let has_user_var_assign = on_expr.is_some_and(expr_has_user_var_assign)
+        || (all_inner_joins && where_terms.iter().any(|t| expr_has_user_var_assign(t)));
+    if ctx.config.force_full_scan || !allow_optimized_join || has_user_var_assign {
         return Ok(JoinStepPlan {
             join_idx,
             on_chain_start,
@@ -16762,7 +16764,15 @@ fn build_plan<'a>(
 
     let needed = collect_all_needed_cols(stmt, expanded, &scope);
     let has_right_join = stmt.joins.iter().any(|j| j.join_type == JoinType::Right);
-    let base_where = if has_right_join {
+    let has_join_or_where_user_var_assign = stmt
+        .joins
+        .iter()
+        .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign))
+        || stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(expr_has_user_var_assign);
+    let base_where = if has_right_join || has_join_or_where_user_var_assign {
         None
     } else {
         stmt.where_clause.as_ref()
@@ -16816,7 +16826,7 @@ fn build_plan<'a>(
             on_scope.as_ref(),
             &scope,
             all_inner_joins,
-            !has_comma_then_right,
+            !has_comma_then_right && !has_join_or_where_user_var_assign,
             &where_terms,
             &needed[t_idx],
             ctx,
@@ -18999,6 +19009,14 @@ fn execute_select_inner(
                 .take_while(|k| !k.is_comma)
                 .any(|k| k.join_type == JoinType::Right)
     });
+    let has_join_or_where_user_var_assign = stmt
+        .joins
+        .iter()
+        .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign))
+        || stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(expr_has_user_var_assign);
     let mut base_only_terms: Vec<&Expr<'_>> = Vec::new();
     let mut inner_only_terms: Vec<Vec<&Expr<'_>>> = vec![Vec::new(); stmt.joins.len()];
     let mut post_join_terms_indexed: Vec<(usize, &Expr<'_>)> = Vec::new();
@@ -19007,7 +19025,7 @@ fn execute_select_inner(
             if base_order_mode == BaseScanOrderMode::None {
                 flatten_and_terms(w, &mut base_only_terms);
             }
-        } else if has_right_join {
+        } else if has_right_join || has_join_or_where_user_var_assign {
             let mut terms = Vec::new();
             flatten_and_terms(w, &mut terms);
             for (w_idx, term) in terms.into_iter().enumerate() {
@@ -19047,8 +19065,13 @@ fn execute_select_inner(
     }
     let post_join_terms: Vec<&Expr<'_>> = post_join_terms_indexed.iter().map(|&(_, e)| e).collect();
 
-    // Push a single `col IS NULL` / `col IS NOT NULL` base filter directly into raw-byte row scan.
-    let pushed_base_filter = extract_raw_col_filter(&mut base_only_terms, &plan.scope);
+    // Push a single `col IS NULL` / `col IS NOT NULL` base filter directly into raw-byte row scan
+    // (skip when WHERE/ON assigns user variables so predicate evaluation order stays strictly left-to-right).
+    let pushed_base_filter = if has_join_or_where_user_var_assign {
+        None
+    } else {
+        extract_raw_col_filter(&mut base_only_terms, &plan.scope)
+    };
 
     let exists_target_rows: Option<usize> = if exists_early_stop {
         let offset = stmt.limit.map_or(0, |l| l.offset);
@@ -20361,11 +20384,34 @@ fn execute_select_inner(
 
     // Fast Streaming Bounded Top-K Heap Sort (`ORDER BY ... LIMIT K` where `2*K < N && K <= 8192`):
     // scans all rows with zero allocations on direct columns and projects ONLY the `<= lim.count`
-    // winning rows!
-    let select_has_user_var_assign = expanded.iter().any(|it| match it.kind {
-        ExpandedSelectKind::Expr(e) => expr_has_user_var_assign(e),
-        ExpandedSelectKind::ColumnGlobal(_) => false,
+    // winning rows. Only defer projection when every SELECT item is side-effect-free and infallible
+    // (no scalar subqueries, casts, functions, arithmetic, or user-var assignments) so runtime
+    // errors on discarded rows (e.g. scalar subquery cardinality 1242) are never hidden!
+    let expr_is_infallible_simple = |e: &Expr<'_>| {
+        matches!(
+            &e.kind,
+            ExprKind::NullLit
+                | ExprKind::BoolLit(_)
+                | ExprKind::IntLit(_)
+                | ExprKind::DecLit(_)
+                | ExprKind::StrLit(_)
+                | ExprKind::HexLit(_)
+                | ExprKind::Placeholder(_)
+                | ExprKind::Column { .. }
+                | ExprKind::SysVar { .. }
+                | ExprKind::UserVar(_)
+                | ExprKind::CurrentUser
+                | ExprKind::ConnectionId
+        )
+    };
+    let select_projection_safe_to_defer = expanded.iter().all(|it| match it.kind {
+        ExpandedSelectKind::ColumnGlobal(_) => true,
+        ExpandedSelectKind::Expr(e) => expr_is_infallible_simple(e),
     });
+    let order_by_safe_to_skip = stmt
+        .order_by
+        .iter()
+        .all(|ob| expr_is_infallible_simple(&ob.expr));
     let order_has_user_var_assign = stmt
         .order_by
         .iter()
@@ -20377,11 +20423,11 @@ fn execute_select_inner(
         && !plan.has_window
         && stmt.having.is_none()
         && exists_target_rows.is_none()
-        && !select_has_user_var_assign
+        && select_projection_safe_to_defer
         && !order_has_user_var_assign
         && let Some(lim) = stmt.limit
     {
-        if lim.count == 0 {
+        if lim.count == 0 && order_by_safe_to_skip {
             if let Some(tel) = telemetry.as_deref_mut() {
                 tel.sort = Some(OpTiming::from_elapsed(Duration::ZERO, 0, 1));
                 tel.used_top_k_sort = true;
@@ -27479,6 +27525,14 @@ fn build_select_plan_tree(
                 .take_while(|k| !k.is_comma)
                 .any(|k| k.join_type == JoinType::Right)
     });
+    let has_join_or_where_user_var_assign = stmt
+        .joins
+        .iter()
+        .any(|j| j.on.as_ref().is_some_and(expr_has_user_var_assign))
+        || stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(expr_has_user_var_assign);
     let mut base_only_terms: Vec<&Expr<'_>> = Vec::new();
     let mut inner_only_terms: Vec<Vec<&Expr<'_>>> = vec![Vec::new(); stmt.joins.len()];
     let mut post_join_terms_indexed: Vec<(usize, &Expr<'_>)> = Vec::new();
@@ -27487,7 +27541,7 @@ fn build_select_plan_tree(
             if base_order_mode == BaseScanOrderMode::None {
                 flatten_and_terms(w, &mut base_only_terms);
             }
-        } else if has_right_join {
+        } else if has_right_join || has_join_or_where_user_var_assign {
             let mut terms = Vec::new();
             flatten_and_terms(w, &mut terms);
             for (w_idx, term) in terms.into_iter().enumerate() {

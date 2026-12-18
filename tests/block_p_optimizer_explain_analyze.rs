@@ -2303,3 +2303,98 @@ fn block_p_audit_regressions_all_8_findings() {
     drop(stream);
     srv.shutdown();
 }
+
+#[test]
+fn block_p_pr11_devin_review_three_regressions() {
+    run_on_all_backends("b_p_devin_r1", |s, backend| {
+        exec_ok(s, "CREATE TABLE dv_a (id INT PRIMARY KEY, k INT, val INT)");
+        exec_ok(s, "CREATE TABLE dv_b (id INT PRIMARY KEY, k INT, val INT)");
+        exec_ok(
+            s,
+            "INSERT INTO dv_a VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)",
+        );
+        exec_ok(
+            s,
+            "INSERT INTO dv_b VALUES (11, 10, 100), (22, 20, 999), (33, 30, 300)",
+        );
+
+        // BUG_0001: Inner-table filter reading @target assigned by an earlier WHERE conjunct
+        // must NOT be pushed before the assignment.
+        let sql_where_var = "SELECT a.id, b.id FROM dv_a a JOIN dv_b b ON a.k = b.k \
+                             WHERE (@target := a.val) > 0 AND b.val = @target ORDER BY a.id";
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @target = 0");
+        let opt_where = query_rows(s, sql_where_var);
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @target = 0");
+        let scan_where = query_rows(s, sql_where_var);
+        s.config_mut().force_full_scan = false;
+        assert_eq!(opt_where, scan_where, "BUG_0001 parity on {backend}");
+        assert_eq!(
+            opt_where,
+            vec![
+                vec![Value::Int(1), Value::Int(11)],
+                vec![Value::Int(3), Value::Int(33)],
+            ],
+            "BUG_0001 expected rows on {backend}"
+        );
+
+        // BUG_0002: Hash probe must NOT run before an ON conjunct that assigns @k.
+        let sql_on_var = "SELECT a.id, b.id FROM dv_a a JOIN dv_b b \
+                          ON (@k := a.k) > 0 AND b.k = @k ORDER BY a.id";
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @k = 0");
+        let opt_on = query_rows(s, sql_on_var);
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @k = 0");
+        let scan_on = query_rows(s, sql_on_var);
+        s.config_mut().force_full_scan = false;
+        assert_eq!(opt_on, scan_on, "BUG_0002 parity on {backend}");
+        assert_eq!(
+            opt_on,
+            vec![
+                vec![Value::Int(1), Value::Int(11)],
+                vec![Value::Int(2), Value::Int(22)],
+                vec![Value::Int(3), Value::Int(33)],
+            ],
+            "BUG_0002 expected rows on {backend}"
+        );
+
+        // BUG_0003: Top-K / LIMIT 0 must NOT hide scalar subquery cardinality error (1242)
+        // triggered by a discarded low-ranking row (in either SELECT or ORDER BY)!
+        exec_ok(s, "CREATE TABLE dv_tk (id INT PRIMARY KEY, score INT)");
+        exec_ok(
+            s,
+            "CREATE TABLE dv_multi (id INT PRIMARY KEY, k INT, v INT)",
+        );
+        exec_ok(
+            s,
+            "INSERT INTO dv_tk VALUES (1, 100), (2, 90), (3, 80), (4, 70), (5, 60), (6, 10)",
+        );
+        // Only row id=6 (lowest score, outside Top-1!) has 2 rows in dv_multi.
+        exec_ok(
+            s,
+            "INSERT INTO dv_multi VALUES (1, 1, 10), (2, 6, 61), (3, 6, 62)",
+        );
+        for lim_sql in [
+            "SELECT id, (SELECT m.v FROM dv_multi m WHERE m.k = dv_tk.id) FROM dv_tk ORDER BY score DESC LIMIT 1",
+            "SELECT id, (SELECT m.v FROM dv_multi m WHERE m.k = dv_tk.id) FROM dv_tk ORDER BY score DESC LIMIT 0",
+            "SELECT id FROM dv_tk ORDER BY (SELECT m.v FROM dv_multi m WHERE m.k = dv_tk.id) DESC LIMIT 1",
+            "SELECT id FROM dv_tk ORDER BY (SELECT m.v FROM dv_multi m WHERE m.k = dv_tk.id) DESC LIMIT 0",
+        ] {
+            s.config_mut().force_full_scan = false;
+            let opt_err = s.execute_one(lim_sql).unwrap_err();
+            s.config_mut().force_full_scan = true;
+            let scan_err = s.execute_one(lim_sql).unwrap_err();
+            s.config_mut().force_full_scan = false;
+            assert_eq!(
+                opt_err.errno, 1242,
+                "BUG_0003 must raise 1242 for `{lim_sql}` on {backend}, got {opt_err}"
+            );
+            assert_eq!(
+                opt_err.errno, scan_err.errno,
+                "BUG_0003 error parity for `{lim_sql}` on {backend}"
+            );
+        }
+    });
+}
