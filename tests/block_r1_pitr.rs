@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use rustsql::admin::{
     PitrRestoreOptions, archive_live_wal_snapshot, backup_data_dir,
-    backup_data_dir_with_wal_archive, disable_wal_archiving, open_locked_readonly_catalog,
-    parse_pitr_timestamp_utc, prune_wal_archive_dir, restore_backup, restore_backup_pitr,
-    verify_wal_archive_dir,
+    backup_data_dir_with_wal_archive, disable_wal_archiving, doctor_report,
+    export_logical_sql_from_dir, integrity_check, open_locked_readonly_catalog,
+    open_readonly_catalog, parse_pitr_timestamp_utc, prune_wal_archive_dir, restore_backup,
+    restore_backup_pitr, verify_wal_archive_dir,
 };
 use rustsql::storage::format::{
     PAGE_SIZE, PageHeader, PageType, Superblock, format_timeline_id_hex,
@@ -2870,5 +2871,179 @@ fn test_backup_without_archive_flag_rejects_overlap_with_persisted_empty_archive
     assert!(
         fs::read_dir(&archive).unwrap().next().is_none(),
         "archive dir must still be completely empty after rejected CLI backup"
+    );
+}
+
+// ============================================================================
+// PR #14 Devin Review Round-3 Hardening Regression Tests (Findings R3-1 - R3-2)
+// ============================================================================
+
+/// Finding R3-1: `open_readonly_catalog`, `export_logical_sql_from_dir`, `integrity_check`, and
+/// `rustsql dump` all acquire and retain a shared directory lock across the full operation so a
+/// live writer/server checkpoint can never produce an inconsistent split-transaction SQL dump.
+#[test]
+fn test_readonly_dump_and_check_refuse_live_writer_lock_preventing_split_snapshots() {
+    let root = TempDirGuard::new("pitr_dump_shared_lock");
+    let data = root.path().join("data");
+
+    let mut live = Session::open(&data).unwrap();
+    exec_ok(
+        &mut live,
+        "CREATE TABLE acct_a (id INT PRIMARY KEY, bal INT)",
+    );
+    exec_ok(
+        &mut live,
+        "CREATE TABLE acct_b (id INT PRIMARY KEY, bal INT)",
+    );
+    exec_ok(&mut live, "INSERT INTO acct_a VALUES (1, 100)");
+    exec_ok(&mut live, "INSERT INTO acct_b VALUES (1, 100)");
+    live.flush().unwrap();
+
+    // While live writer holds exclusive lock, every offline read-only API & CLI dump MUST refuse!
+    let err_ro = open_readonly_catalog(&data)
+        .expect_err("open_readonly_catalog must refuse while writer holds lock");
+    assert!(err_ro.to_string().contains("already locked"), "{err_ro}");
+
+    let err_dump = export_logical_sql_from_dir(&data)
+        .expect_err("export_logical_sql_from_dir must refuse while writer holds lock");
+    assert!(
+        err_dump.to_string().contains("already locked"),
+        "{err_dump}"
+    );
+
+    let err_check =
+        integrity_check(&data).expect_err("integrity_check must refuse while writer holds lock");
+    assert!(
+        err_check.to_string().contains("already locked"),
+        "{err_check}"
+    );
+
+    cli_fails(
+        cli()
+            .args(["dump", "--data-dir"])
+            .arg(&data)
+            .output()
+            .unwrap(),
+        1,
+        "already locked",
+    );
+
+    // Doctor reports DIRECTORY_LOCKED warning rather than falsely calling a live DB corrupt.
+    let doc = doctor_report(&data).expect("doctor succeeds with locked warning");
+    assert!(
+        doc.findings.iter().any(|f| f.code == "DIRECTORY_LOCKED"),
+        "expected DIRECTORY_LOCKED finding, got: {:?}",
+        doc.findings
+    );
+
+    // Once writer releases lock, dump & check succeed cleanly without mutating source files.
+    drop(live);
+    let db_before = fs::read(data.join("rustsql.db")).unwrap();
+    let wal_before = fs::read(data.join(WAL_FILE_NAME)).unwrap();
+
+    let sql = export_logical_sql_from_dir(&data).expect("dump succeeds when unlocked");
+    assert!(sql.contains("INSERT INTO `acct_a`") && sql.contains("INSERT INTO `acct_b`"));
+    assert!(integrity_check(&data).expect("check succeeds").ok);
+    assert_eq!(fs::read(data.join("rustsql.db")).unwrap(), db_before);
+    assert_eq!(fs::read(data.join(WAL_FILE_NAME)).unwrap(), wal_before);
+}
+
+/// Finding R3-2: Both `restore_backup` and `restore_backup_pitr` stage inside an exclusively
+/// owned directory and publish atomically, so a target directory locked by a running server is
+/// never modified or deleted on failure, and successful restores leave zero staging debris.
+#[test]
+fn test_restore_staging_never_deletes_live_target_files_when_locked_or_nonempty() {
+    let root = TempDirGuard::new("pitr_restore_staging");
+    let src = root.path().join("src");
+    let arch = root.path().join("arch");
+    let backup = root.path().join("backup");
+    let live_target = root.path().join("live_target");
+    let fresh_target = root.path().join("fresh_target");
+    let pre_existing_empty = root.path().join("pre_existing_empty");
+    let failed_empty = root.path().join("failed_empty");
+    fs::create_dir_all(&pre_existing_empty).unwrap();
+    fs::create_dir_all(&failed_empty).unwrap();
+
+    {
+        let mut s = open_archiving_session(&src, &arch);
+        exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(16))");
+        exec_ok(&mut s, "INSERT INTO t VALUES (1, 'seed')");
+        s.flush().unwrap();
+    }
+    backup_data_dir_with_wal_archive(&src, &backup, Some(&arch)).unwrap();
+    {
+        let mut s = open_archiving_session(&src, &arch);
+        exec_ok(&mut s, "INSERT INTO t VALUES (2, 'after')");
+        s.flush().unwrap();
+    }
+
+    // 1. Live server/session running in `live_target`: both plain & PITR restore MUST fail closed
+    //    without touching or deleting ANY file inside `live_target`!
+    let mut live_session = Session::open(&live_target).unwrap();
+    exec_ok(&mut live_session, "CREATE TABLE prod (id INT PRIMARY KEY)");
+    exec_ok(&mut live_session, "INSERT INTO prod VALUES (999)");
+
+    assert!(restore_backup(&backup, &live_target).is_err());
+    assert!(
+        restore_backup_pitr(&backup, &arch, &live_target, &PitrRestoreOptions::latest()).is_err()
+    );
+    assert!(live_target.join("rustsql.db").exists());
+    assert!(live_target.join(WAL_FILE_NAME).exists());
+    assert_eq!(
+        query_rows(&mut live_session, "SELECT id FROM prod"),
+        vec![vec![Value::Int(999)]]
+    );
+    drop(live_session);
+
+    // 2. Successful plain restore into a brand-new path (`fresh_target`) and PITR restore into a
+    //    pre-existing empty directory (`pre_existing_empty`) leave zero staging directories behind.
+    let rep_plain = restore_backup(&backup, &fresh_target).expect("plain restore to new path");
+    assert!(rep_plain.verified);
+    assert!(
+        !fs::read_dir(root.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rustsql-restore-stage-")),
+        "no staging sibling directory may remain after publish"
+    );
+
+    let rep_pitr = restore_backup_pitr(
+        &backup,
+        &arch,
+        &pre_existing_empty,
+        &PitrRestoreOptions::latest(),
+    )
+    .expect("PITR restore into pre-existing empty dir");
+    assert!(rep_pitr.verified);
+    assert!(
+        !fs::read_dir(&pre_existing_empty)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rustsql-restore-stage-")),
+        "no staging subdirectory may remain inside pre-existing target after publish"
+    );
+
+    // 3. Failed PITR restore (unreached future LSN) into `failed_empty` cleans up ONLY staging
+    //    and leaves `failed_empty` completely empty!
+    let err_fail = restore_backup_pitr(
+        &backup,
+        &arch,
+        &failed_empty,
+        &PitrRestoreOptions::to_lsn(999_999, true),
+    )
+    .expect_err("unreached LSN must fail");
+    assert!(
+        err_fail.to_string().contains("was not reached"),
+        "{err_fail}"
+    );
+    assert!(
+        fs::read_dir(&failed_empty).unwrap().next().is_none(),
+        "failed restore into pre-existing empty dir must leave it empty"
     );
 }

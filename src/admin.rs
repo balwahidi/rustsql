@@ -34,9 +34,10 @@ use crate::storage::wal::{
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
-    archive_live_wal_snapshot_bytes, build_secondary_index_key, format_timeline_id_hex,
-    generate_distinct_timeline_id, load_persisted_wal_archive_config, parse_timeline_id_hex,
-    remove_persisted_wal_archive_config, select_layout_mode, write_file_atomic_replace,
+    archive_live_wal_snapshot_bytes, build_secondary_index_key, create_dir_all_durable,
+    format_timeline_id_hex, generate_distinct_timeline_id, load_persisted_wal_archive_config,
+    parse_timeline_id_hex, remove_persisted_wal_archive_config, select_layout_mode,
+    write_file_atomic_replace,
 };
 use crate::types::{
     ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, format_datetime,
@@ -944,13 +945,17 @@ fn open_readonly_catalog_internal(
     Ok((Catalog::from_persistent_store(store), report))
 }
 
-/// Opens a persistent data directory strictly read-only with bounded memory (disk-backed read-only
-/// `File` handles + in-memory overlay for WAL-replayed pages) without creating, locking, or
-/// modifying any file on disk.
+/// Opens a persistent data directory strictly read-only under a shared OS lock on `rustsql.lock`,
+/// using bounded memory (disk-backed read-only `File` handles + in-memory overlay for WAL-replayed
+/// pages) without modifying `rustsql.db` or `rustsql.wal`.
+///
+/// Fails closed with `StorageError::DirectoryLocked` if an active writer/server holds the exclusive
+/// directory lock, preserving point-in-time snapshot isolation for `dump`, `check`, `status`,
+/// `doctor`, and `migrate-preview` without full-database memory loading.
 pub fn open_readonly_catalog(
     data_dir: impl AsRef<Path>,
 ) -> Result<(Catalog, RecoveryReport), SqlError> {
-    open_readonly_catalog_internal(data_dir.as_ref(), DEFAULT_MAX_CACHED_PAGES, None)
+    open_locked_readonly_catalog(data_dir, DEFAULT_MAX_CACHED_PAGES)
 }
 
 /// Opens a persistent data directory strictly read-only under a shared OS lock on `rustsql.lock`,
@@ -3761,97 +3766,89 @@ pub fn restore_backup(
         }
     }
 
-    // 2. Copy verified files into target_dir (cleaning up dst cleanly on any subsequent failure).
-    let dst_existed = dst.exists();
-    fs::create_dir_all(dst).map_err(|e| {
-        SqlError::storage(format!(
-            "failed to create restore target directory '{}': {e}",
-            dst.display()
-        ))
-    })?;
+    // 2. Restore, verify, fork timeline, and reset WAL inside an exclusively owned staging
+    //    directory, publishing into `target_dir` only after every check succeeds.
+    let staging = RestoreStaging::new(dst)?;
+    let work = staging.path();
 
-    let restore_result: Result<RestoreReport, SqlError> = (|| {
-        for filename in manifest.file_sha256.keys() {
-            copy_and_sync_file(&src.join(filename), &dst.join(filename))?;
-        }
-        sync_dir_if_unix(dst)?;
-
-        // 3. Open restored catalog (running full WAL recovery), verify page/B+tree/index integrity,
-        //    verify FK referential integrity, assert 100% digest match, and durably checkpoint!
-        let (actual_digests, actual_total_rows) = {
-            let mut catalog = Catalog::open(dst)?;
-            catalog.verify_integrity().map_err(SqlError::from)?;
-            let fk_violations = verify_foreign_keys(&mut catalog)?;
-            if !fk_violations.is_empty() {
-                return Err(SqlError::storage(format!(
-                    "restored database failed foreign key integrity check ({} violations)",
-                    fk_violations.len()
-                )));
-            }
-            let actual_digests =
-                compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
-            if actual_digests != manifest.table_digests {
-                return Err(SqlError::storage(
-                    "restored database table schema/row digests do not match backup manifest",
-                ));
-            }
-            let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
-            if actual_total_rows != manifest.total_rows {
-                return Err(SqlError::storage(format!(
-                    "restored database row count {actual_total_rows} != manifest total_rows {}",
-                    manifest.total_rows
-                )));
-            }
-            catalog.flush()?;
-            (actual_digests, actual_total_rows)
-        }; // Catalog dropped & OS directory lock released cleanly!
-
-        // 4. Fork restored Page 0 onto a fresh distinct 128-bit timeline ID and reset rustsql.wal
-        //    so this writable restored copy can never mix WAL archives with the source timeline.
-        let dst_wal = dst.join(WAL_FILE_NAME);
-        let disk_wal_gen = if dst_wal.exists() {
-            read_wal_file_generation(&dst_wal)?.unwrap_or(1)
-        } else {
-            1
-        };
-        let next_wal_gen = disk_wal_gen
-            .max(manifest.wal_generation.unwrap_or(1))
-            .checked_add(1)
-            .ok_or_else(|| SqlError::storage("WAL generation overflow"))?
-            .max(2);
-        {
-            let mut page_store = FilePageStore::open(dst).map_err(SqlError::from)?;
-            let mut page0 = Box::new([0u8; PAGE_SIZE]);
-            page_store
-                .read_page(0, &mut page0)
-                .map_err(SqlError::from)?;
-            let (mut sb, hdr) =
-                Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
-            let prev_tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
-            sb.timeline_id = generate_distinct_timeline_id(prev_tid);
-            let stamped = sb.encode_page_with_lsn(hdr.lsn);
-            page_store.write_page(0, &stamped).map_err(SqlError::from)?;
-            page_store.sync_all().map_err(SqlError::from)?;
-            write_fresh_wal_header(dst, next_wal_gen)?;
-        }
-
-        Ok(RestoreReport {
-            backup_dir: src.to_path_buf(),
-            target_dir: dst.to_path_buf(),
-            files_verified: manifest.file_sha256.len(),
-            tables_verified: actual_digests.len(),
-            total_rows: actual_total_rows,
-            table_digests: actual_digests,
-            integrity_ok: true,
-            fk_integrity_ok: true,
-            verified: true,
-        })
-    })();
-
-    if restore_result.is_err() {
-        cleanup_failed_restore_dir(dst, dst_existed);
+    for filename in manifest.file_sha256.keys() {
+        copy_and_sync_file(&src.join(filename), &work.join(filename))?;
     }
-    restore_result
+    sync_dir_if_unix(work)?;
+
+    // 3. Open staged catalog (running full WAL recovery), verify page/B+tree/index integrity,
+    //    verify FK referential integrity, assert 100% digest match, and durably checkpoint!
+    let (actual_digests, actual_total_rows) = {
+        let mut catalog = Catalog::open(work)?;
+        catalog.verify_integrity().map_err(SqlError::from)?;
+        let fk_violations = verify_foreign_keys(&mut catalog)?;
+        if !fk_violations.is_empty() {
+            return Err(SqlError::storage(format!(
+                "restored database failed foreign key integrity check ({} violations)",
+                fk_violations.len()
+            )));
+        }
+        let actual_digests =
+            compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
+        if actual_digests != manifest.table_digests {
+            return Err(SqlError::storage(
+                "restored database table schema/row digests do not match backup manifest",
+            ));
+        }
+        let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
+        if actual_total_rows != manifest.total_rows {
+            return Err(SqlError::storage(format!(
+                "restored database row count {actual_total_rows} != manifest total_rows {}",
+                manifest.total_rows
+            )));
+        }
+        catalog.flush()?;
+        (actual_digests, actual_total_rows)
+    }; // Catalog dropped & staging lock released cleanly!
+
+    // 4. Fork staged Page 0 onto a fresh distinct 128-bit timeline ID and reset rustsql.wal
+    //    so this writable restored copy can never mix WAL archives with the source timeline.
+    let work_wal = work.join(WAL_FILE_NAME);
+    let disk_wal_gen = if work_wal.exists() {
+        read_wal_file_generation(&work_wal)?.unwrap_or(1)
+    } else {
+        1
+    };
+    let next_wal_gen = disk_wal_gen
+        .max(manifest.wal_generation.unwrap_or(1))
+        .checked_add(1)
+        .ok_or_else(|| SqlError::storage("WAL generation overflow"))?
+        .max(2);
+    {
+        let mut page_store = FilePageStore::open(work).map_err(SqlError::from)?;
+        let mut page0 = Box::new([0u8; PAGE_SIZE]);
+        page_store
+            .read_page(0, &mut page0)
+            .map_err(SqlError::from)?;
+        let (mut sb, hdr) =
+            Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
+        let prev_tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
+        sb.timeline_id = generate_distinct_timeline_id(prev_tid);
+        let stamped = sb.encode_page_with_lsn(hdr.lsn);
+        page_store.write_page(0, &stamped).map_err(SqlError::from)?;
+        page_store.sync_all().map_err(SqlError::from)?;
+        write_fresh_wal_header(work, next_wal_gen)?;
+    }
+
+    // 5. Publish the verified, timeline-forked database atomically into `target_dir`.
+    staging.publish()?;
+
+    Ok(RestoreReport {
+        backup_dir: src.to_path_buf(),
+        target_dir: dst.to_path_buf(),
+        files_verified: manifest.file_sha256.len(),
+        tables_verified: actual_digests.len(),
+        total_rows: actual_total_rows,
+        table_digests: actual_digests,
+        integrity_ok: true,
+        fk_integrity_ok: true,
+        verified: true,
+    })
 }
 
 /// Verifies `backup_dir` by restoring it into a fresh temporary directory, validating all file
@@ -4121,16 +4118,228 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
 }
 
-fn cleanup_failed_restore_dir(dst: &Path, dst_existed: bool) {
-    if !dst_existed {
-        let _ = fs::remove_dir_all(dst);
-    } else if let Ok(entries) = fs::read_dir(dst) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = fs::remove_dir_all(p);
-            } else {
-                let _ = fs::remove_file(p);
+/// Exclusively owned staging directory for `restore_backup` and `restore_backup_pitr`.
+///
+/// - When `target_dir` does not yet exist, stages inside a private sibling directory and publishes
+///   atomically via `fs::rename(staging_dir, target_dir)` only after verification & timeline fork.
+/// - When `target_dir` already exists as an empty directory, acquires and holds an exclusive OS
+///   lock on `target_dir/rustsql.lock` from before creating the private staging subdirectory until
+///   after publishing the finished files (or rolling back only the private staging subdirectory),
+///   guaranteeing no concurrent server can open half-restored files and restore cleanup can never
+///   delete another process's files.
+struct RestoreStaging {
+    dst: PathBuf,
+    dst_existed: bool,
+    staging_dir: PathBuf,
+    dst_lock: Option<File>,
+    published: bool,
+}
+
+impl RestoreStaging {
+    fn new(dst: &Path) -> Result<Self, SqlError> {
+        let mut rand_bytes = [0u8; 8];
+        let _ = getrandom::getrandom(&mut rand_bytes);
+        let suffix = u64::from_le_bytes(rand_bytes);
+        let seq = VERIFY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_name = format!(
+            ".rustsql-restore-stage-{}_{}_{:016x}",
+            std::process::id(),
+            seq,
+            suffix
+        );
+
+        if dst.exists() {
+            let lock_path = dst.join(LOCK_FILE_NAME);
+            let mut lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to open restore lock '{}': {e}",
+                        lock_path.display()
+                    ))
+                })?;
+            match lock_file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    return Err(SqlError::from(StorageError::DirectoryLocked(
+                        dst.to_path_buf(),
+                    )));
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err(SqlError::from(StorageError::Io(err)));
+                }
+            }
+            // Verify under the exclusive lock that no other files exist in `dst`.
+            let has_other_entries = fs::read_dir(dst)
+                .map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to inspect restore target directory '{}': {e}",
+                        dst.display()
+                    ))
+                })?
+                .any(|entry| {
+                    entry
+                        .map(|e| e.file_name() != LOCK_FILE_NAME)
+                        .unwrap_or(true)
+                });
+            if has_other_entries {
+                let _ = lock_file.unlock();
+                return Err(SqlError::storage(format!(
+                    "restore target directory '{}' is not empty (refusing to overwrite existing files)",
+                    dst.display()
+                )));
+            }
+            let _ = lock_file.set_len(0);
+            let _ = lock_file.seek(SeekFrom::Start(0));
+            let _ = writeln!(lock_file, "{}", std::process::id());
+            let _ = lock_file.flush();
+
+            let staging_dir = dst.join(&stage_name);
+            fs::create_dir(&staging_dir).map_err(|e| {
+                let _ = lock_file.unlock();
+                SqlError::storage(format!(
+                    "failed to create restore staging directory '{}': {e}",
+                    staging_dir.display()
+                ))
+            })?;
+            Ok(Self {
+                dst: dst.to_path_buf(),
+                dst_existed: true,
+                staging_dir,
+                dst_lock: Some(lock_file),
+                published: false,
+            })
+        } else {
+            let parent = dst
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            create_dir_all_durable(parent).map_err(SqlError::from)?;
+            let staging_dir = parent.join(&stage_name);
+            fs::create_dir(&staging_dir).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to create restore staging directory '{}': {e}",
+                    staging_dir.display()
+                ))
+            })?;
+            Ok(Self {
+                dst: dst.to_path_buf(),
+                dst_existed: false,
+                staging_dir,
+                dst_lock: None,
+                published: false,
+            })
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    fn publish(mut self) -> Result<(), SqlError> {
+        let stage_lock = self.staging_dir.join(LOCK_FILE_NAME);
+        match fs::remove_file(&stage_lock) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SqlError::storage(format!(
+                    "failed to remove staging lock '{}': {e}",
+                    stage_lock.display()
+                )));
+            }
+        }
+
+        if !self.dst_existed {
+            fs::rename(&self.staging_dir, &self.dst).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to publish restored database from '{}' to '{}': {e}",
+                    self.staging_dir.display(),
+                    self.dst.display()
+                ))
+            })?;
+            if let Some(parent) = self.dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+                sync_dir_if_unix(parent)?;
+            }
+            self.published = true;
+            return Ok(());
+        }
+
+        // Pre-existing empty directory: move each verified file into `dst` while holding the
+        // exclusive `dst/rustsql.lock`. Roll back only files we moved if any rename fails.
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&self.staging_dir).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to list restore staging directory '{}': {e}",
+                self.staging_dir.display()
+            ))
+        })? {
+            let entry = entry.map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to read restore staging entry in '{}': {e}",
+                    self.staging_dir.display()
+                ))
+            })?;
+            entries.push(entry.path());
+        }
+
+        let mut moved: Vec<PathBuf> = Vec::with_capacity(entries.len());
+        for src_path in entries {
+            let Some(name) = src_path.file_name() else {
+                continue;
+            };
+            let dst_path = self.dst.join(name);
+            if let Err(e) = fs::rename(&src_path, &dst_path) {
+                for prev in moved.iter().rev() {
+                    let _ = fs::remove_file(prev);
+                }
+                return Err(SqlError::storage(format!(
+                    "failed to publish '{}' into '{}': {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )));
+            }
+            moved.push(dst_path);
+        }
+        let _ = fs::remove_dir(&self.staging_dir);
+        sync_dir_if_unix(&self.dst)?;
+        self.published = true;
+        if let Some(lock_file) = self.dst_lock.take() {
+            let _ = lock_file.unlock();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RestoreStaging {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        // Only ever remove our own private staging directory — never foreign files in `dst`.
+        let _ = fs::remove_dir_all(&self.staging_dir);
+        if let Some(lock_file) = self.dst_lock.take() {
+            #[cfg(unix)]
+            {
+                // Unlink our lock file while still holding the exclusive lock.
+                let _ = fs::remove_file(self.dst.join(LOCK_FILE_NAME));
+                let _ = lock_file.unlock();
+                drop(lock_file);
+            }
+            #[cfg(not(unix))]
+            {
+                // On Windows a locked handle must be unlocked and closed before unlinking.
+                let _ = lock_file.unlock();
+                drop(lock_file);
+                let only_lock_remains = fs::read_dir(&self.dst).ok().is_some_and(|mut it| {
+                    it.all(|e| e.ok().is_some_and(|e| e.file_name() == LOCK_FILE_NAME))
+                });
+                if only_lock_remains {
+                    let _ = fs::remove_file(self.dst.join(LOCK_FILE_NAME));
+                }
             }
         }
     }
@@ -4380,112 +4589,109 @@ pub fn restore_backup_pitr(
         )));
     }
 
-    // 6. Copy verified base files into target_dir (with full cleanup rollback on any error!).
-    let dst_existed = dst.exists();
-    fs::create_dir_all(dst).map_err(|e| {
-        SqlError::storage(format!(
-            "failed to create PITR restore target directory '{}': {e}",
-            dst.display()
-        ))
-    })?;
+    // 6. Stage base copy, streaming WAL replay, timeline fork, WAL reset, and full integrity/FK
+    //    verification inside an exclusively owned staging directory; publish into `target_dir`
+    //    only after every check succeeds.
+    let staging = RestoreStaging::new(dst)?;
+    let work = staging.path();
 
-    let restore_result: Result<PitrRestoreReport, SqlError> = (|| {
-        for filename in manifest.file_sha256.keys() {
-            // WAL_FILE_NAME was already SHA-256 verified in Step 1 and is freshly initialized
-            // in Step 8; skipping avoids redundant I/O and PermissionDenied on read-only backups.
-            if filename == WAL_FILE_NAME {
-                continue;
-            }
-            copy_and_sync_file(&src.join(filename), &dst.join(filename))?;
+    for filename in manifest.file_sha256.keys() {
+        // WAL_FILE_NAME was already SHA-256 verified in Step 1 and is freshly initialized
+        // in Step 8; skipping avoids redundant I/O and PermissionDenied on read-only backups.
+        if filename == WAL_FILE_NAME {
+            continue;
         }
-        sync_dir_if_unix(dst)?;
+        copy_and_sync_file(&src.join(filename), &work.join(filename))?;
+    }
+    sync_dir_if_unix(work)?;
 
-        // 7. Stream WAL segments one at a time directly onto target_dir/rustsql.db up to
-        //    opts.target, forking the restored database onto a fresh distinct timeline ID.
-        let new_timeline_id = generate_distinct_timeline_id(base_timeline_id);
-        let mut recovery = {
-            let mut page_store = FilePageStore::open(dst).map_err(SqlError::from)?;
-            let mut replayer = PitrReplayer::new(&mut page_store, opts.target, base_timeline_id)
-                .map_err(SqlError::from)?;
+    // 7. Stream WAL segments one at a time directly onto staged rustsql.db up to opts.target,
+    //    forking the restored database onto a fresh distinct timeline ID.
+    let new_timeline_id = generate_distinct_timeline_id(base_timeline_id);
+    let mut recovery = {
+        let mut page_store = FilePageStore::open(work).map_err(SqlError::from)?;
+        let mut replayer = PitrReplayer::new(&mut page_store, opts.target, base_timeline_id)
+            .map_err(SqlError::from)?;
 
-            for meta in &selected_metas {
-                if replayer.can_skip_remaining_segments() {
-                    replayer
-                        .record_skipped_verified_segment(meta)
-                        .map_err(SqlError::from)?;
-                } else {
-                    let seg_bytes = fs::read(arch.join(&meta.file_name)).map_err(|e| {
-                        SqlError::storage(format!(
-                            "failed to read verified archive segment '{}': {e}",
-                            meta.file_name
-                        ))
-                    })?;
-                    let actual_sha = sha256_hex(&seg_bytes);
-                    if actual_sha != meta.sha256 {
-                        return Err(SqlError::storage(format!(
-                            "WAL archive segment '{}' SHA-256 mismatch on load: expected {}, got {actual_sha}",
-                            meta.file_name, meta.sha256
-                        )));
-                    }
-                    replayer
-                        .apply_segment(&mut page_store, &seg_bytes)
-                        .map_err(SqlError::from)?;
-                }
-            }
-
-            if let Some((ref live_path, expected_gen, ref expected_sha)) = live_tail_expected {
-                let live_bytes = fs::read(live_path).map_err(|e| {
+        for meta in &selected_metas {
+            if replayer.can_skip_remaining_segments() {
+                replayer
+                    .record_skipped_verified_segment(meta)
+                    .map_err(SqlError::from)?;
+            } else {
+                let seg_bytes = fs::read(arch.join(&meta.file_name)).map_err(|e| {
                     SqlError::storage(format!(
-                        "failed to read live WAL '{}': {e}",
-                        live_path.display()
+                        "failed to read verified archive segment '{}': {e}",
+                        meta.file_name
                     ))
                 })?;
-                let live_summary = inspect_wal_bytes(&live_bytes).map_err(SqlError::from)?;
-                if live_summary.wal_generation != expected_gen {
+                let actual_sha = sha256_hex(&seg_bytes);
+                if actual_sha != meta.sha256 {
                     return Err(SqlError::storage(format!(
-                        "live WAL '{}' changed during restore: expected generation {expected_gen}, got {}",
-                        live_path.display(),
-                        live_summary.wal_generation
-                    )));
-                }
-                let actual_sha = sha256_hex(&live_bytes[..live_summary.valid_bytes]);
-                if actual_sha != *expected_sha {
-                    return Err(SqlError::storage(format!(
-                        "live WAL '{}' changed during restore: expected sha256 {expected_sha}, got {actual_sha}",
-                        live_path.display()
+                        "WAL archive segment '{}' SHA-256 mismatch on load: expected {}, got {actual_sha}",
+                        meta.file_name, meta.sha256
                     )));
                 }
                 replayer
-                    .apply_segment(&mut page_store, &live_bytes)
+                    .apply_segment(&mut page_store, &seg_bytes)
                     .map_err(SqlError::from)?;
             }
+        }
 
+        if let Some((ref live_path, expected_gen, ref expected_sha)) = live_tail_expected {
+            let live_bytes = fs::read(live_path).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to read live WAL '{}': {e}",
+                    live_path.display()
+                ))
+            })?;
+            let live_summary = inspect_wal_bytes(&live_bytes).map_err(SqlError::from)?;
+            if live_summary.wal_generation != expected_gen {
+                return Err(SqlError::storage(format!(
+                    "live WAL '{}' changed during restore: expected generation {expected_gen}, got {}",
+                    live_path.display(),
+                    live_summary.wal_generation
+                )));
+            }
+            let actual_sha = sha256_hex(&live_bytes[..live_summary.valid_bytes]);
+            if actual_sha != *expected_sha {
+                return Err(SqlError::storage(format!(
+                    "live WAL '{}' changed during restore: expected sha256 {expected_sha}, got {actual_sha}",
+                    live_path.display()
+                )));
+            }
             replayer
-                .finish(&mut page_store, Some(new_timeline_id))
-                .map_err(SqlError::from)?
-        };
-
-        if opts.require_target_reached && !recovery.target_reached {
-            return Err(SqlError::storage(format!(
-                "PITR target {:?} was not reached in supplied WAL archive (stopped at LSN {})",
-                opts.target, recovery.stopped_at_lsn
-            )));
+                .apply_segment(&mut page_store, &live_bytes)
+                .map_err(SqlError::from)?;
         }
 
-        let min_next_gen = base_wal_gen
-            .unwrap_or(1)
-            .checked_add(1)
-            .ok_or_else(|| SqlError::storage("WAL generation overflow"))?;
-        if recovery.next_wal_generation < min_next_gen {
-            recovery.next_wal_generation = min_next_gen;
-        }
+        replayer
+            .finish(&mut page_store, Some(new_timeline_id))
+            .map_err(SqlError::from)?
+    };
 
-        // 8. Reset target_dir/rustsql.wal to a fresh synced header on `recovery.next_wal_generation`
-        //    so opening `target_dir` begins cleanly on the new timeline without replaying old WAL.
-        write_fresh_wal_header(dst, recovery.next_wal_generation)?;
+    if opts.require_target_reached && !recovery.target_reached {
+        return Err(SqlError::storage(format!(
+            "PITR target {:?} was not reached in supplied WAL archive (stopped at LSN {})",
+            opts.target, recovery.stopped_at_lsn
+        )));
+    }
 
-        // 9. Open recovered Catalog and verify full page, B+ tree, secondary index, and FK integrity!
-        let mut catalog = Catalog::open(dst)?;
+    let min_next_gen = base_wal_gen
+        .unwrap_or(1)
+        .checked_add(1)
+        .ok_or_else(|| SqlError::storage("WAL generation overflow"))?;
+    if recovery.next_wal_generation < min_next_gen {
+        recovery.next_wal_generation = min_next_gen;
+    }
+
+    // 8. Reset staged rustsql.wal to a fresh synced header on `recovery.next_wal_generation`
+    //    so opening `target_dir` begins cleanly on the new timeline without replaying old WAL.
+    write_fresh_wal_header(work, recovery.next_wal_generation)?;
+
+    // 9. Open staged Catalog and verify full page, B+ tree, secondary index, and FK integrity!
+    let (table_digests, total_rows) = {
+        let mut catalog = Catalog::open(work)?;
         catalog.verify_integrity().map_err(SqlError::from)?;
         let fk_violations = verify_foreign_keys(&mut catalog)?;
         if !fk_violations.is_empty() {
@@ -4496,27 +4702,26 @@ pub fn restore_backup_pitr(
         }
         let table_digests = compute_table_digests(&mut catalog)?;
         let total_rows: u64 = table_digests.values().map(|d| d.row_count).sum();
+        (table_digests, total_rows)
+    }; // Catalog dropped & staging handles closed before atomic publish!
 
-        Ok(PitrRestoreReport {
-            backup_dir: src.to_path_buf(),
-            archive_dir: arch.to_path_buf(),
-            target_dir: dst.to_path_buf(),
-            base_files_verified: manifest.file_sha256.len(),
-            recovery,
-            new_timeline_id: format_timeline_id_hex(new_timeline_id).unwrap_or_default(),
-            tables_verified: table_digests.len(),
-            total_rows,
-            table_digests,
-            integrity_ok: true,
-            fk_integrity_ok: true,
-            verified: true,
-        })
-    })();
+    // 10. Publish the verified, timeline-forked database atomically into `target_dir`.
+    staging.publish()?;
 
-    if restore_result.is_err() {
-        cleanup_failed_restore_dir(dst, dst_existed);
-    }
-    restore_result
+    Ok(PitrRestoreReport {
+        backup_dir: src.to_path_buf(),
+        archive_dir: arch.to_path_buf(),
+        target_dir: dst.to_path_buf(),
+        base_files_verified: manifest.file_sha256.len(),
+        recovery,
+        new_timeline_id: format_timeline_id_hex(new_timeline_id).unwrap_or_default(),
+        tables_verified: table_digests.len(),
+        total_rows,
+        table_digests,
+        integrity_ok: true,
+        fk_integrity_ok: true,
+        verified: true,
+    })
 }
 
 // ============================================================================
@@ -5737,15 +5942,31 @@ pub fn doctor_report_with_backup(
             recommendation: "Initialize by running SQL or restoring a verified backup".to_owned(),
         });
     } else if !status.healthy {
-        findings.push(DoctorFinding {
-            severity: DiagnosticSeverity::Critical,
-            code: "CORRUPT_STORAGE".to_owned(),
-            message: status
-                .error
-                .clone()
-                .unwrap_or_else(|| "Storage integrity check failed".to_owned()),
-            recommendation: "Read-only diagnosis only (no automatic destructive repair). Preserve files and restore from a verified backup into a fresh directory.".to_owned(),
-        });
+        let is_locked = status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("already locked"));
+        if is_locked {
+            findings.push(DoctorFinding {
+                severity: DiagnosticSeverity::Warning,
+                code: "DIRECTORY_LOCKED".to_owned(),
+                message: status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Data directory is locked by a running server".to_owned()),
+                recommendation: "Stop the running RustSQL server (or inspect a quiescent backup) to run offline read-only integrity diagnostics.".to_owned(),
+            });
+        } else {
+            findings.push(DoctorFinding {
+                severity: DiagnosticSeverity::Critical,
+                code: "CORRUPT_STORAGE".to_owned(),
+                message: status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Storage integrity check failed".to_owned()),
+                recommendation: "Read-only diagnosis only (no automatic destructive repair). Preserve files and restore from a verified backup into a fresh directory.".to_owned(),
+            });
+        }
     } else if let Ok((catalog, _)) = open_readonly_catalog(dir) {
         let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
         for name in &table_names {
