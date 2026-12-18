@@ -1,15 +1,16 @@
 use std::borrow::Cow;
 
 use crate::ast::{
-    AggFunc, AlterTableAction, AlterTableStmt, Assignment, AutocommitValue, BinaryOp, CastType,
-    CheckConstraintAst, ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef,
-    DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst,
-    GrantTarget, Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit,
-    JoinClause, JoinType, LimitClause, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt,
+    AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
+    ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt,
+    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget,
+    Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause,
+    JoinType, LimitClause, LimitParam, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt,
     OrderByItem, PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
-    SelectLockWait, SelectProjectionItem, SelectStmt, SetOpQuery, SetStmt, SortDirection,
-    Statement, SysVarScope, TableIndexAst, TableRef, TableSource, UnionBranch, UpdateStmt,
-    UserSpec, WindowFrame, WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
+    SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget,
+    SetAssignmentValue, SetOpQuery, SetStmt, SortDirection, Statement, SysVarScope, TableIndexAst,
+    TableLockItem, TableRef, TableSource, UnionBranch, UpdateStmt, UserSpec, WindowFrame,
+    WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::OnDeleteAction;
 use crate::error::{Span, SqlError};
@@ -110,6 +111,7 @@ struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token<'a>,
     peeked: Option<Token<'a>>,
+    last_token_end: usize,
     max_nesting: usize,
     depth: usize,
     next_placeholder: usize,
@@ -123,6 +125,7 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             peeked: None,
+            last_token_end: 0,
             max_nesting: config.max_nesting,
             depth: 0,
             next_placeholder: 0,
@@ -130,6 +133,7 @@ impl<'a> Parser<'a> {
     }
 
     fn advance(&mut self) -> Result<Token<'a>, SqlError> {
+        self.last_token_end = self.current.span.end;
         let next = match self.peeked.take() {
             Some(tok) => tok,
             None => self.lexer.next_token()?,
@@ -357,8 +361,27 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("GRANT") => self.parse_grant(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("REVOKE") => self.parse_revoke(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("KILL") => self.parse_kill(),
+            // Block T: LOCK / UNLOCK TABLES and comment-only / empty input handling.
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("LOCK") => self.parse_lock_tables(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("UNLOCK") => self.parse_unlock_tables(),
+            TokenKind::Eof => {
+                if self.lexer.saw_comment() {
+                    Ok(Statement::EmptyComment)
+                } else {
+                    Err(SqlError::empty_query(Some(self.current.span)))
+                }
+            }
+            TokenKind::Semicolon => {
+                if self.lexer.saw_comment() {
+                    Ok(Statement::EmptyComment)
+                } else if matches!(self.peek()?.kind, TokenKind::Eof) {
+                    Err(SqlError::empty_query(Some(self.current.span)))
+                } else {
+                    Err(self.unexpected_token("SQL statement"))
+                }
+            }
             _ => Err(self.unexpected_token(
-                "SQL statement (SELECT, WITH, EXPLAIN, DESCRIBE, CREATE, ALTER, DROP, TRUNCATE, GRANT, REVOKE, INSERT, REPLACE, UPDATE, DELETE, SET, SHOW, USE, KILL, BEGIN, START TRANSACTION, COMMIT, ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT)",
+                "SQL statement (SELECT, WITH, EXPLAIN, DESCRIBE, CREATE, ALTER, DROP, TRUNCATE, GRANT, REVOKE, INSERT, REPLACE, UPDATE, DELETE, SET, SHOW, USE, KILL, LOCK TABLES, UNLOCK TABLES, BEGIN, START TRANSACTION, COMMIT, ROLLBACK, SAVEPOINT, RELEASE SAVEPOINT)",
             )),
         }
     }
@@ -481,6 +504,7 @@ impl<'a> Parser<'a> {
                     let (coll, coll_span) = self.parse_word_or_str("collation name")?;
                     if !coll.eq_ignore_ascii_case("utf8mb4_bin")
                         && !coll.eq_ignore_ascii_case("utf8mb4_0900_ai_ci")
+                        && !coll.eq_ignore_ascii_case("utf8mb4_unicode_ci")
                         && !coll.eq_ignore_ascii_case("utf8mb4_general_ci")
                     {
                         return Err(SqlError::unsupported(
@@ -501,7 +525,12 @@ impl<'a> Parser<'a> {
         } else if self.is_kw("TABLE") {
             self.parse_create_table_body()
                 .map(|s| Statement::CreateTable(Box::new(s)))
-        } else if self.is_kw("OR") || self.is_kw("VIEW") {
+        } else if self.is_kw("OR")
+            || self.is_kw("ALGORITHM")
+            || self.is_kw("DEFINER")
+            || self.is_kw("SQL")
+            || self.is_kw("VIEW")
+        {
             let or_replace = if self.consume_kw("OR")? {
                 self.expect_kw("REPLACE")?;
                 true
@@ -527,6 +556,32 @@ impl<'a> Parser<'a> {
         or_replace: bool,
         start_span: Span,
     ) -> Result<CreateViewStmt<'a>, SqlError> {
+        if self.consume_kw("ALGORITHM")? {
+            self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+            if !(self.consume_kw("UNDEFINED")?
+                || self.consume_kw("MERGE")?
+                || self.consume_kw("TEMPTABLE")?)
+            {
+                return Err(self.unexpected_token("UNDEFINED, MERGE, or TEMPTABLE"));
+            }
+        }
+        if self.consume_kw("DEFINER")? {
+            self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+            if self.consume_kw("CURRENT_USER")? {
+                if matches!(self.current.kind, TokenKind::LParen) {
+                    self.advance()?;
+                    self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                }
+            } else {
+                let _ = self.parse_user_spec()?;
+            }
+        }
+        if self.consume_kw("SQL")? {
+            self.expect_kw("SECURITY")?;
+            if !(self.consume_kw("DEFINER")? || self.consume_kw("INVOKER")?) {
+                return Err(self.unexpected_token("DEFINER or INVOKER"));
+            }
+        }
         self.expect_kw("VIEW")?;
         let name = self.parse_qualified_table()?;
         let columns = if matches!(self.current.kind, TokenKind::LParen) {
@@ -536,12 +591,17 @@ impl<'a> Parser<'a> {
         };
         self.expect_kw("AS")?;
         let query_start = self.current.span.start;
+        let started_in_exec_comment = self.lexer.in_exec_comment();
         let placeholders_before = self.next_placeholder;
         let query = self.parse_query_body()?;
         if self.next_placeholder > placeholders_before {
             return Err(SqlError::view_select_variable(Some(start_span)));
         }
-        let query_end = self.current.span.start;
+        let query_end = if started_in_exec_comment {
+            self.last_token_end
+        } else {
+            self.current.span.start
+        };
         let src = self.lexer.source();
         let definition_sql = src
             .get(query_start..query_end)
@@ -651,23 +711,36 @@ impl<'a> Parser<'a> {
     fn parse_alter_table_body(&mut self) -> Result<AlterTableStmt<'a>, SqlError> {
         self.expect_kw("TABLE")?;
         let table = self.parse_qualified_table()?;
+        let mut actions = vec![self.parse_alter_table_action()?];
+        while matches!(self.current.kind, TokenKind::Comma) {
+            self.advance()?;
+            actions.push(self.parse_alter_table_action()?);
+        }
+        Ok(AlterTableStmt { table, actions })
+    }
 
+    fn parse_alter_table_action(&mut self) -> Result<AlterTableAction<'a>, SqlError> {
         let action = if self.consume_kw("ADD")? {
             if self.is_kw("CONSTRAINT") {
                 let start_span = self.advance()?.span;
-                let cname = self.parse_ident()?;
+                let cname = if self.is_kw("FOREIGN") || self.is_kw("CHECK") || self.is_kw("UNIQUE")
+                {
+                    None
+                } else {
+                    Some(self.parse_ident()?)
+                };
                 if self.is_kw("FOREIGN") {
-                    let fk = self.parse_table_foreign_key_after_name(Some(cname), start_span)?;
+                    let fk = self.parse_table_foreign_key_after_name(cname, start_span)?;
                     AlterTableAction::AddForeignKey(fk)
                 } else if self.is_kw("CHECK") {
-                    let chk = self.parse_check_constraint(Some(cname), start_span)?;
+                    let chk = self.parse_check_constraint(cname, start_span)?;
                     AlterTableAction::AddCheck(chk)
                 } else if self.is_kw("UNIQUE") {
                     let _ = self.advance()?;
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
                     let columns = self.parse_ident_list_parens()?;
                     AlterTableAction::AddIndex {
-                        name: Some(cname),
+                        name: cname,
                         columns,
                         unique: true,
                         span: start_span,
@@ -757,11 +830,19 @@ impl<'a> Parser<'a> {
             let old_name = self.parse_ident()?;
             let new_col = self.parse_column_def()?;
             AlterTableAction::ChangeColumn { old_name, new_col }
+        } else if self.consume_kw("DISABLE")? {
+            self.expect_kw("KEYS")?;
+            AlterTableAction::DisableKeys
+        } else if self.consume_kw("ENABLE")? {
+            self.expect_kw("KEYS")?;
+            AlterTableAction::EnableKeys
         } else {
-            return Err(self.unexpected_token("ADD, DROP, MODIFY, CHANGE, or RENAME"));
+            return Err(self.unexpected_token(
+                "ADD, DROP, MODIFY, CHANGE, RENAME, DISABLE KEYS, or ENABLE KEYS",
+            ));
         };
 
-        Ok(AlterTableStmt { table, action })
+        Ok(action)
     }
 
     fn parse_check_constraint(
@@ -1103,18 +1184,29 @@ impl<'a> Parser<'a> {
         Ok(order_by)
     }
 
+    fn parse_limit_param(&mut self, label: &str) -> Result<LimitParam, SqlError> {
+        if matches!(self.current.kind, TokenKind::Question) {
+            let tok = self.advance()?;
+            let idx = self.next_placeholder;
+            self.next_placeholder += 1;
+            Ok(LimitParam::Placeholder(idx, tok.span))
+        } else {
+            Ok(LimitParam::Lit(self.parse_usize_lit(label)?))
+        }
+    }
+
     fn parse_limit_clause(&mut self) -> Result<Option<LimitClause>, SqlError> {
         if self.consume_kw("LIMIT")? {
-            let first = self.parse_usize_lit("LIMIT")?;
+            let first = self.parse_limit_param("LIMIT")?;
             if matches!(self.current.kind, TokenKind::Comma) {
                 self.advance()?;
-                let count = self.parse_usize_lit("LIMIT")?;
+                let count = self.parse_limit_param("LIMIT")?;
                 Ok(Some(LimitClause {
                     count,
                     offset: first,
                 }))
             } else if self.consume_kw("OFFSET")? {
-                let offset = self.parse_usize_lit("OFFSET")?;
+                let offset = self.parse_limit_param("OFFSET")?;
                 Ok(Some(LimitClause {
                     count: first,
                     offset,
@@ -1122,7 +1214,7 @@ impl<'a> Parser<'a> {
             } else {
                 Ok(Some(LimitClause {
                     count: first,
-                    offset: 0,
+                    offset: LimitParam::Lit(0),
                 }))
             }
         } else {
@@ -1375,7 +1467,21 @@ impl<'a> Parser<'a> {
 
     fn parse_select_core(&mut self, parse_tail: bool) -> Result<SelectStmt<'a>, SqlError> {
         self.expect_kw("SELECT")?;
-        let distinct = self.consume_kw("DISTINCT")?;
+        let mut distinct = false;
+        let mut saw_quantifier = false;
+        let mut saw_sql_no_cache = false;
+        loop {
+            if !saw_quantifier && self.consume_kw("DISTINCT")? {
+                distinct = true;
+                saw_quantifier = true;
+            } else if !saw_quantifier && self.consume_kw("ALL")? {
+                saw_quantifier = true;
+            } else if !saw_sql_no_cache && self.consume_kw("SQL_NO_CACHE")? {
+                saw_sql_no_cache = true;
+            } else {
+                break;
+            }
+        }
 
         let mut projection = Vec::with_capacity(4);
         loop {
@@ -1499,16 +1605,11 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let from = if self.consume_kw("FROM")? {
-            Some(self.parse_table_ref()?)
+        let (from, joins) = if self.consume_kw("FROM")? {
+            let (f, j) = self.parse_from_table_and_joins()?;
+            (Some(f), j)
         } else {
-            None
-        };
-
-        let joins = if from.is_some() {
-            self.parse_joins()?
-        } else {
-            Vec::new()
+            (None, Vec::new())
         };
 
         let where_clause = if from.is_some() && self.consume_kw("WHERE")? {
@@ -1613,7 +1714,80 @@ impl<'a> Parser<'a> {
         Ok(joins)
     }
 
+    /// Peeks past any leading `(` tokens starting at `self.current.span.start` to decide whether
+    /// a parenthesized `FROM` factor begins a derived subquery (`SELECT`/`WITH`) or a parenthesized
+    /// table/join expression (as emitted by MySQL 8.4 `SHOW CREATE VIEW` / `mysqldump`).
+    fn lparen_starts_query(&self) -> bool {
+        let Some(rest) = self.lexer.source().get(self.current.span.start..) else {
+            return false;
+        };
+        let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes());
+        let mut steps = 0usize;
+        while steps <= self.max_nesting + 1 {
+            let Ok(tok) = probe.next_token() else {
+                return false;
+            };
+            match tok.kind {
+                TokenKind::LParen => {
+                    steps += 1;
+                }
+                TokenKind::Word(w) => {
+                    return w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH");
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn is_explicit_join_start(&self) -> bool {
+        self.is_kw("INNER")
+            || self.is_kw("LEFT")
+            || self.is_kw("RIGHT")
+            || self.is_kw("CROSS")
+            || self.is_kw("JOIN")
+    }
+
+    fn parse_from_table_and_joins(
+        &mut self,
+    ) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>), SqlError> {
+        let (from, mut joins, has_comma_in_paren) = self.parse_from_factor()?;
+        if has_comma_in_paren && self.is_explicit_join_start() {
+            return Err(SqlError::unsupported(
+                "Parenthesized comma join followed by explicit JOIN is not supported",
+                Some(self.current.span),
+            ));
+        }
+        let more_joins = self.parse_joins()?;
+        joins.extend(more_joins);
+        Ok((from, joins))
+    }
+
+    fn parse_from_factor(&mut self) -> Result<(TableRef<'a>, Vec<JoinClause<'a>>, bool), SqlError> {
+        if matches!(self.current.kind, TokenKind::LParen) && !self.lparen_starts_query() {
+            let open = self.advance()?;
+            self.enter_nesting(open.span)?;
+            let res = self.parse_from_table_and_joins();
+            self.leave_nesting();
+            let (from, joins) = res?;
+            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            let has_comma_in_paren = joins.iter().any(|j| j.is_comma);
+            return Ok((from, joins, has_comma_in_paren));
+        }
+        let from = self.parse_table_ref()?;
+        Ok((from, Vec::new(), false))
+    }
+
     fn parse_table_ref(&mut self) -> Result<TableRef<'a>, SqlError> {
+        let lateral_span = if self.is_kw("LATERAL") {
+            let tok = self.advance()?;
+            if !matches!(self.current.kind, TokenKind::LParen) {
+                return Err(self.unexpected_token("'(' after LATERAL"));
+            }
+            Some(tok.span)
+        } else {
+            None
+        };
         if matches!(self.current.kind, TokenKind::LParen) {
             let open = self.advance()?;
             self.enter_nesting(open.span)?;
@@ -1625,11 +1799,13 @@ impl<'a> Parser<'a> {
             if alias.is_none() {
                 return Err(SqlError::derived_table_must_have_alias(Some(open.span)));
             }
+            let start_span = lateral_span.unwrap_or(open.span);
             let end = alias.as_ref().map_or(close.span.end, |a| a.span.end);
             return Ok(TableRef {
                 source: TableSource::Derived(Box::new(query)),
                 alias,
-                span: Span::new(open.span.start, end, open.span.line, open.span.column),
+                lateral: lateral_span.is_some(),
+                span: Span::new(start_span.start, end, start_span.line, start_span.column),
             });
         }
         let first = self.parse_ident()?;
@@ -1661,6 +1837,7 @@ impl<'a> Parser<'a> {
         Ok(TableRef {
             source,
             alias,
+            lateral: false,
             span: Span::new(first.span.start, end, first.span.line, first.span.column),
         })
     }
@@ -1789,23 +1966,119 @@ impl<'a> Parser<'a> {
 
         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
         let mut auto_increment_start: Option<u64> = None;
-        if self.consume_kw("AUTO_INCREMENT")? {
-            if matches!(self.current.kind, TokenKind::Eq) {
-                self.advance()?;
+        loop {
+            let mut parsed_any = false;
+            if self.consume_kw("AUTO_INCREMENT")? {
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                let tok = self.expect_kind("non-negative integer AUTO_INCREMENT value", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+                let TokenKind::IntLit(raw) = tok.kind else {
+                    unreachable!();
+                };
+                let val = u64::try_from(raw).map_err(|_| {
+                    SqlError::scalar_out_of_range(
+                        format!("AUTO_INCREMENT value out of range: {raw}"),
+                        Some(tok.span),
+                    )
+                })?;
+                auto_increment_start = Some(val.max(1));
+                parsed_any = true;
+            } else if self.consume_kw("ENGINE")? {
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                let (eng, eng_span) = self.parse_word_or_str("storage engine name")?;
+                if !eng.eq_ignore_ascii_case("InnoDB") && !eng.eq_ignore_ascii_case("RustSQL") {
+                    return Err(SqlError::unsupported(
+                        format!(
+                            "Storage engine '{eng}' is not supported; supported: InnoDB, RustSQL"
+                        ),
+                        Some(eng_span),
+                    ));
+                }
+                parsed_any = true;
+            } else if self.consume_kw("COMMENT")? {
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                let _ = self.expect_kind("table comment string literal", |k| {
+                    matches!(k, TokenKind::StrLit(_))
+                })?;
+                parsed_any = true;
+            } else if self.consume_kw("ROW_FORMAT")? {
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                let (fmt, fmt_span) = self.parse_word_or_str("ROW_FORMAT value")?;
+                if !fmt.eq_ignore_ascii_case("DYNAMIC") && !fmt.eq_ignore_ascii_case("DEFAULT") {
+                    return Err(SqlError::unsupported(
+                        format!("ROW_FORMAT '{fmt}' is not supported; supported: DYNAMIC, DEFAULT"),
+                        Some(fmt_span),
+                    ));
+                }
+                parsed_any = true;
+            } else {
+                let had_default = self.consume_kw("DEFAULT")?;
+                if self.consume_kw("CHARACTER")? {
+                    self.expect_kw("SET")?;
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                    if !cs.eq_ignore_ascii_case("utf8mb4") {
+                        return Err(SqlError::unsupported(
+                            format!(
+                                "Character set '{cs}' is not supported; only utf8mb4 is supported"
+                            ),
+                            Some(cs_span),
+                        ));
+                    }
+                    parsed_any = true;
+                } else if self.consume_kw("CHARSET")? {
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                    if !cs.eq_ignore_ascii_case("utf8mb4") {
+                        return Err(SqlError::unsupported(
+                            format!(
+                                "Character set '{cs}' is not supported; only utf8mb4 is supported"
+                            ),
+                            Some(cs_span),
+                        ));
+                    }
+                    parsed_any = true;
+                } else if self.consume_kw("COLLATE")? {
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (coll, coll_span) = self.parse_word_or_str("collation name")?;
+                    if !coll.eq_ignore_ascii_case("utf8mb4_bin")
+                        && !coll.eq_ignore_ascii_case("utf8mb4_0900_ai_ci")
+                        && !coll.eq_ignore_ascii_case("utf8mb4_unicode_ci")
+                    {
+                        return Err(SqlError::unsupported(
+                            format!("Collation '{coll}' is not supported"),
+                            Some(coll_span),
+                        ));
+                    }
+                    parsed_any = true;
+                } else if had_default {
+                    return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
+                }
             }
-            let tok = self.expect_kind("non-negative integer AUTO_INCREMENT value", |k| {
-                matches!(k, TokenKind::IntLit(_))
-            })?;
-            let TokenKind::IntLit(raw) = tok.kind else {
-                unreachable!();
-            };
-            let val = u64::try_from(raw).map_err(|_| {
-                SqlError::scalar_out_of_range(
-                    format!("AUTO_INCREMENT value out of range: {raw}"),
-                    Some(tok.span),
-                )
-            })?;
-            auto_increment_start = Some(val.max(1));
+            if !parsed_any {
+                break;
+            }
+            if matches!(self.current.kind, TokenKind::Comma) {
+                self.advance()?;
+                if matches!(self.current.kind, TokenKind::Semicolon | TokenKind::Eof) {
+                    return Err(self.unexpected_token("table option after ','"));
+                }
+            }
         }
         if columns.is_empty() {
             return Err(SqlError::syntax(
@@ -1827,13 +2100,14 @@ impl<'a> Parser<'a> {
 
     fn parse_column_def(&mut self) -> Result<ColumnDefAst<'a>, SqlError> {
         let name = self.parse_ident()?;
-        let col_type = self.parse_column_type()?;
+        let (col_type, temporal_fsp) = self.parse_column_type()?;
         let mut explicit_not_null = false;
         let mut explicit_null = false;
         let mut primary_key = false;
         let mut unique = false;
         let mut auto_increment = false;
         let mut default_current_timestamp = false;
+        let mut default_current_timestamp_fsp: u8 = 0;
         let mut default_value: Option<Expr<'a>> = None;
         let mut references: Option<InlineForeignKeyAst<'a>> = None;
         let mut checks: Vec<CheckConstraintAst<'a>> = Vec::new();
@@ -1885,11 +2159,31 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 if self.consume_kw("CURRENT_TIMESTAMP")? {
+                    let mut fsp_val = 0u8;
                     if matches!(self.current.kind, TokenKind::LParen) {
                         self.advance()?;
+                        if !matches!(self.current.kind, TokenKind::RParen) {
+                            let tok = self.expect_kind(
+                                "CURRENT_TIMESTAMP fractional precision (0..=6)",
+                                |k| matches!(k, TokenKind::IntLit(_)),
+                            )?;
+                            let TokenKind::IntLit(fsp) = tok.kind else {
+                                unreachable!();
+                            };
+                            if fsp > 6 {
+                                return Err(SqlError::syntax(
+                                    format!(
+                                        "Invalid CURRENT_TIMESTAMP precision {fsp}; expected 0..=6"
+                                    ),
+                                    Some(tok.span),
+                                ));
+                            }
+                            fsp_val = fsp as u8;
+                        }
                         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
                     }
                     default_current_timestamp = true;
+                    default_current_timestamp_fsp = fsp_val;
                 } else {
                     default_value = Some(self.parse_default_literal()?);
                 }
@@ -1936,12 +2230,14 @@ impl<'a> Parser<'a> {
         Ok(ColumnDefAst {
             name,
             col_type,
+            temporal_fsp,
             not_null: explicit_not_null || primary_key || auto_increment,
             explicit_null,
             primary_key,
             unique,
             auto_increment,
             default_current_timestamp,
+            default_current_timestamp_fsp,
             default_value,
             references,
             checks,
@@ -1959,21 +2255,21 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_column_type(&mut self) -> Result<ColumnType, SqlError> {
+    fn parse_column_type(&mut self) -> Result<(ColumnType, u8), SqlError> {
         if self.consume_kw("INT")? || self.consume_kw("INTEGER")? {
             self.consume_optional_display_width()?;
-            Ok(ColumnType::Int)
+            Ok((ColumnType::Int, 0))
         } else if self.consume_kw("BIGINT")? {
             self.consume_optional_display_width()?;
-            Ok(ColumnType::BigInt)
+            Ok((ColumnType::BigInt, 0))
         } else if self.consume_kw("TINYINT")? {
             self.consume_optional_display_width()?;
-            Ok(ColumnType::TinyInt)
+            Ok((ColumnType::TinyInt, 0))
         } else if self.consume_kw("BOOLEAN")? || self.consume_kw("BOOL")? {
-            Ok(ColumnType::TinyInt)
+            Ok((ColumnType::TinyInt, 0))
         } else if self.consume_kw("DOUBLE")? {
             let _ = self.consume_kw("PRECISION")?;
-            Ok(ColumnType::Double)
+            Ok((ColumnType::Double, 0))
         } else if self.consume_kw("DECIMAL")? || self.consume_kw("NUMERIC")? {
             let (precision, scale) = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -2018,10 +2314,11 @@ impl<'a> Parser<'a> {
             } else {
                 (10, 0)
             };
-            Ok(ColumnType::Decimal { precision, scale })
+            Ok((ColumnType::Decimal { precision, scale }, 0))
         } else if self.consume_kw("DATE")? {
-            Ok(ColumnType::Date)
+            Ok((ColumnType::Date, 0))
         } else if self.consume_kw("DATETIME")? {
+            let mut fsp_val = 0u8;
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
                 let tok = self.expect_kind("DATETIME fractional precision", |k| {
@@ -2036,10 +2333,12 @@ impl<'a> Parser<'a> {
                         Some(tok.span),
                     ));
                 }
+                fsp_val = fsp as u8;
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok(ColumnType::DateTime)
+            Ok((ColumnType::DateTime, fsp_val))
         } else if self.consume_kw("TIMESTAMP")? {
+            let mut fsp_val = 0u8;
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
                 let tok = self.expect_kind("TIMESTAMP fractional precision", |k| {
@@ -2054,9 +2353,10 @@ impl<'a> Parser<'a> {
                         Some(tok.span),
                     ));
                 }
+                fsp_val = fsp as u8;
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok(ColumnType::Timestamp)
+            Ok((ColumnType::Timestamp, fsp_val))
         } else if self.consume_kw("VARCHAR")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -2072,21 +2372,38 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            Ok(ColumnType::Varchar(raw_len as u32))
+            Ok((ColumnType::Varchar(raw_len as u32), 0))
         } else if self.consume_kw("TEXT")?
             || self.consume_kw("TINYTEXT")?
             || self.consume_kw("MEDIUMTEXT")?
             || self.consume_kw("LONGTEXT")?
         {
-            Ok(ColumnType::Text)
+            Ok((ColumnType::Text, 0))
         } else if self.consume_kw("JSON")? {
-            Ok(ColumnType::Json)
-        } else if self.consume_kw("BLOB")?
-            || self.consume_kw("TINYBLOB")?
+            Ok((ColumnType::Json, 0))
+        } else if self.consume_kw("BLOB")? {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok = self.expect_kind("positive integer length", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+                let TokenKind::IntLit(raw_len) = tok.kind else {
+                    unreachable!();
+                };
+                if raw_len == 0 || raw_len > 65_535 {
+                    return Err(SqlError::syntax(
+                        format!("Invalid BLOB length {raw_len}; expected 1..=65535"),
+                        Some(tok.span),
+                    ));
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            }
+            Ok((ColumnType::Blob, 0))
+        } else if self.consume_kw("TINYBLOB")?
             || self.consume_kw("MEDIUMBLOB")?
             || self.consume_kw("LONGBLOB")?
         {
-            Ok(ColumnType::Blob)
+            Ok((ColumnType::Blob, 0))
         } else if self.consume_kw("VARBINARY")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -2102,7 +2419,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            Ok(ColumnType::VarBinary(raw_len as u32))
+            Ok((ColumnType::VarBinary(raw_len as u32), 0))
         } else if self.consume_kw("BINARY")? {
             let len = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -2123,7 +2440,7 @@ impl<'a> Parser<'a> {
             } else {
                 1
             };
-            Ok(ColumnType::Binary(len))
+            Ok((ColumnType::Binary(len), 0))
         } else {
             Err(SqlError::syntax(
                 format!(
@@ -2178,7 +2495,18 @@ impl<'a> Parser<'a> {
                 self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
                 let mut values = Vec::with_capacity(columns.len().max(2));
                 loop {
-                    values.push(self.parse_expr()?);
+                    let val = if self.is_kw("DEFAULT")
+                        && matches!(self.peek()?.kind, TokenKind::Comma | TokenKind::RParen)
+                    {
+                        let tok = self.advance()?;
+                        Expr {
+                            kind: ExprKind::DefaultVal,
+                            span: tok.span,
+                        }
+                    } else {
+                        self.parse_expr()?
+                    };
+                    values.push(val);
                     if matches!(self.current.kind, TokenKind::Comma) {
                         self.advance()?;
                     } else {
@@ -2218,7 +2546,16 @@ impl<'a> Parser<'a> {
             loop {
                 let column = self.parse_ident()?;
                 self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
-                let value = self.parse_expr()?;
+                let value =
+                    if self.is_kw("DEFAULT") && !matches!(self.peek()?.kind, TokenKind::LParen) {
+                        let tok = self.advance()?;
+                        Expr {
+                            kind: ExprKind::DefaultVal,
+                            span: tok.span,
+                        }
+                    } else {
+                        self.parse_expr()?
+                    };
                 on_duplicate.push(Assignment {
                     table: None,
                     column,
@@ -2259,7 +2596,16 @@ impl<'a> Parser<'a> {
                 (None, first)
             };
             self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
-            let value = self.parse_expr()?;
+            let value = if self.is_kw("DEFAULT") && !matches!(self.peek()?.kind, TokenKind::LParen)
+            {
+                let tok = self.advance()?;
+                Expr {
+                    kind: ExprKind::DefaultVal,
+                    span: tok.span,
+                }
+            } else {
+                self.parse_expr()?
+            };
             assignments.push(Assignment {
                 table,
                 column,
@@ -2281,7 +2627,7 @@ impl<'a> Parser<'a> {
         let order_by = self.parse_order_by_clause()?;
         let limit_span = self.current.span;
         let limit = if self.consume_kw("LIMIT")? {
-            Some(self.parse_usize_lit("LIMIT")?)
+            Some(self.parse_limit_param("LIMIT")?)
         } else {
             None
         };
@@ -2383,7 +2729,7 @@ impl<'a> Parser<'a> {
             };
             let order_by = self.parse_order_by_clause()?;
             let limit = if self.consume_kw("LIMIT")? {
-                Some(self.parse_usize_lit("LIMIT")?)
+                Some(self.parse_limit_param("LIMIT")?)
             } else {
                 None
             };
@@ -2489,27 +2835,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set(&mut self) -> Result<SetStmt<'a>, SqlError> {
-        let set_span = self.expect_kw("SET")?;
-
-        if matches!(self.current.kind, TokenKind::At) {
-            let mut vars = Vec::with_capacity(2);
-            loop {
-                let (name, span) = self.parse_user_var_name()?;
-                if matches!(self.current.kind, TokenKind::Eq | TokenKind::ColonEq) {
-                    self.advance()?;
-                } else {
-                    return Err(self.unexpected_token("'=' or ':='"));
-                }
-                let expr = self.parse_expr()?;
-                vars.push((name, expr, span));
-                if matches!(self.current.kind, TokenKind::Comma) {
-                    self.advance()?;
-                } else {
-                    break;
-                }
-            }
-            return Ok(SetStmt::UserVars(vars));
-        }
+        self.expect_kw("SET")?;
 
         if self.consume_kw("NAMES")? {
             let (charset, cs_span) = self.parse_word_or_str("character set name")?;
@@ -2526,6 +2852,29 @@ impl<'a> Parser<'a> {
             });
         }
 
+        if self.is_kw("CHARACTER")
+            && matches!(self.peek()?.kind, TokenKind::Word(w) if w.eq_ignore_ascii_case("SET"))
+        {
+            self.advance()?; // CHARACTER
+            self.advance()?; // SET
+            let (charset, cs_span) = self.parse_word_or_str("character set name")?;
+            return Ok(SetStmt::Names {
+                charset,
+                collation: None,
+                span: cs_span,
+            });
+        }
+        if self.is_kw("CHARSET") && !matches!(self.peek()?.kind, TokenKind::Eq | TokenKind::ColonEq)
+        {
+            self.advance()?; // CHARSET
+            let (charset, cs_span) = self.parse_word_or_str("character set name")?;
+            return Ok(SetStmt::Names {
+                charset,
+                collation: None,
+                span: cs_span,
+            });
+        }
+
         if self.is_kw("GLOBAL") {
             let span = self.current.span;
             return Err(SqlError::unsupported(
@@ -2533,9 +2882,16 @@ impl<'a> Parser<'a> {
                 Some(span),
             ));
         }
-        let _had_session = self.consume_kw("SESSION")?;
 
-        if self.consume_kw("TRANSACTION")? {
+        if self.is_kw("TRANSACTION")
+            || ((self.is_kw("SESSION") || self.is_kw("LOCAL"))
+                && matches!(
+                    self.peek()?.kind,
+                    TokenKind::Word(w) if w.eq_ignore_ascii_case("TRANSACTION")
+                ))
+        {
+            let _ = self.consume_kw("SESSION")? || self.consume_kw("LOCAL")?;
+            self.expect_kw("TRANSACTION")?;
             self.expect_kw("ISOLATION")?;
             self.expect_kw("LEVEL")?;
             let level_span = self.current.span;
@@ -2563,7 +2919,61 @@ impl<'a> Parser<'a> {
             });
         }
 
+        let mut assignments = Vec::with_capacity(2);
+        loop {
+            assignments.push(self.parse_set_assignment_item()?);
+            if matches!(self.current.kind, TokenKind::Comma) {
+                self.advance()?;
+            } else {
+                break;
+            }
+        }
+        Ok(SetStmt::Assignments(assignments))
+    }
+
+    fn parse_set_assignment_item(&mut self) -> Result<SetAssignment<'a>, SqlError> {
+        if matches!(self.current.kind, TokenKind::At) {
+            let (name, var_span) = self.parse_user_var_name()?;
+            if matches!(self.current.kind, TokenKind::Eq | TokenKind::ColonEq) {
+                self.advance()?;
+            } else {
+                return Err(self.unexpected_token("'=' or ':='"));
+            }
+            let expr = self.parse_expr()?;
+            let span = Span::new(
+                var_span.start,
+                expr.span.end,
+                var_span.line,
+                var_span.column,
+            );
+            return Ok(SetAssignment {
+                target: SetAssignmentTarget::UserVar(name),
+                value: SetAssignmentValue::Expr(expr),
+                span,
+            });
+        }
+
+        if self.is_kw("GLOBAL") {
+            let span = self.current.span;
+            return Err(SqlError::unsupported(
+                "SET GLOBAL is not supported",
+                Some(span),
+            ));
+        }
+        if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
+            let span = self.current.span;
+            return Err(SqlError::unsupported(
+                "SET PERSIST is not supported",
+                Some(span),
+            ));
+        }
+        let had_session_kw = self.consume_kw("SESSION")? || self.consume_kw("LOCAL")?;
+        let mut had_at_at = false;
         if matches!(self.current.kind, TokenKind::AtAt) {
+            if had_session_kw {
+                return Err(self.unexpected_token("system variable name"));
+            }
+            had_at_at = true;
             self.advance()?;
             if self.is_kw("GLOBAL") {
                 let span = self.current.span;
@@ -2572,205 +2982,84 @@ impl<'a> Parser<'a> {
                     Some(span),
                 ));
             }
-            if self.is_kw("SESSION") {
+            if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
+                let span = self.current.span;
+                return Err(SqlError::unsupported(
+                    "SET @@PERSIST is not supported",
+                    Some(span),
+                ));
+            }
+            if (self.is_kw("SESSION") || self.is_kw("LOCAL"))
+                && matches!(self.peek()?.kind, TokenKind::Dot)
+            {
                 self.advance()?;
-                self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
+                self.advance()?; // '.'
             }
         }
 
-        let var_tok =
-            self.expect_kind("system variable name", |k| matches!(k, TokenKind::Word(_)))?;
-        let TokenKind::Word(var_name) = var_tok.kind else {
-            unreachable!();
+        let (var_name, var_span) = match &self.current.kind {
+            TokenKind::Word(_) => {
+                let tok = self.advance()?;
+                let TokenKind::Word(w) = tok.kind else {
+                    unreachable!();
+                };
+                (Cow::Borrowed(w), tok.span)
+            }
+            TokenKind::QuotedIdent(_) => {
+                let tok = self.advance()?;
+                let TokenKind::QuotedIdent(s) = tok.kind else {
+                    unreachable!();
+                };
+                (s, tok.span)
+            }
+            _ => return Err(self.unexpected_token("system variable name")),
         };
-        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
 
-        if var_name.eq_ignore_ascii_case("sql_mode") {
-            let tok = self.expect_kind("string literal", |k| matches!(k, TokenKind::StrLit(_)))?;
-            let TokenKind::StrLit(value) = tok.kind else {
-                unreachable!();
-            };
-            Ok(SetStmt::SqlMode {
-                value,
-                span: tok.span,
-            })
-        } else if var_name.eq_ignore_ascii_case("time_zone") {
-            let tok = self.expect_kind("string literal", |k| matches!(k, TokenKind::StrLit(_)))?;
-            let TokenKind::StrLit(value) = tok.kind else {
-                unreachable!();
-            };
-            Ok(SetStmt::TimeZone {
-                value,
-                span: tok.span,
-            })
-        } else if var_name.eq_ignore_ascii_case("autocommit") {
-            let val_span = self.current.span;
-            let value = match &self.current.kind {
-                TokenKind::IntLit(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::IntLit(n) = tok.kind else {
-                        unreachable!();
-                    };
-                    let n = i128::try_from(n).unwrap_or(i128::MAX);
-                    AutocommitValue::Int(n)
-                }
-                TokenKind::Minus => {
-                    self.advance()?;
-                    let tok = self.expect_kind("integer", |k| matches!(k, TokenKind::IntLit(_)))?;
-                    let TokenKind::IntLit(n) = tok.kind else {
-                        unreachable!();
-                    };
-                    let n = i128::try_from(n).unwrap_or(i128::MAX).saturating_neg();
-                    AutocommitValue::Int(n)
-                }
-                TokenKind::Word(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::Word(w) = tok.kind else {
-                        unreachable!();
-                    };
-                    AutocommitValue::Ident(w)
-                }
-                TokenKind::StrLit(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::StrLit(s) = tok.kind else {
-                        unreachable!();
-                    };
-                    AutocommitValue::Str(s)
-                }
-                _ => return Err(self.unexpected_token("autocommit value (1, 0, ON, OFF)")),
-            };
-            Ok(SetStmt::Autocommit {
-                value,
-                span: val_span,
-            })
-        } else if var_name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
-            let val_span = self.current.span;
-            let value = match &self.current.kind {
-                TokenKind::IntLit(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::IntLit(n) = tok.kind else {
-                        unreachable!();
-                    };
-                    let n = i128::try_from(n).unwrap_or(i128::MAX);
-                    AutocommitValue::Int(n)
-                }
-                TokenKind::Minus => {
-                    self.advance()?;
-                    let tok = self.expect_kind("integer", |k| matches!(k, TokenKind::IntLit(_)))?;
-                    let TokenKind::IntLit(n) = tok.kind else {
-                        unreachable!();
-                    };
-                    let n = i128::try_from(n).unwrap_or(i128::MAX).saturating_neg();
-                    AutocommitValue::Int(n)
-                }
-                TokenKind::Word(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::Word(w) = tok.kind else {
-                        unreachable!();
-                    };
-                    AutocommitValue::Ident(w)
-                }
-                TokenKind::StrLit(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::StrLit(s) = tok.kind else {
-                        unreachable!();
-                    };
-                    AutocommitValue::Str(s)
-                }
-                _ => return Err(self.unexpected_token("positive integer seconds")),
-            };
-            Ok(SetStmt::LockWaitTimeout {
-                value,
-                span: val_span,
-            })
-        } else if var_name.eq_ignore_ascii_case("max_execution_time") {
-            // Stage 7:
-            let val_span = self.current.span;
-            let value = match &self.current.kind {
-                TokenKind::IntLit(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::IntLit(n) = tok.kind else {
-                        unreachable!();
-                    };
-                    let n = i128::try_from(n).unwrap_or(i128::MAX);
-                    AutocommitValue::Int(n)
-                }
-                TokenKind::Minus => {
-                    self.advance()?;
-                    let tok = self.expect_kind("integer", |k| matches!(k, TokenKind::IntLit(_)))?;
-                    let TokenKind::IntLit(n) = tok.kind else {
-                        unreachable!();
-                    };
-                    let n = i128::try_from(n).unwrap_or(i128::MAX).saturating_neg();
-                    AutocommitValue::Int(n)
-                }
-                TokenKind::Word(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::Word(w) = tok.kind else {
-                        unreachable!();
-                    };
-                    AutocommitValue::Ident(w)
-                }
-                TokenKind::StrLit(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::StrLit(s) = tok.kind else {
-                        unreachable!();
-                    };
-                    AutocommitValue::Str(s)
-                }
-                _ => return Err(self.unexpected_token("non-negative integer milliseconds")),
-            };
-            Ok(SetStmt::MaxExecutionTime {
-                value,
-                span: val_span,
-            })
-        } else if var_name.eq_ignore_ascii_case("cte_max_recursion_depth") {
-            let val_span = self.current.span;
-            let value = match &self.current.kind {
-                TokenKind::IntLit(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::IntLit(n) = tok.kind else {
-                        unreachable!();
-                    };
-                    let n = i128::try_from(n).unwrap_or(i128::MAX);
-                    AutocommitValue::Int(n)
-                }
-                TokenKind::Minus => {
-                    self.advance()?;
-                    let tok = self.expect_kind("integer", |k| matches!(k, TokenKind::IntLit(_)))?;
-                    let TokenKind::IntLit(n) = tok.kind else {
-                        unreachable!();
-                    };
-                    let n = i128::try_from(n).unwrap_or(i128::MAX).saturating_neg();
-                    AutocommitValue::Int(n)
-                }
-                TokenKind::Word(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::Word(w) = tok.kind else {
-                        unreachable!();
-                    };
-                    AutocommitValue::Ident(w)
-                }
-                TokenKind::StrLit(_) => {
-                    let tok = self.advance()?;
-                    let TokenKind::StrLit(s) = tok.kind else {
-                        unreachable!();
-                    };
-                    AutocommitValue::Str(s)
-                }
-                _ => return Err(self.unexpected_token("non-negative integer")),
-            };
-            Ok(SetStmt::CteMaxRecursionDepth {
-                value,
-                span: val_span,
-            })
-        } else {
-            let _ = set_span;
-            Err(SqlError::unsupported(
-                format!("Setting system variable '{var_name}' is not supported"),
-                Some(var_tok.span),
-            ))
+        if had_at_at && matches!(self.current.kind, TokenKind::Dot) {
+            return Err(SqlError::syntax(
+                format!("Unknown system variable scope '{var_name}'; expected SESSION or GLOBAL"),
+                Some(var_span),
+            ));
         }
+
+        if matches!(self.current.kind, TokenKind::Eq | TokenKind::ColonEq) {
+            self.advance()?;
+        } else {
+            return Err(self.unexpected_token("'=' or ':='"));
+        }
+
+        let (value, val_span) =
+            if self.is_kw("DEFAULT") && !matches!(self.peek()?.kind, TokenKind::LParen) {
+                let tok = self.advance()?;
+                (SetAssignmentValue::Default, tok.span)
+            } else if let TokenKind::Word(w) = self.current.kind
+                && !w.eq_ignore_ascii_case("TRUE")
+                && !w.eq_ignore_ascii_case("FALSE")
+                && !w.eq_ignore_ascii_case("NULL")
+                && !w.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
+                && !w.eq_ignore_ascii_case("CURRENT_DATE")
+                && !w.eq_ignore_ascii_case("CURRENT_USER")
+                && matches!(
+                    self.peek()?.kind,
+                    TokenKind::Comma | TokenKind::Semicolon | TokenKind::Eof
+                )
+            {
+                let tok = self.advance()?;
+                let TokenKind::Word(word) = tok.kind else {
+                    unreachable!();
+                };
+                (SetAssignmentValue::Ident(Cow::Borrowed(word)), tok.span)
+            } else {
+                let expr = self.parse_expr()?;
+                let sp = expr.span;
+                (SetAssignmentValue::Expr(expr), sp)
+            };
+
+        Ok(SetAssignment {
+            target: SetAssignmentTarget::SysVar(var_name),
+            value,
+            span: Span::new(var_span.start, val_span.end, var_span.line, var_span.column),
+        })
     }
 
     fn parse_show(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -2855,9 +3144,33 @@ impl<'a> Parser<'a> {
                 None
             };
             Ok(Statement::ShowGrants { for_user })
+        } else if self.is_kw("VARIABLES") || self.is_kw("SESSION") || self.is_kw("GLOBAL") {
+            let global = if self.consume_kw("GLOBAL")? {
+                true
+            } else {
+                let _ = self.consume_kw("SESSION")?;
+                false
+            };
+            if !self.consume_kw("VARIABLES")? {
+                return Err(SqlError::unsupported(
+                    "Unsupported SHOW statement; expected VARIABLES after SESSION/GLOBAL",
+                    Some(self.current.span),
+                ));
+            }
+            let like = self.parse_optional_like_pattern()?.map(Cow::into_owned);
+            Ok(Statement::ShowVariables { global, like })
+        } else if self.consume_kw("TABLE")? {
+            self.expect_kw("STATUS")?;
+            let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            let like = self.parse_optional_like_pattern()?.map(Cow::into_owned);
+            Ok(Statement::ShowTableStatus { database, like })
         } else {
             Err(SqlError::unsupported(
-                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW TABLES, SHOW DATABASES, SHOW COLUMNS, SHOW INDEXES, SHOW GRANTS",
+                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW TABLES, SHOW TABLE STATUS, SHOW DATABASES, SHOW COLUMNS, SHOW INDEXES, SHOW GRANTS, SHOW VARIABLES",
                 Some(self.current.span),
             ))
         }
@@ -3145,9 +3458,66 @@ impl<'a> Parser<'a> {
         Ok(Statement::Begin)
     }
 
+    fn parse_lock_tables(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("LOCK")?;
+        if !(self.consume_kw("TABLES")? || self.consume_kw("TABLE")?) {
+            return Err(self.unexpected_token("TABLES"));
+        }
+        let mut items = Vec::with_capacity(2);
+        loop {
+            let table = self.parse_qualified_table()?;
+            let alias = if self.consume_kw("AS")? {
+                Some(self.parse_ident()?)
+            } else if !self.is_kw("READ") && !self.is_kw("WRITE") && !self.is_kw("LOW_PRIORITY") {
+                match &self.current.kind {
+                    TokenKind::Word(w) if !is_reserved_keyword(w) => Some(self.parse_ident()?),
+                    TokenKind::QuotedIdent(_) => Some(self.parse_ident()?),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let write = if self.consume_kw("READ")? {
+                let _ = self.consume_kw("LOCAL")?;
+                false
+            } else if self.consume_kw("LOW_PRIORITY")? {
+                self.expect_kw("WRITE")?;
+                true
+            } else if self.consume_kw("WRITE")? {
+                true
+            } else {
+                return Err(self.unexpected_token("READ or WRITE"));
+            };
+            items.push(TableLockItem {
+                table,
+                alias,
+                write,
+            });
+            if matches!(self.current.kind, TokenKind::Comma) {
+                self.advance()?;
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::LockTables(items))
+    }
+
+    fn parse_unlock_tables(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("UNLOCK")?;
+        if !(self.consume_kw("TABLES")? || self.consume_kw("TABLE")?) {
+            return Err(self.unexpected_token("TABLES"));
+        }
+        Ok(Statement::UnlockTables)
+    }
+
     fn parse_start_transaction(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("START")?;
         self.expect_kw("TRANSACTION")?;
+        if self.consume_kw("WITH")? {
+            self.expect_kw("CONSISTENT")?;
+            self.expect_kw("SNAPSHOT")?;
+            return Ok(Statement::BeginConsistentSnapshot);
+        }
         Ok(Statement::Begin)
     }
 
@@ -3219,6 +3589,8 @@ impl<'a> Parser<'a> {
         }
         let lhs = if matches!(self.current.kind, TokenKind::Minus | TokenKind::Plus) {
             self.parse_unary_sign()?
+        } else if self.is_kw("BINARY") {
+            self.parse_unary_binary()?
         } else {
             self.parse_primary_non_paren()?
         };
@@ -3860,8 +4232,30 @@ impl<'a> Parser<'a> {
         if matches!(self.current.kind, TokenKind::Minus | TokenKind::Plus) {
             return self.parse_unary_sign();
         }
+        if self.is_kw("BINARY") {
+            return self.parse_unary_binary();
+        }
         let primary = self.parse_primary()?;
         self.parse_postfix_tail(primary)
+    }
+
+    #[inline(never)]
+    fn parse_unary_binary(&mut self) -> Result<Expr<'a>, SqlError> {
+        let op_tok = self.advance()?;
+        self.enter_nesting(op_tok.span)?;
+        let res = self.parse_unary();
+        self.leave_nesting();
+        let operand = res?;
+        let span = Span::new(
+            op_tok.span.start,
+            operand.span.end,
+            op_tok.span.line,
+            op_tok.span.column,
+        );
+        Ok(Expr {
+            kind: ExprKind::UnaryBinary(Box::new(operand)),
+            span,
+        })
     }
 
     #[inline(never)]
@@ -4016,23 +4410,41 @@ impl<'a> Parser<'a> {
                 ),
             });
         }
-        // Zero-arg temporal niladic functions: CURRENT_TIMESTAMP[()] and CURRENT_DATE[()].
+        // Zero-arg temporal niladic functions: CURRENT_TIMESTAMP[(0..=6)] and CURRENT_DATE[()].
         if self.is_kw("CURRENT_TIMESTAMP") || self.is_kw("CURRENT_DATE") {
+            let is_ts = self.is_kw("CURRENT_TIMESTAMP");
             let tok = self.advance()?;
             let TokenKind::Word(name) = tok.kind else {
                 unreachable!();
             };
             let mut end = tok.span.end;
+            let mut args = Vec::new();
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
+                if is_ts && !matches!(self.current.kind, TokenKind::RParen) {
+                    let fsp_tok = self
+                        .expect_kind("CURRENT_TIMESTAMP fractional precision (0..=6)", |k| {
+                            matches!(k, TokenKind::IntLit(_))
+                        })?;
+                    let TokenKind::IntLit(fsp) = fsp_tok.kind else {
+                        unreachable!();
+                    };
+                    if fsp > 6 {
+                        return Err(SqlError::syntax(
+                            format!("Invalid CURRENT_TIMESTAMP precision {fsp}; expected 0..=6"),
+                            Some(fsp_tok.span),
+                        ));
+                    }
+                    args.push(Expr {
+                        kind: ExprKind::IntLit(i128::from(fsp as u8)),
+                        span: fsp_tok.span,
+                    });
+                }
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
                 end = close.span.end;
             }
             return Ok(Expr {
-                kind: ExprKind::FuncCall {
-                    name,
-                    args: Vec::new(),
-                },
+                kind: ExprKind::FuncCall { name, args },
                 span: Span::new(tok.span.start, end, tok.span.line, tok.span.column),
             });
         }
@@ -4292,10 +4704,67 @@ impl<'a> Parser<'a> {
             }
         }
         // Check for aggregate function calls (and windowed aggregates when followed by OVER (...)):
-        // COUNT(*), COUNT([DISTINCT] e), SUM([DISTINCT] e), MIN([DISTINCT] e), MAX([DISTINCT] e), AVG([DISTINCT] e).
+        // COUNT(*), COUNT([DISTINCT] e), SUM([DISTINCT] e), MIN([DISTINCT] e), MAX([DISTINCT] e),
+        // AVG([DISTINCT] e), JSON_ARRAYAGG(e), JSON_OBJECTAGG(k, v).
         if let TokenKind::Word(w) = self.current.kind
             && matches!(self.peek()?.kind, TokenKind::LParen)
         {
+            if w.eq_ignore_ascii_case("JSON_ARRAYAGG") || w.eq_ignore_ascii_case("JSON_OBJECTAGG") {
+                let is_object = w.eq_ignore_ascii_case("JSON_OBJECTAGG");
+                let fname = if is_object {
+                    "JSON_OBJECTAGG"
+                } else {
+                    "JSON_ARRAYAGG"
+                };
+                let fn_tok = self.advance()?;
+                let open = self.advance()?; // '('
+                self.enter_nesting(open.span)?;
+                let args_res: Result<Vec<Expr<'a>>, SqlError> = (|| {
+                    if self.is_kw("DISTINCT") || matches!(self.current.kind, TokenKind::Star) {
+                        return Err(self.unexpected_token("expression"));
+                    }
+                    let first = self.parse_expr()?;
+                    if is_object {
+                        self.expect_kind("','", |k| matches!(k, TokenKind::Comma))?;
+                        if self.is_kw("DISTINCT") || matches!(self.current.kind, TokenKind::Star) {
+                            return Err(self.unexpected_token("expression"));
+                        }
+                        let second = self.parse_expr()?;
+                        Ok(vec![first, second])
+                    } else {
+                        Ok(vec![first])
+                    }
+                })();
+                self.leave_nesting();
+                let args = args_res?;
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                if self.is_kw("OVER") && matches!(self.peek()?.kind, TokenKind::LParen) {
+                    return Err(SqlError::unsupported(
+                        format!(
+                            "This version of RustSQL doesn't yet support '{fname}(...) OVER (...)'"
+                        ),
+                        Some(fn_tok.span),
+                    ));
+                }
+                return Ok(Expr {
+                    kind: ExprKind::Aggregate {
+                        func: if is_object {
+                            AggFunc::JsonObjectAgg
+                        } else {
+                            AggFunc::JsonArrayAgg
+                        },
+                        distinct: false,
+                        args,
+                    },
+                    span: Span::new(
+                        fn_tok.span.start,
+                        close.span.end,
+                        fn_tok.span.line,
+                        fn_tok.span.column,
+                    ),
+                });
+            }
+
             let func_kind = if w.eq_ignore_ascii_case("COUNT") {
                 Some("COUNT")
             } else if w.eq_ignore_ascii_case("SUM") {
@@ -4313,10 +4782,10 @@ impl<'a> Parser<'a> {
                 let fn_tok = self.advance()?;
                 let open = self.advance()?; // '('
                 self.enter_nesting(open.span)?;
-                let res: Result<(AggFunc, bool, Option<Box<Expr<'a>>>), SqlError> =
+                let res: Result<(AggFunc, bool, Vec<Expr<'a>>), SqlError> =
                     if fname == "COUNT" && matches!(self.current.kind, TokenKind::Star) {
                         self.advance()?;
-                        Ok((AggFunc::CountStar, false, None))
+                        Ok((AggFunc::CountStar, false, Vec::new()))
                     } else {
                         let distinct = self.consume_kw("DISTINCT")?;
                         let arg = self.parse_expr()?;
@@ -4328,10 +4797,10 @@ impl<'a> Parser<'a> {
                             "AVG" => AggFunc::Avg,
                             _ => unreachable!(),
                         };
-                        Ok((func, distinct, Some(Box::new(arg))))
+                        Ok((func, distinct, vec![arg]))
                     };
                 self.leave_nesting();
-                let (func, distinct, arg) = res?;
+                let (func, distinct, args) = res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
                 if self.is_kw("OVER") && matches!(self.peek()?.kind, TokenKind::LParen) {
                     if distinct {
@@ -4350,10 +4819,7 @@ impl<'a> Parser<'a> {
                         AggFunc::Avg => WindowFunc::Avg,
                         AggFunc::Min => WindowFunc::Min,
                         AggFunc::Max => WindowFunc::Max,
-                    };
-                    let args = match arg {
-                        Some(e) => vec![*e],
-                        None => Vec::new(),
+                        AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => unreachable!(),
                     };
                     return Ok(Expr {
                         kind: ExprKind::Window {
@@ -4373,7 +4839,7 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Aggregate {
                         func,
                         distinct,
-                        arg,
+                        args,
                     },
                     span: Span::new(
                         fn_tok.span.start,
@@ -4394,6 +4860,7 @@ impl<'a> Parser<'a> {
                 || w.eq_ignore_ascii_case("LIKE")
                 || w.eq_ignore_ascii_case("REGEXP")
                 || w.eq_ignore_ascii_case("RLIKE")
+                || w.eq_ignore_ascii_case("BINARY")
                 || w.eq_ignore_ascii_case("CASE")
                 || w.eq_ignore_ascii_case("WHEN")
                 || w.eq_ignore_ascii_case("THEN")
@@ -4437,6 +4904,44 @@ impl<'a> Parser<'a> {
                     ),
                 });
             }
+        }
+
+        // Charset introducers (`_utf8mb4'...'`, `_utf8'...'`, `_binary'...'`), e.g. MySQL 8.4
+        // `SHOW CREATE VIEW` / `mysqldump` view definitions.
+        if let TokenKind::Word(w) = self.current.kind
+            && (w.eq_ignore_ascii_case("_utf8mb4")
+                || w.eq_ignore_ascii_case("_utf8")
+                || w.eq_ignore_ascii_case("_utf8mb3")
+                || w.eq_ignore_ascii_case("_binary"))
+            && matches!(self.peek()?.kind, TokenKind::StrLit(_))
+        {
+            let is_binary = w.eq_ignore_ascii_case("_binary");
+            let intro = self.advance()?;
+            let str_tok = self.advance()?;
+            let TokenKind::StrLit(s) = str_tok.kind else {
+                unreachable!();
+            };
+            let span = Span::new(
+                intro.span.start,
+                str_tok.span.end,
+                intro.span.line,
+                intro.span.column,
+            );
+            let lit = Expr {
+                kind: ExprKind::StrLit(s),
+                span: str_tok.span,
+            };
+            return if is_binary {
+                Ok(Expr {
+                    kind: ExprKind::UnaryBinary(Box::new(lit)),
+                    span,
+                })
+            } else {
+                Ok(Expr {
+                    kind: lit.kind,
+                    span,
+                })
+            };
         }
 
         match &self.current.kind {
@@ -4527,7 +5032,9 @@ impl<'a> Parser<'a> {
                     unreachable!();
                 };
                 if matches!(self.current.kind, TokenKind::Dot) {
-                    let scope = if first.eq_ignore_ascii_case("SESSION") {
+                    let scope = if first.eq_ignore_ascii_case("SESSION")
+                        || first.eq_ignore_ascii_case("LOCAL")
+                    {
                         SysVarScope::Session
                     } else if first.eq_ignore_ascii_case("GLOBAL") {
                         SysVarScope::Global
@@ -4910,5 +5417,469 @@ mod stack_and_ast_tests {
         handle
             .join()
             .expect("parser and executor must not overflow a 256 KiB thread stack");
+    }
+
+    #[test]
+    fn block_t_parser_syntax_and_ast() {
+        let cfg = SessionConfig::default();
+
+        // 1. Comment-only vs pure empty/whitespace SQL.
+        assert_eq!(
+            parse_statement("-- MySQL dump 10.13", &cfg).unwrap(),
+            Statement::EmptyComment
+        );
+        assert_eq!(
+            parse_statement("# comment line", &cfg).unwrap(),
+            Statement::EmptyComment
+        );
+        assert_eq!(
+            parse_statement("/* block comment */", &cfg).unwrap(),
+            Statement::EmptyComment
+        );
+        assert_eq!(
+            parse_statement("/*!99999 SET @x = 1 */;", &cfg).unwrap(),
+            Statement::EmptyComment
+        );
+        assert_eq!(parse_statement("", &cfg).unwrap_err().errno, 1065);
+        assert_eq!(parse_statement("   \t\n ", &cfg).unwrap_err().errno, 1065);
+        assert_eq!(parse_statement(";", &cfg).unwrap_err().errno, 1065);
+        assert_eq!(
+            parse_statement("/* c */; SELECT 1;", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+
+        // 2. CREATE TABLE options loop + BLOB(N) + CURRENT_TIMESTAMP(fsp).
+        let stmt = parse_statement(
+            "CREATE TABLE t (id INT PRIMARY KEY, data BLOB(64), ts DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)) \
+             ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='hi' ROW_FORMAT=DYNAMIC;",
+            &cfg,
+        )
+        .unwrap();
+        let Statement::CreateTable(ct) = stmt else {
+            panic!("expected CreateTable");
+        };
+        assert_eq!(ct.auto_increment_start, Some(10));
+        assert!(
+            parse_statement(
+                "CREATE TABLE t (id INT) DEFAULT CHARACTER SET utf8mb4, COLLATE = utf8mb4_0900_ai_ci, ENGINE = RustSQL, ROW_FORMAT = DEFAULT;",
+                &cfg
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            parse_statement("CREATE TABLE t (id INT) ENGINE=MyISAM;", &cfg)
+                .unwrap_err()
+                .errno,
+            1235
+        );
+        assert_eq!(
+            parse_statement("CREATE TABLE t (id INT) CHARSET=latin1;", &cfg)
+                .unwrap_err()
+                .errno,
+            1235
+        );
+        assert_eq!(
+            parse_statement("CREATE TABLE t (id INT) COLLATE=utf8mb4_general_ci;", &cfg)
+                .unwrap_err()
+                .errno,
+            1235
+        );
+        assert_eq!(
+            parse_statement("CREATE TABLE t (b BLOB(0));", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+        assert_eq!(
+            parse_statement(
+                "CREATE TABLE t (ts DATETIME DEFAULT CURRENT_TIMESTAMP(7));",
+                &cfg
+            )
+            .unwrap_err()
+            .errno,
+            1064
+        );
+        assert!(parse_statement("SELECT CURRENT_TIMESTAMP(3);", &cfg).is_ok());
+        assert_eq!(
+            parse_statement("SELECT CURRENT_TIMESTAMP(7);", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+
+        // 3. DEFAULT value keyword in INSERT / UPDATE / ON DUPLICATE KEY UPDATE, rejected in SELECT.
+        let Statement::Insert(ins) = parse_statement(
+            "INSERT INTO t (a, b) VALUES (DEFAULT, 1), (2, DEFAULT) AS new ON DUPLICATE KEY UPDATE a = DEFAULT, b = new.b;",
+            &cfg,
+        )
+        .unwrap()
+        else {
+            panic!("expected Insert");
+        };
+        assert_eq!(ins.row_alias.as_ref().map(|i| i.name.as_ref()), Some("new"));
+        let InsertSource::Values(rows) = ins.source else {
+            panic!("expected Values");
+        };
+        assert!(matches!(rows[0][0].kind, ExprKind::DefaultVal));
+        assert!(matches!(rows[1][1].kind, ExprKind::DefaultVal));
+        assert!(matches!(
+            ins.on_duplicate[0].value.kind,
+            ExprKind::DefaultVal
+        ));
+        let Statement::Update(upd) =
+            parse_statement("UPDATE t SET a = DEFAULT, b = 2 WHERE id = 1;", &cfg).unwrap()
+        else {
+            panic!("expected Update");
+        };
+        assert!(matches!(
+            upd.assignments[0].value.kind,
+            ExprKind::DefaultVal
+        ));
+        assert_eq!(
+            parse_statement("SELECT DEFAULT;", &cfg).unwrap_err().errno,
+            1064
+        );
+
+        // 4. LATERAL derived tables + JSON_ARRAYAGG / JSON_OBJECTAGG.
+        let Statement::Select(sel) = parse_statement(
+            "SELECT u.id, j.arr FROM users u \
+             LEFT JOIN LATERAL (SELECT JSON_ARRAYAGG(o.id) AS arr, JSON_OBJECTAGG(o.k, o.v) AS obj FROM orders o WHERE o.uid = u.id) AS j ON TRUE;",
+            &cfg,
+        )
+        .unwrap()
+        else {
+            panic!("expected Select");
+        };
+        assert!(!sel.from.as_ref().unwrap().lateral);
+        assert!(sel.joins[0].table.lateral);
+        assert_eq!(
+            parse_statement("SELECT * FROM LATERAL users;", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+        assert_eq!(
+            parse_statement("SELECT JSON_ARRAYAGG(DISTINCT x) FROM t;", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+        assert_eq!(
+            parse_statement("SELECT JSON_ARRAYAGG(*) FROM t;", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+        assert_eq!(
+            parse_statement("SELECT JSON_OBJECTAGG(k) FROM t;", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+        assert_eq!(
+            parse_statement("SELECT JSON_OBJECTAGG(k, v, extra) FROM t;", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+
+        // 5. Unary BINARY precedence and usage.
+        let Statement::Select(bin_sel) = parse_statement(
+            "SELECT BINARY a = BINARY b FROM t ORDER BY BINARY a DESC;",
+            &cfg,
+        )
+        .unwrap() else {
+            panic!("expected Select");
+        };
+        let SelectProjectionItem::Expr { expr, .. } = &bin_sel.projection[0] else {
+            panic!("expected Expr");
+        };
+        assert!(matches!(
+            &expr.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } if matches!(left.kind, ExprKind::UnaryBinary(_))
+                && matches!(right.kind, ExprKind::UnaryBinary(_))
+        ));
+        assert!(matches!(
+            bin_sel.order_by[0].expr.kind,
+            ExprKind::UnaryBinary(_)
+        ));
+        assert!(
+            parse_statement(
+                "SELECT DISTINCT BINARY table_info.table_name AS table_name FROM information_schema.tables AS table_info;",
+                &cfg
+            )
+            .is_ok()
+        );
+
+        // 6. SQL_NO_CACHE, START TRANSACTION WITH CONSISTENT SNAPSHOT, SHOW VARIABLES / TABLE STATUS, LOCK / UNLOCK, ALTER DISABLE/ENABLE KEYS.
+        assert!(parse_statement("SELECT /*!40001 SQL_NO_CACHE */ * FROM t;", &cfg).is_ok());
+        assert_eq!(
+            parse_statement(
+                "START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */;",
+                &cfg
+            )
+            .unwrap(),
+            Statement::BeginConsistentSnapshot
+        );
+        assert_eq!(
+            parse_statement("SHOW GLOBAL VARIABLES LIKE 'sql_mode';", &cfg).unwrap(),
+            Statement::ShowVariables {
+                global: true,
+                like: Some("sql_mode".to_owned()),
+            }
+        );
+        assert!(matches!(
+            parse_statement("SHOW TABLE STATUS FROM mydb LIKE 'u%';", &cfg).unwrap(),
+            Statement::ShowTableStatus {
+                database: Some(_),
+                like: Some(_),
+            }
+        ));
+        let Statement::LockTables(locks) = parse_statement(
+            "LOCK TABLES t1 AS a READ LOCAL, t2 LOW_PRIORITY WRITE;",
+            &cfg,
+        )
+        .unwrap() else {
+            panic!("expected LockTables");
+        };
+        assert_eq!(locks.len(), 2);
+        assert!(!locks[0].write);
+        assert_eq!(locks[0].alias.as_ref().map(|i| i.name.as_ref()), Some("a"));
+        assert!(locks[1].write);
+        assert!(locks[1].alias.is_none());
+        assert_eq!(
+            parse_statement("UNLOCK TABLES;", &cfg).unwrap(),
+            Statement::UnlockTables
+        );
+        assert!(matches!(
+            parse_statement("/*!40000 ALTER TABLE `users` DISABLE KEYS */;", &cfg).unwrap(),
+            Statement::AlterTable(a) if matches!(a.actions.as_slice(), [AlterTableAction::DisableKeys])
+        ));
+        assert!(matches!(
+            parse_statement("/*!40000 ALTER TABLE `users` ENABLE KEYS */;", &cfg).unwrap(),
+            Statement::AlterTable(a) if matches!(a.actions.as_slice(), [AlterTableAction::EnableKeys])
+        ));
+
+        // 7. mysqldump 3-comment CREATE VIEW with parenthesized join & clean definition_sql.
+        let dump_view = "/*!50001 CREATE ALGORITHM=UNDEFINED */\n\
+            /*!50013 DEFINER=`root`@`127.0.0.1` SQL SECURITY DEFINER */\n\
+            /*!50001 VIEW `user_order_totals` AS select `u`.`id` AS `id`,_utf8mb4'ok' AS `st` from (`users` `u` left join `orders` `o` on((`o`.`user_id` = `u`.`id`))) */;";
+        let Statement::CreateView(cv) = parse_statement(dump_view, &cfg).unwrap() else {
+            panic!("expected CreateView");
+        };
+        assert!(!cv.definition_sql.contains("*/"));
+        assert!(cv.definition_sql.starts_with("select"));
+
+        // 8. Unified multi-assignment SET + GLOBAL rejection.
+        let Statement::Set(SetStmt::Assignments(items)) = parse_statement(
+            "SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0, autocommit=ON, character_set_client=utf8mb4, time_zone=DEFAULT;",
+            &cfg,
+        )
+        .unwrap()
+        else {
+            panic!("expected SetStmt::Assignments");
+        };
+        assert_eq!(items.len(), 5);
+        assert!(matches!(items[0].target, SetAssignmentTarget::UserVar(_)));
+        assert!(matches!(items[1].target, SetAssignmentTarget::SysVar(_)));
+        assert!(matches!(items[2].value, SetAssignmentValue::Ident(ref w) if w == "ON"));
+        assert!(matches!(items[3].value, SetAssignmentValue::Ident(ref w) if w == "utf8mb4"));
+        assert!(matches!(items[4].value, SetAssignmentValue::Default));
+        assert!(
+            parse_statement(
+                "SET SESSION NET_READ_TIMEOUT= 86400, SESSION NET_WRITE_TIMEOUT= 86400;",
+                &cfg
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            parse_statement("SET GLOBAL autocommit = 1;", &cfg)
+                .unwrap_err()
+                .errno,
+            1235
+        );
+        assert_eq!(
+            parse_statement("SET @@GLOBAL.sql_mode = '';", &cfg)
+                .unwrap_err()
+                .errno,
+            1235
+        );
+        assert_eq!(
+            parse_statement("SET @a = 1, GLOBAL autocommit = 1;", &cfg)
+                .unwrap_err()
+                .errno,
+            1235
+        );
+        assert!(parse_statement("SET SESSION sql_mode = '';", &cfg).is_ok());
+
+        // 9. FK referential actions in both orders + Prisma/SQLAlchemy idioms.
+        assert!(
+            parse_statement(
+                "ALTER TABLE orders ADD CONSTRAINT fk_u FOREIGN KEY (user_id) REFERENCES users (id) ON UPDATE CASCADE ON DELETE SET NULL;",
+                &cfg
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_statement(
+                "SELECT COUNT(`id`) AS `_count$id`, IF(column_comment = '', NULL, column_comment) FROM (SELECT `id`, column_comment FROM `users`) AS `sub`;",
+                &cfg
+            )
+            .is_ok()
+        );
+
+        // 10. Parameterized LIMIT / OFFSET / comma-LIMIT and multi-action ALTER TABLE.
+        let (stmt, n) = parse_statement_with_param_count(
+            "SELECT id FROM User WHERE id = ? LIMIT ? OFFSET ?;",
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(n, 3);
+        let Statement::Select(sel) = stmt else {
+            panic!("expected Select");
+        };
+        let lim = sel.limit.expect("limit");
+        assert!(matches!(lim.count, LimitParam::Placeholder(1, _)));
+        assert!(matches!(lim.offset, LimitParam::Placeholder(2, _)));
+        assert!(lim.try_static().is_none());
+
+        let (stmt, n) =
+            parse_statement_with_param_count("SELECT id FROM User WHERE id = ? LIMIT ?, ?;", &cfg)
+                .unwrap();
+        assert_eq!(n, 3);
+        let Statement::Select(sel) = stmt else {
+            panic!("expected Select");
+        };
+        let lim = sel.limit.expect("limit");
+        assert!(matches!(lim.offset, LimitParam::Placeholder(1, _)));
+        assert!(matches!(lim.count, LimitParam::Placeholder(2, _)));
+
+        let (stmt, n) =
+            parse_statement_with_param_count("UPDATE User SET active = ? LIMIT ?;", &cfg).unwrap();
+        assert_eq!(n, 2);
+        assert!(matches!(
+            stmt,
+            Statement::Update(u) if matches!(u.limit, Some(LimitParam::Placeholder(1, _)))
+        ));
+
+        let (stmt, n) =
+            parse_statement_with_param_count("DELETE FROM User WHERE id = ? LIMIT ?;", &cfg)
+                .unwrap();
+        assert_eq!(n, 2);
+        assert!(matches!(
+            stmt,
+            Statement::Delete(d) if matches!(d.limit, Some(LimitParam::Placeholder(1, _)))
+        ));
+
+        let Statement::AlterTable(alter) = parse_statement(
+            "ALTER TABLE User MODIFY COLUMN active BOOLEAN NOT NULL DEFAULT true, MODIFY COLUMN createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3);",
+            &cfg,
+        )
+        .unwrap()
+        else {
+            panic!("expected AlterTable");
+        };
+        assert_eq!(alter.actions.len(), 2);
+        assert!(matches!(
+            alter.actions[0],
+            AlterTableAction::ModifyColumn(_)
+        ));
+        assert!(matches!(
+            alter.actions[1],
+            AlterTableAction::ModifyColumn(_)
+        ));
+        assert_eq!(
+            parse_statement("ALTER TABLE User ADD COLUMN a INT,;", &cfg)
+                .unwrap_err()
+                .errno,
+            1064
+        );
+    }
+
+    #[test]
+    fn parenthesized_comma_join_followed_by_explicit_join_rejected() {
+        let cfg = SessionConfig::default();
+        for sql in [
+            "SELECT * FROM (a, b) RIGHT JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) LEFT JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) LEFT OUTER JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) RIGHT OUTER JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) INNER JOIN c ON TRUE;",
+            "SELECT * FROM (a, b) CROSS JOIN c;",
+            "SELECT * FROM (a, b) JOIN c ON TRUE;",
+            "SELECT * FROM ((a, b)) RIGHT JOIN c ON TRUE;",
+            "SELECT * FROM (((a, b))) LEFT JOIN c ON TRUE;",
+            "SELECT * FROM ((a, b), c) RIGHT JOIN d ON TRUE;",
+            "SELECT * FROM (a JOIN b ON a.id = b.id, c) RIGHT JOIN d ON TRUE;",
+            "SELECT * FROM ((a, b) RIGHT JOIN c ON TRUE);",
+        ] {
+            let err = parse_statement(sql, &cfg).expect_err(sql);
+            assert_eq!(err.errno, 1235, "expected 1235 for: {sql}");
+        }
+
+        // Normal MySQL SHOW CREATE VIEW parenthesized joins without comma-then-JOIN continue to work.
+        for sql in [
+            "SELECT * FROM (users u LEFT JOIN orders o ON o.user_id = u.id);",
+            "SELECT * FROM ((a JOIN b ON a.id = b.id) LEFT JOIN c ON c.id = b.id);",
+            "SELECT * FROM (a LEFT JOIN b ON a.id = b.id) RIGHT JOIN c ON c.id = a.id;",
+            "SELECT * FROM (a, b);",
+            "SELECT * FROM (a, b), c;",
+            "SELECT * FROM ((a, b)), c;",
+        ] {
+            assert!(parse_statement(sql, &cfg).is_ok(), "expected Ok for: {sql}");
+        }
+    }
+
+    #[test]
+    fn current_timestamp_fsp_preserved_in_ast() {
+        let cfg = SessionConfig::default();
+        let Statement::CreateTable(ct) = parse_statement(
+            "CREATE TABLE t (a DATETIME DEFAULT CURRENT_TIMESTAMP, b DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3), c DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), d TIMESTAMP(4) DEFAULT CURRENT_TIMESTAMP(4));",
+            &cfg,
+        )
+        .unwrap()
+        else {
+            panic!("expected CreateTable");
+        };
+        assert_eq!(ct.columns[0].temporal_fsp, 0);
+        assert!(ct.columns[0].default_current_timestamp);
+        assert_eq!(ct.columns[0].default_current_timestamp_fsp, 0);
+        assert_eq!(ct.columns[1].temporal_fsp, 3);
+        assert!(ct.columns[1].default_current_timestamp);
+        assert_eq!(ct.columns[1].default_current_timestamp_fsp, 3);
+        assert_eq!(ct.columns[2].temporal_fsp, 6);
+        assert!(ct.columns[2].default_current_timestamp);
+        assert_eq!(ct.columns[2].default_current_timestamp_fsp, 6);
+        assert_eq!(ct.columns[3].temporal_fsp, 4);
+        assert!(ct.columns[3].default_current_timestamp);
+        assert_eq!(ct.columns[3].default_current_timestamp_fsp, 4);
+
+        let Statement::Select(sel) = parse_statement(
+            "SELECT CURRENT_TIMESTAMP, CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(3);",
+            &cfg,
+        )
+        .unwrap() else {
+            panic!("expected Select");
+        };
+        let extract = |idx: usize| match &sel.projection[idx] {
+            SelectProjectionItem::Expr { expr, .. } => match &expr.kind {
+                ExprKind::FuncCall { name, args } => {
+                    (*name, args.len(), args.first().map(|e| &e.kind))
+                }
+                other => panic!("unexpected expr {other:?}"),
+            },
+            other => panic!("unexpected proj {other:?}"),
+        };
+        assert_eq!(extract(0).1, 0);
+        assert_eq!(extract(1).1, 0);
+        let (_, argc, first_kind) = extract(2);
+        assert_eq!(argc, 1);
+        assert!(matches!(first_kind, Some(ExprKind::IntLit(3))));
     }
 }

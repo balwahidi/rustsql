@@ -717,12 +717,30 @@ pub fn format_datetime(us: i64) -> String {
     }
 }
 
+/// Returns current UTC timestamp in microseconds since Unix epoch with sub-second precision.
+pub fn current_utc_datetime_us_precise() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| {
+        (d.as_secs() as i64) * MICROS_PER_SEC + i64::from(d.subsec_micros())
+    })
+}
+
+/// Truncates a UTC microsecond timestamp to the specified MySQL fractional-seconds precision (`0..=6`).
+pub fn truncate_datetime_us_to_fsp(us: i64, fsp: u8) -> i64 {
+    let step: i64 = match fsp {
+        0 => 1_000_000,
+        1 => 100_000,
+        2 => 10_000,
+        3 => 1_000,
+        4 => 100,
+        5 => 10,
+        _ => 1,
+    };
+    us - us.rem_euclid(step)
+}
+
 /// Returns current UTC timestamp truncated to whole seconds (matching MySQL 8.4 `NOW()` default).
 pub fn current_utc_datetime_us() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    secs * MICROS_PER_SEC
+    truncate_datetime_us_to_fsp(current_utc_datetime_us_precise(), 0)
 }
 
 /// Returns current UTC calendar date in days since `1970-01-01`.
@@ -1278,5 +1296,47 @@ mod tests {
             "2026-12-17 08:05:01"
         );
         assert!(parse_datetime_str("2026-12-17 24:00:00").is_err());
+
+        // BUG_0007: fractional-seconds truncation across fsp 0..=6 (including pre-1970 timestamps).
+        let us = parse_datetime_str("2026-12-17 13:45:09.123456").unwrap();
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(us, 0)),
+            "2026-12-17 13:45:09"
+        );
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(us, 1)),
+            "2026-12-17 13:45:09.100000"
+        );
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(us, 2)),
+            "2026-12-17 13:45:09.120000"
+        );
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(us, 3)),
+            "2026-12-17 13:45:09.123000"
+        );
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(us, 4)),
+            "2026-12-17 13:45:09.123400"
+        );
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(us, 5)),
+            "2026-12-17 13:45:09.123450"
+        );
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(us, 6)),
+            "2026-12-17 13:45:09.123456"
+        );
+        let pre1970 = parse_datetime_str("1969-12-31 23:59:58.765433").unwrap();
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(pre1970, 3)),
+            "1969-12-31 23:59:58.765000"
+        );
+        assert_eq!(
+            format_datetime(truncate_datetime_us_to_fsp(pre1970, 0)),
+            "1969-12-31 23:59:58"
+        );
+        assert_eq!(current_utc_datetime_us().rem_euclid(MICROS_PER_SEC), 0);
+        assert!(current_utc_datetime_us_precise() > 0);
     }
 }

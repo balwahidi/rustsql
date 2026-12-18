@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 
 use crate::ast::{AlterTableAction, ForeignKeyAst, QualifiedTable, Statement};
 use crate::catalog::{
-    Catalog, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, TABLE_KEY_SEP, TableSchema,
-    encode_storage_table_key, format_sql_literal, format_storage_key_for_stats,
-    split_storage_table_key,
+    Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
+    TABLE_KEY_SEP, TableSchema, encode_storage_table_key, format_sql_literal,
+    format_storage_key_for_stats, split_storage_table_key,
 };
 use crate::error::SqlError;
 use crate::exec::EvalCtx;
@@ -19,7 +19,7 @@ use crate::lexer::split_statements;
 use crate::parser::parse_statement;
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
-    evaluate_column_default, fk_column_types_compatible,
+    evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
 };
 use crate::storage::format::{PAGE_SIZE, StorageError, encode_index_prefix, encode_row};
 use crate::storage::pager::{DB_FILE_NAME, LOCK_FILE_NAME, PageStore};
@@ -28,7 +28,10 @@ use crate::storage::{
     PersistentStore, PersistentStoreConfig, TableLayoutMode, build_secondary_index_key,
     select_layout_mode,
 };
-use crate::types::{ColumnType, QueryOutput, Value, current_utc_datetime_us, normalize_f64};
+use crate::types::{
+    ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, normalize_f64,
+    truncate_datetime_us_to_fsp,
+};
 
 /// Manifest filename written inside every RustSQL snapshot backup directory.
 pub const BACKUP_MANIFEST_FILE: &str = "backup-manifest.json";
@@ -725,8 +728,8 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             ColumnType::TinyInt => h.update([5u8, 0, 0, 0, 0]),
             ColumnType::Decimal { precision, scale } => h.update([6u8, precision, scale, 0, 0]),
             ColumnType::Date => h.update([7u8, 0, 0, 0, 0]),
-            ColumnType::DateTime => h.update([8u8, 0, 0, 0, 0]),
-            ColumnType::Timestamp => h.update([9u8, 0, 0, 0, 0]),
+            ColumnType::DateTime => h.update([8u8, col.temporal_fsp.min(6), 0, 0, 0]),
+            ColumnType::Timestamp => h.update([9u8, col.temporal_fsp.min(6), 0, 0, 0]),
             ColumnType::Text => h.update([10u8, 0, 0, 0, 0]),
             ColumnType::Json => h.update([11u8, 0, 0, 0, 0]),
             ColumnType::Blob => h.update([12u8, 0, 0, 0, 0]),
@@ -745,6 +748,9 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
             u8::from(col.auto_increment),
             u8::from(col.default_current_timestamp),
         ]);
+        if col.default_current_timestamp && col.default_current_timestamp_fsp > 0 {
+            h.update([col.default_current_timestamp_fsp]);
+        }
         match schema.column_default(idx) {
             None => h.update([0u8]),
             Some(v) => {
@@ -1065,130 +1071,151 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
     };
     let table_key = encode_storage_table_key(&target_db, alter.table.table_name(), &eff_default);
     let table_name = alter.table.table_name().to_owned();
-    let schema = catalog.get_schema(&table_key)?.clone();
+    let mut sim_db = target_db;
+    let mut sim_table = table_name.clone();
+    let mut sim_table_key = table_key;
+    let mut sim_schema = catalog.get_schema(&sim_table_key)?.clone();
     let all_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
-    let mut all_tables: Vec<(String, TableSchema)> = Vec::with_capacity(all_names.len());
+    let mut sim_all_tables: Vec<(String, TableSchema)> = Vec::with_capacity(all_names.len());
     for n in &all_names {
-        all_tables.push((n.clone(), catalog.get_schema(n)?.clone()));
+        sim_all_tables.push((n.clone(), catalog.get_schema(n)?.clone()));
     }
-    let existing_rows = scan_catalog_table_rows(catalog, &table_key)?;
-    let row_count = existing_rows.len() as u64;
-    let layout_mode = select_layout_mode(&schema);
-    let eval_ctx = EvalCtx {
-        config: &config,
-        autocommit: true,
-        cancel_flag: None,
-        deadline: None,
-        last_insert_id: 0,
-        now_utc_us: crate::types::current_utc_datetime_us(),
-        active_views: &[],
-        string_wire_params: &[],
-        user_vars: None,
-        dml_target_db: Some(target_db.as_str()),
-        live_database: None,
-    };
+    let mut sim_rows = scan_catalog_table_rows(catalog, &sim_table_key)?;
+    let now_utc_us = current_utc_datetime_us_precise();
 
-    let mut warnings = Vec::new();
-    let mut precheck_errors = Vec::new();
+    let mut operations = Vec::with_capacity(alter.actions.len());
+    let mut agg_requires_rewrite = false;
+    let mut agg_affected_rows = 0u64;
+    let mut agg_est_bytes = 0u64;
+    let mut agg_lock_risk = LockRisk::MetadataOnly;
+    let mut agg_warnings = Vec::new();
+    let mut agg_precheck_errors = Vec::new();
+    let mut agg_safe = true;
 
-    match &alter.action {
-        AlterTableAction::AddColumn(col_ast) => {
-            let col_name = col_ast.name.name.as_ref();
-            let operation = format!("ADD COLUMN {col_name}");
-            if schema.find_column(col_name).is_some() {
-                precheck_errors.push(format!("Duplicate column name '{col_name}'"));
-            }
-            if col_ast.primary_key {
-                if schema.has_pk() {
-                    precheck_errors.push("Multiple primary key defined".to_owned());
-                } else {
-                    precheck_errors
-                        .push("ALTER TABLE ADD COLUMN PRIMARY KEY is not supported".to_owned());
+    for action in &alter.actions {
+        let mut warnings = Vec::new();
+        let mut precheck_errors = Vec::new();
+        let row_count = sim_rows.len() as u64;
+        let layout_mode = select_layout_mode(&sim_schema);
+        let eval_ctx = EvalCtx {
+            config: &config,
+            autocommit: true,
+            cancel_flag: None,
+            deadline: None,
+            last_insert_id: 0,
+            now_utc_us,
+            active_views: &[],
+            string_wire_params: &[],
+            user_vars: None,
+            dml_target_db: Some(sim_db.as_str()),
+            live_database: None,
+        };
+
+        let step: Result<MigrationPreview, SqlError> = match action {
+            AlterTableAction::AddColumn(col_ast) => {
+                let col_name = col_ast.name.name.as_ref();
+                let operation = format!("ADD COLUMN {col_name}");
+                if sim_schema.find_column(col_name).is_some() {
+                    precheck_errors.push(format!("Duplicate column name '{col_name}'"));
                 }
-            }
-            let col_def = ColumnDef {
-                name: col_name.to_owned(),
-                col_type: col_ast.col_type,
-                not_null: col_ast.not_null,
-                primary_key: false,
-                auto_increment: col_ast.auto_increment,
-                default_current_timestamp: col_ast.default_current_timestamp,
-            };
-            if col_ast.auto_increment {
-                if !matches!(
-                    col_ast.col_type,
-                    ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt
-                ) {
-                    precheck_errors.push(format!(
-                        "AUTO_INCREMENT column '{col_name}' must be an integer type"
-                    ));
+                if col_ast.primary_key {
+                    if sim_schema.has_pk() {
+                        precheck_errors.push("Multiple primary key defined".to_owned());
+                    } else {
+                        precheck_errors
+                            .push("ALTER TABLE ADD COLUMN PRIMARY KEY is not supported".to_owned());
+                    }
                 }
-                if schema.columns.iter().any(|c| c.auto_increment) {
-                    precheck_errors.push(
-                        "Incorrect table definition; there can be only one auto column".to_owned(),
-                    );
-                }
-                if col_ast.default_value.is_some() || col_ast.default_current_timestamp {
-                    precheck_errors.push(format!(
-                        "Invalid default value for AUTO_INCREMENT column '{col_name}'"
-                    ));
-                }
-                if !col_ast.primary_key && !col_ast.unique {
-                    precheck_errors.push(
+                let col_def = ColumnDef {
+                    name: col_name.to_owned(),
+                    col_type: col_ast.col_type,
+                    temporal_fsp: col_ast.temporal_fsp,
+                    not_null: col_ast.not_null,
+                    primary_key: false,
+                    auto_increment: col_ast.auto_increment,
+                    default_current_timestamp: col_ast.default_current_timestamp,
+                    default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
+                };
+                if col_ast.auto_increment {
+                    if !matches!(
+                        col_ast.col_type,
+                        ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt
+                    ) {
+                        precheck_errors.push(format!(
+                            "AUTO_INCREMENT column '{col_name}' must be an integer type"
+                        ));
+                    }
+                    if sim_schema.columns.iter().any(|c| c.auto_increment) {
+                        precheck_errors.push(
+                            "Incorrect table definition; there can be only one auto column"
+                                .to_owned(),
+                        );
+                    }
+                    if col_ast.default_value.is_some() || col_ast.default_current_timestamp {
+                        precheck_errors.push(format!(
+                            "Invalid default value for AUTO_INCREMENT column '{col_name}'"
+                        ));
+                    }
+                    if !col_ast.primary_key && !col_ast.unique {
+                        precheck_errors.push(
                         "Incorrect table definition; there can be only one auto column and it must be defined as a key"
                             .to_owned(),
                     );
+                    }
                 }
-            }
-            if col_ast.default_current_timestamp
-                && !matches!(
-                    col_ast.col_type,
-                    ColumnType::DateTime | ColumnType::Timestamp
-                )
-            {
-                precheck_errors.push(format!(
-                    "Invalid default value for '{col_name}': DEFAULT CURRENT_TIMESTAMP requires DATETIME or TIMESTAMP"
+                if col_ast.default_current_timestamp {
+                    if !matches!(
+                        col_ast.col_type,
+                        ColumnType::DateTime | ColumnType::Timestamp
+                    ) {
+                        precheck_errors.push(format!(
+                            "Invalid default value for '{col_name}': DEFAULT CURRENT_TIMESTAMP requires DATETIME or TIMESTAMP"
+                        ));
+                    } else if col_ast.default_current_timestamp_fsp != col_ast.temporal_fsp {
+                        precheck_errors.push(format!("Invalid default value for '{col_name}'"));
+                    }
+                }
+                let mut default_val: Option<Value> = None;
+                if let Some(ref expr) = col_ast.default_value {
+                    match evaluate_column_default(expr, &col_def, eval_ctx) {
+                        Ok(v) => default_val = Some(v),
+                        Err(err) => precheck_errors.push(err.message),
+                    }
+                }
+                let has_default = default_val.is_some() || col_def.default_current_timestamp;
+                if row_count > 0 && col_def.not_null && !has_default && !col_def.auto_increment {
+                    precheck_errors.push(format!(
+                    "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{sim_table}' ({row_count} existing rows)"
                 ));
-            }
-            let mut default_val: Option<Value> = None;
-            if let Some(ref expr) = col_ast.default_value {
-                match evaluate_column_default(expr, &col_def, eval_ctx) {
-                    Ok(v) => default_val = Some(v),
-                    Err(err) => precheck_errors.push(err.message),
                 }
-            }
-            let has_default = default_val.is_some() || col_def.default_current_timestamp;
-            if row_count > 0 && col_def.not_null && !has_default && !col_def.auto_increment {
-                precheck_errors.push(format!(
-                    "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{table_name}' ({row_count} existing rows)"
-                ));
-            }
-            let backfill = if let Some(ref v) = default_val {
-                v.clone()
-            } else if col_def.default_current_timestamp {
-                Value::DateTime(current_utc_datetime_us())
-            } else if col_def.auto_increment {
-                match col_def.col_type {
-                    ColumnType::TinyInt => Value::TinyInt(1),
-                    ColumnType::Int => Value::Int(1),
-                    ColumnType::BigInt => Value::BigInt(1),
-                    _ => Value::Null,
-                }
-            } else {
-                Value::Null
-            };
-            if col_ast.unique
-                && !col_def.auto_increment
-                && row_count > 1
-                && !matches!(backfill, Value::Null)
-            {
-                precheck_errors.push(format!(
+                let backfill = if let Some(ref v) = default_val {
+                    v.clone()
+                } else if col_def.default_current_timestamp {
+                    Value::DateTime(truncate_datetime_us_to_fsp(
+                        now_utc_us,
+                        col_def.default_current_timestamp_fsp,
+                    ))
+                } else if col_def.auto_increment {
+                    match col_def.col_type {
+                        ColumnType::TinyInt => Value::TinyInt(1),
+                        ColumnType::Int => Value::Int(1),
+                        ColumnType::BigInt => Value::BigInt(1),
+                        _ => Value::Null,
+                    }
+                } else {
+                    Value::Null
+                };
+                if col_ast.unique
+                    && !col_def.auto_increment
+                    && row_count > 1
+                    && !matches!(backfill, Value::Null)
+                {
+                    precheck_errors.push(format!(
                     "Duplicate value '{}' for UNIQUE column '{col_name}' across {row_count} existing rows",
                     backfill
                 ));
-            }
-            if let Some(ref inline_ref) = col_ast.references {
-                let fk_ast = ForeignKeyAst {
+                }
+                let inline_fk_ast = col_ast.references.as_ref().map(|inline_ref| ForeignKeyAst {
                     name: None,
                     columns: vec![col_ast.name.clone()],
                     ref_table: inline_ref.ref_table.clone(),
@@ -1196,650 +1223,1179 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     on_delete: inline_ref.on_delete,
                     on_update: inline_ref.on_update,
                     span: inline_ref.span,
-                };
-                preview_check_fk(
-                    catalog,
-                    &all_tables,
-                    &target_db,
-                    &eff_default,
-                    &schema,
-                    Some(&col_def),
-                    &fk_ast,
-                    if row_count > 0 { Some(&backfill) } else { None },
-                    &mut precheck_errors,
-                )?;
-            }
+                });
+                if let Some(ref fk_ast) = inline_fk_ast {
+                    preview_check_fk(
+                        catalog,
+                        &sim_all_tables,
+                        &sim_db,
+                        &eff_default,
+                        &sim_table_key,
+                        &sim_rows,
+                        &sim_schema,
+                        Some(&col_def),
+                        fk_ast,
+                        if row_count > 0 { Some(&backfill) } else { None },
+                        &mut precheck_errors,
+                    )?;
+                }
 
-            let mut est_bytes = 0u64;
-            for row in &existing_rows {
-                let mut r2 = row.clone();
-                r2.push(backfill.clone());
-                est_bytes = est_bytes.saturating_add(encode_row(&r2).len() as u64);
-            }
-            let requires_table_rewrite = row_count > 0;
-            let lock_risk = if requires_table_rewrite {
-                LockRisk::ExclusiveTableRewrite
-            } else {
-                LockRisk::MetadataOnly
-            };
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite,
-                affected_rows: row_count,
-                estimated_rewrite_bytes: est_bytes,
-                lock_risk,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::DropColumn(col_ident) => {
-            let col_name = col_ident.name.as_ref();
-            let operation = format!("DROP COLUMN {col_name}");
-            let mut est_bytes = 0u64;
-            if let Some((col_idx, col_def)) = schema.find_column(col_name) {
-                if schema.columns.len() <= 1 {
-                    precheck_errors.push(
-                        "Cannot delete the last remaining column of a table with ALTER TABLE"
-                            .to_owned(),
+                let mut est_bytes = 0u64;
+                for row in &sim_rows {
+                    let mut r2 = row.clone();
+                    r2.push(backfill.clone());
+                    est_bytes = est_bytes.saturating_add(encode_row(&r2).len() as u64);
+                }
+                if precheck_errors.is_empty() {
+                    let new_col_idx = sim_schema.columns.len();
+                    sim_schema.columns.push(col_def.clone());
+                    if sim_schema.column_defaults.len() < new_col_idx {
+                        sim_schema.column_defaults.resize(new_col_idx, None);
+                    }
+                    sim_schema.column_defaults.push(default_val);
+                    if col_ast.unique {
+                        let u_name = allocate_auto_index_name(&col_def.name, &sim_schema.indexes);
+                        sim_schema.indexes.push(IndexDef {
+                            name: u_name,
+                            columns: vec![new_col_idx],
+                            unique: true,
+                            root_page_id: 0,
+                        });
+                    }
+                    if let Some(ref fk_ast) = inline_fk_ast
+                        && let Some(fk_def) = build_sim_fk_def(
+                            &sim_all_tables,
+                            &sim_db,
+                            &eff_default,
+                            &sim_schema,
+                            fk_ast,
+                        )
+                    {
+                        sim_schema.foreign_keys.push(fk_def);
+                    }
+                    for chk in &col_ast.checks {
+                        let cname = chk
+                            .name
+                            .as_ref()
+                            .map(|i| i.name.as_ref().to_owned())
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{}_chk_{}",
+                                    sim_schema.name,
+                                    sim_schema.check_constraints.len() + 1
+                                )
+                            });
+                        sim_schema.check_constraints.push(CheckConstraintDef {
+                            name: cname,
+                            expr_sql: chk.expr_sql.to_owned(),
+                        });
+                    }
+                    if col_def.auto_increment {
+                        for (idx, row) in sim_rows.iter_mut().enumerate() {
+                            let seq = (idx as i64) + 1;
+                            let v = match col_def.col_type {
+                                ColumnType::TinyInt => {
+                                    Value::TinyInt(seq.min(i64::from(i8::MAX)) as i8)
+                                }
+                                ColumnType::Int => Value::Int(seq.min(i64::from(i32::MAX)) as i32),
+                                ColumnType::BigInt => Value::BigInt(seq),
+                                _ => Value::Null,
+                            };
+                            row.push(v);
+                        }
+                    } else {
+                        for row in &mut sim_rows {
+                            row.push(backfill.clone());
+                        }
+                    }
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
                     );
                 }
-                if schema.pk_cols().contains(&col_idx) {
-                    precheck_errors.push(format!("Cannot drop PRIMARY KEY column '{col_name}'"));
-                }
-                for fk in &schema.foreign_keys {
-                    if fk.columns.contains(&col_idx) {
-                        precheck_errors.push(format!(
+                let requires_table_rewrite = row_count > 0;
+                let lock_risk = if requires_table_rewrite {
+                    LockRisk::ExclusiveTableRewrite
+                } else {
+                    LockRisk::MetadataOnly
+                };
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: est_bytes,
+                    lock_risk,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::DropColumn(col_ident) => {
+                let col_name = col_ident.name.as_ref();
+                let operation = format!("DROP COLUMN {col_name}");
+                let mut est_bytes = 0u64;
+                let dropped_idx = if let Some((col_idx, col_def)) = sim_schema.find_column(col_name)
+                {
+                    if sim_schema.columns.len() <= 1 {
+                        precheck_errors.push(
+                            "Cannot delete the last remaining column of a table with ALTER TABLE"
+                                .to_owned(),
+                        );
+                    }
+                    if sim_schema.pk_cols().contains(&col_idx) {
+                        precheck_errors
+                            .push(format!("Cannot drop PRIMARY KEY column '{col_name}'"));
+                    }
+                    for fk in &sim_schema.foreign_keys {
+                        if fk.columns.contains(&col_idx) {
+                            precheck_errors.push(format!(
                             "Cannot drop column '{col_name}': needed in foreign key constraint '{}'",
                             fk.name
                         ));
+                        }
                     }
-                }
-                for (other_key, other) in &all_tables {
-                    let (other_db, _) = split_storage_table_key(other_key, &eff_default);
-                    for fk in &other.foreign_keys {
-                        let fk_parent_db = fk.ref_db.as_deref().unwrap_or(other_db);
-                        if fk_parent_db.eq_ignore_ascii_case(&target_db)
-                            && fk.ref_table == schema.name
-                            && fk
+                    for (other_key, other) in &sim_all_tables {
+                        let (other_db, _) = split_storage_table_key(other_key, &eff_default);
+                        for fk in &other.foreign_keys {
+                            if fk_targets_table_in_schemas(
+                                &sim_all_tables,
+                                other_db,
+                                fk,
+                                &sim_db,
+                                &sim_schema.name,
+                                &eff_default,
+                            ) && fk
                                 .ref_columns
                                 .iter()
                                 .any(|rc| rc.eq_ignore_ascii_case(&col_def.name))
-                        {
-                            precheck_errors.push(format!(
+                            {
+                                precheck_errors.push(format!(
                                 "Cannot drop column '{col_name}': referenced by foreign key '{}.{}'",
                                 other.name, fk.name
                             ));
+                            }
                         }
                     }
-                }
-                for chk in &schema.check_constraints {
-                    if crate::exec::check_constraint_references_column(&chk.expr_sql, &col_def.name)
-                    {
-                        precheck_errors.push(format!(
-                            "Cannot drop column '{col_name}': used in check constraint '{}'",
-                            chk.name
-                        ));
-                    }
-                }
-                for idx in &schema.indexes {
-                    if idx.columns.contains(&col_idx) {
-                        if idx.columns.len() == 1 {
-                            warnings.push(format!(
-                                "Secondary index '{}' on ({col_name}) will be dropped",
-                                idx.name
+                    for chk in &sim_schema.check_constraints {
+                        if crate::exec::check_constraint_references_column(
+                            &chk.expr_sql,
+                            &col_def.name,
+                        ) {
+                            precheck_errors.push(format!(
+                                "Cannot drop column '{col_name}': used in check constraint '{}'",
+                                chk.name
                             ));
-                        } else {
-                            warnings.push(format!(
+                        }
+                    }
+                    for idx in &sim_schema.indexes {
+                        if idx.columns.contains(&col_idx) {
+                            if idx.columns.len() == 1 {
+                                warnings.push(format!(
+                                    "Secondary index '{}' on ({col_name}) will be dropped",
+                                    idx.name
+                                ));
+                            } else {
+                                warnings.push(format!(
                                 "Composite index '{}' will be rebuilt without column '{col_name}'",
                                 idx.name
                             ));
-                            if idx.unique {
-                                let rem: Vec<usize> = idx
-                                    .columns
-                                    .iter()
-                                    .copied()
-                                    .filter(|&c| c != col_idx)
-                                    .collect();
-                                let mut seen = HashSet::new();
-                                for row in &existing_rows {
-                                    let (prefix, has_null) =
-                                        encode_index_prefix(row, &schema.columns, &rem)
-                                            .map_err(SqlError::from)?;
-                                    if !has_null && !seen.insert(prefix) {
-                                        precheck_errors.push(format!(
+                                if idx.unique {
+                                    let rem: Vec<usize> = idx
+                                        .columns
+                                        .iter()
+                                        .copied()
+                                        .filter(|&c| c != col_idx)
+                                        .collect();
+                                    let mut seen = HashSet::new();
+                                    for row in &sim_rows {
+                                        let (prefix, has_null) =
+                                            encode_index_prefix(row, &sim_schema.columns, &rem)
+                                                .map_err(SqlError::from)?;
+                                        if !has_null && !seen.insert(prefix) {
+                                            precheck_errors.push(format!(
                                             "Dropping '{col_name}' causes duplicate keys in UNIQUE index '{}'",
                                             idx.name
                                         ));
-                                        break;
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                for row in &existing_rows {
-                    let mut r2 = row.clone();
-                    r2.remove(col_idx);
-                    est_bytes = est_bytes.saturating_add(encode_row(&r2).len() as u64);
-                }
-            } else {
-                precheck_errors.push(format!("Unknown column '{col_name}' in '{table_name}'"));
-            }
-
-            let requires_table_rewrite = row_count > 0;
-            let lock_risk = if requires_table_rewrite {
-                LockRisk::ExclusiveTableRewrite
-            } else {
-                LockRisk::MetadataOnly
-            };
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite,
-                affected_rows: row_count,
-                estimated_rewrite_bytes: est_bytes,
-                lock_risk,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::RenameTable(new_target) => {
-            let new_name = new_target.table_name();
-            let operation = format!("RENAME TO {new_name}");
-            let raw_new_db = new_target.schema_name().unwrap_or(&target_db);
-            let canonical_new_db = catalog.resolve_database(raw_new_db);
-            if let Some(ref new_db) = canonical_new_db {
-                let new_key = encode_storage_table_key(new_db, new_name, &eff_default);
-                let collides_table = new_key != table_key
-                    && all_tables.iter().any(|(k, _)| {
-                        let (k_db, k_tbl) = split_storage_table_key(k, &eff_default);
-                        k != &table_key
-                            && k_db.eq_ignore_ascii_case(new_db)
-                            && k_tbl.eq_ignore_ascii_case(new_name)
-                    });
-                let collides_view = catalog.views_entries_cloned().iter().any(|(k, _)| {
-                    let (vdb, vname) = split_storage_table_key(k, &eff_default);
-                    vdb.eq_ignore_ascii_case(new_db) && vname.eq_ignore_ascii_case(new_name)
-                });
-                if collides_table || collides_view {
-                    precheck_errors.push(format!("Table '{new_name}' already exists"));
-                }
-            } else {
-                precheck_errors.push(format!("Unknown database '{raw_new_db}'"));
-            }
-            for (other_key, other) in &all_tables {
-                let (other_db, _) = split_storage_table_key(other_key, &eff_default);
-                for fk in &other.foreign_keys {
-                    let fk_parent_db = fk.ref_db.as_deref().unwrap_or(other_db);
-                    if fk_parent_db.eq_ignore_ascii_case(&target_db) && fk.ref_table == schema.name
-                    {
-                        warnings.push(format!(
-                            "Foreign key '{}.{}' will be updated to reference '{new_name}'",
-                            other.name, fk.name
-                        ));
+                    for row in &sim_rows {
+                        let mut r2 = row.clone();
+                        r2.remove(col_idx);
+                        est_bytes = est_bytes.saturating_add(encode_row(&r2).len() as u64);
                     }
-                }
-            }
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite: false,
-                affected_rows: 0,
-                estimated_rewrite_bytes: 0,
-                lock_risk: LockRisk::MetadataOnly,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::AddIndex {
-            name,
-            columns,
-            unique,
-            ..
-        } => {
-            let mut col_indices = Vec::with_capacity(columns.len());
-            for c_ident in columns {
-                match schema.find_column(c_ident.name.as_ref()) {
-                    Some((pos, _)) => {
-                        if col_indices.contains(&pos) {
-                            precheck_errors.push(format!(
-                                "Duplicate column '{}' in index definition",
-                                c_ident.name
-                            ));
-                        } else {
-                            col_indices.push(pos);
+                    Some(col_idx)
+                } else {
+                    precheck_errors.push(format!("Unknown column '{col_name}' in '{sim_table}'"));
+                    None
+                };
+
+                if precheck_errors.is_empty()
+                    && let Some(col_idx) = dropped_idx
+                {
+                    sim_schema.columns.remove(col_idx);
+                    if col_idx < sim_schema.column_defaults.len() {
+                        sim_schema.column_defaults.remove(col_idx);
+                    }
+                    if let Some(pk) = sim_schema.pk_index
+                        && pk > col_idx
+                    {
+                        sim_schema.pk_index = Some(pk - 1);
+                    }
+                    for p in &mut sim_schema.pk_columns {
+                        if *p > col_idx {
+                            *p -= 1;
                         }
                     }
-                    None => precheck_errors
-                        .push(format!("Unknown column '{}' in key list", c_ident.name)),
-                }
-            }
-            let idx_name = match name {
-                Some(ident) => {
-                    if ident.name.eq_ignore_ascii_case("PRIMARY")
-                        || schema.find_index(ident.name.as_ref()).is_some()
-                    {
-                        precheck_errors.push(format!("Duplicate key name '{}'", ident.name));
+                    let mut next_indexes = Vec::with_capacity(sim_schema.indexes.len());
+                    for mut ix in std::mem::take(&mut sim_schema.indexes) {
+                        ix.columns.retain(|&c| c != col_idx);
+                        if !ix.columns.is_empty() {
+                            for c in &mut ix.columns {
+                                if *c > col_idx {
+                                    *c -= 1;
+                                }
+                            }
+                            next_indexes.push(ix);
+                        }
                     }
-                    ident.name.as_ref().to_owned()
+                    sim_schema.indexes = next_indexes;
+                    for fk in &mut sim_schema.foreign_keys {
+                        for c in &mut fk.columns {
+                            if *c > col_idx {
+                                *c -= 1;
+                            }
+                        }
+                    }
+                    for row in &mut sim_rows {
+                        row.remove(col_idx);
+                    }
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
                 }
-                None => col_indices
-                    .first()
-                    .map(|&c| allocate_auto_index_name(&schema.columns[c].name, &schema.indexes))
-                    .unwrap_or_else(|| "idx".to_owned()),
-            };
-            let operation = if *unique {
-                format!("ADD UNIQUE INDEX {idx_name}")
-            } else {
-                format!("ADD INDEX {idx_name}")
-            };
 
-            let mut est_bytes = 0u64;
-            if precheck_errors.is_empty() {
-                // Check redundant / duplicate index warning.
-                let pk_cols = schema.pk_cols();
-                if !pk_cols.is_empty() && col_indices == pk_cols {
-                    let pk_names = pk_cols
-                        .iter()
-                        .map(|&c| schema.columns[c].name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    warnings.push(format!(
-                        "Index '{idx_name}' duplicates the table PRIMARY KEY on '{pk_names}'"
+                let requires_table_rewrite = row_count > 0;
+                let lock_risk = if requires_table_rewrite {
+                    LockRisk::ExclusiveTableRewrite
+                } else {
+                    LockRisk::MetadataOnly
+                };
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: est_bytes,
+                    lock_risk,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::RenameTable(new_target) => {
+                let new_name = new_target.table_name();
+                let operation = format!("RENAME TO {new_name}");
+                let raw_new_db = new_target.schema_name().unwrap_or(&sim_db);
+                let canonical_new_db = catalog.resolve_database(raw_new_db);
+                if let Some(ref new_db) = canonical_new_db {
+                    let new_key = encode_storage_table_key(new_db, new_name, &eff_default);
+                    let collides_table = new_key != sim_table_key
+                        && sim_all_tables.iter().any(|(k, _)| {
+                            let (k_db, k_tbl) = split_storage_table_key(k, &eff_default);
+                            k != &sim_table_key
+                                && k_db.eq_ignore_ascii_case(new_db)
+                                && k_tbl.eq_ignore_ascii_case(new_name)
+                        });
+                    let collides_view = catalog.views_entries_cloned().iter().any(|(k, _)| {
+                        let (vdb, vname) = split_storage_table_key(k, &eff_default);
+                        vdb.eq_ignore_ascii_case(new_db) && vname.eq_ignore_ascii_case(new_name)
+                    });
+                    if collides_table || collides_view {
+                        precheck_errors.push(format!("Table '{new_name}' already exists"));
+                    }
+                } else {
+                    precheck_errors.push(format!("Unknown database '{raw_new_db}'"));
+                }
+                for (other_key, other) in &sim_all_tables {
+                    let (other_db, _) = split_storage_table_key(other_key, &eff_default);
+                    for fk in &other.foreign_keys {
+                        if fk_targets_table_in_schemas(
+                            &sim_all_tables,
+                            other_db,
+                            fk,
+                            &sim_db,
+                            &sim_schema.name,
+                            &eff_default,
+                        ) {
+                            warnings.push(format!(
+                                "Foreign key '{}.{}' will be updated to reference '{new_name}'",
+                                other.name, fk.name
+                            ));
+                        }
+                    }
+                }
+                if precheck_errors.is_empty()
+                    && let Some(new_db) = canonical_new_db
+                {
+                    let pre_rename_tables = sim_all_tables.clone();
+                    let old_db = sim_db.clone();
+                    let old_name = sim_schema.name.clone();
+                    let old_key = sim_table_key.clone();
+                    sim_db = new_db;
+                    sim_table = new_name.to_owned();
+                    sim_schema.name = new_name.to_owned();
+                    sim_table_key = encode_storage_table_key(&sim_db, &sim_table, &eff_default);
+                    for fk in &mut sim_schema.foreign_keys {
+                        if fk_targets_table_in_schemas(
+                            &pre_rename_tables,
+                            &old_db,
+                            fk,
+                            &old_db,
+                            &old_name,
+                            &eff_default,
+                        ) {
+                            fk.ref_table = sim_schema.name.clone();
+                            fk.ref_db = None;
+                        } else if fk.ref_db.is_none() && !old_db.eq_ignore_ascii_case(&sim_db) {
+                            fk.ref_db = Some(old_db.clone());
+                        }
+                    }
+                    for chk in &mut sim_schema.check_constraints {
+                        chk.expr_sql = crate::exec::rewrite_check_constraint_table(
+                            &chk.expr_sql,
+                            &old_name,
+                            new_name,
+                        );
+                    }
+                    sync_sim_all_tables(&mut sim_all_tables, &old_key, &sim_table_key, &sim_schema);
+                    for (other_key, other) in &mut sim_all_tables {
+                        if other_key == &sim_table_key {
+                            continue;
+                        }
+                        let (other_db, _) = split_storage_table_key(other_key, &eff_default);
+                        let other_db = other_db.to_owned();
+                        for fk in &mut other.foreign_keys {
+                            if fk_targets_table_in_schemas(
+                                &pre_rename_tables,
+                                &other_db,
+                                fk,
+                                &old_db,
+                                &old_name,
+                                &eff_default,
+                            ) {
+                                fk.ref_table = sim_schema.name.clone();
+                                fk.ref_db = if other_db.eq_ignore_ascii_case(&sim_db) {
+                                    None
+                                } else {
+                                    Some(sim_db.clone())
+                                };
+                            }
+                        }
+                    }
+                }
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::AddIndex {
+                name,
+                columns,
+                unique,
+                ..
+            } => {
+                let mut col_indices = Vec::with_capacity(columns.len());
+                for c_ident in columns {
+                    match sim_schema.find_column(c_ident.name.as_ref()) {
+                        Some((pos, _)) => {
+                            if col_indices.contains(&pos) {
+                                precheck_errors.push(format!(
+                                    "Duplicate column '{}' in index definition",
+                                    c_ident.name
+                                ));
+                            } else {
+                                col_indices.push(pos);
+                            }
+                        }
+                        None => precheck_errors
+                            .push(format!("Unknown column '{}' in key list", c_ident.name)),
+                    }
+                }
+                let idx_name = match name {
+                    Some(ident) => {
+                        if ident.name.eq_ignore_ascii_case("PRIMARY")
+                            || sim_schema.find_index(ident.name.as_ref()).is_some()
+                        {
+                            precheck_errors.push(format!("Duplicate key name '{}'", ident.name));
+                        }
+                        ident.name.as_ref().to_owned()
+                    }
+                    None => col_indices
+                        .first()
+                        .map(|&c| {
+                            allocate_auto_index_name(
+                                &sim_schema.columns[c].name,
+                                &sim_schema.indexes,
+                            )
+                        })
+                        .unwrap_or_else(|| "idx".to_owned()),
+                };
+                let operation = if *unique {
+                    format!("ADD UNIQUE INDEX {idx_name}")
+                } else {
+                    format!("ADD INDEX {idx_name}")
+                };
+
+                let mut est_bytes = 0u64;
+                if precheck_errors.is_empty() {
+                    // Check redundant / duplicate index warning.
+                    let pk_cols = sim_schema.pk_cols();
+                    if !pk_cols.is_empty() && col_indices == pk_cols {
+                        let pk_names = pk_cols
+                            .iter()
+                            .map(|&c| sim_schema.columns[c].name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        warnings.push(format!(
+                            "Index '{idx_name}' duplicates the table PRIMARY KEY on '{pk_names}'"
+                        ));
+                    }
+                    for existing_idx in &sim_schema.indexes {
+                        if existing_idx.columns == col_indices {
+                            warnings.push(format!(
+                                "Index '{idx_name}' duplicates existing index '{}'",
+                                existing_idx.name
+                            ));
+                        }
+                    }
+
+                    let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
+                    let mut seen_unique = HashSet::new();
+                    let mut dup_found = false;
+                    for row in &sim_rows {
+                        let (sk, prefix, has_null) = build_secondary_index_key(
+                            layout_mode,
+                            &sim_schema,
+                            &col_indices,
+                            row,
+                            dummy_rid,
+                        )
+                        .map_err(SqlError::from)?;
+                        est_bytes = est_bytes.saturating_add(sk.len() as u64);
+                        if *unique && !has_null && !seen_unique.insert(prefix) && !dup_found {
+                            dup_found = true;
+                            let disp = col_indices
+                                .iter()
+                                .map(|&c| row[c].to_string())
+                                .collect::<Vec<_>>()
+                                .join("-");
+                            precheck_errors.push(format!(
+                                "Duplicate entry '{disp}' would violate UNIQUE index '{idx_name}'"
+                            ));
+                        }
+                    }
+                }
+                if precheck_errors.is_empty() {
+                    sim_schema.indexes.push(IndexDef {
+                        name: idx_name,
+                        columns: col_indices,
+                        unique: *unique,
+                        root_page_id: 0,
+                    });
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
+                }
+
+                let lock_risk = if row_count > 0 {
+                    LockRisk::ExclusiveTableRewrite
+                } else {
+                    LockRisk::MetadataOnly
+                };
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite: false,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: est_bytes,
+                    lock_risk,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::DropIndex(idx_ident) => {
+                let idx_name = idx_ident.name.as_ref();
+                let operation = format!("DROP INDEX {idx_name}");
+                let idx_pos = sim_schema.find_index(idx_name).map(|(p, _)| p);
+                if idx_pos.is_none() {
+                    precheck_errors.push(format!(
+                        "Can't DROP '{idx_name}'; check that index exists on '{sim_table}'"
                     ));
                 }
-                for existing_idx in &schema.indexes {
-                    if existing_idx.columns == col_indices {
-                        warnings.push(format!(
-                            "Index '{idx_name}' duplicates existing index '{}'",
-                            existing_idx.name
-                        ));
-                    }
+                if precheck_errors.is_empty()
+                    && let Some(pos) = idx_pos
+                {
+                    sim_schema.indexes.remove(pos);
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
                 }
-
-                let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
-                let mut seen_unique = HashSet::new();
-                let mut dup_found = false;
-                for row in &existing_rows {
-                    let (sk, prefix, has_null) = build_secondary_index_key(
-                        layout_mode,
-                        &schema,
-                        &col_indices,
-                        row,
-                        dummy_rid,
-                    )
-                    .map_err(SqlError::from)?;
-                    est_bytes = est_bytes.saturating_add(sk.len() as u64);
-                    if *unique && !has_null && !seen_unique.insert(prefix) && !dup_found {
-                        dup_found = true;
-                        let disp = col_indices
-                            .iter()
-                            .map(|&c| row[c].to_string())
-                            .collect::<Vec<_>>()
-                            .join("-");
-                        precheck_errors.push(format!(
-                            "Duplicate entry '{disp}' would violate UNIQUE index '{idx_name}'"
-                        ));
-                    }
-                }
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
             }
-
-            let lock_risk = if row_count > 0 {
-                LockRisk::ExclusiveTableRewrite
-            } else {
-                LockRisk::MetadataOnly
-            };
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite: false,
-                affected_rows: row_count,
-                estimated_rewrite_bytes: est_bytes,
-                lock_risk,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::DropIndex(idx_ident) => {
-            let idx_name = idx_ident.name.as_ref();
-            let operation = format!("DROP INDEX {idx_name}");
-            if schema.find_index(idx_name).is_none() {
-                precheck_errors.push(format!(
-                    "Can't DROP '{idx_name}'; check that index exists on '{table_name}'"
-                ));
-            }
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite: false,
-                affected_rows: 0,
-                estimated_rewrite_bytes: 0,
-                lock_risk: LockRisk::MetadataOnly,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::AddForeignKey(fk_ast) => {
-            let fk_name = fk_ast
-                .name
-                .as_ref()
-                .map(|i| i.name.as_ref().to_owned())
-                .unwrap_or_else(|| allocate_auto_fk_name(&schema.name, &schema.foreign_keys));
-            let operation = format!("ADD FOREIGN KEY {fk_name}");
-            preview_check_fk(
-                catalog,
-                &all_tables,
-                &target_db,
-                &eff_default,
-                &schema,
-                None,
-                fk_ast,
-                None,
-                &mut precheck_errors,
-            )?;
-            if precheck_errors.is_empty()
-                && let Some((parent_key, parent_schema)) = find_preview_parent_table(
-                    &all_tables,
-                    &target_db,
-                    &fk_ast.ref_table,
+            AlterTableAction::AddForeignKey(fk_ast) => {
+                let fk_name = fk_ast
+                    .name
+                    .as_ref()
+                    .map(|i| i.name.as_ref().to_owned())
+                    .unwrap_or_else(|| {
+                        allocate_auto_fk_name(&sim_schema.name, &sim_schema.foreign_keys)
+                    });
+                let operation = format!("ADD FOREIGN KEY {fk_name}");
+                preview_check_fk(
+                    catalog,
+                    &sim_all_tables,
+                    &sim_db,
                     &eff_default,
-                )
-            {
-                let child_idxs: Option<Vec<usize>> = fk_ast
-                    .columns
-                    .iter()
-                    .map(|c| schema.find_column(c.name.as_ref()).map(|(i, _)| i))
-                    .collect();
-                let parent_idxs: Option<Vec<usize>> = fk_ast
-                    .ref_columns
-                    .iter()
-                    .map(|c| parent_schema.find_column(c.name.as_ref()).map(|(i, _)| i))
-                    .collect();
-                if let (Some(c_idxs), Some(p_idxs)) = (child_idxs, parent_idxs) {
-                    let parent_rows = scan_catalog_table_rows(catalog, parent_key)?;
-                    let mut parent_tuples: BTreeSet<Vec<Value>> = BTreeSet::new();
-                    for r in parent_rows {
-                        let t: Vec<Value> = p_idxs.iter().map(|&i| r[i].clone()).collect();
-                        if !t.iter().any(|v| matches!(v, Value::Null)) {
-                            parent_tuples.insert(t);
+                    &sim_table_key,
+                    &sim_rows,
+                    &sim_schema,
+                    None,
+                    fk_ast,
+                    None,
+                    &mut precheck_errors,
+                )?;
+                if precheck_errors.is_empty()
+                    && let Some((parent_key, parent_schema)) = find_preview_parent_table(
+                        &sim_all_tables,
+                        &sim_db,
+                        &fk_ast.ref_table,
+                        &eff_default,
+                    )
+                {
+                    let child_idxs: Option<Vec<usize>> = fk_ast
+                        .columns
+                        .iter()
+                        .map(|c| sim_schema.find_column(c.name.as_ref()).map(|(i, _)| i))
+                        .collect();
+                    let parent_idxs: Option<Vec<usize>> = fk_ast
+                        .ref_columns
+                        .iter()
+                        .map(|c| parent_schema.find_column(c.name.as_ref()).map(|(i, _)| i))
+                        .collect();
+                    if let (Some(c_idxs), Some(p_idxs)) = (child_idxs, parent_idxs) {
+                        let parent_rows = if parent_key == sim_table_key {
+                            sim_rows.clone()
+                        } else {
+                            scan_catalog_table_rows(catalog, parent_key)?
+                        };
+                        let mut parent_tuples: BTreeSet<Vec<Value>> = BTreeSet::new();
+                        for r in parent_rows {
+                            let t: Vec<Value> = p_idxs.iter().map(|&i| r[i].clone()).collect();
+                            if !t.iter().any(|v| matches!(v, Value::Null)) {
+                                parent_tuples.insert(t);
+                            }
                         }
-                    }
-                    for row in &existing_rows {
-                        let t: Vec<Value> = c_idxs.iter().map(|&i| row[i].clone()).collect();
-                        if !t.iter().any(|v| matches!(v, Value::Null))
-                            && !parent_tuples.contains(&t)
-                        {
-                            let val_disp = t
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let col_disp = c_idxs
-                                .iter()
-                                .map(|&i| schema.columns[i].name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let pcol_disp = p_idxs
-                                .iter()
-                                .map(|&i| parent_schema.columns[i].name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            precheck_errors.push(format!(
+                        for row in &sim_rows {
+                            let t: Vec<Value> = c_idxs.iter().map(|&i| row[i].clone()).collect();
+                            if !t.iter().any(|v| matches!(v, Value::Null))
+                                && !parent_tuples.contains(&t)
+                            {
+                                let val_disp = t
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let col_disp = c_idxs
+                                    .iter()
+                                    .map(|&i| sim_schema.columns[i].name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let pcol_disp = p_idxs
+                                    .iter()
+                                    .map(|&i| parent_schema.columns[i].name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                precheck_errors.push(format!(
                                 "Existing child value '{val_disp}' in '{}({col_disp})' has no matching parent in '{}({pcol_disp})'",
-                                schema.name, parent_schema.name
+                                sim_schema.name, parent_schema.name
                             ));
-                            break;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite: false,
-                affected_rows: row_count,
-                estimated_rewrite_bytes: 0,
-                lock_risk: LockRisk::MetadataOnly,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::DropForeignKey(fk_ident) => {
-            let fk_name = fk_ident.name.as_ref();
-            let operation = format!("DROP FOREIGN KEY {fk_name}");
-            if schema.find_foreign_key(fk_name).is_none() {
-                precheck_errors.push(format!(
-                    "Can't DROP foreign key '{fk_name}'; check that constraint exists on '{table_name}'"
-                ));
-            }
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite: false,
-                affected_rows: 0,
-                estimated_rewrite_bytes: 0,
-                lock_risk: LockRisk::MetadataOnly,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::ModifyColumn(col_ast) => {
-            let col_name = col_ast.name.name.as_ref();
-            let operation = format!("MODIFY COLUMN {col_name}");
-            let est_bytes: u64 = existing_rows
-                .iter()
-                .map(|r| encode_row(r).len() as u64)
-                .sum();
-            match crate::session::plan_modify_or_change_column(
-                &schema,
-                &col_ast.name,
-                col_ast,
-                &target_db,
-                &eff_default,
-                &all_tables,
-                existing_rows,
-                0,
-                eval_ctx,
-                None,
-            ) {
-                Ok((new_schema, new_rows, _, _)) => {
-                    if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
-                        &schema,
-                        &new_schema,
-                        col_name,
-                        col_name,
-                        &new_rows,
-                        &target_db,
+                if precheck_errors.is_empty()
+                    && let Some(fk_def) = build_sim_fk_def(
+                        &sim_all_tables,
+                        &sim_db,
                         &eff_default,
-                        &all_tables,
-                        &mut |tbl| scan_catalog_table_rows(catalog, tbl),
-                    ) {
-                        precheck_errors.push(err.message);
-                    }
+                        &sim_schema,
+                        fk_ast,
+                    )
+                {
+                    sim_schema.foreign_keys.push(fk_def);
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
                 }
-                Err(err) => precheck_errors.push(err.message),
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite: false,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
             }
-            let requires_table_rewrite = row_count > 0;
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite,
-                affected_rows: row_count,
-                estimated_rewrite_bytes: est_bytes,
-                lock_risk: if requires_table_rewrite {
-                    LockRisk::ExclusiveTableRewrite
-                } else {
-                    LockRisk::MetadataOnly
-                },
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::ChangeColumn { old_name, new_col } => {
-            let operation = format!("CHANGE COLUMN {} {}", old_name.name, new_col.name.name);
-            let est_bytes: u64 = existing_rows
-                .iter()
-                .map(|r| encode_row(r).len() as u64)
-                .sum();
-            match crate::session::plan_modify_or_change_column(
-                &schema,
-                old_name,
-                new_col,
-                &target_db,
-                &eff_default,
-                &all_tables,
-                existing_rows,
-                0,
-                eval_ctx,
-                None,
-            ) {
-                Ok((new_schema, new_rows, _, _)) => {
-                    if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
-                        &schema,
-                        &new_schema,
-                        old_name.name.as_ref(),
-                        new_col.name.name.as_ref(),
-                        &new_rows,
-                        &target_db,
+            AlterTableAction::DropForeignKey(fk_ident) => {
+                let fk_name = fk_ident.name.as_ref();
+                let operation = format!("DROP FOREIGN KEY {fk_name}");
+                let fk_pos = sim_schema.find_foreign_key(fk_name).map(|(p, _)| p);
+                if fk_pos.is_none() {
+                    precheck_errors.push(format!(
+                    "Can't DROP foreign key '{fk_name}'; check that constraint exists on '{sim_table}'"
+                ));
+                }
+                if precheck_errors.is_empty()
+                    && let Some(pos) = fk_pos
+                {
+                    sim_schema.foreign_keys.remove(pos);
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
+                }
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::ModifyColumn(col_ast) => {
+                let col_name = col_ast.name.name.as_ref();
+                let operation = format!("MODIFY COLUMN {col_name}");
+                let est_bytes: u64 = sim_rows.iter().map(|r| encode_row(r).len() as u64).sum();
+                match crate::session::plan_modify_or_change_column(
+                    &sim_schema,
+                    &col_ast.name,
+                    col_ast,
+                    &sim_db,
+                    &eff_default,
+                    &sim_all_tables,
+                    sim_rows.clone(),
+                    0,
+                    eval_ctx,
+                    None,
+                ) {
+                    Ok((new_schema, new_rows, _, _)) => {
+                        if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
+                            &sim_schema,
+                            &new_schema,
+                            col_name,
+                            col_name,
+                            &new_rows,
+                            &sim_db,
+                            &eff_default,
+                            &sim_all_tables,
+                            &mut |tbl| {
+                                if tbl == sim_table_key {
+                                    Ok(sim_rows.clone())
+                                } else {
+                                    scan_catalog_table_rows(catalog, tbl)
+                                }
+                            },
+                        ) {
+                            precheck_errors.push(err.message);
+                        } else {
+                            sim_schema = new_schema;
+                            sim_rows = new_rows;
+                            sync_sim_all_tables(
+                                &mut sim_all_tables,
+                                &sim_table_key,
+                                &sim_table_key,
+                                &sim_schema,
+                            );
+                        }
+                    }
+                    Err(err) => precheck_errors.push(err.message),
+                }
+                let requires_table_rewrite = row_count > 0;
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: est_bytes,
+                    lock_risk: if requires_table_rewrite {
+                        LockRisk::ExclusiveTableRewrite
+                    } else {
+                        LockRisk::MetadataOnly
+                    },
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::ChangeColumn { old_name, new_col } => {
+                let operation = format!("CHANGE COLUMN {} {}", old_name.name, new_col.name.name);
+                let est_bytes: u64 = sim_rows.iter().map(|r| encode_row(r).len() as u64).sum();
+                match crate::session::plan_modify_or_change_column(
+                    &sim_schema,
+                    old_name,
+                    new_col,
+                    &sim_db,
+                    &eff_default,
+                    &sim_all_tables,
+                    sim_rows.clone(),
+                    0,
+                    eval_ctx,
+                    None,
+                ) {
+                    Ok((new_schema, new_rows, _, col_rename)) => {
+                        if let Err(err) = crate::session::validate_alter_modify_fk_integrity(
+                            &sim_schema,
+                            &new_schema,
+                            old_name.name.as_ref(),
+                            new_col.name.name.as_ref(),
+                            &new_rows,
+                            &sim_db,
+                            &eff_default,
+                            &sim_all_tables,
+                            &mut |tbl| {
+                                if tbl == sim_table_key {
+                                    Ok(sim_rows.clone())
+                                } else {
+                                    scan_catalog_table_rows(catalog, tbl)
+                                }
+                            },
+                        ) {
+                            precheck_errors.push(err.message);
+                        } else {
+                            sim_schema = new_schema;
+                            sim_rows = new_rows;
+                            sync_sim_all_tables(
+                                &mut sim_all_tables,
+                                &sim_table_key,
+                                &sim_table_key,
+                                &sim_schema,
+                            );
+                            if let Some((old_c, new_c)) = col_rename {
+                                update_sim_fk_ref_column(
+                                    &mut sim_all_tables,
+                                    &mut sim_schema,
+                                    &sim_db,
+                                    &eff_default,
+                                    &old_c,
+                                    &new_c,
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => precheck_errors.push(err.message),
+                }
+                let requires_table_rewrite = row_count > 0;
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: est_bytes,
+                    lock_risk: if requires_table_rewrite {
+                        LockRisk::ExclusiveTableRewrite
+                    } else {
+                        LockRisk::MetadataOnly
+                    },
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::RenameColumn { old_name, new_name } => {
+                let operation = format!("RENAME COLUMN {} TO {}", old_name.name, new_name.name);
+                let col_pos = sim_schema
+                    .find_column(old_name.name.as_ref())
+                    .map(|(p, _)| p);
+                if col_pos.is_none() {
+                    precheck_errors.push(format!(
+                        "Unknown column '{}' in '{sim_table}'",
+                        old_name.name
+                    ));
+                }
+                if !old_name.name.eq_ignore_ascii_case(new_name.name.as_ref())
+                    && sim_schema.find_column(new_name.name.as_ref()).is_some()
+                {
+                    precheck_errors.push(format!("Duplicate column name '{}'", new_name.name));
+                }
+                if precheck_errors.is_empty()
+                    && let Some(pos) = col_pos
+                {
+                    let old_c = sim_schema.columns[pos].name.clone();
+                    let new_c = new_name.name.as_ref().to_owned();
+                    sim_schema.columns[pos].name = new_c.clone();
+                    for chk in &mut sim_schema.check_constraints {
+                        chk.expr_sql = crate::exec::rewrite_check_constraint_column(
+                            &chk.expr_sql,
+                            &sim_schema.name,
+                            &old_c,
+                            &new_c,
+                        );
+                    }
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
+                    update_sim_fk_ref_column(
+                        &mut sim_all_tables,
+                        &mut sim_schema,
+                        &sim_db,
                         &eff_default,
-                        &all_tables,
-                        &mut |tbl| scan_catalog_table_rows(catalog, tbl),
-                    ) {
-                        precheck_errors.push(err.message);
-                    }
+                        &old_c,
+                        &new_c,
+                    );
                 }
-                Err(err) => precheck_errors.push(err.message),
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
             }
-            let requires_table_rewrite = row_count > 0;
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite,
-                affected_rows: row_count,
-                estimated_rewrite_bytes: est_bytes,
-                lock_risk: if requires_table_rewrite {
-                    LockRisk::ExclusiveTableRewrite
-                } else {
-                    LockRisk::MetadataOnly
-                },
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::RenameColumn { old_name, new_name } => {
-            let operation = format!("RENAME COLUMN {} TO {}", old_name.name, new_name.name);
-            if schema.find_column(old_name.name.as_ref()).is_none() {
-                precheck_errors.push(format!(
-                    "Unknown column '{}' in '{table_name}'",
-                    old_name.name
+            AlterTableAction::DropPrimaryKey(_) => {
+                let operation = "DROP PRIMARY KEY".to_owned();
+                if !sim_schema.has_pk() {
+                    precheck_errors.push(format!(
+                        "Can't DROP 'PRIMARY'; check that column/key exists on '{sim_table}'"
+                    ));
+                }
+                let est_bytes: u64 = sim_rows.iter().map(|r| encode_row(r).len() as u64).sum();
+                if precheck_errors.is_empty() {
+                    sim_schema.pk_index = None;
+                    sim_schema.pk_columns.clear();
+                    for col in &mut sim_schema.columns {
+                        col.primary_key = false;
+                    }
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
+                }
+                let requires_table_rewrite = row_count > 0;
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: est_bytes,
+                    lock_risk: if requires_table_rewrite {
+                        LockRisk::ExclusiveTableRewrite
+                    } else {
+                        LockRisk::MetadataOnly
+                    },
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::AddCheck(chk_ast) => {
+                let name = chk_ast
+                    .name
+                    .as_ref()
+                    .map(|i| i.name.as_ref().to_owned())
+                    .unwrap_or_else(|| format!("{}_chk", sim_schema.name));
+                let operation = format!("ADD CHECK {name}");
+                let mut canonical_expr: Option<String> = None;
+                match crate::exec::validate_check_constraint_expr(
+                    &name,
+                    chk_ast.expr_sql,
+                    &sim_schema,
+                    eval_ctx,
+                    None,
+                ) {
+                    Ok(canonical) => canonical_expr = Some(canonical),
+                    Err(err) => precheck_errors.push(err.message),
+                }
+                if precheck_errors.is_empty() {
+                    sim_schema.check_constraints.push(CheckConstraintDef {
+                        name,
+                        expr_sql: canonical_expr.unwrap_or_else(|| chk_ast.expr_sql.to_owned()),
+                    });
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
+                }
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite: false,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::DropCheck { name, .. } => {
+                let operation = format!("DROP CHECK {}", name.name);
+                let chk_pos = sim_schema
+                    .find_check_constraint(name.name.as_ref())
+                    .map(|(p, _)| p);
+                let fk_pos = sim_schema
+                    .find_foreign_key(name.name.as_ref())
+                    .map(|(p, _)| p);
+                if chk_pos.is_none() && fk_pos.is_none() {
+                    precheck_errors.push(format!(
+                        "Check constraint '{}' is not found in the table",
+                        name.name
+                    ));
+                }
+                if precheck_errors.is_empty() {
+                    if let Some(pos) = chk_pos {
+                        sim_schema.check_constraints.remove(pos);
+                    } else if let Some(pos) = fk_pos {
+                        sim_schema.foreign_keys.remove(pos);
+                    }
+                    sync_sim_all_tables(
+                        &mut sim_all_tables,
+                        &sim_table_key,
+                        &sim_table_key,
+                        &sim_schema,
+                    );
+                }
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation,
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: precheck_errors.is_empty(),
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::DisableKeys => {
+                warnings.push(format!(
+                    "Table storage engine for '{sim_table}' doesn't have this option (no-op)"
                 ));
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation: "DISABLE KEYS".to_owned(),
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: true,
+                    precheck_errors,
+                })
             }
-            if !old_name.name.eq_ignore_ascii_case(new_name.name.as_ref())
-                && schema.find_column(new_name.name.as_ref()).is_some()
-            {
-                precheck_errors.push(format!("Duplicate column name '{}'", new_name.name));
-            }
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite: false,
-                affected_rows: 0,
-                estimated_rewrite_bytes: 0,
-                lock_risk: LockRisk::MetadataOnly,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::DropPrimaryKey(_) => {
-            let operation = "DROP PRIMARY KEY".to_owned();
-            if !schema.has_pk() {
-                precheck_errors.push(format!(
-                    "Can't DROP 'PRIMARY'; check that column/key exists on '{table_name}'"
+            AlterTableAction::EnableKeys => {
+                warnings.push(format!(
+                    "Table storage engine for '{sim_table}' doesn't have this option (no-op)"
                 ));
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation: "ENABLE KEYS".to_owned(),
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: true,
+                    precheck_errors,
+                })
             }
-            let est_bytes: u64 = existing_rows
-                .iter()
-                .map(|r| encode_row(r).len() as u64)
-                .sum();
-            let requires_table_rewrite = row_count > 0;
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite,
-                affected_rows: row_count,
-                estimated_rewrite_bytes: est_bytes,
-                lock_risk: if requires_table_rewrite {
-                    LockRisk::ExclusiveTableRewrite
-                } else {
-                    LockRisk::MetadataOnly
-                },
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
+        };
+        let step = step?;
+        operations.push(step.operation);
+        agg_requires_rewrite |= step.requires_table_rewrite;
+        agg_affected_rows = agg_affected_rows.saturating_add(step.affected_rows);
+        agg_est_bytes = agg_est_bytes.saturating_add(step.estimated_rewrite_bytes);
+        if step.lock_risk == LockRisk::ExclusiveTableRewrite {
+            agg_lock_risk = LockRisk::ExclusiveTableRewrite;
         }
-        AlterTableAction::AddCheck(chk_ast) => {
-            let name = chk_ast
-                .name
-                .as_ref()
-                .map(|i| i.name.as_ref().to_owned())
-                .unwrap_or_else(|| format!("{}_chk", schema.name));
-            let operation = format!("ADD CHECK {name}");
-            if let Err(err) = crate::exec::validate_check_constraint_expr(
-                &name,
-                chk_ast.expr_sql,
-                &schema,
-                eval_ctx,
-                None,
-            ) {
-                precheck_errors.push(err.message);
+        agg_warnings.extend(step.warnings);
+        agg_precheck_errors.extend(step.precheck_errors);
+        agg_safe &= step.safe_to_execute;
+    }
+
+    Ok(MigrationPreview {
+        table: table_name,
+        operation: operations.join(", "),
+        requires_table_rewrite: agg_requires_rewrite,
+        affected_rows: agg_affected_rows,
+        estimated_rewrite_bytes: agg_est_bytes,
+        lock_risk: agg_lock_risk,
+        warnings: agg_warnings,
+        safe_to_execute: agg_safe,
+        precheck_errors: agg_precheck_errors,
+    })
+}
+
+fn sync_sim_all_tables(
+    sim_all_tables: &mut [(String, TableSchema)],
+    old_key: &str,
+    new_key: &str,
+    sim_schema: &TableSchema,
+) {
+    if let Some(entry) = sim_all_tables.iter_mut().find(|(k, _)| k == old_key) {
+        entry.0 = new_key.to_owned();
+        entry.1 = sim_schema.clone();
+    }
+}
+
+fn update_sim_fk_ref_column(
+    sim_all_tables: &mut [(String, TableSchema)],
+    sim_schema: &mut TableSchema,
+    target_db: &str,
+    eff_default: &str,
+    old_col: &str,
+    new_col: &str,
+) {
+    let snapshot: Vec<(String, TableSchema)> = sim_all_tables.to_vec();
+    for fk in &mut sim_schema.foreign_keys {
+        if fk_targets_table_in_schemas(
+            &snapshot,
+            target_db,
+            fk,
+            target_db,
+            &sim_schema.name,
+            eff_default,
+        ) {
+            for rc in &mut fk.ref_columns {
+                if rc.eq_ignore_ascii_case(old_col) {
+                    *rc = new_col.to_owned();
+                }
             }
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite: false,
-                affected_rows: row_count,
-                estimated_rewrite_bytes: 0,
-                lock_risk: LockRisk::MetadataOnly,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
-        }
-        AlterTableAction::DropCheck { name, .. } => {
-            let operation = format!("DROP CHECK {}", name.name);
-            if schema.find_check_constraint(name.name.as_ref()).is_none()
-                && schema.find_foreign_key(name.name.as_ref()).is_none()
-            {
-                precheck_errors.push(format!(
-                    "Check constraint '{}' is not found in the table",
-                    name.name
-                ));
-            }
-            Ok(MigrationPreview {
-                table: table_name,
-                operation,
-                requires_table_rewrite: false,
-                affected_rows: 0,
-                estimated_rewrite_bytes: 0,
-                lock_risk: LockRisk::MetadataOnly,
-                warnings,
-                safe_to_execute: precheck_errors.is_empty(),
-                precheck_errors,
-            })
         }
     }
+    for (other_key, other) in sim_all_tables.iter_mut() {
+        let (other_db, _) = split_storage_table_key(other_key, eff_default);
+        let other_db = other_db.to_owned();
+        for fk in &mut other.foreign_keys {
+            if fk_targets_table_in_schemas(
+                &snapshot,
+                &other_db,
+                fk,
+                target_db,
+                &sim_schema.name,
+                eff_default,
+            ) {
+                for rc in &mut fk.ref_columns {
+                    if rc.eq_ignore_ascii_case(old_col) {
+                        *rc = new_col.to_owned();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_sim_fk_def(
+    all_tables: &[(String, TableSchema)],
+    target_db: &str,
+    eff_default: &str,
+    sim_schema: &TableSchema,
+    fk_ast: &ForeignKeyAst<'_>,
+) -> Option<ForeignKeyDef> {
+    let columns: Vec<usize> = fk_ast
+        .columns
+        .iter()
+        .map(|c| sim_schema.find_column(c.name.as_ref()).map(|(i, _)| i))
+        .collect::<Option<Vec<_>>>()?;
+    let (parent_key, parent_schema) =
+        find_preview_parent_table(all_tables, target_db, &fk_ast.ref_table, eff_default)?;
+    let (parent_db, _) = split_storage_table_key(parent_key, eff_default);
+    let ref_columns: Vec<String> = fk_ast
+        .ref_columns
+        .iter()
+        .map(|rc| {
+            parent_schema
+                .find_column(rc.name.as_ref())
+                .map(|(_, c)| c.name.clone())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let fk_name = fk_ast
+        .name
+        .as_ref()
+        .map(|i| i.name.as_ref().to_owned())
+        .unwrap_or_else(|| allocate_auto_fk_name(&sim_schema.name, &sim_schema.foreign_keys));
+    let ref_db = if parent_db.eq_ignore_ascii_case(target_db) {
+        None
+    } else {
+        Some(parent_db.to_owned())
+    };
+    Some(ForeignKeyDef {
+        name: fk_name,
+        columns,
+        ref_db,
+        ref_table: parent_schema.name.clone(),
+        ref_columns,
+        on_delete: fk_ast.on_delete,
+        on_update: fk_ast.on_update,
+    })
 }
 
 fn find_preview_parent_table<'a>(
@@ -1871,6 +2427,8 @@ fn preview_check_fk(
     all_tables: &[(String, TableSchema)],
     target_db: &str,
     eff_default: &str,
+    sim_table_key: &str,
+    sim_rows: &[Vec<Value>],
     schema: &TableSchema,
     new_col: Option<&ColumnDef>,
     fk_ast: &ForeignKeyAst<'_>,
@@ -1941,7 +2499,11 @@ fn preview_check_fk(
         && pcol_indices.len() == 1
     {
         let pcol_idx = pcol_indices[0];
-        let parent_rows = scan_catalog_table_rows(catalog, parent_key)?;
+        let parent_rows = if parent_key == sim_table_key {
+            sim_rows.to_vec()
+        } else {
+            scan_catalog_table_rows(catalog, parent_key)?
+        };
         if !parent_rows.iter().any(|r| r[pcol_idx] == *bf) {
             precheck_errors.push(format!(
                 "Backfill default value '{bf}' does not exist in parent '{}.{}'",
@@ -4056,26 +4618,32 @@ mod tests {
                 ColumnDef {
                     name: "tenant_id".to_owned(),
                     col_type: ColumnType::Int,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: pk0,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
                     col_type: ColumnType::Int,
+                    temporal_fsp: 0,
                     not_null: true,
                     primary_key: pk1,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
                 ColumnDef {
                     name: "role".to_owned(),
                     col_type: ColumnType::Varchar(32),
+                    temporal_fsp: 0,
                     not_null: false,
                     primary_key: false,
                     auto_increment: false,
                     default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
                 },
             ],
             pk_index,
@@ -4098,6 +4666,42 @@ mod tests {
         assert_ne!(heap, comp_ab);
         assert_ne!(single, comp_ab);
         assert_ne!(comp_ab, comp_ba);
+    }
+
+    #[test]
+    fn schema_hash_distinguishes_temporal_fsp() {
+        let make_ts_schema = |col_type: ColumnType, fsp: u8| TableSchema {
+            name: "events".to_owned(),
+            columns: vec![ColumnDef {
+                name: "created_at".to_owned(),
+                col_type,
+                temporal_fsp: fsp,
+                not_null: true,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
+            }],
+            pk_index: None,
+            pk_columns: Vec::new(),
+            indexes: Vec::new(),
+            column_defaults: vec![None],
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+        };
+
+        let dt0 = make_ts_schema(ColumnType::DateTime, 0);
+        let dt3 = make_ts_schema(ColumnType::DateTime, 3);
+        let dt6 = make_ts_schema(ColumnType::DateTime, 6);
+        let ts0 = make_ts_schema(ColumnType::Timestamp, 0);
+        let ts3 = make_ts_schema(ColumnType::Timestamp, 3);
+
+        assert_ne!(hash_logical_schema(&dt0), hash_logical_schema(&dt3));
+        assert_ne!(hash_logical_schema(&dt3), hash_logical_schema(&dt6));
+        assert_ne!(hash_logical_schema(&ts0), hash_logical_schema(&ts3));
+        assert_ne!(hash_logical_schema(&dt3), hash_logical_schema(&ts3));
+        // V1 hash stays untouched for legacy backup manifest compatibility.
+        assert_eq!(hash_logical_schema_v1(&dt0), hash_logical_schema_v1(&dt3));
     }
 
     #[test]

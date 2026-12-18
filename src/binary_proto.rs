@@ -16,8 +16,9 @@ use rustls_pki_types::{
 
 use crate::error::SqlError;
 use crate::protocol::{
-    CHARSET_BINARY, encode_column_definition, encode_eof_packet, encode_resultset_ok_terminator,
-    read_lenenc_int, write_lenenc_int, write_lenenc_str, write_packet,
+    CHARSET_BINARY, encode_column_definition_with_charset, encode_eof_packet,
+    encode_resultset_ok_terminator, read_lenenc_int, write_lenenc_int, write_lenenc_str,
+    write_packet,
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, MICROS_PER_DAY, Value, datetime_to_ymdhms_us, days_to_ymd,
@@ -215,6 +216,7 @@ pub fn write_stmt_prepare_response<W: Write>(
     schema: &str,
     deprecate_eof: bool,
     status_flags: u16,
+    binary_results: bool,
 ) -> io::Result<u8> {
     let num_cols_u16 = u16::try_from(columns.len()).unwrap_or(u16::MAX);
     let num_params_u16 = u16::try_from(num_params).unwrap_or(u16::MAX);
@@ -234,7 +236,7 @@ pub fn write_stmt_prepare_response<W: Write>(
 
     if !columns.is_empty() {
         for col in columns {
-            let col_def = encode_column_definition(col, schema);
+            let col_def = encode_column_definition_with_charset(col, schema, binary_results);
             seq = write_packet(writer, seq, &col_def)?;
         }
         if !deprecate_eof {
@@ -761,6 +763,7 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
 }
 
 /// Writes a complete MySQL Binary Protocol resultset (`COM_STMT_EXECUTE` response).
+#[allow(clippy::too_many_arguments)]
 pub fn write_binary_resultset<W: Write>(
     writer: &mut W,
     mut seq: u8,
@@ -769,13 +772,14 @@ pub fn write_binary_resultset<W: Write>(
     schema: &str,
     deprecate_eof: bool,
     status_flags: u16,
+    binary_results: bool,
 ) -> io::Result<()> {
     let mut count_payload = Vec::with_capacity(9);
     write_lenenc_int(&mut count_payload, columns.len() as u64);
     seq = write_packet(writer, seq, &count_payload)?;
 
     for col in columns {
-        let def_payload = encode_column_definition(col, schema);
+        let def_payload = encode_column_definition_with_charset(col, schema, binary_results);
         seq = write_packet(writer, seq, &def_payload)?;
     }
 
