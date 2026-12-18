@@ -693,6 +693,20 @@ pub struct WalMetrics {
     pub wal_generation: u64,
     pub wal_len: u64,
     pub synced_lsn: u64,
+    // --- Block O additions ---
+    /// Duration of the most recent WAL `sync_data()` in microseconds.
+    pub last_sync_us: u64,
+    /// Cumulative WAL sync duration in microseconds.
+    pub total_sync_us: u64,
+    pub checkpoint_threshold_bytes: u64,
+    /// Uncheckpointed WAL bytes (`0` right after a checkpoint).
+    pub checkpoint_age_bytes: u64,
+    /// Wall-clock milliseconds since the last checkpoint while uncheckpointed data exists.
+    pub checkpoint_age_ms: u64,
+    pub uncheckpointed_page_frames: u64,
+    pub pending_commits: u64,
+    pub pending_bytes: u64,
+    pub halted: bool,
 }
 
 impl WalMetrics {
@@ -752,6 +766,8 @@ struct GroupState {
     pending_bytes: usize,
     last_multi_at: Option<Instant>,
     last_sync_us: u64,
+    /// Block O: wall-clock instant of the last completed checkpoint (for checkpoint-age metrics).
+    last_checkpoint_at: Instant,
     completed_tickets: HashMap<u64, Result<CommitResult, StorageError>>,
     metrics: WalMetrics,
 }
@@ -857,6 +873,7 @@ impl WalCoordinator {
                 wal_len,
                 uncheckpointed_page_frames: 0,
                 flushing: false,
+                last_checkpoint_at: Instant::now(),
                 halted_error: None,
                 pending: Vec::new(),
                 pending_bytes: 0,
@@ -910,10 +927,23 @@ impl WalCoordinator {
 
     pub fn metrics(&self) -> WalMetrics {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let checkpoint_age_bytes = st.wal_len.saturating_sub(WAL_HEADER_SIZE as u64);
+        let checkpoint_age_ms = if st.wal_len <= WAL_HEADER_SIZE as u64 {
+            0
+        } else {
+            st.last_checkpoint_at.elapsed().as_millis() as u64
+        };
         WalMetrics {
             wal_generation: st.wal_generation,
             wal_len: st.wal_len,
             synced_lsn: st.synced_lsn,
+            checkpoint_threshold_bytes: self.checkpoint_wal_bytes.load(Ordering::Acquire),
+            checkpoint_age_bytes,
+            checkpoint_age_ms,
+            uncheckpointed_page_frames: st.uncheckpointed_page_frames,
+            pending_commits: st.pending.len() as u64,
+            pending_bytes: st.pending_bytes as u64,
+            halted: st.halted_error.is_some(),
             ..st.metrics
         }
     }
@@ -1272,6 +1302,9 @@ impl WalCoordinator {
                             st.wal_len = new_wal_len;
                             st.metrics.commits += batch_len as u64;
                             st.metrics.sync_calls += 1;
+                            st.metrics.last_sync_us = io_us;
+                            st.metrics.total_sync_us =
+                                st.metrics.total_sync_us.saturating_add(io_us);
                             st.metrics.group_batches += 1;
                             st.metrics.wal_bytes_written += written_bytes;
                             st.metrics.wal_fpi_frames += batch_fpi_frames;
@@ -1403,6 +1436,7 @@ impl WalCoordinator {
         st.synced_lsn = cp_frame_lsn;
         st.wal_len = WAL_HEADER_SIZE as u64;
         st.uncheckpointed_page_frames = 0;
+        st.last_checkpoint_at = Instant::now();
         st.metrics.sync_calls += 1;
         st.metrics.wal_bytes_written += cp_bytes.len() as u64;
         st.metrics.checkpoints += 1;

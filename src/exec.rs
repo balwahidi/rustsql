@@ -2199,6 +2199,26 @@ pub fn resolve_sysvar(
             ColumnType::BigInt,
             EvalValue::Int(i128::from(ctx.config.information_schema_stats_expiry)),
         ))
+    } else if name.eq_ignore_ascii_case("long_query_time") {
+        // Block O: fixed 6-decimal seconds, session override else server default.
+        let ms = ctx
+            .config
+            .long_query_time_ms
+            .unwrap_or(ctx.config.server_long_query_time_ms);
+        let s = format!("{:.6}", ms as f64 / 1_000.0);
+        Ok((ColumnType::Varchar(32), EvalValue::Text(Cow::Owned(s))))
+    } else if name.eq_ignore_ascii_case("slow_query_log") {
+        // Block O: read-only server flag.
+        let v: &'static str = if ctx.config.slow_query_log_enabled {
+            "ON"
+        } else {
+            "OFF"
+        };
+        Ok((ColumnType::Varchar(8), EvalValue::Text(Cow::Borrowed(v))))
+    } else if name.eq_ignore_ascii_case("slow_query_log_file") {
+        // Block O: empty for non-SUPER sessions (masked at registry-attach time).
+        let p = ctx.config.slow_query_log_file.clone().unwrap_or_default();
+        Ok((ColumnType::Varchar(1024), EvalValue::Text(Cow::Owned(p))))
     } else {
         Err(SqlError::unknown_system_variable(name, Some(span)))
     }
@@ -2238,6 +2258,17 @@ pub fn list_sysvars(ctx: EvalCtx<'_>) -> Vec<(&'static str, String)> {
             ctx.config.information_schema_stats_expiry.to_string(),
         ),
         ("innodb_lock_wait_timeout", lock_wait_secs.to_string()),
+        (
+            // Block O: fixed 6-decimal seconds (session override else server default).
+            "long_query_time",
+            format!(
+                "{:.6}",
+                ctx.config
+                    .long_query_time_ms
+                    .unwrap_or(ctx.config.server_long_query_time_ms) as f64
+                    / 1_000.0
+            ),
+        ),
         ("lower_case_table_names", "0".to_owned()),
         (
             "max_allowed_packet",
@@ -2259,6 +2290,12 @@ pub fn list_sysvars(ctx: EvalCtx<'_>) -> Vec<(&'static str, String)> {
         (
             "sql_quote_show_create",
             on_off(ctx.config.sql_quote_show_create),
+        ),
+        // Block O: read-only server slow-query log state.
+        ("slow_query_log", on_off(ctx.config.slow_query_log_enabled)),
+        (
+            "slow_query_log_file",
+            ctx.config.slow_query_log_file.clone().unwrap_or_default(),
         ),
         ("time_zone", "+00:00".to_owned()),
         ("transaction_isolation", iso.clone()),
@@ -15801,7 +15838,9 @@ fn resolve_named_table(
 ) -> Result<BoundTable, SqlError> {
     let has_explicit_alias = alias.is_some();
     if let Some(s) = schema {
-        if s.name.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+        if s.name.eq_ignore_ascii_case("INFORMATION_SCHEMA")
+            || s.name.eq_ignore_ascii_case("PERFORMANCE_SCHEMA")
+        {
             let tbl = store.get_virtual_table(name.name.as_ref()).ok_or_else(|| {
                 SqlError::unknown_table(&format!("{}.{}", s.name, name.name), Some(name.span))
             })?;
@@ -15811,7 +15850,7 @@ fn resolve_named_table(
             );
             return Ok(BoundTable {
                 table_name: tbl.schema.name.clone(),
-                db_name: Some("information_schema".to_owned()),
+                db_name: Some(s.name.as_ref().to_ascii_lowercase()),
                 alias: bound_alias,
                 has_explicit_alias,
                 schema: tbl.schema.clone(),
@@ -15881,7 +15920,9 @@ fn resolve_named_table(
     let Some(cur_db) = ctx.config.database.as_deref() else {
         return Err(SqlError::no_database_selected(Some(name.span)));
     };
-    if cur_db.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+    if cur_db.eq_ignore_ascii_case("INFORMATION_SCHEMA")
+        || cur_db.eq_ignore_ascii_case("PERFORMANCE_SCHEMA")
+    {
         let tbl = store.get_virtual_table(name.name.as_ref()).ok_or_else(|| {
             SqlError::unknown_table(&format!("{cur_db}.{}", name.name), Some(name.span))
         })?;
@@ -15891,7 +15932,7 @@ fn resolve_named_table(
         );
         return Ok(BoundTable {
             table_name: tbl.schema.name.clone(),
-            db_name: Some("information_schema".to_owned()),
+            db_name: Some(cur_db.to_ascii_lowercase()),
             alias: bound_alias,
             has_explicit_alias,
             schema: tbl.schema.clone(),

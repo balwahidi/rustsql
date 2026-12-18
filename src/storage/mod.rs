@@ -9,6 +9,8 @@ pub mod wal;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::ast::SortDirection;
 use crate::catalog::{
@@ -390,6 +392,19 @@ struct StagedTx {
     pending_drop_roots: Option<Vec<u32>>,
 }
 
+/// Block O: crash-recovery telemetry snapshot recorded once during `open_with_stores`.
+/// Stored behind `Arc` so observability scrapes read it without acquiring any storage lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecoveryMetrics {
+    pub duration_us: u64,
+    pub wal_generation: u64,
+    pub checkpoint_lsn: u64,
+    pub replayed_txs: u64,
+    pub replayed_pages: u64,
+    pub discarded_uncommitted_txs: u64,
+    pub truncated_tail_bytes: u64,
+}
+
 /// Persistent table and catalog storage engine backed by checksummed 8 KiB B+ tree pages,
 /// a binary Redo WAL with `0.25 ms` adaptive bounded group commit, and private `TxOverlay` buffers.
 #[derive(Debug)]
@@ -411,6 +426,10 @@ pub struct PersistentStore {
     needs_page0_in_wal: bool,
     fpi_logged_pages: HashSet<u32>,
     last_wal_page0: Option<Box<[u8; PAGE_SIZE]>>,
+    /// Block O: immutable recovery telemetry captured at open time.
+    recovery_metrics: Arc<RecoveryMetrics>,
+    /// Block O: lock-free mirror of `halted_error.is_some() || wal.is_halted()` for `/readyz`.
+    halted_flag: Arc<AtomicBool>,
 }
 
 impl PersistentStore {
@@ -455,7 +474,12 @@ impl PersistentStore {
         config: PersistentStoreConfig,
     ) -> Result<(Self, RecoveryReport), StorageError> {
         // 1. Crash recovery runs on raw stores BEFORE Pager::open() validates Page 0!
+        let recovery_start = Instant::now();
         let report = wal::recover(page_store.as_mut(), wal_store.as_mut())?;
+        let recovery_duration_us = recovery_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
 
         // 2. Open Pager and verify Page 0 Superblock & catalog chain.
         let mut pager = Pager::open(page_store, config.max_cached_pages)?;
@@ -492,6 +516,15 @@ impl PersistentStore {
             config.checkpoint_wal_bytes,
         ));
 
+        let recovery_metrics = Arc::new(RecoveryMetrics {
+            duration_us: recovery_duration_us,
+            wal_generation: report.wal_generation,
+            checkpoint_lsn: report.checkpoint_lsn,
+            replayed_txs: report.replayed_txs,
+            replayed_pages: report.replayed_pages,
+            discarded_uncommitted_txs: report.discarded_uncommitted_txs,
+            truncated_tail_bytes: report.truncated_tail_bytes,
+        });
         let mut store = Self {
             pager,
             entries: Arc::new(decoded.entries),
@@ -510,6 +543,8 @@ impl PersistentStore {
             needs_page0_in_wal: wal_len <= WAL_HEADER_SIZE as u64,
             fpi_logged_pages: HashSet::new(),
             last_wal_page0: None,
+            recovery_metrics,
+            halted_flag: Arc::new(AtomicBool::new(false)),
         };
         if store.has_pending_drops()
             && let Err(err) = store.reclaim_all_pending_drops()
@@ -570,6 +605,8 @@ impl PersistentStore {
             needs_page0_in_wal: true,
             fpi_logged_pages: HashSet::new(),
             last_wal_page0: None,
+            recovery_metrics: Arc::new(RecoveryMetrics::default()),
+            halted_flag: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -595,6 +632,31 @@ impl PersistentStore {
 
     pub fn is_halted(&self) -> bool {
         self.halted_error.is_some() || self.wal.is_halted()
+    }
+
+    /// Block O: lock-free pager telemetry handle (`Arc<PagerStats>`, zero storage locks on read).
+    pub fn pager_stats_handle(&self) -> Arc<crate::storage::pager::PagerStats> {
+        self.pager.stats_handle()
+    }
+
+    /// Block O: point-in-time pager telemetry copy.
+    pub fn pager_metrics(&self) -> crate::storage::pager::PagerMetrics {
+        self.pager.metrics()
+    }
+
+    /// Block O: crash-recovery telemetry recorded at open time.
+    pub fn recovery_metrics(&self) -> RecoveryMetrics {
+        *self.recovery_metrics
+    }
+
+    /// Block O: shared handle to the immutable recovery telemetry snapshot.
+    pub fn recovery_metrics_handle(&self) -> Arc<RecoveryMetrics> {
+        Arc::clone(&self.recovery_metrics)
+    }
+
+    /// Block O: lock-free halt mirror for `/readyz` (no storage locks needed).
+    pub fn halted_flag_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.halted_flag)
     }
 
     pub fn staged_epoch(&self) -> u64 {
@@ -4058,6 +4120,7 @@ impl PersistentStore {
             }
             WalPublishAction::Halt { ticket_ids, reason } => {
                 self.halted_error = Some(reason.clone());
+                self.halted_flag.store(true, Ordering::Release);
                 self.staged.clear();
                 self.staged_pages.clear();
                 self.fpi_logged_pages.clear();

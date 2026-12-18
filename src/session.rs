@@ -94,6 +94,17 @@ fn is_info_schema_name(schema: Option<&str>) -> bool {
     schema.is_some_and(|s| s.eq_ignore_ascii_case("INFORMATION_SCHEMA"))
 }
 
+/// Block O: `performance_schema` is a reserved virtual schema, readable only by
+/// `SUPER` users or unauthenticated local/embedded sessions.
+fn is_performance_schema_name(schema: Option<&str>) -> bool {
+    schema.is_some_and(|s| s.eq_ignore_ascii_case("PERFORMANCE_SCHEMA"))
+}
+
+/// Schemas whose tables are materialized on demand as virtual tables.
+fn is_virtual_schema_name(schema: Option<&str>) -> bool {
+    is_info_schema_name(schema) || is_performance_schema_name(schema)
+}
+
 pub(crate) fn collect_query_table_refs<'a>(
     body: &'a QueryBody<'_>,
     out: &mut Vec<(Option<&'a str>, &'a str)>,
@@ -350,14 +361,14 @@ fn query_body_references_info_schema(body: &QueryBody<'_>, default_db: Option<&s
     let mut refs = Vec::new();
     collect_query_table_refs(body, &mut refs);
     refs.iter()
-        .any(|(s, _)| is_info_schema_name(s.or(default_db)))
+        .any(|(s, _)| is_virtual_schema_name(s.or(default_db)))
 }
 
 fn expr_references_info_schema(expr: &Expr<'_>, default_db: Option<&str>) -> bool {
     let mut refs = Vec::new();
     collect_expr_table_refs(expr, &mut refs);
     refs.iter()
-        .any(|(s, _)| is_info_schema_name(s.or(default_db)))
+        .any(|(s, _)| is_virtual_schema_name(s.or(default_db)))
 }
 
 #[derive(Clone, Copy)]
@@ -387,13 +398,13 @@ impl<'a, 'b> QueryRef<'a, 'b> {
                 let mut refs = Vec::new();
                 collect_select_table_refs(s, &mut refs);
                 refs.iter()
-                    .any(|(sch, _)| is_info_schema_name(sch.or(default_db)))
+                    .any(|(sch, _)| is_virtual_schema_name(sch.or(default_db)))
             }
             Self::Union(u) => {
                 let mut refs = Vec::new();
                 collect_union_table_refs(u, &mut refs);
                 refs.iter()
-                    .any(|(sch, _)| is_info_schema_name(sch.or(default_db)))
+                    .any(|(sch, _)| is_virtual_schema_name(sch.or(default_db)))
             }
             Self::Body(body) | Self::Explain(_, body) => {
                 query_body_references_info_schema(body, default_db)
@@ -520,7 +531,7 @@ fn is_wire_text_select_candidate(stmt: &SelectStmt<'_>, default_db: Option<&str>
             Some(TableRef {
                 source: TableSource::Named { schema, .. },
                 ..
-            }) if !is_info_schema_name(schema.as_ref().map(|s| s.name.as_ref()).or(default_db))
+            }) if !is_virtual_schema_name(schema.as_ref().map(|s| s.name.as_ref()).or(default_db))
         )
         && stmt.joins.is_empty()
         && !has_disallowed_join
@@ -601,6 +612,18 @@ pub struct SessionConfig {
     pub net_write_timeout: u64,
     pub sql_quote_show_create: bool,
     pub information_schema_stats_expiry: u64,
+    // Block O: `@@long_query_time` session override in milliseconds (`None` inherits the
+    // server default from the observability registry). MySQL renders it in seconds with
+    // 6 decimal places (`"1.000000"`).
+    pub long_query_time_ms: Option<u64>,
+    // Block O: server-scope observability values cached at `set_observability` time.
+    /// Server default slow-query threshold in milliseconds (used when the session has no override).
+    pub server_long_query_time_ms: u64,
+    /// Whether the server was started with `--slow-query-log` (`@@slow_query_log`, read-only).
+    pub slow_query_log_enabled: bool,
+    /// Slow-query log path — populated ONLY for SUPER / unauthenticated sessions so
+    /// `@@slow_query_log_file` never leaks host filesystem paths to unprivileged users.
+    pub slow_query_log_file: Option<String>,
 }
 
 impl SessionConfig {
@@ -655,6 +678,70 @@ impl Default for SessionConfig {
             net_write_timeout: 60,
             sql_quote_show_create: true,
             information_schema_stats_expiry: 86400,
+            long_query_time_ms: None,
+            server_long_query_time_ms: crate::observability::DEFAULT_LONG_QUERY_TIME_MS,
+            slow_query_log_enabled: false,
+            slow_query_log_file: None,
+        }
+    }
+}
+
+/// Block O: per-session `SHOW SESSION STATUS` counters (mirrors the server-wide
+/// `ObservabilityRegistry` shape for the session scope).
+#[derive(Debug)]
+pub struct SessionStatusCounters {
+    pub questions: u64,
+    pub queries: u64,
+    pub slow_queries: u64,
+    pub errors: u64,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+    pub com_select: u64,
+    pub com_insert: u64,
+    pub com_update: u64,
+    pub com_delete: u64,
+    pub com_ddl: u64,
+    pub com_begin: u64,
+    pub com_commit: u64,
+    pub com_rollback: u64,
+    pub com_show: u64,
+    pub com_set: u64,
+    pub com_explain: u64,
+    pub com_admin: u64,
+    pub com_other: u64,
+    pub com_stmt_prepare: u64,
+    pub com_stmt_execute: u64,
+    /// Cumulative microseconds this session's statements spent blocked on row locks.
+    pub session_lock_wait_us: u64,
+    pub started_at: Instant,
+}
+
+impl Default for SessionStatusCounters {
+    fn default() -> Self {
+        Self {
+            questions: 0,
+            queries: 0,
+            slow_queries: 0,
+            errors: 0,
+            bytes_received: 0,
+            bytes_sent: 0,
+            com_select: 0,
+            com_insert: 0,
+            com_update: 0,
+            com_delete: 0,
+            com_ddl: 0,
+            com_begin: 0,
+            com_commit: 0,
+            com_rollback: 0,
+            com_show: 0,
+            com_set: 0,
+            com_explain: 0,
+            com_admin: 0,
+            com_other: 0,
+            com_stmt_prepare: 0,
+            com_stmt_execute: 0,
+            session_lock_wait_us: 0,
+            started_at: Instant::now(),
         }
     }
 }
@@ -1148,6 +1235,9 @@ pub struct Session {
     live_database_override: Option<Option<String>>,
     /// Tables currently locked by `LOCK TABLES ...` (`(db.table, is_write)`).
     locked_tables: Vec<(String, bool)>,
+    // Block O: per-session status counters and the optional server-wide registry.
+    session_counters: SessionStatusCounters,
+    observability: Option<crate::observability::ObservabilityRegistry>,
 }
 
 impl Default for Session {
@@ -1183,6 +1273,8 @@ impl Session {
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
             locked_tables: Vec::new(),
+            session_counters: SessionStatusCounters::default(),
+            observability: None,
         }
     }
 
@@ -1216,6 +1308,8 @@ impl Session {
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
             locked_tables: Vec::new(),
+            session_counters: SessionStatusCounters::default(),
+            observability: None,
         }
     }
 
@@ -1274,6 +1368,8 @@ impl Session {
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
             locked_tables: Vec::new(),
+            session_counters: SessionStatusCounters::default(),
+            observability: None,
         }
     }
 
@@ -1291,6 +1387,124 @@ impl Session {
     pub fn with_cancel_registry(mut self, registry: CancelRegistry) -> Self {
         self.cancel_registry = Some(registry);
         self
+    }
+
+    // ---- Block O: observability plumbing -------------------------------------------
+
+    /// Attaches the server-wide observability registry (called once by `protocol.rs` after
+    /// authentication). Embedded/CLI sessions leave this `None`. Caches server-scope sysvar
+    /// values; the slow-query log path is cached ONLY for SUPER / unauthenticated sessions.
+    pub fn set_observability(&mut self, reg: crate::observability::ObservabilityRegistry) {
+        self.config.server_long_query_time_ms = reg.long_query_time_ms();
+        self.config.slow_query_log_enabled = reg.slow_log_enabled();
+        let privileged = match &self.account_store {
+            None => true, // unauthenticated local/embedded session
+            Some(store) => {
+                let user = self.config.current_user.as_deref().unwrap_or("root");
+                store.has_super_or_admin(user, &self.config.current_host)
+            }
+        };
+        self.config.slow_query_log_file = if privileged {
+            reg.slow_log_file_path().map(|p| p.display().to_string())
+        } else {
+            None
+        };
+        self.observability = Some(reg);
+    }
+
+    pub fn observability(&self) -> Option<&crate::observability::ObservabilityRegistry> {
+        self.observability.as_ref()
+    }
+
+    /// Per-session counters backing `SHOW SESSION STATUS` / `performance_schema.session_status`.
+    pub fn session_counters(&self) -> &SessionStatusCounters {
+        &self.session_counters
+    }
+
+    pub fn record_bytes_received(&mut self, n: u64) {
+        self.session_counters.bytes_received =
+            self.session_counters.bytes_received.saturating_add(n);
+    }
+
+    pub fn record_bytes_sent(&mut self, n: u64) {
+        self.session_counters.bytes_sent = self.session_counters.bytes_sent.saturating_add(n);
+    }
+
+    /// Cumulative microseconds spent blocked on row locks, read from the catalog's lock manager
+    /// (lock-free). Deltas of this value across one statement measure that statement's lock wait;
+    /// under heavy concurrent contention the delta is an upper bound shared with other sessions.
+    pub fn session_lock_wait_us(&self) -> u64 {
+        match &self.catalog {
+            CatalogBackend::Shared(sc) => sc.lock_metrics().total_lock_wait_us,
+            CatalogBackend::Owned(_) => 0,
+        }
+    }
+
+    /// Effective slow-query threshold in milliseconds: session override, else server registry,
+    /// else the `1000 ms` default.
+    pub fn effective_long_query_time_ms(&self) -> u64 {
+        if let Some(ms) = self.config.long_query_time_ms {
+            return ms;
+        }
+        match &self.observability {
+            Some(reg) => reg.long_query_time_ms(),
+            None => crate::observability::DEFAULT_LONG_QUERY_TIME_MS,
+        }
+    }
+
+    /// Records one executed SQL statement (`COM_QUERY` or `COM_STMT_EXECUTE`) into the
+    /// per-session counters.
+    pub fn record_session_query(
+        &mut self,
+        kind: crate::observability::StatementKind,
+        _duration_us: u64,
+        lock_wait_us: u64,
+        is_error: bool,
+        is_slow: bool,
+    ) {
+        use crate::observability::StatementKind as K;
+        let c = &mut self.session_counters;
+        c.questions = c.questions.saturating_add(1);
+        c.queries = c.queries.saturating_add(1);
+        match kind {
+            K::Select => c.com_select += 1,
+            K::Insert => c.com_insert += 1,
+            K::Update => c.com_update += 1,
+            K::Delete => c.com_delete += 1,
+            K::Ddl => c.com_ddl += 1,
+            K::TxBegin => c.com_begin += 1,
+            K::TxCommit => c.com_commit += 1,
+            K::TxRollback => c.com_rollback += 1,
+            K::Show => c.com_show += 1,
+            K::Set => c.com_set += 1,
+            K::Explain => c.com_explain += 1,
+            K::Admin => c.com_admin += 1,
+            K::Other => c.com_other += 1,
+        }
+        if is_error {
+            c.errors = c.errors.saturating_add(1);
+        }
+        if is_slow {
+            c.slow_queries = c.slow_queries.saturating_add(1);
+        }
+        c.session_lock_wait_us = c.session_lock_wait_us.saturating_add(lock_wait_us);
+    }
+
+    /// Records a non-`COM_QUERY` protocol command (`COM_STMT_PREPARE` etc.) into the
+    /// per-session counters.
+    pub fn record_session_simple_command(&mut self, cmd: crate::observability::SimpleCommand) {
+        use crate::observability::SimpleCommand as C;
+        let c = &mut self.session_counters;
+        c.queries = c.queries.saturating_add(1);
+        match cmd {
+            C::StmtPrepare => c.com_stmt_prepare += 1,
+            C::StmtClose | C::StmtReset | C::Ping | C::InitDb | C::ResetConnection => {}
+        }
+    }
+
+    /// Increments the session `Com_stmt_execute` counter (called from `COM_STMT_EXECUTE`).
+    pub fn record_session_stmt_execute(&mut self) {
+        self.session_counters.com_stmt_execute += 1;
     }
 
     fn compute_deadline(&self) -> Option<Instant> {
@@ -1526,7 +1740,22 @@ impl Session {
             return Err(err);
         }
         if is_reserved_database_name(db) {
-            self.config.database = Some("information_schema".to_owned());
+            let target = if db.eq_ignore_ascii_case("performance_schema") {
+                "performance_schema"
+            } else {
+                "information_schema"
+            };
+            if target == "performance_schema" && !self.caller_is_super_or_admin() {
+                let err = SqlError::db_access_denied(
+                    self.config.current_user.as_deref().unwrap_or(""),
+                    &self.config.current_host,
+                    "performance_schema",
+                    span,
+                );
+                self.record_error_warning(&err);
+                return Err(err);
+            }
+            self.config.database = Some(target.to_owned());
             self.last_warnings.clear();
             return Ok(QueryOutput::Exec {
                 matched_rows: 0,
@@ -1915,10 +2144,24 @@ impl Session {
         let host = self.config.current_host.as_str();
         let db = self.config.database.as_deref();
 
+        // Block O: `performance_schema` is fail-closed — only SUPER users (or unauthenticated
+        // local sessions, where `caller_is_super_or_admin` is true) may read it.
+        let caller_is_admin = self.caller_is_super_or_admin();
         let check_select_refs = |refs: &[(Option<&str>, &str)]| -> Result<(), SqlError> {
             for &(schema, tbl) in refs {
                 let eff_db = schema.or(db);
                 if is_info_schema_name(eff_db) {
+                    continue;
+                }
+                if is_performance_schema_name(eff_db) {
+                    if !caller_is_admin {
+                        return Err(SqlError::db_access_denied(
+                            user,
+                            host,
+                            "performance_schema",
+                            None,
+                        ));
+                    }
                     continue;
                 }
                 if eff_db.is_none() {
@@ -2693,6 +2936,7 @@ impl Session {
             | Statement::ShowWarnings
             | Statement::ShowDatabases { .. }
             | Statement::ShowVariables { .. }
+            | Statement::ShowStatus { .. }
             | Statement::ShowProcesslist { .. }
             | Statement::Use(_)
             | Statement::Begin
@@ -2725,19 +2969,32 @@ impl Session {
                     Some(target.span()),
                 ));
             }
-            let vtables = build_information_schema_tables(&[], &[], &[]);
+            let is_perf = req_db.eq_ignore_ascii_case("performance_schema");
+            if is_perf && !self.caller_is_super_or_admin() {
+                return Err(SqlError::db_access_denied(
+                    self.config.current_user.as_deref().unwrap_or("root"),
+                    &self.config.current_host,
+                    "performance_schema",
+                    Some(target.span()),
+                ));
+            }
+            let vtables = if is_perf {
+                build_performance_schema_tables(self)
+            } else {
+                build_information_schema_tables(&[], &[], &[])
+            };
             if let Some(tbl) = vtables
                 .values()
                 .find(|t| t.schema.name.eq_ignore_ascii_case(target.table_name()))
             {
                 return Ok((
-                    "information_schema".to_owned(),
+                    req_db.to_ascii_lowercase(),
                     tbl.schema.name.clone(),
                     tbl.schema.clone(),
                 ));
             }
             return Err(SqlError::unknown_table(
-                &format!("information_schema.{}", target.table_name()),
+                &format!("{}.{}", req_db.to_ascii_lowercase(), target.table_name()),
                 Some(target.span()),
             ));
         }
@@ -2838,9 +3095,10 @@ impl Session {
             let req_db = schema.or(self.config.database.as_deref());
             if let Some(db) = req_db
                 && let Some((_, v)) = self.lookup_view_def_in_db(db, name)
-                && v.definition_sql
-                    .to_ascii_uppercase()
-                    .contains("INFORMATION_SCHEMA")
+                && {
+                    let def = v.definition_sql.to_ascii_uppercase();
+                    def.contains("INFORMATION_SCHEMA") || def.contains("PERFORMANCE_SCHEMA")
+                }
             {
                 return true;
             }
@@ -3161,7 +3419,7 @@ impl Session {
                     false,
                 )])
             }
-            Statement::ShowVariables { .. } => Ok(vec![
+            Statement::ShowVariables { .. } | Statement::ShowStatus { .. } => Ok(vec![
                 ColumnMeta::new("Variable_name", "", ColumnType::Varchar(64), true, false),
                 ColumnMeta::new("Value", "", ColumnType::Varchar(1024), false, false),
             ]),
@@ -3262,6 +3520,7 @@ impl Session {
         query.collect_table_refs(&mut table_refs);
         let has_tables = !table_refs.is_empty();
         let needs_info_schema = self.query_needs_info_schema(query);
+        let perf_tables = needs_info_schema.then(|| build_performance_schema_tables(self));
         let union_body = match query {
             QueryRef::Union(u) => Some(QueryBody::Union(Box::new(u.clone()))),
             _ => None,
@@ -3285,6 +3544,7 @@ impl Session {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         let run_validate = |qs: &QueryStore<'_>| -> Result<Vec<ColumnMeta>, SqlError> {
             match query {
@@ -3390,7 +3650,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -3418,7 +3681,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -3465,10 +3731,12 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
         let needs_is = expr_references_info_schema(w, self.config.database.as_deref());
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
@@ -3515,7 +3783,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -3545,7 +3816,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -3671,6 +3945,9 @@ impl Session {
             Statement::ShowDatabases { like } => Ok(self.exec_show_databases(like.as_deref())),
             Statement::ShowVariables { global, like } => {
                 Ok(self.exec_show_variables(*global, like.as_deref()))
+            }
+            Statement::ShowStatus { global, like } => {
+                Ok(self.exec_show_status(*global, like.as_deref()))
             }
             Statement::ShowTableStatus { database, like } => {
                 self.exec_show_table_status(database.as_ref(), like.as_deref())
@@ -3982,6 +4259,7 @@ impl Session {
                 enum EvaluatedAssign<'a> {
                     UserVar(String, Value),
                     SysVar(&'a str, ResolvedSetVal, Span),
+                    SysVarGlobal(&'a str, ResolvedSetVal, Span),
                 }
 
                 let prev_user_vars = self.user_vars.borrow().clone();
@@ -4027,6 +4305,24 @@ impl Session {
                                     item.span,
                                 ));
                             }
+                            (SetAssignmentTarget::SysVarGlobal(var_name), val) => {
+                                let resolved = match val {
+                                    SetAssignmentValue::Default => ResolvedSetVal::Default,
+                                    SetAssignmentValue::Ident(w) => {
+                                        ResolvedSetVal::Ident(w.as_ref().to_owned())
+                                    }
+                                    SetAssignmentValue::Expr(expr) => {
+                                        let v =
+                                            self.eval_tableless_expr(expr, params, "field list")?;
+                                        ResolvedSetVal::Val(v)
+                                    }
+                                };
+                                evaluated.push(EvaluatedAssign::SysVarGlobal(
+                                    var_name.as_ref(),
+                                    resolved,
+                                    item.span,
+                                ));
+                            }
                         }
                     }
 
@@ -4045,6 +4341,9 @@ impl Session {
                                     &resolved,
                                     span,
                                 )?;
+                            }
+                            EvaluatedAssign::SysVarGlobal(var_name, resolved, span) => {
+                                self.apply_global_sysvar_assignment(var_name, &resolved, span)?;
                             }
                         }
                     }
@@ -4075,6 +4374,67 @@ impl Session {
         })
     }
 
+    /// Block O: applies a `SET GLOBAL var = ...` assignment. Only whitelisted sysvars support
+    /// the GLOBAL scope: `long_query_time` (requires `SUPER`, updates the observability registry
+    /// atomically). Read-only variables fail `1238 / HY000`; session-only variables fail
+    /// `1228 / HY000`; unknown names fail `1193 / HY000`.
+    fn apply_global_sysvar_assignment(
+        &self,
+        var_name: &str,
+        val: &ResolvedSetVal,
+        span: Span,
+    ) -> Result<(), SqlError> {
+        const KNOWN_SESSION_SYSVARS: &[&str] = &[
+            "sql_mode",
+            "time_zone",
+            "autocommit",
+            "innodb_lock_wait_timeout",
+            "max_execution_time",
+            "cte_max_recursion_depth",
+            "foreign_key_checks",
+            "unique_checks",
+            "sql_notes",
+            "sql_quote_show_create",
+            "character_set_client",
+            "character_set_connection",
+            "character_set_results",
+            "collation_connection",
+            "net_read_timeout",
+            "net_write_timeout",
+            "information_schema_stats_expiry",
+            "transaction_isolation",
+            "tx_isolation",
+        ];
+        let lower = var_name.to_ascii_lowercase();
+        match lower.as_str() {
+            "slow_query_log" | "slow_query_log_file" => {
+                Err(SqlError::variable_is_readonly(&lower, Some(span)))
+            }
+            "long_query_time" => {
+                // SET GLOBAL long_query_time requires SUPER (unauthenticated local sessions pass).
+                if let Some(store) = &self.account_store {
+                    let user = self.config.current_user.as_deref().unwrap_or("root");
+                    if !store.has_super_or_admin(user, &self.config.current_host) {
+                        return Err(SqlError::super_privilege_required(Some(span)));
+                    }
+                }
+                let secs = parse_long_query_time_seconds(val, span)?;
+                let ms = match secs {
+                    None => crate::observability::DEFAULT_LONG_QUERY_TIME_MS,
+                    Some(s) => (s * 1_000.0).round() as u64,
+                };
+                if let Some(reg) = &self.observability {
+                    reg.set_long_query_time_ms(ms);
+                }
+                Ok(())
+            }
+            other if KNOWN_SESSION_SYSVARS.contains(&other) => {
+                Err(SqlError::variable_is_session_only(other, Some(span)))
+            }
+            _ => Err(SqlError::unknown_system_variable(var_name, Some(span))),
+        }
+    }
+
     fn eval_tableless_expr(
         &mut self,
         expr: &Expr<'_>,
@@ -4099,10 +4459,12 @@ impl Session {
             return eval_scalar_expr_with_store(expr, None, ctx, params, context);
         }
         let needs_is = expr_references_info_schema(expr, self.config.database.as_deref());
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
@@ -4175,7 +4537,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -4203,7 +4568,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -4431,25 +4799,50 @@ impl Session {
             },
         };
         if is_reserved_database_name(req_db) {
-            let mut names = vec![
-                "CHECK_CONSTRAINTS".to_owned(),
-                "COLUMNS".to_owned(),
-                "FILES".to_owned(),
-                "KEY_COLUMN_USAGE".to_owned(),
-                "REFERENTIAL_CONSTRAINTS".to_owned(),
-                "ROUTINES".to_owned(),
-                "SCHEMATA".to_owned(),
-                "STATISTICS".to_owned(),
-                "TABLES".to_owned(),
-                "TABLE_CONSTRAINTS".to_owned(),
-                "VIEWS".to_owned(),
-            ];
+            let (mut names, schema_label) = if req_db.eq_ignore_ascii_case("performance_schema") {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::db_access_denied(
+                        self.config.current_user.as_deref().unwrap_or(""),
+                        &self.config.current_host,
+                        "performance_schema",
+                        db_span,
+                    ));
+                }
+                (
+                    vec![
+                        "data_lock_waits".to_owned(),
+                        "data_locks".to_owned(),
+                        "events_statements_summary_by_digest".to_owned(),
+                        "global_status".to_owned(),
+                        "rustsql_storage_metrics".to_owned(),
+                        "session_status".to_owned(),
+                    ],
+                    "performance_schema",
+                )
+            } else {
+                (
+                    vec![
+                        "CHECK_CONSTRAINTS".to_owned(),
+                        "COLUMNS".to_owned(),
+                        "FILES".to_owned(),
+                        "KEY_COLUMN_USAGE".to_owned(),
+                        "REFERENTIAL_CONSTRAINTS".to_owned(),
+                        "ROUTINES".to_owned(),
+                        "SCHEMATA".to_owned(),
+                        "STATISTICS".to_owned(),
+                        "TABLES".to_owned(),
+                        "TABLE_CONSTRAINTS".to_owned(),
+                        "VIEWS".to_owned(),
+                    ],
+                    "information_schema",
+                )
+            };
             if let Some(pat) = like {
                 names.retain(|n| sql_like_match(n, pat, '\\'));
             }
             let header = match like {
-                Some(pat) => format!("Tables_in_information_schema ({pat})"),
-                None => "Tables_in_information_schema".to_owned(),
+                Some(pat) => format!("Tables_in_{schema_label} ({pat})"),
+                None => format!("Tables_in_{schema_label}"),
             };
             let mut columns = vec![ColumnMeta::new(
                 header,
@@ -5003,6 +5396,12 @@ impl Session {
         if like.is_none_or(|pat| sql_like_match("information_schema", pat, '\\')) {
             rows.push(vec![Value::Text("information_schema".to_owned())]);
         }
+        // Block O: `performance_schema` is visible only to SUPER / unauthenticated sessions.
+        if self.caller_is_super_or_admin()
+            && like.is_none_or(|pat| sql_like_match("performance_schema", pat, '\\'))
+        {
+            rows.push(vec![Value::Text("performance_schema".to_owned())]);
+        }
         let mut dbs: Vec<String> = match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::Persistent { overlay }) => {
                 overlay.staged_databases.iter().cloned().collect()
@@ -5059,6 +5458,278 @@ impl Session {
         }
     }
 
+    /// Block O: unified counter view over either the server-wide registry snapshot or this
+    /// session's own counters (embedded fallback when no registry is attached).
+    fn status_counter_view(&self, global: bool) -> [(&'static str, u64); 22] {
+        use crate::observability::RegistryCounterSnapshot;
+        #[derive(Default)]
+        struct V {
+            aborted_clients: u64,
+            aborted_connects: u64,
+            bytes_received: u64,
+            bytes_sent: u64,
+            connections: u64,
+            max_used_connections: u64,
+            questions: u64,
+            queries: u64,
+            com_select: u64,
+            com_insert: u64,
+            com_update: u64,
+            com_delete: u64,
+            com_ddl: u64,
+            com_begin: u64,
+            com_commit: u64,
+            com_rollback: u64,
+            com_show: u64,
+            com_set: u64,
+            com_explain: u64,
+            com_admin: u64,
+            com_stmt_prepare: u64,
+            com_stmt_execute: u64,
+        }
+        let v = if global {
+            match self.observability.as_ref() {
+                Some(reg) => {
+                    let s: RegistryCounterSnapshot = reg.counter_snapshot();
+                    V {
+                        aborted_clients: s.aborted_clients_total,
+                        aborted_connects: s
+                            .auth_failures_total
+                            .saturating_add(s.rejected_connections_limit),
+                        bytes_received: s.bytes_received_total,
+                        bytes_sent: s.bytes_sent_total,
+                        connections: s.connections_total,
+                        max_used_connections: s.max_used_connections,
+                        questions: s.questions_total,
+                        queries: s.queries_total,
+                        com_select: s.com_select,
+                        com_insert: s.com_insert,
+                        com_update: s.com_update,
+                        com_delete: s.com_delete,
+                        com_ddl: s.com_ddl,
+                        com_begin: s.com_begin,
+                        com_commit: s.com_commit,
+                        com_rollback: s.com_rollback,
+                        com_show: s.com_show,
+                        com_set: s.com_set,
+                        com_explain: s.com_explain,
+                        com_admin: s.com_admin,
+                        com_stmt_prepare: s.com_stmt_prepare,
+                        com_stmt_execute: s.com_stmt_execute,
+                    }
+                }
+                // Embedded fallback: surface this session's counters as the "global" view so
+                // SHOW GLOBAL STATUS works identically without a server.
+                None => {
+                    let c = &self.session_counters;
+                    V {
+                        bytes_received: c.bytes_received,
+                        bytes_sent: c.bytes_sent,
+                        questions: c.questions,
+                        queries: c.queries,
+                        com_select: c.com_select,
+                        com_insert: c.com_insert,
+                        com_update: c.com_update,
+                        com_delete: c.com_delete,
+                        com_ddl: c.com_ddl,
+                        com_begin: c.com_begin,
+                        com_commit: c.com_commit,
+                        com_rollback: c.com_rollback,
+                        com_show: c.com_show,
+                        com_set: c.com_set,
+                        com_explain: c.com_explain,
+                        com_admin: c.com_admin,
+                        com_stmt_prepare: c.com_stmt_prepare,
+                        com_stmt_execute: c.com_stmt_execute,
+                        ..V::default()
+                    }
+                }
+            }
+        } else {
+            let c = &self.session_counters;
+            V {
+                bytes_received: c.bytes_received,
+                bytes_sent: c.bytes_sent,
+                questions: c.questions,
+                queries: c.queries,
+                com_select: c.com_select,
+                com_insert: c.com_insert,
+                com_update: c.com_update,
+                com_delete: c.com_delete,
+                com_ddl: c.com_ddl,
+                com_begin: c.com_begin,
+                com_commit: c.com_commit,
+                com_rollback: c.com_rollback,
+                com_show: c.com_show,
+                com_set: c.com_set,
+                com_explain: c.com_explain,
+                com_admin: c.com_admin,
+                com_stmt_prepare: c.com_stmt_prepare,
+                com_stmt_execute: c.com_stmt_execute,
+                ..V::default()
+            }
+        };
+        [
+            ("Aborted_clients", v.aborted_clients),
+            ("Aborted_connects", v.aborted_connects),
+            ("Bytes_received", v.bytes_received),
+            ("Bytes_sent", v.bytes_sent),
+            ("Com_admin", v.com_admin),
+            ("Com_begin", v.com_begin),
+            ("Com_commit", v.com_commit),
+            ("Com_ddl", v.com_ddl),
+            ("Com_delete", v.com_delete),
+            ("Com_explain", v.com_explain),
+            ("Com_insert", v.com_insert),
+            ("Com_rollback", v.com_rollback),
+            ("Com_select", v.com_select),
+            ("Com_set", v.com_set),
+            ("Com_show", v.com_show),
+            ("Com_stmt_execute", v.com_stmt_execute),
+            ("Com_stmt_prepare", v.com_stmt_prepare),
+            ("Com_update", v.com_update),
+            ("Connections", v.connections),
+            ("Max_used_connections", v.max_used_connections),
+            ("Queries", v.queries),
+            ("Questions", v.questions),
+        ]
+    }
+
+    /// Block O: storage telemetry snapshot read exclusively through lock-free / non-`L2`
+    /// getters (`Arc<PagerStats>`, cached `Arc<WalCoordinator>`, `Arc<RecoveryMetrics>`).
+    fn storage_status_metrics(
+        &self,
+    ) -> (
+        crate::storage::pager::PagerMetrics,
+        crate::storage::tx::WalMetrics,
+        crate::storage::RecoveryMetrics,
+        crate::storage::mvcc::MvccMetrics,
+        crate::storage::lock_mgr::LockManagerMetrics,
+    ) {
+        match &self.catalog {
+            CatalogBackend::Shared(sc) => (
+                sc.pager_metrics().unwrap_or_default(),
+                sc.wal_metrics().unwrap_or_default(),
+                sc.recovery_metrics().unwrap_or_default(),
+                sc.mvcc_store_metrics(),
+                sc.lock_metrics(),
+            ),
+            CatalogBackend::Owned(cat) => {
+                let store = cat.persistent_store();
+                (
+                    store.map(|s| s.pager_metrics()).unwrap_or_default(),
+                    store
+                        .map(|s| s.wal_coordinator().metrics())
+                        .unwrap_or_default(),
+                    store.map(|s| s.recovery_metrics()).unwrap_or_default(),
+                    crate::storage::mvcc::MvccMetrics::default(),
+                    crate::storage::lock_mgr::LockManagerMetrics::default(),
+                )
+            }
+        }
+    }
+
+    /// Block O: full `SHOW [GLOBAL|SESSION] STATUS` row set per the Section 4.2 catalog,
+    /// sorted alphabetically, case-insensitive `LIKE` filtering.
+    fn show_status_rows(&self, global: bool) -> Vec<(String, String)> {
+        let counters = self.status_counter_view(global);
+        let (pager, wal, recovery, mvcc, locks) = self.storage_status_metrics();
+        let uptime = if global {
+            match self.observability.as_ref() {
+                Some(reg) => reg.uptime_secs_whole(),
+                None => self.session_counters.started_at.elapsed().as_secs(),
+            }
+        } else {
+            self.session_counters.started_at.elapsed().as_secs()
+        };
+
+        let mut rows: Vec<(String, String)> = Vec::with_capacity(48);
+        for (name, val) in counters {
+            rows.push((name.to_owned(), val.to_string()));
+        }
+        let mut push = |name: &str, val: u64| rows.push((name.to_owned(), val.to_string()));
+        push("Innodb_buffer_pool_pages_data", pager.cached_pages);
+        push("Innodb_buffer_pool_pages_dirty", pager.dirty_pages);
+        push(
+            "Innodb_buffer_pool_pages_free",
+            pager.max_cached_pages.saturating_sub(pager.cached_pages),
+        );
+        push("Innodb_buffer_pool_pages_total", pager.max_cached_pages);
+        push(
+            "Innodb_buffer_pool_read_requests",
+            pager.cache_hits.saturating_add(pager.cache_misses),
+        );
+        push("Innodb_buffer_pool_reads", pager.disk_reads);
+        push("Innodb_row_lock_current_waits", locks.active_waiters as u64);
+        push("Innodb_row_lock_time", locks.total_lock_wait_us / 1000);
+        push("Innodb_row_lock_waits", locks.total_lock_waits);
+        push(
+            "Rustsql_mvcc_active_snapshots",
+            mvcc.active_snapshots as u64,
+        );
+        push("Rustsql_mvcc_undo_bytes", mvcc.retained_undo_bytes as u64);
+        push("Rustsql_pager_evictions", pager.evictions);
+        push("Rustsql_recovery_duration_ms", recovery.duration_us / 1000);
+        push("Rustsql_wal_checkpoint_age_bytes", wal.checkpoint_age_bytes);
+        push("Rustsql_wal_checkpoint_age_ms", wal.checkpoint_age_ms);
+        push("Rustsql_wal_checkpoints", wal.checkpoints);
+        push("Rustsql_wal_size_bytes", wal.wal_len);
+        // Slow_queries / Threads_connected / Threads_running come from the counter view when
+        // global, and from session counters when session-scoped.
+        if global {
+            match self.observability.as_ref() {
+                Some(reg) => {
+                    let s = reg.counter_snapshot();
+                    push("Slow_queries", s.slow_queries_total);
+                    push("Threads_connected", s.active_connections);
+                    push("Threads_running", s.threads_running);
+                }
+                None => {
+                    push("Slow_queries", self.session_counters.slow_queries);
+                    push("Threads_connected", 0);
+                    push("Threads_running", 0);
+                }
+            }
+        } else {
+            push("Slow_queries", self.session_counters.slow_queries);
+            // Session scope shows the server-wide connection gauges when available (MySQL parity).
+            match self.observability.as_ref() {
+                Some(reg) => {
+                    let s = reg.counter_snapshot();
+                    push("Threads_connected", s.active_connections);
+                    push("Threads_running", s.threads_running);
+                }
+                None => {
+                    push("Threads_connected", 0);
+                    push("Threads_running", 0);
+                }
+            }
+        }
+        push("Uptime", uptime);
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// Block O: `SHOW [GLOBAL|SESSION|LOCAL] STATUS [LIKE 'pattern']`.
+    fn exec_show_status(&self, global: bool, like: Option<&str>) -> QueryOutput {
+        let mut rows = self.show_status_rows(global);
+        if let Some(pat) = like {
+            let pat_lc = pat.to_ascii_lowercase();
+            rows.retain(|(name, _)| sql_like_match(&name.to_ascii_lowercase(), &pat_lc, '\\'));
+        }
+        let out_rows = rows
+            .into_iter()
+            .map(|(name, val)| vec![Value::Text(name), Value::Text(val)])
+            .collect();
+        QueryOutput::Rows {
+            columns: vec![
+                ColumnMeta::new("Variable_name", "", ColumnType::Varchar(64), true, false),
+                ColumnMeta::new("Value", "", ColumnType::Varchar(1024), false, false),
+            ],
+            rows: out_rows,
+        }
+    }
+
     fn exec_show_table_status(
         &mut self,
         database: Option<&Ident<'_>>,
@@ -5072,19 +5743,44 @@ impl Session {
             },
         };
         if is_reserved_database_name(req_db) {
-            let mut names = vec![
-                "CHECK_CONSTRAINTS",
-                "COLUMNS",
-                "FILES",
-                "KEY_COLUMN_USAGE",
-                "REFERENTIAL_CONSTRAINTS",
-                "ROUTINES",
-                "SCHEMATA",
-                "STATISTICS",
-                "TABLES",
-                "TABLE_CONSTRAINTS",
-                "VIEWS",
-            ];
+            let is_perf = req_db.eq_ignore_ascii_case("performance_schema");
+            if is_perf && !self.caller_is_super_or_admin() {
+                return Err(SqlError::db_access_denied(
+                    self.config.current_user.as_deref().unwrap_or(""),
+                    &self.config.current_host,
+                    "performance_schema",
+                    db_span,
+                ));
+            }
+            let engine = if is_perf {
+                "PERFORMANCE_SCHEMA"
+            } else {
+                "MEMORY"
+            };
+            let mut names: Vec<&str> = if is_perf {
+                vec![
+                    "data_lock_waits",
+                    "data_locks",
+                    "events_statements_summary_by_digest",
+                    "global_status",
+                    "rustsql_storage_metrics",
+                    "session_status",
+                ]
+            } else {
+                vec![
+                    "CHECK_CONSTRAINTS",
+                    "COLUMNS",
+                    "FILES",
+                    "KEY_COLUMN_USAGE",
+                    "REFERENTIAL_CONSTRAINTS",
+                    "ROUTINES",
+                    "SCHEMATA",
+                    "STATISTICS",
+                    "TABLES",
+                    "TABLE_CONSTRAINTS",
+                    "VIEWS",
+                ]
+            };
             if let Some(pat) = like {
                 names.retain(|n| sql_like_match(n, pat, '\\'));
             }
@@ -5093,7 +5789,7 @@ impl Session {
                 .map(|n| {
                     vec![
                         Value::Text(n.to_owned()),
-                        Value::Text("MEMORY".to_owned()),
+                        Value::Text(engine.to_owned()),
                         Value::BigInt(10),
                         Value::Text("Fixed".to_owned()),
                         Value::Null,
@@ -5492,10 +6188,12 @@ impl Session {
             .definition_sql
             .to_ascii_uppercase()
             .contains("INFORMATION_SCHEMA");
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
@@ -5521,7 +6219,10 @@ impl Session {
                         user_filter.filter_databases(&mut dbs);
                         let mut infos = collect_in_memory_table_infos(tables, eff_default);
                         user_filter.filter_infos(&mut infos);
-                        Some(build_information_schema_tables(&dbs, &infos, &[]))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &[]),
+                        ))
                     } else {
                         None
                     };
@@ -5543,7 +6244,10 @@ impl Session {
                         user_filter.filter_databases(&mut dbs);
                         let mut infos = collect_persistent_table_infos(store, Some(overlay))?;
                         user_filter.filter_infos(&mut infos);
-                        Some(build_information_schema_tables(&dbs, &infos, &[]))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &[]),
+                        ))
                     } else {
                         None
                     };
@@ -5849,6 +6553,7 @@ impl Session {
         query.collect_table_refs(&mut table_refs);
         let has_tables = !table_refs.is_empty();
         let needs_info_schema = self.query_needs_info_schema(query);
+        let perf_tables = needs_info_schema.then(|| build_performance_schema_tables(self));
         let is_non_analyze_explain = query.is_non_analyze_explain();
 
         // Stage 7: carry cancel_flag & deadline into EvalCtx.
@@ -5870,6 +6575,7 @@ impl Session {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         let run = |qs: &mut QueryStore<'_>| -> Result<QueryOutput, SqlError> {
             match query {
@@ -5985,7 +6691,10 @@ impl Session {
                         ctx,
                         Some(user_filter),
                     );
-                    Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                    Some(extend_perf_tables(
+                        user_filter.perf_tables,
+                        build_information_schema_tables(&dbs, &infos, &v_infos),
+                    ))
                 } else {
                     None
                 };
@@ -6011,7 +6720,10 @@ impl Session {
                     user_filter.filter_infos(&mut infos);
                     let v_infos =
                         collect_persistent_view_infos(store, Some(overlay), ctx, Some(user_filter));
-                    Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                    Some(extend_perf_tables(
+                        user_filter.perf_tables,
+                        build_information_schema_tables(&dbs, &infos, &v_infos),
+                    ))
                 } else {
                     None
                 };
@@ -6080,6 +6792,7 @@ impl Session {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: None,
         };
         let foreign_key_checks = self.config.foreign_key_checks;
 
@@ -6682,10 +7395,12 @@ impl Session {
                 .definition_sql
                 .to_ascii_uppercase()
                 .contains("INFORMATION_SCHEMA");
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
 
         let validate_and_build_view = |cat: &mut Catalog| -> Result<(String, ViewDef), SqlError> {
@@ -7225,6 +7940,7 @@ impl Session {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: None,
         };
         let (affected, final_key) = match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
@@ -7637,10 +8353,24 @@ impl Session {
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
+        let needs_is = match &stmt.source {
+            InsertSource::Query(body) => {
+                query_body_references_info_schema(body, self.config.database.as_deref())
+            }
+            InsertSource::Values(rows) => exprs_reference_virtual_schema(
+                rows.iter().flatten(),
+                self.config.database.as_deref(),
+            ),
+        } || exprs_reference_virtual_schema(
+            stmt.on_duplicate.iter().map(|a| &a.value),
+            self.config.database.as_deref(),
+        );
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let uf = UserTableFilter {
             account_store: acct.as_ref(),
             user: cur_user.as_deref(),
             host: cur_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
 
         let outcome = if matches!(self.catalog, CatalogBackend::Shared(_)) {
@@ -7712,10 +8442,19 @@ impl Session {
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
+        let needs_is = exprs_reference_virtual_schema(
+            stmt.assignments
+                .iter()
+                .map(|a| &a.value)
+                .chain(stmt.where_clause.as_ref()),
+            self.config.database.as_deref(),
+        );
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let make_filter = || UserTableFilter {
             account_store: acct.as_ref(),
             user: cur_user.as_deref(),
             host: cur_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             if self.active_tx.is_none()
@@ -7778,10 +8517,16 @@ impl Session {
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
+        let needs_is = stmt
+            .where_clause
+            .as_ref()
+            .is_some_and(|w| expr_references_info_schema(w, self.config.database.as_deref()));
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let uf = UserTableFilter {
             account_store: acct.as_ref(),
             user: cur_user.as_deref(),
             host: cur_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
@@ -7856,6 +8601,7 @@ impl Session {
             account_store: self.account_store.as_ref(),
             user: self.config.current_user.as_deref(),
             host: self.config.current_host.as_str(),
+            perf_tables: None,
         };
 
         // Autocommit locking SELECT: temporary ConcurrentTx acquires locks for the duration of
@@ -7944,11 +8690,6 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
-        let user_filter = UserTableFilter {
-            account_store: self.account_store.as_ref(),
-            user: self.config.current_user.as_deref(),
-            host: self.config.current_host.as_str(),
-        };
         let needs_is = multi_dml_refs_info_schema(
             &stmt.from,
             &stmt.joins,
@@ -7956,6 +8697,13 @@ impl Session {
             stmt.where_clause.as_ref(),
             self.config.database.as_deref(),
         );
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
+        let user_filter = UserTableFilter {
+            account_store: self.account_store.as_ref(),
+            user: self.config.current_user.as_deref(),
+            host: self.config.current_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
+        };
         let run = |qs: &QueryStore<'_>| -> Result<(), SqlError> {
             let scope = validate_multi_table_join_scope(
                 qs,
@@ -8016,7 +8764,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -8044,7 +8795,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -8087,11 +8841,6 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
         };
-        let user_filter = UserTableFilter {
-            account_store: self.account_store.as_ref(),
-            user: self.config.current_user.as_deref(),
-            host: self.config.current_host.as_str(),
-        };
         let needs_is = multi_dml_refs_info_schema(
             &stmt.from,
             &stmt.joins,
@@ -8099,6 +8848,13 @@ impl Session {
             stmt.where_clause.as_ref(),
             self.config.database.as_deref(),
         );
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
+        let user_filter = UserTableFilter {
+            account_store: self.account_store.as_ref(),
+            user: self.config.current_user.as_deref(),
+            host: self.config.current_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
+        };
         let run = |qs: &QueryStore<'_>| -> Result<(), SqlError> {
             let scope = validate_multi_table_join_scope(
                 qs,
@@ -8158,7 +8914,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -8186,7 +8945,10 @@ impl Session {
                             ctx,
                             Some(user_filter),
                         );
-                        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                        Some(extend_perf_tables(
+                            user_filter.perf_tables,
+                            build_information_schema_tables(&dbs, &infos, &v_infos),
+                        ))
                     } else {
                         None
                     };
@@ -8218,10 +8980,19 @@ impl Session {
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
+        let needs_is = multi_dml_refs_info_schema(
+            &stmt.from,
+            &stmt.joins,
+            &stmt.assignments,
+            stmt.where_clause.as_ref(),
+            self.config.database.as_deref(),
+        );
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let uf = UserTableFilter {
             account_store: acct.as_ref(),
             user: cur_user.as_deref(),
             host: cur_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
@@ -8274,10 +9045,19 @@ impl Session {
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
+        let needs_is = multi_dml_refs_info_schema(
+            &stmt.from,
+            &stmt.joins,
+            &[],
+            stmt.where_clause.as_ref(),
+            self.config.database.as_deref(),
+        );
+        let perf_tables = needs_is.then(|| build_performance_schema_tables(self));
         let uf = UserTableFilter {
             account_store: acct.as_ref(),
             user: cur_user.as_deref(),
             host: cur_host.as_str(),
+            perf_tables: perf_tables.as_ref(),
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
@@ -8802,23 +9582,26 @@ pub(crate) struct UserTableFilter<'a> {
     account_store: Option<&'a AccountStore>,
     user: Option<&'a str>,
     host: &'a str,
+    /// Block O: `performance_schema` virtual tables, pre-built BEFORE any mutable catalog
+    /// borrow at statement entry (only when the statement references a virtual schema).
+    perf_tables: Option<&'a BTreeMap<String, Table>>,
 }
 
 impl UserTableFilter<'_> {
-    fn filter_databases(self, dbs: &mut Vec<String>) {
+    fn filter_databases(&self, dbs: &mut Vec<String>) {
         if let (Some(store), Some(user)) = (self.account_store, self.user) {
             dbs.retain(|db| store.has_any_database_privilege(user, self.host, db));
         }
     }
 
-    fn filter_infos(self, infos: &mut Vec<(String, TableSchema, u64, u64)>) {
+    fn filter_infos(&self, infos: &mut Vec<(String, TableSchema, u64, u64)>) {
         if let (Some(store), Some(user)) = (self.account_store, self.user) {
             infos.retain(|(db_name, schema, _, _)| {
                 store.has_any_table_privilege(user, self.host, db_name, &schema.name)
             });
         }
     }
-    fn filter_views(self, views: &mut Vec<(String, ViewDef)>) {
+    fn filter_views(&self, views: &mut Vec<(String, ViewDef)>) {
         if let (Some(store), Some(user)) = (self.account_store, self.user) {
             views.retain(|(vdb, v)| store.has_any_table_privilege(user, self.host, vdb, &v.name));
         }
@@ -9004,7 +9787,7 @@ fn with_catalog_query_store<R>(
         let vtables = if needs_info_schema {
             let mut dbs: Vec<String> = store.databases_set().iter().cloned().collect();
             let mut infos = collect_persistent_table_infos(store, None)?;
-            if let Some(filter) = user_filter {
+            if let Some(filter) = &user_filter {
                 filter.filter_databases(&mut dbs);
                 filter.filter_infos(&mut infos);
             }
@@ -9022,13 +9805,16 @@ fn with_catalog_query_store<R>(
                             )
                         })
                         .collect();
-                    if let Some(filter) = user_filter {
+                    if let Some(filter) = &user_filter {
                         filter.filter_views(&mut vs);
                     }
                     vs.into_iter().map(|(vdb, v)| (vdb, v, None)).collect()
                 }
             };
-            Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+            Some(extend_perf_tables(
+                user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                build_information_schema_tables(&dbs, &infos, &v_infos),
+            ))
         } else {
             None
         };
@@ -9046,7 +9832,7 @@ fn with_catalog_query_store<R>(
         let vtables = if needs_info_schema {
             let mut dbs: Vec<String> = dbs_set.iter().cloned().collect();
             let mut infos = collect_in_memory_table_infos(tables, eff_default);
-            if let Some(filter) = user_filter {
+            if let Some(filter) = &user_filter {
                 filter.filter_databases(&mut dbs);
                 filter.filter_infos(&mut infos);
             }
@@ -9069,13 +9855,16 @@ fn with_catalog_query_store<R>(
                             )
                         })
                         .collect();
-                    if let Some(filter) = user_filter {
+                    if let Some(filter) = &user_filter {
                         filter.filter_views(&mut vs);
                     }
                     vs.into_iter().map(|(vdb, v)| (vdb, v, None)).collect()
                 }
             };
-            Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+            Some(extend_perf_tables(
+                user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                build_information_schema_tables(&dbs, &infos, &v_infos),
+            ))
         } else {
             None
         };
@@ -9351,6 +10140,47 @@ fn parse_u64_setting(
     }
 }
 
+/// Block O: parses `@@long_query_time` as seconds (`0.0 ..= 31536000.0`). `DEFAULT` -> `None`
+/// (inherit server default). Rejects negative / NaN / Inf with `1232 / 42000`.
+fn parse_long_query_time_seconds(
+    val: &ResolvedSetVal,
+    span: Span,
+) -> Result<Option<f64>, SqlError> {
+    const MAX_SECS: f64 = 31_536_000.0;
+    let reject_type = || SqlError::incorrect_value_type("long_query_time", Some(span));
+    match val {
+        ResolvedSetVal::Default => Ok(None),
+        ResolvedSetVal::Ident(s) => {
+            let parsed: f64 = s.parse().map_err(|_| reject_type())?;
+            if parsed.is_nan() || parsed.is_infinite() || parsed < 0.0 || parsed > MAX_SECS {
+                return Err(reject_type());
+            }
+            Ok(Some(parsed))
+        }
+        ResolvedSetVal::Val(v) => {
+            let secs: f64 = match v {
+                Value::TinyInt(n) => f64::from(*n),
+                Value::Int(n) => f64::from(*n),
+                Value::BigInt(n) => *n as f64,
+                Value::Float(f) => *f,
+                Value::Decimal(d) => {
+                    let f = d.to_f64();
+                    if f.is_nan() || f.is_infinite() {
+                        return Err(reject_type());
+                    }
+                    f
+                }
+                Value::Text(s) => s.trim().parse().map_err(|_| reject_type())?,
+                _ => return Err(reject_type()),
+            };
+            if secs.is_nan() || secs.is_infinite() || secs < 0.0 || secs > MAX_SECS {
+                return Err(reject_type());
+            }
+            Ok(Some(secs))
+        }
+    }
+}
+
 fn apply_sysvar_assignment(
     cfg: &mut SessionConfig,
     autocommit: &mut bool,
@@ -9576,6 +10406,17 @@ fn apply_sysvar_assignment(
             )?;
             Ok(())
         }
+        // Block O: `@@long_query_time` in seconds (fixed 6-decimal rendering), stored internally
+        // as millisecond resolution. Range `0.0 ..= 31536000.0`; negative/NaN/Inf -> 1232.
+        "long_query_time" => {
+            let secs = parse_long_query_time_seconds(val, span)?;
+            cfg.long_query_time_ms = secs.map(|s| (s * 1_000.0).round() as u64);
+            Ok(())
+        }
+        // Block O: read-only server-scope variables — never silently ignored (1238/HY000).
+        "slow_query_log" | "slow_query_log_file" => {
+            Err(SqlError::variable_is_readonly(&lower, Some(span)))
+        }
         "transaction_isolation" | "tx_isolation" => match val {
             ResolvedSetVal::Default => {
                 cfg.isolation_level = IsolationLevel::RepeatableRead;
@@ -9698,6 +10539,448 @@ fn make_virtual_table(
         tbl.insert_row(row).expect("virtual table row insert");
     }
     tbl
+}
+
+/// Block O: merges pre-built `performance_schema` virtual tables into an
+/// `information_schema` virtual-table map. Both schemas share one map keyed by
+/// case-insensitive bare table name (names never collide); resolution is gated by
+/// schema qualifier / current database. `perf` must be built BEFORE any mutable
+/// catalog borrow (it reads lock-free metrics + catalog state).
+fn extend_perf_tables(
+    perf: Option<&BTreeMap<String, Table>>,
+    mut base: BTreeMap<String, Table>,
+) -> BTreeMap<String, Table> {
+    if let Some(pt) = perf {
+        base.extend(pt.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    base
+}
+
+/// Block O §3.5: materializes the six `performance_schema` virtual tables from live
+/// observability state. `SUPER`-gated upstream; never includes literal user data
+/// (digests are normalized, lock keys hex-encoded).
+fn build_performance_schema_tables(session: &Session) -> BTreeMap<String, Table> {
+    const MAX_PS_LOCK_ROWS: usize = 1024;
+    const PICO_PER_MICRO: u64 = 1_000_000;
+    let mut out = BTreeMap::new();
+
+    // 1. events_statements_summary_by_digest
+    let digests = session
+        .observability
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.snapshot_digests());
+    let mut digest_rows = Vec::with_capacity(digests.len());
+    for d in digests {
+        digest_rows.push(vec![
+            d.schema.map_or(Value::Null, Value::Text),
+            Value::Text(d.digest),
+            Value::Text(d.digest_text),
+            Value::BigInt(d.count_star as i64),
+            Value::BigInt(d.sum_timer_us.saturating_mul(PICO_PER_MICRO) as i64),
+            Value::BigInt(d.min_timer_us.saturating_mul(PICO_PER_MICRO) as i64),
+            Value::BigInt(d.avg_timer_us.saturating_mul(PICO_PER_MICRO) as i64),
+            Value::BigInt(d.max_timer_us.saturating_mul(PICO_PER_MICRO) as i64),
+            Value::BigInt(d.sum_lock_time_us.saturating_mul(PICO_PER_MICRO) as i64),
+            Value::BigInt(d.sum_errors as i64),
+            Value::BigInt(d.sum_rows_affected as i64),
+            Value::BigInt(d.sum_rows_sent as i64),
+            Value::DateTime(d.first_seen_us),
+            Value::DateTime(d.last_seen_us),
+        ]);
+    }
+    out.insert(
+        "events_statements_summary_by_digest".to_owned(),
+        make_virtual_table(
+            "events_statements_summary_by_digest",
+            &[
+                ("SCHEMA_NAME", ColumnType::Varchar(64), false),
+                ("DIGEST", ColumnType::Varchar(64), false),
+                ("DIGEST_TEXT", ColumnType::Text, false),
+                ("COUNT_STAR", ColumnType::BigInt, true),
+                ("SUM_TIMER_WAIT", ColumnType::BigInt, true),
+                ("MIN_TIMER_WAIT", ColumnType::BigInt, true),
+                ("AVG_TIMER_WAIT", ColumnType::BigInt, true),
+                ("MAX_TIMER_WAIT", ColumnType::BigInt, true),
+                ("SUM_LOCK_TIME", ColumnType::BigInt, true),
+                ("SUM_ERRORS", ColumnType::BigInt, true),
+                ("SUM_ROWS_AFFECTED", ColumnType::BigInt, true),
+                ("SUM_ROWS_SENT", ColumnType::BigInt, true),
+                ("FIRST_SEEN", ColumnType::DateTime, false),
+                ("LAST_SEEN", ColumnType::DateTime, false),
+            ],
+            digest_rows,
+        ),
+    );
+
+    // table_id -> (schema, table) resolution for lock tables (best effort).
+    let id_names: std::collections::HashMap<u32, (String, String)> = session.with_catalog(|cat| {
+        let eff_default = cat.effective_default_db();
+        let mut map = std::collections::HashMap::new();
+        if let Some(tables) = cat.in_memory_tables() {
+            for (k, t) in tables {
+                let (db, _) = split_storage_table_key(k, eff_default);
+                map.insert(t.table_id, (db.to_owned(), t.schema.name.clone()));
+            }
+        } else if let Some(store) = cat.persistent_store() {
+            for k in store.table_names() {
+                if let Some(e) = store.get_entry(k) {
+                    let (db, _) = split_storage_table_key(k, eff_default);
+                    map.insert(e.table_id, (db.to_owned(), e.schema.name.clone()));
+                }
+            }
+        }
+        map
+    });
+    let resolve_obj = |table_id: u32| -> (Value, Value) {
+        match id_names.get(&table_id) {
+            Some((db, name)) => (Value::Text(db.clone()), Value::Text(name.clone())),
+            None => (Value::Null, Value::Null),
+        }
+    };
+
+    // 2. data_locks (bounded snapshot; empty for non-shared/owned catalogs).
+    let (active_locks, lock_waits) = match &session.catalog {
+        CatalogBackend::Shared(sc) => (
+            sc.lock_mgr().snapshot_active_locks(MAX_PS_LOCK_ROWS),
+            sc.lock_mgr().snapshot_lock_waits(MAX_PS_LOCK_ROWS),
+        ),
+        CatalogBackend::Owned(_) => (Vec::new(), Vec::new()),
+    };
+    let mut lock_rows = Vec::with_capacity(active_locks.len());
+    for l in &active_locks {
+        let (schema_v, name_v) = resolve_obj(l.table_id);
+        lock_rows.push(vec![
+            Value::Text("RustSQL".to_owned()),
+            Value::BigInt(l.tx_id as i64),
+            schema_v,
+            name_v,
+            Value::Text("RECORD".to_owned()),
+            Value::Text(
+                match l.mode {
+                    crate::storage::lock_mgr::LockMode::Shared => "S",
+                    crate::storage::lock_mgr::LockMode::Exclusive => "X",
+                }
+                .to_owned(),
+            ),
+            Value::Text(l.status.to_owned()),
+            Value::Text(l.pk_display.clone()),
+        ]);
+    }
+    out.insert(
+        "data_locks".to_owned(),
+        make_virtual_table(
+            "data_locks",
+            &[
+                ("ENGINE", ColumnType::Varchar(32), true),
+                ("ENGINE_TRANSACTION_ID", ColumnType::BigInt, true),
+                ("OBJECT_SCHEMA", ColumnType::Varchar(64), false),
+                ("OBJECT_NAME", ColumnType::Varchar(64), false),
+                ("LOCK_TYPE", ColumnType::Varchar(32), true),
+                ("LOCK_MODE", ColumnType::Varchar(32), true),
+                ("LOCK_STATUS", ColumnType::Varchar(32), true),
+                ("LOCK_DATA", ColumnType::Varchar(128), false),
+            ],
+            lock_rows,
+        ),
+    );
+
+    // 3. data_lock_waits
+    let mut wait_rows = Vec::with_capacity(lock_waits.len());
+    for w in &lock_waits {
+        let (schema_v, name_v) = resolve_obj(w.table_id);
+        wait_rows.push(vec![
+            Value::Text("RustSQL".to_owned()),
+            Value::BigInt(w.requesting_tx_id as i64),
+            Value::BigInt(w.blocking_tx_id as i64),
+            schema_v,
+            name_v,
+            Value::Text(w.pk_display.clone()),
+        ]);
+    }
+    out.insert(
+        "data_lock_waits".to_owned(),
+        make_virtual_table(
+            "data_lock_waits",
+            &[
+                ("ENGINE", ColumnType::Varchar(32), true),
+                ("REQUESTING_ENGINE_TRANSACTION_ID", ColumnType::BigInt, true),
+                ("BLOCKING_ENGINE_TRANSACTION_ID", ColumnType::BigInt, true),
+                ("OBJECT_SCHEMA", ColumnType::Varchar(64), false),
+                ("OBJECT_NAME", ColumnType::Varchar(64), false),
+                ("LOCK_DATA", ColumnType::Varchar(128), false),
+            ],
+            wait_rows,
+        ),
+    );
+
+    // 4/5. global_status & session_status — identical keys/values to SHOW STATUS.
+    let status_cols: &[(&str, ColumnType, bool)] = &[
+        ("VARIABLE_NAME", ColumnType::Varchar(64), true),
+        ("VARIABLE_VALUE", ColumnType::Varchar(1024), false),
+    ];
+    let global_rows = session
+        .show_status_rows(true)
+        .into_iter()
+        .map(|(n, v)| vec![Value::Text(n), Value::Text(v)])
+        .collect();
+    out.insert(
+        "global_status".to_owned(),
+        make_virtual_table("global_status", status_cols, global_rows),
+    );
+    let session_rows = session
+        .show_status_rows(false)
+        .into_iter()
+        .map(|(n, v)| vec![Value::Text(n), Value::Text(v)])
+        .collect();
+    out.insert(
+        "session_status".to_owned(),
+        make_virtual_table("session_status", status_cols, session_rows),
+    );
+
+    // 6. rustsql_storage_metrics — raw storage telemetry triplet rows.
+    let mut metric_rows: Vec<Vec<Value>> = Vec::new();
+    let mut push_metric = |subsystem: &str, name: &str, value: String, unit: &str| {
+        metric_rows.push(vec![
+            Value::Text(subsystem.to_owned()),
+            Value::Text(name.to_owned()),
+            Value::Text(value),
+            Value::Text(unit.to_owned()),
+        ]);
+    };
+    if let CatalogBackend::Shared(sc) = &session.catalog {
+        if let Some(p) = sc.pager_metrics() {
+            push_metric("pager", "cache_hits", p.cache_hits.to_string(), "count");
+            push_metric("pager", "cache_misses", p.cache_misses.to_string(), "count");
+            push_metric("pager", "evictions", p.evictions.to_string(), "count");
+            push_metric(
+                "pager",
+                "dirty_evictions",
+                p.dirty_evictions.to_string(),
+                "count",
+            );
+            push_metric("pager", "disk_reads", p.disk_reads.to_string(), "count");
+            push_metric("pager", "disk_writes", p.disk_writes.to_string(), "count");
+            push_metric("pager", "cached_pages", p.cached_pages.to_string(), "pages");
+            push_metric(
+                "pager",
+                "max_cached_pages",
+                p.max_cached_pages.to_string(),
+                "pages",
+            );
+            push_metric("pager", "dirty_pages", p.dirty_pages.to_string(), "pages");
+            push_metric("pager", "total_pages", p.total_pages.to_string(), "pages");
+            push_metric(
+                "pager",
+                "estimated_memory_bytes",
+                p.estimated_memory_bytes.to_string(),
+                "bytes",
+            );
+            let hit_ratio = if p.cache_hits + p.cache_misses > 0 {
+                p.cache_hits as f64 / (p.cache_hits + p.cache_misses) as f64
+            } else {
+                0.0
+            };
+            push_metric(
+                "pager",
+                "cache_hit_ratio",
+                format!("{hit_ratio:.6}"),
+                "ratio",
+            );
+        }
+        if let Some(w) = sc.wal_metrics() {
+            push_metric("wal", "commits", w.commits.to_string(), "count");
+            push_metric("wal", "sync_calls", w.sync_calls.to_string(), "count");
+            push_metric("wal", "group_batches", w.group_batches.to_string(), "count");
+            push_metric(
+                "wal",
+                "bytes_written",
+                w.wal_bytes_written.to_string(),
+                "bytes",
+            );
+            push_metric("wal", "fpi_frames", w.wal_fpi_frames.to_string(), "count");
+            push_metric(
+                "wal",
+                "delta_frames",
+                w.wal_delta_frames.to_string(),
+                "count",
+            );
+            push_metric("wal", "checkpoints", w.checkpoints.to_string(), "count");
+            push_metric("wal", "generation", w.wal_generation.to_string(), "count");
+            push_metric("wal", "len_bytes", w.wal_len.to_string(), "bytes");
+            push_metric("wal", "synced_lsn", w.synced_lsn.to_string(), "count");
+            push_metric(
+                "wal",
+                "last_sync_seconds",
+                format!("{:.6}", w.last_sync_us as f64 / 1_000_000.0),
+                "seconds",
+            );
+            push_metric(
+                "wal",
+                "total_sync_seconds",
+                format!("{:.6}", w.total_sync_us as f64 / 1_000_000.0),
+                "seconds",
+            );
+            push_metric(
+                "wal",
+                "checkpoint_threshold_bytes",
+                w.checkpoint_threshold_bytes.to_string(),
+                "bytes",
+            );
+            push_metric(
+                "wal",
+                "checkpoint_age_bytes",
+                w.checkpoint_age_bytes.to_string(),
+                "bytes",
+            );
+            push_metric(
+                "wal",
+                "checkpoint_age_seconds",
+                format!("{:.6}", w.checkpoint_age_ms as f64 / 1000.0),
+                "seconds",
+            );
+        }
+        let l = sc.lock_metrics();
+        push_metric("locks", "active_locks", l.active_locks.to_string(), "count");
+        push_metric(
+            "locks",
+            "active_waiters",
+            l.active_waiters.to_string(),
+            "count",
+        );
+        push_metric(
+            "locks",
+            "deadlocks_detected",
+            l.deadlocks_detected.to_string(),
+            "count",
+        );
+        push_metric(
+            "locks",
+            "wait_timeouts",
+            l.lock_wait_timeouts.to_string(),
+            "count",
+        );
+        push_metric(
+            "locks",
+            "total_waits",
+            l.total_lock_waits.to_string(),
+            "count",
+        );
+        push_metric(
+            "locks",
+            "total_wait_seconds",
+            format!("{:.6}", l.total_lock_wait_us as f64 / 1_000_000.0),
+            "seconds",
+        );
+        push_metric(
+            "locks",
+            "max_wait_seconds",
+            format!("{:.6}", l.max_lock_wait_us as f64 / 1_000_000.0),
+            "seconds",
+        );
+        let m = sc.mvcc_metrics();
+        push_metric("mvcc", "visible_seq", m.visible_seq.to_string(), "count");
+        push_metric(
+            "mvcc",
+            "next_commit_seq",
+            m.next_commit_seq.to_string(),
+            "count",
+        );
+        push_metric(
+            "mvcc",
+            "active_snapshots",
+            m.active_snapshots.to_string(),
+            "count",
+        );
+        push_metric(
+            "mvcc",
+            "retained_chains",
+            m.retained_chains.to_string(),
+            "count",
+        );
+        push_metric(
+            "mvcc",
+            "retained_undo_entries",
+            m.retained_undo_entries.to_string(),
+            "count",
+        );
+        push_metric(
+            "mvcc",
+            "retained_undo_bytes",
+            m.retained_undo_bytes.to_string(),
+            "bytes",
+        );
+        push_metric(
+            "mvcc",
+            "staged_commits",
+            m.staged_commits.to_string(),
+            "count",
+        );
+        if let Some(r) = sc.recovery_metrics() {
+            push_metric(
+                "recovery",
+                "duration_seconds",
+                format!("{:.6}", r.duration_us as f64 / 1_000_000.0),
+                "seconds",
+            );
+            push_metric(
+                "recovery",
+                "wal_generation",
+                r.wal_generation.to_string(),
+                "count",
+            );
+            push_metric(
+                "recovery",
+                "checkpoint_lsn",
+                r.checkpoint_lsn.to_string(),
+                "count",
+            );
+            push_metric(
+                "recovery",
+                "replayed_txs",
+                r.replayed_txs.to_string(),
+                "count",
+            );
+            push_metric(
+                "recovery",
+                "replayed_pages",
+                r.replayed_pages.to_string(),
+                "count",
+            );
+            push_metric(
+                "recovery",
+                "discarded_uncommitted_txs",
+                r.discarded_uncommitted_txs.to_string(),
+                "count",
+            );
+            push_metric(
+                "recovery",
+                "truncated_tail_bytes",
+                r.truncated_tail_bytes.to_string(),
+                "bytes",
+            );
+        }
+        push_metric(
+            "recovery",
+            "halted",
+            if sc.is_halted() { "1" } else { "0" }.to_owned(),
+            "bool",
+        );
+    }
+    out.insert(
+        "rustsql_storage_metrics".to_owned(),
+        make_virtual_table(
+            "rustsql_storage_metrics",
+            &[
+                ("SUBSYSTEM", ColumnType::Varchar(32), true),
+                ("METRIC_NAME", ColumnType::Varchar(64), true),
+                ("METRIC_VALUE", ColumnType::Varchar(64), false),
+                ("UNIT", ColumnType::Varchar(16), true),
+            ],
+            metric_rows,
+        ),
+    );
+
+    out
 }
 
 fn build_information_schema_tables(
@@ -16342,7 +17625,10 @@ fn exec_insert_in_memory(
                     ctx,
                     user_filter,
                 );
-                build_information_schema_tables(&dbs, &infos, &v_infos)
+                extend_perf_tables(
+                    user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                    build_information_schema_tables(&dbs, &infos, &v_infos),
+                )
             });
             let mut qs = QueryStore::InMemory {
                 tables,
@@ -17217,7 +18503,10 @@ fn exec_insert_persistent(
                 }
                 let v_infos =
                     collect_persistent_view_infos(store, Some(&*overlay), ctx, user_filter);
-                Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                Some(extend_perf_tables(
+                    user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                    build_information_schema_tables(&dbs, &infos, &v_infos),
+                ))
             } else {
                 None
             };
@@ -18489,7 +19778,10 @@ fn validate_dml_where_in_memory(
                 ctx,
                 user_filter,
             );
-            build_information_schema_tables(&dbs, &infos, &v_infos)
+            extend_perf_tables(
+                user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                build_information_schema_tables(&dbs, &infos, &v_infos),
+            )
         });
         let qs = QueryStore::InMemory {
             tables,
@@ -18528,7 +19820,10 @@ fn validate_dml_where_persistent(
                 uf.filter_infos(&mut infos);
             }
             let v_infos = collect_persistent_view_infos(store, overlay, ctx, user_filter);
-            Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+            Some(extend_perf_tables(
+                user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                build_information_schema_tables(&dbs, &infos, &v_infos),
+            ))
         } else {
             None
         };
@@ -18581,7 +19876,10 @@ fn collect_dml_matches_in_memory(
                         ctx,
                         user_filter,
                     );
-                    build_information_schema_tables(&dbs, &infos, &v_infos)
+                    extend_perf_tables(
+                        user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                        build_information_schema_tables(&dbs, &infos, &v_infos),
+                    )
                 });
             let mut qs = QueryStore::InMemory {
                 tables,
@@ -18670,7 +19968,10 @@ fn collect_dml_matches_persistent(
                     uf.filter_infos(&mut infos);
                 }
                 let v_infos = collect_persistent_view_infos(store, overlay, ctx, user_filter);
-                Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+                Some(extend_perf_tables(
+                    user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                    build_information_schema_tables(&dbs, &infos, &v_infos),
+                ))
             } else {
                 None
             };
@@ -20594,7 +21895,7 @@ fn exec_insert_concurrent(
             } else {
                 let needs_is = table_refs
                     .iter()
-                    .any(|(s, _)| is_info_schema_name(s.or(ctx.config.database.as_deref())));
+                    .any(|(s, _)| is_virtual_schema_name(s.or(ctx.config.database.as_deref())));
                 let stmt_rv: Option<ReadViewGuard> = if !tx.is_autocommit
                     && ctx.config.isolation_level == IsolationLevel::RepeatableRead
                 {
@@ -23901,7 +25202,7 @@ fn exec_locking_select_on_tx(
             schema: tbl_schema,
             name,
         } = &from_ref.source
-        && !is_info_schema_name(
+        && !is_virtual_schema_name(
             tbl_schema
                 .as_ref()
                 .map(|s| s.name.as_ref())
@@ -24403,7 +25704,7 @@ fn exec_locking_select_general(
     let mut collect_slot = |tr: &TableRef<'_>| -> Result<Option<CachedTableMeta>, SqlError> {
         if let TableSource::Named { schema, name } = &tr.source
             && (schema.is_some() || !cte_names.contains(&name.name.to_ascii_lowercase()))
-            && !is_info_schema_name(
+            && !is_virtual_schema_name(
                 schema
                     .as_ref()
                     .map(|s| s.name.as_ref())
@@ -25145,6 +26446,20 @@ fn resolve_named_slot_key(
     ))
 }
 
+/// Block O: do any of these expressions reference a virtual schema
+/// (`information_schema` / `performance_schema`)? Drives lazy virtual-table construction.
+fn exprs_reference_virtual_schema<'a>(
+    exprs: impl IntoIterator<Item = &'a Expr<'a>>,
+    default_db: Option<&str>,
+) -> bool {
+    let mut refs = Vec::new();
+    for e in exprs {
+        collect_expr_table_refs(e, &mut refs);
+    }
+    refs.iter()
+        .any(|(s, _)| is_virtual_schema_name(s.or(default_db)))
+}
+
 fn multi_dml_refs_info_schema(
     from: &TableRef<'_>,
     joins: &[JoinClause<'_>],
@@ -25173,7 +26488,7 @@ fn multi_dml_refs_info_schema(
         collect_expr_table_refs(w, &mut refs);
     }
     refs.iter()
-        .any(|(s, _)| is_info_schema_name(s.or(default_db)))
+        .any(|(s, _)| is_virtual_schema_name(s.or(default_db)))
 }
 
 fn resolve_multi_update_targets(
@@ -26550,7 +27865,10 @@ fn exec_multi_update_in_memory(
                 ctx,
                 user_filter,
             );
-            build_information_schema_tables(&dbs, &infos, &v_infos)
+            extend_perf_tables(
+                user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                build_information_schema_tables(&dbs, &infos, &v_infos),
+            )
         });
         let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
             Vec::with_capacity(1 + stmt.joins.len());
@@ -26783,7 +28101,10 @@ fn exec_multi_update_persistent(
             uf.filter_infos(&mut infos);
         }
         let v_infos = collect_persistent_view_infos(store, Some(&*overlay), ctx, user_filter);
-        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+        Some(extend_perf_tables(
+            user_filter.as_ref().and_then(|uf| uf.perf_tables),
+            build_information_schema_tables(&dbs, &infos, &v_infos),
+        ))
     } else {
         None
     };
@@ -26931,7 +28252,7 @@ fn exec_multi_update_concurrent(
     let mut slot_metas: Vec<Option<CachedTableMeta>> = Vec::with_capacity(1 + stmt.joins.len());
     let mut load_meta = |tr: &TableRef<'_>| -> Result<Option<CachedTableMeta>, SqlError> {
         if let TableSource::Named { schema, name } = &tr.source
-            && !is_info_schema_name(
+            && !is_virtual_schema_name(
                 schema
                     .as_ref()
                     .map(|s| s.name.as_ref())
@@ -27378,7 +28699,10 @@ fn exec_multi_delete_in_memory(
                 ctx,
                 user_filter,
             );
-            build_information_schema_tables(&dbs, &infos, &v_infos)
+            extend_perf_tables(
+                user_filter.as_ref().and_then(|uf| uf.perf_tables),
+                build_information_schema_tables(&dbs, &infos, &v_infos),
+            )
         });
         let mut table_rows_by_slot: Vec<Option<Vec<KeyedRow>>> =
             Vec::with_capacity(1 + stmt.joins.len());
@@ -27517,7 +28841,10 @@ fn exec_multi_delete_persistent(
             uf.filter_infos(&mut infos);
         }
         let v_infos = collect_persistent_view_infos(store, Some(&*overlay), ctx, user_filter);
-        Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+        Some(extend_perf_tables(
+            user_filter.as_ref().and_then(|uf| uf.perf_tables),
+            build_information_schema_tables(&dbs, &infos, &v_infos),
+        ))
     } else {
         None
     };
@@ -27600,7 +28927,7 @@ fn exec_multi_delete_concurrent(
     let mut slot_metas: Vec<Option<CachedTableMeta>> = Vec::with_capacity(1 + stmt.joins.len());
     let mut load_meta = |tr: &TableRef<'_>| -> Result<Option<CachedTableMeta>, SqlError> {
         if let TableSource::Named { schema, name } = &tr.source
-            && !is_info_schema_name(
+            && !is_virtual_schema_name(
                 schema
                     .as_ref()
                     .map(|s| s.name.as_ref())

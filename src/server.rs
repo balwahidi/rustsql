@@ -13,6 +13,10 @@ use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::TlsServerConfig;
 use crate::catalog::SharedCatalog;
 use crate::error::SqlError;
+use crate::metrics_http::MetricsHttpServer;
+use crate::observability::{
+    DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_MAX_SLOW_LOG_BYTES, ObservabilityRegistry, SlowQueryConfig,
+};
 use crate::protocol::{
     ConnectionContext, DEFAULT_MAX_PACKET_BYTES, ServerTelemetry, encode_err_packet,
     serve_connection, write_packet,
@@ -45,6 +49,13 @@ pub struct ServerConfig {
     pub tls_key: Option<PathBuf>,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
     pub max_execution_time_ms: Option<u64>,
+    // Block O: observability configuration.
+    /// Optional loopback metrics/health HTTP port (`None` = disabled).
+    pub metrics_port: Option<u16>,
+    /// Optional JSONL slow-query log path (`None` = disabled).
+    pub slow_query_log: Option<PathBuf>,
+    /// Slow-query threshold in milliseconds (default `DEFAULT_LONG_QUERY_TIME_MS` = 1000).
+    pub long_query_time_ms: u64,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -64,6 +75,9 @@ impl fmt::Debug for ServerConfig {
             .field("tls_key", &self.tls_key)
             .field("tls_config_loaded", &self.tls_config.is_some())
             .field("max_execution_time_ms", &self.max_execution_time_ms)
+            .field("metrics_port", &self.metrics_port)
+            .field("slow_query_log", &self.slow_query_log)
+            .field("long_query_time_ms", &self.long_query_time_ms)
             .finish()
     }
 }
@@ -89,6 +103,9 @@ impl ServerConfig {
             tls_key: None,
             tls_config: None,
             max_execution_time_ms: None,
+            metrics_port: None,
+            slow_query_log: None,
+            long_query_time_ms: DEFAULT_LONG_QUERY_TIME_MS,
         }
     }
 
@@ -128,6 +145,25 @@ impl ServerConfig {
         self.max_execution_time_ms = ms;
         self
     }
+
+    /// Block O: enables the loopback metrics/health HTTP endpoint on `127.0.0.1:<port>`
+    /// (`0` = ephemeral port, useful for tests).
+    pub fn with_metrics_port(mut self, port: u16) -> Self {
+        self.metrics_port = Some(port);
+        self
+    }
+
+    /// Block O: enables the JSONL slow-query log at `path`.
+    pub fn with_slow_query_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.slow_query_log = Some(path.into());
+        self
+    }
+
+    /// Block O: sets the slow-query threshold in milliseconds (`0` logs every query).
+    pub fn with_long_query_time_ms(mut self, ms: u64) -> Self {
+        self.long_query_time_ms = ms;
+        self
+    }
 }
 
 struct ActiveConnGuard {
@@ -165,6 +201,10 @@ pub struct LoopbackServer {
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    /// Block O: server-wide observability registry shared with every connection.
+    observability: ObservabilityRegistry,
+    /// Block O: optional loopback metrics/health HTTP server.
+    metrics_server: Option<MetricsHttpServer>,
 }
 
 impl LoopbackServer {
@@ -250,6 +290,26 @@ impl LoopbackServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let next_conn_id = Arc::new(AtomicU32::new(1));
 
+        // Block O: build the observability registry first — fails fast when the slow-query
+        // log path cannot be opened/created.
+        let slow_cfg = config.slow_query_log.as_ref().map(|path| SlowQueryConfig {
+            path: path.clone(),
+            long_query_time_ms: config.long_query_time_ms,
+            max_file_bytes: DEFAULT_MAX_SLOW_LOG_BYTES,
+        });
+        let observability = ObservabilityRegistry::new(slow_cfg)?;
+
+        // Block O: optional loopback metrics/health HTTP server (never touches L2 on scrapes).
+        let metrics_server = match config.metrics_port {
+            Some(mport) => Some(MetricsHttpServer::bind(
+                mport,
+                catalog.clone(),
+                observability.clone(),
+                Arc::clone(&shutdown),
+            )?),
+            None => None,
+        };
+
         let accept_catalog = catalog.clone();
         let accept_telemetry = telemetry.clone();
         let accept_accounts = accounts.clone();
@@ -257,6 +317,7 @@ impl LoopbackServer {
         let accept_tls = tls_config;
         let accept_active = Arc::clone(&active_connections);
         let accept_shutdown = Arc::clone(&shutdown);
+        let accept_observability = observability.clone();
         let database_for_loop = config.database.clone();
         let max_connections = config.max_connections;
         let max_packet_bytes = config.max_packet_bytes;
@@ -286,6 +347,7 @@ impl LoopbackServer {
 
                     if !try_acquire_slot(&accept_active, max_connections) {
                         accept_telemetry.record_rejected_limit();
+                        accept_observability.record_connection_rejected();
                         let err = SqlError::too_many_connections();
                         let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -316,6 +378,7 @@ impl LoopbackServer {
                         tls_config: accept_tls.clone(),
                         cancel_registry: accept_cancel.clone(),
                         max_execution_time_ms,
+                        observability: accept_observability.clone(),
                     };
 
                     let spawn_res = thread::Builder::new()
@@ -344,6 +407,8 @@ impl LoopbackServer {
             active_connections,
             shutdown,
             accept_thread: Some(accept_thread),
+            observability,
+            metrics_server,
         })
     }
 
@@ -384,9 +449,24 @@ impl LoopbackServer {
         self.active_connections.load(Ordering::Acquire)
     }
 
+    /// Block O: the server-wide observability registry.
+    pub fn observability(&self) -> &ObservabilityRegistry {
+        &self.observability
+    }
+
+    /// Block O: bound metrics/health HTTP address (`None` when disabled).
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_server.as_ref().map(|m| m.local_addr())
+    }
+
     /// Signals the listener to stop accepting new connections, joins the accept thread, and
     /// flushes/syncs the catalog cleanly.
     pub fn shutdown(&mut self) {
+        // Stop the metrics server FIRST so `/readyz` flips to shutting_down and the metrics
+        // port is released immediately.
+        if let Some(mut m) = self.metrics_server.take() {
+            m.shutdown();
+        }
         if !self.shutdown.swap(true, Ordering::AcqRel) {
             // Wake the blocking `TcpListener::accept()` call cleanly.
             let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(250));

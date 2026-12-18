@@ -2,7 +2,7 @@ use std::collections::btree_map::Keys;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Span, SqlError};
@@ -90,9 +90,15 @@ pub const DEFAULT_DATABASE: &str = "default";
 /// Internal NUL delimiter separating non-default database name from table name in storage keys.
 pub const TABLE_KEY_SEP: char = '\0';
 
-/// Returns `true` for the virtual reserved `information_schema` database (case-insensitive).
+/// Returns `true` for the virtual reserved `information_schema` or `performance_schema`
+/// databases (case-insensitive). Reserved names cannot be created, dropped, or written to.
 pub fn is_reserved_database_name(db: &str) -> bool {
-    db.eq_ignore_ascii_case("information_schema")
+    db.eq_ignore_ascii_case("information_schema") || db.eq_ignore_ascii_case("performance_schema")
+}
+
+/// Returns `true` iff `db` is the virtual `performance_schema` database (case-insensitive).
+pub fn is_performance_schema_name(db: &str) -> bool {
+    db.eq_ignore_ascii_case("performance_schema")
 }
 
 /// Validates a user database name (non-empty, `<= 64` bytes, no NUL byte).
@@ -2356,6 +2362,12 @@ pub struct SharedCatalog {
     wal: Option<Arc<WalCoordinator>>,
     schema_version: Arc<AtomicU64>,
     auto_inc: Arc<Mutex<HashMap<u32, u64>>>,
+    /// Block O: lock-free pager stats handle captured at open time (no `L2` needed to read).
+    pager_stats: Option<Arc<crate::storage::pager::PagerStats>>,
+    /// Block O: immutable recovery telemetry captured at open time.
+    recovery_metrics: Option<Arc<crate::storage::RecoveryMetrics>>,
+    /// Block O: lock-free WAL/store halt mirror for `/readyz` (no `L2` needed to read).
+    halted_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for SharedCatalog {
@@ -2375,10 +2387,17 @@ impl SharedCatalog {
     }
 
     pub fn from_catalog(catalog: Catalog) -> Self {
-        let (write_gate, wal) = match catalog.persistent_store() {
-            Some(store) => (store.write_gate(), Some(store.wal_coordinator())),
-            None => (Arc::new(WriteGate::new()), None),
-        };
+        let (write_gate, wal, pager_stats, recovery_metrics, halted_flag) =
+            match catalog.persistent_store() {
+                Some(store) => (
+                    store.write_gate(),
+                    Some(store.wal_coordinator()),
+                    Some(store.pager_stats_handle()),
+                    Some(store.recovery_metrics_handle()),
+                    Some(store.halted_flag_handle()),
+                ),
+                None => (Arc::new(WriteGate::new()), None, None, None, None),
+            };
         Self {
             inner: Arc::new(Mutex::new(catalog)),
             schema_lock: Arc::new(SchemaLock::new()),
@@ -2389,6 +2408,9 @@ impl SharedCatalog {
             wal,
             schema_version: Arc::new(AtomicU64::new(1)),
             auto_inc: Arc::new(Mutex::new(HashMap::new())),
+            pager_stats,
+            recovery_metrics,
+            halted_flag,
         }
     }
 
@@ -2515,6 +2537,27 @@ impl SharedCatalog {
 
     pub fn lock_metrics(&self) -> LockManagerMetrics {
         self.lock_mgr.metrics()
+    }
+
+    /// Block O: lock-free pager metrics snapshot; `None` for in-memory catalogs. Never takes `L2`.
+    pub fn pager_metrics(&self) -> Option<crate::storage::pager::PagerMetrics> {
+        self.pager_stats.as_ref().map(|s| s.metrics())
+    }
+
+    /// Block O: immutable crash-recovery telemetry; `None` for in-memory catalogs. Never takes `L2`.
+    pub fn recovery_metrics(&self) -> Option<crate::storage::RecoveryMetrics> {
+        self.recovery_metrics.as_deref().copied()
+    }
+
+    /// Block O: lock-free halt check for `/readyz`; never takes `L2` or `L3`.
+    /// Returns `true` if the store or WAL has fault-halted.
+    pub fn is_halted(&self) -> bool {
+        let store_halted = self
+            .halted_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire));
+        let wal_halted = self.wal.as_ref().is_some_and(|w| w.is_halted());
+        store_halted || wal_halted
     }
 
     pub fn mvcc_store_metrics(&self) -> MvccMetrics {

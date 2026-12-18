@@ -473,6 +473,50 @@ impl SqlError {
         )
     }
 
+    /// MySQL 8.4 `1227 / 42000` — SET GLOBAL without the SUPER privilege.
+    pub fn super_privilege_required(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1227,
+            "42000",
+            "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
+            span,
+        )
+    }
+
+    /// MySQL 8.4 `1232 / 42000` — incorrect argument type for a variable.
+    pub fn incorrect_value_type(var: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1232,
+            "42000",
+            format!("Incorrect argument type to variable '{var}'"),
+            span,
+        )
+    }
+
+    /// MySQL 8.4 `1238 / HY000` — assigning to a read-only variable.
+    pub fn variable_is_readonly(var: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1238,
+            "HY000",
+            format!("Variable '{var}' is a read only variable"),
+            span,
+        )
+    }
+
+    /// MySQL 8.4 `1228 / HY000` — SET GLOBAL on a session-only variable.
+    pub fn variable_is_session_only(var: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1228,
+            "HY000",
+            format!("Variable '{var}' is a SESSION variable and can't be used with SET GLOBAL"),
+            span,
+        )
+    }
+
     pub fn invalid_setting(var: &str, val: &str, detail: &str, span: Option<Span>) -> Self {
         let msg = if detail.is_empty() {
             format!("Variable '{var}' can't be set to the value of '{val}'")

@@ -164,6 +164,10 @@ pub struct LockManagerMetrics {
     pub deadlocks_detected: u64,
     pub lock_wait_timeouts: u64,
     pub total_lock_waits: u64,
+    /// Block O: cumulative microseconds transactions spent blocked on row locks.
+    pub total_lock_wait_us: u64,
+    /// Block O: worst single lock wait in microseconds.
+    pub max_lock_wait_us: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +245,46 @@ struct LockManagerState {
     deadlocks_detected: u64,
     lock_wait_timeouts: u64,
     total_lock_waits: u64,
+    /// Block O: cumulative blocked microseconds across all transactions.
+    total_lock_wait_us: u64,
+    max_lock_wait_us: u64,
+    /// Block O: per-transaction accumulated blocked microseconds (removed in `release_all`).
+    waited_us_by_tx: HashMap<u64, u64>,
+}
+
+/// Block O: bounded point-in-time row for `performance_schema.data_locks`.
+#[derive(Debug, Clone)]
+pub struct ActiveLockSnapshot {
+    pub tx_id: u64,
+    pub table_id: u32,
+    /// Hex-encoded canonical key bytes, truncated to <= 128 chars.
+    pub pk_display: String,
+    pub mode: LockMode,
+    pub status: &'static str, // "GRANTED" or "WAITING"
+}
+
+/// Block O: bounded point-in-time row for `performance_schema.data_lock_waits`.
+#[derive(Debug, Clone)]
+pub struct LockWaitSnapshot {
+    pub requesting_tx_id: u64,
+    pub blocking_tx_id: u64,
+    pub table_id: u32,
+    pub pk_display: String,
+}
+
+fn lock_key_display(key: &LockKey) -> (u32, String) {
+    let (table_id, raw): (u32, &[u8]) = match key {
+        LockKey::PrimaryRow { table_id, key } => (*table_id, key),
+        LockKey::UniqueKey { table_id, key, .. } => (*table_id, key),
+    };
+    let mut hex = String::with_capacity((raw.len() * 2).min(128));
+    for &b in raw.iter().take(64) {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    if raw.len() > 64 {
+        hex.push_str("..");
+    }
+    (table_id, hex)
 }
 
 /// Pessimistic per-row & unique-key shared/exclusive lock manager with:
@@ -291,7 +335,105 @@ impl RowLockManager {
             deadlocks_detected: st.deadlocks_detected,
             lock_wait_timeouts: st.lock_wait_timeouts,
             total_lock_waits: st.total_lock_waits,
+            total_lock_wait_us: st.total_lock_wait_us,
+            max_lock_wait_us: st.max_lock_wait_us,
         }
+    }
+
+    /// Block O: cumulative microseconds `tx_id` has spent blocked on row locks so far.
+    pub fn tx_waited_us(&self, tx_id: u64) -> u64 {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.waited_us_by_tx.get(&tx_id).copied().unwrap_or(0)
+    }
+
+    /// Records one completed wait episode (leaf update under L1; caller must not hold L1).
+    fn record_lock_wait(&self, tx_id: u64, waited_us: u64) {
+        if waited_us == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.total_lock_wait_us = st.total_lock_wait_us.saturating_add(waited_us);
+        st.max_lock_wait_us = st.max_lock_wait_us.max(waited_us);
+        *st.waited_us_by_tx.entry(tx_id).or_insert(0) = st
+            .waited_us_by_tx
+            .get(&tx_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(waited_us);
+    }
+
+    /// Block O: bounded snapshot of granted + waiting locks for `performance_schema.data_locks`.
+    /// Takes `L1` once, copies at most `limit` rows, drops `L1`.
+    pub fn snapshot_active_locks(&self, limit: usize) -> Vec<ActiveLockSnapshot> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::with_capacity(limit.min(64));
+        for (key, entry) in &st.locks {
+            let (table_id, pk_display) = lock_key_display(key);
+            for (&tx_id, &mode) in &entry.holders {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(ActiveLockSnapshot {
+                    tx_id,
+                    table_id,
+                    pk_display: pk_display.clone(),
+                    mode,
+                    status: "GRANTED",
+                });
+            }
+            for waiter in &entry.waiters {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(ActiveLockSnapshot {
+                    tx_id: waiter.tx_id,
+                    table_id,
+                    pk_display: pk_display.clone(),
+                    mode: waiter.mode,
+                    status: "WAITING",
+                });
+            }
+        }
+        out
+    }
+
+    /// Block O: bounded snapshot of wait-for edges for `performance_schema.data_lock_waits`.
+    /// Takes `L1` once, copies at most `limit` rows, drops `L1`.
+    pub fn snapshot_lock_waits(&self, limit: usize) -> Vec<LockWaitSnapshot> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::with_capacity(limit.min(64));
+        for (&requesting, key) in &st.waiting_for {
+            if out.len() >= limit {
+                break;
+            }
+            let Some(entry) = st.locks.get(key) else {
+                continue;
+            };
+            let waiter_mode = entry
+                .waiters
+                .iter()
+                .find(|w| w.tx_id == requesting)
+                .map(|w| w.mode);
+            let (table_id, pk_display) = lock_key_display(key);
+            for (&holder, &holder_mode) in &entry.holders {
+                // A holder blocks the requester unless modes are compatible (both Shared).
+                let compatible =
+                    waiter_mode == Some(LockMode::Shared) && holder_mode == LockMode::Shared;
+                if compatible || holder == requesting {
+                    continue;
+                }
+                out.push(LockWaitSnapshot {
+                    requesting_tx_id: requesting,
+                    blocking_tx_id: holder,
+                    table_id,
+                    pk_display: pk_display.clone(),
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Non-blocking lock acquisition for `NOWAIT` and `SKIP LOCKED`.
@@ -536,20 +678,28 @@ impl RowLockManager {
 
         // Sleep on our dedicated WaiterSlot Condvar with bounded timeout (and cancellation polling).
         let deadline = Instant::now() + timeout;
+        let wait_start = Instant::now();
         let mut interrupted = false;
         {
             let mut out = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 match *out {
                     WaitOutcome::Granted => {
+                        self.record_lock_wait(tx_id, wait_start.elapsed().as_micros() as u64);
                         return Ok(if is_upgrade {
                             AcquireResult::Upgraded
                         } else {
                             AcquireResult::NewlyAcquired
                         });
                     }
-                    WaitOutcome::DeadlockVictim => return Err(SqlError::deadlock()),
-                    WaitOutcome::Aborted => return Err(SqlError::lock_wait_timeout()),
+                    WaitOutcome::DeadlockVictim => {
+                        self.record_lock_wait(tx_id, wait_start.elapsed().as_micros() as u64);
+                        return Err(SqlError::deadlock());
+                    }
+                    WaitOutcome::Aborted => {
+                        self.record_lock_wait(tx_id, wait_start.elapsed().as_micros() as u64);
+                        return Err(SqlError::lock_wait_timeout());
+                    }
                     WaitOutcome::Waiting => {
                         if let Some(flag) = cancel_flag
                             && flag.load(Ordering::Relaxed)
@@ -579,6 +729,7 @@ impl RowLockManager {
 
         // Timeout / cancellation cleanup: re-check `slot.outcome` under `self.state` to close the
         // grant/timeout race!
+        let waited_us = wait_start.elapsed().as_micros() as u64;
         let (res, woken_after_cancel) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut out = slot.outcome.lock().unwrap_or_else(PoisonError::into_inner);
@@ -612,6 +763,7 @@ impl RowLockManager {
                 }
             }
         };
+        self.record_lock_wait(tx_id, waited_us);
         for s in woken_after_cancel {
             s.cvar.notify_one();
         }
@@ -648,6 +800,7 @@ impl RowLockManager {
         let to_notify: Vec<Arc<WaiterSlot>> = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut wake_list = Vec::new();
+            st.waited_us_by_tx.remove(&tx_id);
 
             // Defensive cleanup in case tx_id was still recorded as waiting.
             if let Some(awaited) = st.waiting_for.remove(&tx_id) {

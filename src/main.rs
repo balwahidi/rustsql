@@ -91,7 +91,10 @@ fn print_root_help() {
            --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})\n  \
            --tls-cert <PATH>        PEM certificate chain file to enable TLS (requires --tls-key)\n  \
            --tls-key <PATH>         PEM private key file to enable TLS (requires --tls-cert)\n  \
-           --max-execution-time-ms <MS>  Default per-query execution timeout in milliseconds"
+           --max-execution-time-ms <MS>  Default per-query execution timeout in milliseconds\n  \
+           --metrics-port <PORT>    Loopback HTTP endpoint for /metrics, /healthz, /readyz (omitted = disabled)\n  \
+           --slow-query-log <PATH>  JSONL slow-query log file (rotates at 64 MiB)\n  \
+           --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)"
     );
 }
 
@@ -106,6 +109,10 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
     let mut max_execution_time_ms: Option<u64> = None;
+    // Block O:
+    let mut metrics_port: Option<u16> = None;
+    let mut slow_query_log: Option<PathBuf> = None;
+    let mut long_query_time_ms: Option<u64> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -240,6 +247,58 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                     .map_err(|_| format!("Invalid --max-execution-time-ms value: '{raw}'"))?;
                 max_execution_time_ms = (parsed > 0).then_some(parsed);
             }
+            // Block O: observability flags.
+            "--metrics-port" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --metrics-port".to_owned())?;
+                let parsed = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --metrics-port value: '{raw}'"))?;
+                metrics_port = Some(parsed);
+            }
+            other if other.starts_with("--metrics-port=") => {
+                let raw = &other["--metrics-port=".len()..];
+                let parsed = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --metrics-port value: '{raw}'"))?;
+                metrics_port = Some(parsed);
+            }
+            "--slow-query-log" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --slow-query-log".to_owned())?;
+                if raw.is_empty() {
+                    return Err("--slow-query-log must not be empty".to_owned());
+                }
+                slow_query_log = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with("--slow-query-log=") => {
+                let raw = &other["--slow-query-log=".len()..];
+                if raw.is_empty() {
+                    return Err("--slow-query-log must not be empty".to_owned());
+                }
+                slow_query_log = Some(PathBuf::from(raw));
+            }
+            "--long-query-time-ms" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing value for --long-query-time-ms".to_owned())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --long-query-time-ms value: '{raw}'"))?;
+                long_query_time_ms = Some(parsed);
+            }
+            other if other.starts_with("--long-query-time-ms=") => {
+                let raw = &other["--long-query-time-ms=".len()..];
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --long-query-time-ms value: '{raw}'"))?;
+                long_query_time_ms = Some(parsed);
+            }
             other if other.starts_with("--password=") || other.starts_with("-p=") => {
                 return Err(
                     "Password must be supplied via the RUSTSQL_PASSWORD environment variable, not command-line arguments"
@@ -286,6 +345,16 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     }
     if max_execution_time_ms.is_some() {
         config = config.with_max_execution_time_ms(max_execution_time_ms);
+    }
+    // Block O:
+    if let Some(mport) = metrics_port {
+        config = config.with_metrics_port(mport);
+    }
+    if let Some(path) = slow_query_log {
+        config = config.with_slow_query_log(path);
+    }
+    if let Some(ms) = long_query_time_ms {
+        config = config.with_long_query_time_ms(ms);
     }
     Ok(CliCommand::Serve(config))
 }
@@ -717,6 +786,13 @@ fn run_serve(config: ServerConfig) -> ExitCode {
     let mut handle = stdout.lock();
     if writeln!(handle, "{ready_line}").is_err() || handle.flush().is_err() {
         return ExitCode::from(2);
+    }
+    if let Some(maddr) = server.metrics_addr() {
+        let _ = writeln!(
+            handle,
+            "Metrics HTTP: http://{maddr}/metrics (healthz, readyz)"
+        );
+        let _ = handle.flush();
     }
     drop(handle);
 
