@@ -4858,124 +4858,6 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
     }
 }
 
-fn table_ref_reads_user_var(tr: &TableRef<'_>) -> bool {
-    match &tr.source {
-        TableSource::Named { .. } => false,
-        TableSource::Derived(q) => query_body_reads_user_var(q),
-    }
-}
-
-fn select_stmt_reads_user_var(stmt: &SelectStmt<'_>) -> bool {
-    stmt.ctes
-        .iter()
-        .any(|cte| query_body_reads_user_var(&cte.query))
-        || stmt.from.as_ref().is_some_and(table_ref_reads_user_var)
-        || stmt.joins.iter().any(|j| {
-            table_ref_reads_user_var(&j.table) || j.on.as_ref().is_some_and(expr_reads_user_var)
-        })
-        || stmt.projection.iter().any(|item| match item {
-            SelectProjectionItem::Wildcard { .. } => false,
-            SelectProjectionItem::Expr { expr, .. } => expr_reads_user_var(expr),
-        })
-        || stmt.where_clause.as_ref().is_some_and(expr_reads_user_var)
-        || stmt.group_by.iter().any(expr_reads_user_var)
-        || stmt.having.as_ref().is_some_and(expr_reads_user_var)
-        || stmt.order_by.iter().any(|ob| expr_reads_user_var(&ob.expr))
-}
-
-fn query_body_reads_user_var(body: &QueryBody<'_>) -> bool {
-    match body {
-        QueryBody::Select(s) => select_stmt_reads_user_var(s),
-        QueryBody::Union(u) => {
-            u.ctes
-                .iter()
-                .any(|cte| query_body_reads_user_var(&cte.query))
-                || select_stmt_reads_user_var(&u.first)
-                || u.branches
-                    .iter()
-                    .any(|b| select_stmt_reads_user_var(&b.select))
-                || u.order_by.iter().any(|ob| expr_reads_user_var(&ob.expr))
-        }
-    }
-}
-
-fn expr_reads_user_var(expr: &Expr<'_>) -> bool {
-    match &expr.kind {
-        ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => true,
-        ExprKind::NullLit
-        | ExprKind::BoolLit(_)
-        | ExprKind::IntLit(_)
-        | ExprKind::DecLit(_)
-        | ExprKind::StrLit(_)
-        | ExprKind::HexLit(_)
-        | ExprKind::Placeholder(_)
-        | ExprKind::Column { .. }
-        | ExprKind::SysVar { .. }
-        | ExprKind::CurrentUser
-        | ExprKind::ConnectionId => false,
-        ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
-            query_body_reads_user_var(q)
-        }
-        ExprKind::InSubquery {
-            expr: e, query: q, ..
-        } => expr_reads_user_var(e) || query_body_reads_user_var(q),
-        ExprKind::UnaryPos(e)
-        | ExprKind::UnaryNeg(e)
-        | ExprKind::Not(e)
-        | ExprKind::IsNull { expr: e, .. }
-        | ExprKind::Cast { expr: e, .. } => expr_reads_user_var(e),
-        ExprKind::Binary { left, right, .. } => {
-            expr_reads_user_var(left) || expr_reads_user_var(right)
-        }
-        ExprKind::DateAddSub { base, amount, .. } => {
-            expr_reads_user_var(base) || expr_reads_user_var(amount)
-        }
-        ExprKind::Between {
-            expr, low, high, ..
-        } => expr_reads_user_var(expr) || expr_reads_user_var(low) || expr_reads_user_var(high),
-        ExprKind::InList { expr, list, .. } => {
-            expr_reads_user_var(expr) || list.iter().any(expr_reads_user_var)
-        }
-        ExprKind::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_reads_user_var(expr)
-                || expr_reads_user_var(pattern)
-                || escape.as_deref().is_some_and(expr_reads_user_var)
-        }
-        ExprKind::Regexp { expr, pattern, .. } => {
-            expr_reads_user_var(expr) || expr_reads_user_var(pattern)
-        }
-        ExprKind::Case {
-            operand,
-            when_clauses,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(expr_reads_user_var)
-                || when_clauses
-                    .iter()
-                    .any(|(c, r)| expr_reads_user_var(c) || expr_reads_user_var(r))
-                || else_expr.as_deref().is_some_and(expr_reads_user_var)
-        }
-        ExprKind::FuncCall { args, .. } => args.iter().any(expr_reads_user_var),
-        ExprKind::Aggregate { arg, .. } => arg.as_deref().is_some_and(expr_reads_user_var),
-        ExprKind::GroupConcat {
-            exprs, order_by, ..
-        } => {
-            exprs.iter().any(expr_reads_user_var)
-                || order_by.iter().any(|ob| expr_reads_user_var(&ob.expr))
-        }
-        ExprKind::Window { args, over, .. } => {
-            args.iter().any(expr_reads_user_var)
-                || over.partition_by.iter().any(expr_reads_user_var)
-                || over.order_by.iter().any(|ob| expr_reads_user_var(&ob.expr))
-        }
-    }
-}
-
 fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
     match &expr.kind {
         ExprKind::NullLit => "NULL".to_owned(),
@@ -19207,7 +19089,7 @@ fn execute_select_inner(
                     post_join_terms_indexed.push((w_idx, term));
                     continue;
                 }
-                if seen_where_var_assign || (on_has_user_var_assign && expr_reads_user_var(term)) {
+                if seen_where_var_assign || on_has_user_var_assign {
                     post_join_terms_indexed.push((w_idx, term));
                     continue;
                 }
@@ -19271,11 +19153,22 @@ fn execute_select_inner(
     let single_join_has_subq = stmt.joins.len() == 1
         && (stmt.where_clause.as_ref().is_some_and(expr_has_subquery)
             || stmt.joins[0].on.as_ref().is_some_and(expr_has_subquery));
+    let query_has_user_var_assign = has_join_or_where_user_var_assign
+        || expanded.iter().any(|it| match it.kind {
+            ExpandedSelectKind::Expr(e) => expr_has_user_var_assign(e),
+            ExpandedSelectKind::ColumnGlobal(_) => false,
+        })
+        || stmt.having.as_ref().is_some_and(expr_has_user_var_assign)
+        || stmt
+            .order_by
+            .iter()
+            .any(|ob| expr_has_user_var_assign(&ob.expr));
 
     // Check if a 1-to-0/1 PK-ordered join can early-stop once LIMIT rows are produced!
     let join_early_limit: Option<usize> = if stmt.joins.len() == 1
         && outer_ctx.is_none()
         && !single_join_has_subq
+        && !query_has_user_var_assign
         && base_bt.is_user_table()
         && plan.scope.tables[1].is_user_table()
         && post_join_terms.is_empty()
@@ -19299,18 +19192,22 @@ fn execute_select_inner(
 
     // For a single-table exact/tie-group query OR a LEFT JOIN with PrimaryEqRef where all base
     // WHERE terms were pushed into the scan filter, push LIMIT into the base B+ tree scan!
-    let mut base_pushdown_limit = match base_order_mode {
-        BaseScanOrderMode::ExactOrder | BaseScanOrderMode::PrefixTieGroup => {
-            stmt.limit.map(|l| l.offset.saturating_add(l.count))
-        }
-        BaseScanOrderMode::None => {
-            if join_early_limit.is_some()
-                && base_only_terms.is_empty()
-                && stmt.joins[0].join_type == JoinType::Left
-            {
-                join_early_limit
-            } else {
-                None
+    let mut base_pushdown_limit = if query_has_user_var_assign {
+        None
+    } else {
+        match base_order_mode {
+            BaseScanOrderMode::ExactOrder | BaseScanOrderMode::PrefixTieGroup => {
+                stmt.limit.map(|l| l.offset.saturating_add(l.count))
+            }
+            BaseScanOrderMode::None => {
+                if join_early_limit.is_some()
+                    && base_only_terms.is_empty()
+                    && stmt.joins[0].join_type == JoinType::Left
+                {
+                    join_early_limit
+                } else {
+                    None
+                }
             }
         }
     };
@@ -19359,6 +19256,7 @@ fn execute_select_inner(
     let streaming_join_limit: Option<usize> = if stmt.joins.len() == 1
         && outer_ctx.is_none()
         && !single_join_has_subq
+        && !query_has_user_var_assign
         && base_bt.is_user_table()
         && plan.scope.tables[1].is_user_table()
         && base_pushdown_limit.is_none()
@@ -19393,6 +19291,7 @@ fn execute_select_inner(
     if stmt.joins.len() == 1
         && outer_ctx.is_none()
         && exists_target_rows.is_none()
+        && !query_has_user_var_assign
         && let Some(rows) = try_execute_streaming_hash_join_ungrouped_agg(
             store,
             stmt,
@@ -19745,6 +19644,7 @@ fn execute_select_inner(
                         &inner_only_terms[step.join_idx],
                         is_anti_join,
                         join_early_limit,
+                        query_has_user_var_assign,
                         outer_ctx,
                         active_ctes,
                         depth,
@@ -24250,6 +24150,7 @@ fn execute_hash_join_step(
     inner_only_terms: &[&Expr<'_>],
     is_anti_join: bool,
     join_early_limit: Option<usize>,
+    preserve_outer_order: bool,
     outer_ctx: Option<&OuterCtx<'_>>,
     active_ctes: Option<&CteScope>,
     depth: usize,
@@ -24356,7 +24257,9 @@ fn execute_hash_join_step(
                 });
             }
 
-            let build_on_left = outer_cols_opt.is_some() && combined_rows.len() < inner_rows.len();
+            let build_on_left = !preserve_outer_order
+                && outer_cols_opt.is_some()
+                && combined_rows.len() < inner_rows.len();
             let t_build = collect_timing.then(Instant::now);
 
             if !build_on_left {
@@ -24954,7 +24857,9 @@ fn execute_hash_join_step(
                 });
             }
 
-            let build_on_left = outer_cols_opt.is_some() && combined_rows.len() <= right_rows.len();
+            let build_on_left = !preserve_outer_order
+                && outer_cols_opt.is_some()
+                && combined_rows.len() <= right_rows.len();
             let t_build = collect_timing.then(Instant::now);
 
             if build_on_left {
@@ -27852,7 +27757,7 @@ fn build_select_plan_tree(
                     post_join_terms_indexed.push((w_idx, term));
                     continue;
                 }
-                if seen_where_var_assign || (on_has_user_var_assign && expr_reads_user_var(term)) {
+                if seen_where_var_assign || on_has_user_var_assign {
                     post_join_terms_indexed.push((w_idx, term));
                     continue;
                 }

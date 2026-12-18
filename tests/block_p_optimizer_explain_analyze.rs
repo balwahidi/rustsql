@@ -2459,5 +2459,80 @@ fn block_p_pr11_devin_review_three_regressions() {
             ]],
             "computed Top-K result on {backend}"
         );
+
+        // Round-3 Devin Review regressions (BUG_0002 / BUG_0003 / BUG_0004):
+        // 1. Ordinary WHERE filter must NOT be pushed ahead of an ON user-var assignment.
+        let sql_on_assign_where = "SELECT a.id, b.id FROM dv_a a JOIN dv_b b \
+                                   ON (@seen := @seen + 1) > 0 AND a.k = b.k \
+                                   WHERE a.id = 3 ORDER BY a.id";
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @seen = 0");
+        let opt_r3_1 = query_rows(s, sql_on_assign_where);
+        let opt_seen_1 = query_scalar(s, "SELECT @seen");
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @seen = 0");
+        let scan_r3_1 = query_rows(s, sql_on_assign_where);
+        let scan_seen_1 = query_scalar(s, "SELECT @seen");
+        s.config_mut().force_full_scan = false;
+        assert_eq!(opt_r3_1, scan_r3_1, "BUG_0002 rows parity on {backend}");
+        assert_eq!(
+            opt_seen_1, scan_seen_1,
+            "BUG_0002 @seen parity on {backend}"
+        );
+        assert_eq!(
+            opt_seen_1.as_i64(),
+            Some(9),
+            "ON assignment must run on all 3x3 pairs before WHERE a.id = 3 on {backend}"
+        );
+
+        // 2. Indexed join + LIMIT must NOT stop early and skip WHERE user-var assignments.
+        let sql_idx_lim_var = "SELECT a.id, b.id FROM dv_a a JOIN dv_b b ON a.id + 10 = b.id \
+                               WHERE (@lim_cnt := @lim_cnt + 1) > 0 ORDER BY a.id LIMIT 1";
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @lim_cnt = 0");
+        let opt_r3_2 = query_rows(s, sql_idx_lim_var);
+        let opt_lim_cnt = query_scalar(s, "SELECT @lim_cnt");
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @lim_cnt = 0");
+        let scan_r3_2 = query_rows(s, sql_idx_lim_var);
+        let scan_lim_cnt = query_scalar(s, "SELECT @lim_cnt");
+        s.config_mut().force_full_scan = false;
+        assert_eq!(opt_r3_2, scan_r3_2, "BUG_0003 rows parity on {backend}");
+        assert_eq!(
+            opt_lim_cnt, scan_lim_cnt,
+            "BUG_0003 @lim_cnt parity on {backend}"
+        );
+
+        // 3. Keyed comma join with |left| < |right| and stateful WHERE assignment must still
+        // use HashJoin AND preserve outer-then-inner emission order (never build-on-left reorder)!
+        exec_ok(s, "CREATE TABLE dv_small (id INT PRIMARY KEY, k INT)");
+        exec_ok(s, "CREATE TABLE dv_big (id INT PRIMARY KEY, k INT)");
+        exec_ok(s, "INSERT INTO dv_small VALUES (1, 10), (2, 20)");
+        exec_ok(
+            s,
+            "INSERT INTO dv_big VALUES (100, 20), (101, 10), (102, 20), (103, 10)",
+        );
+        let sql_stateful_order = "SELECT s.id, b.id FROM dv_small s, dv_big b \
+                                  WHERE s.k = b.k AND (@ord := @ord * 10 + s.id) > 0 \
+                                  AND @ord <= 112 ORDER BY s.id, b.id";
+        let ord_exp = query_rows(s, &format!("EXPLAIN {sql_stateful_order}"));
+        assert!(
+            ord_exp.iter().any(|r| matches!(
+                r.last(),
+                Some(Value::Text(ex)) if ex.contains("Using join buffer (hash join)")
+            )),
+            "stateful comma join must still use HashJoin on {backend}: {ord_exp:?}"
+        );
+        s.config_mut().force_full_scan = false;
+        exec_ok(s, "SET @ord = 0");
+        let opt_r3_3 = query_rows(s, sql_stateful_order);
+        let opt_ord = query_scalar(s, "SELECT @ord");
+        s.config_mut().force_full_scan = true;
+        exec_ok(s, "SET @ord = 0");
+        let scan_r3_3 = query_rows(s, sql_stateful_order);
+        let scan_ord = query_scalar(s, "SELECT @ord");
+        s.config_mut().force_full_scan = false;
+        assert_eq!(opt_r3_3, scan_r3_3, "BUG_0004 rows parity on {backend}");
+        assert_eq!(opt_ord, scan_ord, "BUG_0004 @ord parity on {backend}");
     });
 }
