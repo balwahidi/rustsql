@@ -95,7 +95,12 @@ pub const TABLE_KEY_SEP: char = '\0';
 /// Returns `true` for the virtual reserved `information_schema` or `performance_schema`
 /// databases (case-insensitive). Reserved names cannot be created, dropped, or written to.
 pub fn is_reserved_database_name(db: &str) -> bool {
-    db.eq_ignore_ascii_case("information_schema") || db.eq_ignore_ascii_case("performance_schema")
+    is_information_schema_name(db) || is_performance_schema_name(db)
+}
+
+/// Returns `true` iff `db` is the virtual `information_schema` database (case-insensitive).
+pub fn is_information_schema_name(db: &str) -> bool {
+    db.eq_ignore_ascii_case("information_schema")
 }
 
 /// Returns `true` iff `db` is the virtual `performance_schema` database (case-insensitive).

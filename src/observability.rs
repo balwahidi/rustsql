@@ -383,6 +383,12 @@ fn open_slow_log_file(path: &Path) -> io::Result<(File, u64)> {
         opts.mode(0o600);
     }
     let file = opts.open(path)?;
+    // Enforce owner-only permissions even when opening a pre-existing permissive slow-log file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     let len = file.metadata()?.len();
     Ok((file, len))
 }

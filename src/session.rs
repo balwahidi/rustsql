@@ -9707,13 +9707,27 @@ fn collect_in_memory_view_infos(
     if let Some(filter) = user_filter {
         filter.filter_views(&mut list);
     }
+    let perf_denied = user_filter.is_some_and(|uf| uf.perf_schema_denied);
+    let need_empty_perf = !perf_denied
+        && user_filter.is_none_or(|uf| uf.perf_tables.is_none())
+        && list.iter().any(|(_, v)| {
+            v.definition_sql
+                .to_ascii_uppercase()
+                .contains("PERFORMANCE_SCHEMA")
+        });
+    let empty_perf =
+        need_empty_perf.then(crate::perf_schema::build_performance_schema_empty_tables);
+    let mut virtual_schemas = make_virtual_schemas(None, user_filter);
+    if let Some(ref ep) = empty_perf {
+        virtual_schemas.perf_schema = Some(ep);
+    }
     let qs = QueryStore::InMemory {
         tables,
         views: Some(vs),
         databases,
         default_db,
         snapshot: None,
-        virtual_schemas: make_virtual_schemas(None, user_filter),
+        virtual_schemas,
     };
     list.into_iter()
         .map(|(vdb, v)| {
@@ -9755,11 +9769,25 @@ fn collect_persistent_view_infos(
     if let Some(filter) = user_filter {
         filter.filter_views(&mut list);
     }
+    let perf_denied = user_filter.is_some_and(|uf| uf.perf_schema_denied);
+    let need_empty_perf = !perf_denied
+        && user_filter.is_none_or(|uf| uf.perf_tables.is_none())
+        && list.iter().any(|(_, v)| {
+            v.definition_sql
+                .to_ascii_uppercase()
+                .contains("PERFORMANCE_SCHEMA")
+        });
+    let empty_perf =
+        need_empty_perf.then(crate::perf_schema::build_performance_schema_empty_tables);
+    let mut virtual_schemas = make_virtual_schemas(None, user_filter);
+    if let Some(ref ep) = empty_perf {
+        virtual_schemas.perf_schema = Some(ep);
+    }
     let qs = QueryStore::Persistent {
         store,
         overlay,
         snapshot: None,
-        virtual_schemas: make_virtual_schemas(None, user_filter),
+        virtual_schemas,
     };
     list.into_iter()
         .map(|(vdb, v)| {

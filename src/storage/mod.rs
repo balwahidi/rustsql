@@ -16,8 +16,8 @@ use crate::ast::SortDirection;
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction,
     TABLE_KEY_SEP, TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
-    is_empty_default_catalog_state, is_reserved_database_name, resolve_database_in_set,
-    resolve_table_key_in_map, split_storage_table_key,
+    is_empty_default_catalog_state, is_information_schema_name, is_reserved_database_name,
+    resolve_database_in_set, resolve_table_key_in_map, split_storage_table_key,
 };
 use crate::storage::btree::{BTree, BTreeStats};
 use crate::storage::format::{
@@ -5973,7 +5973,9 @@ fn decode_catalog(
             let def_s = std::str::from_utf8(def_bytes)
                 .map_err(|err| corrupt(format!("invalid UTF-8 default_db in catalog: {err}")))?
                 .to_owned();
-            if def_s.contains(TABLE_KEY_SEP) || is_reserved_database_name(&def_s) {
+            // Only `information_schema` has always been forbidden on disk; permit a legacy
+            // pre-Block-O physical `performance_schema` entry so upgraded data dirs still open.
+            if def_s.contains(TABLE_KEY_SEP) || is_information_schema_name(&def_s) {
                 return Err(corrupt(format!("invalid default_db '{def_s}' in catalog")));
             }
             Some(def_s)
@@ -6000,7 +6002,7 @@ fn decode_catalog(
             let db_name = std::str::from_utf8(dbytes)
                 .map_err(|err| corrupt(format!("invalid UTF-8 database name in catalog: {err}")))?
                 .to_owned();
-            if db_name.contains(TABLE_KEY_SEP) || is_reserved_database_name(&db_name) {
+            if db_name.contains(TABLE_KEY_SEP) || is_information_schema_name(&db_name) {
                 return Err(corrupt(format!(
                     "invalid database name '{db_name}' in catalog payload"
                 )));
@@ -7434,5 +7436,23 @@ mod tests {
             ddl.contains("`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"),
             "expected valid re-importable DDL, got:\n{ddl}"
         );
+    }
+
+    #[test]
+    fn decode_catalog_accepts_legacy_physical_performance_schema_db() {
+        let entries = BTreeMap::new();
+        let dbs = BTreeSet::from(["app".to_owned(), "performance_schema".to_owned()]);
+        let encoded = encode_catalog(&entries, &[], &BTreeMap::new(), Some("app"), &dbs, true);
+        let decoded = decode_catalog(&encoded, 16, 1)
+            .expect("upgraded decoder must open legacy dir containing performance_schema");
+        assert!(decoded.databases.contains("app"));
+        assert!(decoded.databases.contains("performance_schema"));
+        assert_eq!(decoded.default_db.as_deref(), Some("app"));
+
+        // `information_schema` remains strictly rejected on disk.
+        let bad_dbs = BTreeSet::from(["app".to_owned(), "information_schema".to_owned()]);
+        let bad_encoded =
+            encode_catalog(&entries, &[], &BTreeMap::new(), Some("app"), &bad_dbs, true);
+        assert!(decode_catalog(&bad_encoded, 16, 1).is_err());
     }
 }

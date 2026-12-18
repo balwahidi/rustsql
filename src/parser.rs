@@ -2925,8 +2925,11 @@ impl<'a> Parser<'a> {
         }
 
         let mut assignments = Vec::with_capacity(2);
+        // MySQL 8.4: `GLOBAL` / `SESSION` / `LOCAL` keyword scope carries forward to subsequent
+        // unqualified bare system-variable assignments until overridden by another scope keyword.
+        let mut default_global = false;
         loop {
-            assignments.push(self.parse_set_assignment_item()?);
+            assignments.push(self.parse_set_assignment_item(&mut default_global)?);
             if matches!(self.current.kind, TokenKind::Comma) {
                 self.advance()?;
             } else {
@@ -2936,7 +2939,10 @@ impl<'a> Parser<'a> {
         Ok(SetStmt::Assignments(assignments))
     }
 
-    fn parse_set_assignment_item(&mut self) -> Result<SetAssignment<'a>, SqlError> {
+    fn parse_set_assignment_item(
+        &mut self,
+        default_global: &mut bool,
+    ) -> Result<SetAssignment<'a>, SqlError> {
         if matches!(self.current.kind, TokenKind::At) {
             let (name, var_span) = self.parse_user_var_name()?;
             if matches!(self.current.kind, TokenKind::Eq | TokenKind::ColonEq) {
@@ -2965,10 +2971,17 @@ impl<'a> Parser<'a> {
                 Some(span),
             ));
         }
-        // Block O: `SET GLOBAL var = ...` enables the GLOBAL scope for whitelisted sysvars.
+        // Block O: `SET GLOBAL var = ...` enables GLOBAL scope and carries it forward to later
+        // bare unqualified sysvars until `SESSION`/`LOCAL` overrides it (explicit `@@` targets do
+        // not modify the carried keyword scope, matching MySQL 8.4).
         let had_global_kw = self.consume_kw("GLOBAL")?;
         let had_session_kw =
             !had_global_kw && (self.consume_kw("SESSION")? || self.consume_kw("LOCAL")?);
+        if had_global_kw {
+            *default_global = true;
+        } else if had_session_kw {
+            *default_global = false;
+        }
         let mut had_at_at = false;
         let mut at_at_global = false;
         if matches!(self.current.kind, TokenKind::AtAt) {
@@ -3057,7 +3070,12 @@ impl<'a> Parser<'a> {
                 (SetAssignmentValue::Expr(expr), sp)
             };
 
-        let target = if had_global_kw || at_at_global {
+        let is_global = if had_at_at {
+            at_at_global
+        } else {
+            had_global_kw || (!had_session_kw && *default_global)
+        };
+        let target = if is_global {
             SetAssignmentTarget::SysVarGlobal(var_name)
         } else {
             SetAssignmentTarget::SysVar(var_name)

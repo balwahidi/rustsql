@@ -2279,6 +2279,45 @@ fn test_long_query_time_global_session_reset_and_live_revoke_super() {
         WireReply::Err { errno: 1064, .. }
     ));
 
+    // Sticky GLOBAL scope in multi-assignment SET: `SET GLOBAL long_query_time = 2, autocommit = 1`
+    // MUST treat `autocommit` as GLOBAL (rejecting 1228) and MUST NOT commit an open transaction!
+    root.query_ok("CREATE TABLE sticky_tx (id INT PRIMARY KEY)");
+    root.query_ok("SET autocommit = 0");
+    root.query_ok("INSERT INTO sticky_tx VALUES (1)");
+    assert!(
+        matches!(
+            root.query("SET GLOBAL long_query_time = 2, autocommit = 1"),
+            WireReply::Err { errno: 1228, .. }
+        ),
+        "SET GLOBAL ..., autocommit = 1 must reject autocommit as GLOBAL (1228)"
+    );
+    root.query_ok("ROLLBACK");
+    root.query_ok("SET autocommit = 1");
+    let sticky_rows = rows_as_strings(root.query("SELECT id FROM sticky_tx"));
+    assert!(
+        sticky_rows.is_empty(),
+        "rejected sticky SET GLOBAL must not commit open transaction; got {sticky_rows:?}"
+    );
+    let global_still = rows_as_strings(root.query("SELECT @@GLOBAL.long_query_time"));
+    assert_eq!(global_still[0][0].as_deref(), Some("0.050000"));
+
+    // Diagnostic views over performance_schema MUST expose columns in INFORMATION_SCHEMA.COLUMNS
+    // for SUPER users while staying hidden/inaccessible to unprivileged users.
+    root.query_ok(
+        "CREATE VIEW obsdb.v_diag_status AS SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status",
+    );
+    let diag_cols = rows_as_strings(root.query(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'obsdb' AND TABLE_NAME = 'v_diag_status' ORDER BY ORDINAL_POSITION",
+    ));
+    assert_eq!(
+        diag_cols,
+        vec![
+            vec![Some("VARIABLE_NAME".to_owned())],
+            vec![Some("VARIABLE_VALUE".to_owned())],
+        ],
+        "INFORMATION_SCHEMA.COLUMNS must expose columns of views over performance_schema for SUPER"
+    );
+
     observer.quit();
     root.quit();
     srv1.shutdown();
