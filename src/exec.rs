@@ -25312,13 +25312,25 @@ fn execute_select_inner(
             });
         }
         let keep_k = lim.offset.saturating_add(lim.count);
-        if keep_k <= 8192
-            && top_k_fits(&combined_rows, keep_k, ctx.config.sort_buffer_size, |r| {
-                estimate_row_bytes(r)
-            })
-        {
+        let order_cols: Vec<Option<usize>> = stmt
+            .order_by
+            .iter()
+            .map(|ob| resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause"))
+            .collect();
+
+        let defer_projection = select_projection_safe_to_defer && !order_has_user_var_assign;
+        let budget = ctx.config.sort_buffer_size;
+        let fits = if defer_projection && order_cols.iter().all(Option::is_some) {
+            // Direct entries borrow the input and order specs. Only the heap
+            // entries themselves consume per-winner sort memory.
+            should_use_top_k(combined_rows.len(), keep_k)
+                && keep_k <= budget / std::mem::size_of::<DirectTopKEntry<'_>>()
+        } else {
+            top_k_fits(&combined_rows, keep_k, budget, |r| estimate_row_bytes(r))
+        };
+        if keep_k <= 8192 && fits {
             let t_sort = collect_timing.then(Instant::now);
-            if !(select_projection_safe_to_defer && !order_has_user_var_assign) {
+            if !defer_projection {
                 // Bounded-memory eager Top-K heap: evaluates EVERY row's SELECT & ORDER BY
                 // (preserving all subquery/cast/arithmetic errors and @user_var assignments)
                 // while retaining at most `keep_k` projected rows in memory instead of O(N)!
@@ -25418,14 +25430,6 @@ fn execute_select_inner(
                     rows,
                 });
             }
-            let order_cols: Vec<Option<usize>> = stmt
-                .order_by
-                .iter()
-                .map(|ob| {
-                    resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause")
-                })
-                .collect();
-
             let winner_indices: Vec<usize> = if order_cols.iter().all(Option::is_some) {
                 // Zero-allocation direct-column bounded max-heap!
                 let order_specs: Vec<(usize, SortDirection, Collation)> = order_cols
@@ -25438,8 +25442,7 @@ fn execute_select_inner(
                         (col_opt.expect("all Some"), ob.direction, c)
                     })
                     .collect();
-                let mut heap: BinaryHeap<DirectTopKEntry<'_>> =
-                    BinaryHeap::with_capacity(keep_k + 1);
+                let mut heap: BinaryHeap<DirectTopKEntry<'_>> = BinaryHeap::with_capacity(keep_k);
                 for row_idx in 0..combined_rows.len() {
                     if (row_idx & 0xFF) == 0 {
                         ctx.check_cancelled()?;

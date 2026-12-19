@@ -932,6 +932,17 @@ fn spill_to_disk_all_operators_types_budget_and_cleanup() {
 
     // SpillBudget breach fails cleanly with 1038 / HY001.
     let mut s_tiny = setup_session(true, 1024);
+    // The direct heap borrows wide input rows. Its 64 entries fit even
+    // though copying the winning rows would exceed the 32 KiB sort budget.
+    let winners = query_rows(
+        &mut s_tiny,
+        "SELECT id, pad FROM a ORDER BY pad DESC LIMIT 64",
+    )
+    .1;
+    assert_eq!(winners.len(), 64);
+    for (i, row) in winners.iter().enumerate() {
+        assert_eq!(val_to_string(&row[0]), (260 - i).to_string());
+    }
     let budget_err = s_tiny
         .execute_one("SELECT id, k, pad FROM a ORDER BY pad DESC")
         .expect_err("expected SpillBudget breach");
