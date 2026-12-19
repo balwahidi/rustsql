@@ -4758,7 +4758,18 @@ impl Session {
             .and_then(|()| reject_unsupported_nested_locks(stmt))
             .and_then(|()| self.check_stmt_privileges(stmt))
             .and_then(|()| {
+                // Standby account metadata is local and never touches replicated pages.
+                let local_account_change = self.standby_locked()
+                    && matches!(
+                        stmt,
+                        Statement::CreateUser { .. }
+                            | Statement::AlterUser { .. }
+                            | Statement::DropUser { .. }
+                            | Statement::Grant { .. }
+                            | Statement::Revoke { .. }
+                    );
                 if Self::is_mutating_stmt(stmt)
+                    && !local_account_change
                     && let Some(opt) = self.read_only_block_option()
                 {
                     return Err(SqlError::option_prevents_statement(opt));
@@ -5107,6 +5118,12 @@ impl Session {
         }
     }
 
+    fn standby_locked(&self) -> bool {
+        self.runtime_config
+            .as_ref()
+            .is_some_and(|config| config.is_standby_locked())
+    }
+
     fn check_replica_isolation(&self, level: IsolationLevel) -> Result<(), SqlError> {
         if level == IsolationLevel::RepeatableRead
             && self
@@ -5261,13 +5278,21 @@ impl Session {
                                 val,
                                 span,
                             } => {
-                                apply_sysvar_assignment(
-                                    &mut staged_config,
-                                    &mut staged_autocommit,
-                                    name,
-                                    &val,
-                                    span,
-                                )?;
+                                if self.standby_locked()
+                                    && matches!(val, ResolvedSetVal::Default)
+                                    && (name.eq_ignore_ascii_case("transaction_isolation")
+                                        || name.eq_ignore_ascii_case("tx_isolation"))
+                                {
+                                    staged_config.isolation_level = IsolationLevel::ReadCommitted;
+                                } else {
+                                    apply_sysvar_assignment(
+                                        &mut staged_config,
+                                        &mut staged_autocommit,
+                                        name,
+                                        &val,
+                                        span,
+                                    )?;
+                                }
                             }
                             EvaluatedAssign::SysVar {
                                 scope,

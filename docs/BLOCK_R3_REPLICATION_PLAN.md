@@ -37,7 +37,7 @@ apply a `PageDelta` onto a torn page after consecutive crashes.
   manifest SHA-256s, non-zero `timeline_id`, `backup_lsn`, and `wal_generation`, then validates
   integrity/FKs/digests strictly read-only via `open_readonly_catalog_internal` so `rustsql.db` and
   `rustsql.wal` remain bit-for-bit untouched with the source `timeline_id`.
-- Seeds omit primary accounts and grants. The standby bootstraps its local administrator from its own server configuration. Additional standby accounts must be provisioned locally.
+- Seeds omit primary accounts and grants. The standby bootstraps its local administrator from its own server configuration. Provision additional standby readers using local SQL account statements. These statements require their usual privileges and leave replicated data read-only.
 - Standbys use READ COMMITTED. The page applier does not retain the undo history required for REPEATABLE READ.
 - Standbys (`PersistentStoreConfig::standby_mode = true`):
   1. Skip `reclaim_all_pending_drops()` during open.

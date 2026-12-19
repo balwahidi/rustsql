@@ -625,34 +625,6 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
         !rep_dir.join("rustsql.auth").exists(),
         "standby must not inherit primary grants"
     );
-    // Explicitly provision a standby-local reader for the privilege checks below.
-    let local_accounts =
-        rustsql::auth::AccountStore::open_or_init(rep_dir.join("rustsql.auth"), "root", "secretpw")
-            .unwrap();
-    local_accounts
-        .grant(
-            "root",
-            None,
-            None,
-            None,
-            rustsql::auth::Privilege::SUPER,
-            None,
-        )
-        .unwrap();
-    local_accounts
-        .create_user("reader", Some("127.0.0.1"), "readerpw", false, None, None)
-        .unwrap();
-    local_accounts
-        .grant(
-            "reader",
-            Some("127.0.0.1"),
-            Some("app"),
-            None,
-            rustsql::auth::Privilege::SELECT,
-            None,
-        )
-        .unwrap();
-
     // Verify seed preserved rustsql.db and rustsql.wal bit-for-bit with source backup!
     assert_eq!(
         fs::read(bkp_dir.join(DB_FILE_NAME)).unwrap(),
@@ -687,6 +659,8 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
 
     // Standby must NOT have created `otherdb` locally!
     let mut rc = WireClient::connect(rep_port, "root", "secretpw", "app", false);
+    rc.exec_ok("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED BY 'readerpw'");
+    rc.exec_ok("GRANT SELECT ON app.* TO 'reader'@'127.0.0.1'");
     let (_, dbs) = rc.query_rows("SHOW DATABASES");
     assert!(
         !dbs.iter().any(|r| r[0].as_deref() == Some("otherdb")),
@@ -1372,6 +1346,18 @@ fn offline_cli_replica_init_and_replica_promote() {
     let pre_tid = read_db_tid(&rep_dir);
     let pre_gen = read_wal_gen(&rep_dir);
     let pre_lsn = read_db_checkpoint_lsn(&rep_dir);
+
+    let cfg_path = rep_dir.join("rustsql.auto.cnf");
+    let saved = fs::read(&cfg_path).unwrap();
+    fs::write(&cfg_path, "not JSON").unwrap();
+    let failed = Command::new(bin)
+        .args(["replica-promote", "--data-dir", rep_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(read_db_tid(&rep_dir), pre_tid);
+    assert_eq!(read_wal_gen(&rep_dir), pre_gen);
+    fs::write(&cfg_path, saved).unwrap();
 
     let promo_out = Command::new(bin)
         .args(["replica-promote", "--data-dir", rep_dir.to_str().unwrap()])
@@ -2410,6 +2396,11 @@ fn replica_empty_generation_restart_and_large_catchup() {
     {
         let mut standby = LoopbackServer::bind(config.clone()).unwrap();
         let mut reader = WireClient::connect(standby.port(), "root", "standby-pw", "app", false);
+        reader.exec_ok("SET SESSION transaction_isolation=DEFAULT");
+        assert_eq!(
+            reader.query_rows("SELECT @@transaction_isolation").1,
+            vec![vec![Some("READ-COMMITTED".into())]]
+        );
         reader.expect_err(
             "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
             1235,
