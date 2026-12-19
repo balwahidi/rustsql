@@ -2016,3 +2016,205 @@ fn m1_r1_chained_rename_nesting_definer_escape_and_repeatable_read() {
         Value::BigInt(40)
     );
 }
+
+#[test]
+fn m1_r2_exact_case_rename_nonstrict_defaults_insert_ids_definer_and_multi_dml() {
+    // 1. Exact-case working_triggers in RENAME TABLE: db1.T1 has a trigger, db1.t1 does not.
+    // Renaming db1.t1 -> db2.t1 must succeed without false 1435.
+    for_all_backends("r2_exact_case_rename", |s, _| {
+        exec_ok(s, "CREATE DATABASE db1");
+        exec_ok(s, "CREATE DATABASE db2");
+        exec_ok(s, "CREATE TABLE db1.T1 (id INT PRIMARY KEY, v INT)");
+        exec_ok(s, "CREATE TABLE db1.t1 (id INT PRIMARY KEY, v INT)");
+        exec_ok(
+            s,
+            "CREATE TRIGGER db1.bi_T1 BEFORE INSERT ON db1.T1 FOR EACH ROW SET NEW.v = NEW.v + 1",
+        );
+        exec_ok(s, "RENAME TABLE db1.t1 TO db2.t1");
+        assert_eq!(
+            query_scalar(
+                s,
+                "SELECT EVENT_OBJECT_SCHEMA FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_NAME = 'bi_T1'"
+            ),
+            Value::Text("db1".to_owned())
+        );
+        exec_ok(s, "INSERT INTO db1.T1 VALUES (1, 10)");
+        assert_eq!(
+            query_scalar(s, "SELECT v FROM db1.T1 WHERE id = 1"),
+            Value::Int(11)
+        );
+        exec_ok(s, "INSERT INTO db2.t1 VALUES (1, 20)");
+        assert_eq!(
+            query_scalar(s, "SELECT v FROM db2.t1 WHERE id = 1"),
+            Value::Int(20)
+        );
+    });
+
+    // 2. Non-strict INSERT omitting NOT NULL no-default columns: AFTER INSERT sees real
+    // implicit defaults (0 / ''), not NULL; explicit SET NEW.col = NULL still fails with 1048.
+    for_all_backends("r2_nonstrict_defaults", |s, _| {
+        s.config_mut().strict_mode = false;
+        exec_ok(
+            s,
+            "CREATE TABLE ns_t (id INT PRIMARY KEY, n INT NOT NULL, s VARCHAR(20) NOT NULL)",
+        );
+        exec_ok(
+            s,
+            "CREATE TABLE ns_log (id INT PRIMARY KEY, got_n INT, got_s VARCHAR(20), n_is_null INT, s_is_null INT)",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_ns BEFORE INSERT ON ns_t FOR EACH ROW
+             BEGIN
+               IF NEW.id = 2 THEN SET NEW.n = NULL; END IF;
+             END",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER ai_ns AFTER INSERT ON ns_t FOR EACH ROW
+             INSERT INTO ns_log VALUES (NEW.id, NEW.n, NEW.s, NEW.n IS NULL, NEW.s IS NULL)",
+        );
+        exec_ok(s, "INSERT INTO ns_t (id) VALUES (1)");
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT got_n, got_s, n_is_null, s_is_null FROM ns_log WHERE id = 1"
+            ),
+            vec![vec![
+                Value::Int(0),
+                Value::Text(String::new()),
+                Value::Int(0),
+                Value::Int(0),
+            ]]
+        );
+        assert_eq!(
+            query_rows(s, "SELECT n, s FROM ns_t WHERE id = 1"),
+            vec![vec![Value::Int(0), Value::Text(String::new())]]
+        );
+        assert_err_code(s, "INSERT INTO ns_t (id) VALUES (2)", 1048);
+    });
+
+    // 3. Multi-row AUTO_INCREMENT INSERT prefers first_auto_id for ok_insert_id (matching compute_insert_ids).
+    for_all_backends("r2_ok_insert_id", |s, _| {
+        exec_ok(
+            s,
+            "CREATE TABLE ai_ok (id INT PRIMARY KEY AUTO_INCREMENT, tag VARCHAR(16))",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_ai_ok BEFORE INSERT ON ai_ok FOR EACH ROW SET @seen = 1",
+        );
+        exec_ok(s, "INSERT INTO ai_ok (tag) VALUES ('a'), ('b'), ('c')");
+        assert_eq!(s.last_insert_id(), 1);
+        assert_eq!(s.last_ok_insert_id(), 1);
+
+        exec_ok(
+            s,
+            "INSERT INTO ai_ok (id, tag) VALUES (10, 'x'), (NULL, 'y'), (20, 'z')",
+        );
+        assert_eq!(s.last_insert_id(), 11);
+        assert_eq!(s.last_ok_insert_id(), 11);
+
+        exec_ok(s, "INSERT INTO ai_ok (id, tag) VALUES (30, 'm'), (40, 'n')");
+        assert_eq!(s.last_ok_insert_id(), 40);
+    });
+
+    // 4. TriggerDef::parse_definer rejects trailing junk after closing quote instead of
+    // falling through to split_once('@').
+    assert_eq!(
+        rustsql::catalog::TriggerDef::parse_definer("'root'@'127.0.0.1'junk"),
+        ("'root'@'127.0.0.1'junk".to_owned(), String::new())
+    );
+    assert_eq!(
+        rustsql::catalog::TriggerDef::parse_definer("'root'@'%' 'extra'"),
+        ("'root'@'%' 'extra'".to_owned(), String::new())
+    );
+    assert_eq!(
+        rustsql::catalog::TriggerDef::parse_definer("root@'127.0.0.1'junk"),
+        ("root@'127.0.0.1'junk".to_owned(), String::new())
+    );
+
+    // 5. Multi-table UPDATE and DELETE joining performance_schema on a trigger table succeed as SUPER,
+    // and SharedCatalog acquires Shared locks on non-target joined rows.
+    let sc = SharedCatalog::new();
+    let acct = AccountStore::new_in_memory("root", "Root#1234").unwrap();
+    let rt = RuntimeConfig::new_in_memory();
+    let root_cfg = SessionConfig {
+        current_user: Some("root".to_owned()),
+        current_host: "127.0.0.1".to_owned(),
+        ..SessionConfig::default()
+    };
+    let mut s_root = Session::with_shared_catalog(root_cfg.clone(), sc.clone())
+        .with_account_store(acct.clone())
+        .with_runtime_config(rt.clone());
+    exec_ok(&mut s_root, "CREATE DATABASE app");
+    exec_ok(&mut s_root, "USE app");
+    exec_ok(&mut s_root, "CREATE TABLE pt (id INT PRIMARY KEY, v INT)");
+    exec_ok(
+        &mut s_root,
+        "CREATE TABLE pjoin (id INT PRIMARY KEY, tag INT)",
+    );
+    exec_ok(
+        &mut s_root,
+        "CREATE TABLE plog (id INT PRIMARY KEY AUTO_INCREMENT, ev VARCHAR(16), v INT)",
+    );
+    exec_ok(&mut s_root, "INSERT INTO pt VALUES (1, 10), (2, 20)");
+    exec_ok(&mut s_root, "INSERT INTO pjoin VALUES (1, 100)");
+    exec_ok(
+        &mut s_root,
+        "CREATE TRIGGER au_pt AFTER UPDATE ON pt FOR EACH ROW
+         INSERT INTO plog (ev, v) VALUES ('U', NEW.v)",
+    );
+    exec_ok(
+        &mut s_root,
+        "CREATE TRIGGER ad_pt AFTER DELETE ON pt FOR EACH ROW
+         INSERT INTO plog (ev, v) VALUES ('D', OLD.v)",
+    );
+    // Multi-table UPDATE joining performance_schema.global_status as SUPER.
+    exec_ok(
+        &mut s_root,
+        "UPDATE pt JOIN performance_schema.global_status gs ON gs.VARIABLE_NAME = 'Threads_connected'
+         SET pt.v = pt.v + 5 WHERE pt.id = 1",
+    );
+    assert_eq!(
+        query_scalar(&mut s_root, "SELECT v FROM pt WHERE id = 1"),
+        Value::Int(15)
+    );
+    // Multi-table DELETE joining performance_schema.global_status as SUPER.
+    exec_ok(
+        &mut s_root,
+        "DELETE pt FROM pt JOIN performance_schema.global_status gs ON gs.VARIABLE_NAME = 'Threads_connected'
+         WHERE pt.id = 2",
+    );
+    assert_eq!(
+        query_scalar(&mut s_root, "SELECT COUNT(*) FROM pt"),
+        Value::BigInt(1)
+    );
+    assert_eq!(
+        query_rows(&mut s_root, "SELECT ev, v FROM plog ORDER BY id"),
+        vec![
+            vec![Value::Text("U".to_owned()), Value::Int(15)],
+            vec![Value::Text("D".to_owned()), Value::Int(20)],
+        ]
+    );
+
+    // Non-target joined row Shared lock blocks against another session's Exclusive lock.
+    let mut s_holder = Session::with_shared_catalog(root_cfg, sc)
+        .with_account_store(acct)
+        .with_runtime_config(rt);
+    exec_ok(&mut s_holder, "USE app");
+    exec_ok(&mut s_holder, "BEGIN");
+    exec_ok(&mut s_holder, "UPDATE pjoin SET tag = 200 WHERE id = 1");
+    s_root.config_mut().lock_wait_timeout_ms = 200;
+    assert_err_code(
+        &mut s_root,
+        "UPDATE pt JOIN pjoin ON pt.id = pjoin.id SET pt.v = pjoin.tag WHERE pt.id = 1",
+        1205,
+    );
+    assert_err_code(
+        &mut s_root,
+        "DELETE pt FROM pt JOIN pjoin ON pt.id = pjoin.id WHERE pt.id = 1",
+        1205,
+    );
+    exec_ok(&mut s_holder, "ROLLBACK");
+}

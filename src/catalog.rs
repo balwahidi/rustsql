@@ -719,14 +719,27 @@ impl TriggerDef {
             }
             None
         }
-        if let Some((u, after_u)) = read_quoted(definer)
-            && let Some(after_at) = after_u.strip_prefix('@')
-            && let Some((h, after_h)) = read_quoted(after_at)
-            && after_h.is_empty()
-        {
-            return (u, h);
+        if definer.starts_with('\'') {
+            if let Some((u, after_u)) = read_quoted(definer)
+                && let Some(after_at) = after_u.strip_prefix('@')
+                && let Some((h, after_h)) = read_quoted(after_at)
+                && after_h.is_empty()
+            {
+                return (u, h);
+            }
+            // Reject malformed/trailing-junk quoted definers instead of falling through to
+            // `split_once('@')`, so account lookup fails closed with 1449.
+            return (definer.to_owned(), String::new());
         }
         if let Some((u, h)) = definer.split_once('@') {
+            if h.starts_with('\'') {
+                if let Some((hq, after_h)) = read_quoted(h)
+                    && after_h.is_empty()
+                {
+                    return (u.trim_matches('`').to_owned(), hq);
+                }
+                return (definer.to_owned(), String::new());
+            }
             return (
                 u.trim_matches('\'').trim_matches('`').to_owned(),
                 h.trim_matches('\'').trim_matches('`').to_owned(),

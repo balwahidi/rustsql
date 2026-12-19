@@ -10072,7 +10072,7 @@ impl Session {
                 .into_iter()
                 .map(|(k, t)| {
                     let (tdb, _) = split_storage_table_key(&k, &eff_default);
-                    (tdb.to_ascii_lowercase(), t.table_name.to_ascii_lowercase())
+                    (tdb.to_ascii_lowercase(), t.table_name)
                 })
                 .collect();
             let mut resolved: Vec<(String, String)> = Vec::with_capacity(pairs.len());
@@ -10136,7 +10136,7 @@ impl Session {
                 working_tables.push(new_key.clone());
                 let old_trig_key = (
                     old_t.db.to_ascii_lowercase(),
-                    old_qt.table_name().to_ascii_lowercase(),
+                    old_qt.table_name().to_owned(),
                 );
                 let has_trig = working_triggers.contains(&old_trig_key);
                 if has_trig && !old_t.db.eq_ignore_ascii_case(&new_t.db) {
@@ -10146,7 +10146,7 @@ impl Session {
                     working_triggers.remove(&old_trig_key);
                     working_triggers.insert((
                         new_t.db.to_ascii_lowercase(),
-                        new_qt.table_name().to_ascii_lowercase(),
+                        new_qt.table_name().to_owned(),
                     ));
                 }
                 resolved.push((old_key, new_key));
@@ -25568,11 +25568,57 @@ fn resolve_insert_column_indices(
     Ok(target_indices)
 }
 
+fn implicit_default_for_column(col: &ColumnDef) -> Value {
+    match col.col_type {
+        ColumnType::TinyInt => Value::TinyInt(0),
+        ColumnType::SmallInt => Value::SmallInt(0),
+        ColumnType::MediumInt | ColumnType::Int => Value::Int(0),
+        ColumnType::BigInt => Value::BigInt(0),
+        ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => Value::UInt(0),
+        ColumnType::Float => Value::Float32(0.0),
+        ColumnType::Double => Value::Float(0.0),
+        ColumnType::Decimal { scale, .. } => Value::Decimal(DecimalVal::new(0, scale)),
+        ColumnType::Date => Value::Date(0),
+        ColumnType::DateTime | ColumnType::Timestamp => Value::DateTime(0),
+        ColumnType::Time => Value::Time(0),
+        ColumnType::Year => Value::Year(0),
+        ColumnType::Bit(width) => Value::Bit { value: 0, width },
+        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => {
+            Value::Text(String::new())
+        }
+        ColumnType::Enum => {
+            if let Some(first) = col.enum_values.first() {
+                Value::Enum {
+                    idx: 1,
+                    label: first.clone().into_boxed_str(),
+                }
+            } else {
+                Value::Enum {
+                    idx: 0,
+                    label: Box::from(""),
+                }
+            }
+        }
+        ColumnType::Set => Value::Set {
+            bits: 0,
+            label: Box::from(""),
+        },
+        ColumnType::Json => Value::Json(Box::from("null")),
+        ColumnType::Blob | ColumnType::VarBinary(_) => Value::Bytes(Vec::new().into_boxed_slice()),
+        ColumnType::Binary(len) => Value::Bytes(vec![0u8; len as usize].into_boxed_slice()),
+    }
+}
+
 fn check_missing_required_insert_fields(
     schema: &TableSchema,
     target_indices: &[usize],
+    strict_mode: bool,
 ) -> Result<(), SqlError> {
-    if target_indices.len() == schema.columns.len() {
+    if !strict_mode || target_indices.len() == schema.columns.len() {
         return Ok(());
     }
     let mut col_present = vec![false; schema.columns.len()];
@@ -26005,15 +26051,29 @@ fn stage_one_insert_row<'a>(
     batch_pks: &mut HashSet<Vec<u8>>,
     batch_uniques: &mut [HashSet<Vec<u8>>],
 ) -> Result<StagedInsertEntry, SqlError> {
+    let mut col_present = vec![false; schema.columns.len()];
+    for &idx in target_indices {
+        col_present[idx] = true;
+    }
     let mut row: Vec<Value> = (0..schema.columns.len())
         .map(|idx| {
-            if schema.columns[idx].default_current_timestamp {
+            let col = &schema.columns[idx];
+            if col.default_current_timestamp {
                 Value::DateTime(truncate_datetime_us_to_fsp(
                     ctx.now_utc_us,
-                    schema.columns[idx].default_current_timestamp_fsp,
+                    col.default_current_timestamp_fsp,
                 ))
+            } else if let Some(def) = schema.column_default(idx) {
+                def.clone()
+            } else if !strict_mode
+                && col.not_null
+                && !col_present[idx]
+                && !col.is_generated()
+                && !col.auto_increment
+            {
+                implicit_default_for_column(col)
             } else {
-                schema.column_default(idx).cloned().unwrap_or(Value::Null)
+                Value::Null
             }
         })
         .collect();
@@ -26164,7 +26224,7 @@ fn stage_and_validate_insert_rows(
         return Ok(Vec::new());
     }
 
-    check_missing_required_insert_fields(schema, target_indices)?;
+    check_missing_required_insert_fields(schema, target_indices, strict_mode)?;
 
     let ai_col = schema.auto_increment_index();
     let ai_provided = ai_col.is_some_and(|idx| target_indices.contains(&idx));
@@ -40605,10 +40665,10 @@ impl Session {
         let mut refs = Vec::new();
         collect_expr_table_refs(expr, &mut refs);
         for (db, table) in refs {
-            if is_info_schema_name(db) {
+            let eff_db = db.or(default_db);
+            if is_info_schema_name(eff_db) {
                 continue;
             }
-            let eff_db = db.or(default_db);
             acct_store.check_privilege(
                 user,
                 host,
@@ -42023,6 +42083,15 @@ impl Session {
         {
             new_row[ai_col] = make_auto_inc_value_for_col(schema.columns[ai_col].col_type, gen_id);
         }
+        if !self.config.strict_mode {
+            for (idx, col) in schema.columns.iter().enumerate() {
+                if omitted_no_default.get(idx).copied().unwrap_or(false)
+                    && matches!(new_row[idx], Value::Null)
+                {
+                    new_row[idx] = implicit_default_for_column(col);
+                }
+            }
+        }
         if schema.has_generated_column() {
             compute_generated_columns(schema, &mut new_row, self.config.strict_mode)?;
         }
@@ -42229,7 +42298,9 @@ impl Session {
                         if first_auto_id.is_none() {
                             first_auto_id = outcome.ids.first_auto_id;
                         }
-                        if outcome.ids.ok_insert_id > 0 {
+                        if let Some(first_id) = first_auto_id {
+                            ok_insert_id = first_id;
+                        } else if outcome.ids.ok_insert_id > 0 {
                             ok_insert_id = outcome.ids.ok_insert_id;
                         }
                         affected_rows = affected_rows.saturating_add(1);
@@ -42393,7 +42464,9 @@ impl Session {
                                     if first_auto_id.is_none() {
                                         first_auto_id = outcome.ids.first_auto_id;
                                     }
-                                    if outcome.ids.ok_insert_id > 0 {
+                                    if let Some(first_id) = first_auto_id {
+                                        ok_insert_id = first_id;
+                                    } else if outcome.ids.ok_insert_id > 0 {
                                         ok_insert_id = outcome.ids.ok_insert_id;
                                     }
                                     affected_rows = affected_rows.saturating_add(1);
@@ -42430,7 +42503,9 @@ impl Session {
                             if first_auto_id.is_none() {
                                 first_auto_id = outcome.ids.first_auto_id;
                             }
-                            if outcome.ids.ok_insert_id > 0 {
+                            if let Some(first_id) = first_auto_id {
+                                ok_insert_id = first_id;
+                            } else if outcome.ids.ok_insert_id > 0 {
                                 ok_insert_id = outcome.ids.ok_insert_id;
                             }
                             affected_rows = affected_rows.saturating_add(1);
@@ -42465,7 +42540,9 @@ impl Session {
                                 if first_auto_id.is_none() {
                                     first_auto_id = outcome.ids.first_auto_id;
                                 }
-                                if outcome.ids.ok_insert_id > 0 {
+                                if let Some(first_id) = first_auto_id {
+                                    ok_insert_id = first_id;
+                                } else if outcome.ids.ok_insert_id > 0 {
                                     ok_insert_id = outcome.ids.ok_insert_id;
                                 }
                                 affected_rows = affected_rows.saturating_add(1);
@@ -42502,7 +42579,9 @@ impl Session {
                         if first_auto_id.is_none() {
                             first_auto_id = outcome.ids.first_auto_id;
                         }
-                        if outcome.ids.ok_insert_id > 0 {
+                        if let Some(first_id) = first_auto_id {
+                            ok_insert_id = first_id;
+                        } else if outcome.ids.ok_insert_id > 0 {
                             ok_insert_id = outcome.ids.ok_insert_id;
                         }
                         affected_rows = affected_rows.saturating_add(1);
@@ -43301,6 +43380,8 @@ impl Session {
 
         self.run_in_trigger_atomic_boundary(|sess| {
             let perf_schema_denied = !sess.caller_is_super_or_admin();
+            let perf_tables =
+                (needs.perf && !perf_schema_denied).then(|| sess.build_perf_schema_tables());
             let info_triggers = sess.info_triggers_if_needed(needs.info);
             let db_coll = sess.active_database_collation();
             let now_utc_us = current_utc_datetime_us_precise();
@@ -43309,7 +43390,7 @@ impl Session {
                 sess.account_store.as_ref(),
                 &sess.config,
                 needs.info,
-                None,
+                perf_tables.as_ref(),
                 perf_schema_denied,
             )
             .with_info_triggers(info_triggers.as_deref());
@@ -43626,9 +43707,9 @@ impl Session {
                     else {
                         unreachable!();
                     };
-                    let mut locked_keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
+                    let mut locked_modes: HashMap<(u32, Vec<u8>), LockMode> = HashMap::new();
                     loop {
-                        let (rows, keys) = {
+                        let (rows, keys, non_target_verify, missing) = {
                             let mut cat = sc.lock();
                             tx.observe_staged_epoch(&cat);
                             let eff_default = cat.effective_default_db().to_owned();
@@ -43824,6 +43905,64 @@ impl Session {
                                             };
                                         }
                                     }
+                                    type NonTargetVerifyMap = BTreeMap<
+                                        (u32, Vec<u8>),
+                                        (String, Arc<TableSchema>, Vec<Value>),
+                                    >;
+                                    let modified_slots: HashSet<usize> =
+                                        targets.iter().map(|&(s, _)| s).collect();
+                                    let mut desired: BTreeMap<(u32, Vec<u8>), LockMode> =
+                                        BTreeMap::new();
+                                    let mut non_target_verify: NonTargetVerifyMap = BTreeMap::new();
+                                    for jr in &jrows {
+                                        for (slot_idx, key_opt) in jr.keys.iter().enumerate() {
+                                            if let (Some(ck), Some(tid)) =
+                                                (key_opt, slot_tids[slot_idx])
+                                                && tid != 0
+                                                && !is_synthetic_heap_key(ck)
+                                            {
+                                                let is_mod = modified_slots.contains(&slot_idx);
+                                                let req = if is_mod {
+                                                    LockMode::Exclusive
+                                                } else {
+                                                    LockMode::Shared
+                                                };
+                                                desired
+                                                    .entry((tid, ck.clone()))
+                                                    .and_modify(|m| {
+                                                        if req == LockMode::Exclusive {
+                                                            *m = LockMode::Exclusive;
+                                                        }
+                                                    })
+                                                    .or_insert(req);
+                                                if !is_mod {
+                                                    let bt = &scope.tables[slot_idx];
+                                                    let start = bt.col_offset;
+                                                    let end = start + bt.schema.columns.len();
+                                                    non_target_verify
+                                                        .entry((tid, ck.clone()))
+                                                        .or_insert_with(|| {
+                                                            (
+                                                                bt.table_name.clone(),
+                                                                Arc::new(bt.schema.clone()),
+                                                                jr.row[start..end].to_vec(),
+                                                            )
+                                                        });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mut missing: Vec<(u32, Vec<u8>, LockMode)> = Vec::new();
+                                    for ((tid, ck), req) in desired {
+                                        let satisfied = match locked_modes.get(&(tid, ck.clone())) {
+                                            Some(LockMode::Exclusive) => true,
+                                            Some(LockMode::Shared) => req == LockMode::Shared,
+                                            None => false,
+                                        };
+                                        if !satisfied {
+                                            missing.push((tid, ck, req));
+                                        }
+                                    }
                                     keys.sort();
                                     keys.dedup();
                                     let rows: Vec<_> = grouped
@@ -43834,35 +43973,26 @@ impl Session {
                                             },
                                         )
                                         .collect();
-                                    Ok((rows, keys))
+                                    Ok((rows, keys, non_target_verify, missing))
                                 },
                             );
                             drop(stmt_rv);
                             res
                         }?;
-                        let mut need_locks: Vec<(u32, Vec<u8>)> = rows
-                            .iter()
-                            .filter(|(_, tid, _, _, _, ck, _, _)| {
-                                *tid != 0
-                                    && !is_synthetic_heap_key(ck)
-                                    && !locked_keys.contains(&(*tid, ck.clone()))
-                            })
-                            .map(|(_, tid, _, _, _, ck, _, _)| (*tid, ck.clone()))
-                            .collect();
-                        if !need_locks.is_empty() {
-                            need_locks.sort();
-                            need_locks.dedup();
-                            for (tid, ck) in need_locks {
-                                acquire_tx_lock(
+                        if !missing.is_empty() {
+                            for (tid, ck, mode) in missing {
+                                acquire_tx_lock_mode(
                                     tx,
                                     &sc,
                                     LockKey::PrimaryRow {
                                         table_id: tid,
                                         key: ck.clone(),
                                     },
+                                    mode,
                                     lock_timeout,
+                                    ctx.cancel_flag,
                                 )?;
-                                locked_keys.insert((tid, ck));
+                                locked_modes.insert((tid, ck), mode);
                             }
                             let still_valid = {
                                 let mut cat = sc.lock();
@@ -43877,6 +44007,19 @@ impl Session {
                                     {
                                         ok = false;
                                         break;
+                                    }
+                                }
+                                if ok {
+                                    for ((tid, ck), (skey, schema, old_row)) in &non_target_verify {
+                                        if get_latest_row_overlaid(
+                                            &mut cat, tx, *tid, skey, schema, ck,
+                                        )?
+                                        .as_ref()
+                                            != Some(old_row)
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
                                     }
                                 }
                                 ok
@@ -43974,6 +44117,8 @@ impl Session {
 
         self.run_in_trigger_atomic_boundary(|sess| {
             let perf_schema_denied = !sess.caller_is_super_or_admin();
+            let perf_tables =
+                (needs.perf && !perf_schema_denied).then(|| sess.build_perf_schema_tables());
             let info_triggers = sess.info_triggers_if_needed(needs.info);
             let db_coll = sess.active_database_collation();
             let now_utc_us = current_utc_datetime_us_precise();
@@ -43982,7 +44127,7 @@ impl Session {
                 sess.account_store.as_ref(),
                 &sess.config,
                 needs.info,
-                None,
+                perf_tables.as_ref(),
                 perf_schema_denied,
             )
             .with_info_triggers(info_triggers.as_deref());
@@ -44177,9 +44322,9 @@ impl Session {
                     else {
                         unreachable!();
                     };
-                    let mut locked_keys: HashSet<(u32, Vec<u8>)> = HashSet::new();
+                    let mut locked_modes: HashMap<(u32, Vec<u8>), LockMode> = HashMap::new();
                     loop {
-                        let (rows, keys) = {
+                        let (rows, keys, non_target_verify, missing) = {
                             let mut cat = sc.lock();
                             tx.observe_staged_epoch(&cat);
                             let eff_default = cat.effective_default_db().to_owned();
@@ -44331,6 +44476,60 @@ impl Session {
                                         });
                                 }
                             }
+                            type NonTargetVerifyMap =
+                                BTreeMap<(u32, Vec<u8>), (String, Arc<TableSchema>, Vec<Value>)>;
+                            let modified_slots: HashSet<usize> =
+                                target_slots.iter().copied().collect();
+                            let mut desired: BTreeMap<(u32, Vec<u8>), LockMode> = BTreeMap::new();
+                            let mut non_target_verify: NonTargetVerifyMap = BTreeMap::new();
+                            for jr in &jrows {
+                                for (slot_idx, key_opt) in jr.keys.iter().enumerate() {
+                                    if let (Some(ck), Some(tid)) = (key_opt, slot_tids[slot_idx])
+                                        && tid != 0
+                                        && !is_synthetic_heap_key(ck)
+                                    {
+                                        let is_mod = modified_slots.contains(&slot_idx);
+                                        let req = if is_mod {
+                                            LockMode::Exclusive
+                                        } else {
+                                            LockMode::Shared
+                                        };
+                                        desired
+                                            .entry((tid, ck.clone()))
+                                            .and_modify(|m| {
+                                                if req == LockMode::Exclusive {
+                                                    *m = LockMode::Exclusive;
+                                                }
+                                            })
+                                            .or_insert(req);
+                                        if !is_mod {
+                                            let bt = &scope.tables[slot_idx];
+                                            let start = bt.col_offset;
+                                            let end = start + bt.schema.columns.len();
+                                            non_target_verify
+                                                .entry((tid, ck.clone()))
+                                                .or_insert_with(|| {
+                                                    (
+                                                        bt.table_name.clone(),
+                                                        Arc::new(bt.schema.clone()),
+                                                        jr.row[start..end].to_vec(),
+                                                    )
+                                                });
+                                        }
+                                    }
+                                }
+                            }
+                            let mut missing: Vec<(u32, Vec<u8>, LockMode)> = Vec::new();
+                            for ((tid, ck), req) in desired {
+                                let satisfied = match locked_modes.get(&(tid, ck.clone())) {
+                                    Some(LockMode::Exclusive) => true,
+                                    Some(LockMode::Shared) => req == LockMode::Shared,
+                                    None => false,
+                                };
+                                if !satisfied {
+                                    missing.push((tid, ck, req));
+                                }
+                            }
                             keys.sort();
                             keys.dedup();
                             let rows: Vec<_> = grouped
@@ -44339,31 +44538,22 @@ impl Session {
                                     (skey, tid, tdb, schema, ck, old_r)
                                 })
                                 .collect();
-                            Ok::<_, SqlError>((rows, keys))
+                            Ok::<_, SqlError>((rows, keys, non_target_verify, missing))
                         }?;
-                        let mut need_locks: Vec<(u32, Vec<u8>)> = rows
-                            .iter()
-                            .filter(|(_, tid, _, _, ck, _)| {
-                                *tid != 0
-                                    && !is_synthetic_heap_key(ck)
-                                    && !locked_keys.contains(&(*tid, ck.clone()))
-                            })
-                            .map(|(_, tid, _, _, ck, _)| (*tid, ck.clone()))
-                            .collect();
-                        if !need_locks.is_empty() {
-                            need_locks.sort();
-                            need_locks.dedup();
-                            for (tid, ck) in need_locks {
-                                acquire_tx_lock(
+                        if !missing.is_empty() {
+                            for (tid, ck, mode) in missing {
+                                acquire_tx_lock_mode(
                                     tx,
                                     &sc,
                                     LockKey::PrimaryRow {
                                         table_id: tid,
                                         key: ck.clone(),
                                     },
+                                    mode,
                                     lock_timeout,
+                                    ctx.cancel_flag,
                                 )?;
-                                locked_keys.insert((tid, ck));
+                                locked_modes.insert((tid, ck), mode);
                             }
                             let still_valid = {
                                 let mut cat = sc.lock();
@@ -44378,6 +44568,19 @@ impl Session {
                                     {
                                         ok = false;
                                         break;
+                                    }
+                                }
+                                if ok {
+                                    for ((tid, ck), (skey, schema, old_row)) in &non_target_verify {
+                                        if get_latest_row_overlaid(
+                                            &mut cat, tx, *tid, skey, schema, ck,
+                                        )?
+                                        .as_ref()
+                                            != Some(old_row)
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
                                     }
                                 }
                                 ok

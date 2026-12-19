@@ -22,7 +22,7 @@ Implementation plan and design record for **PR #23 — Block M1 (Triggers)**, st
 
 - **Privileges & Security:**
   - Adds **`Privilege::TRIGGER = Self(1 << 10)`** (leaving bits `11` and `12` reserved for PR #21).
-  - Keeps `Privilege::ALL` = bits `0..=7` for V2 `0xFF` account backward compatibility while `GRANT ALL PRIVILEGES` grants `ALL | TRIGGER` and `format_grant_list` formats both `ALL` and `ALL | TRIGGER` as `"ALL PRIVILEGES"`. Legacy bootstrap `ALL_WITH_GRANT` (`0x1FF`) and global `SUPER` are treated as holding `TRIGGER`.
+  - Keeps `Privilege::ALL` = bits `0..=7` for V2 `0xFF` account backward compatibility while `GRANT ALL PRIVILEGES` grants `ALL | TRIGGER` and `format_grant_list` formats `ALL | TRIGGER` as `"ALL PRIVILEGES"`. `account_has_privilege` checks `effective_privs` strictly with no implicit `ALL_WITH_GRANT`/`SUPER` bypass so `REVOKE TRIGGER` is enforced; existing V2 `rustsql.auth` accounts (`0x1FF` without bit `10`) keep least-privilege defaults after upgrading and must run `GRANT TRIGGER ON *.*` (or `GRANT ALL PRIVILEGES ON *.*`) once.
   - Explicit `DEFINER != CURRENT_USER` requires `SUPER` (`1227`).
   - Nested trigger statements execute under the stored `DEFINER` account (`1449` if dropped) and fail closed via `check_stmt_privileges`.
   - `SHOW TRIGGERS`, `SHOW CREATE TRIGGER`, and `INFORMATION_SCHEMA.TRIGGERS` filter to tables where the caller holds `Privilege::TRIGGER`.
