@@ -12,37 +12,41 @@ use std::time::{Duration, Instant};
 use crate::ast::{
     AlterTableAction, AlterTableStmt, Assignment, ColumnDefAst, CreateIndexStmt, CreateTableStmt,
     CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr,
-    ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertMode, InsertSource, InsertStmt, JoinClause,
-    JoinType, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
-    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
-    SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
-    SetAssignmentTarget, SetAssignmentValue, SetOpQuery, SetScope, SetStmt, Statement,
-    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec, ViewCheckOption, WindowFrameOffset,
+    ExprKind, ForeignKeyAst, GrantTarget, Ident, IndexKeyPartAst, InsertMode, InsertSource,
+    InsertStmt, JoinClause, JoinType, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget,
+    MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
+    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
+    SelectProjectionItem, SelectStmt, SetAssignmentTarget, SetAssignmentValue, SetOpQuery,
+    SetScope, SetStmt, Statement, TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
+    ViewCheckOption, WindowFrameOffset,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
 use crate::catalog::{
-    Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
-    OnDeleteAction, SharedCatalog, Table, TableSchema, ViewDef, encode_storage_table_key,
-    is_reserved_database_name, resolve_database_in_set, resolve_table_key_ci_in_map,
-    resolve_table_key_in_map, split_storage_table_key, validate_database_name,
-    validate_drop_database_fk_safety, validate_table_name,
+    Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
+    GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, SharedCatalog, Table,
+    TableSchema, ViewDef, encode_storage_table_key, is_reserved_database_name,
+    resolve_database_in_set, resolve_table_key_ci_in_map, resolve_table_key_in_map,
+    split_storage_table_key, validate_database_name, validate_drop_database_fk_safety,
+    validate_table_name,
 };
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
-    BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, QueryScope,
-    QueryStore, SnapshotReadCtx, VirtualSchemas, check_constraint_references_column,
-    classify_param_shapes, coerce_for_column, eval_check_constraints, eval_keyed_join_with_store,
+    BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
+    EvalValue, QueryScope, QueryStore, SnapshotReadCtx, VirtualSchemas,
+    check_constraint_references_column, classify_param_shapes, coerce_for_column,
+    compute_generated_columns, eval_check_constraints, eval_keyed_join_with_store,
     eval_multi_table_expr_with_cache, eval_scalar_expr_with_store, eval_single_table_expr,
     eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
     eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
     eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
     execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
-    expr_has_subquery, freeze_view_definition_wildcards, infer_view_columns,
-    materialize_ctes_for_select, project_locked_rows, rewrite_check_constraint_column,
-    rewrite_check_constraint_table, sort_keyed_join_rows_for_select, sql_like_match,
-    try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr,
+    expr_has_subquery, freeze_view_definition_wildcards, infer_functional_index_expr_type,
+    infer_view_columns, materialize_ctes_for_select, materialize_virtual_columns_storage,
+    project_locked_rows, rewrite_check_constraint_column, rewrite_check_constraint_table,
+    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
+    try_extract_dml_point_pk, validate_check_constraint_expr, validate_deterministic_expr,
     validate_multi_table_expr_with_store, validate_multi_table_join_scope,
     validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
     validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
@@ -58,7 +62,7 @@ use crate::spill::{
     MAX_SORT_BUFFER_SIZE, MAX_TMP_TABLE_SIZE, MIN_SORT_BUFFER_SIZE, MIN_TMP_TABLE_SIZE, SpillArena,
 };
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
-use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix, next_prefix_key};
+use crate::storage::format::{MAX_KEY_BYTES, StorageError, decode_u64_key, next_prefix_key};
 use crate::storage::lock_mgr::{
     AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, SchemaReadGuard, TryLockResult,
     TxLockToken,
@@ -70,7 +74,8 @@ use crate::storage::mvcc::{
 use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
 use crate::storage::{
     KeyedRow, PersistentStore, RowUpdateOp, TableLayoutMode, WireTextRowBatch,
-    build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
+    build_secondary_index_key_for_def, encode_index_prefix_for_def, encode_raw_pk,
+    encode_raw_pk_val,
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
@@ -180,7 +185,11 @@ fn analyze_sample(
             true,
             |_, bytes| {
                 if indices.get(rows.len()) == Some(&pos) {
-                    rows.push(decode_row(bytes, &schema.columns)?);
+                    let mut row = decode_row(bytes, &schema.columns)?;
+                    if schema.has_virtual_column() {
+                        materialize_virtual_columns_storage(schema, &mut row, None)?;
+                    }
+                    rows.push(row);
                 }
                 pos += 1;
                 if pos.is_multiple_of(256) {
@@ -7170,6 +7179,8 @@ impl Session {
                         zerofill: m.zerofill,
                         display_width: m.display_width,
                         enum_values: Vec::new(),
+                        generated: None,
+                        comment: None,
                     })
                     .collect();
                 let defaults = vec![None; col_defs.len()];
@@ -7214,7 +7225,7 @@ impl Session {
                     default_val,
                     extra,
                     Value::Text("select,insert,update,references".to_owned()),
-                    Value::Text(String::new()),
+                    Value::Text(col.comment.clone().unwrap_or_default()),
                 ]);
             } else {
                 rows.push(vec![
@@ -7266,28 +7277,48 @@ impl Session {
 
         for idx in &schema.indexes {
             let non_unique = Value::BigInt(i64::from(!idx.unique));
-            for (seq, &col_idx) in idx.columns.iter().enumerate() {
-                let col = &schema.columns[col_idx];
+            let index_type = idx.kind.as_sql().to_owned();
+            for (seq, part) in idx.key_parts.iter().enumerate() {
                 let cardinality = stats
                     .as_ref()
                     .and_then(|s| s.index_prefix_ndv(&idx.name, seq + 1))
                     .map_or_else(|| default_card.clone(), |v| Value::BigInt(v as i64));
+                let (col_name, sub_part, nullable, expression) = match part {
+                    IndexKeyPart::Column {
+                        col_idx,
+                        prefix_len,
+                    } => {
+                        let col = &schema.columns[*col_idx];
+                        (
+                            Value::Text(col.name.clone()),
+                            prefix_len.map_or(Value::Null, |n| Value::BigInt(i64::from(n))),
+                            if col.not_null { "" } else { "YES" },
+                            Value::Null,
+                        )
+                    }
+                    IndexKeyPart::Expr { expr_sql, .. } => (
+                        Value::Null,
+                        Value::Null,
+                        "YES",
+                        Value::Text(expr_sql.clone()),
+                    ),
+                };
                 rows.push(vec![
                     Value::Text(schema.name.clone()),
                     non_unique.clone(),
                     Value::Text(idx.name.clone()),
                     Value::BigInt((seq + 1) as i64),
-                    Value::Text(col.name.clone()),
+                    col_name,
                     Value::Text("A".to_owned()),
                     cardinality,
+                    sub_part,
                     Value::Null,
-                    Value::Null,
-                    Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
-                    Value::Text("BTREE".to_owned()),
+                    Value::Text(nullable.to_owned()),
+                    Value::Text(index_type.clone()),
                     Value::Text(String::new()),
                     Value::Text(String::new()),
                     Value::Text("YES".to_owned()),
-                    Value::Null,
+                    expression,
                 ]);
             }
         }
@@ -10833,15 +10864,18 @@ impl Session {
         let mut target_slots: Vec<LoadDataSlot> = Vec::new();
         let mut seen_target_cols: HashSet<usize> = HashSet::new();
         if stmt.targets.is_empty() {
-            for idx in 0..schema.columns.len() {
+            for (idx, col) in schema.columns.iter().enumerate() {
+                if col.is_generated() {
+                    continue;
+                }
                 insert_col_indices.push(idx);
-                target_slots.push(LoadDataSlot::ColSlot(idx));
+                target_slots.push(LoadDataSlot::ColSlot(target_slots.len()));
             }
         } else {
             for target in &stmt.targets {
                 match target {
                     LoadDataTarget::Column(ident) => {
-                        let (col_idx, _) =
+                        let (col_idx, col_def) =
                             schema.find_column(ident.name.as_ref()).ok_or_else(|| {
                                 SqlError::unknown_column(
                                     ident.name.as_ref(),
@@ -10849,6 +10883,13 @@ impl Session {
                                     Some(ident.span),
                                 )
                             })?;
+                        if col_def.is_generated() {
+                            return Err(SqlError::generated_col_value_not_allowed(
+                                &col_def.name,
+                                &schema.name,
+                                Some(ident.span),
+                            ));
+                        }
                         if !seen_target_cols.insert(col_idx) {
                             return Err(SqlError::duplicate_insert_column(
                                 ident.name.as_ref(),
@@ -10871,7 +10912,7 @@ impl Session {
         let mut eval_ctx = self.make_eval_ctx();
         eval_ctx.dml_target_db = Some(target_db.as_str());
         for assign in &stmt.set_assignments {
-            let (col_idx, _) =
+            let (col_idx, col_def) =
                 schema
                     .find_column(assign.column.name.as_ref())
                     .ok_or_else(|| {
@@ -10881,6 +10922,13 @@ impl Session {
                             Some(assign.column.span),
                         )
                     })?;
+            if col_def.is_generated() && !matches!(assign.value.kind, ExprKind::DefaultVal) {
+                return Err(SqlError::generated_col_value_not_allowed(
+                    &col_def.name,
+                    &schema.name,
+                    Some(assign.value.span),
+                ));
+            }
             if !seen_set_cols.insert(col_idx) {
                 return Err(SqlError::duplicate_insert_column(
                     assign.column.name.as_ref(),
@@ -12186,10 +12234,13 @@ impl Session {
                         let dummy_rid =
                             (meta.layout_mode == TableLayoutMode::RowId).then_some(1u64);
                         for idx in &meta.schema.indexes {
-                            build_secondary_index_key(
+                            if idx.is_fulltext() {
+                                continue;
+                            }
+                            build_secondary_index_key_for_def(
                                 meta.layout_mode,
                                 &meta.schema,
-                                &idx.columns,
+                                idx,
                                 &new_row,
                                 dummy_rid,
                             )
@@ -13037,17 +13088,24 @@ const fn format_mysql_data_type(col_type: ColumnType) -> &'static str {
 fn compute_column_key_flag(schema: &TableSchema, col_idx: usize) -> &'static str {
     if schema.columns[col_idx].primary_key || schema.pk_cols().contains(&col_idx) {
         "PRI"
-    } else if schema
-        .indexes
-        .iter()
-        .any(|idx| idx.unique && idx.columns.as_slice() == [col_idx])
-    {
+    } else if schema.indexes.iter().any(|idx| {
+        idx.unique
+            && !idx.is_fulltext()
+            && !idx.has_expr_part()
+            && idx.key_parts.len() == 1
+            && matches!(
+                idx.key_parts.first(),
+                Some(IndexKeyPart::Column { col_idx: c, .. }) if *c == col_idx
+            )
+    }) {
         "UNI"
-    } else if schema
-        .indexes
-        .iter()
-        .any(|idx| idx.columns.first() == Some(&col_idx))
-    {
+    } else if schema.indexes.iter().any(|idx| {
+        !idx.is_fulltext()
+            && matches!(
+                idx.key_parts.first(),
+                Some(IndexKeyPart::Column { col_idx: c, .. }) if *c == col_idx
+            )
+    }) {
         "MUL"
     } else {
         ""
@@ -13055,7 +13113,9 @@ fn compute_column_key_flag(schema: &TableSchema, col_idx: usize) -> &'static str
 }
 
 fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
-    if schema.columns[col_idx].default_current_timestamp {
+    if schema.columns[col_idx].is_generated() {
+        Value::Null
+    } else if schema.columns[col_idx].default_current_timestamp {
         Value::Text("CURRENT_TIMESTAMP".to_owned())
     } else {
         match schema.column_default(col_idx) {
@@ -13066,12 +13126,14 @@ fn format_column_default(schema: &TableSchema, col_idx: usize) -> Value {
 }
 
 const fn format_column_extra(col: &ColumnDef) -> &'static str {
-    if col.auto_increment {
-        "auto_increment"
-    } else if col.default_current_timestamp {
-        "DEFAULT_GENERATED"
-    } else {
-        ""
+    match &col.generated {
+        Some(g) => match g.storage {
+            GeneratedStorage::Virtual => "VIRTUAL GENERATED",
+            GeneratedStorage::Stored => "STORED GENERATED",
+        },
+        None if col.auto_increment => "auto_increment",
+        None if col.default_current_timestamp => "DEFAULT_GENERATED",
+        None => "",
     }
 }
 
@@ -13857,6 +13919,8 @@ fn make_virtual_table(
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            generated: None,
+            comment: None,
         })
         .collect();
     let column_defaults = vec![None; columns.len()];
@@ -16723,6 +16787,8 @@ fn build_view_scope_schema(
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
         })
         .collect::<Vec<_>>();
@@ -17348,7 +17414,13 @@ fn build_information_schema_tables(
                 Value::Text(compute_column_key_flag(schema, col_idx).to_owned()),
                 Value::Text(format_column_extra(col).to_owned()),
                 Value::Text("select,insert,update,references".to_owned()),
-                Value::Text(String::new()),
+                Value::Text(col.comment.clone().unwrap_or_default()),
+                Value::Text(
+                    col.generated
+                        .as_ref()
+                        .map(|g| g.expr_sql.clone())
+                        .unwrap_or_default(),
+                ),
             ]);
         }
     }
@@ -17440,6 +17512,7 @@ fn build_information_schema_tables(
                     Value::Text(String::new()),
                     Value::Text("select,insert,update,references".to_owned()),
                     Value::Text(String::new()),
+                    Value::Text(String::new()),
                 ]);
             }
         }
@@ -17469,6 +17542,7 @@ fn build_information_schema_tables(
                 ("EXTRA", ColumnType::Varchar(64), true),
                 ("PRIVILEGES", ColumnType::Varchar(154), true),
                 ("COLUMN_COMMENT", ColumnType::Varchar(1024), true),
+                ("GENERATION_EXPRESSION", ColumnType::Text, true),
             ],
             columns_rows,
         ),
@@ -17571,12 +17645,32 @@ fn build_information_schema_tables(
         }
         for idx in &schema.indexes {
             let non_unique = Value::BigInt(i64::from(!idx.unique));
-            for (seq, &col_idx) in idx.columns.iter().enumerate() {
-                let col = &schema.columns[col_idx];
+            let index_type = idx.kind.as_sql().to_owned();
+            for (seq, part) in idx.key_parts.iter().enumerate() {
                 let card = tbl_stats
                     .as_ref()
                     .and_then(|ts| ts.index_prefix_ndv(&idx.name, seq + 1))
                     .unwrap_or(*row_count);
+                let (col_name, sub_part, nullable, expression) = match part {
+                    IndexKeyPart::Column {
+                        col_idx,
+                        prefix_len,
+                    } => {
+                        let col = &schema.columns[*col_idx];
+                        (
+                            Value::Text(col.name.clone()),
+                            prefix_len.map_or(Value::Null, |n| Value::BigInt(i64::from(n))),
+                            if col.not_null { "" } else { "YES" },
+                            Value::Null,
+                        )
+                    }
+                    IndexKeyPart::Expr { expr_sql, .. } => (
+                        Value::Null,
+                        Value::Null,
+                        "YES",
+                        Value::Text(expr_sql.clone()),
+                    ),
+                };
                 stats_rows.push(vec![
                     Value::Text("def".to_owned()),
                     Value::Text(db_name.clone()),
@@ -17585,17 +17679,17 @@ fn build_information_schema_tables(
                     Value::Text(db_name.clone()),
                     Value::Text(idx.name.clone()),
                     Value::BigInt((seq + 1) as i64),
-                    Value::Text(col.name.clone()),
+                    col_name,
                     Value::Text("A".to_owned()),
                     Value::BigInt(card as i64),
+                    sub_part,
                     Value::Null,
-                    Value::Null,
-                    Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
-                    Value::Text("BTREE".to_owned()),
+                    Value::Text(nullable.to_owned()),
+                    Value::Text(index_type.clone()),
                     Value::Text(String::new()),
                     Value::Text(String::new()),
                     Value::Text("YES".to_owned()),
-                    Value::Null,
+                    expression,
                 ]);
             }
         }
@@ -17730,7 +17824,7 @@ fn build_information_schema_tables(
             ]);
         }
         for idx in &schema.indexes {
-            if !idx.unique {
+            if !idx.unique || idx.has_expr_part() || idx.is_fulltext() {
                 continue;
             }
             for (pos, &col_idx) in idx.columns.iter().enumerate() {
@@ -18300,9 +18394,242 @@ pub(crate) fn allocate_auto_check_name(table: &str, existing: &[CheckConstraintD
 fn validate_key_column_type(col: &ColumnDef, span: Option<Span>) -> Result<(), SqlError> {
     match col.col_type {
         ColumnType::Json => Err(SqlError::json_column_in_key(&col.name, span)),
-        ColumnType::Blob => Err(SqlError::blob_column_in_key(&col.name, span)),
+        ColumnType::Blob | ColumnType::Text => Err(SqlError::blob_column_in_key(&col.name, span)),
         _ => Ok(()),
     }
+}
+
+fn validate_index_key_parts(
+    schema: &TableSchema,
+    key_parts_ast: &[IndexKeyPartAst<'_>],
+    kind: IndexKind,
+) -> Result<(Vec<IndexKeyPart>, Vec<usize>), SqlError> {
+    let mut parts = Vec::with_capacity(key_parts_ast.len());
+    let mut col_indices = Vec::new();
+    let mut has_prefix_or_expr = false;
+    let mut byte_budget: usize = 0;
+    let mut first_span: Option<Span> = None;
+
+    for part in key_parts_ast {
+        match part {
+            IndexKeyPartAst::Column { ident, prefix_len } => {
+                first_span.get_or_insert(ident.span);
+                let (pos, col_def) = schema.find_column(ident.name.as_ref()).ok_or_else(|| {
+                    SqlError::unknown_column(ident.name.as_ref(), "key list", Some(ident.span))
+                })?;
+                if col_indices.contains(&pos) {
+                    return Err(SqlError::duplicate_column(
+                        ident.name.as_ref(),
+                        Some(ident.span),
+                    ));
+                }
+                if kind == IndexKind::Fulltext {
+                    if !matches!(
+                        col_def.col_type,
+                        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
+                    ) {
+                        return Err(SqlError::fulltext_bad_column(
+                            &col_def.name,
+                            Some(ident.span),
+                        ));
+                    }
+                    if prefix_len.is_some() {
+                        return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
+                    }
+                } else {
+                    match prefix_len {
+                        None => {
+                            validate_key_column_type(col_def, Some(ident.span))?;
+                            byte_budget = byte_budget.saturating_add(match col_def.col_type {
+                                ColumnType::Char(n) | ColumnType::Varchar(n) => {
+                                    (n as usize).saturating_mul(4)
+                                }
+                                ColumnType::Binary(n) | ColumnType::VarBinary(n) => n as usize,
+                                ColumnType::Decimal { .. } => 17,
+                                _ => 9,
+                            });
+                        }
+                        Some(0) => {
+                            return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
+                        }
+                        Some(n) => {
+                            has_prefix_or_expr = true;
+                            let n = *n;
+                            let added = match col_def.col_type {
+                                ColumnType::Char(max_n) | ColumnType::Varchar(max_n) => {
+                                    if n > max_n {
+                                        return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
+                                    }
+                                    (n as usize).saturating_mul(4)
+                                }
+                                ColumnType::Binary(max_n) | ColumnType::VarBinary(max_n) => {
+                                    if n > max_n {
+                                        return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
+                                    }
+                                    n as usize
+                                }
+                                ColumnType::Text => (n as usize).saturating_mul(4),
+                                ColumnType::Blob => n as usize,
+                                _ => {
+                                    return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
+                                }
+                            };
+                            byte_budget = byte_budget.saturating_add(added);
+                        }
+                    }
+                }
+                col_indices.push(pos);
+                parts.push(IndexKeyPart::Column {
+                    col_idx: pos,
+                    prefix_len: *prefix_len,
+                });
+            }
+            IndexKeyPartAst::Expr {
+                expr,
+                expr_sql,
+                span,
+            } => {
+                first_span.get_or_insert(*span);
+                if kind == IndexKind::Fulltext {
+                    return Err(SqlError::unsupported(
+                        "Functional key parts are not supported in FULLTEXT indexes",
+                        Some(*span),
+                    ));
+                }
+                has_prefix_or_expr = true;
+                let _refs = validate_deterministic_expr(
+                    expr,
+                    schema,
+                    &DeterministicExprContext::FunctionalIndex,
+                )?;
+                let (inferred_type, collation) = infer_functional_index_expr_type(schema, expr)?;
+                byte_budget = byte_budget.saturating_add(match inferred_type {
+                    ColumnType::Char(n) | ColumnType::Varchar(n) => (n as usize).saturating_mul(4),
+                    ColumnType::Binary(n) | ColumnType::VarBinary(n) => n as usize,
+                    ColumnType::Text => 0,
+                    ColumnType::Decimal { .. } => 17,
+                    _ => 9,
+                });
+                parts.push(IndexKeyPart::Expr {
+                    expr_sql: expr_sql.clone().into_owned(),
+                    inferred_type,
+                    collation,
+                });
+            }
+        }
+    }
+
+    if kind == IndexKind::BTree && has_prefix_or_expr && byte_budget > MAX_KEY_BYTES {
+        return Err(SqlError::key_too_long(MAX_KEY_BYTES, first_span));
+    }
+
+    Ok((parts, col_indices))
+}
+
+fn validate_generated_col_ast(col: &ColumnDefAst<'_>) -> Result<(), SqlError> {
+    let Some(ref g) = col.generated else {
+        return Ok(());
+    };
+    let name = col.name.name.as_ref();
+    if col.default_value.is_some() || col.default_current_timestamp {
+        return Err(SqlError::generated_col_unsupported(
+            "DEFAULT",
+            Some(col.name.span),
+        ));
+    }
+    if col.auto_increment {
+        return Err(SqlError::generated_col_unsupported(
+            "AUTO_INCREMENT",
+            Some(col.name.span),
+        ));
+    }
+    if col.primary_key && g.storage == GeneratedStorage::Virtual {
+        return Err(SqlError::generated_col_unsupported(
+            "PRIMARY KEY on VIRTUAL",
+            Some(col.name.span),
+        ));
+    }
+    let _ = name;
+    Ok(())
+}
+
+fn validate_all_generated_columns(
+    schema: &TableSchema,
+    span: Option<Span>,
+) -> Result<(), SqlError> {
+    let cfg = SessionConfig {
+        no_backslash_escapes: false,
+        ..SessionConfig::default()
+    };
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); schema.columns.len()];
+    for (idx, col) in schema.columns.iter().enumerate() {
+        let Some(ref g) = col.generated else {
+            continue;
+        };
+        if col.primary_key && g.storage == GeneratedStorage::Virtual {
+            return Err(SqlError::generated_col_unsupported(
+                "PRIMARY KEY on VIRTUAL",
+                span,
+            ));
+        }
+        let expr = crate::parser::parse_expr_standalone(&g.expr_sql, &cfg)?;
+        let col_deps = validate_deterministic_expr(
+            &expr,
+            schema,
+            &DeterministicExprContext::GeneratedCol(&col.name),
+        )?;
+        for &d in &col_deps {
+            if d == idx {
+                return Err(SqlError::generated_col_dependency(
+                    &col.name,
+                    "cannot refer to itself",
+                    span,
+                ));
+            }
+            if d > idx && schema.columns[d].is_generated() {
+                return Err(SqlError::generated_col_dependency(
+                    &col.name,
+                    &format!(
+                        "cannot refer to generated column '{}' defined later",
+                        schema.columns[d].name
+                    ),
+                    span,
+                ));
+            }
+        }
+        deps[idx] = col_deps;
+    }
+    // Cycle detection across generated columns (defense in depth for ALTER TABLE).
+    let mut state = vec![0u8; schema.columns.len()];
+    fn dfs(
+        u: usize,
+        deps: &[Vec<usize>],
+        state: &mut [u8],
+        schema: &TableSchema,
+        span: Option<Span>,
+    ) -> Result<(), SqlError> {
+        state[u] = 1;
+        for &v in &deps[u] {
+            if state[v] == 1 {
+                return Err(SqlError::generated_col_dependency(
+                    &schema.columns[u].name,
+                    "contains a cyclic dependency",
+                    span,
+                ));
+            }
+            if state[v] == 0 {
+                dfs(v, deps, state, schema, span)?;
+            }
+        }
+        state[u] = 2;
+        Ok(())
+    }
+    for i in 0..schema.columns.len() {
+        if state[i] == 0 && schema.columns[i].is_generated() {
+            dfs(i, &deps, &mut state, schema, span)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn fk_column_types_compatible(child: ColumnType, parent: ColumnType) -> bool {
@@ -18479,6 +18806,22 @@ fn validate_fk_against_schemas(
                 Some(c_ident.span),
             ));
         }
+        if columns[col_idx].is_virtual() {
+            return Err(SqlError::generated_col_unsupported(
+                "FOREIGN KEY on VIRTUAL",
+                Some(c_ident.span),
+            ));
+        }
+        if columns[col_idx].is_stored()
+            && (fk_ast.on_update == OnDeleteAction::Cascade
+                || fk_ast.on_update == OnDeleteAction::SetNull
+                || fk_ast.on_delete == OnDeleteAction::SetNull)
+        {
+            return Err(SqlError::generated_col_unsupported(
+                "FOREIGN KEY referential action modifying STORED",
+                Some(c_ident.span),
+            ));
+        }
         if (fk_ast.on_delete == OnDeleteAction::SetNull
             || fk_ast.on_update == OnDeleteAction::SetNull)
             && columns[col_idx].not_null
@@ -18622,6 +18965,12 @@ fn validate_fk_against_schemas(
                 (pcol.name.clone(), pcol.clone())
             }
         };
+        if pcol_def.is_virtual() {
+            return Err(SqlError::generated_col_unsupported(
+                "FOREIGN KEY referencing VIRTUAL",
+                Some(rc_ident.span),
+            ));
+        }
         if !fk_column_defs_compatible(&columns[col_idx], &pcol_def) {
             return Err(SqlError::foreign_key_incompatible_types(
                 &columns[col_idx].name,
@@ -18727,15 +19076,17 @@ fn validate_schema_key_uniqueness(
         let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
         for row in rows {
             let (prefix, has_null) =
-                crate::storage::format::encode_index_prefix(row, &schema.columns, &idx.columns)
-                    .map_err(SqlError::from)?;
+                encode_index_prefix_for_def(schema, idx, row).map_err(SqlError::from)?;
             if !has_null && !seen.insert(prefix) {
-                let disp = idx
-                    .columns
-                    .iter()
-                    .map(|&c| row[c].to_string())
-                    .collect::<Vec<_>>()
-                    .join("-");
+                let disp = if idx.has_expr_part() {
+                    idx.render_key_parts_sql(schema)
+                } else {
+                    idx.columns
+                        .iter()
+                        .map(|&c| row[c].to_string())
+                        .collect::<Vec<_>>()
+                        .join("-")
+                };
                 return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
             }
         }
@@ -18825,7 +19176,13 @@ fn validate_create_table_local<'a>(
             zerofill: col.zerofill,
             display_width: col.display_width,
             enum_values: col.enum_values.clone(),
+            generated: col.generated.as_ref().map(|g| GeneratedColDef {
+                expr_sql: g.expr_sql.clone().into_owned(),
+                storage: g.storage,
+            }),
+            comment: col.comment.as_deref().map(str::to_owned),
         };
+        validate_generated_col_ast(col)?;
         if col.primary_key || col.unique {
             validate_key_column_type(&col_def, Some(col.name.span))?;
         }
@@ -18907,58 +19264,8 @@ fn validate_create_table_local<'a>(
     // Inline column `UNIQUE` constraints become unique secondary indexes.
     for col_idx in inline_uniques {
         let name = allocate_auto_index_name(&columns[col_idx].name, &indexes);
-        indexes.push(IndexDef {
-            name,
-            columns: vec![col_idx],
-            unique: true,
-            root_page_id: 0,
-        });
+        indexes.push(IndexDef::plain(name, vec![col_idx], true, 0));
     }
-
-    // Table-level `[UNIQUE] INDEX|KEY [<name>] (<cols...>)` definitions.
-    for tidx in &stmt.table_indexes {
-        let mut col_indices = Vec::with_capacity(tidx.columns.len());
-        for c_ident in &tidx.columns {
-            let pos = columns
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(c_ident.name.as_ref()))
-                .ok_or_else(|| {
-                    SqlError::unknown_column(c_ident.name.as_ref(), "key list", Some(c_ident.span))
-                })?;
-            if col_indices.contains(&pos) {
-                return Err(SqlError::duplicate_column(
-                    c_ident.name.as_ref(),
-                    Some(c_ident.span),
-                ));
-            }
-            validate_key_column_type(&columns[pos], Some(c_ident.span))?;
-            col_indices.push(pos);
-        }
-        let idx_name = match &tidx.name {
-            Some(ident) => {
-                if ident.name.eq_ignore_ascii_case("PRIMARY")
-                    || indexes
-                        .iter()
-                        .any(|i| i.name.eq_ignore_ascii_case(ident.name.as_ref()))
-                {
-                    return Err(SqlError::duplicate_key_name(
-                        ident.name.as_ref(),
-                        Some(ident.span),
-                    ));
-                }
-                ident.name.as_ref().to_owned()
-            }
-            None => allocate_auto_index_name(&columns[col_indices[0]].name, &indexes),
-        };
-        indexes.push(IndexDef {
-            name: idx_name,
-            columns: col_indices,
-            unique: tidx.unique,
-            root_page_id: 0,
-        });
-    }
-
-    all_fks.extend(stmt.foreign_keys.iter().cloned());
 
     let mut schema = TableSchema {
         name: stmt.table.table_name().to_owned(),
@@ -18971,6 +19278,47 @@ fn validate_create_table_local<'a>(
         check_constraints: Vec::new(),
         default_collation: stmt.default_collation.unwrap_or(db_coll),
     };
+
+    // Validate all generated columns (determinism, AUTO_INCREMENT, forward/self/cycle deps).
+    validate_all_generated_columns(&schema, Some(stmt.table.span()))?;
+
+    // Table-level `[UNIQUE] INDEX|KEY [<name>] (<key_parts...>)` definitions.
+    for tidx in &stmt.table_indexes {
+        let (key_parts, col_indices) =
+            validate_index_key_parts(&schema, &tidx.key_parts, tidx.kind)?;
+        let idx_name = match &tidx.name {
+            Some(ident) => {
+                if ident.name.eq_ignore_ascii_case("PRIMARY")
+                    || schema
+                        .indexes
+                        .iter()
+                        .any(|i| i.name.eq_ignore_ascii_case(ident.name.as_ref()))
+                {
+                    return Err(SqlError::duplicate_key_name(
+                        ident.name.as_ref(),
+                        Some(ident.span),
+                    ));
+                }
+                ident.name.as_ref().to_owned()
+            }
+            None => {
+                let base = col_indices
+                    .first()
+                    .map_or("functional_index", |&c| schema.columns[c].name.as_str());
+                allocate_auto_index_name(base, &schema.indexes)
+            }
+        };
+        schema.indexes.push(IndexDef {
+            name: idx_name,
+            columns: col_indices,
+            unique: tidx.unique,
+            root_page_id: 0,
+            kind: tidx.kind,
+            key_parts,
+        });
+    }
+
+    all_fks.extend(stmt.foreign_keys.iter().cloned());
 
     // Validate column-level and table-level CHECK constraints against the finalized schema.
     for col in &stmt.columns {
@@ -19058,25 +19406,14 @@ fn build_validated_index_def(
     if idx_name.eq_ignore_ascii_case("PRIMARY") || schema.find_index(idx_name).is_some() {
         return Err(SqlError::duplicate_key_name(idx_name, Some(stmt.name.span)));
     }
-    let mut cols = Vec::with_capacity(stmt.columns.len());
-    for c_ident in &stmt.columns {
-        let (pos, col_def) = schema.find_column(c_ident.name.as_ref()).ok_or_else(|| {
-            SqlError::unknown_column(c_ident.name.as_ref(), "key list", Some(c_ident.span))
-        })?;
-        if cols.contains(&pos) {
-            return Err(SqlError::duplicate_column(
-                c_ident.name.as_ref(),
-                Some(c_ident.span),
-            ));
-        }
-        validate_key_column_type(col_def, Some(c_ident.span))?;
-        cols.push(pos);
-    }
+    let (key_parts, cols) = validate_index_key_parts(schema, &stmt.key_parts, stmt.kind)?;
     Ok(IndexDef {
         name: idx_name.to_owned(),
         columns: cols,
         unique: stmt.unique,
         root_page_id: 0,
+        kind: stmt.kind,
+        key_parts,
     })
 }
 
@@ -19092,20 +19429,22 @@ fn validate_unique_backfill_rows(
     index: &IndexDef,
     rows: &[Vec<Value>],
 ) -> Result<(), SqlError> {
-    if !index.unique {
+    if !index.unique || index.is_fulltext() {
         return Ok(());
     }
     let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
     for row in rows {
-        let (prefix, has_null) =
-            encode_index_prefix(row, &schema.columns, &index.columns).map_err(SqlError::from)?;
-        // MySQL 8.4: multiple NULLs in any unique-index column are allowed!
+        let (_, prefix, has_null) =
+            build_secondary_index_key_for_def(TableLayoutMode::RowId, schema, index, row, Some(1))
+                .map_err(SqlError::from)?;
+        // MySQL 8.4: multiple NULLs in any unique-index key part are allowed!
         if !has_null && !seen.insert(prefix) {
-            return Err(SqlError::duplicate_key(
-                &schema.name,
-                &index.name,
-                &format_index_tuple_display(row, &index.columns),
-            ));
+            let disp = if index.columns.is_empty() {
+                index.render_key_parts_sql(schema)
+            } else {
+                format_index_tuple_display(row, &index.columns)
+            };
+            return Err(SqlError::duplicate_key(&schema.name, &index.name, &disp));
         }
     }
     Ok(())
@@ -19172,23 +19511,11 @@ fn validate_drop_index_pos(
 fn build_index_def_for_alter(
     schema: &TableSchema,
     name: Option<&Ident<'_>>,
-    columns: &[Ident<'_>],
+    key_parts_ast: &[IndexKeyPartAst<'_>],
     unique: bool,
+    kind: IndexKind,
 ) -> Result<IndexDef, SqlError> {
-    let mut cols = Vec::with_capacity(columns.len());
-    for c_ident in columns {
-        let (pos, col_def) = schema.find_column(c_ident.name.as_ref()).ok_or_else(|| {
-            SqlError::unknown_column(c_ident.name.as_ref(), "key list", Some(c_ident.span))
-        })?;
-        if cols.contains(&pos) {
-            return Err(SqlError::duplicate_column(
-                c_ident.name.as_ref(),
-                Some(c_ident.span),
-            ));
-        }
-        validate_key_column_type(col_def, Some(c_ident.span))?;
-        cols.push(pos);
-    }
+    let (key_parts, cols) = validate_index_key_parts(schema, key_parts_ast, kind)?;
     let idx_name = match name {
         Some(ident) => {
             if ident.name.eq_ignore_ascii_case("PRIMARY")
@@ -19201,13 +19528,20 @@ fn build_index_def_for_alter(
             }
             ident.name.as_ref().to_owned()
         }
-        None => allocate_auto_index_name(&schema.columns[cols[0]].name, &schema.indexes),
+        None => {
+            let base = cols
+                .first()
+                .map_or("functional_index", |&c| schema.columns[c].name.as_str());
+            allocate_auto_index_name(base, &schema.indexes)
+        }
     };
     Ok(IndexDef {
         name: idx_name,
         columns: cols,
         unique,
         root_page_id: 0,
+        kind,
+        key_parts,
     })
 }
 
@@ -19274,21 +19608,57 @@ fn validate_drop_column_safety(
             ));
         }
     }
+    // Reject dropping a column referenced by another generated column (`3108`).
+    for (other_idx, other_col) in schema.columns.iter().enumerate() {
+        if other_idx == col_idx {
+            continue;
+        }
+        if let Some(ref g) = other_col.generated
+            && check_constraint_references_column(&g.expr_sql, &col_def.name)
+        {
+            return Err(SqlError::generated_col_drop_dep(
+                &col_def.name,
+                &other_col.name,
+                Some(col_ident.span),
+            ));
+        }
+    }
+    // Reject dropping a column referenced by a functional index expression (`3837`).
+    for idx in &schema.indexes {
+        for part in &idx.key_parts {
+            if let IndexKeyPart::Expr { expr_sql, .. } = part
+                && check_constraint_references_column(expr_sql, &col_def.name)
+            {
+                return Err(SqlError::drop_column_used_by_functional_index(
+                    &col_def.name,
+                    &idx.name,
+                    Some(col_ident.span),
+                ));
+            }
+        }
+    }
     // Check if dropping this column from a composite UNIQUE index would produce duplicate keys.
     for idx in &schema.indexes {
-        if idx.unique && idx.columns.contains(&col_idx) && idx.columns.len() > 1 {
-            let remaining: Vec<usize> = idx
-                .columns
+        if idx.unique
+            && !idx.is_fulltext()
+            && idx.columns.contains(&col_idx)
+            && idx.key_parts.len() > 1
+        {
+            let rem_parts: Vec<IndexKeyPart> = idx
+                .key_parts
                 .iter()
-                .copied()
-                .filter(|&c| c != col_idx)
+                .filter(|p| !matches!(p, IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx))
+                .cloned()
                 .collect();
-            let temp_idx = IndexDef {
+            let mut temp_idx = IndexDef {
                 name: idx.name.clone(),
-                columns: remaining,
+                columns: Vec::new(),
                 unique: true,
                 root_page_id: 0,
+                kind: idx.kind,
+                key_parts: rem_parts,
             };
+            temp_idx.sync_columns_from_key_parts();
             validate_unique_backfill_rows(schema, &temp_idx, existing_rows)?;
         }
     }
@@ -19757,7 +20127,13 @@ pub(crate) fn plan_modify_or_change_column(
         zerofill: new_col_ast.zerofill,
         display_width: new_col_ast.display_width,
         enum_values: new_col_ast.enum_values.clone(),
+        generated: new_col_ast.generated.as_ref().map(|g| GeneratedColDef {
+            expr_sql: g.expr_sql.clone().into_owned(),
+            storage: g.storage,
+        }),
+        comment: new_col_ast.comment.as_deref().map(str::to_owned),
     };
+    validate_generated_col_ast(new_col_ast)?;
     validate_enum_set_duplicates(
         &new_col_def.name,
         new_col_def.col_type,
@@ -19768,10 +20144,18 @@ pub(crate) fn plan_modify_or_change_column(
 
     let used_in_key = col_is_pk
         || new_col_ast.unique
-        || new_schema
-            .indexes
-            .iter()
-            .any(|ix| ix.columns.contains(&col_idx));
+        || new_schema.indexes.iter().any(|ix| {
+            !ix.is_fulltext()
+                && ix.key_parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        IndexKeyPart::Column {
+                            col_idx: c,
+                            prefix_len: None,
+                        } if *c == col_idx
+                    )
+                })
+        });
     if used_in_key {
         validate_key_column_type(&new_col_def, Some(new_col_ast.name.span))?;
     }
@@ -19874,12 +20258,9 @@ pub(crate) fn plan_modify_or_change_column(
             .any(|ix| ix.unique && ix.columns.as_slice() == [col_idx])
     {
         let idx_name = allocate_auto_index_name(&new_col_def.name, &new_schema.indexes);
-        new_schema.indexes.push(IndexDef {
-            name: idx_name,
-            columns: vec![col_idx],
-            unique: true,
-            root_page_id: 0,
-        });
+        new_schema
+            .indexes
+            .push(IndexDef::plain(idx_name, vec![col_idx], true, 0));
     }
 
     if let Some(ref inline_ref) = new_col_ast.references {
@@ -19936,6 +20317,30 @@ pub(crate) fn plan_modify_or_change_column(
                 &new_col_def.name,
             );
         }
+        // Rewrite dependent generated column expressions on column rename.
+        for col in &mut new_schema.columns {
+            if let Some(ref mut g) = col.generated {
+                g.expr_sql = rewrite_check_constraint_column(
+                    &g.expr_sql,
+                    &schema.name,
+                    &old_col.name,
+                    &new_col_def.name,
+                );
+            }
+        }
+        // Rewrite functional index expressions on column rename.
+        for idx in &mut new_schema.indexes {
+            for part in &mut idx.key_parts {
+                if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                    *expr_sql = rewrite_check_constraint_column(
+                        expr_sql,
+                        &schema.name,
+                        &old_col.name,
+                        &new_col_def.name,
+                    );
+                }
+            }
+        }
         // Update self-referencing FK ref_columns on `new_schema`.
         for fk in &mut new_schema.foreign_keys {
             if fk_targets_table_in_schemas(
@@ -19985,7 +20390,8 @@ pub(crate) fn plan_modify_or_change_column(
         });
     }
 
-    // Re-validate all existing CHECK constraint expressions against `new_schema`.
+    // Re-validate all generated columns and CHECK constraint expressions against `new_schema`.
+    validate_all_generated_columns(&new_schema, Some(new_col_ast.name.span))?;
     for chk in &new_schema.check_constraints {
         validate_stored_check_constraint_expr(&chk.name, &chk.expr_sql, &new_schema, ctx)?;
     }
@@ -19995,8 +20401,17 @@ pub(crate) fn plan_modify_or_change_column(
     let mut max_ai_val: u64 = 0;
     for (idx, mut row) in existing_rows.into_iter().enumerate() {
         let row_num = idx + 1;
-        row[col_idx] =
-            coerce_for_alter_column(&row[col_idx], &new_col_def, row_num, ctx.config.strict_mode)?;
+        if !new_col_def.is_generated() {
+            row[col_idx] = coerce_for_alter_column(
+                &row[col_idx],
+                &new_col_def,
+                row_num,
+                ctx.config.strict_mode,
+            )?;
+        }
+        if new_schema.has_generated_column() {
+            compute_generated_columns(&new_schema, &mut row, ctx.config.strict_mode)?;
+        }
         eval_check_constraints(&new_schema, &row, ctx, None)?;
         if new_col_def.auto_increment
             && let Some(v) = row[col_idx].as_u64()
@@ -20432,7 +20847,19 @@ fn exec_alter_table_action_persistent(
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    generated: col_ast.generated.as_ref().map(|g| GeneratedColDef {
+                        expr_sql: g.expr_sql.clone().into_owned(),
+                        storage: g.storage,
+                    }),
+                    comment: col_ast.comment.as_deref().map(str::to_owned),
                 };
+                validate_generated_col_ast(col_ast)?;
+                if col_def.is_generated() {
+                    let mut tmp = schema.clone();
+                    tmp.columns.push(col_def.clone());
+                    tmp.column_defaults.push(None);
+                    validate_all_generated_columns(&tmp, Some(col_ast.name.span))?;
+                }
                 validate_enum_set_duplicates(
                     &col_def.name,
                     col_def.col_type,
@@ -20452,6 +20879,7 @@ fn exec_alter_table_action_persistent(
                     .map_err(SqlError::from)?;
                 if row_count > 0
                     && col_def.not_null
+                    && !col_def.is_generated()
                     && default_val.is_none()
                     && !col_def.default_current_timestamp
                 {
@@ -20473,19 +20901,20 @@ fn exec_alter_table_action_persistent(
                 };
                 let unique_index = if col_ast.unique {
                     let idx_name = allocate_auto_index_name(&col_def.name, &schema.indexes);
-                    if row_count > 1 && !matches!(backfill, Value::Null) {
+                    if !col_def.is_generated() && row_count > 1 && !matches!(backfill, Value::Null)
+                    {
                         return Err(SqlError::duplicate_key(
                             &schema.name,
                             &idx_name,
                             &backfill.to_string(),
                         ));
                     }
-                    Some(IndexDef {
-                        name: idx_name,
-                        columns: vec![schema.columns.len()],
-                        unique: true,
-                        root_page_id: 0,
-                    })
+                    Some(IndexDef::plain(
+                        idx_name,
+                        vec![schema.columns.len()],
+                        true,
+                        0,
+                    ))
                 } else {
                     None
                 };
@@ -20598,22 +21027,63 @@ fn exec_alter_table_action_persistent(
                     }
                 }
 
-                let added_rows = store
-                    .alter_table_add_column_in_tx(
-                        overlay,
-                        &storage_key,
-                        col_def,
-                        default_val,
-                        backfill,
-                        unique_index,
-                        foreign_key,
-                    )
-                    .map_err(SqlError::from)?;
-                for chk in new_checks {
-                    store
-                        .alter_table_add_check_in_tx(overlay, &storage_key, chk)
+                let added_rows = if col_def.is_generated() && row_count > 0 {
+                    let mut new_schema = schema.clone();
+                    new_schema.columns.push(col_def);
+                    new_schema.column_defaults.push(default_val);
+                    if let Some(fk) = foreign_key {
+                        new_schema.foreign_keys.push(fk);
+                    }
+                    new_schema.check_constraints.extend(new_checks);
+                    let existing = store
+                        .scan_rows_in_tx(Some(&*overlay), &storage_key)
                         .map_err(SqlError::from)?;
-                }
+                    let mut rebuilt_rows = Vec::with_capacity(existing.len());
+                    for (_, mut row) in existing {
+                        row.push(Value::Null);
+                        compute_generated_columns(&new_schema, &mut row, ctx.config.strict_mode)?;
+                        eval_check_constraints(&new_schema, &row, ctx, None)?;
+                        rebuilt_rows.push(row);
+                    }
+                    if let Some(idx) = unique_index {
+                        validate_unique_backfill_rows(&new_schema, &idx, &rebuilt_rows)?;
+                        new_schema.indexes.push(idx);
+                    }
+                    let affected = rebuilt_rows.len() as u64;
+                    let next_ai = overlay
+                        .staged_entries
+                        .get(&storage_key)
+                        .map_or(1, |e| e.next_auto_inc);
+                    store
+                        .alter_table_rebuild_in_tx(
+                            overlay,
+                            &storage_key,
+                            new_schema,
+                            rebuilt_rows,
+                            next_ai,
+                            None,
+                        )
+                        .map_err(SqlError::from)?;
+                    affected
+                } else {
+                    let added = store
+                        .alter_table_add_column_in_tx(
+                            overlay,
+                            &storage_key,
+                            col_def,
+                            default_val,
+                            backfill,
+                            unique_index,
+                            foreign_key,
+                        )
+                        .map_err(SqlError::from)?;
+                    for chk in new_checks {
+                        store
+                            .alter_table_add_check_in_tx(overlay, &storage_key, chk)
+                            .map_err(SqlError::from)?;
+                    }
+                    added
+                };
                 Ok(added_rows)
             }
             AlterTableAction::DropColumn(col_ident) => {
@@ -20681,11 +21151,13 @@ fn exec_alter_table_action_persistent(
             }
             AlterTableAction::AddIndex {
                 name,
-                columns,
+                key_parts,
                 unique,
+                kind,
                 ..
             } => {
-                let index = build_index_def_for_alter(&schema, name.as_ref(), columns, *unique)?;
+                let index =
+                    build_index_def_for_alter(&schema, name.as_ref(), key_parts, *unique, *kind)?;
                 if index.unique {
                     let existing: Vec<Vec<Value>> = store
                         .scan_rows_in_tx(Some(&*overlay), &storage_key)
@@ -20917,6 +21389,49 @@ fn exec_alter_table_action_persistent(
                             ),
                         })
                         .collect();
+                    let updated_gen_exprs: Vec<(usize, String)> = schema
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ci, c)| {
+                            c.generated.as_ref().map(|g| {
+                                (
+                                    ci,
+                                    rewrite_check_constraint_column(
+                                        &g.expr_sql,
+                                        &schema.name,
+                                        &old_col.name,
+                                        new_cname,
+                                    ),
+                                )
+                            })
+                        })
+                        .collect();
+                    let updated_idx_exprs: Vec<(usize, usize, String)> = schema
+                        .indexes
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(ii, idx)| {
+                            let tbl_name = &schema.name;
+                            let old_n = &old_col.name;
+                            idx.key_parts
+                                .iter()
+                                .enumerate()
+                                .filter_map(move |(pi, part)| {
+                                    if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                                        Some((
+                                            ii,
+                                            pi,
+                                            rewrite_check_constraint_column(
+                                                expr_sql, tbl_name, old_n, new_cname,
+                                            ),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                        .collect();
                     store
                         .alter_table_rename_column_in_tx(
                             overlay,
@@ -20925,6 +21440,8 @@ fn exec_alter_table_action_persistent(
                             &old_col.name,
                             new_cname,
                             updated_checks,
+                            updated_gen_exprs,
+                            updated_idx_exprs,
                         )
                         .map_err(SqlError::from)?;
                     Ok(0)
@@ -21247,7 +21764,19 @@ fn exec_alter_table_action_in_memory(
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    generated: col_ast.generated.as_ref().map(|g| GeneratedColDef {
+                        expr_sql: g.expr_sql.clone().into_owned(),
+                        storage: g.storage,
+                    }),
+                    comment: col_ast.comment.as_deref().map(str::to_owned),
                 };
+                validate_generated_col_ast(col_ast)?;
+                if col_def.is_generated() {
+                    let mut tmp = schema.clone();
+                    tmp.columns.push(col_def.clone());
+                    tmp.column_defaults.push(None);
+                    validate_all_generated_columns(&tmp, Some(col_ast.name.span))?;
+                }
                 validate_enum_set_duplicates(
                     &col_def.name,
                     col_def.col_type,
@@ -21265,6 +21794,7 @@ fn exec_alter_table_action_in_memory(
                 let row_count = tables.get(&storage_key).expect("table exists").row_count() as u64;
                 if row_count > 0
                     && col_def.not_null
+                    && !col_def.is_generated()
                     && default_val.is_none()
                     && !col_def.default_current_timestamp
                 {
@@ -21286,19 +21816,20 @@ fn exec_alter_table_action_in_memory(
                 };
                 let unique_index = if col_ast.unique {
                     let idx_name = allocate_auto_index_name(&col_def.name, &schema.indexes);
-                    if row_count > 1 && !matches!(backfill, Value::Null) {
+                    if !col_def.is_generated() && row_count > 1 && !matches!(backfill, Value::Null)
+                    {
                         return Err(SqlError::duplicate_key(
                             &schema.name,
                             &idx_name,
                             &backfill.to_string(),
                         ));
                     }
-                    Some(IndexDef {
-                        name: idx_name,
-                        columns: vec![schema.columns.len()],
-                        unique: true,
-                        root_page_id: 0,
-                    })
+                    Some(IndexDef::plain(
+                        idx_name,
+                        vec![schema.columns.len()],
+                        true,
+                        0,
+                    ))
                 } else {
                     None
                 };
@@ -21401,9 +21932,34 @@ fn exec_alter_table_action_in_memory(
                     }
                 }
                 let tbl = tables.get_mut(&storage_key).expect("table exists");
-                tbl.add_column(col_def, default_val, backfill, unique_index, foreign_key)
-                    .map_err(SqlError::from)?;
-                tbl.schema.check_constraints.extend(new_checks);
+                if col_def.is_generated() && row_count > 0 {
+                    let mut new_schema = schema.clone();
+                    new_schema.columns.push(col_def);
+                    new_schema.column_defaults.push(default_val);
+                    if let Some(fk) = foreign_key {
+                        new_schema.foreign_keys.push(fk);
+                    }
+                    new_schema.check_constraints.extend(new_checks);
+                    let mut rebuilt_rows = Vec::with_capacity(tbl.rows.len());
+                    for row in tbl.rows.values() {
+                        let mut r = row.clone();
+                        r.push(Value::Null);
+                        compute_generated_columns(&new_schema, &mut r, ctx.config.strict_mode)?;
+                        eval_check_constraints(&new_schema, &r, ctx, None)?;
+                        rebuilt_rows.push(r);
+                    }
+                    if let Some(idx) = unique_index {
+                        validate_unique_backfill_rows(&new_schema, &idx, &rebuilt_rows)?;
+                        new_schema.indexes.push(idx);
+                    }
+                    let next_ai = tbl.next_auto_inc;
+                    tbl.rebuild_with_schema(new_schema, rebuilt_rows, next_ai)
+                        .map_err(SqlError::from)?;
+                } else {
+                    tbl.add_column(col_def, default_val, backfill, unique_index, foreign_key)
+                        .map_err(SqlError::from)?;
+                    tbl.schema.check_constraints.extend(new_checks);
+                }
                 Ok(row_count)
             }
             AlterTableAction::DropColumn(col_ident) => {
@@ -21528,11 +22084,13 @@ fn exec_alter_table_action_in_memory(
             }
             AlterTableAction::AddIndex {
                 name,
-                columns,
+                key_parts,
                 unique,
+                kind,
                 ..
             } => {
-                let index = build_index_def_for_alter(&schema, name.as_ref(), columns, *unique)?;
+                let index =
+                    build_index_def_for_alter(&schema, name.as_ref(), key_parts, *unique, *kind)?;
                 if index.unique {
                     let rows: Vec<Vec<Value>> = tables
                         .get(&storage_key)
@@ -21779,6 +22337,28 @@ fn exec_alter_table_action_in_memory(
                             &old_cname,
                             new_cname,
                         );
+                    }
+                    for col in &mut tbl.schema.columns {
+                        if let Some(ref mut g) = col.generated {
+                            g.expr_sql = rewrite_check_constraint_column(
+                                &g.expr_sql,
+                                &schema.name,
+                                &old_cname,
+                                new_cname,
+                            );
+                        }
+                    }
+                    for idx in &mut tbl.schema.indexes {
+                        for part in &mut idx.key_parts {
+                            if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                                *expr_sql = rewrite_check_constraint_column(
+                                    expr_sql,
+                                    &schema.name,
+                                    &old_cname,
+                                    new_cname,
+                                );
+                            }
+                        }
                     }
                     let all_keys: Vec<String> = tables.keys().cloned().collect();
                     for (other_key, other_tbl) in tables.iter_mut() {
@@ -22378,14 +22958,22 @@ fn plan_update_with_fks_in_memory(
                                 }
                             }
                             if next_row != cur_row {
+                                compute_generated_columns(
+                                    child_schema,
+                                    &mut next_row,
+                                    ctx.config.strict_mode,
+                                )?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid = (child_table.layout_mode == TableLayoutMode::RowId)
                                     .then_some(1u64);
                                 for idx in &child_schema.indexes {
-                                    let _ = build_secondary_index_key(
+                                    if idx.is_fulltext() {
+                                        continue;
+                                    }
+                                    let _ = build_secondary_index_key_for_def(
                                         child_table.layout_mode,
                                         child_schema,
-                                        &idx.columns,
+                                        idx,
                                         &next_row,
                                         dummy_rid,
                                     )
@@ -22764,14 +23352,22 @@ fn plan_update_with_fks_persistent(
                                 }
                             }
                             if next_row != cur_row {
+                                compute_generated_columns(
+                                    child_schema,
+                                    &mut next_row,
+                                    ctx.config.strict_mode,
+                                )?;
                                 eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                 let dummy_rid =
                                     (*child_layout == TableLayoutMode::RowId).then_some(1u64);
                                 for idx in &child_schema.indexes {
-                                    let _ = build_secondary_index_key(
+                                    if idx.is_fulltext() {
+                                        continue;
+                                    }
+                                    let _ = build_secondary_index_key_for_def(
                                         *child_layout,
                                         child_schema,
-                                        &idx.columns,
+                                        idx,
                                         &next_row,
                                         dummy_rid,
                                     )
@@ -23850,6 +24446,7 @@ fn check_missing_required_insert_fields(
     for (idx, col) in schema.columns.iter().enumerate() {
         if col.not_null
             && !col_present[idx]
+            && !col.is_generated()
             && schema.column_default(idx).is_none()
             && !col.auto_increment
             && !col.default_current_timestamp
@@ -23962,11 +24559,14 @@ fn materialize_pending_auto_inc_local(
     let ai_in_pk = schema.pk_cols().contains(&ai_idx);
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     for idx in &schema.indexes {
+        if idx.is_fulltext() {
+            continue;
+        }
         if ai_in_pk || idx.columns.contains(&ai_idx) {
-            let _ = build_secondary_index_key(
+            let _ = build_secondary_index_key_for_def(
                 layout_mode,
                 schema,
-                &idx.columns,
+                idx,
                 proposed_row,
                 dummy_rid,
             )
@@ -24009,7 +24609,7 @@ fn validate_upsert_assignments(
     let row_alias = stmt.row_alias.as_ref().map(|a| a.name.as_ref());
     let mut target_cols = Vec::with_capacity(stmt.on_duplicate.len());
     for assign in &stmt.on_duplicate {
-        let (idx, _) = schema
+        let (idx, col_def) = schema
             .find_column(assign.column.name.as_ref())
             .ok_or_else(|| {
                 SqlError::unknown_column(
@@ -24018,6 +24618,13 @@ fn validate_upsert_assignments(
                     Some(assign.column.span),
                 )
             })?;
+        if col_def.is_generated() && !matches!(assign.value.kind, ExprKind::DefaultVal) {
+            return Err(SqlError::generated_col_value_not_allowed(
+                &col_def.name,
+                &schema.name,
+                Some(assign.value.span),
+            ));
+        }
         if !matches!(assign.value.kind, ExprKind::DefaultVal) {
             validate_upsert_expr(&assign.value, schema, row_alias, ctx, params)?;
         }
@@ -24206,6 +24813,9 @@ fn compute_upsert_updated_row(
     let row_alias = stmt.row_alias.as_ref().map(|a| a.name.as_ref());
     let mut updated_row = existing_row.to_vec();
     for (&col_idx, assign) in target_cols.iter().zip(stmt.on_duplicate.iter()) {
+        if schema.columns[col_idx].is_generated() {
+            continue;
+        }
         let coerced = if matches!(assign.value.kind, ExprKind::DefaultVal) {
             resolve_update_default_value(schema, col_idx, ctx)?
         } else {
@@ -24222,11 +24832,17 @@ fn compute_upsert_updated_row(
         };
         updated_row[col_idx] = coerced;
     }
+    if schema.has_generated_column() {
+        compute_generated_columns(schema, &mut updated_row, strict_mode)?;
+    }
     // Validate secondary index key sizes on updated_row upfront before mutating anything.
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     for idx in &schema.indexes {
+        if idx.is_fulltext() {
+            continue;
+        }
         let _ =
-            build_secondary_index_key(layout_mode, schema, &idx.columns, &updated_row, dummy_rid)
+            build_secondary_index_key_for_def(layout_mode, schema, idx, &updated_row, dummy_rid)
                 .map_err(SqlError::from)?;
     }
     Ok(updated_row)
@@ -24268,6 +24884,9 @@ fn stage_one_insert_row<'a>(
     for (&col_idx, eval_res) in target_indices.iter().zip(eval_iter) {
         let col = &schema.columns[col_idx];
         let eval_val = eval_res?;
+        if col.is_generated() {
+            continue;
+        }
         if col.auto_increment {
             if matches!(eval_val, EvalValue::Null) {
                 if defer_auto_inc {
@@ -24326,6 +24945,10 @@ fn stage_one_insert_row<'a>(
         }
     }
 
+    if schema.has_generated_column() {
+        compute_generated_columns(schema, &mut row, strict_mode)?;
+    }
+
     let ai_in_pk = ai_col.is_some_and(|c| schema.pk_cols().contains(&c));
     let maybe_pk = if pending_auto_inc && ai_in_pk {
         None
@@ -24346,18 +24969,22 @@ fn stage_one_insert_row<'a>(
     // Validate secondary key sizes and intra-batch unique constraints BEFORE mutating anything!
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     for (i, idx) in schema.indexes.iter().enumerate() {
+        if idx.is_fulltext() {
+            continue;
+        }
         if pending_auto_inc && (ai_in_pk || ai_col.is_some_and(|c| idx.columns.contains(&c))) {
             continue;
         }
         let (_, prefix, has_null) =
-            build_secondary_index_key(layout_mode, schema, &idx.columns, &row, dummy_rid)
+            build_secondary_index_key_for_def(layout_mode, schema, idx, &row, dummy_rid)
                 .map_err(SqlError::from)?;
         if idx.unique && !has_null && check_intra_batch_dups && !batch_uniques[i].insert(prefix) {
-            return Err(SqlError::duplicate_key(
-                &schema.name,
-                &idx.name,
-                &format_index_tuple_display(&row, &idx.columns),
-            ));
+            let disp = if idx.columns.is_empty() {
+                idx.render_key_parts_sql(schema)
+            } else {
+                format_index_tuple_display(&row, &idx.columns)
+            };
+            return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
         }
     }
 
@@ -24418,13 +25045,30 @@ fn stage_and_validate_insert_rows(
     match input {
         PreparedInsertInput::Values(rows) => {
             for (row_offset, exprs) in rows.iter().enumerate() {
+                for (&col_idx, expr) in target_indices.iter().zip(exprs.iter()) {
+                    if schema.columns[col_idx].is_generated()
+                        && !matches!(expr.kind, ExprKind::DefaultVal)
+                    {
+                        return Err(SqlError::generated_col_value_not_allowed(
+                            &schema.columns[col_idx].name,
+                            &schema.name,
+                            Some(expr.span),
+                        ));
+                    }
+                }
                 let row_num = row_offset + 1;
                 let eval_iter = target_indices
                     .iter()
                     .zip(exprs.iter())
                     .map(|(&col_idx, expr)| {
-                        if matches!(expr.kind, ExprKind::DefaultVal) {
-                            resolve_insert_default_eval_value(schema, col_idx, ctx)
+                        if schema.columns[col_idx].is_generated()
+                            || matches!(expr.kind, ExprKind::DefaultVal)
+                        {
+                            if schema.columns[col_idx].is_generated() {
+                                Ok(EvalValue::Null)
+                            } else {
+                                resolve_insert_default_eval_value(schema, col_idx, ctx)
+                            }
                         } else {
                             eval_single_table_expr(expr, None, None, ctx, params, "field list")
                         }
@@ -24449,6 +25093,17 @@ fn stage_and_validate_insert_rows(
             }
         }
         PreparedInsertInput::Materialized { rows, .. } => {
+            if matches!(stmt.source, InsertSource::Query(_)) {
+                for &col_idx in target_indices {
+                    if schema.columns[col_idx].is_generated() {
+                        return Err(SqlError::generated_col_value_not_allowed(
+                            &schema.columns[col_idx].name,
+                            &schema.name,
+                            None,
+                        ));
+                    }
+                }
+            }
             for (row_offset, vals) in rows.into_iter().enumerate() {
                 ctx.check_cancelled()?;
                 let row_num = row_offset + 1;
@@ -25060,8 +25715,8 @@ fn exec_insert_in_memory(
                 if !idx.unique {
                     continue;
                 }
-                let (prefix, has_null) = encode_index_prefix(row, &schema.columns, &idx.columns)
-                    .map_err(SqlError::from)?;
+                let (prefix, has_null) =
+                    encode_index_prefix_for_def(&schema, idx, row).map_err(SqlError::from)?;
                 if !has_null && table.unique_prefix_locator(i, &prefix).is_some() {
                     if auto_gen_u64_max[row_idx] {
                         return Err(SqlError::auto_inc_read_failed(None));
@@ -25151,7 +25806,7 @@ fn exec_insert_ignore_in_memory(
                             continue;
                         }
                         let (prefix, has_null) =
-                            encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                            encode_index_prefix_for_def(schema, idx, &proposed_row)
                                 .map_err(SqlError::from)?;
                         if !has_null && table.unique_prefix_locator(i, &prefix).is_some() {
                             pre_dup = Some(SqlError::duplicate_key(
@@ -25220,7 +25875,7 @@ fn exec_insert_ignore_in_memory(
                         continue;
                     }
                     let (prefix, has_null) =
-                        encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                        encode_index_prefix_for_def(schema, idx, &proposed_row)
                             .map_err(SqlError::from)?;
                     if !has_null && table.unique_prefix_locator(i, &prefix).is_some() {
                         if auto_generated_id == Some(u64::MAX)
@@ -25344,9 +25999,8 @@ fn exec_insert_replace_in_memory(
                 if !idx.unique {
                     continue;
                 }
-                let (prefix, has_null) =
-                    encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                let (prefix, has_null) = encode_index_prefix_for_def(schema, idx, &proposed_row)
+                    .map_err(SqlError::from)?;
                 if !has_null
                     && let Some(ck) = table
                         .unique_prefix_canonical_key(idx_pos, &prefix)
@@ -25488,9 +26142,8 @@ fn exec_insert_upsert_in_memory(
                 if !idx.unique || !unique_pred(idx) {
                     continue;
                 }
-                let (prefix, has_null) =
-                    encode_index_prefix(proposed_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                let (prefix, has_null) = encode_index_prefix_for_def(schema, idx, proposed_row)
+                    .map_err(SqlError::from)?;
                 if !has_null
                     && let Some(ck) = table
                         .unique_prefix_canonical_key(idx_pos, &prefix)
@@ -26051,7 +26704,7 @@ fn exec_insert_persistent(
                 continue;
             }
             let (prefix, has_null) =
-                encode_index_prefix(row, &schema.columns, &idx.columns).map_err(SqlError::from)?;
+                encode_index_prefix_for_def(&schema, idx, row).map_err(SqlError::from)?;
             if !has_null
                 && store
                     .unique_prefix_locator_in_tx(Some(&*overlay), &storage_key, i, &prefix)
@@ -26144,7 +26797,7 @@ fn exec_insert_ignore_persistent(
                         continue;
                     }
                     let (prefix, has_null) =
-                        encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                        encode_index_prefix_for_def(schema, idx, &proposed_row)
                             .map_err(SqlError::from)?;
                     if !has_null
                         && store
@@ -26216,9 +26869,8 @@ fn exec_insert_ignore_persistent(
                 if !idx.unique {
                     continue;
                 }
-                let (prefix, has_null) =
-                    encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                let (prefix, has_null) = encode_index_prefix_for_def(schema, idx, &proposed_row)
+                    .map_err(SqlError::from)?;
                 if !has_null
                     && store
                         .unique_prefix_locator_in_tx(Some(&*overlay), storage_key, i, &prefix)
@@ -26345,8 +26997,7 @@ fn exec_insert_replace_persistent(
                 continue;
             }
             let (prefix, has_null) =
-                encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
-                    .map_err(SqlError::from)?;
+                encode_index_prefix_for_def(schema, idx, &proposed_row).map_err(SqlError::from)?;
             if !has_null
                 && let Some(loc_bytes) = store
                     .unique_prefix_locator_in_tx(Some(&*overlay), storage_key, idx_pos, &prefix)
@@ -26503,9 +27154,8 @@ fn exec_insert_upsert_persistent(
                 if !idx.unique || !unique_pred(idx) {
                     continue;
                 }
-                let (prefix, has_null) =
-                    encode_index_prefix(proposed_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                let (prefix, has_null) = encode_index_prefix_for_def(schema, idx, proposed_row)
+                    .map_err(SqlError::from)?;
                 if !has_null
                     && let Some(loc_bytes) = store
                         .unique_prefix_locator_in_tx(Some(overlay), storage_key, idx_pos, &prefix)
@@ -26939,12 +27589,10 @@ where
                 if !idx.unique {
                     continue;
                 }
-                let (old_prefix, old_null) =
-                    encode_index_prefix(item.old_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
-                let (new_prefix, new_null) =
-                    encode_index_prefix(item.new_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                let (old_prefix, old_null) = encode_index_prefix_for_def(schema, idx, item.old_row)
+                    .map_err(SqlError::from)?;
+                let (new_prefix, new_null) = encode_index_prefix_for_def(schema, idx, item.new_row)
+                    .map_err(SqlError::from)?;
                 if old_null == new_null && old_prefix == new_prefix {
                     continue;
                 }
@@ -27035,11 +27683,9 @@ where
                     continue;
                 }
                 let (old_prefix, old_null) =
-                    encode_index_prefix(it.old_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                    encode_index_prefix_for_def(schema, idx, it.old_row).map_err(SqlError::from)?;
                 let (new_prefix, new_null) =
-                    encode_index_prefix(it.new_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                    encode_index_prefix_for_def(schema, idx, it.new_row).map_err(SqlError::from)?;
                 if old_null == new_null && old_prefix == new_prefix {
                     continue;
                 }
@@ -27625,6 +28271,14 @@ fn prepare_updates(
     let mut target_cols = Vec::with_capacity(stmt.assignments.len());
     for assign in &stmt.assignments {
         let idx = validate_single_update_assign_target(schema, alias, assign)?;
+        if schema.columns[idx].is_generated() && !matches!(assign.value.kind, ExprKind::DefaultVal)
+        {
+            return Err(SqlError::generated_col_value_not_allowed(
+                &schema.columns[idx].name,
+                &schema.name,
+                Some(assign.value.span),
+            ));
+        }
         if !matches!(assign.value.kind, ExprKind::DefaultVal) {
             validate_single_table_expr_with_alias(
                 &assign.value,
@@ -27645,6 +28299,9 @@ fn prepare_updates(
     for (i, (old_primary_key, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
         for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
+            if schema.columns[col_idx].is_generated() {
+                continue;
+            }
             new_row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
                 resolve_update_default_value(schema, col_idx, ctx)?
             } else {
@@ -27659,6 +28316,9 @@ fn prepare_updates(
                 )?;
                 coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?
             };
+        }
+        if schema.has_generated_column() {
+            compute_generated_columns(schema, &mut new_row, strict_mode)?;
         }
 
         if !schema.check_constraints.is_empty() {
@@ -27678,7 +28338,10 @@ fn prepare_updates(
 
         // Check secondary index key lengths up front before any mutation.
         for idx in &schema.indexes {
-            let _ = build_secondary_index_key(layout_mode, schema, &idx.columns, &new_row, row_id)
+            if idx.is_fulltext() {
+                continue;
+            }
+            let _ = build_secondary_index_key_for_def(layout_mode, schema, idx, &new_row, row_id)
                 .map_err(SqlError::from)?;
         }
 
@@ -28775,8 +29438,7 @@ fn find_unique_owner_in_concurrent_tx(
             }
             if let RowMutation::Upsert { row: buf_row, .. } = m {
                 let (buf_prefix, buf_null) =
-                    encode_index_prefix(buf_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                    encode_index_prefix_for_def(schema, idx, buf_row).map_err(SqlError::from)?;
                 if !buf_null && buf_prefix == prefix {
                     return Ok(Some(buf_ck.clone()));
                 }
@@ -28882,11 +29544,14 @@ fn allocate_and_lock_auto_inc_concurrent_row(
     let ai_in_pk = schema.pk_cols().contains(&ai_idx);
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
     for idx in &schema.indexes {
+        if idx.is_fulltext() {
+            continue;
+        }
         if ai_in_pk || idx.columns.contains(&ai_idx) {
-            let _ = build_secondary_index_key(
+            let _ = build_secondary_index_key_for_def(
                 layout_mode,
                 schema,
-                &idx.columns,
+                idx,
                 proposed_row,
                 dummy_rid,
             )
@@ -28907,8 +29572,7 @@ fn allocate_and_lock_auto_inc_concurrent_row(
     for (idx_pos, idx) in schema.indexes.iter().enumerate() {
         if idx.unique && idx.columns.contains(&ai_idx) {
             let (prefix, has_null) =
-                encode_index_prefix(proposed_row, &schema.columns, &idx.columns)
-                    .map_err(SqlError::from)?;
+                encode_index_prefix_for_def(schema, idx, proposed_row).map_err(SqlError::from)?;
             if !has_null {
                 acquire_tx_lock(
                     tx,
@@ -29000,7 +29664,7 @@ fn exec_insert_ignore_concurrent(
                                 continue;
                             }
                             let (prefix, has_null) =
-                                encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                                encode_index_prefix_for_def(schema, idx, &proposed_row)
                                     .map_err(SqlError::from)?;
                             if !has_null
                                 && unique_key_exists_in_concurrent_tx(
@@ -29112,7 +29776,7 @@ fn exec_insert_ignore_concurrent(
                                 continue;
                             }
                             let (prefix, has_null) =
-                                encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                                encode_index_prefix_for_def(schema, idx, &proposed_row)
                                     .map_err(SqlError::from)?;
                             if !has_null
                                 && unique_key_exists_in_concurrent_tx(
@@ -29385,7 +30049,7 @@ fn exec_insert_replace_concurrent(
                             continue;
                         }
                         let (prefix, has_null) =
-                            encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                            encode_index_prefix_for_def(schema, idx, &proposed_row)
                                 .map_err(SqlError::from)?;
                         if !has_null
                             && let Some(owner_ck) = find_unique_owner_in_concurrent_tx(
@@ -29827,8 +30491,8 @@ fn exec_insert_concurrent(
             if entry.pending_auto_inc && ai_col.is_some_and(|c| idx.columns.contains(&c)) {
                 continue;
             }
-            let (prefix, has_null) = encode_index_prefix(&entry.row, &schema.columns, &idx.columns)
-                .map_err(SqlError::from)?;
+            let (prefix, has_null) =
+                encode_index_prefix_for_def(&schema, idx, &entry.row).map_err(SqlError::from)?;
             if !has_null {
                 lock_keys.push(LockKey::UniqueKey {
                     table_id,
@@ -29923,7 +30587,7 @@ fn exec_insert_concurrent(
                             continue;
                         }
                         let (prefix, has_null) =
-                            encode_index_prefix(&entry.row, &schema.columns, &idx.columns)
+                            encode_index_prefix_for_def(&schema, idx, &entry.row)
                                 .map_err(SqlError::from)?;
                         if !has_null
                             && unique_key_exists_in_concurrent_tx(
@@ -30030,7 +30694,7 @@ fn exec_insert_concurrent(
             for (idx_pos, idx) in schema.indexes.iter().enumerate() {
                 if idx.unique && idx.columns.contains(&ai_idx) {
                     let (prefix, has_null) =
-                        encode_index_prefix(&staged[row_idx].row, &schema.columns, &idx.columns)
+                        encode_index_prefix_for_def(&schema, idx, &staged[row_idx].row)
                             .map_err(SqlError::from)?;
                     if !has_null {
                         acquire_tx_lock(
@@ -30143,7 +30807,7 @@ fn exec_insert_concurrent(
                                 continue;
                             }
                             let (prefix, has_null) =
-                                encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
+                                encode_index_prefix_for_def(&schema, idx, &proposed_row)
                                     .map_err(SqlError::from)?;
                             if !has_null
                                 && let Some(owner_ck) = find_unique_owner_in_concurrent_tx(
@@ -30280,12 +30944,9 @@ fn exec_insert_concurrent(
                                 if !idx.unique {
                                     continue;
                                 }
-                                let (prefix, has_null) = encode_index_prefix(
-                                    &proposed_row,
-                                    &schema.columns,
-                                    &idx.columns,
-                                )
-                                .map_err(SqlError::from)?;
+                                let (prefix, has_null) =
+                                    encode_index_prefix_for_def(&schema, idx, &proposed_row)
+                                        .map_err(SqlError::from)?;
                                 if !has_null
                                     && let Some(owner_ck) = find_unique_owner_in_concurrent_tx(
                                         &mut cat,
@@ -30554,10 +31215,10 @@ fn exec_insert_concurrent(
                             continue;
                         }
                         let (old_prefix, old_null) =
-                            encode_index_prefix(&existing_row, &schema.columns, &idx.columns)
+                            encode_index_prefix_for_def(&schema, idx, &existing_row)
                                 .map_err(SqlError::from)?;
                         let (new_prefix, new_null) =
-                            encode_index_prefix(&updated_row, &schema.columns, &idx.columns)
+                            encode_index_prefix_for_def(&schema, idx, &updated_row)
                                 .map_err(SqlError::from)?;
                         if new_null != old_null || new_prefix != old_prefix {
                             unique_changed = true;
@@ -30602,12 +31263,9 @@ fn exec_insert_concurrent(
                                     if !idx.unique {
                                         continue;
                                     }
-                                    let (new_prefix, has_null) = encode_index_prefix(
-                                        &updated_row,
-                                        &schema.columns,
-                                        &idx.columns,
-                                    )
-                                    .map_err(SqlError::from)?;
+                                    let (new_prefix, has_null) =
+                                        encode_index_prefix_for_def(&schema, idx, &updated_row)
+                                            .map_err(SqlError::from)?;
                                     if !has_null
                                         && unique_key_exists_in_concurrent_tx(
                                             &mut cat,
@@ -31452,6 +32110,16 @@ fn exec_update_concurrent(
     for (i, (old_ck, old_row)) in matched.into_iter().enumerate() {
         let mut new_row = old_row.clone();
         for (&col_idx, assign) in target_cols.iter().zip(stmt.assignments.iter()) {
+            if schema.columns[col_idx].is_generated() {
+                if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+                    return Err(SqlError::generated_col_value_not_allowed(
+                        &schema.columns[col_idx].name,
+                        &schema.name,
+                        Some(assign.value.span),
+                    ));
+                }
+                continue;
+            }
             new_row[col_idx] = if matches!(assign.value.kind, ExprKind::DefaultVal) {
                 resolve_update_default_value(&schema, col_idx, ctx)?
             } else {
@@ -31466,6 +32134,9 @@ fn exec_update_concurrent(
                 )?;
                 coerce_for_column(eval_val, &schema.columns[col_idx], i + 1, strict_mode)?
             };
+        }
+        if schema.has_generated_column() {
+            compute_generated_columns(&schema, &mut new_row, strict_mode)?;
         }
 
         if !schema.check_constraints.is_empty() {
@@ -31490,13 +32161,21 @@ fn exec_update_concurrent(
         // Validate secondary key sizes up front and detect UNIQUE column changes.
         let changed = new_row != old_row;
         for idx in &schema.indexes {
+            if idx.is_fulltext() {
+                continue;
+            }
             let (_, new_prefix, new_null) =
-                build_secondary_index_key(layout_mode, &schema, &idx.columns, &new_row, dummy_rid)
+                build_secondary_index_key_for_def(layout_mode, &schema, idx, &new_row, dummy_rid)
                     .map_err(SqlError::from)?;
             if changed && idx.unique {
-                let (old_prefix, old_null) =
-                    encode_index_prefix(&old_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                let (_, old_prefix, old_null) = build_secondary_index_key_for_def(
+                    layout_mode,
+                    &schema,
+                    idx,
+                    &old_row,
+                    dummy_rid,
+                )
+                .map_err(SqlError::from)?;
                 if new_null != old_null || new_prefix != old_prefix {
                     unique_changed_any = true;
                 }
@@ -31540,7 +32219,7 @@ fn exec_update_concurrent(
                         continue;
                     }
                     let (new_prefix, new_null) =
-                        encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
+                        encode_index_prefix_for_def(&schema, idx, &u.new_row)
                             .map_err(SqlError::from)?;
                     if !new_null {
                         extra_locks.push(LockKey::UniqueKey {
@@ -32079,8 +32758,7 @@ fn plan_and_lock_update_fks_concurrent(
         for (idx_pos, idx) in schema.indexes.iter().enumerate() {
             if idx.unique {
                 let (new_prefix, new_null) =
-                    encode_index_prefix(&u.new_row, &schema.columns, &idx.columns)
-                        .map_err(SqlError::from)?;
+                    encode_index_prefix_for_def(schema, idx, &u.new_row).map_err(SqlError::from)?;
                 if !new_null {
                     target_locked.insert(LockKey::UniqueKey {
                         table_id,
@@ -32333,14 +33011,22 @@ fn plan_and_lock_update_fks_concurrent(
                                         }
                                     }
                                     if next_row != cur_row {
+                                        compute_generated_columns(
+                                            child_schema,
+                                            &mut next_row,
+                                            ctx.config.strict_mode,
+                                        )?;
                                         eval_check_constraints(child_schema, &next_row, ctx, None)?;
                                         let dummy_rid = (*child_layout == TableLayoutMode::RowId)
                                             .then_some(1u64);
                                         for idx in &child_schema.indexes {
-                                            let _ = build_secondary_index_key(
+                                            if idx.is_fulltext() {
+                                                continue;
+                                            }
+                                            let _ = build_secondary_index_key_for_def(
                                                 *child_layout,
                                                 child_schema,
-                                                &idx.columns,
+                                                idx,
                                                 &next_row,
                                                 dummy_rid,
                                             )
@@ -32428,7 +33114,7 @@ fn plan_and_lock_update_fks_concurrent(
                                 continue;
                             }
                             let (new_prefix, new_null) =
-                                encode_index_prefix(new_row, &tbl_schema.columns, &idx.columns)
+                                encode_index_prefix_for_def(tbl_schema, idx, new_row)
                                     .map_err(SqlError::from)?;
                             if !new_null {
                                 let lk = LockKey::UniqueKey {
@@ -34574,6 +35260,14 @@ fn resolve_multi_update_targets(
                 Some(assign.column.span),
             ));
         }
+        let target_col = &scope.tables[slot_idx].schema.columns[col_idx];
+        if target_col.is_generated() && !matches!(assign.value.kind, ExprKind::DefaultVal) {
+            return Err(SqlError::generated_col_value_not_allowed(
+                &target_col.name,
+                &scope.tables[slot_idx].schema.name,
+                Some(assign.value.span),
+            ));
+        }
         targets.push((slot_idx, col_idx));
     }
 
@@ -34766,6 +35460,9 @@ fn evaluate_multi_update_rows(
                 if s_idx != slot_idx {
                     continue;
                 }
+                if bt.schema.columns[col_idx].is_generated() {
+                    continue;
+                }
                 row_num += 1;
                 let coerced = if matches!(assign.value.kind, ExprKind::DefaultVal) {
                     resolve_update_default_value(&bt.schema, col_idx, ctx)?
@@ -34788,6 +35485,17 @@ fn evaluate_multi_update_rows(
                         && jr.keys[other_idx].as_deref() == Some(ck.as_slice())
                     {
                         eff_row[other_bt.col_offset + col_idx] = coerced.clone();
+                    }
+                }
+            }
+            if bt.schema.has_generated_column() {
+                compute_generated_columns(&bt.schema, &mut slot_new, strict_mode)?;
+                for (other_idx, other_bt) in scope.tables.iter().enumerate() {
+                    if other_bt.table_name == bt.table_name
+                        && jr.keys[other_idx].as_deref() == Some(ck.as_slice())
+                    {
+                        eff_row[other_bt.col_offset..other_bt.col_offset + slot_new.len()]
+                            .clone_from_slice(&slot_new);
                     }
                 }
             }
@@ -34944,6 +35652,7 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     if new_row == old_row {
                         continue;
                     }
+                    compute_generated_columns(&child_schema, &mut new_row, ctx.config.strict_mode)?;
                     eval_check_constraints(&child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(&child_schema, &old_row).map_err(SqlError::from)?;
@@ -34958,10 +35667,13 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                         None
                     };
                     for idx in &child_schema.indexes {
-                        let _ = build_secondary_index_key(
+                        if idx.is_fulltext() {
+                            continue;
+                        }
+                        let _ = build_secondary_index_key_for_def(
                             child_layout,
                             &child_schema,
-                            &idx.columns,
+                            idx,
                             &new_row,
                             row_id,
                         )
@@ -35264,6 +35976,7 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     if new_row == old_row {
                         continue;
                     }
+                    compute_generated_columns(child_schema, &mut new_row, ctx.config.strict_mode)?;
                     eval_check_constraints(child_schema, &new_row, ctx, None)?;
                     let old_raw_pk =
                         encode_raw_pk(child_schema, &old_row).map_err(SqlError::from)?;
@@ -35278,10 +35991,13 @@ fn verify_and_cascade_multi_update_fks_persistent(
                         None
                     };
                     for idx in &child_schema.indexes {
-                        let _ = build_secondary_index_key(
+                        if idx.is_fulltext() {
+                            continue;
+                        }
+                        let _ = build_secondary_index_key_for_def(
                             *child_layout,
                             child_schema,
-                            &idx.columns,
+                            idx,
                             &new_row,
                             row_id,
                         )
@@ -35635,6 +36351,11 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                 if new_row == old_row {
                                     continue;
                                 }
+                                compute_generated_columns(
+                                    child_schema,
+                                    &mut new_row,
+                                    ctx.config.strict_mode,
+                                )?;
                                 eval_check_constraints(child_schema, &new_row, ctx, None)?;
                                 let new_ck = if child_schema.has_pk() {
                                     encode_raw_pk(child_schema, &new_row)
@@ -35666,19 +36387,23 @@ fn apply_and_verify_multi_update_fks_concurrent(
                                     }
                                 }
                                 for (idx_pos, idx) in child_schema.indexes.iter().enumerate() {
-                                    let (_, new_prefix, new_null) = build_secondary_index_key(
-                                        *child_layout,
-                                        child_schema,
-                                        &idx.columns,
-                                        &new_row,
-                                        dummy_rid,
-                                    )
-                                    .map_err(SqlError::from)?;
+                                    if idx.is_fulltext() {
+                                        continue;
+                                    }
+                                    let (_, new_prefix, new_null) =
+                                        build_secondary_index_key_for_def(
+                                            *child_layout,
+                                            child_schema,
+                                            idx,
+                                            &new_row,
+                                            dummy_rid,
+                                        )
+                                        .map_err(SqlError::from)?;
                                     if idx.unique {
-                                        let (old_prefix, old_null) = encode_index_prefix(
+                                        let (old_prefix, old_null) = encode_index_prefix_for_def(
+                                            child_schema,
+                                            idx,
                                             &old_row,
-                                            &child_schema.columns,
-                                            &idx.columns,
                                         )
                                         .map_err(SqlError::from)?;
                                         if new_null != old_null || new_prefix != old_prefix {
@@ -36041,8 +36766,11 @@ fn exec_multi_update_in_memory(
                 None
             };
             for idx in &schema.indexes {
+                if idx.is_fulltext() {
+                    continue;
+                }
                 let _ =
-                    build_secondary_index_key(layout_mode, schema, &idx.columns, &new_row, row_id)
+                    build_secondary_index_key_for_def(layout_mode, schema, idx, &new_row, row_id)
                         .map_err(SqlError::from)?;
             }
             if changed {
@@ -36255,8 +36983,11 @@ fn exec_multi_update_persistent(
                 None
             };
             for idx in &schema.indexes {
+                if idx.is_fulltext() {
+                    continue;
+                }
                 let _ =
-                    build_secondary_index_key(layout_mode, &schema, &idx.columns, &new_row, row_id)
+                    build_secondary_index_key_for_def(layout_mode, &schema, idx, &new_row, row_id)
                         .map_err(SqlError::from)?;
             }
             if changed {
@@ -36547,18 +37278,26 @@ fn exec_multi_update_concurrent(
                 });
             }
             for (idx_pos, idx) in schema.indexes.iter().enumerate() {
-                let (_, new_prefix, new_null) = build_secondary_index_key(
+                if idx.is_fulltext() {
+                    continue;
+                }
+                let (_, new_prefix, new_null) = build_secondary_index_key_for_def(
                     layout_mode,
                     schema,
-                    &idx.columns,
+                    idx,
                     &new_row,
                     dummy_rid,
                 )
                 .map_err(SqlError::from)?;
                 if changed && idx.unique {
-                    let (old_prefix, old_null) =
-                        encode_index_prefix(&old_row, &schema.columns, &idx.columns)
-                            .map_err(SqlError::from)?;
+                    let (_, old_prefix, old_null) = build_secondary_index_key_for_def(
+                        layout_mode,
+                        schema,
+                        idx,
+                        &old_row,
+                        dummy_rid,
+                    )
+                    .map_err(SqlError::from)?;
                     if new_null != old_null || new_prefix != old_prefix {
                         unique_changed_any = true;
                         if !new_null {

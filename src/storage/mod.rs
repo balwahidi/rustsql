@@ -14,8 +14,9 @@ use std::time::Instant;
 
 use crate::ast::SortDirection;
 use crate::catalog::{
-    CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction,
-    TABLE_KEY_SEP, TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
+    CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
+    GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, TABLE_KEY_SEP,
+    TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
     is_empty_default_catalog_state, is_information_schema_name, is_performance_schema_name,
     is_reserved_database_name, resolve_database_in_set, resolve_table_key_in_map,
     split_storage_table_key,
@@ -42,11 +43,12 @@ use crate::storage::format::{
     PageType, RawColSpan, RowColFilter, StorageError, Superblock,
     compare_raw_encoded_col_with_collation, decode_f32_key, decode_f64_key, decode_i8_key,
     decode_i16_key, decode_i32_key, decode_i64_key, decode_i128_key, decode_row,
-    decode_row_projected, decode_secondary_index_key, decode_u16_key, decode_u64_key,
+    decode_row_projected, decode_secondary_index_key_for_def, decode_u16_key, decode_u64_key,
     encode_f32_key, encode_f64_key, encode_i8_key, encode_i16_key, encode_i32_key, encode_i64_key,
-    encode_i128_key, encode_index_prefix, encode_pk_locator, encode_raw_row_text_cells, encode_row,
-    encode_u16_key, encode_u64_key, leading_index_col_slice, next_prefix_key, pack_row_id,
-    reconstruct_enum_label, reconstruct_set_label, scan_raw_row_spans,
+    encode_i128_key, encode_index_col_with_prefix, encode_index_prefix, encode_pk_locator,
+    encode_raw_row_text_cells, encode_row, encode_u16_key, encode_u64_key, leading_index_col_slice,
+    next_prefix_key, pack_row_id, reconstruct_enum_label, reconstruct_set_label,
+    scan_raw_row_spans,
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
@@ -72,7 +74,14 @@ const CATALOG_FORMAT_VERSION_V6: u32 = 6;
 const CATALOG_FORMAT_VERSION_V7: u32 = 7;
 const CATALOG_FORMAT_VERSION_V8: u32 = 8;
 const CATALOG_FORMAT_VERSION_V9: u32 = 9;
-const CATALOG_FORMAT_VERSION: u32 = 10;
+const CATALOG_FORMAT_VERSION_V10: u32 = 10;
+const CATALOG_FORMAT_VERSION_V11: u32 = 11;
+const CATALOG_FORMAT_VERSION: u32 = CATALOG_FORMAT_VERSION_V11;
+/// Catalog V11 extensible TLV trailer section tags.
+/// Reserved for Block M1: `CATALOG_EXT_TRIGGERS = 0x0010`.
+const CATALOG_EXT_GENERATED_COLUMNS: u16 = 0x0001;
+const CATALOG_EXT_INDEX_METADATA: u16 = 0x0002;
+const CATALOG_EXT_COLUMN_COMMENTS: u16 = 0x0004;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -418,6 +427,192 @@ pub fn build_secondary_index_key(
         });
     }
     Ok((full, prefix, has_null))
+}
+
+/// Encodes only the key-part prefix (no row locator) for any `IndexDef` (plain, prefix,
+/// `BLOB(N)`, or functional/expression index), returning `(prefix_bytes, has_null)`.
+pub fn encode_index_prefix_for_def(
+    schema: &TableSchema,
+    idx: &IndexDef,
+    row: &[Value],
+) -> Result<(Vec<u8>, bool), StorageError> {
+    if idx.is_fulltext() {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("FULLTEXT index '{}' has no B+ tree key", idx.name),
+        });
+    }
+    if idx.is_plain_col_index() {
+        return encode_index_prefix(row, &schema.columns, &idx.columns);
+    }
+    let mut prefix = Vec::with_capacity(idx.key_parts.len() * 12);
+    let mut has_null = false;
+    for part in &idx.key_parts {
+        match part {
+            IndexKeyPart::Column {
+                col_idx,
+                prefix_len,
+            } => {
+                let col = &schema.columns[*col_idx];
+                let val = &row[*col_idx];
+                if matches!(val, Value::Null) {
+                    has_null = true;
+                }
+                encode_index_col_with_prefix(
+                    &mut prefix,
+                    col.col_type,
+                    col.collation,
+                    val,
+                    *prefix_len,
+                )?;
+            }
+            IndexKeyPart::Expr {
+                expr_sql,
+                inferred_type,
+                collation,
+            } => {
+                let val = crate::exec::eval_index_expr_value(schema, row, expr_sql, *inferred_type)
+                    .map_err(|err| StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: format!(
+                            "failed to evaluate functional index '{}' expression '{expr_sql}': {err}",
+                            idx.name
+                        ),
+                    })?;
+                if matches!(val, Value::Null) {
+                    has_null = true;
+                }
+                encode_index_col_with_prefix(&mut prefix, *inferred_type, *collation, &val, None)?;
+            }
+        }
+    }
+    Ok((prefix, has_null))
+}
+
+/// Builds `(full_secondary_key, column_prefix, has_null)` for any `IndexDef` (plain, prefix,
+/// `BLOB(N)`, or functional/expression index), enforcing `MAX_KEY_BYTES`.
+pub fn build_secondary_index_key_for_def(
+    layout_mode: TableLayoutMode,
+    schema: &TableSchema,
+    idx: &IndexDef,
+    row: &[Value],
+    row_id: Option<u64>,
+) -> Result<(Vec<u8>, Vec<u8>, bool), StorageError> {
+    if idx.is_fulltext() {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("FULLTEXT index '{}' has no B+ tree key", idx.name),
+        });
+    }
+    if idx.is_plain_col_index() {
+        return build_secondary_index_key(layout_mode, schema, &idx.columns, row, row_id);
+    }
+    let mut prefix = Vec::with_capacity(idx.key_parts.len() * 12);
+    let mut has_null = false;
+    for part in &idx.key_parts {
+        match part {
+            IndexKeyPart::Column {
+                col_idx,
+                prefix_len,
+            } => {
+                let col = &schema.columns[*col_idx];
+                let val = &row[*col_idx];
+                if matches!(val, Value::Null) {
+                    has_null = true;
+                }
+                encode_index_col_with_prefix(
+                    &mut prefix,
+                    col.col_type,
+                    col.collation,
+                    val,
+                    *prefix_len,
+                )?;
+            }
+            IndexKeyPart::Expr {
+                expr_sql,
+                inferred_type,
+                collation,
+            } => {
+                let val = crate::exec::eval_index_expr_value(schema, row, expr_sql, *inferred_type)
+                    .map_err(|err| StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: format!(
+                            "failed to evaluate functional index '{}' expression '{expr_sql}': {err}",
+                            idx.name
+                        ),
+                    })?;
+                if matches!(val, Value::Null) {
+                    has_null = true;
+                }
+                encode_index_col_with_prefix(&mut prefix, *inferred_type, *collation, &val, None)?;
+            }
+        }
+    }
+    let locator = encode_row_locator(layout_mode, schema, row, row_id)?;
+    let mut full = Vec::with_capacity(prefix.len() + locator.len());
+    full.extend_from_slice(&prefix);
+    full.extend_from_slice(&locator);
+    if full.len() > MAX_KEY_BYTES {
+        return Err(StorageError::KeyTooLarge {
+            len: full.len(),
+            max: MAX_KEY_BYTES,
+        });
+    }
+    Ok((full, prefix, has_null))
+}
+
+fn leading_index_part_type(idx: &IndexDef, columns: &[ColumnDef]) -> ColumnType {
+    match idx.key_parts.first() {
+        Some(IndexKeyPart::Column { col_idx, .. }) => columns[*col_idx].col_type,
+        Some(IndexKeyPart::Expr { inferred_type, .. }) => *inferred_type,
+        None => columns[idx.columns[0]].col_type,
+    }
+}
+
+fn encode_row_bytes_for_schema(schema: &TableSchema, row: &[Value]) -> Vec<u8> {
+    if !schema.has_virtual_column() {
+        return encode_row(row);
+    }
+    let mut stripped = row.to_vec();
+    for (col, slot) in schema.columns.iter().zip(stripped.iter_mut()) {
+        if col.is_virtual() {
+            *slot = Value::Null;
+        }
+    }
+    encode_row(&stripped)
+}
+
+fn decode_row_for_schema(bytes: &[u8], schema: &TableSchema) -> Result<Vec<Value>, StorageError> {
+    let mut row = decode_row(bytes, &schema.columns)?;
+    if schema.has_virtual_column() {
+        crate::exec::materialize_virtual_columns_storage(schema, &mut row, None)?;
+    }
+    Ok(row)
+}
+
+fn decode_row_projected_for_schema(
+    bytes: &[u8],
+    schema: &TableSchema,
+    needed_mask: Option<u64>,
+    filter: Option<RowColFilter>,
+) -> Result<Option<Vec<Value>>, StorageError> {
+    let effective_filter = match filter {
+        Some(RowColFilter::IsNull(c) | RowColFilter::IsNotNull(c))
+            if schema.columns.get(c).is_some_and(ColumnDef::is_virtual) =>
+        {
+            None
+        }
+        other => other,
+    };
+    let Some(mut row) =
+        decode_row_projected(bytes, &schema.columns, needed_mask, effective_filter)?
+    else {
+        return Ok(None);
+    };
+    if schema.has_virtual_column() {
+        crate::exec::materialize_virtual_columns_storage(schema, &mut row, needed_mask)?;
+    }
+    Ok(Some(row))
 }
 
 /// Encoded primary/RowID key paired with a decoded typed row.
@@ -1622,17 +1817,17 @@ impl PersistentStore {
         &mut self,
         overlay: Option<&TxOverlay>,
         roots: ResolvedPkLookup,
-        columns: &[ColumnDef],
+        schema: &TableSchema,
         raw_pk: &[u8],
         needed_mask: Option<u64>,
     ) -> Result<Option<Vec<Value>>, StorageError> {
         match overlay {
             Some(ov) => {
                 let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
-                get_row_projected_with_pager(&mut reader, roots, columns, raw_pk, needed_mask)
+                get_row_projected_with_pager(&mut reader, roots, schema, raw_pk, needed_mask)
             }
             None => {
-                get_row_projected_with_pager(&mut self.pager, roots, columns, raw_pk, needed_mask)
+                get_row_projected_with_pager(&mut self.pager, roots, schema, raw_pk, needed_mask)
             }
         }
     }
@@ -1704,13 +1899,7 @@ impl PersistentStore {
                     pk_index_root_page: entry.pk_index_root_page,
                 };
                 let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
-                get_row_projected_with_pager(
-                    &mut reader,
-                    roots,
-                    &entry.schema.columns,
-                    raw_pk,
-                    needed_mask,
-                )
+                get_row_projected_with_pager(&mut reader, roots, &entry.schema, raw_pk, needed_mask)
             }
             None => {
                 let entry =
@@ -1728,7 +1917,7 @@ impl PersistentStore {
                 get_row_projected_with_pager(
                     &mut self.pager,
                     roots,
-                    &entry.schema.columns,
+                    &entry.schema,
                     raw_pk,
                     needed_mask,
                 )
@@ -1809,7 +1998,7 @@ impl PersistentStore {
             let mut reader = ReadStagedPager::new(&mut self.pager, &self.staged_pages, sb);
             BTree::get(&mut reader, entry.root_page_id, primary_key)?
         };
-        raw.map(|b| decode_row(&b, &entry.schema.columns))
+        raw.map(|b| decode_row_for_schema(&b, &entry.schema))
             .transpose()
     }
 
@@ -1925,7 +2114,7 @@ impl PersistentStore {
                         ),
                     });
                 };
-                out.push((raw_pk, decode_row(&val_bytes, &entry.schema.columns)?));
+                out.push((raw_pk, decode_row_for_schema(&val_bytes, &entry.schema)?));
             }
             Ok(out)
         } else {
@@ -1940,7 +2129,7 @@ impl PersistentStore {
             )?;
             let mut out = Vec::with_capacity(raw_entries.len());
             for (k, val_bytes) in raw_entries {
-                out.push((k, decode_row(&val_bytes, &entry.schema.columns)?));
+                out.push((k, decode_row_for_schema(&val_bytes, &entry.schema)?));
             }
             Ok(out)
         }
@@ -1982,10 +2171,10 @@ impl PersistentStore {
         )?;
         let mut out = Vec::with_capacity(raw_entries.len());
         for (sec_key, _) in raw_entries {
-            let (_, loc) = decode_secondary_index_key(
+            let (_, loc) = decode_secondary_index_key_for_def(
                 &sec_key,
                 &entry.schema.columns,
-                &idx_def.columns,
+                idx_def,
                 clustered_pk_col,
             )?;
             let primary_key: &[u8] = match &loc {
@@ -2002,7 +2191,7 @@ impl PersistentStore {
                     ),
                 });
             };
-            let row = decode_row(&val_bytes, &entry.schema.columns)?;
+            let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
             let canonical_key = match loc {
                 DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
                 DecodedLocator::RowId { raw_key, .. } => {
@@ -2107,7 +2296,7 @@ impl PersistentStore {
                                 BTree::get(&mut reader, entry.root_page_id, canonical_key)?
                             };
                             if let Some(bytes) = old_raw {
-                                let old_row = decode_row(&bytes, &entry.schema.columns)?;
+                                let old_row = decode_row_for_schema(&bytes, &entry.schema)?;
                                 if old_row != *row {
                                     before_images.push(BeforeImage {
                                         table_id,
@@ -2133,7 +2322,7 @@ impl PersistentStore {
                                 BTree::get(&mut reader, entry.root_page_id, canonical_key)?
                             };
                             if let Some(bytes) = old_raw {
-                                let old_row = decode_row(&bytes, &entry.schema.columns)?;
+                                let old_row = decode_row_for_schema(&bytes, &entry.schema)?;
                                 before_images.push(BeforeImage {
                                     table_id,
                                     key: canonical_key.clone(),
@@ -2548,7 +2737,14 @@ impl PersistentStore {
         };
 
         let idx_def = &entry.schema.indexes[idx_pos];
-        let lead_col_type = columns[idx_def.columns[0]].col_type;
+        if entry.schema.has_virtual_column() || !idx_def.is_plain_col_index() {
+            return Err(StorageError::CorruptPage {
+                page_id: idx_def.root_page_id,
+                reason: "scan_secondary_wire_text called with virtual column or non-plain index"
+                    .to_owned(),
+            });
+        }
+        let lead_col_type = leading_index_part_type(idx_def, columns);
         let use_prefix_group = prefix_group_limit && fetch_limit.is_some();
 
         #[derive(Clone, Copy, Default)]
@@ -2728,10 +2924,10 @@ impl PersistentStore {
                             return Ok(false);
                         }
                     }
-                    let (_, loc) = decode_secondary_index_key(
+                    let (_, loc) = decode_secondary_index_key_for_def(
                         sec_key,
                         columns,
-                        &idx_def.columns,
+                        idx_def,
                         Some(&columns[pk_col]),
                     )?;
                     let DecodedLocator::Clustered { raw_pk, .. } = loc else {
@@ -3423,21 +3619,23 @@ impl PersistentStore {
         };
 
         let mut sec_keys = Vec::with_capacity(raw_primary.len());
-        for (primary_key, val_bytes) in raw_primary {
-            let row = decode_row(&val_bytes, &entry.schema.columns)?;
-            let row_id = if entry.layout_mode == TableLayoutMode::RowId {
-                Some(decode_u64_key(&primary_key)?)
-            } else {
-                None
-            };
-            let (sk, _, _) = build_secondary_index_key(
-                entry.layout_mode,
-                &entry.schema,
-                &index.columns,
-                &row,
-                row_id,
-            )?;
-            sec_keys.push(sk);
+        if !index.is_fulltext() {
+            for (primary_key, val_bytes) in raw_primary {
+                let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
+                let row_id = if entry.layout_mode == TableLayoutMode::RowId {
+                    Some(decode_u64_key(&primary_key)?)
+                } else {
+                    None
+                };
+                let (sk, _, _) = build_secondary_index_key_for_def(
+                    entry.layout_mode,
+                    &entry.schema,
+                    &index,
+                    &row,
+                    row_id,
+                )?;
+                sec_keys.push(sk);
+            }
         }
 
         let idx_root = {
@@ -3522,7 +3720,7 @@ impl PersistentStore {
 
         let mut rewritten_rows: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(raw_primary.len());
         for (primary_key, val_bytes) in raw_primary {
-            let mut row = decode_row(&val_bytes, &entry.schema.columns)?;
+            let mut row = decode_row_for_schema(&val_bytes, &entry.schema)?;
             row.push(backfill.clone());
             rewritten_rows.push((primary_key, row));
         }
@@ -3532,7 +3730,7 @@ impl PersistentStore {
         let new_unique_idx = {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             for (primary_key, row) in &rewritten_rows {
-                let encoded = encode_row(row);
+                let encoded = encode_row_bytes_for_schema(&new_schema, row);
                 let (new_root, _) = BTree::insert(&mut op, root, primary_key, &encoded, true)?;
                 root = new_root;
             }
@@ -3544,10 +3742,10 @@ impl PersistentStore {
                     } else {
                         None
                     };
-                    let (sk, _, _) = build_secondary_index_key(
+                    let (sk, _, _) = build_secondary_index_key_for_def(
                         entry.layout_mode,
                         &new_schema,
-                        &idx.columns,
+                        &idx,
                         row,
                         row_id,
                     )?;
@@ -3621,7 +3819,7 @@ impl PersistentStore {
 
         let mut rewritten_rows: Vec<(Vec<u8>, Vec<Value>)> = Vec::with_capacity(raw_primary.len());
         for (primary_key, val_bytes) in raw_primary {
-            let mut row = decode_row(&val_bytes, &entry.schema.columns)?;
+            let mut row = decode_row_for_schema(&val_bytes, &entry.schema)?;
             row.remove(col_idx);
             rewritten_rows.push((primary_key, row));
         }
@@ -3634,46 +3832,59 @@ impl PersistentStore {
         {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             for (primary_key, row) in &rewritten_rows {
-                let encoded = encode_row(row);
+                let encoded = encode_row_bytes_for_schema(&new_schema, row);
                 let (new_root, _) = BTree::insert(&mut op, root, primary_key, &encoded, true)?;
                 root = new_root;
             }
 
             for mut idx in old_indexes {
-                let contained = idx.columns.contains(&col_idx);
+                let contained =
+                    idx.key_parts.iter().any(
+                        |p| matches!(p, IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx),
+                    ) || idx.columns.contains(&col_idx);
                 if !contained {
-                    for c in &mut idx.columns {
-                        if *c > col_idx {
+                    for p in &mut idx.key_parts {
+                        if let IndexKeyPart::Column { col_idx: c, .. } = p
+                            && *c > col_idx
+                        {
                             *c -= 1;
                         }
                     }
+                    idx.sync_columns_from_key_parts();
                     kept_indexes.push(idx);
                 } else {
                     BTree::drop_tree(&mut op, idx.root_page_id)?;
-                    idx.columns.retain(|&c| c != col_idx);
-                    for c in &mut idx.columns {
-                        if *c > col_idx {
+                    idx.key_parts.retain(
+                        |p| !matches!(p, IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx),
+                    );
+                    for p in &mut idx.key_parts {
+                        if let IndexKeyPart::Column { col_idx: c, .. } = p
+                            && *c > col_idx
+                        {
                             *c -= 1;
                         }
                     }
-                    if !idx.columns.is_empty() {
+                    idx.sync_columns_from_key_parts();
+                    if !idx.key_parts.is_empty() {
                         let mut new_idx_root = BTree::create(&mut op)?;
-                        for (primary_key, row) in &rewritten_rows {
-                            let row_id = if entry.layout_mode == TableLayoutMode::RowId {
-                                Some(decode_u64_key(primary_key)?)
-                            } else {
-                                None
-                            };
-                            let (sk, _, _) = build_secondary_index_key(
-                                entry.layout_mode,
-                                &new_schema,
-                                &idx.columns,
-                                row,
-                                row_id,
-                            )?;
-                            let (next_ir, _) =
-                                BTree::insert(&mut op, new_idx_root, &sk, &[], false)?;
-                            new_idx_root = next_ir;
+                        if !idx.is_fulltext() {
+                            for (primary_key, row) in &rewritten_rows {
+                                let row_id = if entry.layout_mode == TableLayoutMode::RowId {
+                                    Some(decode_u64_key(primary_key)?)
+                                } else {
+                                    None
+                                };
+                                let (sk, _, _) = build_secondary_index_key_for_def(
+                                    entry.layout_mode,
+                                    &new_schema,
+                                    &idx,
+                                    row,
+                                    row_id,
+                                )?;
+                                let (next_ir, _) =
+                                    BTree::insert(&mut op, new_idx_root, &sk, &[], false)?;
+                                new_idx_root = next_ir;
+                            }
                         }
                         idx.root_page_id = new_idx_root;
                         kept_indexes.push(idx);
@@ -3863,6 +4074,7 @@ impl PersistentStore {
     /// Metadata-only `ALTER TABLE t RENAME COLUMN old TO new` inside `overlay`, updating
     /// `table_name`'s column definition, rewritten `CHECK` constraints, and all referencing FKs
     /// across the catalog.
+    #[allow(clippy::too_many_arguments)]
     pub fn alter_table_rename_column_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
@@ -3871,6 +4083,8 @@ impl PersistentStore {
         old_col_name: &str,
         new_col_name: &str,
         updated_checks: Vec<CheckConstraintDef>,
+        updated_gen_exprs: Vec<(usize, String)>,
+        updated_idx_exprs: Vec<(usize, usize, String)>,
     ) -> Result<(), StorageError> {
         let eff_default = overlay
             .staged_default_db
@@ -3889,6 +4103,21 @@ impl PersistentStore {
             })?;
         entry.schema.columns[col_idx].name = new_col_name.to_owned();
         entry.schema.check_constraints = updated_checks;
+        for (g_col_idx, new_expr_sql) in updated_gen_exprs {
+            if let Some(ref mut g) = entry.schema.columns[g_col_idx].generated {
+                g.expr_sql = new_expr_sql;
+            }
+        }
+        for (i_idx, p_idx, new_expr_sql) in updated_idx_exprs {
+            if let Some(IndexKeyPart::Expr { expr_sql, .. }) = entry
+                .schema
+                .indexes
+                .get_mut(i_idx)
+                .and_then(|idx| idx.key_parts.get_mut(p_idx))
+            {
+                *expr_sql = new_expr_sql;
+            }
+        }
         for (child_key, e) in entries_mut.iter_mut() {
             let (child_db, _) = split_storage_table_key(child_key, &eff_default);
             for fk in &mut e.schema.foreign_keys {
@@ -3962,7 +4191,7 @@ impl PersistentStore {
                     next_auto_inc = next_auto_inc.max(v.saturating_add(1));
                 }
                 let maybe_pk = encode_raw_pk(&new_schema, row)?;
-                let encoded = encode_row(row);
+                let encoded = encode_row_bytes_for_schema(&new_schema, row);
                 let row_id = match new_layout {
                     TableLayoutMode::Clustered => {
                         let pk = maybe_pk.as_deref().expect("clustered table has PK");
@@ -3988,10 +4217,13 @@ impl PersistentStore {
                     }
                 };
                 for (i, idx) in new_schema.indexes.iter().enumerate() {
-                    let (sk, _, _) = build_secondary_index_key(
+                    if idx.is_fulltext() {
+                        continue;
+                    }
+                    let (sk, _, _) = build_secondary_index_key_for_def(
                         new_layout,
                         &new_schema,
-                        &idx.columns,
+                        idx,
                         row,
                         row_id,
                     )?;
@@ -4288,7 +4520,7 @@ impl PersistentStore {
                     }
                 };
 
-                let encoded = encode_row(&row);
+                let encoded = encode_row_bytes_for_schema(&entry.schema, &row);
                 let (new_root, existed) =
                     BTree::insert(&mut op, root, &primary_key, &encoded, false)?;
                 if existed {
@@ -4300,10 +4532,13 @@ impl PersistentStore {
                 root = new_root;
 
                 for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
-                    let (sec_key, _, _) = build_secondary_index_key(
+                    if idx_def.is_fulltext() {
+                        continue;
+                    }
+                    let (sec_key, _, _) = build_secondary_index_key_for_def(
                         entry.layout_mode,
                         &entry.schema,
-                        &idx_def.columns,
+                        idx_def,
                         &row,
                         allocated_row_id,
                     )?;
@@ -4387,17 +4622,20 @@ impl PersistentStore {
                 None
             };
             for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
-                let (old_sk, _, _) = build_secondary_index_key(
+                if idx_def.is_fulltext() {
+                    continue;
+                }
+                let (old_sk, _, _) = build_secondary_index_key_for_def(
                     entry.layout_mode,
                     &entry.schema,
-                    &idx_def.columns,
+                    idx_def,
                     &u.old_row,
                     row_id,
                 )?;
-                let (new_sk, _, _) = build_secondary_index_key(
+                let (new_sk, _, _) = build_secondary_index_key_for_def(
                     entry.layout_mode,
                     &entry.schema,
-                    &idx_def.columns,
+                    idx_def,
                     &u.new_row,
                     row_id,
                 )?;
@@ -4406,7 +4644,7 @@ impl PersistentStore {
                     idx_inserts[i].push(new_sk);
                 }
             }
-            let encoded_new = encode_row(&u.new_row);
+            let encoded_new = encode_row_bytes_for_schema(&entry.schema, &u.new_row);
             match entry.layout_mode {
                 TableLayoutMode::Clustered => {
                     let new_pk = encode_raw_pk(&entry.schema, &u.new_row)?.ok_or_else(|| {
@@ -4526,10 +4764,13 @@ impl PersistentStore {
                     None
                 };
                 for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
-                    let (old_sk, _, _) = build_secondary_index_key(
+                    if idx_def.is_fulltext() {
+                        continue;
+                    }
+                    let (old_sk, _, _) = build_secondary_index_key_for_def(
                         entry.layout_mode,
                         &entry.schema,
-                        &idx_def.columns,
+                        idx_def,
                         old_row,
                         row_id,
                     )?;
@@ -5283,7 +5524,7 @@ impl PersistentStore {
 fn get_row_projected_with_pager<P: PageAccess + ?Sized>(
     pager: &mut P,
     roots: ResolvedPkLookup,
-    columns: &[ColumnDef],
+    schema: &TableSchema,
     raw_pk: &[u8],
     needed_mask: Option<u64>,
 ) -> Result<Option<Vec<Value>>, StorageError> {
@@ -5303,11 +5544,17 @@ fn get_row_projected_with_pager<P: PageAccess + ?Sized>(
             return Ok(None);
         };
         BTree::get_with(pager, roots.root_page_id, &rid_buf, |val_bytes| {
-            Ok(decode_row_projected(val_bytes, columns, needed_mask, None)?.expect("no filter"))
+            Ok(
+                decode_row_projected_for_schema(val_bytes, schema, needed_mask, None)?
+                    .expect("no filter"),
+            )
         })
     } else {
         BTree::get_with(pager, roots.root_page_id, raw_pk, |val_bytes| {
-            Ok(decode_row_projected(val_bytes, columns, needed_mask, None)?.expect("no filter"))
+            Ok(
+                decode_row_projected_for_schema(val_bytes, schema, needed_mask, None)?
+                    .expect("no filter"),
+            )
         })
     }
 }
@@ -5326,7 +5573,7 @@ fn get_keyed_row_by_pk_with_pager<P: PageAccess + ?Sized>(
         raw_pk.to_vec()
     };
     let Some(row) = BTree::get_with(pager, entry.root_page_id, &primary_key_bytes, |raw| {
-        decode_row(raw, &entry.schema.columns)
+        decode_row_for_schema(raw, &entry.schema)
     })?
     else {
         return Ok(None);
@@ -5359,10 +5606,10 @@ fn unique_prefix_canonical_key_with_pager<P: PageAccess + ?Sized>(
     } else {
         None
     };
-    let (_, loc) = decode_secondary_index_key(
+    let (_, loc) = decode_secondary_index_key_for_def(
         &sec_key,
         &entry.schema.columns,
-        &idx_def.columns,
+        idx_def,
         clustered_pk_col,
     )?;
     match loc {
@@ -5372,7 +5619,7 @@ fn unique_prefix_canonical_key_with_pager<P: PageAccess + ?Sized>(
                 let Some(val_bytes) = BTree::get(pager, entry.root_page_id, &raw_key)? else {
                     return Ok(None);
                 };
-                let row = decode_row(&val_bytes, &entry.schema.columns)?;
+                let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
                 encode_raw_pk(&entry.schema, &row)
             } else {
                 Ok(Some(raw_key.to_vec()))
@@ -5398,7 +5645,7 @@ fn scan_rows_with_pager<P: PageAccess + ?Sized>(
                     ),
                 });
             };
-            let row = decode_row(&val_bytes, &entry.schema.columns)?;
+            let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
             out.push((rid_bytes, row));
         }
         Ok(out)
@@ -5406,7 +5653,7 @@ fn scan_rows_with_pager<P: PageAccess + ?Sized>(
         let raw_entries = BTree::scan_all(pager, entry.root_page_id)?;
         let mut out = Vec::with_capacity(raw_entries.len());
         for (key, val_bytes) in raw_entries {
-            let row = decode_row(&val_bytes, &entry.schema.columns)?;
+            let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
             out.push((key, row));
         }
         Ok(out)
@@ -5478,7 +5725,7 @@ fn scan_pk_range_with_pager<P: PageAccess + ?Sized>(
         let mut out = Vec::with_capacity(limit.map_or(rids.len(), |l| l.min(rids.len())));
         for rid in &rids {
             let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
-                decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+                decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)
             })?
             .ok_or_else(|| StorageError::CorruptPage {
                 page_id: entry.root_page_id,
@@ -5508,7 +5755,7 @@ fn scan_pk_range_with_pager<P: PageAccess + ?Sized>(
             end_inc,
             |_, val_bytes| {
                 if let Some(row) =
-                    decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)?
+                    decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)?
                 {
                     out.push(row);
                     if let Some(lim) = limit
@@ -5578,7 +5825,12 @@ fn scan_pk_chunk_with_pager<P: PageAccess + ?Sized>(
                     &rid,
                     &mut leaf_hint,
                     |val_bytes| {
-                        decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+                        decode_row_projected_for_schema(
+                            val_bytes,
+                            &entry.schema,
+                            needed_mask,
+                            filter,
+                        )
                     },
                 )?
                 .ok_or_else(|| StorageError::CorruptPage {
@@ -5595,7 +5847,7 @@ fn scan_pk_chunk_with_pager<P: PageAccess + ?Sized>(
             let mut out = Vec::with_capacity(rids.len());
             for rid in &rids {
                 let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
-                    decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+                    decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)
                 })?
                 .ok_or_else(|| StorageError::CorruptPage {
                     page_id: entry.root_page_id,
@@ -5625,7 +5877,7 @@ fn scan_pk_chunk_with_pager<P: PageAccess + ?Sized>(
             |raw_pk, val_bytes| {
                 raw_seen += 1;
                 if let Some(row) =
-                    decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)?
+                    decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)?
                 {
                     out.push(row);
                 }
@@ -5659,14 +5911,14 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
         return Ok(Vec::new());
     }
     let idx_def = &entry.schema.indexes[idx_pos];
-    let lead_col_type = entry.schema.columns[idx_def.columns[0]].col_type;
+    let lead_col_type = leading_index_part_type(idx_def, &entry.schema.columns);
     let clustered_pk_col = if entry.layout_mode == TableLayoutMode::Clustered {
         entry.schema.pk_index.map(|c| &entry.schema.columns[c])
     } else {
         None
     };
 
-    if covering_only && filter.is_none() {
+    if covering_only && filter.is_none() && idx_def.is_plain_col_index() {
         let mut out = Vec::with_capacity(limit.unwrap_or(64).min(1024));
         let mut cutoff_prefix: Option<Vec<u8>> = None;
         BTree::visit_range(
@@ -5686,10 +5938,10 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                         return Ok(false);
                     }
                 }
-                let (vals, loc) = decode_secondary_index_key(
+                let (vals, loc) = decode_secondary_index_key_for_def(
                     sec_key,
                     &entry.schema.columns,
-                    &idx_def.columns,
+                    idx_def,
                     clustered_pk_col,
                 )?;
                 let mut row = vec![Value::Null; entry.schema.columns.len()];
@@ -5780,7 +6032,7 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                     &rid,
                     &mut leaf_hint,
                     |val_bytes| {
-                        decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, None)
+                        decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, None)
                     },
                 )?
                 .ok_or_else(|| StorageError::CorruptPage {
@@ -5799,7 +6051,7 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
             let mut out = Vec::with_capacity(rids.len());
             for rid in &rids {
                 let row_opt = BTree::get_with(pager, entry.root_page_id, rid, |val_bytes| {
-                    decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+                    decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)
                 })?
                 .ok_or_else(|| StorageError::CorruptPage {
                     page_id: entry.root_page_id,
@@ -5845,10 +6097,10 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                     return Ok(false);
                 }
             }
-            let (_, loc) = decode_secondary_index_key(
+            let (_, loc) = decode_secondary_index_key_for_def(
                 sec_key,
                 &entry.schema.columns,
-                &idx_def.columns,
+                idx_def,
                 clustered_pk_col,
             )?;
             let raw_pk = match loc {
@@ -5872,7 +6124,7 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
     let mut out = Vec::with_capacity(pk_keys.len());
     for primary_key in &pk_keys {
         let row_opt = BTree::get_with(pager, entry.root_page_id, primary_key, |val_bytes| {
-            decode_row_projected(val_bytes, &entry.schema.columns, needed_mask, filter)
+            decode_row_projected_for_schema(val_bytes, &entry.schema, needed_mask, filter)
         })?
         .ok_or_else(|| StorageError::CorruptPage {
             page_id: entry.root_page_id,
@@ -5922,6 +6174,609 @@ impl DecodedCatalog {
     }
 }
 
+fn encode_col_type_v8(col_type: ColumnType, temporal_fsp: u8) -> (u8, u32) {
+    match col_type {
+        ColumnType::Int => (COL_TYPE_INT, 0u32),
+        ColumnType::BigInt => (COL_TYPE_BIGINT, 0u32),
+        ColumnType::Double => (COL_TYPE_DOUBLE, 0u32),
+        ColumnType::Varchar(n) => (COL_TYPE_VARCHAR, n),
+        ColumnType::TinyInt => (COL_TYPE_TINYINT, 0u32),
+        ColumnType::Decimal { precision, scale } => (
+            COL_TYPE_DECIMAL,
+            (u32::from(precision) << 8) | u32::from(scale),
+        ),
+        ColumnType::Date => (COL_TYPE_DATE, 0u32),
+        ColumnType::DateTime => (COL_TYPE_DATETIME, u32::from(temporal_fsp.min(6))),
+        ColumnType::Timestamp => (COL_TYPE_TIMESTAMP, u32::from(temporal_fsp.min(6))),
+        ColumnType::Text => (COL_TYPE_TEXT, 0u32),
+        ColumnType::Json => (COL_TYPE_JSON, 0u32),
+        ColumnType::Blob => (COL_TYPE_BLOB, 0u32),
+        ColumnType::VarBinary(n) => (COL_TYPE_VARBINARY, n),
+        ColumnType::Binary(n) => (COL_TYPE_BINARY, n),
+        ColumnType::TinyIntUnsigned => (COL_TYPE_TINYINT_UNSIGNED, 0u32),
+        ColumnType::SmallInt => (COL_TYPE_SMALLINT, 0u32),
+        ColumnType::SmallIntUnsigned => (COL_TYPE_SMALLINT_UNSIGNED, 0u32),
+        ColumnType::MediumInt => (COL_TYPE_MEDIUMINT, 0u32),
+        ColumnType::MediumIntUnsigned => (COL_TYPE_MEDIUMINT_UNSIGNED, 0u32),
+        ColumnType::IntUnsigned => (COL_TYPE_INT_UNSIGNED, 0u32),
+        ColumnType::BigIntUnsigned => (COL_TYPE_BIGINT_UNSIGNED, 0u32),
+        ColumnType::Float => (COL_TYPE_FLOAT, 0u32),
+        ColumnType::Char(n) => (COL_TYPE_CHAR, n),
+        ColumnType::Time => (COL_TYPE_TIME, u32::from(temporal_fsp.min(6))),
+        ColumnType::Year => (COL_TYPE_YEAR, 0u32),
+        ColumnType::Bit(w) => (COL_TYPE_BIT, u32::from(w.clamp(1, 64))),
+        ColumnType::Enum => (COL_TYPE_ENUM, 0u32),
+        ColumnType::Set => (COL_TYPE_SET, 0u32),
+    }
+}
+
+fn decode_col_type_v8(
+    type_tag: u8,
+    type_arg: u32,
+    cname: &str,
+    catalog_root: u32,
+) -> Result<(ColumnType, u8), StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage {
+        page_id: catalog_root,
+        reason,
+    };
+    let mut temporal_fsp = 0u8;
+    let col_type = match type_tag {
+        COL_TYPE_INT => ColumnType::Int,
+        COL_TYPE_BIGINT => ColumnType::BigInt,
+        COL_TYPE_DOUBLE => ColumnType::Double,
+        COL_TYPE_VARCHAR => {
+            if type_arg == 0 || type_arg > 65_535 {
+                return Err(corrupt(format!(
+                    "invalid catalog VARCHAR length {type_arg} for column '{cname}'"
+                )));
+            }
+            ColumnType::Varchar(type_arg)
+        }
+        COL_TYPE_TINYINT => ColumnType::TinyInt,
+        COL_TYPE_DECIMAL => {
+            let precision_u32 = (type_arg >> 8) & 0xFF;
+            let scale_u32 = type_arg & 0xFF;
+            if (type_arg >> 16) != 0
+                || precision_u32 == 0
+                || precision_u32 > u32::from(MAX_DECIMAL_PRECISION)
+                || scale_u32 > precision_u32
+                || scale_u32 > u32::from(MAX_DECIMAL_SCALE)
+            {
+                return Err(corrupt(format!(
+                    "invalid catalog DECIMAL({precision_u32}, {scale_u32}) for column '{cname}'"
+                )));
+            }
+            ColumnType::Decimal {
+                precision: precision_u32 as u8,
+                scale: scale_u32 as u8,
+            }
+        }
+        COL_TYPE_DATE => ColumnType::Date,
+        COL_TYPE_DATETIME => {
+            if type_arg > 6 {
+                return Err(corrupt(format!(
+                    "invalid catalog DATETIME precision {type_arg} for column '{cname}'"
+                )));
+            }
+            temporal_fsp = type_arg as u8;
+            ColumnType::DateTime
+        }
+        COL_TYPE_TIMESTAMP => {
+            if type_arg > 6 {
+                return Err(corrupt(format!(
+                    "invalid catalog TIMESTAMP precision {type_arg} for column '{cname}'"
+                )));
+            }
+            temporal_fsp = type_arg as u8;
+            ColumnType::Timestamp
+        }
+        COL_TYPE_TEXT => ColumnType::Text,
+        COL_TYPE_JSON => ColumnType::Json,
+        COL_TYPE_BLOB => ColumnType::Blob,
+        COL_TYPE_VARBINARY => {
+            if type_arg == 0 || type_arg > 65_535 {
+                return Err(corrupt(format!(
+                    "invalid catalog VARBINARY length {type_arg} for column '{cname}'"
+                )));
+            }
+            ColumnType::VarBinary(type_arg)
+        }
+        COL_TYPE_BINARY => {
+            if type_arg == 0 || type_arg > 255 {
+                return Err(corrupt(format!(
+                    "invalid catalog BINARY length {type_arg} for column '{cname}'"
+                )));
+            }
+            ColumnType::Binary(type_arg)
+        }
+        COL_TYPE_TINYINT_UNSIGNED => ColumnType::TinyIntUnsigned,
+        COL_TYPE_SMALLINT => ColumnType::SmallInt,
+        COL_TYPE_SMALLINT_UNSIGNED => ColumnType::SmallIntUnsigned,
+        COL_TYPE_MEDIUMINT => ColumnType::MediumInt,
+        COL_TYPE_MEDIUMINT_UNSIGNED => ColumnType::MediumIntUnsigned,
+        COL_TYPE_INT_UNSIGNED => ColumnType::IntUnsigned,
+        COL_TYPE_BIGINT_UNSIGNED => ColumnType::BigIntUnsigned,
+        COL_TYPE_FLOAT => ColumnType::Float,
+        COL_TYPE_CHAR => {
+            if type_arg > 255 {
+                return Err(corrupt(format!(
+                    "invalid catalog CHAR length {type_arg} for column '{cname}'"
+                )));
+            }
+            ColumnType::Char(type_arg)
+        }
+        COL_TYPE_TIME => {
+            if type_arg > 6 {
+                return Err(corrupt(format!(
+                    "invalid catalog TIME precision {type_arg} for column '{cname}'"
+                )));
+            }
+            temporal_fsp = type_arg as u8;
+            ColumnType::Time
+        }
+        COL_TYPE_YEAR => ColumnType::Year,
+        COL_TYPE_BIT => {
+            if type_arg == 0 || type_arg > 64 {
+                return Err(corrupt(format!(
+                    "invalid catalog BIT width {type_arg} for column '{cname}'"
+                )));
+            }
+            ColumnType::Bit(type_arg as u8)
+        }
+        COL_TYPE_ENUM => ColumnType::Enum,
+        COL_TYPE_SET => ColumnType::Set,
+        other => {
+            return Err(corrupt(format!(
+                "unknown column type tag {other} for column '{cname}'"
+            )));
+        }
+    };
+    Ok((col_type, temporal_fsp))
+}
+
+fn encode_catalog_ext_tlvs(
+    out: &mut Vec<u8>,
+    entries: &BTreeMap<String, CatalogEntry>,
+) -> Result<(), StorageError> {
+    let mut sections: Vec<(u16, Vec<u8>)> = Vec::new();
+
+    // 0x0001: generated columns (sparse)
+    let mut gen_items: Vec<(&str, u16, &GeneratedColDef)> = Vec::new();
+    for (storage_key, entry) in entries {
+        for (col_idx, col) in entry.schema.columns.iter().enumerate() {
+            if let Some(ref g) = col.generated {
+                let cidx = u16::try_from(col_idx).map_err(|_| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("generated column index {col_idx} exceeds u16::MAX"),
+                })?;
+                gen_items.push((storage_key.as_str(), cidx, g));
+            }
+        }
+    }
+    if !gen_items.is_empty() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(gen_items.len() as u32).to_le_bytes());
+        for (skey, cidx, g) in gen_items {
+            let kb = skey.as_bytes();
+            let klen = u16::try_from(kb.len()).map_err(|_| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("storage key '{skey}' length exceeds u16::MAX"),
+            })?;
+            buf.extend_from_slice(&klen.to_le_bytes());
+            buf.extend_from_slice(kb);
+            buf.extend_from_slice(&cidx.to_le_bytes());
+            buf.push(g.storage as u8);
+            let eb = g.expr_sql.as_bytes();
+            let elen = u32::try_from(eb.len()).map_err(|_| StorageError::CorruptPage {
+                page_id: 0,
+                reason: "generated column expression length exceeds u32::MAX".to_owned(),
+            })?;
+            buf.extend_from_slice(&elen.to_le_bytes());
+            buf.extend_from_slice(eb);
+        }
+        sections.push((CATALOG_EXT_GENERATED_COLUMNS, buf));
+    }
+
+    // 0x0002: sparse non-plain index metadata (prefix, functional/expression, or FULLTEXT)
+    let mut idx_items: Vec<(&str, u16, &IndexDef)> = Vec::new();
+    for (storage_key, entry) in entries {
+        for (idx_pos, idx) in entry.schema.indexes.iter().enumerate() {
+            if !idx.is_plain_col_index() {
+                let ipos = u16::try_from(idx_pos).map_err(|_| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("index position {idx_pos} exceeds u16::MAX"),
+                })?;
+                idx_items.push((storage_key.as_str(), ipos, idx));
+            }
+        }
+    }
+    if !idx_items.is_empty() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(idx_items.len() as u32).to_le_bytes());
+        for (skey, ipos, idx) in idx_items {
+            let kb = skey.as_bytes();
+            let klen = u16::try_from(kb.len()).map_err(|_| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("storage key '{skey}' length exceeds u16::MAX"),
+            })?;
+            buf.extend_from_slice(&klen.to_le_bytes());
+            buf.extend_from_slice(kb);
+            buf.extend_from_slice(&ipos.to_le_bytes());
+            buf.push(idx.kind as u8);
+            let pcount =
+                u16::try_from(idx.key_parts.len()).map_err(|_| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("index '{}' key_parts count exceeds u16::MAX", idx.name),
+                })?;
+            buf.extend_from_slice(&pcount.to_le_bytes());
+            for part in &idx.key_parts {
+                match part {
+                    IndexKeyPart::Column {
+                        col_idx,
+                        prefix_len,
+                    } => {
+                        buf.push(0u8);
+                        let cidx =
+                            u16::try_from(*col_idx).map_err(|_| StorageError::CorruptPage {
+                                page_id: 0,
+                                reason: format!("index column index {col_idx} exceeds u16::MAX"),
+                            })?;
+                        buf.extend_from_slice(&cidx.to_le_bytes());
+                        buf.extend_from_slice(&prefix_len.unwrap_or(0).to_le_bytes());
+                    }
+                    IndexKeyPart::Expr {
+                        expr_sql,
+                        inferred_type,
+                        collation,
+                    } => {
+                        buf.push(1u8);
+                        let eb = expr_sql.as_bytes();
+                        let elen =
+                            u32::try_from(eb.len()).map_err(|_| StorageError::CorruptPage {
+                                page_id: 0,
+                                reason: "functional index expression length exceeds u32::MAX"
+                                    .to_owned(),
+                            })?;
+                        buf.extend_from_slice(&elen.to_le_bytes());
+                        buf.extend_from_slice(eb);
+                        let (type_tag, type_arg) = encode_col_type_v8(*inferred_type, 0);
+                        buf.push(type_tag);
+                        buf.extend_from_slice(&type_arg.to_le_bytes());
+                        buf.extend_from_slice(&collation.wire_id().to_le_bytes());
+                    }
+                }
+            }
+        }
+        sections.push((CATALOG_EXT_INDEX_METADATA, buf));
+    }
+
+    // 0x0004: column comments (sparse)
+    let mut cmt_items: Vec<(&str, u16, &str)> = Vec::new();
+    for (storage_key, entry) in entries {
+        for (col_idx, col) in entry.schema.columns.iter().enumerate() {
+            if let Some(ref c) = col.comment
+                && !c.is_empty()
+            {
+                let cidx = u16::try_from(col_idx).map_err(|_| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("comment column index {col_idx} exceeds u16::MAX"),
+                })?;
+                cmt_items.push((storage_key.as_str(), cidx, c.as_str()));
+            }
+        }
+    }
+    if !cmt_items.is_empty() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(cmt_items.len() as u32).to_le_bytes());
+        for (skey, cidx, comment) in cmt_items {
+            let kb = skey.as_bytes();
+            let klen = u16::try_from(kb.len()).map_err(|_| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("storage key '{skey}' length exceeds u16::MAX"),
+            })?;
+            buf.extend_from_slice(&klen.to_le_bytes());
+            buf.extend_from_slice(kb);
+            buf.extend_from_slice(&cidx.to_le_bytes());
+            let cb = comment.as_bytes();
+            let clen = u32::try_from(cb.len()).map_err(|_| StorageError::CorruptPage {
+                page_id: 0,
+                reason: "column comment length exceeds u32::MAX".to_owned(),
+            })?;
+            buf.extend_from_slice(&clen.to_le_bytes());
+            buf.extend_from_slice(cb);
+        }
+        sections.push((CATALOG_EXT_COLUMN_COMMENTS, buf));
+    }
+
+    out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+    for (tag, payload) in sections {
+        out.extend_from_slice(&tag.to_le_bytes());
+        let plen = u32::try_from(payload.len()).map_err(|_| StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("catalog TLV section 0x{tag:04x} exceeds u32::MAX"),
+        })?;
+        out.extend_from_slice(&plen.to_le_bytes());
+        out.extend_from_slice(&payload);
+    }
+    Ok(())
+}
+
+fn decode_catalog_ext_tlvs(
+    bytes: &[u8],
+    pos: &mut usize,
+    entries: &mut BTreeMap<String, CatalogEntry>,
+    catalog_root: u32,
+) -> Result<(), StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage {
+        page_id: catalog_root,
+        reason,
+    };
+    fn read_slice<'a>(
+        buf: &'a [u8],
+        cursor: &mut usize,
+        n: usize,
+        catalog_root: u32,
+    ) -> Result<&'a [u8], StorageError> {
+        let end = cursor
+            .checked_add(n)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: catalog_root,
+                reason: "catalog TLV offset overflow".to_owned(),
+            })?;
+        let slice = buf
+            .get(*cursor..end)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: catalog_root,
+                reason: format!("catalog TLV truncated at offset {}", *cursor),
+            })?;
+        *cursor = end;
+        Ok(slice)
+    }
+    macro_rules! read_from {
+        ($buf:expr, $cur:expr, $n:expr) => {
+            read_slice($buf, $cur, $n, catalog_root)
+        };
+    }
+
+    let sec_count_b = read_from!(bytes, pos, 4)?;
+    let sec_count = u32::from_le_bytes([
+        sec_count_b[0],
+        sec_count_b[1],
+        sec_count_b[2],
+        sec_count_b[3],
+    ]) as usize;
+    let remaining = bytes.len() - *pos;
+    if sec_count > remaining / 6 {
+        return Err(corrupt(format!(
+            "catalog TLV section count {sec_count} exceeds remaining {remaining} bytes"
+        )));
+    }
+    let mut seen_tags = HashSet::with_capacity(sec_count);
+    for _ in 0..sec_count {
+        let tag_b = read_from!(bytes, pos, 2)?;
+        let tag = u16::from_le_bytes([tag_b[0], tag_b[1]]);
+        if !seen_tags.insert(tag) {
+            return Err(corrupt(format!(
+                "duplicate catalog TLV section tag 0x{tag:04x}"
+            )));
+        }
+        let plen_b = read_from!(bytes, pos, 4)?;
+        let plen = u32::from_le_bytes([plen_b[0], plen_b[1], plen_b[2], plen_b[3]]) as usize;
+        let payload = read_from!(bytes, pos, plen)?;
+        let mut tp = 0usize;
+        match tag {
+            CATALOG_EXT_GENERATED_COLUMNS => {
+                let cnt_b = read_from!(payload, &mut tp, 4)?;
+                let cnt = u32::from_le_bytes([cnt_b[0], cnt_b[1], cnt_b[2], cnt_b[3]]) as usize;
+                if cnt > (payload.len() - tp) / 9 {
+                    return Err(corrupt(format!(
+                        "generated column TLV count {cnt} exceeds payload bounds"
+                    )));
+                }
+                let mut seen = HashSet::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let klen_b = read_from!(payload, &mut tp, 2)?;
+                    let klen = u16::from_le_bytes([klen_b[0], klen_b[1]]) as usize;
+                    let skey = std::str::from_utf8(read_from!(payload, &mut tp, klen)?)
+                        .map_err(|e| corrupt(format!("invalid UTF-8 key in TLV 0x0001: {e}")))?;
+                    let cidx_b = read_from!(payload, &mut tp, 2)?;
+                    let cidx = u16::from_le_bytes([cidx_b[0], cidx_b[1]]) as usize;
+                    if !seen.insert((skey, cidx)) {
+                        return Err(corrupt(format!(
+                            "duplicate generated column entry for '{skey}' col {cidx}"
+                        )));
+                    }
+                    let skind_raw = read_from!(payload, &mut tp, 1)?[0];
+                    let storage = GeneratedStorage::from_u8(skind_raw).ok_or_else(|| {
+                        corrupt(format!(
+                            "invalid generated storage kind {skind_raw} for '{skey}' col {cidx}"
+                        ))
+                    })?;
+                    let elen_b = read_from!(payload, &mut tp, 4)?;
+                    let elen =
+                        u32::from_le_bytes([elen_b[0], elen_b[1], elen_b[2], elen_b[3]]) as usize;
+                    let expr_sql = std::str::from_utf8(read_from!(payload, &mut tp, elen)?)
+                        .map_err(|e| corrupt(format!("invalid UTF-8 expr in TLV 0x0001: {e}")))?
+                        .to_owned();
+                    let entry = entries.get_mut(skey).ok_or_else(|| {
+                        corrupt(format!("TLV 0x0001 references unknown table '{skey}'"))
+                    })?;
+                    let col = entry.schema.columns.get_mut(cidx).ok_or_else(|| {
+                        corrupt(format!(
+                            "TLV 0x0001 column index {cidx} out of bounds for '{skey}'"
+                        ))
+                    })?;
+                    col.generated = Some(GeneratedColDef { expr_sql, storage });
+                }
+            }
+            CATALOG_EXT_INDEX_METADATA => {
+                let cnt_b = read_from!(payload, &mut tp, 4)?;
+                let cnt = u32::from_le_bytes([cnt_b[0], cnt_b[1], cnt_b[2], cnt_b[3]]) as usize;
+                if cnt > (payload.len() - tp) / 7 {
+                    return Err(corrupt(format!(
+                        "index metadata TLV count {cnt} exceeds payload bounds"
+                    )));
+                }
+                let mut seen = HashSet::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let klen_b = read_from!(payload, &mut tp, 2)?;
+                    let klen = u16::from_le_bytes([klen_b[0], klen_b[1]]) as usize;
+                    let skey = std::str::from_utf8(read_from!(payload, &mut tp, klen)?)
+                        .map_err(|e| corrupt(format!("invalid UTF-8 key in TLV 0x0002: {e}")))?;
+                    let ipos_b = read_from!(payload, &mut tp, 2)?;
+                    let ipos = u16::from_le_bytes([ipos_b[0], ipos_b[1]]) as usize;
+                    if !seen.insert((skey, ipos)) {
+                        return Err(corrupt(format!(
+                            "duplicate index metadata entry for '{skey}' index {ipos}"
+                        )));
+                    }
+                    let kind_raw = read_from!(payload, &mut tp, 1)?[0];
+                    let kind = IndexKind::from_u8(kind_raw).ok_or_else(|| {
+                        corrupt(format!(
+                            "invalid index kind {kind_raw} for '{skey}' index {ipos}"
+                        ))
+                    })?;
+                    let pcnt_b = read_from!(payload, &mut tp, 2)?;
+                    let pcnt = u16::from_le_bytes([pcnt_b[0], pcnt_b[1]]) as usize;
+                    if pcnt == 0 {
+                        return Err(corrupt(format!(
+                            "TLV 0x0002 index '{skey}'[{ipos}] has 0 key parts"
+                        )));
+                    }
+                    let col_len = entries
+                        .get(skey)
+                        .ok_or_else(|| {
+                            corrupt(format!("TLV 0x0002 references unknown table '{skey}'"))
+                        })?
+                        .schema
+                        .columns
+                        .len();
+                    let mut parts = Vec::with_capacity(pcnt);
+                    for _ in 0..pcnt {
+                        let ptag = read_from!(payload, &mut tp, 1)?[0];
+                        match ptag {
+                            0 => {
+                                let cidx_b = read_from!(payload, &mut tp, 2)?;
+                                let cidx = u16::from_le_bytes([cidx_b[0], cidx_b[1]]) as usize;
+                                if cidx >= col_len {
+                                    return Err(corrupt(format!(
+                                        "TLV 0x0002 column index {cidx} out of bounds for '{skey}'"
+                                    )));
+                                }
+                                let pl_b = read_from!(payload, &mut tp, 4)?;
+                                let pl_raw =
+                                    u32::from_le_bytes([pl_b[0], pl_b[1], pl_b[2], pl_b[3]]);
+                                parts.push(IndexKeyPart::Column {
+                                    col_idx: cidx,
+                                    prefix_len: if pl_raw == 0 { None } else { Some(pl_raw) },
+                                });
+                            }
+                            1 => {
+                                let elen_b = read_from!(payload, &mut tp, 4)?;
+                                let elen = u32::from_le_bytes([
+                                    elen_b[0], elen_b[1], elen_b[2], elen_b[3],
+                                ]) as usize;
+                                let expr_sql =
+                                    std::str::from_utf8(read_from!(payload, &mut tp, elen)?)
+                                        .map_err(|e| {
+                                            corrupt(format!(
+                                                "invalid UTF-8 expr in TLV 0x0002: {e}"
+                                            ))
+                                        })?
+                                        .to_owned();
+                                let ttag = read_from!(payload, &mut tp, 1)?[0];
+                                let targ_b = read_from!(payload, &mut tp, 4)?;
+                                let targ = u32::from_le_bytes([
+                                    targ_b[0], targ_b[1], targ_b[2], targ_b[3],
+                                ]);
+                                let (inferred_type, _) =
+                                    decode_col_type_v8(ttag, targ, &expr_sql, catalog_root)?;
+                                let cid_b = read_from!(payload, &mut tp, 2)?;
+                                let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
+                                let collation = Collation::from_wire_id(cid).ok_or_else(|| {
+                                    corrupt(format!(
+                                        "unknown collation wire ID {cid} in TLV 0x0002"
+                                    ))
+                                })?;
+                                parts.push(IndexKeyPart::Expr {
+                                    expr_sql,
+                                    inferred_type,
+                                    collation,
+                                });
+                            }
+                            other => {
+                                return Err(corrupt(format!(
+                                    "unknown index key part tag {other} in TLV 0x0002"
+                                )));
+                            }
+                        }
+                    }
+                    let entry = entries.get_mut(skey).expect("checked exists");
+                    let idx = entry.schema.indexes.get_mut(ipos).ok_or_else(|| {
+                        corrupt(format!(
+                            "TLV 0x0002 index position {ipos} out of bounds for '{skey}'"
+                        ))
+                    })?;
+                    idx.kind = kind;
+                    idx.key_parts = parts;
+                    idx.sync_columns_from_key_parts();
+                }
+            }
+            CATALOG_EXT_COLUMN_COMMENTS => {
+                let cnt_b = read_from!(payload, &mut tp, 4)?;
+                let cnt = u32::from_le_bytes([cnt_b[0], cnt_b[1], cnt_b[2], cnt_b[3]]) as usize;
+                if cnt > (payload.len() - tp) / 8 {
+                    return Err(corrupt(format!(
+                        "column comment TLV count {cnt} exceeds payload bounds"
+                    )));
+                }
+                let mut seen = HashSet::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let klen_b = read_from!(payload, &mut tp, 2)?;
+                    let klen = u16::from_le_bytes([klen_b[0], klen_b[1]]) as usize;
+                    let skey = std::str::from_utf8(read_from!(payload, &mut tp, klen)?)
+                        .map_err(|e| corrupt(format!("invalid UTF-8 key in TLV 0x0004: {e}")))?;
+                    let cidx_b = read_from!(payload, &mut tp, 2)?;
+                    let cidx = u16::from_le_bytes([cidx_b[0], cidx_b[1]]) as usize;
+                    if !seen.insert((skey, cidx)) {
+                        return Err(corrupt(format!(
+                            "duplicate column comment entry for '{skey}' col {cidx}"
+                        )));
+                    }
+                    let clen_b = read_from!(payload, &mut tp, 4)?;
+                    let clen =
+                        u32::from_le_bytes([clen_b[0], clen_b[1], clen_b[2], clen_b[3]]) as usize;
+                    let comment = std::str::from_utf8(read_from!(payload, &mut tp, clen)?)
+                        .map_err(|e| corrupt(format!("invalid UTF-8 comment in TLV 0x0004: {e}")))?
+                        .to_owned();
+                    let entry = entries.get_mut(skey).ok_or_else(|| {
+                        corrupt(format!("TLV 0x0004 references unknown table '{skey}'"))
+                    })?;
+                    let col = entry.schema.columns.get_mut(cidx).ok_or_else(|| {
+                        corrupt(format!(
+                            "TLV 0x0004 column index {cidx} out of bounds for '{skey}'"
+                        ))
+                    })?;
+                    col.comment = Some(comment);
+                }
+            }
+            other => {
+                return Err(corrupt(format!(
+                    "unknown catalog TLV section tag 0x{other:04x}"
+                )));
+            }
+        }
+        if tp != payload.len() {
+            return Err(corrupt(format!(
+                "trailing {} bytes in catalog TLV section 0x{tag:04x}",
+                payload.len() - tp
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_catalog(
     entries: &BTreeMap<String, CatalogEntry>,
@@ -5963,39 +6818,7 @@ fn encode_catalog(
             out.extend_from_slice(&(col_name.len() as u16).to_le_bytes());
             out.extend_from_slice(col_name);
 
-            let (type_tag, type_arg) = match col.col_type {
-                ColumnType::Int => (COL_TYPE_INT, 0u32),
-                ColumnType::BigInt => (COL_TYPE_BIGINT, 0u32),
-                ColumnType::Double => (COL_TYPE_DOUBLE, 0u32),
-                ColumnType::Varchar(n) => (COL_TYPE_VARCHAR, n),
-                ColumnType::TinyInt => (COL_TYPE_TINYINT, 0u32),
-                ColumnType::Decimal { precision, scale } => (
-                    COL_TYPE_DECIMAL,
-                    (u32::from(precision) << 8) | u32::from(scale),
-                ),
-                ColumnType::Date => (COL_TYPE_DATE, 0u32),
-                ColumnType::DateTime => (COL_TYPE_DATETIME, u32::from(col.temporal_fsp.min(6))),
-                ColumnType::Timestamp => (COL_TYPE_TIMESTAMP, u32::from(col.temporal_fsp.min(6))),
-                ColumnType::Text => (COL_TYPE_TEXT, 0u32),
-                ColumnType::Json => (COL_TYPE_JSON, 0u32),
-                ColumnType::Blob => (COL_TYPE_BLOB, 0u32),
-                ColumnType::VarBinary(n) => (COL_TYPE_VARBINARY, n),
-                ColumnType::Binary(n) => (COL_TYPE_BINARY, n),
-                ColumnType::TinyIntUnsigned => (COL_TYPE_TINYINT_UNSIGNED, 0u32),
-                ColumnType::SmallInt => (COL_TYPE_SMALLINT, 0u32),
-                ColumnType::SmallIntUnsigned => (COL_TYPE_SMALLINT_UNSIGNED, 0u32),
-                ColumnType::MediumInt => (COL_TYPE_MEDIUMINT, 0u32),
-                ColumnType::MediumIntUnsigned => (COL_TYPE_MEDIUMINT_UNSIGNED, 0u32),
-                ColumnType::IntUnsigned => (COL_TYPE_INT_UNSIGNED, 0u32),
-                ColumnType::BigIntUnsigned => (COL_TYPE_BIGINT_UNSIGNED, 0u32),
-                ColumnType::Float => (COL_TYPE_FLOAT, 0u32),
-                ColumnType::Char(n) => (COL_TYPE_CHAR, n),
-                ColumnType::Time => (COL_TYPE_TIME, u32::from(col.temporal_fsp.min(6))),
-                ColumnType::Year => (COL_TYPE_YEAR, 0u32),
-                ColumnType::Bit(w) => (COL_TYPE_BIT, u32::from(w.clamp(1, 64))),
-                ColumnType::Enum => (COL_TYPE_ENUM, 0u32),
-                ColumnType::Set => (COL_TYPE_SET, 0u32),
-            };
+            let (type_tag, type_arg) = encode_col_type_v8(col.col_type, col.temporal_fsp);
             out.push(type_tag);
             out.extend_from_slice(&type_arg.to_le_bytes());
 
@@ -6283,6 +7106,9 @@ fn encode_catalog(
         out.push(tag);
     }
 
+    // Catalog v11+: extensible TLV section directory (generated cols, non-plain index meta, comments).
+    encode_catalog_ext_tlvs(&mut out, entries)?;
+
     Ok(out)
 }
 
@@ -6427,118 +7253,8 @@ fn decode_catalog(
             let type_arg_b = read_exact_slice(&mut pos, 4)?;
             let type_arg =
                 u32::from_le_bytes([type_arg_b[0], type_arg_b[1], type_arg_b[2], type_arg_b[3]]);
-            let mut temporal_fsp = 0u8;
-            let col_type = match type_tag {
-                COL_TYPE_INT => ColumnType::Int,
-                COL_TYPE_BIGINT => ColumnType::BigInt,
-                COL_TYPE_DOUBLE => ColumnType::Double,
-                COL_TYPE_VARCHAR => {
-                    if type_arg == 0 || type_arg > 65_535 {
-                        return Err(corrupt(format!(
-                            "invalid catalog VARCHAR length {type_arg} for column '{cname}'"
-                        )));
-                    }
-                    ColumnType::Varchar(type_arg)
-                }
-                COL_TYPE_TINYINT => ColumnType::TinyInt,
-                COL_TYPE_DECIMAL => {
-                    let precision_u32 = (type_arg >> 8) & 0xFF;
-                    let scale_u32 = type_arg & 0xFF;
-                    if (type_arg >> 16) != 0
-                        || precision_u32 == 0
-                        || precision_u32 > u32::from(MAX_DECIMAL_PRECISION)
-                        || scale_u32 > precision_u32
-                        || scale_u32 > u32::from(MAX_DECIMAL_SCALE)
-                    {
-                        return Err(corrupt(format!(
-                            "invalid catalog DECIMAL({precision_u32}, {scale_u32}) for column '{cname}'"
-                        )));
-                    }
-                    ColumnType::Decimal {
-                        precision: precision_u32 as u8,
-                        scale: scale_u32 as u8,
-                    }
-                }
-                COL_TYPE_DATE => ColumnType::Date,
-                COL_TYPE_DATETIME => {
-                    if type_arg > 6 {
-                        return Err(corrupt(format!(
-                            "invalid catalog DATETIME precision {type_arg} for column '{cname}'"
-                        )));
-                    }
-                    temporal_fsp = type_arg as u8;
-                    ColumnType::DateTime
-                }
-                COL_TYPE_TIMESTAMP => {
-                    if type_arg > 6 {
-                        return Err(corrupt(format!(
-                            "invalid catalog TIMESTAMP precision {type_arg} for column '{cname}'"
-                        )));
-                    }
-                    temporal_fsp = type_arg as u8;
-                    ColumnType::Timestamp
-                }
-                COL_TYPE_TEXT => ColumnType::Text,
-                COL_TYPE_JSON => ColumnType::Json,
-                COL_TYPE_BLOB => ColumnType::Blob,
-                COL_TYPE_VARBINARY => {
-                    if type_arg == 0 || type_arg > 65_535 {
-                        return Err(corrupt(format!(
-                            "invalid catalog VARBINARY length {type_arg} for column '{cname}'"
-                        )));
-                    }
-                    ColumnType::VarBinary(type_arg)
-                }
-                COL_TYPE_BINARY => {
-                    if type_arg == 0 || type_arg > 255 {
-                        return Err(corrupt(format!(
-                            "invalid catalog BINARY length {type_arg} for column '{cname}'"
-                        )));
-                    }
-                    ColumnType::Binary(type_arg)
-                }
-                COL_TYPE_TINYINT_UNSIGNED => ColumnType::TinyIntUnsigned,
-                COL_TYPE_SMALLINT => ColumnType::SmallInt,
-                COL_TYPE_SMALLINT_UNSIGNED => ColumnType::SmallIntUnsigned,
-                COL_TYPE_MEDIUMINT => ColumnType::MediumInt,
-                COL_TYPE_MEDIUMINT_UNSIGNED => ColumnType::MediumIntUnsigned,
-                COL_TYPE_INT_UNSIGNED => ColumnType::IntUnsigned,
-                COL_TYPE_BIGINT_UNSIGNED => ColumnType::BigIntUnsigned,
-                COL_TYPE_FLOAT => ColumnType::Float,
-                COL_TYPE_CHAR => {
-                    if type_arg > 255 {
-                        return Err(corrupt(format!(
-                            "invalid catalog CHAR length {type_arg} for column '{cname}'"
-                        )));
-                    }
-                    ColumnType::Char(type_arg)
-                }
-                COL_TYPE_TIME => {
-                    if type_arg > 6 {
-                        return Err(corrupt(format!(
-                            "invalid catalog TIME precision {type_arg} for column '{cname}'"
-                        )));
-                    }
-                    temporal_fsp = type_arg as u8;
-                    ColumnType::Time
-                }
-                COL_TYPE_YEAR => ColumnType::Year,
-                COL_TYPE_BIT => {
-                    if type_arg == 0 || type_arg > 64 {
-                        return Err(corrupt(format!(
-                            "invalid catalog BIT width {type_arg} for column '{cname}'"
-                        )));
-                    }
-                    ColumnType::Bit(type_arg as u8)
-                }
-                COL_TYPE_ENUM => ColumnType::Enum,
-                COL_TYPE_SET => ColumnType::Set,
-                other => {
-                    return Err(corrupt(format!(
-                        "unknown column type tag {other} for column '{cname}'"
-                    )));
-                }
-            };
+            let (col_type, temporal_fsp) =
+                decode_col_type_v8(type_tag, type_arg, &cname, catalog_root)?;
 
             let flags = read_exact_slice(&mut pos, 1)?[0];
             let default_ts_fsp =
@@ -6629,6 +7345,8 @@ fn decode_catalog(
                 zerofill,
                 display_width,
                 enum_values,
+                generated: None,
+                comment: None,
             });
         }
 
@@ -6679,7 +7397,7 @@ fn decode_catalog(
                 }
                 let icol_count_b = read_exact_slice(&mut pos, 2)?;
                 let icol_count = u16::from_le_bytes([icol_count_b[0], icol_count_b[1]]) as usize;
-                if icol_count == 0 {
+                if icol_count == 0 && ver < CATALOG_FORMAT_VERSION_V11 {
                     return Err(corrupt(format!(
                         "catalog index '{name}.{iname}' has 0 columns"
                     )));
@@ -6695,12 +7413,7 @@ fn decode_catalog(
                     }
                     icols.push(cidx);
                 }
-                indexes.push(IndexDef {
-                    name: iname,
-                    columns: icols,
-                    unique: unique_b == 1,
-                    root_page_id: iroot,
-                });
+                indexes.push(IndexDef::plain(iname, icols, unique_b == 1, iroot));
             }
         }
 
@@ -7290,7 +8003,7 @@ fn decode_catalog(
         table_stats = decoded_stats;
     }
 
-    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+    if ver >= CATALOG_FORMAT_VERSION_V10 && pos < bytes.len() {
         let cv_count_b = read_exact_slice(&mut pos, 4)?;
         let cv_count =
             u32::from_le_bytes([cv_count_b[0], cv_count_b[1], cv_count_b[2], cv_count_b[3]])
@@ -7334,6 +8047,21 @@ fn decode_catalog(
             };
             v.check_option = opt;
             v.temptable = tag == 4;
+        }
+    }
+
+    if ver >= CATALOG_FORMAT_VERSION_V11 {
+        decode_catalog_ext_tlvs(bytes, &mut pos, &mut entries, catalog_root)?;
+    }
+
+    for (skey, entry) in &entries {
+        for idx in &entry.schema.indexes {
+            if idx.key_parts.is_empty() {
+                return Err(corrupt(format!(
+                    "catalog index '{skey}.{}' has 0 key parts",
+                    idx.name
+                )));
+            }
         }
     }
 
@@ -7586,6 +8314,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "active".to_owned(),
@@ -7600,6 +8330,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "amount".to_owned(),
@@ -7617,6 +8349,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "order_date".to_owned(),
@@ -7631,6 +8365,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "updated_at".to_owned(),
@@ -7645,6 +8381,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "created_at".to_owned(),
@@ -7659,6 +8397,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "notes".to_owned(),
@@ -7673,6 +8413,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
             ],
             pk_index: Some(0),
@@ -7730,6 +8472,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -7744,6 +8488,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -7758,6 +8504,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
             ],
             pk_index: None,
@@ -7795,6 +8543,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             }],
             pk_index: None,
             pk_columns: Vec::new(),
@@ -7851,8 +8601,13 @@ mod tests {
             &BTreeMap::new(),
         )
         .expect("encode v7");
-        // Verify V9 -> V10 upgrade cleanly preserves empty check_option defaults.
-        let mut v9 = encoded_v7[..encoded_v7.len() - 4].to_vec();
+        // Verify V10 -> V11 upgrade preserves empty generated columns, index metadata, and comments.
+        let mut v10 = encoded_v7[..encoded_v7.len() - 4].to_vec();
+        v10[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V10.to_le_bytes());
+        let decoded_v10 = decode_catalog(&v10, 8, 1).expect("upgrade V10 catalog");
+        assert_eq!(decoded_v10.entries, v5_entries);
+        // Verify V9 -> V11 upgrade cleanly preserves empty check_option defaults.
+        let mut v9 = encoded_v7[..encoded_v7.len() - 8].to_vec();
         v9[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V9.to_le_bytes());
         let decoded_v9 = decode_catalog(&v9, 8, 1).expect("upgrade V9 catalog");
         assert_eq!(decoded_v9.entries, v5_entries);
@@ -7863,9 +8618,9 @@ mod tests {
                 .all(|v| v.check_option == crate::ast::ViewCheckOption::None)
         );
 
-        // V8 has the same column and table metadata as V10, without the trailing
-        // four-byte counts for empty statistics and view check_option sections.
-        let mut v8 = encoded_v7[..encoded_v7.len() - 8].to_vec();
+        // V8 has the same column and table metadata as V11, without the trailing
+        // four-byte counts for empty statistics, view check_option, and TLV sections.
+        let mut v8 = encoded_v7[..encoded_v7.len() - 12].to_vec();
         v8[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V8.to_le_bytes());
         let decoded_v8 = decode_catalog(&v8, 8, 1).expect("upgrade V8 catalog");
         assert_eq!(decoded_v8.entries, v5_entries);
@@ -7873,6 +8628,151 @@ mod tests {
 
         let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
         assert_eq!(decoded_v7.entries, v5_entries);
+
+        // Verify V11 TLV round-trip (generated cols, prefix/functional/fulltext index metadata, comments)
+        // and fail-closed corrupt-TLV rejection.
+        {
+            let mut tlv_entries = v5_entries.clone();
+            let ord = tlv_entries.get_mut("orders").expect("orders");
+            ord.schema.columns[6].comment = Some("free-form memo".to_owned());
+            ord.schema.columns[1].generated = Some(GeneratedColDef {
+                expr_sql: "id > 0".to_owned(),
+                storage: GeneratedStorage::Virtual,
+            });
+            ord.schema.indexes.push(IndexDef {
+                name: "idx_notes_pfx".to_owned(),
+                columns: vec![6],
+                unique: false,
+                root_page_id: 2,
+                kind: IndexKind::BTree,
+                key_parts: vec![IndexKeyPart::Column {
+                    col_idx: 6,
+                    prefix_len: Some(16),
+                }],
+            });
+            ord.schema.indexes.push(IndexDef {
+                name: "idx_fn_abs".to_owned(),
+                columns: Vec::new(),
+                unique: false,
+                root_page_id: 3,
+                kind: IndexKind::BTree,
+                key_parts: vec![IndexKeyPart::Expr {
+                    expr_sql: "ABS(id)".to_owned(),
+                    inferred_type: ColumnType::BigInt,
+                    collation: Collation::Binary,
+                }],
+            });
+            ord.schema.indexes.push(IndexDef {
+                name: "ft_notes".to_owned(),
+                columns: vec![6],
+                unique: false,
+                root_page_id: 4,
+                kind: IndexKind::Fulltext,
+                key_parts: vec![IndexKeyPart::Column {
+                    col_idx: 6,
+                    prefix_len: None,
+                }],
+            });
+            let enc = encode_catalog(
+                &tlv_entries,
+                &[],
+                &v7_views,
+                None,
+                &default_dbs,
+                &BTreeMap::new(),
+                true,
+                &BTreeMap::new(),
+            )
+            .expect("encode v11 tlv");
+            let dec = decode_catalog(&enc, 8, 1).expect("decode v11 tlv");
+            assert_eq!(dec.entries, tlv_entries);
+
+            // Unknown TLV tag fails closed.
+            let mut bad_tag = v10.clone();
+            bad_tag[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V11.to_le_bytes());
+            bad_tag.extend_from_slice(&1u32.to_le_bytes());
+            bad_tag.extend_from_slice(&0x9999u16.to_le_bytes());
+            bad_tag.extend_from_slice(&0u32.to_le_bytes());
+            assert!(
+                decode_catalog(&bad_tag, 8, 1)
+                    .err()
+                    .expect("unknown TLV tag")
+                    .to_string()
+                    .contains("unknown catalog TLV section tag")
+            );
+
+            // Duplicate TLV tag fails closed.
+            let mut dup_tag = v10.clone();
+            dup_tag[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V11.to_le_bytes());
+            dup_tag.extend_from_slice(&2u32.to_le_bytes());
+            for _ in 0..2 {
+                dup_tag.extend_from_slice(&CATALOG_EXT_COLUMN_COMMENTS.to_le_bytes());
+                dup_tag.extend_from_slice(&4u32.to_le_bytes());
+                dup_tag.extend_from_slice(&0u32.to_le_bytes());
+            }
+            assert!(
+                decode_catalog(&dup_tag, 8, 1)
+                    .err()
+                    .expect("duplicate TLV tag")
+                    .to_string()
+                    .contains("duplicate catalog TLV section tag")
+            );
+
+            // Trailing bytes inside TLV payload fails closed.
+            let mut trail_tlv = v10.clone();
+            trail_tlv[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V11.to_le_bytes());
+            trail_tlv.extend_from_slice(&1u32.to_le_bytes());
+            trail_tlv.extend_from_slice(&CATALOG_EXT_GENERATED_COLUMNS.to_le_bytes());
+            trail_tlv.extend_from_slice(&5u32.to_le_bytes());
+            trail_tlv.extend_from_slice(&0u32.to_le_bytes());
+            trail_tlv.push(0xAA);
+            assert!(
+                decode_catalog(&trail_tlv, 8, 1)
+                    .err()
+                    .expect("trailing TLV bytes")
+                    .to_string()
+                    .contains("trailing 1 bytes in catalog TLV section")
+            );
+
+            // V11 index with 0 columns and missing TLV 0x0002 fails closed.
+            let mut zero_idx_entries = v5_entries.clone();
+            zero_idx_entries
+                .get_mut("orders")
+                .expect("orders")
+                .schema
+                .indexes
+                .push(IndexDef {
+                    name: "empty_fn".to_owned(),
+                    columns: Vec::new(),
+                    unique: false,
+                    root_page_id: 2,
+                    kind: IndexKind::BTree,
+                    key_parts: Vec::new(),
+                });
+            let bad_zero = encode_catalog(
+                &zero_idx_entries,
+                &[],
+                &v7_views,
+                None,
+                &default_dbs,
+                &BTreeMap::new(),
+                true,
+                &BTreeMap::new(),
+            )
+            .expect("encode bad zero-part");
+            assert!(
+                decode_catalog(&bad_zero, 8, 1)
+                    .err()
+                    .expect("0 key parts must fail")
+                    .to_string()
+                    .contains("has 0 key parts")
+            );
+
+            // Truncated V11 missing ext_section_count fails closed.
+            let mut trunc_v11 = v10.clone();
+            trunc_v11[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V11.to_le_bytes());
+            assert!(decode_catalog(&trunc_v11, 8, 1).is_err());
+        }
 
         // Verify V10 check_option round-trip for Local & Cascaded, and corrupt tag / unknown /
         // duplicate view key rejection.
@@ -7907,10 +8807,10 @@ mod tests {
                 crate::ast::ViewCheckOption::Cascaded
             );
 
-            // Helper to append a raw check_option section onto the empty-section V9 prefix.
+            // Helper to append a raw check_option section onto the empty-section V9 prefix (stamped V10).
             let make_with_cv = |items: &[(&str, u8)]| {
                 let mut buf = v9.clone();
-                buf[..4].copy_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
+                buf[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V10.to_le_bytes());
                 buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
                 for (k, tag) in items {
                     buf.extend_from_slice(&(k.len() as u16).to_le_bytes());
@@ -8170,6 +9070,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "tenant_id".to_owned(),
@@ -8184,6 +9086,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -8198,6 +9102,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "email".to_owned(),
@@ -8212,16 +9118,13 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
             ],
             pk_index: None,
             pk_columns: vec![1, 2],
-            indexes: vec![IndexDef {
-                name: "idx_email".to_owned(),
-                columns: vec![3],
-                unique: true,
-                root_page_id: 0,
-            }],
+            indexes: vec![IndexDef::plain("idx_email".to_owned(), vec![3], true, 0)],
             column_defaults: vec![None, None, None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
@@ -8426,6 +9329,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "tag".to_owned(),
@@ -8440,6 +9345,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "body".to_owned(),
@@ -8454,16 +9361,13 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
             ],
             pk_index: Some(0),
             pk_columns: vec![0],
-            indexes: vec![IndexDef {
-                name: "idx_tag".to_owned(),
-                columns: vec![1],
-                unique: false,
-                root_page_id: 0,
-            }],
+            indexes: vec![IndexDef::plain("idx_tag".to_owned(), vec![1], false, 0)],
             column_defaults: vec![None, None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
@@ -8675,6 +9579,8 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        generated: None,
+                        comment: None,
                     },
                     ColumnDef {
                         name: "pad".to_owned(),
@@ -8689,6 +9595,8 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        generated: None,
+                        comment: None,
                     },
                 ],
                 pk_index: Some(0),
@@ -8750,6 +9658,8 @@ mod tests {
                             zerofill: false,
                             display_width: None,
                             enum_values: Vec::new(),
+                            generated: None,
+                            comment: None,
                         },
                         ColumnDef {
                             name: "c1".to_owned(),
@@ -8764,6 +9674,8 @@ mod tests {
                             zerofill: false,
                             display_width: None,
                             enum_values: Vec::new(),
+                            generated: None,
+                            comment: None,
                         },
                         ColumnDef {
                             name: "c2".to_owned(),
@@ -8778,6 +9690,8 @@ mod tests {
                             zerofill: false,
                             display_width: None,
                             enum_values: Vec::new(),
+                            generated: None,
+                            comment: None,
                         },
                     ],
                     pk_index: Some(0),
@@ -8863,6 +9777,8 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        generated: None,
+                        comment: None,
                     },
                     ColumnDef {
                         name: "created_at".to_owned(),
@@ -8878,6 +9794,8 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        generated: None,
+                        comment: None,
                     },
                 ],
                 pk_index: Some(0),
@@ -9041,6 +9959,8 @@ mod tests {
                         zerofill: false,
                         display_width: None,
                         enum_values: Vec::new(),
+                        generated: None,
+                        comment: None,
                     }],
                     pk_index: Some(0),
                     pk_columns: vec![0],

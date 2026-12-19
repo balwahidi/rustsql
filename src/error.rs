@@ -1359,6 +1359,151 @@ impl SqlError {
     pub fn invalid_utf8_string(message: impl Into<String>) -> Self {
         Self::new(ErrorCategory::TypeError, 1300, "HY000", message, None)
     }
+
+    // Block I1 / I2: generated columns, prefix/functional indexes, and FULLTEXT errors.
+    pub fn key_too_long(max_bytes: usize, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1071,
+            "42000",
+            format!("Specified key was too long; max key length is {max_bytes} bytes"),
+            span,
+        )
+    }
+
+    pub fn wrong_sub_part_key(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1089,
+            "HY000",
+            "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys",
+            span,
+        )
+    }
+
+    pub fn no_fulltext_index(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1191,
+            "HY000",
+            "Can't find FULLTEXT index matching the column list",
+            span,
+        )
+    }
+
+    pub fn fulltext_bad_column(column: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1283,
+            "HY000",
+            format!("Column '{column}' cannot be part of FULLTEXT index"),
+            span,
+        )
+    }
+
+    pub fn generated_col_disallowed(column: &str, reason: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3102,
+            "HY000",
+            format!(
+                "Expression of generated column '{column}' contains a disallowed function: {reason}."
+            ),
+            span,
+        )
+    }
+
+    pub fn generated_col_value_not_allowed(column: &str, table: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3105,
+            "HY000",
+            format!(
+                "The value specified for generated column '{column}' in table '{table}' is not allowed."
+            ),
+            span,
+        )
+    }
+
+    pub fn generated_col_unsupported(feature: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3106,
+            "HY000",
+            format!("'{feature}' is not supported for generated columns."),
+            span,
+        )
+    }
+
+    pub fn generated_col_dependency(column: &str, detail: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3107,
+            "HY000",
+            format!("Generated column '{column}' {detail}."),
+            span,
+        )
+    }
+
+    pub fn generated_col_drop_dep(column: &str, dep_col: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3108,
+            "HY000",
+            format!("Column '{column}' has a generated column dependency on '{dep_col}'."),
+            span,
+        )
+    }
+
+    pub fn generated_col_auto_inc(column: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3109,
+            "HY000",
+            format!("Generated column '{column}' cannot refer to auto-increment column."),
+            span,
+        )
+    }
+
+    pub fn functional_index_bad_type(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::Constraint, 3757, "HY000", message, span)
+    }
+
+    pub fn functional_index_disallowed(reason: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3758,
+            "HY000",
+            format!("Expression of functional index contains a disallowed function: {reason}."),
+            span,
+        )
+    }
+
+    pub fn functional_index_auto_inc(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3759,
+            "HY000",
+            "Functional index cannot refer to auto-increment column.",
+            span,
+        )
+    }
+
+    pub fn drop_column_used_by_functional_index(
+        column: &str,
+        index_name: &str,
+        span: Option<Span>,
+    ) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            3837,
+            "HY000",
+            format!(
+                "Column '{column}' has a functional index dependency ('{index_name}') and cannot be dropped or renamed."
+            ),
+            span,
+        )
+    }
 }
 
 impl fmt::Display for SqlError {

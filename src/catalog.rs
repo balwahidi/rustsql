@@ -23,7 +23,7 @@ use crate::storage::tx::{
 };
 use crate::storage::{
     CatalogEntry, KeyedRow, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
-    build_secondary_index_key, encode_raw_pk, select_layout_mode,
+    build_secondary_index_key_for_def, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{
     ColumnMeta, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime, format_time,
@@ -35,6 +35,38 @@ pub type InMemoryTablesAndViewsMut<'a> = (
     &'a mut BTreeMap<String, Table>,
     &'a mut BTreeMap<String, ViewDef>,
 );
+
+/// Storage mode for a generated column (`VIRTUAL` or `STORED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GeneratedStorage {
+    Virtual = 0,
+    Stored = 1,
+}
+
+impl GeneratedStorage {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Virtual),
+            1 => Some(Self::Stored),
+            _ => None,
+        }
+    }
+
+    pub const fn as_sql(self) -> &'static str {
+        match self {
+            Self::Virtual => "VIRTUAL",
+            Self::Stored => "STORED",
+        }
+    }
+}
+
+/// Persisted metadata for a generated column (`GENERATED ALWAYS AS (<expr_sql>) [VIRTUAL|STORED]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedColDef {
+    pub expr_sql: String,
+    pub storage: GeneratedStorage,
+}
 
 /// Definition of one column in a table schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,9 +83,41 @@ pub struct ColumnDef {
     pub zerofill: bool,
     pub display_width: Option<u8>,
     pub enum_values: Vec<String>,
+    pub generated: Option<GeneratedColDef>,
+    pub comment: Option<String>,
 }
 
 impl ColumnDef {
+    /// Returns `true` when this column is a `VIRTUAL` or `STORED` generated column.
+    #[inline]
+    pub fn is_generated(&self) -> bool {
+        self.generated.is_some()
+    }
+
+    /// Returns `true` when this column is a `VIRTUAL` generated column.
+    #[inline]
+    pub fn is_virtual(&self) -> bool {
+        matches!(
+            self.generated,
+            Some(GeneratedColDef {
+                storage: GeneratedStorage::Virtual,
+                ..
+            })
+        )
+    }
+
+    /// Returns `true` when this column is a `STORED` generated column.
+    #[inline]
+    pub fn is_stored(&self) -> bool {
+        matches!(
+            self.generated,
+            Some(GeneratedColDef {
+                storage: GeneratedStorage::Stored,
+                ..
+            })
+        )
+    }
+
     /// Renders the SQL data type specification for this column (used by `SHOW CREATE TABLE`,
     /// `DESCRIBE`, and `INFORMATION_SCHEMA.COLUMNS`).
     pub fn render_type_sql(&self) -> String {
@@ -206,15 +270,174 @@ fn escape_enum_set_member(m: &str) -> String {
     out
 }
 
+/// Storage / lookup kind of a secondary index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum IndexKind {
+    #[default]
+    BTree = 0,
+    Fulltext = 1,
+}
+
+impl IndexKind {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::BTree),
+            1 => Some(Self::Fulltext),
+            _ => None,
+        }
+    }
+
+    pub const fn as_sql(self) -> &'static str {
+        match self {
+            Self::BTree => "BTREE",
+            Self::Fulltext => "FULLTEXT",
+        }
+    }
+}
+
+/// One key part of a secondary/unique/functional/fulltext index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexKeyPart {
+    Column {
+        col_idx: usize,
+        prefix_len: Option<u32>,
+    },
+    Expr {
+        expr_sql: String,
+        inferred_type: ColumnType,
+        collation: Collation,
+    },
+}
+
 /// Definition of a secondary or unique index on a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexDef {
     pub name: String,
-    /// Column indices into `TableSchema::columns` in index key order.
+    /// Column indices into `TableSchema::columns` in index key order (column parts only).
     pub columns: Vec<usize>,
     pub unique: bool,
     /// Persistent B+ tree root page ID (`0` for in-memory tables).
     pub root_page_id: u32,
+    /// Index kind (`BTree` or reserved `Fulltext` for Block I2).
+    pub kind: IndexKind,
+    /// Ordered key parts (single source of truth for plain, prefix, and expression key parts).
+    pub key_parts: Vec<IndexKeyPart>,
+}
+
+impl IndexDef {
+    /// Constructs a plain B-tree index over full columns with `key_parts` kept in sync.
+    pub fn plain(name: String, columns: Vec<usize>, unique: bool, root_page_id: u32) -> Self {
+        let key_parts = columns
+            .iter()
+            .map(|&col_idx| IndexKeyPart::Column {
+                col_idx,
+                prefix_len: None,
+            })
+            .collect();
+        Self {
+            name,
+            columns,
+            unique,
+            root_page_id,
+            kind: IndexKind::BTree,
+            key_parts,
+        }
+    }
+
+    #[inline]
+    pub fn is_fulltext(&self) -> bool {
+        self.kind == IndexKind::Fulltext
+    }
+
+    #[inline]
+    pub fn has_prefix_part(&self) -> bool {
+        self.key_parts.iter().any(|p| {
+            matches!(
+                p,
+                IndexKeyPart::Column {
+                    prefix_len: Some(_),
+                    ..
+                }
+            )
+        })
+    }
+
+    #[inline]
+    pub fn has_expr_part(&self) -> bool {
+        self.key_parts
+            .iter()
+            .any(|p| matches!(p, IndexKeyPart::Expr { .. }))
+    }
+
+    #[inline]
+    pub fn is_plain_col_index(&self) -> bool {
+        self.kind == IndexKind::BTree && !self.has_prefix_part() && !self.has_expr_part()
+    }
+
+    /// Synchronizes `self.columns` with the `Column` parts inside `self.key_parts`.
+    pub fn sync_columns_from_key_parts(&mut self) {
+        self.columns = self
+            .key_parts
+            .iter()
+            .filter_map(|p| match p {
+                IndexKeyPart::Column { col_idx, .. } => Some(*col_idx),
+                IndexKeyPart::Expr { .. } => None,
+            })
+            .collect();
+    }
+
+    /// Returns all column indices referenced by either `Column` parts or `Expr` parts.
+    pub fn referenced_col_indices(&self, schema: &TableSchema) -> Vec<usize> {
+        let mut out = Vec::new();
+        for part in &self.key_parts {
+            match part {
+                IndexKeyPart::Column { col_idx, .. } => {
+                    if !out.contains(col_idx) {
+                        out.push(*col_idx);
+                    }
+                }
+                IndexKeyPart::Expr { expr_sql, .. } => {
+                    for c in crate::exec::expr_sql_referenced_columns(expr_sql, schema) {
+                        if !out.contains(&c) {
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Renders a single key part for `SHOW CREATE TABLE` or `CREATE INDEX` DDL.
+    pub fn render_key_parts_sql(&self, schema: &TableSchema) -> String {
+        fn quote_ident(name: &str) -> String {
+            format!("`{}`", name.replace('`', "``"))
+        }
+        if self.key_parts.is_empty() {
+            return self
+                .columns
+                .iter()
+                .map(|&c| quote_ident(&schema.columns[c].name))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        self.key_parts
+            .iter()
+            .map(|part| match part {
+                IndexKeyPart::Column {
+                    col_idx,
+                    prefix_len: None,
+                } => quote_ident(&schema.columns[*col_idx].name),
+                IndexKeyPart::Column {
+                    col_idx,
+                    prefix_len: Some(n),
+                } => format!("{}({n})", quote_ident(&schema.columns[*col_idx].name)),
+                IndexKeyPart::Expr { expr_sql, .. } => format!("({expr_sql})"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// Referential action executed when a referenced parent row is deleted or updated.
@@ -639,6 +862,18 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    /// Returns `true` when any column in this table is a `VIRTUAL` generated column.
+    #[inline]
+    pub fn has_virtual_column(&self) -> bool {
+        self.columns.iter().any(ColumnDef::is_virtual)
+    }
+
+    /// Returns `true` when any column in this table is a `VIRTUAL` or `STORED` generated column.
+    #[inline]
+    pub fn has_generated_column(&self) -> bool {
+        self.columns.iter().any(ColumnDef::is_generated)
+    }
+
     /// Returns `true` when this table has either a single-column or composite `PRIMARY KEY`.
     #[inline]
     pub fn has_pk(&self) -> bool {
@@ -772,8 +1007,18 @@ impl TableSchema {
                 } else {
                     String::new()
                 };
+            let gen_sql = match &col.generated {
+                Some(g) => format!(
+                    " GENERATED ALWAYS AS ({}) {}",
+                    g.expr_sql,
+                    g.storage.as_sql()
+                ),
+                None => String::new(),
+            };
             let null_sql = if col.not_null { " NOT NULL" } else { "" };
-            let default_sql = if col.default_current_timestamp {
+            let default_sql = if col.is_generated() {
+                String::new()
+            } else if col.default_current_timestamp {
                 let eff_fsp = col.temporal_fsp.max(col.default_current_timestamp_fsp);
                 if eff_fsp > 0 {
                     format!(" DEFAULT CURRENT_TIMESTAMP({eff_fsp})")
@@ -791,8 +1036,14 @@ impl TableSchema {
             } else {
                 ""
             };
+            let comment_sql = match &col.comment {
+                Some(c) if !c.is_empty() => {
+                    format!(" COMMENT {}", format_sql_literal(&Value::Text(c.clone())))
+                }
+                _ => String::new(),
+            };
             lines.push(format!(
-                "  {} {type_sql}{collate_sql}{null_sql}{default_sql}{auto_inc_sql}",
+                "  {} {type_sql}{collate_sql}{gen_sql}{null_sql}{default_sql}{auto_inc_sql}{comment_sql}",
                 quote_ident(&col.name)
             ));
         }
@@ -807,13 +1058,13 @@ impl TableSchema {
         }
         if include_secondary_indexes {
             for idx in &self.indexes {
-                let col_list = idx
-                    .columns
-                    .iter()
-                    .map(|&c| quote_ident(&self.columns[c].name))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                if idx.unique {
+                let col_list = idx.render_key_parts_sql(self);
+                if idx.is_fulltext() {
+                    lines.push(format!(
+                        "  FULLTEXT KEY {} ({col_list})",
+                        quote_ident(&idx.name)
+                    ));
+                } else if idx.unique {
                     lines.push(format!(
                         "  UNIQUE KEY {} ({col_list})",
                         quote_ident(&idx.name)
@@ -1274,10 +1525,14 @@ impl Table {
 
         let mut sec_keys = Vec::with_capacity(self.schema.indexes.len());
         for idx in &self.schema.indexes {
-            let (sec_key, _, _) = build_secondary_index_key(
+            if idx.is_fulltext() {
+                sec_keys.push(Vec::new());
+                continue;
+            }
+            let (sec_key, _, _) = build_secondary_index_key_for_def(
                 self.layout_mode,
                 &self.schema,
-                &idx.columns,
+                idx,
                 &row,
                 row_id,
             )?;
@@ -1297,8 +1552,16 @@ impl Table {
                 self.rows.insert(rid_bytes.to_vec(), row);
             }
         }
-        for (tree, key) in self.secondary_indexes.iter_mut().zip(sec_keys) {
-            tree.insert(key, ());
+        for ((idx, tree), key) in self
+            .schema
+            .indexes
+            .iter()
+            .zip(self.secondary_indexes.iter_mut())
+            .zip(sec_keys)
+        {
+            if !idx.is_fulltext() {
+                tree.insert(key, ());
+            }
         }
         if let Some(val) = observed_auto_inc {
             self.next_auto_inc = self.next_auto_inc.max(val.saturating_add(1));
@@ -1333,17 +1596,20 @@ impl Table {
                 None
             };
             for (i, idx) in self.schema.indexes.iter().enumerate() {
-                let (old_sk, _, _) = build_secondary_index_key(
+                if idx.is_fulltext() {
+                    continue;
+                }
+                let (old_sk, _, _) = build_secondary_index_key_for_def(
                     self.layout_mode,
                     &self.schema,
-                    &idx.columns,
+                    idx,
                     &old_row,
                     row_id,
                 )?;
-                let (new_sk, _, _) = build_secondary_index_key(
+                let (new_sk, _, _) = build_secondary_index_key_for_def(
                     self.layout_mode,
                     &self.schema,
-                    &idx.columns,
+                    idx,
                     &new_row,
                     row_id,
                 )?;
@@ -1422,10 +1688,13 @@ impl Table {
                 None
             };
             for (i, idx) in self.schema.indexes.iter().enumerate() {
-                let (sk, _, _) = build_secondary_index_key(
+                if idx.is_fulltext() {
+                    continue;
+                }
+                let (sk, _, _) = build_secondary_index_key_for_def(
                     self.layout_mode,
                     &self.schema,
-                    &idx.columns,
+                    idx,
                     old_row,
                     row_id,
                 )?;
@@ -1444,20 +1713,22 @@ impl Table {
     /// Builds and attaches a new secondary/unique index on existing rows.
     pub fn add_index(&mut self, index: IndexDef) -> Result<(), StorageError> {
         let mut tree = BTreeMap::new();
-        for (primary_key, row) in &self.rows {
-            let row_id = if self.layout_mode == TableLayoutMode::RowId {
-                Some(crate::storage::format::decode_u64_key(primary_key)?)
-            } else {
-                None
-            };
-            let (sk, _, _) = build_secondary_index_key(
-                self.layout_mode,
-                &self.schema,
-                &index.columns,
-                row,
-                row_id,
-            )?;
-            tree.insert(sk, ());
+        if !index.is_fulltext() {
+            for (primary_key, row) in &self.rows {
+                let row_id = if self.layout_mode == TableLayoutMode::RowId {
+                    Some(crate::storage::format::decode_u64_key(primary_key)?)
+                } else {
+                    None
+                };
+                let (sk, _, _) = build_secondary_index_key_for_def(
+                    self.layout_mode,
+                    &self.schema,
+                    &index,
+                    row,
+                    row_id,
+                )?;
+                tree.insert(sk, ());
+            }
         }
         self.schema.indexes.push(index);
         self.secondary_indexes.push(tree);
@@ -1513,10 +1784,10 @@ impl Table {
                 scratch_row.clear();
                 scratch_row.extend(row.iter().cloned());
                 scratch_row.push(backfill.clone());
-                let (sk, _, _) = build_secondary_index_key(
+                let (sk, _, _) = build_secondary_index_key_for_def(
                     self.layout_mode,
                     &new_schema,
-                    &idx.columns,
+                    &idx,
                     &scratch_row,
                     row_id,
                 )?;
@@ -1582,43 +1853,57 @@ impl Table {
         let mut scratch_row: Vec<Value> = Vec::new();
         for (old_pos, orig_idx) in self.schema.indexes.iter().enumerate() {
             let mut idx = orig_idx.clone();
-            let contained = idx.columns.contains(&col_idx);
+            let contained = idx
+                .key_parts
+                .iter()
+                .any(|p| matches!(p, IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx))
+                || idx.columns.contains(&col_idx);
             if !contained {
-                for c in &mut idx.columns {
-                    if *c > col_idx {
+                for p in &mut idx.key_parts {
+                    if let IndexKeyPart::Column { col_idx: c, .. } = p
+                        && *c > col_idx
+                    {
                         *c -= 1;
                     }
                 }
+                idx.sync_columns_from_key_parts();
                 plans.push(IndexPlan::Keep { old_pos, def: idx });
             } else {
-                idx.columns.retain(|&c| c != col_idx);
-                for c in &mut idx.columns {
-                    if *c > col_idx {
+                idx.key_parts.retain(
+                    |p| !matches!(p, IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx),
+                );
+                for p in &mut idx.key_parts {
+                    if let IndexKeyPart::Column { col_idx: c, .. } = p
+                        && *c > col_idx
+                    {
                         *c -= 1;
                     }
                 }
-                if !idx.columns.is_empty() {
+                idx.sync_columns_from_key_parts();
+                if !idx.key_parts.is_empty() {
                     let mut tree = BTreeMap::new();
-                    for (primary_key, row) in &self.rows {
-                        let row_id = if self.layout_mode == TableLayoutMode::RowId {
-                            Some(crate::storage::format::decode_u64_key(primary_key)?)
-                        } else {
-                            None
-                        };
-                        scratch_row.clear();
-                        for (i, val) in row.iter().enumerate() {
-                            if i != col_idx {
-                                scratch_row.push(val.clone());
+                    if !idx.is_fulltext() {
+                        for (primary_key, row) in &self.rows {
+                            let row_id = if self.layout_mode == TableLayoutMode::RowId {
+                                Some(crate::storage::format::decode_u64_key(primary_key)?)
+                            } else {
+                                None
+                            };
+                            scratch_row.clear();
+                            for (i, val) in row.iter().enumerate() {
+                                if i != col_idx {
+                                    scratch_row.push(val.clone());
+                                }
                             }
+                            let (sk, _, _) = build_secondary_index_key_for_def(
+                                self.layout_mode,
+                                &new_schema,
+                                &idx,
+                                &scratch_row,
+                                row_id,
+                            )?;
+                            tree.insert(sk, ());
                         }
-                        let (sk, _, _) = build_secondary_index_key(
-                            self.layout_mode,
-                            &new_schema,
-                            &idx.columns,
-                            &scratch_row,
-                            row_id,
-                        )?;
-                        tree.insert(sk, ());
                     }
                     plans.push(IndexPlan::Rebuilt { def: idx, tree });
                 }
@@ -3562,6 +3847,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "ts0".to_owned(),
@@ -3576,6 +3863,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "ts3".to_owned(),
@@ -3590,6 +3879,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "ts6".to_owned(),
@@ -3604,6 +3895,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "plain_dt3".to_owned(),
@@ -3618,6 +3911,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
             ],
             pk_index: Some(0),

@@ -377,6 +377,8 @@ fn make_perf_schema(name: &str, cols: &[(&str, ColumnType, u8, bool)]) -> TableS
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            generated: None,
+            comment: None,
         })
         .collect();
     let column_defaults = vec![None; columns.len()];

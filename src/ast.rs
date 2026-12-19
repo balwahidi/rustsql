@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::catalog::OnDeleteAction;
+use crate::catalog::{GeneratedStorage, IndexKind, OnDeleteAction};
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::types::{ColumnType, Value};
@@ -692,6 +692,26 @@ pub struct ForeignKeyAst<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedColAst<'a> {
+    pub expr: Expr<'a>,
+    pub expr_sql: Cow<'a, str>,
+    pub storage: GeneratedStorage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexKeyPartAst<'a> {
+    Column {
+        ident: Ident<'a>,
+        prefix_len: Option<u32>,
+    },
+    Expr {
+        expr: Expr<'a>,
+        expr_sql: Cow<'a, str>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnDefAst<'a> {
     pub name: Ident<'a>,
     pub col_type: ColumnType,
@@ -710,13 +730,16 @@ pub struct ColumnDefAst<'a> {
     pub zerofill: bool,
     pub display_width: Option<u8>,
     pub enum_values: Vec<String>,
+    pub generated: Option<GeneratedColAst<'a>>,
+    pub comment: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableIndexAst<'a> {
     pub name: Option<Ident<'a>>,
-    pub columns: Vec<Ident<'a>>,
+    pub key_parts: Vec<IndexKeyPartAst<'a>>,
     pub unique: bool,
+    pub kind: IndexKind,
     pub span: Span,
 }
 
@@ -756,8 +779,9 @@ pub enum AlterTableAction<'a> {
     RenameTable(QualifiedTable<'a>),
     AddIndex {
         name: Option<Ident<'a>>,
-        columns: Vec<Ident<'a>>,
+        key_parts: Vec<IndexKeyPartAst<'a>>,
         unique: bool,
+        kind: IndexKind,
         span: Span,
     },
     DropIndex(Ident<'a>),
@@ -780,8 +804,9 @@ pub enum AlterTableAction<'a> {
 pub struct CreateIndexStmt<'a> {
     pub name: Ident<'a>,
     pub table: QualifiedTable<'a>,
-    pub columns: Vec<Ident<'a>>,
+    pub key_parts: Vec<IndexKeyPartAst<'a>>,
     pub unique: bool,
+    pub kind: IndexKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1415,6 +1440,36 @@ impl ForeignKeyAst<'_> {
     }
 }
 
+impl GeneratedColAst<'_> {
+    pub fn into_owned(self) -> GeneratedColAst<'static> {
+        GeneratedColAst {
+            expr: self.expr.into_owned(),
+            expr_sql: cow_into_owned(self.expr_sql),
+            storage: self.storage,
+        }
+    }
+}
+
+impl IndexKeyPartAst<'_> {
+    pub fn into_owned(self) -> IndexKeyPartAst<'static> {
+        match self {
+            Self::Column { ident, prefix_len } => IndexKeyPartAst::Column {
+                ident: ident.into_owned(),
+                prefix_len,
+            },
+            Self::Expr {
+                expr,
+                expr_sql,
+                span,
+            } => IndexKeyPartAst::Expr {
+                expr: expr.into_owned(),
+                expr_sql: cow_into_owned(expr_sql),
+                span,
+            },
+        }
+    }
+}
+
 impl ColumnDefAst<'_> {
     pub fn into_owned(self) -> ColumnDefAst<'static> {
         ColumnDefAst {
@@ -1439,6 +1494,8 @@ impl ColumnDefAst<'_> {
             zerofill: self.zerofill,
             display_width: self.display_width,
             enum_values: self.enum_values,
+            generated: self.generated.map(GeneratedColAst::into_owned),
+            comment: opt_cow_into_owned(self.comment),
         }
     }
 }
@@ -1447,8 +1504,13 @@ impl TableIndexAst<'_> {
     pub fn into_owned(self) -> TableIndexAst<'static> {
         TableIndexAst {
             name: self.name.map(Ident::into_owned),
-            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            key_parts: self
+                .key_parts
+                .into_iter()
+                .map(IndexKeyPartAst::into_owned)
+                .collect(),
             unique: self.unique,
+            kind: self.kind,
             span: self.span,
         }
     }
@@ -1504,13 +1566,18 @@ impl AlterTableAction<'_> {
             Self::RenameTable(t) => AlterTableAction::RenameTable(t.into_owned()),
             Self::AddIndex {
                 name,
-                columns,
+                key_parts,
                 unique,
+                kind,
                 span,
             } => AlterTableAction::AddIndex {
                 name: name.map(Ident::into_owned),
-                columns: columns.into_iter().map(Ident::into_owned).collect(),
+                key_parts: key_parts
+                    .into_iter()
+                    .map(IndexKeyPartAst::into_owned)
+                    .collect(),
                 unique,
+                kind,
                 span,
             },
             Self::DropIndex(i) => AlterTableAction::DropIndex(i.into_owned()),
@@ -1552,8 +1619,13 @@ impl CreateIndexStmt<'_> {
         CreateIndexStmt {
             name: self.name.into_owned(),
             table: self.table.into_owned(),
-            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            key_parts: self
+                .key_parts
+                .into_iter()
+                .map(IndexKeyPartAst::into_owned)
+                .collect(),
             unique: self.unique,
+            kind: self.kind,
         }
     }
 }

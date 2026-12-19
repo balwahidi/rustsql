@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use crate::catalog::ColumnDef;
+use crate::catalog::{ColumnDef, IndexDef, IndexKeyPart};
 use crate::collation::Collation;
 use crate::error::{ErrorCategory, SqlError};
 use crate::types::{
@@ -960,10 +960,38 @@ pub fn encode_index_col(
     col: &ColumnDef,
     val: &Value,
 ) -> Result<(), StorageError> {
-    let col_type = col.col_type;
+    encode_index_col_with_prefix(out, col.col_type, col.collation, val, None)
+}
+
+/// Appends one null-prefixed, lexicographically order-preserving index key part value,
+/// applying Unicode character truncation for text types or byte truncation for binary/BLOB types
+/// when `prefix_len` is `Some(n)`.
+pub fn encode_index_col_with_prefix(
+    out: &mut Vec<u8>,
+    col_type: ColumnType,
+    collation: Collation,
+    val: &Value,
+    prefix_len: Option<u32>,
+) -> Result<(), StorageError> {
     if matches!(val, Value::Null) {
         out.push(INDEX_NULL_PREFIX);
         return Ok(());
+    }
+    if prefix_len.is_some()
+        && !matches!(
+            col_type,
+            ColumnType::Char(_)
+                | ColumnType::Varchar(_)
+                | ColumnType::Text
+                | ColumnType::VarBinary(_)
+                | ColumnType::Binary(_)
+                | ColumnType::Blob
+        )
+    {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("prefix length is not supported for index key type {col_type:?}"),
+        });
     }
     match (col_type, val) {
         (ColumnType::TinyInt, Value::TinyInt(v)) => {
@@ -1061,14 +1089,34 @@ pub fn encode_index_col(
             Ok(())
         }
         (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
+            let truncated = match prefix_len {
+                Some(n) => {
+                    let end = s
+                        .char_indices()
+                        .nth(n as usize)
+                        .map_or(s.len(), |(idx, _)| idx);
+                    &s[..end]
+                }
+                None => s.as_str(),
+            };
             out.push(INDEX_NON_NULL_PREFIX);
-            let key = col.collation.sort_key(s);
+            let key = collation.sort_key(truncated);
             encode_escaped_bytes(out, key.as_ref());
             Ok(())
         }
         (ColumnType::VarBinary(_) | ColumnType::Binary(_), Value::Bytes(b)) => {
+            let truncated = match prefix_len {
+                Some(n) => &b[..b.len().min(n as usize)],
+                None => b.as_ref(),
+            };
             out.push(INDEX_NON_NULL_PREFIX);
-            encode_escaped_bytes(out, b);
+            encode_escaped_bytes(out, truncated);
+            Ok(())
+        }
+        (ColumnType::Blob, Value::Bytes(b)) if prefix_len.is_some() => {
+            let n = prefix_len.expect("checked is_some") as usize;
+            out.push(INDEX_NON_NULL_PREFIX);
+            encode_escaped_bytes(out, &b[..b.len().min(n)]);
             Ok(())
         }
         (_, other) => Err(StorageError::CorruptPage {
@@ -1086,7 +1134,26 @@ pub fn decode_index_col(
     pos: &mut usize,
     col: &ColumnDef,
 ) -> Result<Value, StorageError> {
-    let col_type = col.col_type;
+    decode_index_col_typed(
+        bytes,
+        pos,
+        col.col_type,
+        col.collation,
+        &col.enum_values,
+        false,
+    )
+}
+
+/// Decodes one null-prefixed index key part value starting at `*pos`, optionally allowing
+/// prefix-truncated `BLOB` values.
+pub fn decode_index_col_typed(
+    bytes: &[u8],
+    pos: &mut usize,
+    col_type: ColumnType,
+    collation: Collation,
+    enum_values: &[String],
+    allow_blob_prefix: bool,
+) -> Result<Value, StorageError> {
     let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
     let tag = *bytes
         .get(*pos)
@@ -1246,7 +1313,7 @@ pub fn decode_index_col(
                 let idx = decode_u16_key(slice)?;
                 Ok(Value::Enum {
                     idx,
-                    label: reconstruct_enum_label(&col.enum_values, idx),
+                    label: reconstruct_enum_label(enum_values, idx),
                 })
             }
             ColumnType::Set => {
@@ -1260,11 +1327,11 @@ pub fn decode_index_col(
                 let bits = decode_u64_key(slice)?;
                 Ok(Value::Set {
                     bits,
-                    label: reconstruct_set_label(&col.enum_values, bits),
+                    label: reconstruct_set_label(enum_values, bits),
                 })
             }
             ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => {
-                if col.collation.is_binary() {
+                if collation.is_binary() {
                     Ok(Value::Text(decode_escaped_str(bytes, pos)?))
                 } else {
                     // Non-binary collated keys are lossy sort keys; callers must disable covering scans
@@ -1274,6 +1341,9 @@ pub fn decode_index_col(
                 }
             }
             ColumnType::VarBinary(_) | ColumnType::Binary(_) => {
+                Ok(Value::Bytes(decode_escaped_bytes(bytes, pos)?))
+            }
+            ColumnType::Blob if allow_blob_prefix => {
                 Ok(Value::Bytes(decode_escaped_bytes(bytes, pos)?))
             }
             ColumnType::Json | ColumnType::Blob => Err(corrupt(format!(
@@ -1326,7 +1396,8 @@ pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u
             | ColumnType::Varchar(_)
             | ColumnType::Text
             | ColumnType::VarBinary(_)
-            | ColumnType::Binary(_) => {
+            | ColumnType::Binary(_)
+            | ColumnType::Blob => {
                 let mut pos = 1usize;
                 while pos < bytes.len() {
                     if bytes[pos] == 0x00 {
@@ -1348,7 +1419,7 @@ pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u
                 }
                 Err(corrupt("unterminated leading index string".to_owned()))
             }
-            ColumnType::Json | ColumnType::Blob => Err(corrupt(format!(
+            ColumnType::Json => Err(corrupt(format!(
                 "non-indexable leading index column type {col_type:?}"
             ))),
         },
@@ -1756,6 +1827,88 @@ pub fn decode_secondary_index_key(
     Ok((vals, locator))
 }
 
+/// Decodes a complete secondary index key using `IndexDef::key_parts` (handling plain, prefix,
+/// `BLOB(N)`, and functional/expression key parts).
+pub fn decode_secondary_index_key_for_def(
+    bytes: &[u8],
+    columns: &[ColumnDef],
+    idx: &IndexDef,
+    clustered_pk_col: Option<&ColumnDef>,
+) -> Result<(Vec<Value>, DecodedLocator), StorageError> {
+    if idx.is_plain_col_index() {
+        return decode_secondary_index_key(bytes, columns, &idx.columns, clustered_pk_col);
+    }
+    let mut pos = 0usize;
+    let mut vals = Vec::with_capacity(idx.key_parts.len());
+    for part in &idx.key_parts {
+        match part {
+            IndexKeyPart::Column {
+                col_idx,
+                prefix_len,
+            } => {
+                let col = &columns[*col_idx];
+                vals.push(decode_index_col_typed(
+                    bytes,
+                    &mut pos,
+                    col.col_type,
+                    col.collation,
+                    &col.enum_values,
+                    prefix_len.is_some(),
+                )?);
+            }
+            IndexKeyPart::Expr {
+                inferred_type,
+                collation,
+                ..
+            } => {
+                vals.push(decode_index_col_typed(
+                    bytes,
+                    &mut pos,
+                    *inferred_type,
+                    *collation,
+                    &[],
+                    false,
+                )?);
+            }
+        }
+    }
+    let locator = match clustered_pk_col {
+        Some(pk_col) => {
+            let (pk_val, raw_pk) = decode_pk_locator(bytes, &mut pos, pk_col)?;
+            DecodedLocator::Clustered { pk_val, raw_pk }
+        }
+        None => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: "offset overflow decoding RowID locator".to_owned(),
+                })?;
+            let slice = bytes
+                .get(pos..end)
+                .ok_or_else(|| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: "truncated RowID locator in secondary index key".to_owned(),
+                })?;
+            pos = end;
+            let row_id = decode_u64_key(slice)?;
+            let mut raw_key = [0u8; 8];
+            raw_key.copy_from_slice(slice);
+            DecodedLocator::RowId { row_id, raw_key }
+        }
+    };
+    if pos != bytes.len() {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!(
+                "trailing {} bytes in secondary index key",
+                bytes.len() - pos
+            ),
+        });
+    }
+    Ok((vals, locator))
+}
+
 /// Encodes a typed row into an explicit little-endian self-describing byte vector.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
     let mut approx = 3usize;
@@ -1905,7 +2058,7 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
 
         let val = match tag {
             VALUE_TAG_NULL => {
-                if col.not_null {
+                if col.not_null && !col.is_virtual() {
                     return Err(corrupt(format!(
                         "NULL value decoded for NOT NULL column '{}'",
                         col.name
@@ -2440,7 +2593,7 @@ pub fn decode_row_projected(
 
         let val = match tag {
             VALUE_TAG_NULL => {
-                if col.not_null {
+                if col.not_null && !col.is_virtual() {
                     return Err(corrupt(format!(
                         "NULL value decoded for NOT NULL column '{}'",
                         col.name
@@ -2960,7 +3113,7 @@ pub fn scan_raw_row_spans(
         pos += 1;
         let (start, end) = match tag {
             VALUE_TAG_NULL => {
-                if col.not_null {
+                if col.not_null && !col.is_virtual() {
                     return Err(corrupt(format!(
                         "NULL value decoded for NOT NULL column '{}'",
                         col.name
@@ -3712,6 +3865,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
             ColumnDef {
                 name: "label".to_owned(),
@@ -3726,6 +3881,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
             ColumnDef {
                 name: "big".to_owned(),
@@ -3740,6 +3897,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
         ];
 
@@ -3784,6 +3943,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
             ColumnDef {
                 name: "n".to_owned(),
@@ -3798,6 +3959,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
         ];
         let samples = vec![
@@ -3895,6 +4058,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
             ColumnDef {
                 name: "price".to_owned(),
@@ -3912,6 +4077,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
             ColumnDef {
                 name: "d".to_owned(),
@@ -3926,6 +4093,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
             ColumnDef {
                 name: "dt".to_owned(),
@@ -3940,6 +4109,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
             ColumnDef {
                 name: "ts".to_owned(),
@@ -3954,6 +4125,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
             ColumnDef {
                 name: "body".to_owned(),
@@ -3968,6 +4141,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             },
         ];
 
@@ -4113,6 +4288,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             };
             let mut keys = Vec::new();
             for val in &vals {
@@ -4160,6 +4337,8 @@ mod tests {
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            generated: None,
+            comment: None,
         };
         let mut key = Vec::new();
         encode_index_col(&mut key, &dec_col, &Value::Decimal(DecimalVal::new(15, 1))).unwrap();
@@ -4213,6 +4392,8 @@ mod tests {
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            generated: None,
+            comment: None,
         }];
         for bad_width in [0u8, 65u8] {
             let mut raw = Vec::with_capacity(13);

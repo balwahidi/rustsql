@@ -3,18 +3,18 @@ use std::borrow::Cow;
 use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
     ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt,
-    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget,
-    Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause,
-    JoinType, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget,
-    MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
-    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
+    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, GeneratedColAst,
+    GrantTarget, Ident, IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt,
+    IntervalUnit, JoinClause, JoinType, LimitClause, LimitParam, LoadDataDuplicateMode,
+    LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
+    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
     SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
     SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
     SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
     UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
     WindowFrameUnit, WindowFunc, WindowSpec,
 };
-use crate::catalog::OnDeleteAction;
+use crate::catalog::{GeneratedStorage, IndexKind, OnDeleteAction};
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
@@ -874,11 +874,12 @@ impl<'a> Parser<'a> {
                 } else if self.is_kw("UNIQUE") {
                     let _ = self.advance()?;
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
-                    let columns = self.parse_ident_list_parens()?;
+                    let key_parts = self.parse_index_key_parts_parens()?;
                     AlterTableAction::AddIndex {
                         name: cname,
-                        columns,
+                        key_parts,
                         unique: true,
+                        kind: IndexKind::BTree,
                         span: start_span,
                     }
                 } else {
@@ -900,16 +901,18 @@ impl<'a> Parser<'a> {
                 } else {
                     self.advance()?; // INDEX or KEY
                 }
-                let name = if matches!(self.current.kind, TokenKind::LParen) {
+                let name = if matches!(self.current.kind, TokenKind::LParen) || self.is_kw("USING")
+                {
                     None
                 } else {
                     Some(self.parse_ident()?)
                 };
-                let columns = self.parse_ident_list_parens()?;
+                let key_parts = self.parse_index_key_parts_parens()?;
                 AlterTableAction::AddIndex {
                     name,
-                    columns,
+                    key_parts,
                     unique,
+                    kind: IndexKind::BTree,
                     span: start_span,
                 }
             } else {
@@ -1387,13 +1390,88 @@ impl<'a> Parser<'a> {
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
         let table = self.parse_qualified_table()?;
-        let columns = self.parse_ident_list_parens()?;
+        let key_parts = self.parse_index_key_parts_parens()?;
         Ok(CreateIndexStmt {
             name,
             table,
-            columns,
+            key_parts,
             unique,
+            kind: IndexKind::BTree,
         })
+    }
+
+    fn consume_optional_using_btree(&mut self) -> Result<(), SqlError> {
+        if self.consume_kw("USING")? {
+            let tok =
+                self.expect_kind("index method (BTREE)", |k| matches!(k, TokenKind::Word(_)))?;
+            let TokenKind::Word(method) = tok.kind else {
+                unreachable!();
+            };
+            if !method.eq_ignore_ascii_case("BTREE") {
+                return Err(SqlError::unsupported(
+                    format!("Index method '{method}' is not supported; supported: BTREE"),
+                    Some(tok.span),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_index_key_parts_parens(&mut self) -> Result<Vec<IndexKeyPartAst<'a>>, SqlError> {
+        self.consume_optional_using_btree()?;
+        self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+        let mut parts = Vec::with_capacity(2);
+        loop {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                let open = self.advance()?;
+                let expr_start = self.current.span.start;
+                self.enter_nesting(open.span)?;
+                let expr_res = self.parse_expr();
+                self.leave_nesting();
+                let expr = expr_res?;
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                let expr_sql = self
+                    .lexer
+                    .source()
+                    .get(expr_start..close.span.start)
+                    .unwrap_or("")
+                    .trim();
+                let _ = self.consume_kw("ASC")? || self.consume_kw("DESC")?;
+                parts.push(IndexKeyPartAst::Expr {
+                    expr,
+                    expr_sql: Cow::Borrowed(expr_sql),
+                    span: open.span,
+                });
+            } else {
+                let ident = self.parse_ident()?;
+                let prefix_len = if matches!(self.current.kind, TokenKind::LParen) {
+                    self.advance()?;
+                    let tok = self.expect_kind("prefix length integer", |k| {
+                        matches!(k, TokenKind::IntLit(_))
+                    })?;
+                    let TokenKind::IntLit(n) = tok.kind else {
+                        unreachable!();
+                    };
+                    if n == 0 || n > u128::from(u32::MAX) {
+                        return Err(SqlError::wrong_sub_part_key(Some(tok.span)));
+                    }
+                    self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                    Some(n as u32)
+                } else {
+                    None
+                };
+                let _ = self.consume_kw("ASC")? || self.consume_kw("DESC")?;
+                parts.push(IndexKeyPartAst::Column { ident, prefix_len });
+            }
+            if matches!(self.current.kind, TokenKind::Comma) {
+                self.advance()?;
+            } else {
+                break;
+            }
+        }
+        self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        self.consume_optional_using_btree()?;
+        Ok(parts)
     }
 
     fn parse_ident_list_parens(&mut self) -> Result<Vec<Ident<'a>>, SqlError> {
@@ -2380,11 +2458,12 @@ impl<'a> Parser<'a> {
                 } else if self.is_kw("UNIQUE") {
                     let start_span = self.advance()?.span;
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
-                    let idx_cols = self.parse_ident_list_parens()?;
+                    let key_parts = self.parse_index_key_parts_parens()?;
                     table_indexes.push(TableIndexAst {
                         name: cname,
-                        columns: idx_cols,
+                        key_parts,
                         unique: true,
+                        kind: IndexKind::BTree,
                         span: start_span,
                     });
                 } else {
@@ -2411,16 +2490,18 @@ impl<'a> Parser<'a> {
                 } else {
                     self.advance()?; // INDEX or KEY
                 }
-                let name = if matches!(self.current.kind, TokenKind::LParen) {
+                let name = if matches!(self.current.kind, TokenKind::LParen) || self.is_kw("USING")
+                {
                     None
                 } else {
                     Some(self.parse_ident()?)
                 };
-                let idx_cols = self.parse_ident_list_parens()?;
+                let key_parts = self.parse_index_key_parts_parens()?;
                 table_indexes.push(TableIndexAst {
                     name,
-                    columns: idx_cols,
+                    key_parts,
                     unique,
+                    kind: IndexKind::BTree,
                     span: start_span,
                 });
             } else {
@@ -2599,6 +2680,8 @@ impl<'a> Parser<'a> {
         let mut col_charset: Option<(String, Span)> = None;
         let mut col_collation: Option<(Collation, String, Span)> = None;
         let mut col_binary_attr_span: Option<Span> = None;
+        let mut generated: Option<GeneratedColAst<'a>> = None;
+        let mut comment: Option<Cow<'a, str>> = None;
 
         loop {
             if self.is_kw("CHARACTER") {
@@ -2742,6 +2825,57 @@ impl<'a> Parser<'a> {
             } else if self.is_kw("CHECK") {
                 let start_span = self.current.span;
                 checks.push(self.parse_check_constraint(None, start_span)?);
+            } else if self.is_kw("GENERATED") || self.is_kw("AS") {
+                let gen_span = self.current.span;
+                if generated.is_some() {
+                    return Err(SqlError::syntax(
+                        "Duplicate generated column definition",
+                        Some(gen_span),
+                    ));
+                }
+                if self.consume_kw("GENERATED")? {
+                    self.expect_kw("ALWAYS")?;
+                }
+                self.expect_kw("AS")?;
+                let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+                let expr_start = self.current.span.start;
+                self.enter_nesting(open.span)?;
+                let expr_res = self.parse_expr();
+                self.leave_nesting();
+                let expr = expr_res?;
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                let expr_sql = self
+                    .lexer
+                    .source()
+                    .get(expr_start..close.span.start)
+                    .unwrap_or("")
+                    .trim();
+                let storage = if self.consume_kw("STORED")? {
+                    GeneratedStorage::Stored
+                } else {
+                    let _ = self.consume_kw("VIRTUAL")?;
+                    GeneratedStorage::Virtual
+                };
+                generated = Some(GeneratedColAst {
+                    expr,
+                    expr_sql: Cow::Borrowed(expr_sql),
+                    storage,
+                });
+            } else if self.consume_kw("COMMENT")? {
+                let tok = self.expect_kind("column comment string literal", |k| {
+                    matches!(k, TokenKind::StrLit(_))
+                })?;
+                let TokenKind::StrLit(s) = tok.kind else {
+                    unreachable!();
+                };
+                comment = if s.is_empty() { None } else { Some(s) };
+            } else if self.is_kw("ON") && generated.is_some() {
+                let on_span = self.advance()?.span;
+                self.expect_kw("UPDATE")?;
+                return Err(SqlError::generated_col_unsupported(
+                    "ON UPDATE",
+                    Some(on_span),
+                ));
             } else {
                 break;
             }
@@ -2824,6 +2958,8 @@ impl<'a> Parser<'a> {
             zerofill,
             display_width,
             enum_values,
+            generated,
+            comment,
         })
     }
 

@@ -14,8 +14,8 @@ use crate::ast::{AlterTableAction, ForeignKeyAst, QualifiedTable, Statement};
 use crate::auth::AccountStore;
 use crate::catalog::{
     Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
-    SharedCatalog, TABLE_KEY_SEP, TableSchema, encode_storage_table_key, format_sql_literal,
-    format_storage_key_for_stats, split_storage_table_key,
+    IndexKeyPart, SharedCatalog, TABLE_KEY_SEP, TableSchema, encode_storage_table_key,
+    format_sql_literal, format_storage_key_for_stats, split_storage_table_key,
 };
 use crate::error::SqlError;
 use crate::exec::EvalCtx;
@@ -40,7 +40,7 @@ use crate::storage::wal::{
 };
 use crate::storage::{
     PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
-    archive_live_wal_snapshot_bytes, build_secondary_index_key, create_dir_all_durable,
+    archive_live_wal_snapshot_bytes, build_secondary_index_key_for_def, create_dir_all_durable,
     format_timeline_id_hex, generate_distinct_timeline_id, load_persisted_wal_archive_config,
     parse_timeline_id_hex, remove_persisted_wal_archive_config, select_layout_mode,
     sync_dir_best_effort, write_file_atomic_replace,
@@ -1173,6 +1173,17 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
                 hash_value(&mut h, v);
             }
         }
+        if let Some(ref g) = col.generated {
+            h.update(b"GEN");
+            h.update([g.storage as u8]);
+            h.update((g.expr_sql.len() as u32).to_le_bytes());
+            h.update(g.expr_sql.as_bytes());
+        }
+        if let Some(ref c) = col.comment {
+            h.update(b"CMT");
+            h.update((c.len() as u32).to_le_bytes());
+            h.update(c.as_bytes());
+        }
     }
 
     match schema.pk_index {
@@ -1273,6 +1284,17 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
                 hash_value(&mut h, v);
             }
         }
+        if let Some(ref g) = col.generated {
+            h.update(b"GEN");
+            h.update([g.storage as u8]);
+            h.update((g.expr_sql.len() as u32).to_le_bytes());
+            h.update(g.expr_sql.as_bytes());
+        }
+        if let Some(ref c) = col.comment {
+            h.update(b"CMT");
+            h.update((c.len() as u32).to_le_bytes());
+            h.update(c.as_bytes());
+        }
     }
 
     let pk_cols = schema.pk_cols();
@@ -1306,11 +1328,36 @@ fn hash_schema_indexes_and_fks(h: &mut Sha256, schema: &TableSchema) {
         h.update((iname.len() as u32).to_le_bytes());
         h.update(iname);
         h.update([u8::from(idx.unique)]);
-        h.update((idx.columns.len() as u32).to_le_bytes());
-        for &c in &idx.columns {
-            let cn = schema.columns[c].name.as_bytes();
-            h.update((cn.len() as u32).to_le_bytes());
-            h.update(cn);
+        if idx.is_plain_col_index() {
+            h.update((idx.columns.len() as u32).to_le_bytes());
+            for &c in &idx.columns {
+                let cn = schema.columns[c].name.as_bytes();
+                h.update((cn.len() as u32).to_le_bytes());
+                h.update(cn);
+            }
+        } else {
+            h.update([0xFFu8, idx.kind as u8]);
+            h.update((idx.key_parts.len() as u32).to_le_bytes());
+            for part in &idx.key_parts {
+                match part {
+                    IndexKeyPart::Column {
+                        col_idx,
+                        prefix_len,
+                    } => {
+                        h.update([0u8]);
+                        let cn = schema.columns[*col_idx].name.as_bytes();
+                        h.update((cn.len() as u32).to_le_bytes());
+                        h.update(cn);
+                        h.update(prefix_len.unwrap_or(0).to_le_bytes());
+                    }
+                    IndexKeyPart::Expr { expr_sql, .. } => {
+                        h.update([1u8]);
+                        let eb = expr_sql.as_bytes();
+                        h.update((eb.len() as u32).to_le_bytes());
+                        h.update(eb);
+                    }
+                }
+            }
         }
     }
 
@@ -1844,6 +1891,13 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
+                    generated: col_ast.generated.as_ref().map(|g| {
+                        crate::catalog::GeneratedColDef {
+                            expr_sql: g.expr_sql.clone().into_owned(),
+                            storage: g.storage,
+                        }
+                    }),
+                    comment: col_ast.comment.as_deref().map(str::to_owned),
                 };
                 if col_ast.auto_increment {
                     if !col_ast.col_type.is_integer() {
@@ -1961,12 +2015,12 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     sim_schema.column_defaults.push(default_val);
                     if col_ast.unique {
                         let u_name = allocate_auto_index_name(&col_def.name, &sim_schema.indexes);
-                        sim_schema.indexes.push(IndexDef {
-                            name: u_name,
-                            columns: vec![new_col_idx],
-                            unique: true,
-                            root_page_id: 0,
-                        });
+                        sim_schema.indexes.push(IndexDef::plain(
+                            u_name,
+                            vec![new_col_idx],
+                            true,
+                            0,
+                        ));
                     }
                     if let Some(ref fk_ast) = inline_fk_ast
                         && let Some(fk_def) = build_sim_fk_def(
@@ -2096,35 +2150,68 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             ));
                         }
                     }
+                    for gcol in &sim_schema.columns {
+                        if let Some(ref g) = gcol.generated
+                            && crate::exec::check_constraint_references_column(
+                                &g.expr_sql,
+                                &col_def.name,
+                            )
+                        {
+                            precheck_errors.push(format!(
+                                "Column '{col_name}' has a generated column dependency '{}'",
+                                gcol.name
+                            ));
+                        }
+                    }
                     for idx in &sim_schema.indexes {
-                        if idx.columns.contains(&col_idx) {
-                            if idx.columns.len() == 1 {
+                        if idx.key_parts.iter().any(|p| {
+                            matches!(
+                                p,
+                                IndexKeyPart::Expr { expr_sql, .. }
+                                    if crate::exec::check_constraint_references_column(
+                                        expr_sql,
+                                        &col_def.name,
+                                    )
+                            )
+                        }) {
+                            precheck_errors.push(format!(
+                                "Column '{col_name}' is used in functional index '{}'",
+                                idx.name
+                            ));
+                        } else if idx.columns.contains(&col_idx) {
+                            if idx.key_parts.len() == 1 {
                                 warnings.push(format!(
                                     "Secondary index '{}' on ({col_name}) will be dropped",
                                     idx.name
                                 ));
                             } else {
                                 warnings.push(format!(
-                                "Composite index '{}' will be rebuilt without column '{col_name}'",
-                                idx.name
-                            ));
+                                    "Composite index '{}' will be rebuilt without column '{col_name}'",
+                                    idx.name
+                                ));
                                 if idx.unique {
-                                    let rem: Vec<usize> = idx
-                                        .columns
-                                        .iter()
-                                        .copied()
-                                        .filter(|&c| c != col_idx)
-                                        .collect();
+                                    let mut rem_idx = idx.clone();
+                                    rem_idx.key_parts.retain(|p| {
+                                        !matches!(
+                                            p,
+                                            IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx
+                                        )
+                                    });
+                                    rem_idx.sync_columns_from_key_parts();
                                     let mut seen = HashSet::new();
                                     for row in &sim_rows {
                                         let (prefix, has_null) =
-                                            encode_index_prefix(row, &sim_schema.columns, &rem)
-                                                .map_err(SqlError::from)?;
+                                            crate::storage::encode_index_prefix_for_def(
+                                                &sim_schema,
+                                                &rem_idx,
+                                                row,
+                                            )
+                                            .map_err(SqlError::from)?;
                                         if !has_null && !seen.insert(prefix) {
                                             precheck_errors.push(format!(
-                                            "Dropping '{col_name}' causes duplicate keys in UNIQUE index '{}'",
-                                            idx.name
-                                        ));
+                                                "Dropping '{col_name}' causes duplicate keys in UNIQUE index '{}'",
+                                                idx.name
+                                            ));
                                             break;
                                         }
                                     }
@@ -2162,13 +2249,18 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                     let mut next_indexes = Vec::with_capacity(sim_schema.indexes.len());
                     for mut ix in std::mem::take(&mut sim_schema.indexes) {
-                        ix.columns.retain(|&c| c != col_idx);
-                        if !ix.columns.is_empty() {
-                            for c in &mut ix.columns {
-                                if *c > col_idx {
+                        ix.key_parts.retain(|p| {
+                            !matches!(p, IndexKeyPart::Column { col_idx: c, .. } if *c == col_idx)
+                        });
+                        if !ix.key_parts.is_empty() {
+                            for p in &mut ix.key_parts {
+                                if let IndexKeyPart::Column { col_idx: c, .. } = p
+                                    && *c > col_idx
+                                {
                                     *c -= 1;
                                 }
                             }
+                            ix.sync_columns_from_key_parts();
                             next_indexes.push(ix);
                         }
                     }
@@ -2324,25 +2416,47 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             }
             AlterTableAction::AddIndex {
                 name,
-                columns,
+                key_parts,
                 unique,
+                kind,
                 ..
             } => {
-                let mut col_indices = Vec::with_capacity(columns.len());
-                for c_ident in columns {
-                    match sim_schema.find_column(c_ident.name.as_ref()) {
-                        Some((pos, _)) => {
-                            if col_indices.contains(&pos) {
-                                precheck_errors.push(format!(
-                                    "Duplicate column '{}' in index definition",
-                                    c_ident.name
-                                ));
-                            } else {
-                                col_indices.push(pos);
+                let mut built_parts = Vec::with_capacity(key_parts.len());
+                let mut col_indices = Vec::new();
+                for part in key_parts {
+                    match part {
+                        crate::ast::IndexKeyPartAst::Column { ident, prefix_len } => {
+                            match sim_schema.find_column(ident.name.as_ref()) {
+                                Some((pos, _)) => {
+                                    if col_indices.contains(&pos) {
+                                        precheck_errors.push(format!(
+                                            "Duplicate column '{}' in index definition",
+                                            ident.name
+                                        ));
+                                    } else {
+                                        col_indices.push(pos);
+                                        built_parts.push(IndexKeyPart::Column {
+                                            col_idx: pos,
+                                            prefix_len: *prefix_len,
+                                        });
+                                    }
+                                }
+                                None => precheck_errors
+                                    .push(format!("Unknown column '{}' in key list", ident.name)),
                             }
                         }
-                        None => precheck_errors
-                            .push(format!("Unknown column '{}' in key list", c_ident.name)),
+                        crate::ast::IndexKeyPartAst::Expr { expr, expr_sql, .. } => {
+                            match crate::exec::infer_functional_index_expr_type(&sim_schema, expr) {
+                                Ok((inferred_type, collation)) => {
+                                    built_parts.push(IndexKeyPart::Expr {
+                                        expr_sql: expr_sql.clone().into_owned(),
+                                        inferred_type,
+                                        collation,
+                                    });
+                                }
+                                Err(err) => precheck_errors.push(err.message),
+                            }
+                        }
                     }
                 }
                 let idx_name = match name {
@@ -2362,7 +2476,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                                 &sim_schema.indexes,
                             )
                         })
-                        .unwrap_or_else(|| "idx".to_owned()),
+                        .unwrap_or_else(|| "functional_index".to_owned()),
                 };
                 let operation = if *unique {
                     format!("ADD UNIQUE INDEX {idx_name}")
@@ -2370,11 +2484,21 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     format!("ADD INDEX {idx_name}")
                 };
 
+                let new_idx = IndexDef {
+                    name: idx_name.clone(),
+                    columns: col_indices.clone(),
+                    unique: *unique,
+                    root_page_id: 0,
+                    kind: *kind,
+                    key_parts: built_parts,
+                };
+
                 let mut est_bytes = 0u64;
-                if precheck_errors.is_empty() {
+                if precheck_errors.is_empty() && !new_idx.is_fulltext() {
                     // Check redundant / duplicate index warning.
                     let pk_cols = sim_schema.pk_cols();
-                    if !pk_cols.is_empty() && col_indices == pk_cols {
+                    if new_idx.is_plain_col_index() && !pk_cols.is_empty() && col_indices == pk_cols
+                    {
                         let pk_names = pk_cols
                             .iter()
                             .map(|&c| sim_schema.columns[c].name.as_str())
@@ -2385,7 +2509,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         ));
                     }
                     for existing_idx in &sim_schema.indexes {
-                        if existing_idx.columns == col_indices {
+                        if existing_idx.kind == new_idx.kind
+                            && existing_idx.key_parts == new_idx.key_parts
+                        {
                             warnings.push(format!(
                                 "Index '{idx_name}' duplicates existing index '{}'",
                                 existing_idx.name
@@ -2397,10 +2523,10 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     let mut seen_unique = HashSet::new();
                     let mut dup_found = false;
                     for row in &sim_rows {
-                        let (sk, prefix, has_null) = build_secondary_index_key(
+                        let (sk, prefix, has_null) = build_secondary_index_key_for_def(
                             layout_mode,
                             &sim_schema,
-                            &col_indices,
+                            &new_idx,
                             row,
                             dummy_rid,
                         )
@@ -2408,11 +2534,15 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         est_bytes = est_bytes.saturating_add(sk.len() as u64);
                         if *unique && !has_null && !seen_unique.insert(prefix) && !dup_found {
                             dup_found = true;
-                            let disp = col_indices
-                                .iter()
-                                .map(|&c| row[c].to_string())
-                                .collect::<Vec<_>>()
-                                .join("-");
+                            let disp = if col_indices.is_empty() {
+                                new_idx.render_key_parts_sql(&sim_schema)
+                            } else {
+                                col_indices
+                                    .iter()
+                                    .map(|&c| row[c].to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("-")
+                            };
                             precheck_errors.push(format!(
                                 "Duplicate entry '{disp}' would violate UNIQUE index '{idx_name}'"
                             ));
@@ -2420,12 +2550,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                 }
                 if precheck_errors.is_empty() {
-                    sim_schema.indexes.push(IndexDef {
-                        name: idx_name,
-                        columns: col_indices,
-                        unique: *unique,
-                        root_page_id: 0,
-                    });
+                    sim_schema.indexes.push(new_idx);
                     sync_sim_all_tables(
                         &mut sim_all_tables,
                         &sim_table_key,
@@ -6958,16 +7083,17 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         let mut idxs: Vec<&IndexDef> = schema.indexes.iter().collect();
         idxs.sort_by(|a, b| a.name.cmp(&b.name));
         for idx in idxs {
-            let unique_kw = if idx.unique { "UNIQUE " } else { "" };
-            let col_list = idx
-                .columns
-                .iter()
-                .map(|&c| quote_ident(&schema.columns[c].name))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let prefix_kw = if idx.is_fulltext() {
+                "FULLTEXT "
+            } else if idx.unique {
+                "UNIQUE "
+            } else {
+                ""
+            };
+            let col_list = idx.render_key_parts_sql(&schema);
             let _ = writeln!(
                 out,
-                "CREATE {unique_kw}INDEX {} ON {} ({col_list});",
+                "CREATE {prefix_kw}INDEX {} ON {} ({col_list});",
                 quote_ident(&idx.name),
                 quote_ident(&schema.name)
             );
@@ -6987,19 +7113,24 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         }
 
         if !rows.is_empty() {
-            let col_list = schema
+            let write_cols: Vec<usize> = schema
                 .columns
                 .iter()
-                .map(|c| quote_ident(&c.name))
+                .enumerate()
+                .filter_map(|(i, c)| (!c.is_generated()).then_some(i))
+                .collect();
+            let col_list = write_cols
+                .iter()
+                .map(|&i| quote_ident(&schema.columns[i].name))
                 .collect::<Vec<_>>()
                 .join(", ");
             for row in &rows {
-                let vals = row
+                let vals = write_cols
                     .iter()
-                    .map(|value| match value {
+                    .map(|&i| match &row[i] {
                         // Empty and comma-containing SET members cannot round-trip as labels.
                         Value::Set { bits, .. } => bits.to_string(),
-                        _ => format_sql_literal(value),
+                        value => format_sql_literal(value),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -7763,7 +7894,10 @@ fn find_duplicate_indexes(schema: &TableSchema) -> Vec<DuplicateIndexFinding> {
     let pk_cols = schema.pk_cols();
     if !pk_cols.is_empty() {
         for idx in &schema.indexes {
-            if idx.columns == pk_cols && flagged.insert(idx.name.clone()) {
+            if idx.is_plain_col_index()
+                && idx.columns == pk_cols
+                && flagged.insert(idx.name.clone())
+            {
                 let reason = if pk_cols.len() == 1 {
                     format!(
                         "Index '{}' duplicates PRIMARY KEY on column '{}'",
@@ -7796,17 +7930,15 @@ fn find_duplicate_indexes(schema: &TableSchema) -> Vec<DuplicateIndexFinding> {
             if i == j {
                 continue;
             }
+            if idx_a.kind != idx_b.kind {
+                continue;
+            }
             // Exact duplicate: flag the later (or non-unique if one is unique) index.
-            if idx_a.columns == idx_b.columns {
+            if idx_a.key_parts == idx_b.key_parts {
                 let a_is_redundant =
                     (!idx_a.unique && idx_b.unique) || (idx_a.unique == idx_b.unique && i > j);
                 if a_is_redundant && flagged.insert(idx_a.name.clone()) {
-                    let cols = idx_a
-                        .columns
-                        .iter()
-                        .map(|&c| schema.columns[c].name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let cols = idx_a.render_key_parts_sql(schema);
                     findings.push(DuplicateIndexFinding {
                         table: schema.name.clone(),
                         index_name: idx_a.name.clone(),
@@ -7818,22 +7950,13 @@ fn find_duplicate_indexes(schema: &TableSchema) -> Vec<DuplicateIndexFinding> {
                     });
                 }
             } else if !idx_a.unique
-                && idx_a.columns.len() < idx_b.columns.len()
-                && idx_b.columns.starts_with(&idx_a.columns)
+                && !idx_a.is_fulltext()
+                && idx_a.key_parts.len() < idx_b.key_parts.len()
+                && idx_b.key_parts.starts_with(&idx_a.key_parts)
                 && flagged.insert(idx_a.name.clone())
             {
-                let a_cols = idx_a
-                    .columns
-                    .iter()
-                    .map(|&c| schema.columns[c].name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let b_cols = idx_b
-                    .columns
-                    .iter()
-                    .map(|&c| schema.columns[c].name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let a_cols = idx_a.render_key_parts_sql(schema);
+                let b_cols = idx_b.render_key_parts_sql(schema);
                 findings.push(DuplicateIndexFinding {
                     table: schema.name.clone(),
                     index_name: idx_a.name.clone(),
@@ -8202,6 +8325,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -8216,6 +8341,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -8230,6 +8357,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
             ],
             pk_index,
@@ -8272,6 +8401,8 @@ mod tests {
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
+                generated: None,
+                comment: None,
             }],
             pk_index: None,
             pk_columns: Vec::new(),
@@ -8299,12 +8430,12 @@ mod tests {
     #[test]
     fn preview_alter_and_duplicate_index_check_handle_composite_pk() {
         let mut schema = composite_pk_schema(vec![0, 1]);
-        schema.indexes.push(IndexDef {
-            name: "idx_dup_pk".to_owned(),
-            columns: vec![0, 1],
-            unique: false,
-            root_page_id: 0,
-        });
+        schema.indexes.push(IndexDef::plain(
+            "idx_dup_pk".to_owned(),
+            vec![0, 1],
+            false,
+            0,
+        ));
         let dups = find_duplicate_indexes(&schema);
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].index_name, "idx_dup_pk");

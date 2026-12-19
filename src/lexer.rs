@@ -95,6 +95,7 @@ const RESERVED_KEYWORDS: &[&str] = &[
     "FOREIGN",
     "FROM",
     "FULLTEXT",
+    "GENERATED",
     "GRANT",
     "GROUP",
     "HAVING",

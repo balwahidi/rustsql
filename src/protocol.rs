@@ -3770,6 +3770,8 @@ mod tests {
             zerofill: false,
             display_width: None,
             enum_values: Vec::new(),
+            generated: None,
+            comment: None,
         };
         let schema_cols = vec![
             col("id", ColumnType::BigInt, true, true),

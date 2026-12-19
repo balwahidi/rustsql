@@ -1,0 +1,968 @@
+#![forbid(unsafe_code)]
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustsql::runtime_config::RuntimeConfig;
+use rustsql::storage::format::{
+    PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader, Superblock, stamp_page_checksum,
+};
+use rustsql::storage::wal::{WAL_HEADER_SIZE, WAL_VERSION};
+use rustsql::{
+    QueryOutput, ServerConfig, Session, Value, compute_table_digests, export_logical_sql,
+    import_logical_sql,
+};
+
+const DB_FILE_NAME: &str = "rustsql.db";
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql_block_i1_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn exec_ok(session: &mut Session, sql: &str) -> (u64, u64, u64) {
+    match session
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e:?}"))
+    {
+        QueryOutput::Exec {
+            matched_rows,
+            changed_rows,
+            affected_rows,
+        } => (matched_rows, changed_rows, affected_rows),
+        QueryOutput::Rows { .. } => panic!("expected Exec output for: {sql}"),
+    }
+}
+
+fn query_rows(session: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+    match session
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e:?}"))
+    {
+        QueryOutput::Rows { rows, .. } => rows,
+        QueryOutput::Exec { .. } => panic!("expected Rows output for: {sql}"),
+    }
+}
+
+fn query_cols_and_rows(session: &mut Session, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
+    match session
+        .execute_one(sql)
+        .unwrap_or_else(|e| panic!("SQL failed ({sql}): {e:?}"))
+    {
+        QueryOutput::Rows { columns, rows, .. } => {
+            (columns.into_iter().map(|c| c.name).collect(), rows)
+        }
+        QueryOutput::Exec { .. } => panic!("expected Rows output for: {sql}"),
+    }
+}
+
+fn query_scalar(session: &mut Session, sql: &str) -> Value {
+    let rows = query_rows(session, sql);
+    assert_eq!(rows.len(), 1, "expected 1 row for: {sql}, got {rows:?}");
+    assert_eq!(rows[0].len(), 1, "expected 1 col for: {sql}, got {rows:?}");
+    rows[0][0].clone()
+}
+
+fn assert_err_code(session: &mut Session, sql: &str, expected_errno: u16) {
+    let err = session
+        .execute_one(sql)
+        .expect_err(&format!("expected error {expected_errno} for: {sql}"));
+    assert_eq!(
+        err.errno, expected_errno,
+        "unexpected errno for `{sql}`: {err:?}"
+    );
+}
+
+fn val_to_string(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_owned(),
+        Value::Text(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn explain_text(session: &mut Session, sql: &str) -> String {
+    let rows = query_rows(session, sql);
+    rows.iter()
+        .map(|r| r.iter().map(val_to_string).collect::<Vec<_>>().join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn i1_invariants_preserved() {
+    assert_eq!(std::mem::size_of::<Value>(), 32);
+    assert_eq!(std::mem::align_of::<Value>(), 8);
+    assert_eq!(WAL_HEADER_SIZE, 32);
+    assert_eq!(WAL_VERSION, 1);
+}
+
+#[test]
+fn generated_columns_virtual_stored_chains_and_reopen() {
+    let dir = TempDirGuard::new("gen_cols_basic");
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE items (
+                id INT PRIMARY KEY,
+                price INT NOT NULL,
+                qty INT NOT NULL,
+                subtotal INT AS (price * qty) NOT NULL,
+                total_stored INT GENERATED ALWAYS AS (subtotal + 10) STORED NOT NULL,
+                label VARCHAR(64) GENERATED ALWAYS AS (CONCAT('#', id, ':', total_stored)) VIRTUAL COMMENT 'formatted label'
+            )",
+        );
+        // Omitted generated cols and DEFAULT keyword both trigger recomputation.
+        exec_ok(
+            &mut s,
+            "INSERT INTO items (id, price, qty) VALUES (1, 20, 3)",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO items VALUES (2, 5, 4, DEFAULT, DEFAULT, DEFAULT)",
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id, subtotal, total_stored, label FROM items ORDER BY id"
+            ),
+            vec![
+                vec![
+                    Value::Int(1),
+                    Value::Int(60),
+                    Value::Int(70),
+                    Value::Text("#1:70".to_owned()),
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Int(20),
+                    Value::Int(30),
+                    Value::Text("#2:30".to_owned()),
+                ],
+            ]
+        );
+        // Projection covering ONLY virtual column still materializes transitive base deps.
+        assert_eq!(
+            query_rows(&mut s, "SELECT label FROM items WHERE id = 1"),
+            vec![vec![Value::Text("#1:70".to_owned())]]
+        );
+        // IS NOT NULL / IS NULL filter on virtual NOT NULL column must not inspect raw NULL sentinel.
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM items WHERE subtotal IS NOT NULL ORDER BY id"
+            ),
+            vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+        );
+        assert_eq!(
+            query_rows(&mut s, "SELECT id FROM items WHERE subtotal IS NULL"),
+            Vec::<Vec<Value>>::new()
+        );
+        // UPDATE recomputes VIRTUAL and STORED; DEFAULT on generated col is allowed.
+        exec_ok(
+            &mut s,
+            "UPDATE items SET price = 25, subtotal = DEFAULT WHERE id = 1",
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT subtotal, total_stored, label FROM items WHERE id = 1"
+            ),
+            vec![vec![
+                Value::Int(75),
+                Value::Int(85),
+                Value::Text("#1:85".to_owned()),
+            ]]
+        );
+        // Forward reference to a later NON-generated base column is valid in MySQL 8.4.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE fwd_base (
+                id INT PRIMARY KEY,
+                doubled INT AS (x * 2) VIRTUAL,
+                x INT NOT NULL
+            )",
+        );
+        exec_ok(&mut s, "INSERT INTO fwd_base (id, x) VALUES (1, 7)");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT doubled FROM fwd_base"),
+            Value::Int(14)
+        );
+
+        // ANALYZE TABLE must materialize virtual columns cleanly without tripping NOT NULL.
+        let analyze_rows = query_rows(&mut s, "ANALYZE TABLE items");
+        assert!(!analyze_rows.is_empty());
+        s.flush().unwrap();
+    }
+
+    // Reopen persistence check (virtual NOT NULL sentinel + stored values + comments).
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id, subtotal, total_stored, label FROM items ORDER BY id"
+            ),
+            vec![
+                vec![
+                    Value::Int(1),
+                    Value::Int(75),
+                    Value::Int(85),
+                    Value::Text("#1:85".to_owned()),
+                ],
+                vec![
+                    Value::Int(2),
+                    Value::Int(20),
+                    Value::Int(30),
+                    Value::Text("#2:30".to_owned()),
+                ],
+            ]
+        );
+        let desc = query_rows(&mut s, "DESCRIBE items");
+        // subtotal: Default=NULL, Extra=VIRTUAL GENERATED
+        assert_eq!(desc[3][4], Value::Null);
+        assert_eq!(val_to_string(&desc[3][5]), "VIRTUAL GENERATED");
+        // total_stored: Default=NULL, Extra=STORED GENERATED
+        assert_eq!(desc[4][4], Value::Null);
+        assert_eq!(val_to_string(&desc[4][5]), "STORED GENERATED");
+
+        let full_cols = query_rows(&mut s, "SHOW FULL COLUMNS FROM items");
+        assert_eq!(val_to_string(&full_cols[5][8]), "formatted label");
+
+        let show_create = query_rows(&mut s, "SHOW CREATE TABLE items");
+        let ddl = val_to_string(&show_create[0][1]);
+        assert!(
+            ddl.contains("GENERATED ALWAYS AS"),
+            "missing GENERATED in DDL: {ddl}"
+        );
+        assert!(ddl.contains("VIRTUAL"), "missing VIRTUAL in DDL: {ddl}");
+        assert!(ddl.contains("STORED"), "missing STORED in DDL: {ddl}");
+        assert!(
+            ddl.contains("COMMENT 'formatted label'"),
+            "missing COMMENT in DDL: {ddl}"
+        );
+
+        // INFORMATION_SCHEMA.COLUMNS has 21 columns ending in GENERATION_EXPRESSION.
+        let (is_cols, is_rows) = query_cols_and_rows(
+            &mut s,
+            "SELECT * FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'items' ORDER BY ORDINAL_POSITION",
+        );
+        assert_eq!(
+            is_cols.len(),
+            21,
+            "IS.COLUMNS expected 21 cols: {is_cols:?}"
+        );
+        assert_eq!(is_cols[20], "GENERATION_EXPRESSION");
+        assert!(val_to_string(&is_rows[3][17]).contains("VIRTUAL GENERATED"));
+        assert!(!val_to_string(&is_rows[3][20]).is_empty());
+        assert!(val_to_string(&is_rows[4][17]).contains("STORED GENERATED"));
+        assert_eq!(val_to_string(&is_rows[5][19]), "formatted label");
+    }
+}
+
+#[test]
+fn generated_columns_errors_and_dml_enforcement() {
+    let dir = TempDirGuard::new("gen_cols_errors");
+    let import_dir = TempDirGuard::new("gen_cols_import_files");
+    let scfg = ServerConfig::new(0, "admin", "Secret#1", "default")
+        .with_data_dir(dir.path())
+        .with_secure_file_priv(import_dir.path());
+    let rt_cfg = RuntimeConfig::from_server_config(&scfg, None, None).unwrap();
+    let mut s = Session::open(dir.path())
+        .unwrap()
+        .with_runtime_config(rt_cfg);
+
+    // 3102: non-deterministic functions, subquery, aggregate, window, @var, @@sysvar, DEFAULT.
+    for bad_expr in [
+        "NOW()",
+        "RAND()",
+        "UUID()",
+        "LAST_INSERT_ID()",
+        "USER()",
+        "DATABASE()",
+        "VERSION()",
+        "SLEEP(0)",
+        "UNIX_TIMESTAMP()",
+        "(SELECT 1)",
+        "SUM(a)",
+        "ROW_NUMBER() OVER ()",
+        "@v",
+        "@@sql_mode",
+        "DEFAULT(a)",
+    ] {
+        let sql = format!("CREATE TABLE bad (id INT PRIMARY KEY, a INT, g INT AS ({bad_expr}))");
+        assert_err_code(&mut s, &sql, 3102);
+    }
+
+    // 3106: DEFAULT / AUTO_INCREMENT / ON UPDATE on generated col, VIRTUAL in PK.
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad (id INT PRIMARY KEY, a INT, g INT AS (a + 1) DEFAULT 0)",
+        3106,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad (id INT PRIMARY KEY, a INT, g INT AS (a + 1) AUTO_INCREMENT)",
+        3106,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad (id INT PRIMARY KEY, a INT, g DATETIME AS (CAST('2025-01-01' AS DATETIME)) ON UPDATE CURRENT_TIMESTAMP)",
+        3106,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad (a INT, g INT AS (a + 1) VIRTUAL PRIMARY KEY)",
+        3106,
+    );
+
+    // 3107: self-reference and forward generated-column reference.
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad (id INT PRIMARY KEY, g INT AS (g + 1))",
+        3107,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad (id INT PRIMARY KEY, a INT, g1 INT AS (g2 + 1), g2 INT AS (a + 1))",
+        3107,
+    );
+
+    // 3109: AUTO_INCREMENT reference.
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad (id INT PRIMARY KEY AUTO_INCREMENT, g INT AS (id + 1))",
+        3109,
+    );
+
+    // FK restrictions (3106).
+    exec_ok(
+        &mut s,
+        "CREATE TABLE parent_fk (id INT PRIMARY KEY, v INT AS (id + 1) VIRTUAL, KEY kv (v))",
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE child_fk (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent_fk (v))",
+        3106,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE child_fk (id INT PRIMARY KEY, a INT, g INT AS (a + 1) VIRTUAL, FOREIGN KEY (g) REFERENCES parent_fk (id))",
+        3106,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE child_fk (id INT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, FOREIGN KEY (g) REFERENCES parent_fk (id) ON UPDATE CASCADE)",
+        3106,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE child_fk (id INT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, FOREIGN KEY (g) REFERENCES parent_fk (id) ON UPDATE SET NULL)",
+        3106,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE child_fk (id INT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, FOREIGN KEY (g) REFERENCES parent_fk (id) ON DELETE SET NULL)",
+        3106,
+    );
+
+    // 3105 across every DML path.
+    exec_ok(
+        &mut s,
+        "CREATE TABLE g (id INT PRIMARY KEY, a INT NOT NULL, b INT AS (a * 2) STORED NOT NULL)",
+    );
+    exec_ok(&mut s, "INSERT INTO g (id, a) VALUES (1, 10)");
+    assert_err_code(&mut s, "INSERT INTO g VALUES (2, 5, 99)", 3105);
+    assert_err_code(&mut s, "INSERT INTO g (id, a, b) VALUES (2, 5, 99)", 3105);
+    assert_err_code(&mut s, "INSERT INTO g (id, a, b) SELECT 2, 5, 99", 3105);
+    assert_err_code(&mut s, "REPLACE INTO g VALUES (1, 5, 99)", 3105);
+    assert_err_code(
+        &mut s,
+        "INSERT INTO g (id, a) VALUES (1, 20) ON DUPLICATE KEY UPDATE b = 99",
+        3105,
+    );
+    assert_err_code(&mut s, "UPDATE g SET b = 99 WHERE id = 1", 3105);
+    exec_ok(&mut s, "CREATE TABLE g2 (id INT PRIMARY KEY, a INT)");
+    exec_ok(&mut s, "INSERT INTO g2 VALUES (1, 7)");
+    assert_err_code(
+        &mut s,
+        "UPDATE g JOIN g2 ON g.id = g2.id SET g.b = g2.a",
+        3105,
+    );
+
+    // ON DUPLICATE KEY UPDATE with DEFAULT is permitted and recomputes.
+    exec_ok(
+        &mut s,
+        "INSERT INTO g (id, a) VALUES (1, 20) ON DUPLICATE KEY UPDATE a = 20, b = DEFAULT",
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT b FROM g WHERE id = 1"),
+        Value::Int(40)
+    );
+
+    // Multi-table UPDATE on base column recomputes generated column.
+    exec_ok(&mut s, "UPDATE g JOIN g2 ON g.id = g2.id SET g.a = g2.a");
+    assert_eq!(
+        query_scalar(&mut s, "SELECT b FROM g WHERE id = 1"),
+        Value::Int(14)
+    );
+
+    // LOAD DATA: omitting generated col works; explicit target or SET fails with 3105.
+    let csv_path = import_dir.path().join("gen_load.csv");
+    fs::write(&csv_path, "3,11\n").unwrap();
+    exec_ok(
+        &mut s,
+        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ','",
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT b FROM g WHERE id = 3"),
+        Value::Int(22)
+    );
+    assert_err_code(
+        &mut s,
+        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ',' (id, a, b)",
+        3105,
+    );
+    assert_err_code(
+        &mut s,
+        "LOAD DATA INFILE 'gen_load.csv' INTO TABLE g FIELDS TERMINATED BY ',' (id, a) SET b = 99",
+        3105,
+    );
+
+    // 3108: DROP COLUMN with dependent generated column.
+    assert_err_code(&mut s, "ALTER TABLE g DROP COLUMN a", 3108);
+}
+
+#[test]
+fn generated_columns_alter_fk_cascade_and_dump_import() {
+    let dir = TempDirGuard::new("gen_cols_alter_dump");
+    let dir2 = TempDirGuard::new("gen_cols_import");
+    let dumped_sql;
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        exec_ok(&mut s, "CREATE TABLE p (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO p VALUES (10), (20)");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE c (
+                id INT PRIMARY KEY,
+                pid INT NOT NULL,
+                p_double INT AS (pid * 2) STORED,
+                FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE
+            )",
+        );
+        exec_ok(&mut s, "INSERT INTO c (id, pid) VALUES (1, 10)");
+        // Cascading update to non-generated FK col recomputes dependent STORED generated col.
+        exec_ok(&mut s, "UPDATE p SET id = 15 WHERE id = 10");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT p_double FROM c WHERE id = 1"),
+            Value::Int(30)
+        );
+
+        // ALTER TABLE ADD generated column backfills existing rows.
+        exec_ok(
+            &mut s,
+            "ALTER TABLE c ADD COLUMN p_triple INT AS (pid * 3) STORED",
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT p_triple FROM c WHERE id = 1"),
+            Value::Int(45)
+        );
+
+        // ALTER TABLE RENAME COLUMN & CHANGE COLUMN rewrite generated col expressions.
+        exec_ok(&mut s, "ALTER TABLE c RENAME COLUMN pid TO parent_id");
+        exec_ok(
+            &mut s,
+            "ALTER TABLE c ADD COLUMN tag VARCHAR(32) AS (CONCAT('P', parent_id)) VIRTUAL",
+        );
+        exec_ok(
+            &mut s,
+            "ALTER TABLE c CHANGE COLUMN parent_id ref_id INT NOT NULL",
+        );
+        assert_eq!(
+            query_rows(&mut s, "SELECT ref_id, p_double, p_triple, tag FROM c"),
+            vec![vec![
+                Value::Int(15),
+                Value::Int(30),
+                Value::Int(45),
+                Value::Text("P15".to_owned()),
+            ]]
+        );
+        // DROP generated column works once unreferenced.
+        exec_ok(&mut s, "ALTER TABLE c DROP COLUMN p_triple");
+        dumped_sql = s.with_catalog_mut(export_logical_sql).unwrap();
+        assert!(
+            !dumped_sql.contains("INSERT INTO `c` (`id`, `ref_id`, `p_double`"),
+            "dump must omit generated cols from INSERT list: {dumped_sql}"
+        );
+    }
+
+    // Re-import logical dump into a fresh data dir and verify equality.
+    {
+        let mut s2 = Session::open(dir2.path()).unwrap();
+        import_logical_sql(&mut s2, &dumped_sql).unwrap();
+        assert_eq!(
+            query_rows(&mut s2, "SELECT id, ref_id, p_double, tag FROM c"),
+            vec![vec![
+                Value::Int(1),
+                Value::Int(15),
+                Value::Int(30),
+                Value::Text("P15".to_owned()),
+            ]]
+        );
+    }
+}
+
+#[test]
+fn prefix_indexes_text_blob_unique_unicode_bounds_and_metadata() {
+    let dir = TempDirGuard::new("prefix_idx");
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        // Error checks: 1170 without prefix length, 3152 for JSON, 1089 for invalid sub_part, 1071 key too long.
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE bad (id INT PRIMARY KEY, body TEXT, KEY kb (body))",
+            1170,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE bad (id INT PRIMARY KEY, doc JSON, KEY kd (doc))",
+            3152,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE bad (id INT PRIMARY KEY, s VARCHAR(10), KEY ks (s(0)))",
+            1089,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE bad (id INT PRIMARY KEY, s VARCHAR(10), KEY ks (s(11)))",
+            1089,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE bad (id INT PRIMARY KEY, n INT, KEY kn (n(4)))",
+            1089,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE bad (id INT PRIMARY KEY, body TEXT, KEY kb (body(2000)))",
+            1071,
+        );
+
+        // TEXT & BLOB prefix indexes + UNIQUE prefix + Unicode char truncation + collation.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE docs (
+                id INT PRIMARY KEY,
+                code VARCHAR(32) COLLATE utf8mb4_0900_ai_ci,
+                title VARCHAR(64) COLLATE utf8mb4_bin,
+                body TEXT,
+                raw_bin BLOB,
+                UNIQUE KEY uk_code (code(4)),
+                KEY idx_title (title(3)),
+                KEY idx_body (body(8)),
+                KEY idx_bin (raw_bin(4))
+            )",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO docs VALUES
+                (1, 'abcd111', 'éééa', 'hello world one', X'01020304AA'),
+                (2, 'abce222', 'éééb', 'hello world two', X'01020305BB'),
+                (3, 'zzzz333', 'abca', 'alpha beta', X'AABBCCDD01'),
+                (4, NULL, 'abcb', 'alpha gamma', NULL),
+                (5, NULL, 'abcc', 'zulu', NULL)",
+        );
+        // UNIQUE prefix rejects case-insensitive collision on first 4 chars, allows multiple NULLs.
+        assert_err_code(
+            &mut s,
+            "INSERT INTO docs VALUES (6, 'ABCD999', 'zzz', 'x', NULL)",
+            1062,
+        );
+        // Trap #2: col > v, col < v, LIKE 'abc%' must return exact rows (residual WHERE always runs).
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM docs WHERE title > 'éééa' ORDER BY id"
+            ),
+            vec![vec![Value::Int(2)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM docs WHERE title < 'éééb' ORDER BY id"
+            ),
+            vec![
+                vec![Value::Int(1)],
+                vec![Value::Int(3)],
+                vec![Value::Int(4)],
+                vec![Value::Int(5)],
+            ]
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM docs WHERE title LIKE 'abc%' ORDER BY id"
+            ),
+            vec![
+                vec![Value::Int(3)],
+                vec![Value::Int(4)],
+                vec![Value::Int(5)]
+            ]
+        );
+        // Trap #3: UniqueIndexConst on unique prefix index must still evaluate residual WHERE.
+        assert_eq!(
+            query_rows(&mut s, "SELECT id FROM docs WHERE code = 'abcd999'"),
+            Vec::<Vec<Value>>::new()
+        );
+        assert_eq!(
+            query_rows(&mut s, "SELECT id FROM docs WHERE code = 'ABCD111'"),
+            vec![vec![Value::Int(1)]]
+        );
+        // Trap #4 & #5: COUNT(*) and ORDER BY must stay accurate on prefix index.
+        assert_eq!(
+            query_scalar(&mut s, "SELECT COUNT(*) FROM docs WHERE title >= 'abc'"),
+            Value::BigInt(5)
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT title FROM docs WHERE title LIKE 'abc%' ORDER BY title DESC"
+            ),
+            vec![
+                vec![Value::Text("abcc".to_owned())],
+                vec![Value::Text("abcb".to_owned())],
+                vec![Value::Text("abca".to_owned())],
+            ]
+        );
+        // Trap #7: Join against unique prefix index must not treat prefix hit as exact match.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE probe (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci)",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO probe VALUES (1, 'abcd111'), (2, 'abcd999')",
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT p.id, d.id FROM probe p JOIN docs d ON d.code = p.k ORDER BY p.id"
+            ),
+            vec![vec![Value::Int(1), Value::Int(1)]]
+        );
+        // MODIFY column type to TEXT succeeds when index uses a prefix length.
+        exec_ok(&mut s, "ALTER TABLE docs MODIFY COLUMN body TEXT NOT NULL");
+        // Check SHOW INDEXES and IS.STATISTICS Sub_part.
+        let idxs = query_rows(&mut s, "SHOW INDEXES FROM docs");
+        let code_idx = idxs
+            .iter()
+            .find(|r| val_to_string(&r[2]) == "uk_code")
+            .expect("uk_code in SHOW INDEXES");
+        assert_eq!(code_idx[7], Value::BigInt(4));
+
+        let stats = query_rows(
+            &mut s,
+            "SELECT INDEX_NAME, SUB_PART FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_NAME = 'docs' AND INDEX_NAME = 'idx_body'",
+        );
+        assert_eq!(
+            stats,
+            vec![vec![Value::Text("idx_body".to_owned()), Value::BigInt(8)]]
+        );
+
+        s.flush().unwrap();
+    }
+
+    // Reopen persistence check.
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        assert_err_code(
+            &mut s,
+            "INSERT INTO docs VALUES (6, 'abcd888', 'z', 'z', NULL)",
+            1062,
+        );
+        let ddl = val_to_string(&query_rows(&mut s, "SHOW CREATE TABLE docs")[0][1]);
+        assert!(ddl.contains("`code`(4)"), "missing prefix in DDL: {ddl}");
+        assert!(
+            ddl.contains("`body`(8)"),
+            "missing TEXT prefix in DDL: {ddl}"
+        );
+    }
+}
+
+#[test]
+fn functional_indexes_explain_order_alter_and_dump() {
+    let dir = TempDirGuard::new("func_idx");
+    let dir2 = TempDirGuard::new("func_idx_import");
+    let dumped_sql;
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        // Validation errors: 3757 (bare col, JSON, uncast BLOB), 3758 (nondeterministic/subquery/@var), 3759 (AUTO_INCREMENT).
+        exec_ok(
+            &mut s,
+            "CREATE TABLE bad_base (id INT PRIMARY KEY AUTO_INCREMENT, s VARCHAR(32), b BLOB, doc JSON)",
+        );
+        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((s))", 3757);
+        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((doc))", 3757);
+        assert_err_code(
+            &mut s,
+            "CREATE INDEX ix ON bad_base ((JSON_EXTRACT(doc, '$.sku')))",
+            3757,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE INDEX ix ON bad_base ((CONCAT(b, 'x')))",
+            3757,
+        );
+        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((RAND()))", 3758);
+        assert_err_code(&mut s, "CREATE INDEX ix ON bad_base ((id + 1))", 3759);
+
+        // Create functional indexes: LOWER(email), JSON CAST, arithmetic (a + b).
+        exec_ok(
+            &mut s,
+            "CREATE TABLE users (
+                id INT PRIMARY KEY,
+                email VARCHAR(64) COLLATE utf8mb4_bin,
+                a INT NOT NULL,
+                b INT NOT NULL,
+                doc JSON,
+                UNIQUE KEY uk_email_lower ((LOWER(email))),
+                KEY idx_sku ((CAST(doc->>'$.sku' AS CHAR(64)))),
+                KEY idx_sum ((a + b))
+            )",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO users VALUES
+                (1, 'Alice@Example.com', 10, 5, '{\"sku\":\"SKU-1\"}'),
+                (2, 'Bob@Example.com', 20, 2, '{\"sku\":\"SKU-2\"}'),
+                (3, NULL, 3, 4, '{\"sku\":\"SKU-3\"}'),
+                (4, NULL, 1, 2, NULL)",
+        );
+        // UNIQUE functional index rejects case-colliding email and permits multiple NULLs.
+        assert_err_code(
+            &mut s,
+            "INSERT INTO users VALUES (5, 'alice@example.com', 1, 1, NULL)",
+            1062,
+        );
+        // EXPLAIN hits functional indexes!
+        let exp_email = explain_text(
+            &mut s,
+            "EXPLAIN SELECT id FROM users WHERE LOWER(email) = 'bob@example.com'",
+        );
+        assert!(
+            exp_email.contains("uk_email_lower"),
+            "expected uk_email_lower in EXPLAIN: {exp_email}"
+        );
+        assert_eq!(
+            query_scalar(
+                &mut s,
+                "SELECT id FROM users WHERE LOWER(email) = 'bob@example.com'"
+            ),
+            Value::Int(2)
+        );
+        let exp_sku = explain_text(
+            &mut s,
+            "EXPLAIN SELECT id FROM users WHERE CAST(doc->>'$.sku' AS CHAR(64)) = 'SKU-1'",
+        );
+        assert!(
+            exp_sku.contains("idx_sku"),
+            "expected idx_sku in EXPLAIN: {exp_sku}"
+        );
+        let exp_sum = explain_text(&mut s, "EXPLAIN SELECT id FROM users WHERE a + b > 10");
+        assert!(
+            exp_sum.contains("idx_sum"),
+            "expected idx_sum in EXPLAIN: {exp_sum}"
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM users WHERE a + b > 10 ORDER BY a + b ASC"
+            ),
+            vec![vec![Value::Int(1)], vec![Value::Int(2)]]
+        );
+        // 3837: DROP COLUMN referenced by functional index.
+        assert_err_code(&mut s, "ALTER TABLE users DROP COLUMN email", 3837);
+        assert_err_code(&mut s, "ALTER TABLE users DROP COLUMN a", 3837);
+
+        // SHOW INDEXES & IS.STATISTICS expose Column_name = NULL and Expression.
+        let idxs = query_rows(&mut s, "SHOW INDEXES FROM users");
+        let email_ix = idxs
+            .iter()
+            .find(|r| val_to_string(&r[2]) == "uk_email_lower")
+            .expect("uk_email_lower present");
+        assert_eq!(email_ix[4], Value::Null);
+        assert!(
+            val_to_string(&email_ix[14])
+                .to_ascii_lowercase()
+                .contains("lower"),
+            "missing expression in SHOW INDEXES: {email_ix:?}"
+        );
+        let is_stats = query_rows(
+            &mut s,
+            "SELECT COLUMN_NAME, EXPRESSION FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_NAME = 'users' AND INDEX_NAME = 'idx_sum'",
+        );
+        assert_eq!(is_stats.len(), 1);
+        assert_eq!(is_stats[0][0], Value::Null);
+        assert!(val_to_string(&is_stats[0][1]).contains('+'));
+
+        // RENAME COLUMN & CHANGE COLUMN rewrite functional index expressions.
+        exec_ok(&mut s, "ALTER TABLE users RENAME COLUMN email TO mail");
+        exec_ok(&mut s, "ALTER TABLE users CHANGE COLUMN a x INT NOT NULL");
+        assert_err_code(
+            &mut s,
+            "INSERT INTO users VALUES (6, 'bob@example.com', 1, 1, NULL)",
+            1062,
+        );
+        assert_eq!(
+            query_scalar(
+                &mut s,
+                "SELECT id FROM users WHERE LOWER(mail) = 'alice@example.com'"
+            ),
+            Value::Int(1)
+        );
+        assert_eq!(
+            query_rows(&mut s, "SELECT id FROM users WHERE x + b = 22"),
+            vec![vec![Value::Int(2)]]
+        );
+        s.flush().unwrap();
+        dumped_sql = s.with_catalog_mut(export_logical_sql).unwrap();
+    }
+
+    // Reopen persistence.
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        assert_err_code(
+            &mut s,
+            "INSERT INTO users VALUES (6, 'ALICE@EXAMPLE.COM', 1, 1, NULL)",
+            1062,
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM users WHERE x + b = 7"),
+            Value::Int(3)
+        );
+    }
+
+    // Dump / import round-trip.
+    {
+        let mut s2 = Session::open(dir2.path()).unwrap();
+        import_logical_sql(&mut s2, &dumped_sql).unwrap();
+        assert_eq!(
+            query_scalar(
+                &mut s2,
+                "SELECT id FROM users WHERE LOWER(mail) = 'bob@example.com'"
+            ),
+            Value::Int(2)
+        );
+        assert_eq!(
+            query_rows(&mut s2, "SELECT id FROM users WHERE x + b = 15"),
+            vec![vec![Value::Int(1)]]
+        );
+    }
+}
+
+#[test]
+fn catalog_v10_to_v11_upgrade_preserves_data() {
+    let dir = TempDirGuard::new("v10_to_v11");
+    let pre_digests;
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE legacy_v10 (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL)",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO legacy_v10 VALUES (1, 'alpha'), (2, 'beta')",
+        );
+        pre_digests = s.with_catalog_mut(compute_table_digests).unwrap();
+        s.flush().unwrap();
+    }
+
+    // Downgrade persisted catalog page from V11 -> authentic V10.
+    {
+        let db_path = dir.path().join(DB_FILE_NAME);
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let total_pages = (f.metadata().unwrap().len() / (PAGE_SIZE as u64)) as u32;
+        let mut sb_buf = [0u8; PAGE_SIZE];
+        f.read_exact(&mut sb_buf).unwrap();
+        let sb = Superblock::decode_and_verify(&sb_buf, total_pages).unwrap();
+        let cat_pid = sb.catalog_root_page;
+        let cat_off = u64::from(cat_pid) * (PAGE_SIZE as u64);
+        f.seek(SeekFrom::Start(cat_off)).unwrap();
+        let mut cat_page = [0u8; PAGE_SIZE];
+        f.read_exact(&mut cat_page).unwrap();
+        let mut hdr = PageHeader::decode(&cat_page, cat_pid).unwrap();
+        let old_len = hdr.aux0 as usize;
+        let payload = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 11);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes());
+
+        let v10_len = old_len - 4;
+        let mut v10 = payload[..v10_len].to_vec();
+        v10[0..4].copy_from_slice(&10u32.to_le_bytes());
+        hdr.aux0 = v10.len() as u32;
+        hdr.aux2 = v10.len() as u32;
+        hdr.encode(&mut cat_page[..PAGE_HEADER_SIZE]);
+        cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + v10.len()].copy_from_slice(&v10);
+        cat_page[PAGE_HEADER_SIZE + v10.len()..PAGE_SIZE].fill(0);
+        stamp_page_checksum(&mut cat_page);
+        f.seek(SeekFrom::Start(cat_off)).unwrap();
+        f.write_all(&cat_page).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Reopen V10 DB, verify data + digests, then write a V11 feature and reopen again.
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        assert_eq!(
+            s.with_catalog_mut(compute_table_digests).unwrap(),
+            pre_digests
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE modern_v11 (id INT PRIMARY KEY, n INT, g INT AS (n * 2) VIRTUAL COMMENT 'twice')",
+        );
+        exec_ok(&mut s, "INSERT INTO modern_v11 (id, n) VALUES (1, 21)");
+        s.flush().unwrap();
+    }
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        assert_eq!(
+            query_scalar(&mut s, "SELECT g FROM modern_v11 WHERE id = 1"),
+            Value::Int(42)
+        );
+        let desc = query_rows(&mut s, "SHOW FULL COLUMNS FROM modern_v11");
+        assert_eq!(val_to_string(&desc[2][8]), "twice");
+    }
+}

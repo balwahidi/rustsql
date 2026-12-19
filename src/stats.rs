@@ -492,6 +492,9 @@ pub(crate) fn collect_sample_stats<E>(
         });
     }
     for idx in &schema.indexes {
+        if idx.is_fulltext() || idx.has_expr_part() {
+            continue;
+        }
         indexes.push(IndexStats {
             index_name: idx.name.clone(),
             prefix_ndv: compute_prefix_ndv(&idx.columns)?,
@@ -1396,6 +1399,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
                 ColumnDef {
                     name: "status".to_owned(),
@@ -1410,16 +1415,18 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
             ],
             pk_index: Some(0),
             pk_columns: vec![0],
-            indexes: vec![IndexDef {
-                name: "idx_status_id".to_owned(),
-                columns: vec![1, 0],
-                unique: false,
-                root_page_id: 0,
-            }],
+            indexes: vec![IndexDef::plain(
+                "idx_status_id".to_owned(),
+                vec![1, 0],
+                false,
+                0,
+            )],
             column_defaults: vec![None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
@@ -1597,6 +1604,8 @@ mod tests {
                     zerofill: false,
                     display_width: None,
                     enum_values: Vec::new(),
+                    generated: None,
+                    comment: None,
                 },
             ],
             pk_index: None,
