@@ -5236,6 +5236,158 @@ pub fn restore_backup(
     })
 }
 
+/// Block R3: seeds a read-replica data directory from a verified backup WITHOUT forking
+/// `timeline_id` or opening a writable `Catalog` (keeps `rustsql.db` and `rustsql.wal` bit-for-bit
+/// untouched with the source `timeline_id` and `wal_generation`).
+pub fn seed_replica_from_backup(
+    backup_dir: impl AsRef<Path>,
+    target_dir: impl AsRef<Path>,
+) -> Result<RestoreReport, SqlError> {
+    let src = backup_dir.as_ref();
+    let dst = target_dir.as_ref();
+
+    ensure_empty_or_creatable_dir(dst, "replica target directory")?;
+    if paths_overlap(src, dst) {
+        return Err(SqlError::storage(
+            "replica target directory must not overlap backup directory",
+        ));
+    }
+
+    let manifest_path = src.join(BACKUP_MANIFEST_FILE);
+    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read backup manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest = parse_manifest_json(&manifest_raw)?;
+
+    if !manifest.file_sha256.contains_key(DB_FILE_NAME) {
+        return Err(SqlError::storage(format!(
+            "backup manifest is missing required '{DB_FILE_NAME}' entry"
+        )));
+    }
+    if manifest
+        .timeline_id
+        .as_deref()
+        .is_none_or(|t| t.is_empty() || parse_timeline_id_hex(t).is_err())
+    {
+        return Err(SqlError::storage(
+            "replica seed requires a backup manifest with a valid non-zero timeline_id",
+        ));
+    }
+    let backup_lsn = manifest.backup_lsn.unwrap_or(0);
+    if backup_lsn == 0 {
+        return Err(SqlError::storage(
+            "replica seed requires a backup manifest with non-zero backup_lsn",
+        ));
+    }
+    let wal_gen = manifest.wal_generation.unwrap_or(0);
+    if wal_gen == 0 {
+        return Err(SqlError::storage(
+            "replica seed requires a backup manifest with non-zero wal_generation",
+        ));
+    }
+
+    // 1. Verify every backed-up file SHA-256 BEFORE staging.
+    for (filename, expected_sha) in &manifest.file_sha256 {
+        validate_safe_backup_filename(filename)?;
+        let file_path = src.join(filename);
+        if !file_path.exists() {
+            return Err(SqlError::storage(format!(
+                "backup file '{}' listed in manifest is missing",
+                file_path.display()
+            )));
+        }
+        let actual_sha = sha256_file_hex(&file_path)?;
+        if actual_sha != *expected_sha {
+            return Err(SqlError::storage(format!(
+                "backup checksum mismatch for '{filename}': expected {expected_sha}, got {actual_sha}"
+            )));
+        }
+    }
+
+    // 2. Copy into exclusive staging dir without modifying `rustsql.db` or `rustsql.wal`.
+    let staging = RestoreStaging::new(dst)?;
+    let work = staging.path();
+    for filename in manifest.file_sha256.keys() {
+        copy_and_sync_file(&src.join(filename), &work.join(filename))?;
+    }
+    sync_dir_if_unix(work)?;
+
+    // 3. Verify integrity, foreign keys, and digests strictly read-only via
+    //    `open_readonly_catalog_internal` so `rustsql.db`, `rustsql.wal`, `timeline_id`, and
+    //    `wal_generation` remain bit-for-bit untouched.
+    let (actual_digests, actual_total_rows) = {
+        let (mut ro_catalog, _rec) =
+            open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
+        ro_catalog.verify_integrity().map_err(SqlError::from)?;
+        let fk_violations = verify_foreign_keys(&mut ro_catalog)?;
+        if !fk_violations.is_empty() {
+            return Err(SqlError::storage(format!(
+                "replica seed failed foreign key integrity check ({} violations)",
+                fk_violations.len()
+            )));
+        }
+        let actual_digests =
+            compute_table_digests_for_version(&mut ro_catalog, manifest.format_version)?;
+        if actual_digests != manifest.table_digests {
+            return Err(SqlError::storage(
+                "replica seed table schema/row digests do not match backup manifest",
+            ));
+        }
+        let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
+        if actual_total_rows != manifest.total_rows {
+            return Err(SqlError::storage(format!(
+                "replica seed row count {actual_total_rows} != manifest total_rows {}",
+                manifest.total_rows
+            )));
+        }
+        (actual_digests, actual_total_rows)
+    };
+
+    // 4. Verify staged WAL file (if present) still matches manifest wal_generation and DB timeline
+    //    matches manifest timeline_id, then publish atomically.
+    let db_sb = read_db_superblock(&work.join(DB_FILE_NAME))?;
+    let expected_tid = manifest
+        .timeline_id
+        .as_deref()
+        .ok_or_else(|| SqlError::storage("missing manifest timeline_id"))?;
+    let db_tid = format_timeline_id_hex(db_sb.timeline_id).ok_or_else(|| {
+        SqlError::storage("replica seed database has all-zero legacy timeline_id")
+    })?;
+    if db_tid != expected_tid {
+        return Err(SqlError::storage(format!(
+            "replica seed timeline mismatch: database has '{db_tid}', manifest has '{expected_tid}'"
+        )));
+    }
+    let work_wal = work.join(WAL_FILE_NAME);
+    if work_wal.exists() {
+        let disk_gen = read_wal_file_generation(&work_wal)?.unwrap_or(0);
+        if disk_gen != wal_gen {
+            return Err(SqlError::storage(format!(
+                "replica seed WAL generation mismatch: rustsql.wal has {disk_gen}, manifest has {wal_gen}"
+            )));
+        }
+    } else {
+        write_fresh_wal_header(work, wal_gen)?;
+    }
+
+    staging.publish()?;
+
+    Ok(RestoreReport {
+        backup_dir: src.to_path_buf(),
+        target_dir: dst.to_path_buf(),
+        files_verified: manifest.file_sha256.len(),
+        tables_verified: actual_digests.len(),
+        total_rows: actual_total_rows,
+        table_digests: actual_digests,
+        integrity_ok: true,
+        fk_integrity_ok: true,
+        verified: true,
+    })
+}
+
 /// Verifies `backup_dir` by restoring it into a fresh temporary directory, validating all file
 /// SHA-256 checksums, page/B+tree/FK integrity, and table/row digests, then cleaning up temp files.
 pub fn verify_backup(backup_dir: impl AsRef<Path>) -> Result<RestoreReport, SqlError> {

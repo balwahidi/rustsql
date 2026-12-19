@@ -355,6 +355,16 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("USE") => self.parse_use(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("BEGIN") => self.parse_begin(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("START") => self.parse_start_transaction(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("STOP") => {
+                self.advance()?;
+                self.expect_kw("REPLICA")?;
+                Ok(Statement::StopReplica)
+            }
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("PROMOTE") => {
+                self.advance()?;
+                self.expect_kw("REPLICA")?;
+                Ok(Statement::PromoteReplica)
+            }
             TokenKind::Word(w) if w.eq_ignore_ascii_case("COMMIT") => self.parse_commit(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("ROLLBACK") => self.parse_rollback(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("SAVEPOINT") => self.parse_savepoint(),
@@ -3764,6 +3774,11 @@ impl<'a> Parser<'a> {
         self.expect_kw("SHOW")?;
         if self.consume_kw("WARNINGS")? {
             Ok(Statement::ShowWarnings)
+        } else if self.consume_kw("REPLICA")? {
+            self.expect_kw("STATUS")?;
+            Ok(Statement::ShowReplicaStatus)
+        } else if self.consume_kw("REPLICAS")? {
+            Ok(Statement::ShowReplicas)
         } else if self.consume_kw("CREATE")? {
             if self.consume_kw("VIEW")? {
                 let view = self.parse_qualified_table()?;
@@ -4528,6 +4543,9 @@ impl<'a> Parser<'a> {
 
     fn parse_start_transaction(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("START")?;
+        if self.consume_kw("REPLICA")? {
+            return Ok(Statement::StartReplica);
+        }
         self.expect_kw("TRANSACTION")?;
         if self.consume_kw("WITH")? {
             self.expect_kw("CONSISTENT")?;

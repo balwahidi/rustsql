@@ -2482,6 +2482,16 @@ pub fn resolve_sysvar(
             ColumnType::BigInt,
             EvalValue::Int(i128::from(u8::from(ctx.config.local_infile))),
         ))
+    } else if name.eq_ignore_ascii_case("read_only") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.config.read_only))),
+        ))
+    } else if name.eq_ignore_ascii_case("super_read_only") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.config.super_read_only))),
+        ))
     } else if name.eq_ignore_ascii_case("secure_file_priv") {
         // Block N1: read-only server path; masked to NULL for non-admin sessions.
         match &ctx.config.secure_file_priv {
@@ -2673,10 +2683,12 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
             ctx.config.net_write_timeout.to_string(),
         ),
         ("port", ctx.config.port.to_string()),
+        ("read_only", on_off(ctx.config.read_only)),
         (
             "secure_file_priv",
             ctx.config.secure_file_priv.clone().unwrap_or_default(),
         ),
+        ("super_read_only", on_off(ctx.config.super_read_only)),
         // Block O: read-only server slow-query log state.
         ("slow_query_log", on_off(ctx.config.slow_query_log_enabled)),
         (

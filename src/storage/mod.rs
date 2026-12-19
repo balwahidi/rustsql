@@ -430,6 +430,11 @@ pub struct PersistentStoreConfig {
     pub checkpoint_wal_bytes: u64,
     /// Archive completed WAL generations here before recycling the live WAL.
     pub wal_archive_dir: Option<PathBuf>,
+    /// Block R3: opens the store in read-only standby mode (skips `reclaim_all_pending_drops()`
+    /// and rejects `--wal-archive-dir`).
+    pub standby_mode: bool,
+    /// Block R3: bounded in-memory completed WAL segment retention cap (`0` when disabled).
+    pub wal_keep_bytes: u64,
 }
 
 impl Default for PersistentStoreConfig {
@@ -439,6 +444,8 @@ impl Default for PersistentStoreConfig {
             max_tx_dirty_pages: DEFAULT_MAX_TX_DIRTY_PAGES,
             checkpoint_wal_bytes: DEFAULT_CHECKPOINT_WAL_BYTES,
             wal_archive_dir: None,
+            standby_mode: false,
+            wal_keep_bytes: 0,
         }
     }
 }
@@ -683,6 +690,12 @@ impl PersistentStore {
         // `rustsql.archive.json` so concurrent opens cannot race on archive binding state.
         let mut page_store = FilePageStore::open(dir)?;
         let persisted = load_persisted_wal_archive_config(dir)?;
+        if config.standby_mode && (config.wal_archive_dir.is_some() || persisted.is_some()) {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "standby mode cannot be combined with --wal-archive-dir or an archive-bound data directory",
+            )));
+        }
         let expected_persisted_tid = match persisted.as_ref().and_then(|p| p.timeline_id.as_deref())
         {
             Some(ptid) => Some(parse_timeline_id_hex(ptid)?),
@@ -824,6 +837,17 @@ impl PersistentStore {
             )));
         }
 
+        let initial_wal_page0 = if config.standby_mode
+            && wal_store.len()? > WAL_HEADER_SIZE as u64
+            && page_store.raw_len()? >= PAGE_SIZE as u64
+        {
+            let mut p0 = Box::new([0u8; PAGE_SIZE]);
+            page_store.read_page(0, &mut p0)?;
+            Some(p0)
+        } else {
+            None
+        };
+
         // 2. Open Pager and verify Page 0 Superblock & catalog chain.
         let mut pager = Pager::open(page_store, config.max_cached_pages)?;
         pager.set_flush_on_drop(false);
@@ -951,6 +975,8 @@ impl PersistentStore {
             config.checkpoint_wal_bytes,
         ));
         wal.set_timeline_id(db_timeline_id);
+        wal.set_wal_archive_dir(wal_archive_dir.clone());
+        wal.set_wal_keep_bytes(config.wal_keep_bytes);
         wal.seed_last_commit_ts_us(seed_commit_ts_us);
 
         let recovery_metrics = Arc::new(RecoveryMetrics {
@@ -981,13 +1007,14 @@ impl PersistentStore {
             max_tx_dirty_pages: config.max_tx_dirty_pages.max(1),
             needs_page0_in_wal: wal_len <= WAL_HEADER_SIZE as u64,
             fpi_logged_pages: HashSet::new(),
-            last_wal_page0: None,
+            last_wal_page0: initial_wal_page0,
             recovery_metrics,
             halted_flag: Arc::new(AtomicBool::new(false)),
             wal_archive_dir,
             data_dir: None,
         };
-        if store.has_pending_drops()
+        if !config.standby_mode
+            && store.has_pending_drops()
             && let Err(err) = store.reclaim_all_pending_drops()
         {
             match err {
@@ -4828,6 +4855,95 @@ impl PersistentStore {
         self.needs_page0_in_wal = true;
         self.fpi_logged_pages.clear();
         self.last_wal_page0 = None;
+    }
+
+    /// Block R3: returns a copy of a base 8 KiB page for reconstructing a replicated `PageDelta`.
+    /// For `page_id == 0`, returns the exact last primary-emitted Page 0 image (`last_wal_page0`)
+    /// so `PageDelta(0)` matches bit-for-bit across mid-generation commits and standby restarts.
+    pub fn read_page_raw_for_replica(
+        &mut self,
+        page_id: u32,
+    ) -> Result<Box<[u8; PAGE_SIZE]>, StorageError> {
+        if page_id == 0 {
+            if let Some(ref p0) = self.last_wal_page0 {
+                return Ok(p0.clone());
+            }
+            let sb = *self.pager.superblock();
+            return Ok(Box::new(sb.encode_page_with_lsn(sb.checkpoint_lsn)));
+        }
+        self.pager.read_page_box(page_id)
+    }
+
+    /// Block R3: applies a durable replicated transaction's verified pages into `Pager` and
+    /// performs ABA-safe catalog reload whenever `catalog_root_page` changes OR any applied page
+    /// has `page[0] == PageType::CatalogPage as u8`. Returns `Ok(true)` if catalog was reloaded.
+    pub fn apply_replicated_batch(
+        &mut self,
+        applied_pages: Vec<(u32, Box<[u8; PAGE_SIZE]>)>,
+        new_sb: Option<Superblock>,
+        new_page0: Option<Box<[u8; PAGE_SIZE]>>,
+    ) -> Result<bool, StorageError> {
+        self.check_halted()?;
+        let old_catalog_root = self.pager.superblock().catalog_root_page;
+        let mut catalog_touched = new_sb.is_some_and(|sb| sb.catalog_root_page != old_catalog_root);
+        for (pid, img) in &applied_pages {
+            if *pid != 0 && img[0] == PageType::CatalogPage as u8 {
+                catalog_touched = true;
+                break;
+            }
+        }
+        self.pager.apply_committed_batch(applied_pages, new_sb)?;
+        if let Some(p0) = new_page0 {
+            self.last_wal_page0 = Some(p0);
+        }
+        if catalog_touched {
+            let catalog_root = self.pager.superblock().catalog_root_page;
+            let total_pages = self.pager.superblock().total_pages;
+            let decoded = if catalog_root == INVALID_PAGE_ID {
+                DecodedCatalog::empty_default()
+            } else {
+                let (payload, _) = read_catalog_pages(&mut self.pager, catalog_root)?;
+                decode_catalog(&payload, total_pages, catalog_root)?
+            };
+            self.entries = Arc::new(decoded.entries);
+            self.views = Arc::new(decoded.views);
+            self.databases = Arc::new(decoded.databases);
+            self.database_collations = Arc::new(decoded.database_collations);
+            self.table_stats = Arc::new(decoded.table_stats);
+            self.default_db = decoded.default_db;
+            self.databases_explicit = decoded.databases_explicit;
+            self.pending_drop_roots = decoded.pending_drop_roots;
+        }
+        Ok(catalog_touched)
+    }
+
+    /// Block R3: returns `true` when dirty pages occupy >= 75% of the pager cache.
+    pub fn needs_dirty_flush(&self) -> bool {
+        self.pager.dirty_page_count() * 4 >= self.pager.max_cached_pages() * 3
+    }
+
+    /// Block R3: flushes dirty data pages (`page_id >= 1`) mid-generation without writing Page 0
+    /// or recycling the WAL.
+    pub fn flush_dirty_data_pages_only(&mut self) -> Result<(), StorageError> {
+        self.check_halted()?;
+        self.pager.flush_dirty_data_pages_only()
+    }
+
+    /// Block R3: flushes all dirty pages and updates Page 0 (`checkpoint_lsn`) + `sync_all()`
+    /// while applying a primary `Checkpoint` frame.
+    pub fn checkpoint_flush_replicated(&mut self, checkpoint_lsn: u64) -> Result<(), StorageError> {
+        self.check_halted()?;
+        self.pager.checkpoint_flush(checkpoint_lsn)
+    }
+
+    /// Block R3: checkpoints all dirty pages, forks a distinct 128-bit `timeline_id` onto Page 0,
+    /// bumps `generation`, and issues `sync_all()`. Returns `(old_timeline_id, new_timeline_id)`.
+    pub fn fork_timeline_and_checkpoint(
+        &mut self,
+        checkpoint_lsn: u64,
+    ) -> Result<([u8; 16], [u8; 16]), StorageError> {
+        self.check_halted()?;
+        self.pager.fork_timeline_and_checkpoint(checkpoint_lsn)
     }
 
     /// Performs a complete 2-sync checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint` frame +

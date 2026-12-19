@@ -778,6 +778,7 @@ fn auto_checkpoint_and_wal_recycle_preserves_durability() {
         max_tx_dirty_pages: 1024,
         checkpoint_wal_bytes: 48 * 1024, // 48 KiB threshold -> triggers multiple checkpoints!
         wal_archive_dir: None,
+        ..PersistentStoreConfig::default()
     };
 
     let mut ledger;

@@ -21,6 +21,9 @@ struct SchemaLockState {
     readers: usize,
     writer_active: bool,
     waiting_writers: usize,
+    /// Non-blocking/timed writers (e.g. replica applier) waiting for `readers == 0` without
+    /// incrementing `waiting_writers` so idle explicit `BEGIN` readers never starve autocommit reads.
+    waiting_pollers: usize,
 }
 
 /// Owned writer-preferring reader-writer lock supporting RAII guards that can live inside
@@ -65,6 +68,41 @@ impl SchemaLock {
             lock: Arc::clone(self),
         }
     }
+
+    /// Attempts to acquire exclusive write access within `timeout` WITHOUT setting
+    /// `waiting_writers`, preventing an idle explicit `BEGIN` reader from starving incoming
+    /// autocommit readers while the caller retries.
+    pub fn try_write_timeout(self: &Arc<Self>, timeout: Duration) -> Option<SchemaWriteGuard> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.writer_active && st.readers == 0 {
+            st.writer_active = true;
+            return Some(SchemaWriteGuard {
+                lock: Arc::clone(self),
+            });
+        }
+        st.waiting_pollers += 1;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                st.waiting_pollers = st.waiting_pollers.saturating_sub(1);
+                return None;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            let (next_st, _) = self
+                .cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            st = next_st;
+            if !st.writer_active && st.readers == 0 {
+                st.waiting_pollers = st.waiting_pollers.saturating_sub(1);
+                st.writer_active = true;
+                return Some(SchemaWriteGuard {
+                    lock: Arc::clone(self),
+                });
+            }
+        }
+    }
 }
 
 /// Owned shared read guard on a `SchemaLock`.
@@ -81,7 +119,7 @@ impl Drop for SchemaReadGuard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         st.readers = st.readers.saturating_sub(1);
-        if st.readers == 0 && st.waiting_writers > 0 {
+        if st.readers == 0 && (st.waiting_writers > 0 || st.waiting_pollers > 0) {
             self.lock.cvar.notify_all();
         }
     }

@@ -219,6 +219,12 @@ pub enum Statement<'a> {
         tables: Vec<QualifiedTable<'a>>,
         local: bool,
     },
+    // Block R3: Async WAL-streaming replication contextual SQL commands.
+    ShowReplicaStatus,
+    ShowReplicas,
+    StartReplica,
+    StopReplica,
+    PromoteReplica,
 }
 
 // Stage 7: account specifier `'user'[@'host']`.
@@ -2037,6 +2043,11 @@ impl Statement<'_> {
                 tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
                 local,
             },
+            Self::ShowReplicaStatus => Statement::ShowReplicaStatus,
+            Self::ShowReplicas => Statement::ShowReplicas,
+            Self::StartReplica => Statement::StartReplica,
+            Self::StopReplica => Statement::StopReplica,
+            Self::PromoteReplica => Statement::PromoteReplica,
         }
     }
 }

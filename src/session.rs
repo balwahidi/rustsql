@@ -737,6 +737,8 @@ pub struct SessionConfig {
     pub server_lock_wait_timeout_secs: u64,
     pub server_cte_max_recursion_depth: u32,
     pub local_infile: bool,
+    pub read_only: bool,
+    pub super_read_only: bool,
     /// Path to `--secure-file-priv` — populated ONLY for SUPER / admin / unauthenticated sessions.
     pub secure_file_priv: Option<String>,
     // Block Q2: per-query spill-to-disk execution thresholds and hard budget cap.
@@ -809,6 +811,8 @@ impl Default for SessionConfig {
             server_lock_wait_timeout_secs: DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
             server_cte_max_recursion_depth: DEFAULT_CTE_MAX_RECURSION_DEPTH as u32,
             local_infile: false,
+            read_only: false,
+            super_read_only: false,
             secure_file_priv: None,
             slow_query_log_file: None,
             sort_buffer_size: DEFAULT_SORT_BUFFER_SIZE,
@@ -1326,6 +1330,9 @@ pub struct Session {
     // Block N1: lock-free runtime server config and client `CLIENT_LOCAL_FILES` capability flag.
     runtime_config: Option<crate::runtime_config::RuntimeConfig>,
     client_local_files: bool,
+    // Block R3: replica lifecycle controller + optional primary replication listener.
+    replica_controller: Option<Arc<crate::replication::ReplicaController>>,
+    replication_server: Option<Arc<crate::replication::ReplicationServer>>,
     // Block Q2: bounded per-session prepared-statement plan cache (capacity 256).
     plan_cache: PreparedPlanCache,
 }
@@ -1432,6 +1439,8 @@ impl Session {
             backup_base_dir: None,
             runtime_config: None,
             client_local_files: false,
+            replica_controller: None,
+            replication_server: None,
             plan_cache: PreparedPlanCache::default(),
         }
     }
@@ -1472,6 +1481,8 @@ impl Session {
             backup_base_dir: None,
             runtime_config: None,
             client_local_files: false,
+            replica_controller: None,
+            replication_server: None,
             plan_cache: PreparedPlanCache::default(),
         }
     }
@@ -1537,6 +1548,8 @@ impl Session {
             backup_base_dir: None,
             runtime_config: None,
             client_local_files: false,
+            replica_controller: None,
+            replication_server: None,
             plan_cache: PreparedPlanCache::default(),
         }
     }
@@ -1576,6 +1589,17 @@ impl Session {
         self
     }
 
+    /// Block R3: attaches replica lifecycle and primary replication listener handles.
+    pub fn with_replication_handles(
+        mut self,
+        replica_controller: Option<Arc<crate::replication::ReplicaController>>,
+        replication_server: Option<Arc<crate::replication::ReplicationServer>>,
+    ) -> Self {
+        self.replica_controller = replica_controller;
+        self.replication_server = replication_server;
+        self
+    }
+
     pub fn runtime_config(&self) -> Option<&crate::runtime_config::RuntimeConfig> {
         self.runtime_config.as_ref()
     }
@@ -1610,6 +1634,8 @@ impl Session {
             self.config.server_lock_wait_timeout_secs = snap.innodb_lock_wait_timeout_secs;
             self.config.server_cte_max_recursion_depth = snap.cte_max_recursion_depth;
             self.config.local_infile = snap.local_infile;
+            self.config.read_only = snap.read_only;
+            self.config.super_read_only = snap.super_read_only;
             self.config.max_packet_bytes = snap.max_allowed_packet;
             self.config.secure_file_priv = rt
                 .secure_file_priv()
@@ -1933,7 +1959,61 @@ impl Session {
         self.locked_tables.clear();
     }
 
+    fn read_only_block_option(&self) -> Option<&'static str> {
+        let rt = self.runtime_config.as_ref()?;
+        if rt.super_read_only() {
+            Some("--super-read-only")
+        } else if rt.read_only() && !self.caller_has_super() {
+            Some("--read-only")
+        } else {
+            None
+        }
+    }
+
+    fn is_mutating_stmt(stmt: &Statement<'_>) -> bool {
+        match stmt {
+            Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::MultiUpdate(_)
+            | Statement::Delete(_)
+            | Statement::MultiDelete(_)
+            | Statement::LoadData(_)
+            | Statement::CreateDatabase { .. }
+            | Statement::AlterDatabase { .. }
+            | Statement::DropDatabase { .. }
+            | Statement::CreateTable(_)
+            | Statement::DropTable { .. }
+            | Statement::TruncateTable { .. }
+            | Statement::AlterTable(_)
+            | Statement::RenameTables(_)
+            | Statement::CreateView(_)
+            | Statement::DropView { .. }
+            | Statement::CreateIndex(_)
+            | Statement::DropIndex(_)
+            | Statement::AnalyzeTable { .. }
+            | Statement::CreateUser { .. }
+            | Statement::AlterUser { .. }
+            | Statement::DropUser { .. }
+            | Statement::Grant { .. }
+            | Statement::Revoke { .. } => true,
+            Statement::LockTables(items) => items.iter().any(|it| it.write),
+            // Keep BACKUP DATABASE TO allowed for SUPER even on standbys.
+            _ => false,
+        }
+    }
+
     fn commit_active_tx(&mut self) -> Result<(), SqlError> {
+        // Block R3: reject committing buffered writes if `read_only` / `super_read_only` turned ON
+        // mid-transaction (leave `active_tx` open so the client can ROLLBACK).
+        let has_buffered_writes = match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::InMemory { has_writes, .. }) => *has_writes,
+            Some(ActiveTxState::Persistent { overlay }) => !overlay.is_clean(),
+            Some(ActiveTxState::Concurrent(ctx)) => !ctx.write_buf.is_empty(),
+            Some(ActiveTxState::ReadOnly) | None => false,
+        };
+        if has_buffered_writes && let Some(opt) = self.read_only_block_option() {
+            return Err(SqlError::option_prevents_statement(opt));
+        }
         let Some(tx) = self.active_tx.take() else {
             return Ok(());
         };
@@ -3600,6 +3680,16 @@ impl Session {
                 }
                 Ok(())
             }
+            Statement::ShowReplicaStatus
+            | Statement::ShowReplicas
+            | Statement::StartReplica
+            | Statement::StopReplica
+            | Statement::PromoteReplica => {
+                if !store.has_super(user, host) {
+                    return Err(SqlError::super_privilege_required(None));
+                }
+                Ok(())
+            }
             Statement::Set(_)
             | Statement::ShowWarnings
             | Statement::ShowDatabases { .. }
@@ -4115,6 +4205,11 @@ impl Session {
             }
             Statement::ShowProcesslist { .. } => Ok(show_processlist_columns()),
             Statement::BackupDatabase { .. } => Ok(backup_database_columns()),
+            Statement::ShowReplicaStatus => Ok(show_replica_status_columns()),
+            Statement::ShowReplicas => Ok(show_replicas_columns()),
+            Statement::StartReplica | Statement::StopReplica | Statement::PromoteReplica => {
+                Ok(Vec::new())
+            }
             Statement::LoadData(_) | Statement::ResetPersist { .. } => {
                 Err(SqlError::unsupported_prepared_stmt())
             }
@@ -4654,6 +4749,14 @@ impl Session {
             .check_cancelled_no_lock()
             .and_then(|()| reject_unsupported_nested_locks(stmt))
             .and_then(|()| self.check_stmt_privileges(stmt))
+            .and_then(|()| {
+                if Self::is_mutating_stmt(stmt)
+                    && let Some(opt) = self.read_only_block_option()
+                {
+                    return Err(SqlError::option_prevents_statement(opt));
+                }
+                Ok(())
+            })
         {
             self.record_error_warning(&err);
             return Err(err);
@@ -4859,6 +4962,11 @@ impl Session {
                 if_exists,
                 span,
             } => self.exec_reset_persist(var_name.as_deref(), *if_exists, *span),
+            Statement::ShowReplicaStatus => self.exec_show_replica_status(),
+            Statement::ShowReplicas => self.exec_show_replicas(),
+            Statement::StartReplica => self.exec_start_replica(),
+            Statement::StopReplica => self.exec_stop_replica(),
+            Statement::PromoteReplica => self.exec_promote_replica(),
         };
 
         if let Err(err) = &result {
@@ -5197,10 +5305,10 @@ impl Session {
                         if staged_persist_writes.is_empty()
                             && let Some(rt) = &self.runtime_config
                         {
-                            rt.apply_global_batch(
+                            rt.try_apply_global_batch(
                                 &staged_global_writes,
                                 self.observability.as_ref(),
-                            );
+                            )?;
                         }
                         for &dyn_val in &staged_global_writes {
                             match dyn_val {
@@ -5235,6 +5343,18 @@ impl Session {
                                 }
                                 crate::runtime_config::DynamicGlobalValue::MaxAllowedPacket(n) => {
                                     staged_config.max_packet_bytes = n;
+                                }
+                                crate::runtime_config::DynamicGlobalValue::ReadOnly(b) => {
+                                    staged_config.read_only = b;
+                                    if !b {
+                                        staged_config.super_read_only = false;
+                                    }
+                                }
+                                crate::runtime_config::DynamicGlobalValue::SuperReadOnly(b) => {
+                                    if b {
+                                        staged_config.read_only = true;
+                                    }
+                                    staged_config.super_read_only = b;
                                 }
                             }
                         }
@@ -5426,6 +5546,22 @@ impl Session {
                 )? as usize;
                 require_persist_enabled()?;
                 Ok(DynamicGlobalValue::MaxAllowedPacket(n))
+            }
+            "read_only" => {
+                if !self.caller_has_super() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let enabled = parse_bool_setting("read_only", val, false, span)?;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::ReadOnly(enabled))
+            }
+            "super_read_only" => {
+                if !self.caller_has_super() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let enabled = parse_bool_setting("super_read_only", val, false, span)?;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::SuperReadOnly(enabled))
             }
             other if KNOWN_SESSION_SYSVARS.contains(&other) => {
                 Err(SqlError::variable_is_session_only(other, Some(span)))
@@ -6017,6 +6153,150 @@ impl Session {
             (Some(store), Some(user)) => store.has_super(user, &self.config.current_host),
             _ => true,
         }
+    }
+
+    fn exec_show_replica_status(&self) -> Result<QueryOutput, SqlError> {
+        if !self.caller_has_super() {
+            return Err(SqlError::super_privilege_required(None));
+        }
+        let columns = show_replica_status_columns();
+        let rows = match &self.replica_controller {
+            Some(ctrl) => {
+                let s = ctrl.status();
+                vec![vec![
+                    Value::Text(s.role.as_str().to_owned()),
+                    Value::Text(if s.running { "ON" } else { "OFF" }.to_owned()),
+                    Value::Text(if s.connected { "YES" } else { "NO" }.to_owned()),
+                    Value::Text(s.primary_addr),
+                    Value::Text(s.timeline_id),
+                    Value::BigInt(s.wal_generation as i64),
+                    Value::BigInt(s.received_lsn as i64),
+                    Value::BigInt(s.applied_lsn as i64),
+                    Value::BigInt(s.lag_lsn as i64),
+                    Value::BigInt((s.lag_us / 1_000) as i64),
+                    Value::BigInt(s.reconnects as i64),
+                    Value::Text(if s.tls { "YES" } else { "NO" }.to_owned()),
+                    s.last_error.map_or(Value::Null, Value::Text),
+                ]]
+            }
+            None => Vec::new(),
+        };
+        Ok(QueryOutput::Rows { columns, rows })
+    }
+
+    fn exec_show_replicas(&self) -> Result<QueryOutput, SqlError> {
+        if !self.caller_has_super() {
+            return Err(SqlError::super_privilege_required(None));
+        }
+        let columns = show_replicas_columns();
+        let rows = match &self.replication_server {
+            Some(srv) => srv
+                .connected_replicas()
+                .into_iter()
+                .map(|r| {
+                    vec![
+                        Value::Text(r.replica_id),
+                        Value::Text(r.peer_addr),
+                        Value::Text(r.username),
+                        Value::BigInt(r.wal_generation as i64),
+                        Value::BigInt(r.received_lsn as i64),
+                        Value::BigInt(r.applied_lsn as i64),
+                        Value::BigInt(r.lag_lsn as i64),
+                        Value::Text(if r.tls { "YES" } else { "NO" }.to_owned()),
+                    ]
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(QueryOutput::Rows { columns, rows })
+    }
+
+    fn exec_start_replica(&self) -> Result<QueryOutput, SqlError> {
+        if !self.caller_has_super() {
+            return Err(SqlError::super_privilege_required(None));
+        }
+        let Some(ctrl) = &self.replica_controller else {
+            return Err(SqlError::new(
+                ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "Server is not configured as a replica",
+                None,
+            ));
+        };
+        ctrl.start()?;
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_stop_replica(&self) -> Result<QueryOutput, SqlError> {
+        if !self.caller_has_super() {
+            return Err(SqlError::super_privilege_required(None));
+        }
+        let Some(ctrl) = &self.replica_controller else {
+            return Err(SqlError::new(
+                ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "Server is not configured as a replica",
+                None,
+            ));
+        };
+        if ctrl.role() != crate::replication::ReplicaRole::Standby {
+            return Err(SqlError::new(
+                ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "Server is not an active standby replica",
+                None,
+            ));
+        }
+        ctrl.stop();
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_promote_replica(&mut self) -> Result<QueryOutput, SqlError> {
+        if !self.caller_has_super() {
+            return Err(SqlError::super_privilege_required(None));
+        }
+        if self.active_tx.is_some() {
+            return Err(SqlError::new(
+                ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "Cannot execute PROMOTE REPLICA inside an active transaction",
+                None,
+            ));
+        }
+        let Some(ctrl) = &self.replica_controller else {
+            return Err(SqlError::new(
+                ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "Server is not configured as a replica",
+                None,
+            ));
+        };
+        let report = ctrl.promote()?;
+        self.last_info = Some(format!(
+            "Promoted replica at LSN {} (timeline {} -> {}, wal_gen {})",
+            report.promoted_lsn,
+            report.old_timeline_id,
+            report.new_timeline_id,
+            report.new_wal_generation
+        ));
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
     }
 
     /// Executes `BACKUP DATABASE TO '<dir>'`.
@@ -10014,6 +10294,10 @@ impl Session {
         self.last_warnings.clear();
         self.last_info = None;
         let res = (|| {
+            // Block R3: reject LOAD DATA LOCAL BEFORE sending `0xFB` when read_only/super_read_only blocks writes.
+            if let Some(opt) = self.read_only_block_option() {
+                return Err(SqlError::option_prevents_statement(opt));
+            }
             if !self.client_local_files
                 || !self
                     .runtime_config
@@ -10062,6 +10346,10 @@ impl Session {
         self.last_warnings.clear();
         self.last_info = None;
         let res = (|| {
+            // Block R3: re-check read_only/super_read_only after upload completes.
+            if let Some(opt) = self.read_only_block_option() {
+                return Err(SqlError::option_prevents_statement(opt));
+            }
             if !self.client_local_files
                 || !self
                     .runtime_config
@@ -12436,6 +12724,49 @@ fn backup_database_columns() -> Vec<ColumnMeta> {
     ]
 }
 
+fn show_replica_status_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta::new("Role", "", ColumnType::Varchar(16), true, false),
+        ColumnMeta::new("Replica_Running", "", ColumnType::Varchar(8), true, false),
+        ColumnMeta::new("Connected", "", ColumnType::Varchar(8), true, false),
+        ColumnMeta::new("Primary_Addr", "", ColumnType::Varchar(256), true, false),
+        ColumnMeta::new("Timeline_ID", "", ColumnType::Varchar(32), true, false),
+        ColumnMeta::new(
+            "WAL_Generation",
+            "",
+            ColumnType::BigIntUnsigned,
+            false,
+            false,
+        ),
+        ColumnMeta::new("Received_LSN", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new("Applied_LSN", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new("Lag_LSN", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new("Lag_MS", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new("Reconnects", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new("TLS", "", ColumnType::Varchar(8), true, false),
+        ColumnMeta::new("Last_Error", "", ColumnType::Varchar(512), false, false),
+    ]
+}
+
+fn show_replicas_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta::new("Replica_ID", "", ColumnType::Varchar(128), true, false),
+        ColumnMeta::new("Peer_Addr", "", ColumnType::Varchar(128), true, false),
+        ColumnMeta::new("User", "", ColumnType::Varchar(128), true, false),
+        ColumnMeta::new(
+            "WAL_Generation",
+            "",
+            ColumnType::BigIntUnsigned,
+            false,
+            false,
+        ),
+        ColumnMeta::new("Received_LSN", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new("Applied_LSN", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new("Lag_LSN", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new("TLS", "", ColumnType::Varchar(8), true, false),
+    ]
+}
+
 fn show_table_status_columns() -> Vec<ColumnMeta> {
     vec![
         ColumnMeta::new("Name", "", ColumnType::Varchar(64), true, false),
@@ -12904,6 +13235,8 @@ fn apply_sysvar_assignment(
         | "max_allowed_packet"
         | "max_connections"
         | "local_infile"
+        | "read_only"
+        | "super_read_only"
         | "secure_file_priv" => Err(SqlError::variable_is_readonly(&lower, Some(span))),
         "transaction_isolation" | "tx_isolation" => match val {
             ResolvedSetVal::Default => {

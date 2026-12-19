@@ -1681,6 +1681,9 @@ pub struct ConnectionContext {
     pub backup_base_dir: Option<std::path::PathBuf>,
     /// Block N1: lock-free runtime server config and `rustsql.auto.cnf` persistence.
     pub runtime_config: crate::runtime_config::RuntimeConfig,
+    /// Block R3: replica lifecycle controller + optional primary listener for `SHOW REPLICAS`.
+    pub replica_controller: Option<Arc<crate::replication::ReplicaController>>,
+    pub replication_server: Option<Arc<crate::replication::ReplicationServer>>,
 }
 
 /// Block O: RAII guard pairing `record_connection_accepted` with exact classification of
@@ -2772,7 +2775,8 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         .with_cancel_flag(cancel_guard.flag())
         .with_cancel_registry(ctx.cancel_registry)
         .with_runtime_config(ctx.runtime_config.clone())
-        .with_client_local_files((negotiated & CLIENT_LOCAL_FILES) != 0);
+        .with_client_local_files((negotiated & CLIENT_LOCAL_FILES) != 0)
+        .with_replication_handles(ctx.replica_controller, ctx.replication_server);
     if let Some(backup_dir) = ctx.backup_base_dir {
         session = session.with_backup_dir(backup_dir);
     }

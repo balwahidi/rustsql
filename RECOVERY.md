@@ -174,3 +174,28 @@ Before upgrading `rustsql` to a newer release:
 4. Optionally capture a logical dump: `rustsql dump --data-dir ./mydb > ./pre-upgrade.sql`.
 5. Start the new binary against a **restored copy** first, run `rustsql check` and application tests, then cut over.
 6. **Rollback:** Stop the upgraded binary, switch back to the previous binary version, and point it at a clean `rustsql restore` of the pre-upgrade backup.
+
+---
+
+## 7. Async WAL-Streaming Read Replicas & Promotion (Block R3)
+
+```sh
+# 1. Take a hot backup on the live primary (preserving timeline_id and wal_generation)
+rustsql backup --data-dir ./primary --output ./seed-bkp
+
+# 2. Seed replica read-only (does NOT fork timeline_id or modify rustsql.db / rustsql.wal)
+rustsql replica-init --backup-dir ./seed-bkp --target-dir ./replica
+
+# 3. Start standby (password ONLY via env var; refuses --wal-archive-dir)
+RUSTSQL_PASSWORD=... rustsql serve --port 3307 --user root --database app \
+  --data-dir ./replica --replica-of 127.0.0.1:3308 [--replica-tls-ca ./ca.pem]
+
+# 4. Promote online (requires SUPER, outside active tx) OR offline
+# SQL: PROMOTE REPLICA;
+# Offline CLI:
+rustsql replica-promote --data-dir ./replica
+```
+
+- Standbys re-encode the first touch of every page in a local WAL generation as a full 8 KiB `FpiPage`, preventing double-crash `PageDelta` corruption during `wal::recover_with_expected_timeline`.
+- Promotion checkpoints dirty pages, forks a fresh distinct 128-bit `timeline_id` onto Page 0 (`generation += 1`, `sync_all()`), recycles `rustsql.wal` to `wal_gen + 1`, clears `auto_inc`, and disables `super_read_only`/`read_only` so the promoted primary is isolated from the old primary's timeline.
+- If a standby falls behind both `wal_keep_bytes` retention and `wal_archive_dir` (when configured), the primary fails closed with `WalGap`; re-seed via `rustsql backup` + `rustsql replica-init`.
