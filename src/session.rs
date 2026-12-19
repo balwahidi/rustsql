@@ -17,7 +17,7 @@ use crate::ast::{
     MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
     SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
     SetAssignmentTarget, SetAssignmentValue, SetOpQuery, SetScope, SetStmt, Statement,
-    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
+    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec, ViewCheckOption, WindowFrameOffset,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
@@ -36,15 +36,16 @@ use crate::exec::{
     classify_param_shapes, coerce_for_column, eval_check_constraints, eval_keyed_join_with_store,
     eval_multi_table_expr_with_cache, eval_scalar_expr_with_store, eval_single_table_expr,
     eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
-    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, execute_explain_with_options,
-    execute_query_body, execute_select, execute_select_from_locked_rows,
-    execute_select_with_template, execute_union, expr_has_subquery,
-    freeze_view_definition_wildcards, infer_view_columns, materialize_ctes_for_select,
-    project_locked_rows, rewrite_check_constraint_column, rewrite_check_constraint_table,
-    sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
-    try_extract_dml_point_pk, validate_check_constraint_expr, validate_multi_table_expr_with_store,
-    validate_multi_table_join_scope, validate_query_body_and_columns, validate_select_and_columns,
-    validate_single_table_expr, validate_single_table_expr_with_alias,
+    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, eval_view_check_options,
+    eval_view_check_options_with_store, execute_explain_with_options, execute_query_body,
+    execute_select, execute_select_from_locked_rows, execute_select_with_template, execute_union,
+    expr_has_subquery, freeze_view_definition_wildcards, infer_view_columns,
+    materialize_ctes_for_select, project_locked_rows, rewrite_check_constraint_column,
+    rewrite_check_constraint_table, sort_keyed_join_rows_for_select, sql_like_match,
+    try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr,
+    validate_multi_table_expr_with_store, validate_multi_table_join_scope,
+    validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
+    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
     validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
     validate_stored_check_constraint_expr, validate_upsert_expr,
 };
@@ -296,9 +297,9 @@ fn collect_union_table_refs_scoped<'a>(
         owned_scope = collect_ctes_table_refs_scoped(&u.ctes, active_ctes, out);
         &owned_scope
     };
-    collect_select_table_refs_scoped(&u.first, ctes, out);
+    collect_query_table_refs_scoped(&u.first, ctes, out);
     for branch in &u.branches {
-        collect_select_table_refs_scoped(&branch.select, ctes, out);
+        collect_query_table_refs_scoped(&branch.body, ctes, out);
     }
     for ob in &u.order_by {
         collect_expr_table_refs_scoped(&ob.expr, ctes, out);
@@ -461,6 +462,11 @@ fn collect_expr_table_refs_scoped<'a>(
             for ob in &over.order_by {
                 collect_expr_table_refs_scoped(&ob.expr, active_ctes, out);
             }
+            if let Some(ref f) = over.frame {
+                for oe in f.offset_exprs().into_iter().flatten() {
+                    collect_expr_table_refs_scoped(oe, active_ctes, out);
+                }
+            }
         }
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -479,7 +485,8 @@ fn collect_expr_table_refs_scoped<'a>(
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
             collect_query_table_refs_scoped(q, active_ctes, out);
         }
-        ExprKind::InSubquery { expr, query, .. } => {
+        ExprKind::InSubquery { expr, query, .. }
+        | ExprKind::QuantifiedSubquery { expr, query, .. } => {
             collect_expr_table_refs_scoped(expr, active_ctes, out);
             collect_query_table_refs_scoped(query, active_ctes, out);
         }
@@ -553,7 +560,8 @@ fn expr_has_window_or_distinct_agg(expr: &Expr<'_>) -> bool {
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
-        | ExprKind::InSubquery { expr: e, .. } => expr_has_window_or_distinct_agg(e),
+        | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. } => expr_has_window_or_distinct_agg(e),
         ExprKind::Binary { left, right, .. } => {
             expr_has_window_or_distinct_agg(left) || expr_has_window_or_distinct_agg(right)
         }
@@ -3987,6 +3995,45 @@ impl Session {
         self.virtual_schema_needs_for_refs(&refs, self.config.database.as_deref())
     }
 
+    fn resolve_view_chain_in_session(
+        &self,
+        view_db: &str,
+        view_def: &ViewDef,
+    ) -> Option<ResolvedViewChain> {
+        match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::InMemory { tables, .. }) => self.with_catalog(|cat| {
+                let views = cat.in_memory_views()?;
+                let dbs = cat.databases_set();
+                let eff_default = cat.effective_default_db();
+                resolve_view_chain_from_maps(
+                    tables,
+                    views,
+                    dbs,
+                    eff_default,
+                    view_db,
+                    view_def,
+                    &self.config,
+                )
+            }),
+            Some(ActiveTxState::Persistent { overlay }) => {
+                let eff_default = overlay
+                    .staged_default_db
+                    .as_deref()
+                    .unwrap_or(DEFAULT_DATABASE);
+                resolve_view_chain_from_overlay(
+                    overlay,
+                    eff_default,
+                    view_db,
+                    view_def,
+                    &self.config,
+                )
+            }
+            _ => self.with_catalog(|cat| {
+                resolve_view_chain_from_catalog(cat, view_db, view_def, &self.config)
+            }),
+        }
+    }
+
     fn validate_prepared_stmt(
         &mut self,
         stmt: &Statement<'_>,
@@ -4008,7 +4055,29 @@ impl Session {
                         Some(ins.table.span()),
                     ));
                 }
-                let (target_db, _, schema) = self.lookup_table_schema(&ins.table, false)?;
+                let (target_db, _, schema) = match self.lookup_table_schema(&ins.table, false) {
+                    Ok(found) => found,
+                    Err(e) if e.errno == 1146 => {
+                        if let Some((vdb, vdef)) = self.lookup_view_def_qualified(&ins.table)? {
+                            let chain = self
+                                .resolve_view_chain_in_session(&vdb, &vdef)
+                                .ok_or_else(|| {
+                                    SqlError::non_updatable_view(
+                                        ins.table.table_name(),
+                                        "DML",
+                                        Some(ins.table.span()),
+                                    )
+                                })?;
+                            let rewritten = rewrite_insert_for_view(ins, &chain)?;
+                            return self.validate_prepared_stmt(
+                                &Statement::Insert(Box::new(rewritten)),
+                                num_params,
+                            );
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 let expected_cols = if ins.columns.is_empty() {
                     schema.columns.len()
                 } else {
@@ -4086,7 +4155,42 @@ impl Session {
                 Ok(Vec::new())
             }
             Statement::Update(upd) => {
-                let (target_db, _, schema) = self.lookup_table_schema(&upd.table, false)?;
+                let (target_db, _, schema) = match self.lookup_table_schema(&upd.table, false) {
+                    Ok(found) => found,
+                    Err(e) if e.errno == 1146 => {
+                        if let Some((vdb, vdef)) = self.lookup_view_def_qualified(&upd.table)? {
+                            let chain = self
+                                .resolve_view_chain_in_session(&vdb, &vdef)
+                                .ok_or_else(|| {
+                                    SqlError::non_updatable_view(
+                                        upd.table.table_name(),
+                                        "DML",
+                                        Some(upd.table.span()),
+                                    )
+                                })?;
+                            let outer_spans = match upd.where_clause.as_ref() {
+                                Some(w) if expr_has_subquery(w) => {
+                                    Some(self.collect_view_where_outer_spans(
+                                        w,
+                                        upd.table.table_name(),
+                                        upd.alias.as_ref().map(|a| a.name.as_ref()),
+                                        &chain,
+                                        &dummy_params,
+                                    )?)
+                                }
+                                _ => None,
+                            };
+                            let rewritten =
+                                rewrite_update_for_view(upd, &chain, outer_spans.as_ref())?;
+                            return self.validate_prepared_stmt(
+                                &Statement::Update(Box::new(rewritten)),
+                                num_params,
+                            );
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 let alias = upd.alias.as_ref().map(|a| a.name.as_ref());
                 let expected_qual = alias.unwrap_or(schema.name.as_str());
                 {
@@ -4167,7 +4271,42 @@ impl Session {
                 Ok(Vec::new())
             }
             Statement::Delete(del) => {
-                let (target_db, _, schema) = self.lookup_table_schema(&del.table, false)?;
+                let (target_db, _, schema) = match self.lookup_table_schema(&del.table, false) {
+                    Ok(found) => found,
+                    Err(e) if e.errno == 1146 => {
+                        if let Some((vdb, vdef)) = self.lookup_view_def_qualified(&del.table)? {
+                            let chain = self
+                                .resolve_view_chain_in_session(&vdb, &vdef)
+                                .ok_or_else(|| {
+                                    SqlError::non_updatable_view(
+                                        del.table.table_name(),
+                                        "DML",
+                                        Some(del.table.span()),
+                                    )
+                                })?;
+                            let outer_spans = match del.where_clause.as_ref() {
+                                Some(w) if expr_has_subquery(w) => {
+                                    Some(self.collect_view_where_outer_spans(
+                                        w,
+                                        del.table.table_name(),
+                                        None,
+                                        &chain,
+                                        &dummy_params,
+                                    )?)
+                                }
+                                _ => None,
+                            };
+                            let rewritten =
+                                rewrite_delete_for_view(del, &chain, outer_spans.as_ref())?;
+                            return self.validate_prepared_stmt(
+                                &Statement::Delete(Box::new(rewritten)),
+                                num_params,
+                            );
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if let Some(ref w) = del.where_clause {
                     if expr_has_subquery(w) {
                         self.validate_dml_where_with_subquery(
@@ -4591,6 +4730,161 @@ impl Session {
                     Some(user_filter),
                     Some(ctx),
                     |qs| run_validate(qs),
+                ),
+            },
+        }
+    }
+
+    fn collect_view_where_outer_spans(
+        &mut self,
+        w: &Expr<'_>,
+        view_name: &str,
+        alias: Option<&str>,
+        chain: &ResolvedViewChain,
+        params: &[Value],
+    ) -> Result<HashSet<(usize, usize)>, SqlError> {
+        let view_schema = build_view_exposed_schema(view_name, chain);
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+            last_insert_id: self.last_insert_id,
+            now_utc_us: current_utc_datetime_us_precise(),
+            active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
+            user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
+            dml_target_db: Some(chain.outer_view_db.as_str()),
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
+            spill_arena: None,
+        };
+        let needs = self.expr_virtual_schema_needs(w);
+        let perf_schema_denied = !self.caller_is_super_or_admin();
+        let perf_tables = (needs.perf && !perf_schema_denied)
+            .then(crate::perf_schema::build_performance_schema_empty_tables);
+        let user_filter = UserTableFilter::new(
+            self.account_store.as_ref(),
+            &self.config,
+            needs.info,
+            perf_tables.as_ref(),
+            perf_schema_denied,
+        );
+        match &mut self.catalog {
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let _schema_guard = if let Some(ActiveTx {
+                    state: ActiveTxState::Concurrent(tx),
+                    ..
+                }) = self.active_tx.as_mut()
+                {
+                    tx.ensure_schema_read(&sc);
+                    None
+                } else {
+                    Some(sc.schema_lock().read())
+                };
+                let mut cat = sc.lock();
+                with_catalog_query_store(
+                    &mut cat,
+                    None,
+                    needs.info,
+                    Some(user_filter),
+                    Some(ctx),
+                    |qs| {
+                        validate_single_table_where_collecting_outer_spans(
+                            w,
+                            &view_schema,
+                            alias,
+                            qs,
+                            ctx,
+                            params,
+                        )
+                    },
+                )
+            }
+            CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
+                Some(ActiveTxState::InMemory { tables, .. }) => {
+                    let (_, views, dbs_set, default_db) =
+                        cat.in_memory_all_parts().expect("in-memory catalog");
+                    let info_tables = build_in_memory_info_schema_opt_with_stats(
+                        needs.info,
+                        tables,
+                        Some(views),
+                        dbs_set,
+                        cat.in_memory_database_collations(),
+                        default_db,
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                        cat.in_memory_table_stats(),
+                    );
+                    let qs = QueryStore::InMemory {
+                        tables,
+                        views: Some(views),
+                        databases: dbs_set,
+                        default_db,
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                        table_stats: None,
+                    };
+                    validate_single_table_where_collecting_outer_spans(
+                        w,
+                        &view_schema,
+                        alias,
+                        &qs,
+                        ctx,
+                        params,
+                    )
+                }
+                Some(ActiveTxState::Persistent { overlay }) => {
+                    let store = cat.persistent_store_mut().expect("persistent catalog");
+                    let info_tables = build_persistent_info_schema_opt(
+                        needs.info,
+                        store,
+                        Some(overlay),
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                    )?;
+                    let qs = QueryStore::Persistent {
+                        store,
+                        overlay: Some(overlay),
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                    };
+                    validate_single_table_where_collecting_outer_spans(
+                        w,
+                        &view_schema,
+                        alias,
+                        &qs,
+                        ctx,
+                        params,
+                    )
+                }
+                _ => with_catalog_query_store(
+                    cat,
+                    None,
+                    needs.info,
+                    Some(user_filter),
+                    Some(ctx),
+                    |qs| {
+                        validate_single_table_where_collecting_outer_spans(
+                            w,
+                            &view_schema,
+                            alias,
+                            qs,
+                            ctx,
+                            params,
+                        )
+                    },
                 ),
             },
         }
@@ -9268,14 +9562,23 @@ impl Session {
                     }
                 }
             }
-            Ok((
-                target.db,
-                ViewDef {
-                    name: view_name.clone(),
-                    columns: col_names.clone(),
-                    definition_sql: frozen_sql,
-                },
-            ))
+            let view_def = ViewDef {
+                name: view_name.clone(),
+                columns: col_names.clone(),
+                definition_sql: frozen_sql,
+                check_option: stmt.check_option,
+                temptable: stmt.temptable,
+            };
+            if stmt.check_option != ViewCheckOption::None
+                && resolve_view_chain_from_catalog(cat, &target.db, &view_def, &self.config)
+                    .is_none()
+            {
+                return Err(SqlError::view_check_option_not_updatable(
+                    &view_name,
+                    Some(stmt.name.span()),
+                ));
+            }
+            Ok((target.db, view_def))
         };
 
         match &mut self.catalog {
@@ -10260,6 +10563,10 @@ impl Session {
         for a in &stmt.on_duplicate {
             collect_expr_table_refs(&a.value, &mut refs);
         }
+        let view_vis_exprs = self.view_vis_exprs_for_table(&stmt.table);
+        for expr in &view_vis_exprs {
+            collect_expr_table_refs(expr, &mut refs);
+        }
         let needs = self.virtual_schema_needs_for_refs(&refs, self.config.database.as_deref());
         let perf_tables =
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
@@ -10941,6 +11248,10 @@ impl Session {
         if let Some(ref w) = stmt.where_clause {
             collect_expr_table_refs(w, &mut refs);
         }
+        let view_vis_exprs = self.view_vis_exprs_for_table(&stmt.table);
+        for expr in &view_vis_exprs {
+            collect_expr_table_refs(expr, &mut refs);
+        }
         let needs = self.virtual_schema_needs_for_refs(&refs, self.config.database.as_deref());
         let perf_tables =
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
@@ -11012,6 +11323,26 @@ impl Session {
         )
     }
 
+    fn view_vis_exprs_for_table(&self, table: &QualifiedTable<'_>) -> Vec<Expr<'static>> {
+        if matches!(
+            self.lookup_table_schema(table, false),
+            Err(ref e) if e.errno == 1146
+        ) && let Ok(Some((vdb, vdef))) = self.lookup_view_def_qualified(table)
+            && let Some(chain) = self.resolve_view_chain_in_session(&vdb, &vdef)
+        {
+            let mut extra = Vec::new();
+            if let Some(vw) = chain.visibility_where {
+                extra.push(vw);
+            }
+            for (_, _, vc) in chain.view_checks {
+                extra.push(vc);
+            }
+            extra
+        } else {
+            Vec::new()
+        }
+    }
+
     fn exec_delete_stmt(
         &mut self,
         stmt: &DeleteStmt<'_>,
@@ -11021,12 +11352,27 @@ impl Session {
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
         let perf_schema_denied = !self.caller_is_super_or_admin();
-        let needs = stmt
-            .where_clause
-            .as_ref()
-            .map_or(VirtualSchemaNeeds::default(), |w| {
-                self.expr_virtual_schema_needs(w)
-            });
+        let mut refs = Vec::new();
+        if let Some(ref w) = stmt.where_clause {
+            collect_expr_table_refs(w, &mut refs);
+        }
+        let view_vis_where: Option<Expr<'static>> = if matches!(
+            self.lookup_table_schema(&stmt.table, false),
+            Err(ref e) if e.errno == 1146
+        ) {
+            if let Ok(Some((vdb, vdef))) = self.lookup_view_def_qualified(&stmt.table) {
+                self.resolve_view_chain_in_session(&vdb, &vdef)
+                    .and_then(|c| c.visibility_where)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ref vw) = view_vis_where {
+            collect_expr_table_refs(vw, &mut refs);
+        }
+        let needs = self.virtual_schema_needs_for_refs(&refs, self.config.database.as_deref());
         let perf_tables =
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
         let uf = UserTableFilter {
@@ -11673,9 +12019,16 @@ impl Session {
         let sc = sc_ref.clone();
         let schema_guard = sc.schema_lock().read();
 
-        let meta = self
+        let meta = match self
             .schema_cache
-            .get_or_load(&sc, &stmt.table, &self.config)?;
+            .get_or_load(&sc, &stmt.table, &self.config)
+        {
+            Ok(m) => m,
+            // Views return 1288 from `get_or_load`; fall through to `exec_update_concurrent`
+            // which resolves updatable views under the transaction's schema read lock.
+            Err(e) if e.errno == 1288 => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let Some(pk_col) = meta.schema.pk_index else {
             return Ok(None);
         };
@@ -13526,6 +13879,3269 @@ fn make_virtual_table(
     tbl
 }
 
+struct ResolvedViewChain {
+    base_db: String,
+    base_table_name: String,
+    base_storage_key: String,
+    base_schema: TableSchema,
+    /// Ordered view output columns: `(view_col_name, Option<base_col_idx>)`.
+    col_map: Vec<(String, Option<usize>)>,
+    /// Ordered view output column expressions in the base table's coordinate space.
+    col_expr_map: Vec<(String, Expr<'static>)>,
+    /// Whether every view column maps to a distinct base column (required for `INSERT`).
+    is_insertable: bool,
+    /// Combined `AND` of all view `WHERE` predicates across the chain (base table space).
+    visibility_where: Option<Expr<'static>>,
+    /// `(view_db, view_name, base_space_where_expr)` for every level requiring `CHECK OPTION`.
+    view_checks: Vec<(String, String, Expr<'static>)>,
+    outer_view_db: String,
+    outer_view_name: String,
+}
+
+/// The view catalog has no authenticated definer principal, so validate writes
+/// using the invoker's permissions on the resolved target and view predicates.
+fn check_view_base_write(
+    filter: Option<UserTableFilter<'_>>,
+    chain: &ResolvedViewChain,
+    actions: &[(Privilege, &str)],
+    use_visibility: bool,
+) -> Result<(), SqlError> {
+    if let Some(UserTableFilter {
+        account_store: Some(store),
+        user: Some(user),
+        host,
+        ..
+    }) = filter
+    {
+        for &(privilege, command) in actions {
+            store.check_privilege(
+                user,
+                host,
+                Some(&chain.base_db),
+                Some(&chain.base_table_name),
+                privilege,
+                command,
+            )?;
+        }
+        let mut refs = Vec::new();
+        if use_visibility && let Some(where_clause) = &chain.visibility_where {
+            collect_expr_table_refs(where_clause, &mut refs);
+        }
+        for (_, _, where_clause) in &chain.view_checks {
+            collect_expr_table_refs(where_clause, &mut refs);
+        }
+        for (db, table) in refs {
+            if !is_info_schema_name(db) {
+                store.check_privilege(
+                    user,
+                    host,
+                    db.or(Some(&chain.outer_view_db)),
+                    Some(table),
+                    Privilege::SELECT,
+                    "SELECT",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_view_insert(
+    filter: Option<UserTableFilter<'_>>,
+    chain: &ResolvedViewChain,
+    stmt: &InsertStmt<'_>,
+) -> Result<(), SqlError> {
+    let actions: &[_] = if stmt.mode == InsertMode::Replace {
+        &[(Privilege::INSERT, "INSERT"), (Privilege::DELETE, "DELETE")]
+    } else if !stmt.on_duplicate.is_empty() {
+        &[(Privilege::INSERT, "INSERT"), (Privilege::UPDATE, "UPDATE")]
+    } else {
+        &[(Privilege::INSERT, "INSERT")]
+    };
+    check_view_base_write(filter, chain, actions, false)
+}
+
+fn view_checks_has_subquery(checks: &[(String, String, Expr<'_>)]) -> bool {
+    checks.iter().any(|(_, _, e)| expr_has_subquery(e))
+}
+
+fn expr_has_agg_or_window(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::Aggregate { .. } | ExprKind::GroupConcat { .. } | ExprKind::Window { .. } => true,
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
+        | ExprKind::Placeholder(_)
+        | ExprKind::Column { .. }
+        | ExprKind::SysVar { .. }
+        | ExprKind::UserVar(_)
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal
+        | ExprKind::ScalarSubquery(_)
+        | ExprKind::Exists { .. } => false,
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. }
+        | ExprKind::AssignUserVar { value: e, .. } => expr_has_agg_or_window(e),
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_agg_or_window(left) || expr_has_agg_or_window(right)
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            expr_has_agg_or_window(base) || expr_has_agg_or_window(amount)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_agg_or_window(expr)
+                || expr_has_agg_or_window(low)
+                || expr_has_agg_or_window(high)
+        }
+        ExprKind::InList { expr, list, .. } => {
+            expr_has_agg_or_window(expr) || list.iter().any(expr_has_agg_or_window)
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_has_agg_or_window(expr)
+                || expr_has_agg_or_window(pattern)
+                || escape.as_deref().is_some_and(expr_has_agg_or_window)
+        }
+        ExprKind::Regexp { expr, pattern, .. } => {
+            expr_has_agg_or_window(expr) || expr_has_agg_or_window(pattern)
+        }
+        ExprKind::FuncCall { args, .. } => args.iter().any(expr_has_agg_or_window),
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_agg_or_window)
+                || when_clauses
+                    .iter()
+                    .any(|(w, t)| expr_has_agg_or_window(w) || expr_has_agg_or_window(t))
+                || else_expr.as_deref().is_some_and(expr_has_agg_or_window)
+        }
+    }
+}
+
+fn empty_select_body() -> QueryBody<'static> {
+    QueryBody::Select(Box::new(SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        projection: Vec::new(),
+        from: None,
+        joins: Vec::new(),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        lock: None,
+    }))
+}
+
+fn table_ref_qualifier(t: &TableRef<'_>) -> Option<String> {
+    t.alias
+        .as_ref()
+        .map(|a| a.name.to_string())
+        .or_else(|| t.table_name_ident().map(|n| n.name.to_string()))
+}
+
+fn collect_expr_subquery_table_refs<'a>(
+    expr: &'a Expr<'_>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
+    match &expr.kind {
+        ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
+            collect_query_table_refs(q, out);
+        }
+        ExprKind::InSubquery {
+            expr: e, query: q, ..
+        }
+        | ExprKind::QuantifiedSubquery {
+            expr: e, query: q, ..
+        } => {
+            collect_expr_subquery_table_refs(e, out);
+            collect_query_table_refs(q, out);
+        }
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
+        | ExprKind::Placeholder(_)
+        | ExprKind::Column { .. }
+        | ExprKind::SysVar { .. }
+        | ExprKind::UserVar(_)
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => {}
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::AssignUserVar { value: e, .. } => collect_expr_subquery_table_refs(e, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_subquery_table_refs(left, out);
+            collect_expr_subquery_table_refs(right, out);
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            collect_expr_subquery_table_refs(base, out);
+            collect_expr_subquery_table_refs(amount, out);
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            collect_expr_subquery_table_refs(expr, out);
+            collect_expr_subquery_table_refs(low, out);
+            collect_expr_subquery_table_refs(high, out);
+        }
+        ExprKind::InList { expr, list, .. } => {
+            collect_expr_subquery_table_refs(expr, out);
+            for e in list {
+                collect_expr_subquery_table_refs(e, out);
+            }
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_expr_subquery_table_refs(expr, out);
+            collect_expr_subquery_table_refs(pattern, out);
+            if let Some(e) = escape {
+                collect_expr_subquery_table_refs(e, out);
+            }
+        }
+        ExprKind::Regexp { expr, pattern, .. } => {
+            collect_expr_subquery_table_refs(expr, out);
+            collect_expr_subquery_table_refs(pattern, out);
+        }
+        ExprKind::FuncCall { args, .. } | ExprKind::Aggregate { args, .. } => {
+            for e in args {
+                collect_expr_subquery_table_refs(e, out);
+            }
+        }
+        ExprKind::Window { args, over, .. } => {
+            for e in args {
+                collect_expr_subquery_table_refs(e, out);
+            }
+            for e in &over.partition_by {
+                collect_expr_subquery_table_refs(e, out);
+            }
+            for ob in &over.order_by {
+                collect_expr_subquery_table_refs(&ob.expr, out);
+            }
+            if let Some(ref f) = over.frame {
+                for e in f.offset_exprs().into_iter().flatten() {
+                    collect_expr_subquery_table_refs(e, out);
+                }
+            }
+        }
+        ExprKind::GroupConcat {
+            exprs, order_by, ..
+        } => {
+            for e in exprs {
+                collect_expr_subquery_table_refs(e, out);
+            }
+            for ob in order_by {
+                collect_expr_subquery_table_refs(&ob.expr, out);
+            }
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            if let Some(e) = operand {
+                collect_expr_subquery_table_refs(e, out);
+            }
+            for (w, t) in when_clauses {
+                collect_expr_subquery_table_refs(w, out);
+                collect_expr_subquery_table_refs(t, out);
+            }
+            if let Some(e) = else_expr {
+                collect_expr_subquery_table_refs(e, out);
+            }
+        }
+    }
+}
+
+fn expr_subquery_refs_forbidden_transitively<FDb, FView>(
+    expr: &Expr<'_>,
+    default_db: &str,
+    cfg: &SessionConfig,
+    forbidden: &HashSet<(String, String)>,
+    resolve_db: &FDb,
+    lookup_view: &FView,
+) -> bool
+where
+    FDb: Fn(&str) -> Option<String>,
+    FView: Fn(&str, &str) -> Option<(String, ViewDef)>,
+{
+    let mut initial = Vec::new();
+    collect_expr_subquery_table_refs(expr, &mut initial);
+    let mut seen_views: HashSet<(String, String)> = HashSet::new();
+    let mut stack: Vec<(String, String)> = Vec::new();
+    for (schema_opt, tbl) in initial {
+        let req_db = schema_opt.unwrap_or(default_db);
+        let eff_db = resolve_db(req_db)
+            .unwrap_or_else(|| req_db.to_owned())
+            .to_ascii_lowercase();
+        stack.push((eff_db, tbl.to_ascii_lowercase()));
+    }
+    while let Some((db_lc, tbl_lc)) = stack.pop() {
+        if forbidden.contains(&(db_lc.clone(), tbl_lc.clone())) {
+            return true;
+        }
+        if !seen_views.insert((db_lc.clone(), tbl_lc.clone())) {
+            continue;
+        }
+        let lookup_db = resolve_db(&db_lc).unwrap_or_else(|| db_lc.clone());
+        let Some((v_db, v_def)) = lookup_view(&lookup_db, &tbl_lc) else {
+            continue;
+        };
+        let v_cfg = SessionConfig {
+            no_backslash_escapes: false,
+            database: Some(v_db.clone()),
+            ..cfg.clone()
+        };
+        let Ok(body) = parse_query_body_standalone(&v_def.definition_sql, &v_cfg) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        collect_query_table_refs(&body, &mut refs);
+        for (schema_opt, tbl) in refs {
+            let req_db = schema_opt.unwrap_or(&v_db);
+            let eff_db = resolve_db(req_db)
+                .unwrap_or_else(|| req_db.to_owned())
+                .to_ascii_lowercase();
+            stack.push((eff_db, tbl.to_ascii_lowercase()));
+        }
+    }
+    false
+}
+
+struct ViewRewriteCtx<'a> {
+    user_qual: &'a str,
+    user_schema: Option<&'a str>,
+    col_exprs: &'a [(String, Expr<'static>)],
+    row_alias: Option<(&'a str, &'a [(String, Expr<'static>)])>,
+    unknown_is_err: bool,
+    outer_col_spans: Option<&'a HashSet<(usize, usize)>>,
+    inner_quals: Vec<String>,
+    user_qual_shadowed: bool,
+    row_alias_shadowed: bool,
+}
+
+impl<'a> ViewRewriteCtx<'a> {
+    fn child_with_quals(&self, extra_quals: &[String]) -> ViewRewriteCtx<'a> {
+        let mut inner_quals = self.inner_quals.clone();
+        let mut user_qual_shadowed = self.user_qual_shadowed;
+        let mut row_alias_shadowed = self.row_alias_shadowed;
+        for q in extra_quals {
+            if q.eq_ignore_ascii_case(self.user_qual) {
+                user_qual_shadowed = true;
+            }
+            if let Some((ra, _)) = self.row_alias
+                && q.eq_ignore_ascii_case(ra)
+            {
+                row_alias_shadowed = true;
+            }
+            inner_quals.push(q.clone());
+        }
+        ViewRewriteCtx {
+            user_qual: self.user_qual,
+            user_schema: self.user_schema,
+            col_exprs: self.col_exprs,
+            row_alias: self.row_alias,
+            unknown_is_err: self.unknown_is_err,
+            outer_col_spans: self.outer_col_spans,
+            inner_quals,
+            user_qual_shadowed,
+            row_alias_shadowed,
+        }
+    }
+}
+
+fn expr_references_any_qual(expr: &Expr<'_>, quals: &[String]) -> bool {
+    if quals.is_empty() {
+        return false;
+    }
+    match &expr.kind {
+        ExprKind::Column { table: Some(t), .. } => quals
+            .iter()
+            .any(|q| q.eq_ignore_ascii_case(t.name.as_ref())),
+        ExprKind::Column { table: None, .. }
+        | ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
+        | ExprKind::Placeholder(_)
+        | ExprKind::SysVar { .. }
+        | ExprKind::UserVar(_)
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => false,
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
+        | ExprKind::Not(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::AssignUserVar { value: e, .. } => expr_references_any_qual(e, quals),
+        ExprKind::Binary { left, right, .. } => {
+            expr_references_any_qual(left, quals) || expr_references_any_qual(right, quals)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_any_qual(expr, quals)
+                || expr_references_any_qual(low, quals)
+                || expr_references_any_qual(high, quals)
+        }
+        ExprKind::InList { expr, list, .. } => {
+            expr_references_any_qual(expr, quals)
+                || list.iter().any(|x| expr_references_any_qual(x, quals))
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_references_any_qual(expr, quals)
+                || expr_references_any_qual(pattern, quals)
+                || escape
+                    .as_deref()
+                    .is_some_and(|e| expr_references_any_qual(e, quals))
+        }
+        ExprKind::Regexp { expr, pattern, .. } => {
+            expr_references_any_qual(expr, quals) || expr_references_any_qual(pattern, quals)
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            expr_references_any_qual(base, quals) || expr_references_any_qual(amount, quals)
+        }
+        ExprKind::FuncCall { args, .. } | ExprKind::Aggregate { args, .. } => {
+            args.iter().any(|x| expr_references_any_qual(x, quals))
+        }
+        ExprKind::Window { args, over, .. } => {
+            args.iter().any(|x| expr_references_any_qual(x, quals))
+                || over
+                    .partition_by
+                    .iter()
+                    .any(|x| expr_references_any_qual(x, quals))
+                || over
+                    .order_by
+                    .iter()
+                    .any(|ob| expr_references_any_qual(&ob.expr, quals))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(|e| expr_references_any_qual(e, quals))
+                })
+        }
+        ExprKind::GroupConcat {
+            exprs, order_by, ..
+        } => {
+            exprs.iter().any(|x| expr_references_any_qual(x, quals))
+                || order_by
+                    .iter()
+                    .any(|ob| expr_references_any_qual(&ob.expr, quals))
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_any_qual(e, quals))
+                || when_clauses.iter().any(|(w, t)| {
+                    expr_references_any_qual(w, quals) || expr_references_any_qual(t, quals)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_references_any_qual(e, quals))
+        }
+        ExprKind::ScalarSubquery(_)
+        | ExprKind::Exists { .. }
+        | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. } => true,
+    }
+}
+
+fn rewrite_query_body_for_view(
+    qb: QueryBody<'static>,
+    ctx: &ViewRewriteCtx<'_>,
+) -> Result<QueryBody<'static>, SqlError> {
+    match qb {
+        QueryBody::Select(mut sel) => {
+            let mut cte_quals: Vec<String> = Vec::new();
+            for cte in &mut sel.ctes {
+                if cte.recursive {
+                    cte_quals.push(cte.name.name.to_string());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                let cte_ctx = ctx.child_with_quals(&cte_quals);
+                *cte.query = rewrite_query_body_for_view(q, &cte_ctx)?;
+                if !cte.recursive {
+                    cte_quals.push(cte.name.name.to_string());
+                }
+            }
+            let cte_ctx = ctx.child_with_quals(&cte_quals);
+            let mut table_quals: Vec<String> = Vec::new();
+            if let Some(ref mut from_ref) = sel.from {
+                if let TableSource::Derived(inner) = &mut from_ref.source {
+                    let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                    **inner = rewrite_query_body_for_view(q, &cte_ctx)?;
+                }
+                if let Some(qname) = table_ref_qualifier(from_ref) {
+                    table_quals.push(qname);
+                }
+            }
+            let mut chain_t0 = 0usize;
+            for (j_idx, j) in sel.joins.iter_mut().enumerate() {
+                if j.is_comma {
+                    chain_t0 = j_idx + 1;
+                }
+                if let TableSource::Derived(inner) = &mut j.table.source {
+                    let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                    let derived_ctx = if j.table.lateral {
+                        if j.join_type == JoinType::Right && chain_t0 == 0 {
+                            cte_ctx.child_with_quals(&[])
+                        } else if j.join_type == JoinType::Right {
+                            cte_ctx.child_with_quals(&table_quals[..chain_t0])
+                        } else {
+                            cte_ctx.child_with_quals(&table_quals)
+                        }
+                    } else {
+                        cte_ctx.child_with_quals(&[])
+                    };
+                    **inner = rewrite_query_body_for_view(q, &derived_ctx)?;
+                }
+                if let Some(qname) = table_ref_qualifier(&j.table) {
+                    table_quals.push(qname);
+                }
+            }
+            let child_ctx = cte_ctx.child_with_quals(&table_quals);
+            for j in &mut sel.joins {
+                if let Some(ref mut on) = j.on {
+                    let e = std::mem::replace(
+                        on,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: on.span,
+                        },
+                    );
+                    *on = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
+                }
+            }
+            for item in &mut sel.projection {
+                if let SelectProjectionItem::Expr { expr, .. } = item {
+                    let e = std::mem::replace(
+                        expr,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: expr.span,
+                        },
+                    );
+                    *expr = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
+                }
+            }
+            if let Some(ref mut w) = sel.where_clause {
+                let e = std::mem::replace(
+                    w,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: w.span,
+                    },
+                );
+                *w = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
+            }
+            for g in &mut sel.group_by {
+                let e = std::mem::replace(
+                    g,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: g.span,
+                    },
+                );
+                *g = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
+            }
+            if let Some(ref mut h) = sel.having {
+                let e = std::mem::replace(
+                    h,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: h.span,
+                    },
+                );
+                *h = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
+            }
+            for ob in &mut sel.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
+            }
+            Ok(QueryBody::Select(sel))
+        }
+        QueryBody::Union(mut u) => {
+            let mut cte_quals: Vec<String> = Vec::new();
+            for cte in &mut u.ctes {
+                if cte.recursive {
+                    cte_quals.push(cte.name.name.to_string());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                let cte_ctx = ctx.child_with_quals(&cte_quals);
+                *cte.query = rewrite_query_body_for_view(q, &cte_ctx)?;
+                if !cte.recursive {
+                    cte_quals.push(cte.name.name.to_string());
+                }
+            }
+            let union_ctx = ctx.child_with_quals(&cte_quals);
+            *u.first = rewrite_query_body_for_view(*u.first, &union_ctx)?;
+            for b in &mut u.branches {
+                let body = std::mem::replace(&mut b.body, empty_select_body());
+                b.body = rewrite_query_body_for_view(body, &union_ctx)?;
+            }
+            for ob in &mut u.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr = rewrite_expr_for_view_ctx(e, &union_ctx, false)?;
+            }
+            Ok(QueryBody::Union(u))
+        }
+    }
+}
+
+fn rewrite_expr_for_view(
+    expr: Expr<'static>,
+    qual: &str,
+    user_schema: Option<&str>,
+    col_exprs: &[(String, Expr<'static>)],
+    rewrite_unqualified: bool,
+    unknown_is_err: bool,
+    outer_col_spans: Option<&HashSet<(usize, usize)>>,
+) -> Result<Expr<'static>, SqlError> {
+    let ctx = ViewRewriteCtx {
+        user_qual: qual,
+        user_schema,
+        col_exprs,
+        row_alias: None,
+        unknown_is_err,
+        outer_col_spans,
+        inner_quals: Vec::new(),
+        user_qual_shadowed: false,
+        row_alias_shadowed: false,
+    };
+    rewrite_expr_for_view_ctx(expr, &ctx, rewrite_unqualified)
+}
+
+fn rewrite_expr_for_view_ctx(
+    expr: Expr<'static>,
+    ctx: &ViewRewriteCtx<'_>,
+    rewrite_unqualified: bool,
+) -> Result<Expr<'static>, SqlError> {
+    let span = expr.span;
+    let rw = |e: Expr<'static>| rewrite_expr_for_view_ctx(e, ctx, rewrite_unqualified);
+    let kind = match expr.kind {
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
+            if let Some(spans) = ctx.outer_col_spans {
+                if spans.contains(&(column.span.start, column.span.end))
+                    && let Some((_, mapped)) = ctx
+                        .col_exprs
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
+                {
+                    if !ctx.inner_quals.is_empty()
+                        && expr_references_any_qual(mapped, &ctx.inner_quals)
+                    {
+                        return Err(SqlError::unsupported(
+                            "Correlated view column reference is shadowed by an inner table alias",
+                            Some(span),
+                        ));
+                    }
+                    let mut out = mapped.clone();
+                    out.span = span;
+                    return Ok(out);
+                }
+                return Ok(Expr {
+                    kind: ExprKind::Column {
+                        schema,
+                        table,
+                        column,
+                    },
+                    span,
+                });
+            }
+            if let Some(ref t) = table {
+                let tname = t.name.as_ref();
+                let qual_display = || match schema {
+                    Some(ref s) => format!("{}.{}.{}", s.name, tname, column.name),
+                    None => format!("{tname}.{}", column.name),
+                };
+                if ctx
+                    .inner_quals
+                    .iter()
+                    .any(|q| q.eq_ignore_ascii_case(tname))
+                {
+                    return Ok(Expr {
+                        kind: ExprKind::Column {
+                            schema,
+                            table,
+                            column,
+                        },
+                        span,
+                    });
+                }
+                if schema.is_none()
+                    && !ctx.row_alias_shadowed
+                    && let Some((ra, ra_exprs)) = ctx.row_alias
+                    && tname.eq_ignore_ascii_case(ra)
+                {
+                    if let Some((_, mapped)) = ra_exprs
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
+                    {
+                        if !ctx.inner_quals.is_empty()
+                            && expr_references_any_qual(mapped, &ctx.inner_quals)
+                        {
+                            return Err(SqlError::unsupported(
+                                "Correlated view column reference is shadowed by an inner table alias",
+                                Some(span),
+                            ));
+                        }
+                        let mut out = mapped.clone();
+                        out.span = span;
+                        return Ok(out);
+                    }
+                    if ctx.unknown_is_err {
+                        return Err(SqlError::unknown_column(
+                            &qual_display(),
+                            "where clause",
+                            Some(span),
+                        ));
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::Column {
+                            schema,
+                            table,
+                            column,
+                        },
+                        span,
+                    });
+                }
+                let schema_matches_user = match schema {
+                    None => true,
+                    Some(ref s) => ctx
+                        .user_schema
+                        .is_some_and(|db| s.name.eq_ignore_ascii_case(db)),
+                };
+                if schema_matches_user
+                    && !ctx.user_qual_shadowed
+                    && tname.eq_ignore_ascii_case(ctx.user_qual)
+                {
+                    if let Some((_, mapped)) = ctx
+                        .col_exprs
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
+                    {
+                        if !ctx.inner_quals.is_empty()
+                            && expr_references_any_qual(mapped, &ctx.inner_quals)
+                        {
+                            return Err(SqlError::unsupported(
+                                "Correlated view column reference is shadowed by an inner table alias",
+                                Some(span),
+                            ));
+                        }
+                        let mut out = mapped.clone();
+                        out.span = span;
+                        return Ok(out);
+                    }
+                    if ctx.unknown_is_err {
+                        return Err(SqlError::unknown_column(
+                            &qual_display(),
+                            "where clause",
+                            Some(span),
+                        ));
+                    }
+                } else if ctx.unknown_is_err {
+                    return Err(SqlError::unknown_column(
+                        &qual_display(),
+                        "where clause",
+                        Some(span),
+                    ));
+                }
+            } else if rewrite_unqualified {
+                if let Some((_, mapped)) = ctx
+                    .col_exprs
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
+                {
+                    if !ctx.inner_quals.is_empty()
+                        && expr_references_any_qual(mapped, &ctx.inner_quals)
+                    {
+                        return Err(SqlError::unsupported(
+                            "Correlated view column reference is shadowed by an inner table alias",
+                            Some(span),
+                        ));
+                    }
+                    let mut out = mapped.clone();
+                    out.span = span;
+                    return Ok(out);
+                }
+                if ctx.unknown_is_err {
+                    return Err(SqlError::unknown_column(
+                        column.name.as_ref(),
+                        "where clause",
+                        Some(span),
+                    ));
+                }
+            }
+            ExprKind::Column {
+                schema,
+                table,
+                column,
+            }
+        }
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
+        | ExprKind::Placeholder(_)
+        | ExprKind::SysVar { .. }
+        | ExprKind::UserVar(_)
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => expr.kind,
+        ExprKind::UnaryPos(e) => ExprKind::UnaryPos(Box::new(rw(*e)?)),
+        ExprKind::UnaryNeg(e) => ExprKind::UnaryNeg(Box::new(rw(*e)?)),
+        ExprKind::UnaryBinary(e) => ExprKind::UnaryBinary(Box::new(rw(*e)?)),
+        ExprKind::Not(e) => ExprKind::Not(Box::new(rw(*e)?)),
+        ExprKind::Collate { expr: e, collation } => ExprKind::Collate {
+            expr: Box::new(rw(*e)?),
+            collation,
+        },
+        ExprKind::ConvertUsing {
+            expr: e,
+            charset_binary,
+        } => ExprKind::ConvertUsing {
+            expr: Box::new(rw(*e)?),
+            charset_binary,
+        },
+        ExprKind::IsNull { expr: e, negated } => ExprKind::IsNull {
+            expr: Box::new(rw(*e)?),
+            negated,
+        },
+        ExprKind::Cast { expr: e, target } => ExprKind::Cast {
+            expr: Box::new(rw(*e)?),
+            target,
+        },
+        ExprKind::AssignUserVar { name, value } => ExprKind::AssignUserVar {
+            name,
+            value: Box::new(rw(*value)?),
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op,
+            left: Box::new(rw(*left)?),
+            right: Box::new(rw(*right)?),
+        },
+        ExprKind::DateAddSub {
+            base,
+            amount,
+            unit,
+            add,
+        } => ExprKind::DateAddSub {
+            base: Box::new(rw(*base)?),
+            amount: Box::new(rw(*amount)?),
+            unit,
+            add,
+        },
+        ExprKind::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => ExprKind::Between {
+            expr: Box::new(rw(*e)?),
+            low: Box::new(rw(*low)?),
+            high: Box::new(rw(*high)?),
+            negated,
+        },
+        ExprKind::InList {
+            expr: e,
+            list,
+            negated,
+        } => ExprKind::InList {
+            expr: Box::new(rw(*e)?),
+            list: list
+                .into_iter()
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
+                .collect::<Result<Vec<_>, _>>()?,
+            negated,
+        },
+        ExprKind::Like {
+            expr: e,
+            pattern,
+            escape,
+            negated,
+        } => ExprKind::Like {
+            expr: Box::new(rw(*e)?),
+            pattern: Box::new(rw(*pattern)?),
+            escape: escape.map(|x| rw(*x).map(Box::new)).transpose()?,
+            negated,
+        },
+        ExprKind::Regexp {
+            expr: e,
+            pattern,
+            negated,
+        } => ExprKind::Regexp {
+            expr: Box::new(rw(*e)?),
+            pattern: Box::new(rw(*pattern)?),
+            negated,
+        },
+        ExprKind::FuncCall { name, args } => ExprKind::FuncCall {
+            name,
+            args: args
+                .into_iter()
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
+        ExprKind::Aggregate {
+            func,
+            distinct,
+            args,
+        } => ExprKind::Aggregate {
+            func,
+            distinct,
+            args: args
+                .into_iter()
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
+        ExprKind::Window {
+            func,
+            args,
+            mut over,
+        } => {
+            let new_args = args
+                .into_iter()
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
+                .collect::<Result<Vec<_>, _>>()?;
+            over.partition_by = over
+                .partition_by
+                .into_iter()
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
+                .collect::<Result<Vec<_>, _>>()?;
+            over.order_by = over
+                .order_by
+                .into_iter()
+                .map(|mut ob| {
+                    ob.expr = rewrite_expr_for_view_ctx(ob.expr, ctx, rewrite_unqualified)?;
+                    Ok::<_, SqlError>(ob)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(ref mut f) = over.frame {
+                let rw_offset = |off: WindowFrameOffset<'static>| -> Result<WindowFrameOffset<'static>, SqlError> {
+                    match off {
+                        WindowFrameOffset::Expr(e) => Ok(WindowFrameOffset::Expr(Box::new(
+                            rewrite_expr_for_view_ctx(*e, ctx, rewrite_unqualified)?,
+                        ))),
+                        WindowFrameOffset::Interval { amount, unit } => Ok(WindowFrameOffset::Interval {
+                            amount: Box::new(rewrite_expr_for_view_ctx(
+                                *amount,
+                                ctx,
+                                rewrite_unqualified,
+                            )?),
+                            unit,
+                        }),
+                    }
+                };
+                for bound in [&mut f.start, &mut f.end] {
+                    match bound {
+                        crate::ast::WindowFrameBound::Preceding(off) => {
+                            let old = std::mem::replace(
+                                off,
+                                WindowFrameOffset::Expr(Box::new(Expr {
+                                    kind: ExprKind::NullLit,
+                                    span,
+                                })),
+                            );
+                            *off = rw_offset(old)?;
+                        }
+                        crate::ast::WindowFrameBound::Following(off) => {
+                            let old = std::mem::replace(
+                                off,
+                                WindowFrameOffset::Expr(Box::new(Expr {
+                                    kind: ExprKind::NullLit,
+                                    span,
+                                })),
+                            );
+                            *off = rw_offset(old)?;
+                        }
+                        crate::ast::WindowFrameBound::UnboundedPreceding
+                        | crate::ast::WindowFrameBound::CurrentRow
+                        | crate::ast::WindowFrameBound::UnboundedFollowing => {}
+                    }
+                }
+            }
+            ExprKind::Window {
+                func,
+                args: new_args,
+                over,
+            }
+        }
+        ExprKind::GroupConcat {
+            distinct,
+            exprs,
+            order_by,
+            separator,
+        } => ExprKind::GroupConcat {
+            distinct,
+            exprs: exprs
+                .into_iter()
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
+                .collect::<Result<Vec<_>, _>>()?,
+            order_by: order_by
+                .into_iter()
+                .map(|mut ob| {
+                    ob.expr = rewrite_expr_for_view_ctx(ob.expr, ctx, rewrite_unqualified)?;
+                    Ok::<_, SqlError>(ob)
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            separator,
+        },
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => ExprKind::Case {
+            operand: operand.map(|x| rw(*x).map(Box::new)).transpose()?,
+            when_clauses: when_clauses
+                .into_iter()
+                .map(|(w, t)| {
+                    Ok::<_, SqlError>((
+                        rewrite_expr_for_view_ctx(w, ctx, rewrite_unqualified)?,
+                        rewrite_expr_for_view_ctx(t, ctx, rewrite_unqualified)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            else_expr: else_expr.map(|x| rw(*x).map(Box::new)).transpose()?,
+        },
+        ExprKind::ScalarSubquery(q) => {
+            ExprKind::ScalarSubquery(Box::new(rewrite_query_body_for_view(*q, ctx)?))
+        }
+        ExprKind::Exists { query, negated } => ExprKind::Exists {
+            query: Box::new(rewrite_query_body_for_view(*query, ctx)?),
+            negated,
+        },
+        ExprKind::InSubquery {
+            expr: e,
+            query,
+            negated,
+        } => ExprKind::InSubquery {
+            expr: Box::new(rw(*e)?),
+            query: Box::new(rewrite_query_body_for_view(*query, ctx)?),
+            negated,
+        },
+        ExprKind::QuantifiedSubquery {
+            op,
+            quantifier,
+            expr: e,
+            query,
+        } => ExprKind::QuantifiedSubquery {
+            op,
+            quantifier,
+            expr: Box::new(rw(*e)?),
+            query: Box::new(rewrite_query_body_for_view(*query, ctx)?),
+        },
+    };
+    Ok(Expr { kind, span })
+}
+
+fn qualify_query_body_tables_with_db(
+    qb: QueryBody<'static>,
+    view_db: &str,
+    active_ctes: &HashSet<String>,
+) -> QueryBody<'static> {
+    match qb {
+        QueryBody::Select(mut sel) => {
+            let mut scoped_ctes = active_ctes.clone();
+            for cte in &mut sel.ctes {
+                if cte.recursive {
+                    scoped_ctes.insert(cte.name.name.to_ascii_lowercase());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                *cte.query = qualify_query_body_tables_with_db(q, view_db, &scoped_ctes);
+                scoped_ctes.insert(cte.name.name.to_ascii_lowercase());
+            }
+            let qualify_tref = |tref: &mut TableRef<'static>, ctes: &HashSet<String>| {
+                let sp = tref.span;
+                match &mut tref.source {
+                    TableSource::Named { schema, name } => {
+                        if schema.is_none() && !ctes.contains(&name.name.to_ascii_lowercase()) {
+                            *schema = Some(Ident {
+                                name: Cow::Owned(view_db.to_owned()),
+                                quoted: false,
+                                span: sp,
+                            });
+                        }
+                    }
+                    TableSource::Derived(inner) => {
+                        let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                        **inner = qualify_query_body_tables_with_db(q, view_db, ctes);
+                    }
+                }
+            };
+            if let Some(ref mut from_ref) = sel.from {
+                qualify_tref(from_ref, &scoped_ctes);
+            }
+            for j in &mut sel.joins {
+                qualify_tref(&mut j.table, &scoped_ctes);
+                if let Some(ref mut on) = j.on {
+                    let e = std::mem::replace(
+                        on,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: on.span,
+                        },
+                    );
+                    *on = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+                }
+            }
+            for item in &mut sel.projection {
+                if let SelectProjectionItem::Expr { expr, .. } = item {
+                    let e = std::mem::replace(
+                        expr,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: expr.span,
+                        },
+                    );
+                    *expr = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+                }
+            }
+            if let Some(ref mut w) = sel.where_clause {
+                let e = std::mem::replace(
+                    w,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: w.span,
+                    },
+                );
+                *w = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            for g in &mut sel.group_by {
+                let e = std::mem::replace(
+                    g,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: g.span,
+                    },
+                );
+                *g = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            if let Some(ref mut h) = sel.having {
+                let e = std::mem::replace(
+                    h,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: h.span,
+                    },
+                );
+                *h = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            for ob in &mut sel.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            QueryBody::Select(sel)
+        }
+        QueryBody::Union(mut u) => {
+            let mut scoped_ctes = active_ctes.clone();
+            for cte in &mut u.ctes {
+                if cte.recursive {
+                    scoped_ctes.insert(cte.name.name.to_ascii_lowercase());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                *cte.query = qualify_query_body_tables_with_db(q, view_db, &scoped_ctes);
+                scoped_ctes.insert(cte.name.name.to_ascii_lowercase());
+            }
+            *u.first = qualify_query_body_tables_with_db(*u.first, view_db, &scoped_ctes);
+            for b in &mut u.branches {
+                let body = std::mem::replace(&mut b.body, empty_select_body());
+                b.body = qualify_query_body_tables_with_db(body, view_db, &scoped_ctes);
+            }
+            for ob in &mut u.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            QueryBody::Union(u)
+        }
+    }
+}
+
+fn qualify_expr_tables_with_db(
+    expr: Expr<'static>,
+    view_db: &str,
+    active_ctes: &HashSet<String>,
+) -> Expr<'static> {
+    let span = expr.span;
+    let q = |e: Expr<'static>| qualify_expr_tables_with_db(e, view_db, active_ctes);
+    let kind = match expr.kind {
+        ExprKind::ScalarSubquery(qb) => ExprKind::ScalarSubquery(Box::new(
+            qualify_query_body_tables_with_db(*qb, view_db, active_ctes),
+        )),
+        ExprKind::Exists { query, negated } => ExprKind::Exists {
+            query: Box::new(qualify_query_body_tables_with_db(
+                *query,
+                view_db,
+                active_ctes,
+            )),
+            negated,
+        },
+        ExprKind::InSubquery {
+            expr: e,
+            query,
+            negated,
+        } => ExprKind::InSubquery {
+            expr: Box::new(q(*e)),
+            query: Box::new(qualify_query_body_tables_with_db(
+                *query,
+                view_db,
+                active_ctes,
+            )),
+            negated,
+        },
+        ExprKind::QuantifiedSubquery {
+            op,
+            quantifier,
+            expr: e,
+            query,
+        } => ExprKind::QuantifiedSubquery {
+            op,
+            quantifier,
+            expr: Box::new(q(*e)),
+            query: Box::new(qualify_query_body_tables_with_db(
+                *query,
+                view_db,
+                active_ctes,
+            )),
+        },
+        ExprKind::UnaryPos(e) => ExprKind::UnaryPos(Box::new(q(*e))),
+        ExprKind::UnaryNeg(e) => ExprKind::UnaryNeg(Box::new(q(*e))),
+        ExprKind::UnaryBinary(e) => ExprKind::UnaryBinary(Box::new(q(*e))),
+        ExprKind::Not(e) => ExprKind::Not(Box::new(q(*e))),
+        ExprKind::Collate { expr: e, collation } => ExprKind::Collate {
+            expr: Box::new(q(*e)),
+            collation,
+        },
+        ExprKind::ConvertUsing {
+            expr: e,
+            charset_binary,
+        } => ExprKind::ConvertUsing {
+            expr: Box::new(q(*e)),
+            charset_binary,
+        },
+        ExprKind::IsNull { expr: e, negated } => ExprKind::IsNull {
+            expr: Box::new(q(*e)),
+            negated,
+        },
+        ExprKind::Cast { expr: e, target } => ExprKind::Cast {
+            expr: Box::new(q(*e)),
+            target,
+        },
+        ExprKind::AssignUserVar { name, value } => ExprKind::AssignUserVar {
+            name,
+            value: Box::new(q(*value)),
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op,
+            left: Box::new(q(*left)),
+            right: Box::new(q(*right)),
+        },
+        ExprKind::DateAddSub {
+            base,
+            amount,
+            unit,
+            add,
+        } => ExprKind::DateAddSub {
+            base: Box::new(q(*base)),
+            amount: Box::new(q(*amount)),
+            unit,
+            add,
+        },
+        ExprKind::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => ExprKind::Between {
+            expr: Box::new(q(*e)),
+            low: Box::new(q(*low)),
+            high: Box::new(q(*high)),
+            negated,
+        },
+        ExprKind::InList {
+            expr: e,
+            list,
+            negated,
+        } => ExprKind::InList {
+            expr: Box::new(q(*e)),
+            list: list
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect(),
+            negated,
+        },
+        ExprKind::Like {
+            expr: e,
+            pattern,
+            escape,
+            negated,
+        } => ExprKind::Like {
+            expr: Box::new(q(*e)),
+            pattern: Box::new(q(*pattern)),
+            escape: escape.map(|x| Box::new(q(*x))),
+            negated,
+        },
+        ExprKind::Regexp {
+            expr: e,
+            pattern,
+            negated,
+        } => ExprKind::Regexp {
+            expr: Box::new(q(*e)),
+            pattern: Box::new(q(*pattern)),
+            negated,
+        },
+        ExprKind::FuncCall { name, args } => ExprKind::FuncCall {
+            name,
+            args: args
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect(),
+        },
+        ExprKind::Aggregate {
+            func,
+            distinct,
+            args,
+        } => ExprKind::Aggregate {
+            func,
+            distinct,
+            args: args
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect(),
+        },
+        ExprKind::Window {
+            func,
+            args,
+            mut over,
+        } => {
+            let new_args = args
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect();
+            over.partition_by = over
+                .partition_by
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect();
+            over.order_by = over
+                .order_by
+                .into_iter()
+                .map(|mut ob| {
+                    ob.expr = qualify_expr_tables_with_db(ob.expr, view_db, active_ctes);
+                    ob
+                })
+                .collect();
+            if let Some(ref mut f) = over.frame {
+                for bound in [&mut f.start, &mut f.end] {
+                    match bound {
+                        crate::ast::WindowFrameBound::Preceding(off)
+                        | crate::ast::WindowFrameBound::Following(off) => match off {
+                            WindowFrameOffset::Expr(e) => {
+                                let old = std::mem::replace(
+                                    e.as_mut(),
+                                    Expr {
+                                        kind: ExprKind::NullLit,
+                                        span,
+                                    },
+                                );
+                                **e = qualify_expr_tables_with_db(old, view_db, active_ctes);
+                            }
+                            WindowFrameOffset::Interval { amount, .. } => {
+                                let old = std::mem::replace(
+                                    amount.as_mut(),
+                                    Expr {
+                                        kind: ExprKind::NullLit,
+                                        span,
+                                    },
+                                );
+                                **amount = qualify_expr_tables_with_db(old, view_db, active_ctes);
+                            }
+                        },
+                        crate::ast::WindowFrameBound::UnboundedPreceding
+                        | crate::ast::WindowFrameBound::CurrentRow
+                        | crate::ast::WindowFrameBound::UnboundedFollowing => {}
+                    }
+                }
+            }
+            ExprKind::Window {
+                func,
+                args: new_args,
+                over,
+            }
+        }
+        ExprKind::GroupConcat {
+            distinct,
+            exprs,
+            order_by,
+            separator,
+        } => ExprKind::GroupConcat {
+            distinct,
+            exprs: exprs
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect(),
+            order_by: order_by
+                .into_iter()
+                .map(|mut ob| {
+                    ob.expr = qualify_expr_tables_with_db(ob.expr, view_db, active_ctes);
+                    ob
+                })
+                .collect(),
+            separator,
+        },
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => ExprKind::Case {
+            operand: operand.map(|x| Box::new(q(*x))),
+            when_clauses: when_clauses
+                .into_iter()
+                .map(|(w, t)| {
+                    (
+                        qualify_expr_tables_with_db(w, view_db, active_ctes),
+                        qualify_expr_tables_with_db(t, view_db, active_ctes),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr.map(|x| Box::new(q(*x))),
+        },
+        other => other,
+    };
+    Expr { kind, span }
+}
+
+fn qualify_query_body_cols(
+    qb: QueryBody<'static>,
+    base_qual: &str,
+    target_qual: &str,
+    inner_quals: &[String],
+    shadowed: bool,
+) -> QueryBody<'static> {
+    match qb {
+        QueryBody::Select(mut sel) => {
+            let mut cte_quals = inner_quals.to_vec();
+            let mut cte_shadowed = shadowed;
+            for cte in &mut sel.ctes {
+                if cte.recursive {
+                    if cte.name.name.eq_ignore_ascii_case(base_qual) {
+                        cte_shadowed = true;
+                    }
+                    cte_quals.push(cte.name.name.to_string());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                *cte.query =
+                    qualify_query_body_cols(q, base_qual, target_qual, &cte_quals, cte_shadowed);
+                if !cte.recursive {
+                    if cte.name.name.eq_ignore_ascii_case(base_qual) {
+                        cte_shadowed = true;
+                    }
+                    cte_quals.push(cte.name.name.to_string());
+                }
+            }
+            let mut child_quals = cte_quals.clone();
+            let mut child_shadowed = cte_shadowed;
+            if let Some(ref mut from_ref) = sel.from {
+                if let TableSource::Derived(inner) = &mut from_ref.source {
+                    let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                    **inner = qualify_query_body_cols(
+                        q,
+                        base_qual,
+                        target_qual,
+                        &cte_quals,
+                        cte_shadowed,
+                    );
+                }
+                if let Some(qn) = table_ref_qualifier(from_ref) {
+                    if qn.eq_ignore_ascii_case(base_qual) {
+                        child_shadowed = true;
+                    }
+                    child_quals.push(qn);
+                }
+            }
+            let mut chain_t0 = 0usize;
+            let mut tbl_quals: Vec<String> = Vec::new();
+            if let Some(ref from_ref) = sel.from
+                && let Some(qn) = table_ref_qualifier(from_ref)
+            {
+                tbl_quals.push(qn);
+            }
+            for (j_idx, j) in sel.joins.iter_mut().enumerate() {
+                if j.is_comma {
+                    chain_t0 = j_idx + 1;
+                }
+                if let TableSource::Derived(inner) = &mut j.table.source {
+                    let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                    let (d_quals, d_shad) = if j.table.lateral {
+                        if j.join_type == JoinType::Right && chain_t0 == 0 {
+                            (cte_quals.clone(), cte_shadowed)
+                        } else if j.join_type == JoinType::Right {
+                            let mut dq = cte_quals.clone();
+                            let mut ds = cte_shadowed;
+                            for tq in &tbl_quals[..chain_t0] {
+                                if tq.eq_ignore_ascii_case(base_qual) {
+                                    ds = true;
+                                }
+                                dq.push(tq.clone());
+                            }
+                            (dq, ds)
+                        } else {
+                            (child_quals.clone(), child_shadowed)
+                        }
+                    } else {
+                        (cte_quals.clone(), cte_shadowed)
+                    };
+                    **inner = qualify_query_body_cols(q, base_qual, target_qual, &d_quals, d_shad);
+                }
+                if let Some(qn) = table_ref_qualifier(&j.table) {
+                    if qn.eq_ignore_ascii_case(base_qual) {
+                        child_shadowed = true;
+                    }
+                    tbl_quals.push(qn.clone());
+                    child_quals.push(qn);
+                }
+            }
+            for j in &mut sel.joins {
+                if let Some(ref mut on) = j.on {
+                    let e = std::mem::replace(
+                        on,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: on.span,
+                        },
+                    );
+                    *on = qualify_expr_cols(
+                        e,
+                        base_qual,
+                        target_qual,
+                        &child_quals,
+                        child_shadowed,
+                        true,
+                    );
+                }
+            }
+            for item in &mut sel.projection {
+                if let SelectProjectionItem::Expr { expr, .. } = item {
+                    let e = std::mem::replace(
+                        expr,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: expr.span,
+                        },
+                    );
+                    *expr = qualify_expr_cols(
+                        e,
+                        base_qual,
+                        target_qual,
+                        &child_quals,
+                        child_shadowed,
+                        true,
+                    );
+                }
+            }
+            if let Some(ref mut w) = sel.where_clause {
+                let e = std::mem::replace(
+                    w,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: w.span,
+                    },
+                );
+                *w = qualify_expr_cols(
+                    e,
+                    base_qual,
+                    target_qual,
+                    &child_quals,
+                    child_shadowed,
+                    true,
+                );
+            }
+            for g in &mut sel.group_by {
+                let e = std::mem::replace(
+                    g,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: g.span,
+                    },
+                );
+                *g = qualify_expr_cols(
+                    e,
+                    base_qual,
+                    target_qual,
+                    &child_quals,
+                    child_shadowed,
+                    true,
+                );
+            }
+            if let Some(ref mut h) = sel.having {
+                let e = std::mem::replace(
+                    h,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: h.span,
+                    },
+                );
+                *h = qualify_expr_cols(
+                    e,
+                    base_qual,
+                    target_qual,
+                    &child_quals,
+                    child_shadowed,
+                    true,
+                );
+            }
+            for ob in &mut sel.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr = qualify_expr_cols(
+                    e,
+                    base_qual,
+                    target_qual,
+                    &child_quals,
+                    child_shadowed,
+                    true,
+                );
+            }
+            QueryBody::Select(sel)
+        }
+        QueryBody::Union(mut u) => {
+            let mut cte_quals = inner_quals.to_vec();
+            let mut cte_shadowed = shadowed;
+            for cte in &mut u.ctes {
+                if cte.recursive {
+                    if cte.name.name.eq_ignore_ascii_case(base_qual) {
+                        cte_shadowed = true;
+                    }
+                    cte_quals.push(cte.name.name.to_string());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                *cte.query =
+                    qualify_query_body_cols(q, base_qual, target_qual, &cte_quals, cte_shadowed);
+                if !cte.recursive {
+                    if cte.name.name.eq_ignore_ascii_case(base_qual) {
+                        cte_shadowed = true;
+                    }
+                    cte_quals.push(cte.name.name.to_string());
+                }
+            }
+            *u.first =
+                qualify_query_body_cols(*u.first, base_qual, target_qual, &cte_quals, cte_shadowed);
+            for b in &mut u.branches {
+                let body = std::mem::replace(&mut b.body, empty_select_body());
+                b.body =
+                    qualify_query_body_cols(body, base_qual, target_qual, &cte_quals, cte_shadowed);
+            }
+            for ob in &mut u.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr =
+                    qualify_expr_cols(e, base_qual, target_qual, &cte_quals, cte_shadowed, true);
+            }
+            QueryBody::Union(u)
+        }
+    }
+}
+
+fn qualify_expr_cols(
+    expr: Expr<'static>,
+    base_qual: &str,
+    target_qual: &str,
+    inner_quals: &[String],
+    shadowed: bool,
+    in_subquery: bool,
+) -> Expr<'static> {
+    let span = expr.span;
+    let rec = |e: Expr<'static>| {
+        qualify_expr_cols(
+            e,
+            base_qual,
+            target_qual,
+            inner_quals,
+            shadowed,
+            in_subquery,
+        )
+    };
+    let kind =
+        match expr.kind {
+            ExprKind::Column {
+                schema,
+                table,
+                column,
+            } => match table {
+                None if !in_subquery => ExprKind::Column {
+                    schema: None,
+                    table: Some(Ident {
+                        name: Cow::Owned(target_qual.to_owned()),
+                        quoted: false,
+                        span,
+                    }),
+                    column,
+                },
+                Some(ref t)
+                    if schema.is_none()
+                        && !shadowed
+                        && !inner_quals
+                            .iter()
+                            .any(|q| q.eq_ignore_ascii_case(t.name.as_ref()))
+                        && t.name.eq_ignore_ascii_case(base_qual) =>
+                {
+                    ExprKind::Column {
+                        schema: None,
+                        table: Some(Ident {
+                            name: Cow::Owned(target_qual.to_owned()),
+                            quoted: false,
+                            span,
+                        }),
+                        column,
+                    }
+                }
+                _ => ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                },
+            },
+            ExprKind::UnaryPos(x) => ExprKind::UnaryPos(Box::new(rec(*x))),
+            ExprKind::UnaryNeg(x) => ExprKind::UnaryNeg(Box::new(rec(*x))),
+            ExprKind::UnaryBinary(x) => ExprKind::UnaryBinary(Box::new(rec(*x))),
+            ExprKind::Not(x) => ExprKind::Not(Box::new(rec(*x))),
+            ExprKind::Collate { expr: x, collation } => ExprKind::Collate {
+                expr: Box::new(rec(*x)),
+                collation,
+            },
+            ExprKind::ConvertUsing {
+                expr: x,
+                charset_binary,
+            } => ExprKind::ConvertUsing {
+                expr: Box::new(rec(*x)),
+                charset_binary,
+            },
+            ExprKind::IsNull { expr: x, negated } => ExprKind::IsNull {
+                expr: Box::new(rec(*x)),
+                negated,
+            },
+            ExprKind::Cast { expr: x, target } => ExprKind::Cast {
+                expr: Box::new(rec(*x)),
+                target,
+            },
+            ExprKind::AssignUserVar { name, value } => ExprKind::AssignUserVar {
+                name,
+                value: Box::new(rec(*value)),
+            },
+            ExprKind::Binary { op, left, right } => ExprKind::Binary {
+                op,
+                left: Box::new(rec(*left)),
+                right: Box::new(rec(*right)),
+            },
+            ExprKind::DateAddSub {
+                base,
+                amount,
+                unit,
+                add,
+            } => ExprKind::DateAddSub {
+                base: Box::new(rec(*base)),
+                amount: Box::new(rec(*amount)),
+                unit,
+                add,
+            },
+            ExprKind::Between {
+                expr: x,
+                low,
+                high,
+                negated,
+            } => ExprKind::Between {
+                expr: Box::new(rec(*x)),
+                low: Box::new(rec(*low)),
+                high: Box::new(rec(*high)),
+                negated,
+            },
+            ExprKind::InList {
+                expr: x,
+                list,
+                negated,
+            } => ExprKind::InList {
+                expr: Box::new(rec(*x)),
+                list: list
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect(),
+                negated,
+            },
+            ExprKind::Like {
+                expr: x,
+                pattern,
+                escape,
+                negated,
+            } => ExprKind::Like {
+                expr: Box::new(rec(*x)),
+                pattern: Box::new(rec(*pattern)),
+                escape: escape.map(|i| Box::new(rec(*i))),
+                negated,
+            },
+            ExprKind::Regexp {
+                expr: x,
+                pattern,
+                negated,
+            } => ExprKind::Regexp {
+                expr: Box::new(rec(*x)),
+                pattern: Box::new(rec(*pattern)),
+                negated,
+            },
+            ExprKind::FuncCall { name, args } => ExprKind::FuncCall {
+                name,
+                args: args
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect(),
+            },
+            ExprKind::Aggregate {
+                func,
+                distinct,
+                args,
+            } => ExprKind::Aggregate {
+                func,
+                distinct,
+                args: args
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect(),
+            },
+            ExprKind::Window {
+                func,
+                args,
+                mut over,
+            } => {
+                let new_args = args
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect();
+                over.partition_by = over
+                    .partition_by
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect();
+                over.order_by = over
+                    .order_by
+                    .into_iter()
+                    .map(|mut ob| {
+                        ob.expr = qualify_expr_cols(
+                            ob.expr,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        );
+                        ob
+                    })
+                    .collect();
+                if let Some(ref mut f) = over.frame {
+                    for bound in [&mut f.start, &mut f.end] {
+                        match bound {
+                            crate::ast::WindowFrameBound::Preceding(off)
+                            | crate::ast::WindowFrameBound::Following(off) => match off {
+                                WindowFrameOffset::Expr(e) => {
+                                    let old = std::mem::replace(
+                                        e.as_mut(),
+                                        Expr {
+                                            kind: ExprKind::NullLit,
+                                            span,
+                                        },
+                                    );
+                                    **e = qualify_expr_cols(
+                                        old,
+                                        base_qual,
+                                        target_qual,
+                                        inner_quals,
+                                        shadowed,
+                                        in_subquery,
+                                    );
+                                }
+                                WindowFrameOffset::Interval { amount, .. } => {
+                                    let old = std::mem::replace(
+                                        amount.as_mut(),
+                                        Expr {
+                                            kind: ExprKind::NullLit,
+                                            span,
+                                        },
+                                    );
+                                    **amount = qualify_expr_cols(
+                                        old,
+                                        base_qual,
+                                        target_qual,
+                                        inner_quals,
+                                        shadowed,
+                                        in_subquery,
+                                    );
+                                }
+                            },
+                            crate::ast::WindowFrameBound::UnboundedPreceding
+                            | crate::ast::WindowFrameBound::CurrentRow
+                            | crate::ast::WindowFrameBound::UnboundedFollowing => {}
+                        }
+                    }
+                }
+                ExprKind::Window {
+                    func,
+                    args: new_args,
+                    over,
+                }
+            }
+            ExprKind::GroupConcat {
+                distinct,
+                exprs,
+                order_by,
+                separator,
+            } => ExprKind::GroupConcat {
+                distinct,
+                exprs: exprs
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect(),
+                order_by: order_by
+                    .into_iter()
+                    .map(|mut ob| {
+                        ob.expr = qualify_expr_cols(
+                            ob.expr,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        );
+                        ob
+                    })
+                    .collect(),
+                separator,
+            },
+            ExprKind::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => ExprKind::Case {
+                operand: operand.map(|i| Box::new(rec(*i))),
+                when_clauses: when_clauses
+                    .into_iter()
+                    .map(|(w, t)| {
+                        (
+                            qualify_expr_cols(
+                                w,
+                                base_qual,
+                                target_qual,
+                                inner_quals,
+                                shadowed,
+                                in_subquery,
+                            ),
+                            qualify_expr_cols(
+                                t,
+                                base_qual,
+                                target_qual,
+                                inner_quals,
+                                shadowed,
+                                in_subquery,
+                            ),
+                        )
+                    })
+                    .collect(),
+                else_expr: else_expr.map(|i| Box::new(rec(*i))),
+            },
+            ExprKind::ScalarSubquery(q) => ExprKind::ScalarSubquery(Box::new(
+                qualify_query_body_cols(*q, base_qual, target_qual, inner_quals, shadowed),
+            )),
+            ExprKind::Exists { query, negated } => ExprKind::Exists {
+                query: Box::new(qualify_query_body_cols(
+                    *query,
+                    base_qual,
+                    target_qual,
+                    inner_quals,
+                    shadowed,
+                )),
+                negated,
+            },
+            ExprKind::InSubquery {
+                expr: e,
+                query,
+                negated,
+            } => ExprKind::InSubquery {
+                expr: Box::new(rec(*e)),
+                query: Box::new(qualify_query_body_cols(
+                    *query,
+                    base_qual,
+                    target_qual,
+                    inner_quals,
+                    shadowed,
+                )),
+                negated,
+            },
+            ExprKind::QuantifiedSubquery {
+                op,
+                quantifier,
+                expr: e,
+                query,
+            } => ExprKind::QuantifiedSubquery {
+                op,
+                quantifier,
+                expr: Box::new(rec(*e)),
+                query: Box::new(qualify_query_body_cols(
+                    *query,
+                    base_qual,
+                    target_qual,
+                    inner_quals,
+                    shadowed,
+                )),
+            },
+            other => other,
+        };
+    Expr { kind, span }
+}
+
+fn qualify_base_col_exprs(
+    exprs: &[(String, Expr<'static>)],
+    base_qual: &str,
+    target_qual: &str,
+) -> Vec<(String, Expr<'static>)> {
+    exprs
+        .iter()
+        .map(|(n, e)| {
+            (
+                n.clone(),
+                qualify_expr_cols(e.clone(), base_qual, target_qual, &[], false, false),
+            )
+        })
+        .collect()
+}
+
+fn strip_top_level_col_qual(expr: Expr<'static>, base_qual: &str) -> Expr<'static> {
+    let span = expr.span;
+    let s = |e: Expr<'static>| strip_top_level_col_qual(e, base_qual);
+    let kind = match expr.kind {
+        ExprKind::Column {
+            schema: None,
+            table: Some(ref t),
+            column,
+        } if t.name.eq_ignore_ascii_case(base_qual) => ExprKind::Column {
+            schema: None,
+            table: None,
+            column,
+        },
+        ExprKind::UnaryPos(x) => ExprKind::UnaryPos(Box::new(s(*x))),
+        ExprKind::UnaryNeg(x) => ExprKind::UnaryNeg(Box::new(s(*x))),
+        ExprKind::UnaryBinary(x) => ExprKind::UnaryBinary(Box::new(s(*x))),
+        ExprKind::Not(x) => ExprKind::Not(Box::new(s(*x))),
+        ExprKind::Collate { expr: x, collation } => ExprKind::Collate {
+            expr: Box::new(s(*x)),
+            collation,
+        },
+        ExprKind::ConvertUsing {
+            expr: x,
+            charset_binary,
+        } => ExprKind::ConvertUsing {
+            expr: Box::new(s(*x)),
+            charset_binary,
+        },
+        ExprKind::IsNull { expr: x, negated } => ExprKind::IsNull {
+            expr: Box::new(s(*x)),
+            negated,
+        },
+        ExprKind::Cast { expr: x, target } => ExprKind::Cast {
+            expr: Box::new(s(*x)),
+            target,
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op,
+            left: Box::new(s(*left)),
+            right: Box::new(s(*right)),
+        },
+        ExprKind::FuncCall { name, args } => ExprKind::FuncCall {
+            name,
+            args: args
+                .into_iter()
+                .map(|x| strip_top_level_col_qual(x, base_qual))
+                .collect(),
+        },
+        other => other,
+    };
+    Expr { kind, span }
+}
+
+/// Resolve references in the original view's scope before translating a
+/// correlated filter into base-table column names.
+#[allow(clippy::too_many_arguments)]
+fn bind_view_filter_correlations(
+    expr: &Expr<'_>,
+    from_name: &str,
+    from_alias: Option<&str>,
+    from_db: &str,
+    base_schema: &TableSchema,
+    mapped_cols: &[(String, Option<usize>)],
+    config: &SessionConfig,
+    resolve_db: &impl Fn(&str) -> Option<String>,
+    lookup_table: &impl Fn(&str, &str) -> Option<(String, TableSchema)>,
+    lookup_view: &impl Fn(&str, &str) -> Option<(String, ViewDef)>,
+) -> Option<HashSet<(usize, usize)>> {
+    let mut refs = Vec::new();
+    collect_expr_table_refs(expr, &mut refs);
+    let default_db = config.database.as_deref()?;
+    let mut databases = BTreeSet::from([default_db.to_owned(), from_db.to_owned()]);
+    let mut tables = BTreeMap::new();
+    let mut views = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut pending: Vec<_> = refs
+        .into_iter()
+        .map(|(db, name)| (db.unwrap_or(default_db).to_owned(), name.to_owned()))
+        .collect();
+    let mut needs_info = false;
+    let mut needs_perf = false;
+    while let Some((db, name)) = pending.pop() {
+        if is_info_schema_name(Some(&db)) {
+            needs_info = true;
+            continue;
+        }
+        if is_performance_schema_name(Some(&db)) {
+            needs_perf = true;
+            continue;
+        }
+        let canonical = resolve_db(&db)?;
+        if !seen.insert((canonical.to_ascii_lowercase(), name.to_ascii_lowercase())) {
+            continue;
+        }
+        databases.insert(canonical.clone());
+        if let Some((_, schema)) = lookup_table(&canonical, &name) {
+            let key = encode_storage_table_key(&canonical, &schema.name, default_db);
+            tables.insert(key, Table::new(schema));
+        } else {
+            let (view_db, view) = lookup_view(&canonical, &name)?;
+            let query = parse_query_body_standalone(&view.definition_sql, config).ok()?;
+            let mut nested = Vec::new();
+            collect_query_table_refs(&query, &mut nested);
+            pending.extend(
+                nested
+                    .into_iter()
+                    .map(|(db, name)| (db.unwrap_or(&view_db).to_owned(), name.to_owned())),
+            );
+            let key = encode_storage_table_key(&view_db, &view.name, default_db);
+            views.insert(key, view);
+        }
+    }
+    let schema = build_view_scope_schema(from_name, mapped_cols, base_schema);
+    let info_tables = build_in_memory_info_schema_opt(
+        needs_info,
+        &tables,
+        Some(&views),
+        &databases,
+        None,
+        Some(default_db),
+        None,
+        None,
+        true,
+    );
+    let perf_tables = needs_perf.then(crate::perf_schema::build_performance_schema_empty_tables);
+    let store = QueryStore::InMemory {
+        tables: &tables,
+        views: Some(&views),
+        databases: &databases,
+        default_db: Some(default_db),
+        snapshot: None,
+        virtual_schemas: VirtualSchemas {
+            info_schema: info_tables.as_ref(),
+            perf_schema: perf_tables.as_ref(),
+            perf_schema_denied: false,
+        },
+        table_stats: None,
+    };
+    let ctx = EvalCtx {
+        config,
+        autocommit: true,
+        cancel_flag: None,
+        deadline: None,
+        last_insert_id: 0,
+        now_utc_us: 0,
+        active_views: &[],
+        string_wire_params: &[],
+        user_vars: None,
+        file_byte_vars: None,
+        dml_target_db: Some(from_db),
+        live_database: None,
+        database_collation: base_schema.default_collation,
+        spill_arena: None,
+    };
+    validate_single_table_where_collecting_outer_spans(expr, &schema, from_alias, &store, ctx, &[])
+        .ok()
+}
+
+fn resolve_updatable_view_chain<FDb, FTbl, FView>(
+    view_db: &str,
+    view_def: &ViewDef,
+    cfg: &SessionConfig,
+    resolve_db: &FDb,
+    lookup_table: &FTbl,
+    lookup_view: &FView,
+) -> Option<ResolvedViewChain>
+where
+    FDb: Fn(&str) -> Option<String>,
+    FTbl: Fn(&str, &str) -> Option<(String, TableSchema)>,
+    FView: Fn(&str, &str) -> Option<(String, ViewDef)>,
+{
+    #[allow(clippy::too_many_arguments)]
+    fn inner<FDb, FTbl, FView>(
+        view_db: &str,
+        view_def: &ViewDef,
+        cfg: &SessionConfig,
+        ancestor_cascaded: bool,
+        visited: &mut HashSet<(String, String)>,
+        where_subqueries: &mut Vec<(String, Expr<'static>)>,
+        resolve_db: &FDb,
+        lookup_table: &FTbl,
+        lookup_view: &FView,
+    ) -> Option<ResolvedViewChain>
+    where
+        FDb: Fn(&str) -> Option<String>,
+        FTbl: Fn(&str, &str) -> Option<(String, TableSchema)>,
+        FView: Fn(&str, &str) -> Option<(String, ViewDef)>,
+    {
+        if view_def.temptable {
+            return None;
+        }
+        let visit_key = (
+            view_db.to_ascii_lowercase(),
+            view_def.name.to_ascii_lowercase(),
+        );
+        if !visited.insert(visit_key) {
+            return None;
+        }
+        let view_cfg = SessionConfig {
+            no_backslash_escapes: false,
+            database: Some(view_db.to_owned()),
+            ..cfg.clone()
+        };
+        let body = parse_query_body_standalone(&view_def.definition_sql, &view_cfg)
+            .ok()?
+            .into_owned();
+        let QueryBody::Select(sel) = body else {
+            return None;
+        };
+        if !sel.ctes.is_empty()
+            || sel.distinct
+            || !sel.group_by.is_empty()
+            || sel.having.is_some()
+            || sel.limit.is_some()
+            || !sel.joins.is_empty()
+        {
+            return None;
+        }
+        let from_ref = sel.from.as_ref()?;
+        let TableSource::Named {
+            schema: ref from_schema,
+            name: ref from_name,
+        } = from_ref.source
+        else {
+            return None;
+        };
+        let from_req_db = from_schema
+            .as_ref()
+            .map(|s| s.name.as_ref())
+            .unwrap_or(view_db);
+        let from_canon_db = resolve_db(from_req_db)?;
+        let from_tbl_name = from_name.name.as_ref();
+        let from_qual = from_ref
+            .alias
+            .as_ref()
+            .map(|a| a.name.as_ref())
+            .unwrap_or(from_tbl_name);
+
+        let (
+            base_db,
+            base_table_name,
+            base_storage_key,
+            base_schema,
+            inner_col_map,
+            inner_col_expr_map,
+            mut visibility_where,
+            mut view_checks,
+            inner_insertable,
+        ) = if let Some((skey, schema)) = lookup_table(&from_canon_db, from_tbl_name) {
+            let cmap: Vec<(String, Option<usize>)> = schema
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.name.clone(), Some(i)))
+                .collect();
+            let cexprs: Vec<(String, Expr<'static>)> = schema
+                .columns
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        Expr {
+                            kind: ExprKind::Column {
+                                schema: None,
+                                table: Some(Ident {
+                                    name: Cow::Owned(schema.name.clone()),
+                                    quoted: false,
+                                    span: Span::new(0, 0, 1, 1),
+                                }),
+                                column: Ident {
+                                    name: Cow::Owned(c.name.clone()),
+                                    quoted: false,
+                                    span: Span::new(0, 0, 1, 1),
+                                },
+                            },
+                            span: Span::new(0, 0, 1, 1),
+                        },
+                    )
+                })
+                .collect();
+            (
+                from_canon_db.clone(),
+                schema.name.clone(),
+                skey,
+                schema,
+                cmap,
+                cexprs,
+                None,
+                Vec::new(),
+                true,
+            )
+        } else if let Some((inner_db, inner_vdef)) = lookup_view(&from_canon_db, from_tbl_name) {
+            let next_cascaded =
+                ancestor_cascaded || view_def.check_option == ViewCheckOption::Cascaded;
+            let resolved = inner(
+                &inner_db,
+                &inner_vdef,
+                cfg,
+                next_cascaded,
+                visited,
+                where_subqueries,
+                resolve_db,
+                lookup_table,
+                lookup_view,
+            )?;
+            (
+                resolved.base_db,
+                resolved.base_table_name,
+                resolved.base_storage_key,
+                resolved.base_schema,
+                resolved.col_map,
+                resolved.col_expr_map,
+                resolved.visibility_where,
+                resolved.view_checks,
+                resolved.is_insertable,
+            )
+        } else {
+            return None;
+        };
+
+        if sel
+            .where_clause
+            .as_ref()
+            .is_some_and(expr_has_agg_or_window)
+        {
+            return None;
+        }
+        if let Some(ref w) = sel.where_clause
+            && expr_has_subquery(w)
+        {
+            where_subqueries.push((view_db.to_owned(), w.clone()));
+        }
+
+        // Build column mappings from this view's projection onto the inner target.
+        let mut raw_cols: Vec<(String, Option<usize>, Expr<'static>)> = Vec::new();
+        let mut simple_col_count = 0usize;
+        for item in sel.projection {
+            match item {
+                SelectProjectionItem::Wildcard { .. } => {
+                    for ((n, bidx), (_, ex)) in inner_col_map.iter().zip(inner_col_expr_map.iter())
+                    {
+                        if bidx.is_some() {
+                            simple_col_count += 1;
+                        }
+                        raw_cols.push((n.clone(), *bidx, ex.clone()));
+                    }
+                }
+                SelectProjectionItem::Expr {
+                    expr,
+                    alias,
+                    raw_text,
+                } => {
+                    if expr_has_agg_or_window(&expr) {
+                        return None;
+                    }
+                    let inferred_name = if let Some(a) = alias {
+                        a.name.into_owned()
+                    } else if let ExprKind::Column { ref column, .. } = expr.kind {
+                        column.name.to_string()
+                    } else {
+                        raw_text.into_owned()
+                    };
+                    match &expr.kind {
+                        ExprKind::Column {
+                            table: Some(t),
+                            column,
+                            ..
+                        } if t.name.eq_ignore_ascii_case(from_qual) => {
+                            let pos = inner_col_map
+                                .iter()
+                                .position(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))?;
+                            if inner_col_map[pos].1.is_some() {
+                                simple_col_count += 1;
+                            }
+                            raw_cols.push((
+                                inferred_name,
+                                inner_col_map[pos].1,
+                                inner_col_expr_map[pos].1.clone(),
+                            ));
+                        }
+                        ExprKind::Column {
+                            table: None,
+                            column,
+                            ..
+                        } => {
+                            let pos = inner_col_map
+                                .iter()
+                                .position(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))?;
+                            if inner_col_map[pos].1.is_some() {
+                                simple_col_count += 1;
+                            }
+                            raw_cols.push((
+                                inferred_name,
+                                inner_col_map[pos].1,
+                                inner_col_expr_map[pos].1.clone(),
+                            ));
+                        }
+                        _ => {
+                            let rw = rewrite_expr_for_view(
+                                expr,
+                                from_qual,
+                                from_ref.alias.is_none().then_some(from_canon_db.as_str()),
+                                &inner_col_expr_map,
+                                true,
+                                false,
+                                None,
+                            )
+                            .ok()?;
+                            let rw = qualify_expr_tables_with_db(rw, view_db, &HashSet::new());
+                            raw_cols.push((inferred_name, None, rw));
+                        }
+                    }
+                }
+            }
+        }
+        if simple_col_count == 0 {
+            return None;
+        }
+        if !view_def.columns.is_empty() {
+            if view_def.columns.len() != raw_cols.len() {
+                return None;
+            }
+            for (rc, explicit_name) in raw_cols.iter_mut().zip(view_def.columns.iter()) {
+                rc.0 = explicit_name.clone();
+            }
+        }
+
+        let col_map: Vec<(String, Option<usize>)> =
+            raw_cols.iter().map(|(n, b, _)| (n.clone(), *b)).collect();
+        let col_expr_map: Vec<(String, Expr<'static>)> =
+            raw_cols.into_iter().map(|(n, _, e)| (n, e)).collect();
+
+        let mut seen_base = HashSet::new();
+        let is_insertable = inner_insertable
+            && col_map.iter().all(|(_, b)| match b {
+                Some(idx) => seen_base.insert(*idx),
+                None => false,
+            });
+
+        if let Some(w) = sel.where_clause {
+            let remaps_names = inner_col_map.iter().any(|(name, idx)| {
+                idx.is_none_or(|i| !name.eq_ignore_ascii_case(&base_schema.columns[i].name))
+            });
+            let spans = if remaps_names && expr_has_subquery(&w) {
+                Some(bind_view_filter_correlations(
+                    &w,
+                    from_tbl_name,
+                    from_ref.alias.as_ref().map(|a| a.name.as_ref()),
+                    &from_canon_db,
+                    &base_schema,
+                    &inner_col_map,
+                    &view_cfg,
+                    resolve_db,
+                    lookup_table,
+                    lookup_view,
+                )?)
+            } else {
+                None
+            };
+            let rewritten_w = rewrite_expr_for_view(
+                w,
+                from_qual,
+                from_ref.alias.is_none().then_some(from_canon_db.as_str()),
+                &inner_col_expr_map,
+                true,
+                false,
+                spans.as_ref(),
+            )
+            .ok()?;
+            let rewritten_w = qualify_expr_tables_with_db(rewritten_w, view_db, &HashSet::new());
+            let must_check = view_def.check_option != ViewCheckOption::None || ancestor_cascaded;
+            if must_check {
+                // Ensure outer view check errors appear in predictable order after inner checks,
+                // while checking every required level.
+                view_checks.push((
+                    view_db.to_owned(),
+                    view_def.name.clone(),
+                    rewritten_w.clone(),
+                ));
+            }
+            visibility_where = Some(match visibility_where {
+                None => rewritten_w,
+                Some(prev) => Expr {
+                    span: prev.span,
+                    kind: ExprKind::Binary {
+                        op: crate::ast::BinaryOp::And,
+                        left: Box::new(prev),
+                        right: Box::new(rewritten_w),
+                    },
+                },
+            });
+        }
+
+        Some(ResolvedViewChain {
+            base_db,
+            base_table_name,
+            base_storage_key,
+            base_schema,
+            col_map,
+            col_expr_map,
+            is_insertable,
+            visibility_where,
+            view_checks,
+            outer_view_db: view_db.to_owned(),
+            outer_view_name: view_def.name.clone(),
+        })
+    }
+
+    let mut visited = HashSet::new();
+    let mut where_subqueries = Vec::new();
+    let chain = inner(
+        view_db,
+        view_def,
+        cfg,
+        false,
+        &mut visited,
+        &mut where_subqueries,
+        resolve_db,
+        lookup_table,
+        lookup_view,
+    )?;
+    // Reject if any WHERE subquery anywhere in the chain references the underlying base table
+    // or any view in the chain (MySQL 8.4 §27.5.4).
+    let mut forbidden = visited;
+    forbidden.insert((
+        chain.base_db.to_ascii_lowercase(),
+        chain.base_table_name.to_ascii_lowercase(),
+    ));
+    for (sq_db, sq_expr) in &where_subqueries {
+        if expr_subquery_refs_forbidden_transitively(
+            sq_expr,
+            sq_db,
+            cfg,
+            &forbidden,
+            resolve_db,
+            lookup_view,
+        ) {
+            return None;
+        }
+    }
+    Some(chain)
+}
+
+fn resolve_view_chain_from_catalog(
+    cat: &Catalog,
+    view_db: &str,
+    view_def: &ViewDef,
+    cfg: &SessionConfig,
+) -> Option<ResolvedViewChain> {
+    let eff_default = cat.effective_default_db();
+    resolve_updatable_view_chain(
+        view_db,
+        view_def,
+        cfg,
+        &|req| cat.resolve_database(req),
+        &|db, tbl| {
+            let key = encode_storage_table_key(db, tbl, eff_default);
+            if let Some(store) = cat.persistent_store() {
+                store
+                    .get_latest_entry(&key)
+                    .map(|e| (key, e.schema.clone()))
+            } else {
+                cat.in_memory_tables()
+                    .and_then(|t| t.get(&key))
+                    .map(|t| (key, t.schema.clone()))
+            }
+        },
+        &|db, name| {
+            cat.get_view_in_db(db, name)
+                .map(|v| (db.to_owned(), v.clone()))
+        },
+    )
+}
+
+fn resolve_view_chain_from_maps(
+    tables: &BTreeMap<String, Table>,
+    views: &BTreeMap<String, ViewDef>,
+    databases: &BTreeSet<String>,
+    eff_default: &str,
+    view_db: &str,
+    view_def: &ViewDef,
+    cfg: &SessionConfig,
+) -> Option<ResolvedViewChain> {
+    resolve_updatable_view_chain(
+        view_db,
+        view_def,
+        cfg,
+        &|req| resolve_database_in_set(databases, req).map(str::to_owned),
+        &|db, tbl| {
+            let key = encode_storage_table_key(db, tbl, eff_default);
+            tables.get(&key).map(|t| (key, t.schema.clone()))
+        },
+        &|db, name| {
+            let key = resolve_table_key_ci_in_map(views, db, name, eff_default)?;
+            views.get(key).map(|v| (db.to_owned(), v.clone()))
+        },
+    )
+}
+
+fn resolve_view_chain_from_overlay(
+    overlay: &TxOverlay,
+    eff_default: &str,
+    view_db: &str,
+    view_def: &ViewDef,
+    cfg: &SessionConfig,
+) -> Option<ResolvedViewChain> {
+    resolve_updatable_view_chain(
+        view_db,
+        view_def,
+        cfg,
+        &|req| resolve_database_in_set(&overlay.staged_databases, req).map(str::to_owned),
+        &|db, tbl| {
+            let key = encode_storage_table_key(db, tbl, eff_default);
+            overlay
+                .staged_entries
+                .get(&key)
+                .map(|e| (key, e.schema.clone()))
+        },
+        &|db, name| {
+            let key = resolve_table_key_ci_in_map(&overlay.staged_views, db, name, eff_default)?;
+            overlay
+                .staged_views
+                .get(key)
+                .map(|v| (db.to_owned(), v.clone()))
+        },
+    )
+}
+
+fn build_view_exposed_schema(view_name: &str, chain: &ResolvedViewChain) -> TableSchema {
+    build_view_scope_schema(view_name, &chain.col_map, &chain.base_schema)
+}
+
+fn build_view_scope_schema(
+    view_name: &str,
+    col_map: &[(String, Option<usize>)],
+    base_schema: &TableSchema,
+) -> TableSchema {
+    let columns = col_map
+        .iter()
+        .map(|(col_name, bidx)| match bidx {
+            Some(idx) => {
+                let mut col = base_schema.columns[*idx].clone();
+                col.name = col_name.clone();
+                col.primary_key = false;
+                col.auto_increment = false;
+                col
+            }
+            None => ColumnDef {
+                name: col_name.clone(),
+                col_type: ColumnType::BigInt,
+                temporal_fsp: 0,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
+                collation: base_schema.default_collation,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
+            },
+        })
+        .collect::<Vec<_>>();
+    let col_count = columns.len();
+    TableSchema {
+        name: view_name.to_owned(),
+        columns,
+        pk_index: None,
+        pk_columns: Vec::new(),
+        indexes: Vec::new(),
+        column_defaults: vec![None; col_count],
+        foreign_keys: Vec::new(),
+        check_constraints: Vec::new(),
+        default_collation: base_schema.default_collation,
+    }
+}
+
+fn make_base_qualified_table(chain: &ResolvedViewChain, span: Span) -> QualifiedTable<'static> {
+    QualifiedTable {
+        schema: Some(Ident {
+            name: Cow::Owned(chain.base_db.clone()),
+            quoted: false,
+            span,
+        }),
+        table: Ident {
+            name: Cow::Owned(chain.base_table_name.clone()),
+            quoted: false,
+            span,
+        },
+    }
+}
+
+fn rewrite_insert_for_view(
+    stmt: &InsertStmt<'_>,
+    chain: &ResolvedViewChain,
+) -> Result<InsertStmt<'static>, SqlError> {
+    if !chain.is_insertable {
+        return Err(SqlError::view_not_insertable(
+            &chain.outer_view_name,
+            Some(stmt.table.span()),
+        ));
+    }
+    let span = stmt.table.span();
+    let new_cols: Vec<Ident<'static>> = if stmt.columns.is_empty() {
+        chain
+            .col_map
+            .iter()
+            .map(|(_, bidx)| {
+                let idx = bidx.expect("is_insertable ensures every col maps to base");
+                Ident {
+                    name: Cow::Owned(chain.base_schema.columns[idx].name.clone()),
+                    quoted: false,
+                    span,
+                }
+            })
+            .collect()
+    } else {
+        let mut mapped = Vec::with_capacity(stmt.columns.len());
+        for col in &stmt.columns {
+            let Some((_, bidx)) = chain
+                .col_map
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(col.name.as_ref()))
+            else {
+                return Err(SqlError::unknown_column(
+                    col.name.as_ref(),
+                    "field list",
+                    Some(col.span),
+                ));
+            };
+            let idx = bidx.expect("is_insertable ensures every col maps to base");
+            mapped.push(Ident {
+                name: Cow::Owned(chain.base_schema.columns[idx].name.clone()),
+                quoted: false,
+                span: col.span,
+            });
+        }
+        mapped
+    };
+
+    // MySQL 8.4 error 1423: hidden NOT NULL base column without default omitted from INSERT.
+    let mut covered = vec![false; chain.base_schema.columns.len()];
+    for col in &new_cols {
+        if let Some((idx, _)) = chain.base_schema.find_column(col.name.as_ref()) {
+            covered[idx] = true;
+        }
+    }
+    let mut exposed = vec![false; chain.base_schema.columns.len()];
+    for (_, bidx) in &chain.col_map {
+        if let Some(idx) = bidx {
+            exposed[*idx] = true;
+        }
+    }
+    for (idx, col) in chain.base_schema.columns.iter().enumerate() {
+        if col.not_null
+            && !covered[idx]
+            && !exposed[idx]
+            && chain.base_schema.column_default(idx).is_none()
+            && !col.auto_increment
+            && !col.default_current_timestamp
+        {
+            return Err(SqlError::view_field_no_default(
+                &chain.outer_view_db,
+                &chain.outer_view_name,
+                Some(span),
+            ));
+        }
+    }
+
+    let source = match &stmt.source {
+        InsertSource::Values(rows) => InsertSource::Values(
+            rows.iter()
+                .map(|r| r.iter().cloned().map(Expr::into_owned).collect())
+                .collect(),
+        ),
+        // Preserve INSERT ... SELECT subquery untouched in the user's namespace.
+        InsertSource::Query(q) => InsertSource::Query(Box::new((**q).clone().into_owned())),
+    };
+
+    let row_alias = stmt.row_alias.as_ref().map(|a| a.clone().into_owned());
+    let base_col_exprs: Vec<(String, Expr<'static>)> = chain
+        .col_expr_map
+        .iter()
+        .map(|(n, e)| {
+            (
+                n.clone(),
+                strip_top_level_col_qual(e.clone(), &chain.base_table_name),
+            )
+        })
+        .collect();
+    let ra_exprs = row_alias.as_ref().map(|ra| {
+        qualify_base_col_exprs(
+            &chain.col_expr_map,
+            &chain.base_table_name,
+            ra.name.as_ref(),
+        )
+    });
+    let mut on_duplicate = Vec::with_capacity(stmt.on_duplicate.len());
+    for assign in &stmt.on_duplicate {
+        if let Some(ref tbl) = assign.table
+            && !tbl.name.eq_ignore_ascii_case(&chain.outer_view_name)
+        {
+            return Err(SqlError::unknown_column(
+                &format!("{}.{}", tbl.name, assign.column.name),
+                "field list",
+                Some(tbl.span),
+            ));
+        }
+        let Some((_, bidx)) = chain
+            .col_map
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(assign.column.name.as_ref()))
+        else {
+            return Err(SqlError::unknown_column(
+                assign.column.name.as_ref(),
+                "field list",
+                Some(assign.column.span),
+            ));
+        };
+        let Some(idx) = *bidx else {
+            return Err(SqlError::view_column_not_updatable(
+                assign.column.name.as_ref(),
+                Some(assign.column.span),
+            ));
+        };
+        let rw_ctx = ViewRewriteCtx {
+            user_qual: &chain.outer_view_name,
+            user_schema: Some(chain.outer_view_db.as_str()),
+            col_exprs: &base_col_exprs,
+            row_alias: row_alias
+                .as_ref()
+                .zip(ra_exprs.as_deref())
+                .map(|(ra, exprs)| (ra.name.as_ref(), exprs)),
+            unknown_is_err: true,
+            outer_col_spans: None,
+            inner_quals: Vec::new(),
+            user_qual_shadowed: false,
+            row_alias_shadowed: false,
+        };
+        let val = rewrite_expr_for_view_ctx(assign.value.clone().into_owned(), &rw_ctx, true)?;
+        on_duplicate.push(Assignment {
+            table: None,
+            column: Ident {
+                name: Cow::Owned(chain.base_schema.columns[idx].name.clone()),
+                quoted: false,
+                span: assign.column.span,
+            },
+            value: val,
+        });
+    }
+
+    Ok(InsertStmt {
+        mode: stmt.mode,
+        table: make_base_qualified_table(chain, span),
+        columns: new_cols,
+        source,
+        row_alias,
+        on_duplicate,
+    })
+}
+
+fn rewrite_update_for_view(
+    stmt: &UpdateStmt<'_>,
+    chain: &ResolvedViewChain,
+    where_outer_spans: Option<&HashSet<(usize, usize)>>,
+) -> Result<UpdateStmt<'static>, SqlError> {
+    let span = stmt.table.span();
+    let user_qual = stmt
+        .alias
+        .as_ref()
+        .map(|a| a.name.as_ref())
+        .unwrap_or(stmt.table.table_name());
+    let user_schema = stmt.alias.is_none().then_some(chain.outer_view_db.as_str());
+    let target_qual = stmt
+        .alias
+        .as_ref()
+        .map(|a| a.name.as_ref())
+        .unwrap_or(chain.base_table_name.as_str());
+    let qualified_exprs =
+        qualify_base_col_exprs(&chain.col_expr_map, &chain.base_table_name, target_qual);
+
+    let mut assignments = Vec::with_capacity(stmt.assignments.len());
+    for assign in &stmt.assignments {
+        if let Some(ref tbl) = assign.table
+            && !tbl.name.eq_ignore_ascii_case(user_qual)
+        {
+            return Err(SqlError::unknown_column(
+                &format!("{}.{}", tbl.name, assign.column.name),
+                "field list",
+                Some(tbl.span),
+            ));
+        }
+        let Some((_, bidx)) = chain
+            .col_map
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(assign.column.name.as_ref()))
+        else {
+            return Err(SqlError::unknown_column(
+                assign.column.name.as_ref(),
+                "field list",
+                Some(assign.column.span),
+            ));
+        };
+        let Some(idx) = *bidx else {
+            return Err(SqlError::view_column_not_updatable(
+                assign.column.name.as_ref(),
+                Some(assign.column.span),
+            ));
+        };
+        let val = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+            assign.value.clone().into_owned()
+        } else {
+            rewrite_expr_for_view(
+                assign.value.clone().into_owned(),
+                user_qual,
+                user_schema,
+                &qualified_exprs,
+                true,
+                true,
+                None,
+            )?
+        };
+        assignments.push(Assignment {
+            table: assign.table.as_ref().map(|_| Ident {
+                name: Cow::Owned(target_qual.to_owned()),
+                quoted: false,
+                span: assign.table.as_ref().expect("some").span,
+            }),
+            column: Ident {
+                name: Cow::Owned(chain.base_schema.columns[idx].name.clone()),
+                quoted: false,
+                span: assign.column.span,
+            },
+            value: val,
+        });
+    }
+
+    let user_where = stmt
+        .where_clause
+        .as_ref()
+        .map(|w| {
+            rewrite_expr_for_view(
+                w.clone().into_owned(),
+                user_qual,
+                user_schema,
+                &qualified_exprs,
+                true,
+                true,
+                where_outer_spans,
+            )
+        })
+        .transpose()?;
+    let vis_where = chain
+        .visibility_where
+        .as_ref()
+        .map(|vw| qualify_visibility_where(vw.clone(), &chain.base_table_name, target_qual));
+    let where_clause = match (vis_where, user_where) {
+        (None, None) => None,
+        (Some(v), None) => Some(v),
+        (None, Some(u)) => Some(u),
+        (Some(v), Some(u)) => Some(Expr {
+            span: u.span,
+            kind: ExprKind::Binary {
+                op: crate::ast::BinaryOp::And,
+                left: Box::new(v),
+                right: Box::new(u),
+            },
+        }),
+    };
+
+    let order_by = stmt
+        .order_by
+        .iter()
+        .map(|ob| {
+            Ok::<_, SqlError>(OrderByItem {
+                expr: rewrite_expr_for_view(
+                    ob.expr.clone().into_owned(),
+                    user_qual,
+                    user_schema,
+                    &qualified_exprs,
+                    true,
+                    true,
+                    None,
+                )?,
+                direction: ob.direction,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(UpdateStmt {
+        table: make_base_qualified_table(chain, span),
+        alias: stmt.alias.as_ref().map(|a| a.clone().into_owned()),
+        assignments,
+        where_clause,
+        order_by,
+        limit: stmt.limit,
+    })
+}
+
+fn qualify_visibility_where(
+    expr: Expr<'static>,
+    base_qual: &str,
+    target_qual: &str,
+) -> Expr<'static> {
+    qualify_expr_cols(expr, base_qual, target_qual, &[], false, false)
+}
+
+fn rewrite_delete_for_view(
+    stmt: &DeleteStmt<'_>,
+    chain: &ResolvedViewChain,
+    where_outer_spans: Option<&HashSet<(usize, usize)>>,
+) -> Result<DeleteStmt<'static>, SqlError> {
+    let span = stmt.table.span();
+    let user_qual = stmt.table.table_name();
+    let user_schema = Some(chain.outer_view_db.as_str());
+    let target_qual = chain.base_table_name.as_str();
+    let qualified_exprs =
+        qualify_base_col_exprs(&chain.col_expr_map, &chain.base_table_name, target_qual);
+
+    let user_where = stmt
+        .where_clause
+        .as_ref()
+        .map(|w| {
+            rewrite_expr_for_view(
+                w.clone().into_owned(),
+                user_qual,
+                user_schema,
+                &qualified_exprs,
+                true,
+                true,
+                where_outer_spans,
+            )
+        })
+        .transpose()?;
+    let vis_where = chain
+        .visibility_where
+        .as_ref()
+        .map(|vw| qualify_visibility_where(vw.clone(), &chain.base_table_name, target_qual));
+    let where_clause = match (vis_where, user_where) {
+        (None, None) => None,
+        (Some(v), None) => Some(v),
+        (None, Some(u)) => Some(u),
+        (Some(v), Some(u)) => Some(Expr {
+            span: u.span,
+            kind: ExprKind::Binary {
+                op: crate::ast::BinaryOp::And,
+                left: Box::new(v),
+                right: Box::new(u),
+            },
+        }),
+    };
+
+    let order_by = stmt
+        .order_by
+        .iter()
+        .map(|ob| {
+            Ok::<_, SqlError>(OrderByItem {
+                expr: rewrite_expr_for_view(
+                    ob.expr.clone().into_owned(),
+                    user_qual,
+                    user_schema,
+                    &qualified_exprs,
+                    true,
+                    true,
+                    None,
+                )?,
+                direction: ob.direction,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(DeleteStmt {
+        table: make_base_qualified_table(chain, span),
+        where_clause,
+        order_by,
+        limit: stmt.limit,
+    })
+}
+
 fn build_information_schema_tables(
     databases: &[String],
     db_collations: &BTreeMap<String, Collation>,
@@ -14261,15 +17877,51 @@ fn build_information_schema_tables(
     );
 
     // 8. VIEWS
+    let default_cfg = SessionConfig::default();
     let mut views_rows = Vec::with_capacity(view_infos.len());
     for (view_db, view, _) in view_infos {
+        let check_opt_str = match view.check_option {
+            ViewCheckOption::None => "NONE",
+            ViewCheckOption::Local => "LOCAL",
+            ViewCheckOption::Cascaded => "CASCADED",
+        };
+        let is_updatable = resolve_updatable_view_chain(
+            view_db,
+            view,
+            &default_cfg,
+            &|req| {
+                databases
+                    .iter()
+                    .find(|d| d.eq_ignore_ascii_case(req))
+                    .cloned()
+            },
+            &|db, tbl| {
+                table_infos
+                    .iter()
+                    .find(|(tdb, schema, _, _, _)| {
+                        tdb.eq_ignore_ascii_case(db) && schema.name.eq_ignore_ascii_case(tbl)
+                    })
+                    .map(|(tdb, schema, _, _, _)| {
+                        (format!("{tdb}\0{}", schema.name), schema.clone())
+                    })
+            },
+            &|db, name| {
+                view_infos
+                    .iter()
+                    .find(|(vdb, v, _)| {
+                        vdb.eq_ignore_ascii_case(db) && v.name.eq_ignore_ascii_case(name)
+                    })
+                    .map(|(vdb, v, _)| (vdb.clone(), v.clone()))
+            },
+        )
+        .is_some();
         views_rows.push(vec![
             Value::Text("def".to_owned()),
             Value::Text(view_db.clone()),
             Value::Text(view.name.clone()),
             Value::Text(view.definition_sql.clone()),
-            Value::Text("NONE".to_owned()),
-            Value::Text("NO".to_owned()),
+            Value::Text(check_opt_str.to_owned()),
+            Value::Text(if is_updatable { "YES" } else { "NO" }.to_owned()),
             Value::Text("root@localhost".to_owned()),
             Value::Text("DEFINER".to_owned()),
             Value::Text("utf8mb4".to_owned()),
@@ -20420,6 +24072,7 @@ fn expr_references_proposed_col(
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. } => {
             expr_references_proposed_col(e, schema, row_alias, col_idx)
         }
@@ -20502,6 +24155,12 @@ fn expr_references_proposed_col(
                     .order_by
                     .iter()
                     .any(|o| expr_references_proposed_col(&o.expr, schema, row_alias, col_idx))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(|oe| expr_references_proposed_col(oe, schema, row_alias, col_idx))
+                })
         }
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -20834,7 +24493,7 @@ struct InsertOutcome {
 }
 
 const fn is_ignorable_dml_constraint(err: &SqlError) -> bool {
-    matches!(err.errno, 1062 | 1451 | 1452 | 3819)
+    matches!(err.errno, 1062 | 1369 | 1451 | 1452 | 3819)
 }
 
 fn warning_from_error(err: SqlError) -> WarningEntry {
@@ -20864,6 +24523,264 @@ fn compute_insert_ids(schema: &TableSchema, staged: &[StagedInsertEntry]) -> Ins
     }
 }
 
+struct InMemoryViewCheckEnv<'a> {
+    checks: &'a [(String, String, Expr<'static>)],
+    has_subquery: bool,
+    views: Option<&'a BTreeMap<String, ViewDef>>,
+    databases: &'a BTreeSet<String>,
+    db_collations: Option<&'a BTreeMap<String, Collation>>,
+    default_db: Option<&'a str>,
+    user_filter: Option<UserTableFilter<'a>>,
+}
+
+impl InMemoryViewCheckEnv<'_> {
+    fn eval(
+        &self,
+        tables: &BTreeMap<String, Table>,
+        schema: &TableSchema,
+        row: &[Value],
+        ctx: EvalCtx<'_>,
+    ) -> Result<(), SqlError> {
+        if self.checks.is_empty() {
+            return Ok(());
+        }
+        if !self.has_subquery {
+            return eval_view_check_options(self.checks, schema, row, ctx);
+        }
+        let needs_is = self
+            .checks
+            .iter()
+            .any(|(vdb, _, e)| expr_references_info_schema(e, Some(vdb.as_str())));
+        let info_tables = build_in_memory_info_schema_opt(
+            needs_is,
+            tables,
+            self.views,
+            self.databases,
+            self.db_collations,
+            self.default_db,
+            Some(ctx),
+            self.user_filter,
+            true,
+        );
+        let mut qs = QueryStore::InMemory {
+            tables,
+            views: self.views,
+            databases: self.databases,
+            default_db: self.default_db,
+            snapshot: None,
+            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), self.user_filter),
+            table_stats: None,
+        };
+        eval_view_check_options_with_store(&mut qs, self.checks, schema, row, ctx)
+    }
+}
+
+struct PersistentViewCheckEnv<'a> {
+    checks: &'a [(String, String, Expr<'static>)],
+    has_subquery: bool,
+    user_filter: Option<UserTableFilter<'a>>,
+}
+
+impl PersistentViewCheckEnv<'_> {
+    fn eval(
+        &self,
+        store: &mut PersistentStore,
+        overlay: &TxOverlay,
+        schema: &TableSchema,
+        row: &[Value],
+        ctx: EvalCtx<'_>,
+    ) -> Result<(), SqlError> {
+        eval_view_checks_persistent(
+            store,
+            overlay,
+            self.checks,
+            self.has_subquery,
+            schema,
+            row,
+            ctx,
+            self.user_filter,
+        )
+    }
+}
+
+struct ConcurrentViewCheckEnv<'a> {
+    checks: &'a [(String, String, Expr<'static>)],
+    has_subquery: bool,
+    user_filter: Option<UserTableFilter<'a>>,
+}
+
+impl ConcurrentViewCheckEnv<'_> {
+    fn eval(
+        &self,
+        sc: &SharedCatalog,
+        tx: &ConcurrentTx,
+        schema: &TableSchema,
+        row: &[Value],
+        ctx: EvalCtx<'_>,
+    ) -> Result<(), SqlError> {
+        eval_view_checks_concurrent(
+            sc,
+            tx,
+            self.checks,
+            self.has_subquery,
+            schema,
+            row,
+            ctx,
+            self.user_filter,
+        )
+    }
+
+    fn eval_locked(
+        &self,
+        cat: &mut Catalog,
+        sc: &SharedCatalog,
+        tx: &ConcurrentTx,
+        schema: &TableSchema,
+        row: &[Value],
+        ctx: EvalCtx<'_>,
+    ) -> Result<(), SqlError> {
+        eval_view_checks_concurrent_locked(
+            cat,
+            sc,
+            tx,
+            self.checks,
+            self.has_subquery,
+            schema,
+            row,
+            ctx,
+            self.user_filter,
+        )
+    }
+}
+
+fn resolve_view_chain_from_shared(
+    sc: &SharedCatalog,
+    target: &QualifiedTable<'_>,
+    cfg: &SessionConfig,
+) -> Result<Option<ResolvedViewChain>, SqlError> {
+    let req_db = target
+        .schema_name()
+        .or(cfg.database.as_deref())
+        .ok_or_else(|| SqlError::no_database_selected(Some(target.span())))?;
+    let cat = sc.lock();
+    let Some(canonical_db) = cat.resolve_database(req_db) else {
+        return Ok(None);
+    };
+    let Some(vdef) = cat.get_view_in_db(&canonical_db, target.table_name()) else {
+        return Ok(None);
+    };
+    Ok(resolve_view_chain_from_catalog(
+        &cat,
+        &canonical_db,
+        vdef,
+        cfg,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_view_checks_persistent(
+    store: &mut PersistentStore,
+    overlay: &TxOverlay,
+    checks: &[(String, String, Expr<'static>)],
+    has_subquery: bool,
+    schema: &TableSchema,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<(), SqlError> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    if !has_subquery {
+        return eval_view_check_options(checks, schema, row, ctx);
+    }
+    let needs_is = checks
+        .iter()
+        .any(|(vdb, _, e)| expr_references_info_schema(e, Some(vdb.as_str())));
+    let info_tables = build_persistent_info_schema_opt(
+        needs_is,
+        store,
+        Some(overlay),
+        Some(ctx),
+        user_filter,
+        true,
+    )?;
+    let mut qs = QueryStore::Persistent {
+        store,
+        overlay: Some(overlay),
+        snapshot: None,
+        virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+    };
+    eval_view_check_options_with_store(&mut qs, checks, schema, row, ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_view_checks_concurrent_locked(
+    cat: &mut Catalog,
+    sc: &SharedCatalog,
+    tx: &ConcurrentTx,
+    checks: &[(String, String, Expr<'static>)],
+    has_subquery: bool,
+    schema: &TableSchema,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<(), SqlError> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    if !has_subquery {
+        return eval_view_check_options(checks, schema, row, ctx);
+    }
+    let needs_is = checks
+        .iter()
+        .any(|(vdb, _, e)| expr_references_info_schema(e, Some(vdb.as_str())));
+    let snap_ctx = SnapshotReadCtx {
+        mvcc: sc.mvcc(),
+        snap_seq: sc.mvcc().visible_seq(),
+        write_buf: Some(&tx.write_buf),
+    };
+    with_catalog_query_store(
+        cat,
+        Some(snap_ctx),
+        needs_is,
+        user_filter,
+        Some(ctx),
+        |qs| eval_view_check_options_with_store(qs, checks, schema, row, ctx),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_view_checks_concurrent(
+    sc: &SharedCatalog,
+    tx: &ConcurrentTx,
+    checks: &[(String, String, Expr<'static>)],
+    has_subquery: bool,
+    schema: &TableSchema,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<(), SqlError> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    if !has_subquery {
+        return eval_view_check_options(checks, schema, row, ctx);
+    }
+    let mut cat = sc.lock();
+    eval_view_checks_concurrent_locked(
+        &mut cat,
+        sc,
+        tx,
+        checks,
+        has_subquery,
+        schema,
+        row,
+        ctx,
+        user_filter,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn exec_insert_in_memory(
     tables: &mut BTreeMap<String, Table>,
@@ -20887,7 +24804,7 @@ fn exec_insert_in_memory(
     let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
     let user = ctx.config.current_user.as_deref().unwrap_or("root");
     let host = ctx.config.current_host.as_str();
-    let target = resolve_qualified_table_in_set(
+    let mut target = resolve_qualified_table_in_set(
         &stmt.table,
         ctx.config.database.as_deref(),
         databases,
@@ -20896,32 +24813,60 @@ fn exec_insert_in_memory(
         host,
         false,
     )?;
+    let mut owned_stmt: Option<InsertStmt<'static>> = None;
+    let mut view_checks: Vec<(String, String, Expr<'static>)> = Vec::new();
+    let (schema, layout_mode, next_ai) = if let Some(table) = tables.get(&target.storage_key) {
+        (table.schema.clone(), table.layout_mode, table.next_auto_inc)
+    } else if let Some(vdef) = views.and_then(|vs| {
+        resolve_table_key_ci_in_map(vs, &target.db, stmt.table.table_name(), eff_default)
+            .and_then(|k| vs.get(k))
+    }) {
+        let views_map = views.expect("views is Some");
+        let chain = resolve_view_chain_from_maps(
+            tables,
+            views_map,
+            databases,
+            eff_default,
+            &target.db,
+            vdef,
+            ctx.config,
+        )
+        .ok_or_else(|| {
+            SqlError::non_updatable_view(stmt.table.table_name(), "DML", Some(stmt.table.span()))
+        })?;
+        check_view_insert(user_filter, &chain, stmt)?;
+        let rewritten = rewrite_insert_for_view(stmt, &chain)?;
+        target.db = chain.base_db;
+        target.storage_key = chain.base_storage_key;
+        view_checks = chain.view_checks;
+        owned_stmt = Some(rewritten);
+        let table = tables
+            .get(&target.storage_key)
+            .ok_or_else(|| SqlError::unknown_table(&target.storage_key, Some(stmt.table.span())))?;
+        (table.schema.clone(), table.layout_mode, table.next_auto_inc)
+    } else {
+        return Err(SqlError::unknown_table(
+            stmt.table.table_name(),
+            Some(stmt.table.span()),
+        ));
+    };
     let target_db = target.db;
     let storage_key = target.storage_key;
     let ctx = EvalCtx {
         dml_target_db: Some(target_db.as_str()),
         ..ctx
     };
-
-    let (schema, layout_mode, next_ai) = {
-        let Some(table) = tables.get(&storage_key) else {
-            if views.is_some_and(|vs| {
-                resolve_table_key_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
-                    .is_some()
-            }) {
-                return Err(SqlError::non_updatable_view(
-                    stmt.table.table_name(),
-                    "DML",
-                    Some(stmt.table.span()),
-                ));
-            }
-            return Err(SqlError::unknown_table(
-                stmt.table.table_name(),
-                Some(stmt.table.span()),
-            ));
-        };
-        (table.schema.clone(), table.layout_mode, table.next_auto_inc)
-    };
+    let stmt: &InsertStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+    let vc_has_subq = view_checks_has_subquery(&view_checks);
+    let vc_env = (!view_checks.is_empty()).then_some(InMemoryViewCheckEnv {
+        checks: &view_checks,
+        has_subquery: vc_has_subq,
+        views,
+        databases,
+        db_collations,
+        default_db,
+        user_filter,
+    });
 
     let target_indices = resolve_insert_column_indices(&schema, stmt)?;
     let target_cols = if stmt.on_duplicate.is_empty() {
@@ -21024,6 +24969,7 @@ fn exec_insert_in_memory(
             eff_default,
             ctx,
             staged,
+            vc_env.as_ref(),
         );
         if res.is_err() {
             *tables = backup_tables;
@@ -21047,6 +24993,7 @@ fn exec_insert_in_memory(
             params,
             &target_cols,
             staged,
+            vc_env.as_ref(),
         );
         if res.is_err() {
             *tables = backup_tables;
@@ -21066,6 +25013,7 @@ fn exec_insert_in_memory(
             eff_default,
             ctx,
             staged,
+            vc_env.as_ref(),
         );
         if res.is_err() {
             tables.insert(storage_key, backup_table);
@@ -21084,6 +25032,11 @@ fn exec_insert_in_memory(
     if !schema.check_constraints.is_empty() {
         for (_, row) in &staged_pairs {
             eval_check_constraints(&schema, row, ctx, None)?;
+        }
+    }
+    if let Some(ref vc) = vc_env {
+        for (_, row) in &staged_pairs {
+            vc.eval(tables, &schema, row, ctx)?;
         }
     }
 
@@ -21160,6 +25113,7 @@ fn exec_insert_ignore_in_memory(
     eff_default: &str,
     ctx: EvalCtx<'_>,
     staged: Vec<StagedInsertEntry>,
+    vc_env: Option<&InMemoryViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut next_ai = u128::from(next_ai);
     let mut inserted = 0u64;
@@ -21228,6 +25182,15 @@ fn exec_insert_ignore_in_memory(
 
         if !schema.check_constraints.is_empty()
             && let Err(err) = eval_check_constraints(schema, &proposed_row, ctx, None)
+        {
+            if is_ignorable_dml_constraint(&err) {
+                warnings.push(warning_from_error(err));
+                continue;
+            }
+            return Err(err);
+        }
+        if let Some(vc) = vc_env
+            && let Err(err) = vc.eval(tables, schema, &proposed_row, ctx)
         {
             if is_ignorable_dml_constraint(&err) {
                 warnings.push(warning_from_error(err));
@@ -21333,6 +25296,7 @@ fn exec_insert_ignore_in_memory(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_insert_replace_in_memory(
     tables: &mut BTreeMap<String, Table>,
     storage_key: &str,
@@ -21341,6 +25305,7 @@ fn exec_insert_replace_in_memory(
     eff_default: &str,
     ctx: EvalCtx<'_>,
     staged: Vec<StagedInsertEntry>,
+    vc_env: Option<&InMemoryViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut affected_rows = 0u64;
     let mut first_auto_id: Option<u64> = None;
@@ -21357,6 +25322,9 @@ fn exec_insert_replace_in_memory(
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(schema, &proposed_row, ctx, None)?;
+        }
+        if let Some(vc) = vc_env {
+            vc.eval(tables, schema, &proposed_row, ctx)?;
         }
 
         let mut conflicts: Vec<KeyedRow> = Vec::new();
@@ -21488,6 +25456,7 @@ fn exec_insert_upsert_in_memory(
     params: &[Value],
     target_cols: &[usize],
     staged: Vec<StagedInsertEntry>,
+    vc_env: Option<&InMemoryViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let is_ignore = stmt.mode == InsertMode::Ignore;
     let mut inserted = 0u64;
@@ -21623,6 +25592,15 @@ fn exec_insert_upsert_in_memory(
                     }
                     return Err(err);
                 }
+                if let Some(vc) = vc_env
+                    && let Err(err) = vc.eval(tables, schema, &proposed_row, ctx)
+                {
+                    if is_ignore && is_ignorable_dml_constraint(&err) {
+                        warnings.push(warning_from_error(err));
+                        continue;
+                    }
+                    return Err(err);
+                }
                 if !schema.foreign_keys.is_empty() {
                     let single = [(maybe_pk, proposed_row.clone())];
                     if let Err(err) = check_insert_fks_in_memory(
@@ -21683,6 +25661,15 @@ fn exec_insert_upsert_in_memory(
                 }
                 if !schema.check_constraints.is_empty()
                     && let Err(err) = eval_check_constraints(schema, &updated_row, ctx, None)
+                {
+                    if is_ignore && is_ignorable_dml_constraint(&err) {
+                        warnings.push(warning_from_error(err));
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if let Some(vc) = vc_env
+                    && let Err(err) = vc.eval(tables, schema, &updated_row, ctx)
                 {
                     if is_ignore && is_ignorable_dml_constraint(&err) {
                         warnings.push(warning_from_error(err));
@@ -21816,7 +25803,7 @@ fn exec_insert_persistent(
         .to_owned();
     let user = ctx.config.current_user.as_deref().unwrap_or("root");
     let host = ctx.config.current_host.as_str();
-    let target = resolve_qualified_table_in_set(
+    let mut target = resolve_qualified_table_in_set(
         &stmt.table,
         ctx.config.database.as_deref(),
         &overlay.staged_databases,
@@ -21825,40 +25812,71 @@ fn exec_insert_persistent(
         host,
         false,
     )?;
+    let mut owned_stmt: Option<InsertStmt<'static>> = None;
+    let mut view_checks: Vec<(String, String, Expr<'static>)> = Vec::new();
+    let (schema, layout_mode, next_ai) = match overlay
+        .staged_entries
+        .get(&target.storage_key)
+        .map(|e| (e.schema.clone(), e.layout_mode, e.next_auto_inc))
+    {
+        Some(v) => v,
+        None => {
+            if let Some(vdef) = resolve_table_key_ci_in_map(
+                &overlay.staged_views,
+                &target.db,
+                stmt.table.table_name(),
+                &eff_default,
+            )
+            .and_then(|k| overlay.staged_views.get(k))
+            {
+                let chain = resolve_view_chain_from_overlay(
+                    overlay,
+                    &eff_default,
+                    &target.db,
+                    vdef,
+                    ctx.config,
+                )
+                .ok_or_else(|| {
+                    SqlError::non_updatable_view(
+                        stmt.table.table_name(),
+                        "DML",
+                        Some(stmt.table.span()),
+                    )
+                })?;
+                check_view_insert(user_filter, &chain, stmt)?;
+                let rewritten = rewrite_insert_for_view(stmt, &chain)?;
+                target.db = chain.base_db;
+                target.storage_key = chain.base_storage_key;
+                view_checks = chain.view_checks;
+                owned_stmt = Some(rewritten);
+                overlay
+                    .staged_entries
+                    .get(&target.storage_key)
+                    .map(|e| (e.schema.clone(), e.layout_mode, e.next_auto_inc))
+                    .ok_or_else(|| {
+                        SqlError::unknown_table(&target.storage_key, Some(stmt.table.span()))
+                    })?
+            } else {
+                return Err(SqlError::unknown_table(
+                    stmt.table.table_name(),
+                    Some(stmt.table.span()),
+                ));
+            }
+        }
+    };
     let target_db = target.db;
     let storage_key = target.storage_key;
     let ctx = EvalCtx {
         dml_target_db: Some(target_db.as_str()),
         ..ctx
     };
-
-    let (schema, layout_mode, next_ai) = match overlay
-        .staged_entries
-        .get(&storage_key)
-        .map(|e| (e.schema.clone(), e.layout_mode, e.next_auto_inc))
-    {
-        Some(v) => v,
-        None => {
-            if resolve_table_key_in_map(
-                &overlay.staged_views,
-                &target_db,
-                stmt.table.table_name(),
-                &eff_default,
-            )
-            .is_some()
-            {
-                return Err(SqlError::non_updatable_view(
-                    stmt.table.table_name(),
-                    "DML",
-                    Some(stmt.table.span()),
-                ));
-            }
-            return Err(SqlError::unknown_table(
-                stmt.table.table_name(),
-                Some(stmt.table.span()),
-            ));
-        }
-    };
+    let stmt: &InsertStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+    let vc_has_subq = view_checks_has_subquery(&view_checks);
+    let vc_env = (!view_checks.is_empty()).then_some(PersistentViewCheckEnv {
+        checks: &view_checks,
+        has_subquery: vc_has_subq,
+        user_filter,
+    });
 
     let target_indices = resolve_insert_column_indices(&schema, stmt)?;
     let target_cols = if stmt.on_duplicate.is_empty() {
@@ -21955,6 +25973,7 @@ fn exec_insert_persistent(
             layout_mode,
             ctx,
             staged,
+            vc_env.as_ref(),
         );
     }
 
@@ -21973,6 +25992,7 @@ fn exec_insert_persistent(
             params,
             &target_cols,
             staged,
+            vc_env.as_ref(),
         );
     }
 
@@ -21987,6 +26007,7 @@ fn exec_insert_persistent(
             next_ai,
             ctx,
             staged,
+            vc_env.as_ref(),
         );
     }
 
@@ -22001,6 +26022,11 @@ fn exec_insert_persistent(
     if !schema.check_constraints.is_empty() {
         for (_, row) in &staged_pairs {
             eval_check_constraints(&schema, row, ctx, None)?;
+        }
+    }
+    if let Some(ref vc) = vc_env {
+        for (_, row) in &staged_pairs {
+            vc.eval(store, overlay, &schema, row, ctx)?;
         }
     }
 
@@ -22080,6 +26106,7 @@ fn exec_insert_ignore_persistent(
     next_ai: u64,
     ctx: EvalCtx<'_>,
     staged: Vec<StagedInsertEntry>,
+    vc_env: Option<&PersistentViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut next_ai = u128::from(next_ai);
     let mut inserted = 0u64;
@@ -22152,6 +26179,15 @@ fn exec_insert_ignore_persistent(
 
         if !schema.check_constraints.is_empty()
             && let Err(err) = eval_check_constraints(schema, &proposed_row, ctx, None)
+        {
+            if is_ignorable_dml_constraint(&err) {
+                warnings.push(warning_from_error(err));
+                continue;
+            }
+            return Err(err);
+        }
+        if let Some(vc) = vc_env
+            && let Err(err) = vc.eval(store, overlay, schema, &proposed_row, ctx)
         {
             if is_ignorable_dml_constraint(&err) {
                 warnings.push(warning_from_error(err));
@@ -22269,6 +26305,7 @@ fn exec_insert_replace_persistent(
     layout_mode: TableLayoutMode,
     ctx: EvalCtx<'_>,
     staged: Vec<StagedInsertEntry>,
+    vc_env: Option<&PersistentViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut affected_rows = 0u64;
     let mut first_auto_id: Option<u64> = None;
@@ -22285,6 +26322,9 @@ fn exec_insert_replace_persistent(
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(schema, &proposed_row, ctx, None)?;
+        }
+        if let Some(vc) = vc_env {
+            vc.eval(store, overlay, schema, &proposed_row, ctx)?;
         }
 
         let mut conflicts: Vec<KeyedRow> = Vec::new();
@@ -22429,6 +26469,7 @@ fn exec_insert_upsert_persistent(
     params: &[Value],
     target_cols: &[usize],
     staged: Vec<StagedInsertEntry>,
+    vc_env: Option<&PersistentViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut next_ai = u128::from(next_ai);
     let is_ignore = stmt.mode == InsertMode::Ignore;
@@ -22594,6 +26635,15 @@ fn exec_insert_upsert_persistent(
                     }
                     return Err(err);
                 }
+                if let Some(vc) = vc_env
+                    && let Err(err) = vc.eval(store, overlay, schema, &proposed_row, ctx)
+                {
+                    if is_ignore && is_ignorable_dml_constraint(&err) {
+                        warnings.push(warning_from_error(err));
+                        continue;
+                    }
+                    return Err(err);
+                }
                 if !schema.foreign_keys.is_empty() {
                     let single = [(maybe_pk.clone(), proposed_row.clone())];
                     if let Err(err) = check_insert_fks_persistent(
@@ -22652,6 +26702,15 @@ fn exec_insert_upsert_persistent(
                 }
                 if !schema.check_constraints.is_empty()
                     && let Err(err) = eval_check_constraints(schema, &updated_row, ctx, None)
+                {
+                    if is_ignore && is_ignorable_dml_constraint(&err) {
+                        warnings.push(warning_from_error(err));
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if let Some(vc) = vc_env
+                    && let Err(err) = vc.eval(store, overlay, schema, &updated_row, ctx)
                 {
                     if is_ignore && is_ignorable_dml_constraint(&err) {
                         warnings.push(warning_from_error(err));
@@ -23131,6 +27190,152 @@ fn validate_single_update_assign_target(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn collect_view_where_outer_spans_in_memory(
+    tables: &BTreeMap<String, Table>,
+    views: Option<&BTreeMap<String, ViewDef>>,
+    databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
+    default_db: Option<&str>,
+    view_name: &str,
+    alias: Option<&str>,
+    chain: &ResolvedViewChain,
+    where_clause: Option<&Expr<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<Option<HashSet<(usize, usize)>>, SqlError> {
+    let Some(w) = where_clause.filter(|e| expr_has_subquery(e)) else {
+        return Ok(None);
+    };
+    let view_schema = build_view_exposed_schema(view_name, chain);
+    let view_ctx = EvalCtx {
+        dml_target_db: Some(chain.outer_view_db.as_str()),
+        ..ctx
+    };
+    let info_tables = build_in_memory_info_schema_opt(
+        expr_references_info_schema(w, view_ctx.config.database.as_deref()),
+        tables,
+        views,
+        databases,
+        db_collations,
+        default_db,
+        Some(view_ctx),
+        user_filter,
+        true,
+    );
+    let qs = QueryStore::InMemory {
+        tables,
+        views,
+        databases,
+        default_db,
+        snapshot: None,
+        virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+        table_stats: None,
+    };
+    validate_single_table_where_collecting_outer_spans(
+        w,
+        &view_schema,
+        alias,
+        &qs,
+        view_ctx,
+        params,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_view_where_outer_spans_persistent(
+    store: &mut PersistentStore,
+    overlay: Option<&TxOverlay>,
+    view_name: &str,
+    alias: Option<&str>,
+    chain: &ResolvedViewChain,
+    where_clause: Option<&Expr<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<Option<HashSet<(usize, usize)>>, SqlError> {
+    let Some(w) = where_clause.filter(|e| expr_has_subquery(e)) else {
+        return Ok(None);
+    };
+    let view_schema = build_view_exposed_schema(view_name, chain);
+    let view_ctx = EvalCtx {
+        dml_target_db: Some(chain.outer_view_db.as_str()),
+        ..ctx
+    };
+    let info_tables = build_persistent_info_schema_opt(
+        expr_references_info_schema(w, view_ctx.config.database.as_deref()),
+        store,
+        overlay,
+        Some(view_ctx),
+        user_filter,
+        true,
+    )?;
+    let qs = QueryStore::Persistent {
+        store,
+        overlay,
+        snapshot: None,
+        virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+    };
+    validate_single_table_where_collecting_outer_spans(
+        w,
+        &view_schema,
+        alias,
+        &qs,
+        view_ctx,
+        params,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_view_where_outer_spans_concurrent(
+    tx: &ConcurrentTx,
+    sc: &SharedCatalog,
+    view_name: &str,
+    alias: Option<&str>,
+    chain: &ResolvedViewChain,
+    where_clause: Option<&Expr<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<Option<HashSet<(usize, usize)>>, SqlError> {
+    let Some(w) = where_clause.filter(|e| expr_has_subquery(e)) else {
+        return Ok(None);
+    };
+    let view_schema = build_view_exposed_schema(view_name, chain);
+    let view_ctx = EvalCtx {
+        dml_target_db: Some(chain.outer_view_db.as_str()),
+        ..ctx
+    };
+    let needs_is = expr_references_info_schema(w, view_ctx.config.database.as_deref());
+    let mut cat = sc.lock();
+    let snap_ctx = SnapshotReadCtx {
+        mvcc: sc.mvcc(),
+        snap_seq: sc.mvcc().visible_seq(),
+        write_buf: Some(&tx.write_buf),
+    };
+    with_catalog_query_store(
+        &mut cat,
+        Some(snap_ctx),
+        needs_is,
+        user_filter,
+        Some(view_ctx),
+        |qs| {
+            validate_single_table_where_collecting_outer_spans(
+                w,
+                &view_schema,
+                alias,
+                qs,
+                view_ctx,
+                params,
+            )
+        },
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_dml_where_in_memory(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
@@ -23503,11 +27708,10 @@ fn exec_update_in_memory(
     params: &[Value],
     user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
-    let alias = stmt.alias.as_ref().map(|a| a.name.as_ref());
     let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
     let user = ctx.config.current_user.as_deref().unwrap_or("root");
     let host = ctx.config.current_host.as_str();
-    let target = resolve_qualified_table_in_set(
+    let mut target = resolve_qualified_table_in_set(
         &stmt.table,
         ctx.config.database.as_deref(),
         databases,
@@ -23516,55 +27720,99 @@ fn exec_update_in_memory(
         host,
         false,
     )?;
+    let mut owned_stmt: Option<UpdateStmt<'static>> = None;
+    let mut view_checks: Vec<(String, String, Expr<'static>)> = Vec::new();
+    let (schema, layout_mode) = if let Some(table) = tables.get(&target.storage_key) {
+        (table.schema.clone(), table.layout_mode)
+    } else if let Some(vdef) = views.and_then(|vs| {
+        resolve_table_key_ci_in_map(vs, &target.db, stmt.table.table_name(), eff_default)
+            .and_then(|k| vs.get(k))
+    }) {
+        let views_map = views.expect("views is Some");
+        let chain = resolve_view_chain_from_maps(
+            tables,
+            views_map,
+            databases,
+            eff_default,
+            &target.db,
+            vdef,
+            ctx.config,
+        )
+        .ok_or_else(|| {
+            SqlError::non_updatable_view(stmt.table.table_name(), "DML", Some(stmt.table.span()))
+        })?;
+        let outer_spans = collect_view_where_outer_spans_in_memory(
+            tables,
+            views,
+            databases,
+            db_collations,
+            default_db,
+            stmt.table.table_name(),
+            stmt.alias.as_ref().map(|a| a.name.as_ref()),
+            &chain,
+            stmt.where_clause.as_ref(),
+            ctx,
+            params,
+            user_filter,
+        )?;
+        check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")], true)?;
+        let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
+        target.db = chain.base_db;
+        target.storage_key = chain.base_storage_key;
+        view_checks = chain.view_checks;
+        owned_stmt = Some(rewritten);
+        let table = tables
+            .get(&target.storage_key)
+            .ok_or_else(|| SqlError::unknown_table(&target.storage_key, Some(stmt.table.span())))?;
+        (table.schema.clone(), table.layout_mode)
+    } else {
+        return Err(SqlError::unknown_table(
+            stmt.table.table_name(),
+            Some(stmt.table.span()),
+        ));
+    };
     let target_db = target.db;
     let storage_key = target.storage_key;
     let ctx = EvalCtx {
         dml_target_db: Some(target_db.as_str()),
         ..ctx
     };
-    let (schema, layout_mode) = {
-        let Some(table) = tables.get(&storage_key) else {
-            if views.is_some_and(|vs| {
-                resolve_table_key_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
-                    .is_some()
-            }) {
-                return Err(SqlError::non_updatable_view(
-                    stmt.table.table_name(),
-                    "DML",
-                    Some(stmt.table.span()),
-                ));
-            }
-            return Err(SqlError::unknown_table(
-                stmt.table.table_name(),
-                Some(stmt.table.span()),
-            ));
-        };
-        // Validate assignment targets and ORDER BY expressions even if 0 rows match or LIMIT 0.
-        for assign in &stmt.assignments {
-            validate_single_update_assign_target(&table.schema, alias, assign)?;
-            if !matches!(assign.value.kind, ExprKind::DefaultVal) {
-                validate_single_table_expr_with_alias(
-                    &assign.value,
-                    Some(&table.schema),
-                    alias,
-                    ctx,
-                    params,
-                    "field list",
-                )?;
-            }
-        }
-        for ob in &stmt.order_by {
+    let stmt: &UpdateStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+    let alias = stmt.alias.as_ref().map(|a| a.name.as_ref());
+    let vc_has_subq = view_checks_has_subquery(&view_checks);
+    let vc_env = (!view_checks.is_empty()).then_some(InMemoryViewCheckEnv {
+        checks: &view_checks,
+        has_subquery: vc_has_subq,
+        views,
+        databases,
+        db_collations,
+        default_db,
+        user_filter,
+    });
+    // Validate assignment targets and ORDER BY expressions even if 0 rows match or LIMIT 0.
+    for assign in &stmt.assignments {
+        validate_single_update_assign_target(&schema, alias, assign)?;
+        if !matches!(assign.value.kind, ExprKind::DefaultVal) {
             validate_single_table_expr_with_alias(
-                &ob.expr,
-                Some(&table.schema),
+                &assign.value,
+                Some(&schema),
                 alias,
                 ctx,
                 params,
-                "order clause",
+                "field list",
             )?;
         }
-        (table.schema.clone(), table.layout_mode)
-    };
+    }
+    for ob in &stmt.order_by {
+        validate_single_table_expr_with_alias(
+            &ob.expr,
+            Some(&schema),
+            alias,
+            ctx,
+            params,
+            "order clause",
+        )?;
+    }
 
     let resolved_limit = stmt.limit.map(|l| l.resolve(params)).transpose()?;
     if resolved_limit == Some(0) {
@@ -23615,6 +27863,11 @@ fn exec_update_in_memory(
 
     let (prepared, pk_changed_any) =
         prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
+    if let Some(ref vc) = vc_env {
+        for upd in &prepared {
+            vc.eval(tables, &schema, &upd.new_row, ctx)?;
+        }
+    }
 
     {
         let table = tables.get(&storage_key).expect("validated table");
@@ -23687,7 +27940,6 @@ fn exec_update_persistent(
     params: &[Value],
     user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
-    let alias = stmt.alias.as_ref().map(|a| a.name.as_ref());
     let eff_default = overlay
         .staged_default_db
         .as_deref()
@@ -23695,7 +27947,7 @@ fn exec_update_persistent(
         .to_owned();
     let user = ctx.config.current_user.as_deref().unwrap_or("root");
     let host = ctx.config.current_host.as_str();
-    let target = resolve_qualified_table_in_set(
+    let mut target = resolve_qualified_table_in_set(
         &stmt.table,
         ctx.config.database.as_deref(),
         &overlay.staged_databases,
@@ -23704,39 +27956,83 @@ fn exec_update_persistent(
         host,
         false,
     )?;
+    let mut owned_stmt: Option<UpdateStmt<'static>> = None;
+    let mut view_checks: Vec<(String, String, Expr<'static>)> = Vec::new();
+    let (schema, layout_mode) = match overlay
+        .staged_entries
+        .get(&target.storage_key)
+        .map(|e| (e.schema.clone(), e.layout_mode))
+    {
+        Some(v) => v,
+        None => {
+            if let Some(vdef) = resolve_table_key_ci_in_map(
+                &overlay.staged_views,
+                &target.db,
+                stmt.table.table_name(),
+                &eff_default,
+            )
+            .and_then(|k| overlay.staged_views.get(k))
+            {
+                let chain = resolve_view_chain_from_overlay(
+                    overlay,
+                    &eff_default,
+                    &target.db,
+                    vdef,
+                    ctx.config,
+                )
+                .ok_or_else(|| {
+                    SqlError::non_updatable_view(
+                        stmt.table.table_name(),
+                        "DML",
+                        Some(stmt.table.span()),
+                    )
+                })?;
+                let outer_spans = collect_view_where_outer_spans_persistent(
+                    store,
+                    Some(overlay),
+                    stmt.table.table_name(),
+                    stmt.alias.as_ref().map(|a| a.name.as_ref()),
+                    &chain,
+                    stmt.where_clause.as_ref(),
+                    ctx,
+                    params,
+                    user_filter,
+                )?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")], true)?;
+                let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
+                target.db = chain.base_db;
+                target.storage_key = chain.base_storage_key;
+                view_checks = chain.view_checks;
+                owned_stmt = Some(rewritten);
+                overlay
+                    .staged_entries
+                    .get(&target.storage_key)
+                    .map(|e| (e.schema.clone(), e.layout_mode))
+                    .ok_or_else(|| {
+                        SqlError::unknown_table(&target.storage_key, Some(stmt.table.span()))
+                    })?
+            } else {
+                return Err(SqlError::unknown_table(
+                    stmt.table.table_name(),
+                    Some(stmt.table.span()),
+                ));
+            }
+        }
+    };
     let target_db = target.db;
     let storage_key = target.storage_key;
     let ctx = EvalCtx {
         dml_target_db: Some(target_db.as_str()),
         ..ctx
     };
-    let (schema, layout_mode) = match overlay
-        .staged_entries
-        .get(&storage_key)
-        .map(|e| (e.schema.clone(), e.layout_mode))
-    {
-        Some(v) => v,
-        None => {
-            if resolve_table_key_in_map(
-                &overlay.staged_views,
-                &target_db,
-                stmt.table.table_name(),
-                &eff_default,
-            )
-            .is_some()
-            {
-                return Err(SqlError::non_updatable_view(
-                    stmt.table.table_name(),
-                    "DML",
-                    Some(stmt.table.span()),
-                ));
-            }
-            return Err(SqlError::unknown_table(
-                stmt.table.table_name(),
-                Some(stmt.table.span()),
-            ));
-        }
-    };
+    let stmt: &UpdateStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+    let alias = stmt.alias.as_ref().map(|a| a.name.as_ref());
+    let vc_has_subq = view_checks_has_subquery(&view_checks);
+    let vc_env = (!view_checks.is_empty()).then_some(PersistentViewCheckEnv {
+        checks: &view_checks,
+        has_subquery: vc_has_subq,
+        user_filter,
+    });
 
     for assign in &stmt.assignments {
         validate_single_update_assign_target(&schema, alias, assign)?;
@@ -23804,6 +28100,11 @@ fn exec_update_persistent(
 
     let (prepared, pk_changed_any) =
         prepare_updates(&schema, layout_mode, stmt, matched, ctx, params)?;
+    if let Some(ref vc) = vc_env {
+        for upd in &prepared {
+            vc.eval(store, overlay, &schema, &upd.new_row, ctx)?;
+        }
+    }
 
     // Pre-validate PK & UNIQUE constraints (sequential when ORDER BY is present, atomic otherwise).
     validate_persistent_update_constraints(
@@ -23893,7 +28194,7 @@ fn exec_delete_in_memory(
     let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
     let user = ctx.config.current_user.as_deref().unwrap_or("root");
     let host = ctx.config.current_host.as_str();
-    let target = resolve_qualified_table_in_set(
+    let mut target = resolve_qualified_table_in_set(
         &stmt.table,
         ctx.config.database.as_deref(),
         databases,
@@ -23902,32 +28203,71 @@ fn exec_delete_in_memory(
         host,
         false,
     )?;
+    let mut owned_stmt: Option<DeleteStmt<'static>> = None;
+    let schema = match tables.get(&target.storage_key) {
+        Some(t) => t.schema.clone(),
+        None => {
+            if let Some(vdef) = views.and_then(|vs| {
+                resolve_table_key_ci_in_map(vs, &target.db, stmt.table.table_name(), eff_default)
+                    .and_then(|k| vs.get(k))
+            }) {
+                let views_map = views.expect("views is Some");
+                let chain = resolve_view_chain_from_maps(
+                    tables,
+                    views_map,
+                    databases,
+                    eff_default,
+                    &target.db,
+                    vdef,
+                    ctx.config,
+                )
+                .ok_or_else(|| {
+                    SqlError::non_updatable_view(
+                        stmt.table.table_name(),
+                        "DML",
+                        Some(stmt.table.span()),
+                    )
+                })?;
+                let outer_spans = collect_view_where_outer_spans_in_memory(
+                    tables,
+                    views,
+                    databases,
+                    db_collations,
+                    default_db,
+                    stmt.table.table_name(),
+                    None,
+                    &chain,
+                    stmt.where_clause.as_ref(),
+                    ctx,
+                    params,
+                    user_filter,
+                )?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")], true)?;
+                let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
+                target.db = chain.base_db;
+                target.storage_key = chain.base_storage_key;
+                owned_stmt = Some(rewritten);
+                tables
+                    .get(&target.storage_key)
+                    .map(|t| t.schema.clone())
+                    .ok_or_else(|| {
+                        SqlError::unknown_table(&target.storage_key, Some(stmt.table.span()))
+                    })?
+            } else {
+                return Err(SqlError::unknown_table(
+                    stmt.table.table_name(),
+                    Some(stmt.table.span()),
+                ));
+            }
+        }
+    };
     let target_db = target.db;
     let storage_key = target.storage_key;
     let ctx = EvalCtx {
         dml_target_db: Some(target_db.as_str()),
         ..ctx
     };
-
-    let schema = match tables.get(&storage_key) {
-        Some(t) => t.schema.clone(),
-        None => {
-            if views.is_some_and(|vs| {
-                resolve_table_key_in_map(vs, &target_db, stmt.table.table_name(), eff_default)
-                    .is_some()
-            }) {
-                return Err(SqlError::non_updatable_view(
-                    stmt.table.table_name(),
-                    "DML",
-                    Some(stmt.table.span()),
-                ));
-            }
-            return Err(SqlError::unknown_table(
-                stmt.table.table_name(),
-                Some(stmt.table.span()),
-            ));
-        }
-    };
+    let stmt: &DeleteStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
     for ob in &stmt.order_by {
         validate_single_table_expr(&ob.expr, Some(&schema), ctx, params, "order clause")?;
     }
@@ -24021,7 +28361,7 @@ fn exec_delete_persistent(
         .to_owned();
     let user = ctx.config.current_user.as_deref().unwrap_or("root");
     let host = ctx.config.current_host.as_str();
-    let target = resolve_qualified_table_in_set(
+    let mut target = resolve_qualified_table_in_set(
         &stmt.table,
         ctx.config.database.as_deref(),
         &overlay.staged_databases,
@@ -24030,40 +28370,74 @@ fn exec_delete_persistent(
         host,
         false,
     )?;
+    let mut owned_stmt: Option<DeleteStmt<'static>> = None;
+    let schema = match overlay
+        .staged_entries
+        .get(&target.storage_key)
+        .map(|e| e.schema.clone())
+    {
+        Some(s) => s,
+        None => {
+            if let Some(vdef) = resolve_table_key_ci_in_map(
+                &overlay.staged_views,
+                &target.db,
+                stmt.table.table_name(),
+                &eff_default,
+            )
+            .and_then(|k| overlay.staged_views.get(k))
+            {
+                let chain = resolve_view_chain_from_overlay(
+                    overlay,
+                    &eff_default,
+                    &target.db,
+                    vdef,
+                    ctx.config,
+                )
+                .ok_or_else(|| {
+                    SqlError::non_updatable_view(
+                        stmt.table.table_name(),
+                        "DML",
+                        Some(stmt.table.span()),
+                    )
+                })?;
+                let outer_spans = collect_view_where_outer_spans_persistent(
+                    store,
+                    Some(overlay),
+                    stmt.table.table_name(),
+                    None,
+                    &chain,
+                    stmt.where_clause.as_ref(),
+                    ctx,
+                    params,
+                    user_filter,
+                )?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")], true)?;
+                let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
+                target.db = chain.base_db;
+                target.storage_key = chain.base_storage_key;
+                owned_stmt = Some(rewritten);
+                overlay
+                    .staged_entries
+                    .get(&target.storage_key)
+                    .map(|e| e.schema.clone())
+                    .ok_or_else(|| {
+                        SqlError::unknown_table(&target.storage_key, Some(stmt.table.span()))
+                    })?
+            } else {
+                return Err(SqlError::unknown_table(
+                    stmt.table.table_name(),
+                    Some(stmt.table.span()),
+                ));
+            }
+        }
+    };
     let target_db = target.db;
     let storage_key = target.storage_key;
     let ctx = EvalCtx {
         dml_target_db: Some(target_db.as_str()),
         ..ctx
     };
-
-    let schema = match overlay
-        .staged_entries
-        .get(&storage_key)
-        .map(|e| e.schema.clone())
-    {
-        Some(s) => s,
-        None => {
-            if resolve_table_key_in_map(
-                &overlay.staged_views,
-                &target_db,
-                stmt.table.table_name(),
-                &eff_default,
-            )
-            .is_some()
-            {
-                return Err(SqlError::non_updatable_view(
-                    stmt.table.table_name(),
-                    "DML",
-                    Some(stmt.table.span()),
-                ));
-            }
-            return Err(SqlError::unknown_table(
-                stmt.table.table_name(),
-                Some(stmt.table.span()),
-            ));
-        }
-    };
+    let stmt: &DeleteStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
 
     for ob in &stmt.order_by {
         validate_single_table_expr(&ob.expr, Some(&schema), ctx, params, "order clause")?;
@@ -24565,6 +28939,7 @@ fn exec_insert_ignore_concurrent(
     ctx: EvalCtx<'_>,
     staged: Vec<StagedInsertEntry>,
     lock_timeout: Duration,
+    vc_env: Option<&ConcurrentViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut inserted = 0u64;
     let mut first_auto_id: Option<u64> = None;
@@ -24775,6 +29150,17 @@ fn exec_insert_ignore_concurrent(
                                 return Err(err);
                             }
                         }
+                        if dup_err.is_none()
+                            && let Some(vc) = vc_env
+                            && let Err(err) =
+                                vc.eval_locked(&mut cat, sc, tx, schema, &proposed_row, ctx)
+                        {
+                            if is_ignorable_dml_constraint(&err) {
+                                dup_err = Some(err);
+                            } else {
+                                return Err(err);
+                            }
+                        }
                         if let Some(err) = dup_err {
                             IgnoreProbe::SkipWithWarning(err)
                         } else if !schema.foreign_keys.is_empty() {
@@ -24918,6 +29304,7 @@ fn exec_insert_replace_concurrent(
     ctx: EvalCtx<'_>,
     staged: Vec<StagedInsertEntry>,
     lock_timeout: Duration,
+    vc_env: Option<&ConcurrentViewCheckEnv<'_>>,
 ) -> Result<InsertOutcome, SqlError> {
     let mut affected_rows = 0u64;
     let mut first_auto_id: Option<u64> = None;
@@ -24940,6 +29327,9 @@ fn exec_insert_replace_concurrent(
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(schema, &proposed_row, ctx, None)?;
+        }
+        if let Some(vc) = vc_env {
+            vc.eval(sc, tx, schema, &proposed_row, ctx)?;
         }
 
         let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
@@ -25094,6 +29484,9 @@ fn exec_insert_replace_concurrent(
                                 if !schema.check_constraints.is_empty() {
                                     eval_check_constraints(schema, &proposed_row, ctx, None)?;
                                 }
+                                if let Some(vc) = vc_env {
+                                    vc.eval_locked(&mut cat, sc, tx, schema, &proposed_row, ctx)?;
+                                }
                                 for (upd_tid, upd_ck, new_row) in fk_plan.set_null_updates {
                                     let is_synth = is_synthetic_heap_key(&upd_ck);
                                     tx.write_buf
@@ -25118,6 +29511,9 @@ fn exec_insert_replace_concurrent(
                         } else {
                             if !schema.check_constraints.is_empty() {
                                 eval_check_constraints(schema, &proposed_row, ctx, None)?;
+                            }
+                            if let Some(vc) = vc_env {
+                                vc.eval_locked(&mut cat, sc, tx, schema, &proposed_row, ctx)?;
                             }
                             for (ck, _) in conflicts {
                                 tx.write_buf.record_delete(table_id, ck)?;
@@ -25243,7 +29639,28 @@ fn exec_insert_concurrent(
             Some(stmt.table.span()),
         ));
     }
-    let meta = schema_cache.get_or_load(sc, &stmt.table, ctx.config)?;
+    let mut owned_stmt: Option<InsertStmt<'static>> = None;
+    let mut view_checks: Vec<(String, String, Expr<'static>)> = Vec::new();
+    let meta = match schema_cache.get_or_load(sc, &stmt.table, ctx.config) {
+        Ok(m) => m,
+        Err(e) if e.errno == 1288 => {
+            let chain = resolve_view_chain_from_shared(sc, &stmt.table, ctx.config)?.ok_or(e)?;
+            check_view_insert(user_filter, &chain, stmt)?;
+            let rewritten = rewrite_insert_for_view(stmt, &chain)?;
+            let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
+            view_checks = chain.view_checks;
+            owned_stmt = Some(rewritten);
+            base_meta
+        }
+        Err(e) => return Err(e),
+    };
+    let stmt: &InsertStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+    let vc_has_subq = view_checks_has_subquery(&view_checks);
+    let vc_env = (!view_checks.is_empty()).then_some(ConcurrentViewCheckEnv {
+        checks: &view_checks,
+        has_subquery: vc_has_subq,
+        user_filter,
+    });
     let (
         target_db,
         storage_key,
@@ -25439,6 +29856,7 @@ fn exec_insert_concurrent(
             ctx,
             staged,
             lock_timeout,
+            vc_env.as_ref(),
         );
     }
 
@@ -25455,6 +29873,7 @@ fn exec_insert_concurrent(
             ctx,
             staged,
             lock_timeout,
+            vc_env.as_ref(),
         );
     }
 
@@ -25532,6 +29951,13 @@ fn exec_insert_concurrent(
                 if retry_row_idx.is_none() && !schema.check_constraints.is_empty() {
                     for entry in &staged {
                         eval_check_constraints(&schema, &entry.row, ctx, None)?;
+                    }
+                }
+                if retry_row_idx.is_none()
+                    && let Some(ref vc) = vc_env
+                {
+                    for entry in &staged {
+                        vc.eval_locked(&mut cat, sc, tx, &schema, &entry.row, ctx)?;
                     }
                 }
                 if retry_row_idx.is_none() && !schema.foreign_keys.is_empty() {
@@ -25894,6 +30320,21 @@ fn exec_insert_concurrent(
                                     } else {
                                         return Err(err);
                                     }
+                                } else if let Some(ref vc) = vc_env
+                                    && let Err(err) = vc.eval_locked(
+                                        &mut cat,
+                                        sc,
+                                        tx,
+                                        &schema,
+                                        &proposed_row,
+                                        ctx,
+                                    )
+                                {
+                                    if is_ignore && is_ignorable_dml_constraint(&err) {
+                                        ProbeResult::SkipWithWarning(err)
+                                    } else {
+                                        return Err(err);
+                                    }
                                 } else if !schema.foreign_keys.is_empty() {
                                     let single = [(maybe_pk.clone(), proposed_row.clone())];
                                     match check_insert_fks_concurrent(
@@ -26074,6 +30515,15 @@ fn exec_insert_concurrent(
                     }
                     if !schema.check_constraints.is_empty()
                         && let Err(err) = eval_check_constraints(&schema, &updated_row, ctx, None)
+                    {
+                        if is_ignore && is_ignorable_dml_constraint(&err) {
+                            warnings.push(warning_from_error(err));
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    if let Some(ref vc) = vc_env
+                        && let Err(err) = vc.eval(sc, tx, &schema, &updated_row, ctx)
                     {
                         if is_ignore && is_ignorable_dml_constraint(&err) {
                             warnings.push(warning_from_error(err));
@@ -26851,8 +31301,40 @@ fn exec_update_concurrent(
     params: &[Value],
     user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
+    let mut owned_stmt: Option<UpdateStmt<'static>> = None;
+    let mut view_checks: Vec<(String, String, Expr<'static>)> = Vec::new();
+    let meta = match schema_cache.get_or_load(sc, &stmt.table, ctx.config) {
+        Ok(m) => m,
+        Err(e) if e.errno == 1288 => {
+            let chain = resolve_view_chain_from_shared(sc, &stmt.table, ctx.config)?.ok_or(e)?;
+            let outer_spans = collect_view_where_outer_spans_concurrent(
+                tx,
+                sc,
+                stmt.table.table_name(),
+                stmt.alias.as_ref().map(|a| a.name.as_ref()),
+                &chain,
+                stmt.where_clause.as_ref(),
+                ctx,
+                params,
+                user_filter,
+            )?;
+            check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")], true)?;
+            let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
+            let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
+            view_checks = chain.view_checks;
+            owned_stmt = Some(rewritten);
+            base_meta
+        }
+        Err(e) => return Err(e),
+    };
+    let stmt: &UpdateStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
     let alias = stmt.alias.as_ref().map(|a| a.name.as_ref());
-    let meta = schema_cache.get_or_load(sc, &stmt.table, ctx.config)?;
+    let vc_has_subq = view_checks_has_subquery(&view_checks);
+    let vc_env = (!view_checks.is_empty()).then_some(ConcurrentViewCheckEnv {
+        checks: &view_checks,
+        has_subquery: vc_has_subq,
+        user_filter,
+    });
     let (target_db, storage_key, table_id, schema, layout_mode, has_referencing_fks) = (
         meta.db_name,
         meta.storage_key,
@@ -26988,6 +31470,9 @@ fn exec_update_concurrent(
 
         if !schema.check_constraints.is_empty() {
             eval_check_constraints(&schema, &new_row, ctx, None)?;
+        }
+        if let Some(ref vc) = vc_env {
+            vc.eval(sc, tx, &schema, &new_row, ctx)?;
         }
 
         let new_ck = if schema.has_pk() {
@@ -27168,7 +31653,31 @@ fn exec_delete_concurrent(
     params: &[Value],
     user_filter: Option<UserTableFilter<'_>>,
 ) -> Result<QueryOutput, SqlError> {
-    let meta = schema_cache.get_or_load(sc, &stmt.table, ctx.config)?;
+    let mut owned_stmt: Option<DeleteStmt<'static>> = None;
+    let meta = match schema_cache.get_or_load(sc, &stmt.table, ctx.config) {
+        Ok(m) => m,
+        Err(e) if e.errno == 1288 => {
+            let chain = resolve_view_chain_from_shared(sc, &stmt.table, ctx.config)?.ok_or(e)?;
+            let outer_spans = collect_view_where_outer_spans_concurrent(
+                tx,
+                sc,
+                stmt.table.table_name(),
+                None,
+                &chain,
+                stmt.where_clause.as_ref(),
+                ctx,
+                params,
+                user_filter,
+            )?;
+            check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")], true)?;
+            let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
+            let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
+            owned_stmt = Some(rewritten);
+            base_meta
+        }
+        Err(e) => return Err(e),
+    };
+    let stmt: &DeleteStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
     let (target_db, storage_key, table_id, schema, layout_mode, has_referencing_fks) = (
         meta.db_name,
         meta.storage_key,
@@ -28611,6 +33120,7 @@ fn expr_contains_agg_or_window(expr: &Expr<'_>) -> bool {
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. } => expr_contains_agg_or_window(e),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Regexp {
@@ -29797,6 +34307,14 @@ fn find_any_lock_in_expr(expr: &Expr<'_>) -> Option<SelectLockClause> {
                 over.order_by
                     .iter()
                     .find_map(|o| find_any_lock_in_expr(&o.expr))
+            })
+            .or_else(|| {
+                over.frame.as_ref().and_then(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .find_map(find_any_lock_in_expr)
+                })
             }),
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -29807,7 +34325,8 @@ fn find_any_lock_in_expr(expr: &Expr<'_>) -> Option<SelectLockClause> {
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
             find_any_lock_in_query_body(q)
         }
-        ExprKind::InSubquery { expr, query, .. } => {
+        ExprKind::InSubquery { expr, query, .. }
+        | ExprKind::QuantifiedSubquery { expr, query, .. } => {
             find_any_lock_in_expr(expr).or_else(|| find_any_lock_in_query_body(query))
         }
     }
@@ -29851,14 +34370,11 @@ fn find_any_lock_in_union(u: &SetOpQuery<'_>) -> Option<SelectLockClause> {
     u.ctes
         .iter()
         .find_map(|c| find_any_lock_in_query_body(&c.query))
-        .or(u.first.lock)
-        .or_else(|| find_nested_lock_in_select(&u.first))
+        .or_else(|| find_any_lock_in_query_body(&u.first))
         .or_else(|| {
-            u.branches.iter().find_map(|b| {
-                b.select
-                    .lock
-                    .or_else(|| find_nested_lock_in_select(&b.select))
-            })
+            u.branches
+                .iter()
+                .find_map(|b| find_any_lock_in_query_body(&b.body))
         })
         .or_else(|| {
             u.order_by

@@ -9,9 +9,10 @@ use crate::ast::{
     MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
     QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
     SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
-    SetOpQuery, SetScope, SetStmt, SortDirection, Statement, SysVarScope, TableIndexAst,
-    TableLockItem, TableRef, TableSource, UnionBranch, UpdateStmt, UserSpec, WindowFrame,
-    WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
+    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
+    SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
+    UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
+    WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::OnDeleteAction;
 use crate::collation::Collation;
@@ -591,15 +592,18 @@ impl<'a> Parser<'a> {
         or_replace: bool,
         start_span: Span,
     ) -> Result<CreateViewStmt<'a>, SqlError> {
-        if self.consume_kw("ALGORITHM")? {
+        let temptable = if self.consume_kw("ALGORITHM")? {
             self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
-            if !(self.consume_kw("UNDEFINED")?
-                || self.consume_kw("MERGE")?
-                || self.consume_kw("TEMPTABLE")?)
-            {
+            if self.consume_kw("TEMPTABLE")? {
+                true
+            } else if self.consume_kw("UNDEFINED")? || self.consume_kw("MERGE")? {
+                false
+            } else {
                 return Err(self.unexpected_token("UNDEFINED, MERGE, or TEMPTABLE"));
             }
-        }
+        } else {
+            false
+        };
         if self.consume_kw("DEFINER")? {
             self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
             if self.consume_kw("CURRENT_USER")? {
@@ -644,12 +648,27 @@ impl<'a> Parser<'a> {
             .trim()
             .trim_end_matches(';')
             .trim();
+        let check_option = if self.consume_kw("WITH")? {
+            let opt = if self.consume_kw("LOCAL")? {
+                ViewCheckOption::Local
+            } else {
+                let _ = self.consume_kw("CASCADED")?;
+                ViewCheckOption::Cascaded
+            };
+            self.expect_kw("CHECK")?;
+            self.expect_kw("OPTION")?;
+            opt
+        } else {
+            ViewCheckOption::None
+        };
         Ok(CreateViewStmt {
             or_replace,
             name,
             columns,
             query,
             definition_sql: Cow::Borrowed(definition_sql),
+            check_option,
+            temptable,
             span: start_span,
         })
     }
@@ -1558,139 +1577,130 @@ impl<'a> Parser<'a> {
         Ok(ctes)
     }
 
-    fn parse_query_body(&mut self) -> Result<QueryBody<'a>, SqlError> {
-        let ctes = self.parse_with_clause()?;
-        let (mut first, first_parenthesized) = if matches!(self.current.kind, TokenKind::LParen) {
+    fn is_set_op_kw(&self) -> bool {
+        self.is_kw("UNION") || self.is_kw("INTERSECT") || self.is_kw("EXCEPT")
+    }
+
+    fn parse_set_op_quantifier(&mut self) -> Result<bool, SqlError> {
+        if self.consume_kw("ALL")? {
+            Ok(true)
+        } else {
+            let _ = self.consume_kw("DISTINCT")?;
+            Ok(false)
+        }
+    }
+
+    fn parse_query_term(&mut self) -> Result<(QueryBody<'a>, bool), SqlError> {
+        if matches!(self.current.kind, TokenKind::LParen) {
             let open = self.advance()?;
             self.enter_nesting(open.span)?;
             let inner_res = self.parse_query_body();
             self.leave_nesting();
             let inner_body = inner_res?;
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            match inner_body {
-                QueryBody::Select(sel) => (*sel, true),
-                QueryBody::Union(mut u) => {
-                    if !ctes.is_empty() {
-                        let mut combined = ctes;
-                        combined.extend(u.ctes);
-                        u.ctes = combined;
-                    }
-                    let tail_order = self.parse_order_by_clause()?;
-                    let tail_limit = self.parse_limit_clause()?;
-                    if !tail_order.is_empty() {
-                        if !u.order_by.is_empty() || u.limit.is_some() {
-                            return Err(SqlError::unsupported(
-                                "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
-                                Some(tail_order[0].expr.span),
-                            ));
-                        }
-                        u.order_by = tail_order;
-                    }
-                    if tail_limit.is_some() {
-                        if u.limit.is_some() {
-                            return Err(SqlError::unsupported(
-                                "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
-                                Some(self.current.span),
-                            ));
-                        }
-                        u.limit = tail_limit;
-                    }
-                    if self.is_kw("UNION") {
-                        return Err(SqlError::unsupported(
-                            "Nested UNION inside a UNION branch is not supported",
-                            Some(self.current.span),
-                        ));
-                    }
-                    return Ok(QueryBody::Union(u));
-                }
-            }
+            Ok((inner_body, true))
         } else {
-            (self.parse_select_core(false)?, false)
-        };
-
-        if !self.is_kw("UNION") {
-            let tail_order = self.parse_order_by_clause()?;
-            let tail_limit = self.parse_limit_clause()?;
-            let tail_lock = self.parse_select_lock_clause()?;
-            if first_parenthesized {
-                if !tail_order.is_empty() {
-                    if !first.order_by.is_empty() || first.limit.is_some() {
-                        return Err(SqlError::unsupported(
-                            "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
-                            Some(tail_order[0].expr.span),
-                        ));
-                    }
-                    first.order_by = tail_order;
-                }
-                if tail_limit.is_some() {
-                    if first.limit.is_some() {
-                        return Err(SqlError::unsupported(
-                            "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
-                            Some(self.current.span),
-                        ));
-                    }
-                    first.limit = tail_limit;
-                }
-                if let Some(lk) = tail_lock {
-                    first.lock = Some(lk);
-                }
-            } else {
-                first.order_by = tail_order;
-                first.limit = tail_limit;
-                first.lock = tail_lock;
-            }
-            if !ctes.is_empty() {
-                let mut combined = ctes;
-                combined.extend(first.ctes);
-                first.ctes = combined;
-            }
-            return Ok(QueryBody::Select(Box::new(first)));
+            Ok((
+                QueryBody::Select(Box::new(self.parse_select_core(false)?)),
+                false,
+            ))
         }
-
-        self.parse_union_continuation(ctes, first)
     }
 
-    fn parse_union_continuation(
+    fn parse_intersect_tail(&mut self, first: QueryBody<'a>) -> Result<QueryBody<'a>, SqlError> {
+        if !self.is_kw("INTERSECT") {
+            return Ok(first);
+        }
+        let mut branches = Vec::new();
+        while self.is_kw("INTERSECT") {
+            let op_span = self.advance()?.span;
+            let all = self.parse_set_op_quantifier()?;
+            let (rhs, _) = self.parse_query_term()?;
+            branches.push(SetOpBranch {
+                op: SetOpKind::Intersect,
+                all,
+                body: rhs,
+                span: op_span,
+            });
+        }
+        Ok(QueryBody::Union(Box::new(SetOpQuery {
+            ctes: Vec::new(),
+            first: Box::new(first),
+            branches,
+            order_by: Vec::new(),
+            limit: None,
+        })))
+    }
+
+    fn parse_query_body(&mut self) -> Result<QueryBody<'a>, SqlError> {
+        let ctes = self.parse_with_clause()?;
+        let (first_body, first_parenthesized) = self.parse_query_term()?;
+
+        if !self.is_set_op_kw() {
+            let tail_order = self.parse_order_by_clause()?;
+            let tail_limit = self.parse_limit_clause()?;
+            let mut first_body = first_body;
+            if let QueryBody::Select(first) = &mut first_body {
+                let lock = self.parse_select_lock_clause()?;
+                if lock.is_some() || !first_parenthesized {
+                    first.lock = lock;
+                }
+            }
+            return Ok(Self::attach_query_tail(
+                first_body, ctes, tail_order, tail_limit,
+            ));
+        }
+
+        self.parse_set_op_continuation(ctes, first_body)
+    }
+
+    fn parse_set_op_continuation(
         &mut self,
         ctes: Vec<CteDef<'a>>,
-        first: SelectStmt<'a>,
+        first: QueryBody<'a>,
     ) -> Result<QueryBody<'a>, SqlError> {
+        let first_term = self.parse_intersect_tail(first)?;
         let mut branches = Vec::new();
-        while self.is_kw("UNION") {
-            let u_span = self.advance()?.span;
-            let all = if self.consume_kw("ALL")? {
-                true
+        while self.is_kw("UNION") || self.is_kw("EXCEPT") {
+            let op_span = self.current.span;
+            let op = if self.consume_kw("UNION")? {
+                SetOpKind::Union
             } else {
-                let _ = self.consume_kw("DISTINCT")?;
-                false
+                self.expect_kw("EXCEPT")?;
+                SetOpKind::Except
             };
-            let branch_sel = if matches!(self.current.kind, TokenKind::LParen) {
-                let open = self.advance()?;
-                self.enter_nesting(open.span)?;
-                let inner_res = (|| -> Result<SelectStmt<'a>, SqlError> {
-                    let branch_ctes = self.parse_with_clause()?;
-                    let mut sel = self.parse_select_core(true)?;
-                    sel.ctes = branch_ctes;
-                    Ok(sel)
-                })();
-                self.leave_nesting();
-                let sel = inner_res?;
-                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-                sel
-            } else {
-                self.parse_select_core(false)?
-            };
-            branches.push(UnionBranch {
+            let all = self.parse_set_op_quantifier()?;
+            let (rhs_raw, _) = self.parse_query_term()?;
+            let rhs = self.parse_intersect_tail(rhs_raw)?;
+            branches.push(SetOpBranch {
+                op,
                 all,
-                select: branch_sel,
-                span: u_span,
+                body: rhs,
+                span: op_span,
             });
         }
         let order_by = self.parse_order_by_clause()?;
         let limit = self.parse_limit_clause()?;
+        if branches.is_empty() {
+            let QueryBody::Union(mut u) = first_term else {
+                unreachable!("parse_set_op_continuation called with set-op keyword present");
+            };
+            if !ctes.is_empty() {
+                let mut combined = ctes;
+                combined.extend(u.ctes);
+                u.ctes = combined;
+            }
+            if !order_by.is_empty() {
+                u.order_by = order_by;
+            }
+            if limit.is_some() {
+                u.limit = limit;
+            }
+            return Ok(QueryBody::Union(u));
+        }
         Ok(QueryBody::Union(Box::new(SetOpQuery {
             ctes,
-            first,
+            first: Box::new(first_term),
             branches,
             order_by,
             limit,
@@ -1903,44 +1913,100 @@ impl<'a> Parser<'a> {
     fn parse_joins(&mut self) -> Result<Vec<JoinClause<'a>>, SqlError> {
         let mut joins = Vec::new();
         loop {
-            let (jt, is_comma) = if matches!(self.current.kind, TokenKind::Comma) {
+            let (jt, is_comma, natural) = if matches!(self.current.kind, TokenKind::Comma) {
                 self.advance()?;
-                (JoinType::Cross, true)
+                (JoinType::Cross, true, false)
+            } else if self.consume_kw("NATURAL")? {
+                let nat_jt = if self.consume_kw("INNER")? {
+                    self.expect_kw("JOIN")?;
+                    JoinType::Inner
+                } else if self.consume_kw("LEFT")? {
+                    let _ = self.consume_kw("OUTER")?;
+                    self.expect_kw("JOIN")?;
+                    JoinType::Left
+                } else if self.consume_kw("RIGHT")? {
+                    let _ = self.consume_kw("OUTER")?;
+                    self.expect_kw("JOIN")?;
+                    JoinType::Right
+                } else {
+                    self.expect_kw("JOIN")?;
+                    JoinType::Inner
+                };
+                (nat_jt, false, true)
             } else if self.consume_kw("INNER")? {
                 self.expect_kw("JOIN")?;
-                (JoinType::Inner, false)
+                (JoinType::Inner, false, false)
             } else if self.consume_kw("LEFT")? {
                 let _ = self.consume_kw("OUTER")?;
                 self.expect_kw("JOIN")?;
-                (JoinType::Left, false)
+                (JoinType::Left, false, false)
             } else if self.consume_kw("RIGHT")? {
                 let _ = self.consume_kw("OUTER")?;
                 self.expect_kw("JOIN")?;
-                (JoinType::Right, false)
+                (JoinType::Right, false, false)
             } else if self.consume_kw("CROSS")? {
                 self.expect_kw("JOIN")?;
-                (JoinType::Cross, false)
+                (JoinType::Cross, false, false)
             } else if self.consume_kw("JOIN")? {
-                (JoinType::Inner, false)
+                (JoinType::Inner, false, false)
             } else {
                 break;
             };
             let table = self.parse_table_ref()?;
-            let (join_type, on) = if is_comma {
-                (JoinType::Cross, None)
+            let (join_type, on, using_cols) = if is_comma {
+                (JoinType::Cross, None, Vec::new())
+            } else if natural {
+                if self.is_kw("ON") || self.is_kw("USING") {
+                    return Err(SqlError::syntax(
+                        "NATURAL JOIN cannot specify an ON or USING clause",
+                        Some(self.current.span),
+                    ));
+                }
+                (jt, None, Vec::new())
+            } else if self.consume_kw("USING")? {
+                let cols = self.parse_ident_list_parens()?;
+                if cols.is_empty() {
+                    return Err(SqlError::syntax(
+                        "USING clause requires at least one column",
+                        Some(self.current.span),
+                    ));
+                }
+                if self.is_kw("ON") {
+                    return Err(SqlError::syntax(
+                        "JOIN cannot specify both ON and USING clauses",
+                        Some(self.current.span),
+                    ));
+                }
+                let mut deduped: Vec<Ident<'a>> = Vec::with_capacity(cols.len());
+                for c in cols {
+                    if !deduped
+                        .iter()
+                        .any(|prev| prev.name.eq_ignore_ascii_case(c.name.as_ref()))
+                    {
+                        deduped.push(c);
+                    }
+                }
+                let eff_jt = if matches!(jt, JoinType::Cross) {
+                    JoinType::Inner
+                } else {
+                    jt
+                };
+                (eff_jt, None, deduped)
             } else if matches!(jt, JoinType::Left | JoinType::Right) {
                 self.expect_kw("ON")?;
-                (jt, Some(self.parse_expr()?))
+                (jt, Some(self.parse_expr()?), Vec::new())
             } else if self.consume_kw("ON")? {
-                (JoinType::Inner, Some(self.parse_expr()?))
+                (JoinType::Inner, Some(self.parse_expr()?), Vec::new())
             } else {
-                (JoinType::Cross, None)
+                (JoinType::Cross, None, Vec::new())
             };
             joins.push(JoinClause {
                 join_type,
                 table,
                 on,
                 is_comma,
+                natural,
+                using_cols,
             });
         }
         Ok(joins)
@@ -1972,8 +2038,180 @@ impl<'a> Parser<'a> {
         false
     }
 
+    /// Peeks past a parenthesized expression inside `IN (...)` to distinguish a subquery
+    /// (e.g. `IN ((SELECT 1))` or `IN ((SELECT 1) INTERSECT (SELECT 1))`) from an expression list
+    /// whose first item starts with a parenthesized scalar subquery (e.g. `IN ((SELECT 1) + 1)`
+    /// or `IN ((SELECT 1), (SELECT 2))`).
+    fn lparen_starts_in_subquery(&self) -> bool {
+        fn is_in_subquery_follow_tok(kind: &TokenKind<'_>) -> bool {
+            match kind {
+                TokenKind::RParen => true,
+                TokenKind::Word(w) => {
+                    w.eq_ignore_ascii_case("UNION")
+                        || w.eq_ignore_ascii_case("INTERSECT")
+                        || w.eq_ignore_ascii_case("EXCEPT")
+                        || w.eq_ignore_ascii_case("ORDER")
+                        || w.eq_ignore_ascii_case("LIMIT")
+                }
+                _ => false,
+            }
+        }
+        let Some(rest) = self.lexer.source().get(self.current.span.start..) else {
+            return false;
+        };
+        let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes());
+        let mut depth = 0usize;
+        let mut saw_query_kw = false;
+        let mut query_depth = 0usize;
+        let mut in_tail = false;
+        let mut expect_branch_modifier = false;
+        let mut lead_parens = 0usize;
+        loop {
+            let Ok(tok) = probe.next_token() else {
+                return false;
+            };
+            if in_tail {
+                match tok.kind {
+                    TokenKind::RParen => {
+                        if depth == 0 {
+                            return false;
+                        }
+                        depth -= 1;
+                        if depth == 0 {
+                            let Ok(after) = probe.next_token() else {
+                                return false;
+                            };
+                            return is_in_subquery_follow_tok(&after.kind);
+                        }
+                    }
+                    TokenKind::Word(w)
+                        if w.eq_ignore_ascii_case("UNION")
+                            || w.eq_ignore_ascii_case("INTERSECT")
+                            || w.eq_ignore_ascii_case("EXCEPT") =>
+                    {
+                        in_tail = false;
+                        saw_query_kw = false;
+                        expect_branch_modifier = true;
+                        lead_parens = 0;
+                    }
+                    TokenKind::Word(w)
+                        if w.eq_ignore_ascii_case("ORDER") || w.eq_ignore_ascii_case("LIMIT") =>
+                    {
+                        in_tail = false;
+                        query_depth = depth;
+                    }
+                    _ => return false,
+                }
+                continue;
+            }
+            match tok.kind {
+                TokenKind::LParen => {
+                    expect_branch_modifier = false;
+                    depth += 1;
+                    if !saw_query_kw {
+                        lead_parens += 1;
+                        if lead_parens > self.max_nesting + 1 {
+                            return false;
+                        }
+                    }
+                }
+                TokenKind::Word(w) if !saw_query_kw => {
+                    if expect_branch_modifier
+                        && (w.eq_ignore_ascii_case("ALL") || w.eq_ignore_ascii_case("DISTINCT"))
+                    {
+                        expect_branch_modifier = false;
+                    } else if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH") {
+                        expect_branch_modifier = false;
+                        saw_query_kw = true;
+                        query_depth = depth;
+                    } else {
+                        return false;
+                    }
+                }
+                TokenKind::RParen => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        let Ok(after) = probe.next_token() else {
+                            return false;
+                        };
+                        return is_in_subquery_follow_tok(&after.kind);
+                    }
+                    if saw_query_kw && depth < query_depth {
+                        in_tail = true;
+                    }
+                }
+                TokenKind::Eof => return false,
+                _ => {
+                    if !saw_query_kw {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn attach_query_tail(
+        mut body: QueryBody<'a>,
+        ctes: Vec<CteDef<'a>>,
+        order_by: Vec<crate::ast::OrderByItem<'a>>,
+        limit: Option<LimitClause>,
+    ) -> QueryBody<'a> {
+        let (inner_ctes, inner_order, inner_limit) = match &mut body {
+            QueryBody::Select(sel) => (&mut sel.ctes, &mut sel.order_by, &mut sel.limit),
+            QueryBody::Union(u) => (&mut u.ctes, &mut u.order_by, &mut u.limit),
+        };
+        if (!order_by.is_empty() && (!inner_order.is_empty() || inner_limit.is_some()))
+            || (limit.is_some() && inner_limit.is_some())
+            || (!ctes.is_empty() && !inner_ctes.is_empty())
+        {
+            return QueryBody::Union(Box::new(SetOpQuery {
+                ctes,
+                first: Box::new(body),
+                branches: Vec::new(),
+                order_by,
+                limit,
+            }));
+        }
+        if !order_by.is_empty() {
+            *inner_order = order_by;
+        }
+        if limit.is_some() {
+            *inner_limit = limit;
+        }
+        if !ctes.is_empty() {
+            *inner_ctes = ctes;
+        }
+        body
+    }
+
+    fn attach_subquery_order_limit(&mut self, expr: Expr<'a>) -> Result<Expr<'a>, SqlError> {
+        let Expr {
+            kind: ExprKind::ScalarSubquery(body),
+            span: subq_span,
+        } = expr
+        else {
+            unreachable!("attach_subquery_order_limit requires ScalarSubquery");
+        };
+        let tail_order = self.parse_order_by_clause()?;
+        let tail_limit = self.parse_limit_clause()?;
+        let body = Box::new(Self::attach_query_tail(
+            *body,
+            Vec::new(),
+            tail_order,
+            tail_limit,
+        ));
+        Ok(Expr {
+            kind: ExprKind::ScalarSubquery(body),
+            span: subq_span,
+        })
+    }
+
     fn is_explicit_join_start(&self) -> bool {
-        self.is_kw("INNER")
+        self.is_kw("NATURAL")
+            || self.is_kw("INNER")
             || self.is_kw("LEFT")
             || self.is_kw("RIGHT")
             || self.is_kw("CROSS")
@@ -4676,7 +4914,7 @@ impl<'a> Parser<'a> {
             Some(subq) => {
                 if !opens.is_empty() {
                     let cont = (|| -> Result<Expr<'a>, SqlError> {
-                        if self.is_kw("UNION") {
+                        if self.is_set_op_kw() {
                             let Expr {
                                 kind: ExprKind::ScalarSubquery(body),
                                 span: subq_span,
@@ -4686,79 +4924,14 @@ impl<'a> Parser<'a> {
                                     "parse_primary_scalar_subquery returns ScalarSubquery"
                                 );
                             };
-                            let first = match *body {
-                                QueryBody::Select(sel) => *sel,
-                                QueryBody::Union(_) => {
-                                    return Err(SqlError::unsupported(
-                                        "Nested UNION inside a UNION branch is not supported",
-                                        Some(self.current.span),
-                                    ));
-                                }
-                            };
-                            let union_body = self.parse_union_continuation(Vec::new(), first)?;
+                            let set_body = self.parse_set_op_continuation(Vec::new(), *body)?;
                             return Ok(Expr {
-                                kind: ExprKind::ScalarSubquery(Box::new(union_body)),
+                                kind: ExprKind::ScalarSubquery(Box::new(set_body)),
                                 span: subq_span,
                             });
                         }
                         if self.is_kw("ORDER") || self.is_kw("LIMIT") {
-                            let Expr {
-                                kind: ExprKind::ScalarSubquery(mut body),
-                                span: subq_span,
-                            } = subq
-                            else {
-                                unreachable!(
-                                    "parse_primary_scalar_subquery returns ScalarSubquery"
-                                );
-                            };
-                            let tail_order = self.parse_order_by_clause()?;
-                            let tail_limit = self.parse_limit_clause()?;
-                            match body.as_mut() {
-                                QueryBody::Select(sel) => {
-                                    if !tail_order.is_empty() {
-                                        if !sel.order_by.is_empty() || sel.limit.is_some() {
-                                            return Err(SqlError::unsupported(
-                                                "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
-                                                Some(tail_order[0].expr.span),
-                                            ));
-                                        }
-                                        sel.order_by = tail_order;
-                                    }
-                                    if tail_limit.is_some() {
-                                        if sel.limit.is_some() {
-                                            return Err(SqlError::unsupported(
-                                                "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
-                                                Some(self.current.span),
-                                            ));
-                                        }
-                                        sel.limit = tail_limit;
-                                    }
-                                }
-                                QueryBody::Union(u) => {
-                                    if !tail_order.is_empty() {
-                                        if !u.order_by.is_empty() || u.limit.is_some() {
-                                            return Err(SqlError::unsupported(
-                                                "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
-                                                Some(tail_order[0].expr.span),
-                                            ));
-                                        }
-                                        u.order_by = tail_order;
-                                    }
-                                    if tail_limit.is_some() {
-                                        if u.limit.is_some() {
-                                            return Err(SqlError::unsupported(
-                                                "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
-                                                Some(self.current.span),
-                                            ));
-                                        }
-                                        u.limit = tail_limit;
-                                    }
-                                }
-                            }
-                            return Ok(Expr {
-                                kind: ExprKind::ScalarSubquery(body),
-                                span: subq_span,
-                            });
+                            return self.attach_subquery_order_limit(subq);
                         }
                         self.parse_expr_with_lhs(subq)
                     })();
@@ -4806,13 +4979,47 @@ impl<'a> Parser<'a> {
                 open_span.line,
                 open_span.column,
             );
-            expr = match self.parse_expr_with_lhs(expr) {
-                Ok(e) => e,
-                Err(err) => {
-                    for _ in 0..opens.len() {
-                        self.leave_nesting();
+            expr = if matches!(expr.kind, ExprKind::ScalarSubquery(_)) && self.is_set_op_kw() {
+                let Expr {
+                    kind: ExprKind::ScalarSubquery(body),
+                    span: subq_span,
+                } = expr
+                else {
+                    unreachable!();
+                };
+                match self.parse_set_op_continuation(Vec::new(), *body) {
+                    Ok(set_body) => Expr {
+                        kind: ExprKind::ScalarSubquery(Box::new(set_body)),
+                        span: subq_span,
+                    },
+                    Err(err) => {
+                        for _ in 0..opens.len() {
+                            self.leave_nesting();
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                }
+            } else if matches!(expr.kind, ExprKind::ScalarSubquery(_))
+                && (self.is_kw("ORDER") || self.is_kw("LIMIT"))
+            {
+                match self.attach_subquery_order_limit(expr) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        for _ in 0..opens.len() {
+                            self.leave_nesting();
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                match self.parse_expr_with_lhs(expr) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        for _ in 0..opens.len() {
+                            self.leave_nesting();
+                        }
+                        return Err(err);
+                    }
                 }
             };
         }
@@ -5024,6 +5231,53 @@ impl<'a> Parser<'a> {
             _ => return Ok(lhs),
         };
         self.advance()?;
+        if (self.is_kw("ANY") || self.is_kw("SOME"))
+            && matches!(self.peek()?.kind, TokenKind::LParen)
+            || self.is_kw("ALL")
+        {
+            let kw_span = self.current.span;
+            let quantifier = if self.consume_kw("ALL")? {
+                SubqueryQuantifier::All
+            } else {
+                let _ = self.advance()?; // ANY or SOME
+                SubqueryQuantifier::Any
+            };
+            if !matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+            ) {
+                return Err(SqlError::syntax(
+                    "Quantified subquery comparison does not support <=>",
+                    Some(kw_span),
+                ));
+            }
+            let open = self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+            self.enter_nesting(open.span)?;
+            let q_res = self.parse_query_body();
+            self.leave_nesting();
+            let query = q_res?;
+            let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            let span = Span::new(
+                lhs.span.start,
+                close.span.end,
+                lhs.span.line,
+                lhs.span.column,
+            );
+            return Ok(Expr {
+                kind: ExprKind::QuantifiedSubquery {
+                    op,
+                    quantifier,
+                    expr: Box::new(lhs),
+                    query: Box::new(query),
+                },
+                span,
+            });
+        }
         let rhs = self.parse_additive()?;
         let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
         Ok(Expr {
@@ -5104,11 +5358,7 @@ impl<'a> Parser<'a> {
             if self.is_kw("SELECT")
                 || self.is_kw("WITH")
                 || (matches!(self.current.kind, TokenKind::LParen)
-                    && matches!(
-                        self.peek()?.kind,
-                        TokenKind::Word(w)
-                            if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
-                    ))
+                    && self.lparen_starts_in_subquery())
             {
                 self.enter_nesting(open.span)?;
                 let q_res = self.parse_query_body();
@@ -6226,7 +6476,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_window_frame_bound(&mut self) -> Result<(WindowFrameBound, Span), SqlError> {
+    fn parse_window_frame_bound(&mut self) -> Result<(WindowFrameBound<'a>, Span), SqlError> {
         let start = self.current.span;
         if self.consume_kw("UNBOUNDED")? {
             if self.consume_kw("PRECEDING")? {
@@ -6240,11 +6490,20 @@ impl<'a> Parser<'a> {
             self.expect_kw("ROW")?;
             Ok((WindowFrameBound::CurrentRow, start))
         } else {
-            let n = self.parse_usize_lit("window frame offset")?;
+            let offset = if self.is_kw("INTERVAL") {
+                let (amount, unit, _) = self.parse_interval_clause()?;
+                WindowFrameOffset::Interval {
+                    amount: Box::new(amount),
+                    unit,
+                }
+            } else {
+                let expr = self.parse_additive()?;
+                WindowFrameOffset::Expr(Box::new(expr))
+            };
             if self.consume_kw("PRECEDING")? {
-                Ok((WindowFrameBound::Preceding(n), start))
+                Ok((WindowFrameBound::Preceding(offset), start))
             } else if self.consume_kw("FOLLOWING")? {
-                Ok((WindowFrameBound::Following(n), start))
+                Ok((WindowFrameBound::Following(offset), start))
             } else {
                 Err(self.unexpected_token("PRECEDING or FOLLOWING"))
             }
@@ -6320,19 +6579,20 @@ impl<'a> Parser<'a> {
                         Some(start_span),
                     ));
                 }
-                if unit == WindowFrameUnit::Range
-                    && (matches!(
-                        start,
-                        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
-                    ) || matches!(
-                        end,
-                        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
-                    ))
-                {
-                    return Err(SqlError::unsupported(
-                        "RANGE window frame with numeric offset bounds is not supported; use ROWS",
-                        Some(unit_span),
-                    ));
+                if unit == WindowFrameUnit::Rows {
+                    let is_interval = |b: &WindowFrameBound<'_>| {
+                        matches!(
+                            b,
+                            WindowFrameBound::Preceding(WindowFrameOffset::Interval { .. })
+                                | WindowFrameBound::Following(WindowFrameOffset::Interval { .. })
+                        )
+                    };
+                    if is_interval(&start) || is_interval(&end) {
+                        return Err(SqlError::window_frame_error(
+                            "ROWS window frame does not accept INTERVAL bounds",
+                            Some(unit_span),
+                        ));
+                    }
                 }
                 Some(WindowFrame { unit, start, end })
             } else {

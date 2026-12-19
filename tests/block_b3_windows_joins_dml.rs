@@ -318,11 +318,12 @@ fn block_b3_window_functions_frames_ctes_grouped_and_errors() {
         3586,
     );
     assert_err_code(&mut s, "SELECT COUNT(DISTINCT dept) OVER () FROM emp", 1235);
-    assert_err_code(
+    // Block S1: numeric RANGE frame bounds are now supported (no longer 1235).
+    let rows = query_rows(
         &mut s,
-        "SELECT SUM(salary) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM emp",
-        1235,
+        "SELECT id, SUM(salary) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM emp ORDER BY id",
     );
+    assert_eq!(rows.len(), 9);
 }
 
 // ============================================================================

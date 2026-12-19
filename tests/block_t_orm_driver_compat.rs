@@ -2191,32 +2191,43 @@ fn block_t_adversarial_review_regressions() {
         );
 
         // ------------------------------------------------------------------
-        // Finding #4: LATERAL + comma-then-RIGHT JOIN fails consistently
-        // across PREPARE, EXPLAIN, and execution!
+        // Finding #4: Block S1 implemented MySQL 8.4 §15.2.15.9 semantics:
+        // comma-prefixed LATERAL before a RIGHT JOIN succeeds consistently
+        // across PREPARE, EXPLAIN, and execution, while a RIGHT JOIN LATERAL
+        // referencing the left operand of that same RIGHT JOIN fails with 1064.
         // ------------------------------------------------------------------
         exec_ok(s, "CREATE TABLE adv_a (id INT PRIMARY KEY)");
         exec_ok(s, "CREATE TABLE adv_b (id INT PRIMARY KEY)");
         exec_ok(s, "INSERT INTO adv_a VALUES (1), (2)");
         exec_ok(s, "INSERT INTO adv_b VALUES (1)");
 
-        let lateral_comma_right = "SELECT * FROM adv_a, LATERAL (SELECT adv_a.id AS x) AS j RIGHT JOIN adv_b ON j.x = adv_b.id";
+        let lateral_comma_right = "SELECT * FROM adv_a, LATERAL (SELECT adv_a.id AS x) AS j RIGHT JOIN adv_b ON j.x = adv_b.id ORDER BY adv_a.id";
+        s.prepare_statement(lateral_comma_right)
+            .expect("PREPARE allows comma-prefixed LATERAL before RIGHT JOIN");
+        s.execute_one(&format!("EXPLAIN {lateral_comma_right}"))
+            .expect("EXPLAIN allows comma-prefixed LATERAL before RIGHT JOIN");
+        assert_eq!(
+            query_rows(s, lateral_comma_right),
+            vec![
+                vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+                vec![Value::Int(2), Value::Null, Value::Int(1)],
+            ],
+            "[{backend}] comma-prefixed LATERAL + RIGHT JOIN rows mismatch"
+        );
+
+        let lateral_bad_right = "SELECT * FROM adv_a, adv_b RIGHT JOIN LATERAL (SELECT adv_b.id AS x) AS j ON j.x = adv_b.id";
         let prep_err = s
-            .prepare_statement(lateral_comma_right)
-            .expect_err("PREPARE must reject LATERAL + comma-then-RIGHT JOIN");
+            .prepare_statement(lateral_bad_right)
+            .expect_err("PREPARE must reject RIGHT JOIN LATERAL referencing left operand");
         let explain_err = s
-            .execute_one(&format!("EXPLAIN {lateral_comma_right}"))
-            .expect_err("EXPLAIN must reject LATERAL + comma-then-RIGHT JOIN");
+            .execute_one(&format!("EXPLAIN {lateral_bad_right}"))
+            .expect_err("EXPLAIN must reject RIGHT JOIN LATERAL referencing left operand");
         let exec_err = s
-            .execute_one(lateral_comma_right)
-            .expect_err("EXEC must reject LATERAL + comma-then-RIGHT JOIN");
-        assert_eq!(
-            prep_err.errno, exec_err.errno,
-            "[{backend}] PREPARE vs EXEC errno mismatch: {prep_err:?} vs {exec_err:?}"
-        );
-        assert_eq!(
-            explain_err.errno, exec_err.errno,
-            "[{backend}] EXPLAIN vs EXEC errno mismatch: {explain_err:?} vs {exec_err:?}"
-        );
+            .execute_one(lateral_bad_right)
+            .expect_err("EXEC must reject RIGHT JOIN LATERAL referencing left operand");
+        assert_eq!(prep_err.errno, 1064, "[{backend}] PREPARE errno");
+        assert_eq!(explain_err.errno, 1064, "[{backend}] EXPLAIN errno");
+        assert_eq!(exec_err.errno, 1064, "[{backend}] EXEC errno");
 
         // ------------------------------------------------------------------
         // Finding #5: `REGEXP BINARY` stays case-sensitive even under

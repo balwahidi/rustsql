@@ -450,6 +450,10 @@ pub struct ViewDef {
     pub definition_sql: String,
     /// Optional explicit output column names from `CREATE VIEW v (c1, c2) AS ...`.
     pub columns: Vec<String>,
+    /// Optional `WITH [LOCAL | CASCADED] CHECK OPTION` clause (Catalog V10+).
+    pub check_option: crate::ast::ViewCheckOption,
+    /// An explicitly materialized view is read-only.
+    pub temptable: bool,
 }
 
 impl ViewDef {
@@ -457,9 +461,26 @@ impl ViewDef {
         fn quote_ident(name: &str) -> String {
             format!("`{}`", name.replace('`', "``"))
         }
+        let algorithm = if self.temptable {
+            "ALGORITHM=TEMPTABLE "
+        } else {
+            ""
+        };
+        let check_suffix = match self.check_option {
+            crate::ast::ViewCheckOption::None => "",
+            crate::ast::ViewCheckOption::Local => "WITH LOCAL CHECK OPTION",
+            crate::ast::ViewCheckOption::Cascaded => "WITH CASCADED CHECK OPTION",
+        };
+        let check_sep = if check_suffix.is_empty() {
+            ""
+        } else if sql_ends_with_line_comment(&self.definition_sql) {
+            "\n"
+        } else {
+            " "
+        };
         if self.columns.is_empty() {
             format!(
-                "CREATE VIEW {} AS {}",
+                "CREATE {algorithm}VIEW {} AS {}{check_sep}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
@@ -471,12 +492,74 @@ impl ViewDef {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "CREATE VIEW {} ({cols}) AS {}",
+                "CREATE {algorithm}VIEW {} ({cols}) AS {}{check_sep}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
         }
     }
+}
+
+/// Returns `true` if `sql` ends inside a `--` or `#` line comment (ignoring comments inside
+/// string literals, backtick identifiers, or `/* ... */` block comments).
+fn sql_ends_with_line_comment(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                let quote = b;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && quote != b'`' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == quote {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                // Match Lexer: MySQL treats `--` followed by EOF or any byte <= 0x20 as a line comment.
+                let next = bytes.get(i + 2).copied();
+                if next.is_none_or(|c| c <= 0x20) {
+                    in_line_comment = true;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                in_line_comment = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    in_line_comment
 }
 
 /// Formats a SQL `Value` as a MySQL-compatible literal string for DDL/DML export.
