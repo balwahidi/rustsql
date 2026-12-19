@@ -777,11 +777,12 @@ fn auto_checkpoint_and_wal_recycle_preserves_durability() {
         max_cached_pages: 64,
         max_tx_dirty_pages: 1024,
         checkpoint_wal_bytes: 48 * 1024, // 48 KiB threshold -> triggers multiple checkpoints!
+        wal_archive_dir: None,
     };
 
     let mut ledger;
     {
-        let (mut session, _) = open_fault_session(&disk, cfg).unwrap();
+        let (mut session, _) = open_fault_session(&disk, cfg.clone()).unwrap();
         ledger = seed_stock_table(&mut session);
 
         for i in 0..35i32 {
@@ -1067,7 +1068,7 @@ fn crash_matrix_05_torn_checkpoint_page_healed_from_wal() {
     let mut ledger;
     let target_pid: u32;
     {
-        let (mut session, _) = open_fault_session(&disk, cfg).unwrap();
+        let (mut session, _) = open_fault_session(&disk, cfg.clone()).unwrap();
         ledger = seed_stock_table(&mut session);
         // Checkpoint 1 so all leaves exist in durable rustsql.db.
         session.flush().unwrap();
@@ -1150,7 +1151,10 @@ fn crash_matrix_06_interior_wal_bitflip_fails_closed() {
     // 6b: 1-bit flip inside an interior committed Commit frame (followed by later committed txs!)
     {
         let d = disk.clone_snapshot();
-        let commit = frames.iter().find(|f| f.1 == WalFrameKind::Commit).unwrap();
+        let commit = frames
+            .iter()
+            .find(|f| matches!(f.1, WalFrameKind::Commit | WalFrameKind::CommitTimed))
+            .unwrap();
         d.flip_durable_wal_bit(commit.0 + 16, 0x08);
         let err = open_fault_session(&d, PersistentStoreConfig::default()).unwrap_err();
         assert!(

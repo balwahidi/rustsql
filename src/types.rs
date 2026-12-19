@@ -684,7 +684,11 @@ pub fn parse_datetime_str(raw: &str) -> Result<i64, &'static str> {
         let rest = &b[19..];
         let frac = if rest.first() == Some(&b'.') {
             let trimmed = rest.strip_suffix(b"Z").unwrap_or(rest);
-            &trimmed[1..]
+            let frac = &trimmed[1..];
+            if frac.is_empty() {
+                return Err("empty fractional seconds");
+            }
+            frac
         } else if rest == b"Z" {
             &b""[..]
         } else {
@@ -1295,7 +1299,29 @@ mod tests {
             format_datetime(parse_datetime_str("2026-12-17T08:05:01").unwrap()),
             "2026-12-17 08:05:01"
         );
+        assert_eq!(
+            format_datetime(parse_datetime_str("2026-12-17T08:05:01Z").unwrap()),
+            "2026-12-17 08:05:01"
+        );
+        assert_eq!(
+            format_datetime(parse_datetime_str("2026-12-17T08:05:01.25Z").unwrap()),
+            "2026-12-17 08:05:01.250000"
+        );
         assert!(parse_datetime_str("2026-12-17 24:00:00").is_err());
+        assert_eq!(
+            parse_datetime_str("2026-12-18T12:00:00."),
+            Err("empty fractional seconds")
+        );
+        assert_eq!(
+            parse_datetime_str("2026-12-18T12:00:00.Z"),
+            Err("empty fractional seconds")
+        );
+        assert_eq!(
+            parse_datetime_str("2026-12-18 12:00:00."),
+            Err("empty fractional seconds")
+        );
+        assert!(parse_datetime_str("2026-12-18T12:00:00.1234567Z").is_err());
+        assert!(parse_datetime_str("2026-12-18T12:00:00.ZZ").is_err());
 
         // BUG_0007: fractional-seconds truncation across fsp 0..=6 (including pre-1970 timestamps).
         let us = parse_datetime_str("2026-12-17 13:45:09.123456").unwrap();

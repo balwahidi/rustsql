@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write as _};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,16 +21,29 @@ use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
     evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
 };
-use crate::storage::format::{PAGE_SIZE, StorageError, encode_index_prefix, encode_row};
-use crate::storage::pager::{DB_FILE_NAME, LOCK_FILE_NAME, PageStore};
-use crate::storage::wal::{MemWalStore, RecoveryReport, WAL_FILE_NAME, WAL_HEADER_SIZE};
+use crate::storage::format::{
+    PAGE_SIZE, StorageError, Superblock, encode_index_prefix, encode_row,
+};
+use crate::storage::pager::{
+    DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES, FilePageStore, LOCK_FILE_NAME, PageStore,
+    RESTORE_IN_PROGRESS_MARKER, RESTORE_MARKER_COMPLETE, RESTORE_MARKER_IN_PROGRESS,
+    check_restore_marker,
+};
+use crate::storage::wal::{
+    ArchivePruneReport, ArchivedSegmentMeta, PitrRecoveryReport, PitrTarget, RecoveryReport,
+    WAL_FILE_NAME, WAL_HEADER_SIZE, WalArchiveReport, WalHeader, WalStore, inspect_wal_bytes,
+    prune_wal_archive, verify_wal_archive,
+};
 use crate::storage::{
-    PersistentStore, PersistentStoreConfig, TableLayoutMode, build_secondary_index_key,
-    select_layout_mode,
+    PersistentStore, PersistentStoreConfig, PitrReplayer, TableLayoutMode, WAL_ARCHIVE_CONFIG_FILE,
+    archive_live_wal_snapshot_bytes, build_secondary_index_key, create_dir_all_durable,
+    format_timeline_id_hex, generate_distinct_timeline_id, load_persisted_wal_archive_config,
+    parse_timeline_id_hex, remove_persisted_wal_archive_config, select_layout_mode,
+    sync_dir_best_effort, write_file_atomic_replace,
 };
 use crate::types::{
-    ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, normalize_f64,
-    truncate_datetime_us_to_fsp,
+    ColumnType, QueryOutput, Value, current_utc_datetime_us_precise, format_datetime,
+    normalize_f64, parse_datetime_str, truncate_datetime_us_to_fsp,
 };
 
 /// Manifest filename written inside every RustSQL snapshot backup directory.
@@ -123,6 +136,155 @@ pub struct BackupManifest {
     pub table_digests: BTreeMap<String, TableDigest>,
     pub total_rows: u64,
     pub verified: bool,
+    /// Optional PITR anchor: `Superblock.checkpoint_lsn` at backup time (`None` in legacy manifests).
+    pub backup_lsn: Option<u64>,
+    /// Optional PITR anchor: `WalHeader.wal_generation` of the backed-up WAL (`None` in legacy manifests).
+    pub wal_generation: Option<u64>,
+    /// Optional PITR anchor: UTC microsecond timestamp when the snapshot completed (`None` in legacy manifests).
+    pub backup_ts_us: Option<i64>,
+    /// Optional PITR anchor: 32-hex-char 128-bit database timeline ID (`None` in legacy manifests or unbound DBs).
+    pub timeline_id: Option<String>,
+}
+
+/// Options controlling Point-in-Time Recovery (`restore_backup_pitr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PitrRestoreOptions {
+    pub target: PitrTarget,
+    /// Optional live uncheckpointed `rustsql.wal` file appended after archived segments.
+    pub live_wal_path: Option<PathBuf>,
+    /// When `true`, fail closed if the target LSN/tx/time was not reached in the supplied WAL.
+    pub require_target_reached: bool,
+}
+
+impl PitrRestoreOptions {
+    pub fn latest() -> Self {
+        Self {
+            target: PitrTarget::Latest,
+            live_wal_path: None,
+            require_target_reached: false,
+        }
+    }
+
+    pub fn to_lsn(lsn: u64, inclusive: bool) -> Self {
+        Self {
+            target: PitrTarget::TargetLsn { lsn, inclusive },
+            live_wal_path: None,
+            require_target_reached: true,
+        }
+    }
+
+    pub fn to_time_us(ts_us: i64, inclusive: bool) -> Self {
+        Self {
+            target: PitrTarget::TargetTimeUs { ts_us, inclusive },
+            live_wal_path: None,
+            require_target_reached: true,
+        }
+    }
+
+    pub fn to_tx_id(tx_id: u64, inclusive: bool) -> Self {
+        Self {
+            target: PitrTarget::TargetTxId { tx_id, inclusive },
+            live_wal_path: None,
+            require_target_reached: true,
+        }
+    }
+
+    pub fn with_live_wal(mut self, path: impl Into<PathBuf>) -> Self {
+        self.live_wal_path = Some(path.into());
+        self
+    }
+
+    pub fn with_require_target_reached(mut self, required: bool) -> Self {
+        self.require_target_reached = required;
+        self
+    }
+}
+
+/// Verification and replay summary returned by `restore_backup_pitr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PitrRestoreReport {
+    pub backup_dir: PathBuf,
+    pub archive_dir: PathBuf,
+    pub target_dir: PathBuf,
+    pub base_files_verified: usize,
+    pub recovery: PitrRecoveryReport,
+    /// Fresh 32-hex-char 128-bit timeline ID stamped onto the restored database.
+    pub new_timeline_id: String,
+    pub tables_verified: usize,
+    pub total_rows: u64,
+    pub table_digests: BTreeMap<String, TableDigest>,
+    pub integrity_ok: bool,
+    pub fk_integrity_ok: bool,
+    pub verified: bool,
+}
+
+impl fmt::Display for PitrRestoreReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "backup_dir: {}", self.backup_dir.display())?;
+        writeln!(f, "archive_dir: {}", self.archive_dir.display())?;
+        writeln!(f, "target_dir: {}", self.target_dir.display())?;
+        writeln!(f, "base_files_verified: {}", self.base_files_verified)?;
+        writeln!(f, "segments_scanned: {}", self.recovery.segments_scanned)?;
+        writeln!(f, "segments_replayed: {}", self.recovery.segments_replayed)?;
+        writeln!(f, "replayed_txs: {}", self.recovery.replayed_txs)?;
+        writeln!(f, "replayed_pages: {}", self.recovery.replayed_pages)?;
+        writeln!(
+            f,
+            "skipped_txs_after_target: {}",
+            self.recovery.skipped_txs_after_target
+        )?;
+        writeln!(f, "stopped_at_lsn: {}", self.recovery.stopped_at_lsn)?;
+        if let Some(ts) = self.recovery.stopped_at_ts_us {
+            writeln!(
+                f,
+                "stopped_at_time_utc: {}Z",
+                format_datetime(ts).replacen(' ', "T", 1)
+            )?;
+        }
+        writeln!(f, "target_reached: {}", self.recovery.target_reached)?;
+        writeln!(
+            f,
+            "next_wal_generation: {}",
+            self.recovery.next_wal_generation
+        )?;
+        writeln!(f, "new_timeline_id: {}", self.new_timeline_id)?;
+        writeln!(f, "tables_verified: {}", self.tables_verified)?;
+        writeln!(f, "total_rows: {}", self.total_rows)?;
+        writeln!(f, "integrity_ok: {}", self.integrity_ok)?;
+        writeln!(f, "fk_integrity_ok: {}", self.fk_integrity_ok)?;
+        writeln!(f, "verified: {}", self.verified)
+    }
+}
+
+/// Summary returned by `disable_wal_archiving`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveDisableReport {
+    pub data_dir: PathBuf,
+    pub previous_archive_dir: Option<PathBuf>,
+    pub forced: bool,
+    pub disabled: bool,
+}
+
+impl fmt::Display for ArchiveDisableReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "data_dir: {}", self.data_dir.display())?;
+        if let Some(ref prev) = self.previous_archive_dir {
+            writeln!(f, "previous_archive_dir: {}", prev.display())?;
+        }
+        writeln!(f, "forced: {}", self.forced)?;
+        writeln!(f, "disabled: {}", self.disabled)?;
+        if self.disabled {
+            writeln!(
+                f,
+                "note: WAL archiving is disabled; take a new base backup before starting a new PITR archive chain."
+            )
+        } else {
+            writeln!(
+                f,
+                "note: WAL archiving was not enabled for this data directory."
+            )
+        }
+    }
 }
 
 /// Verification summary returned by `restore_backup` and `verify_backup`.
@@ -447,66 +609,95 @@ pub fn redact_secrets(input: &str) -> String {
 }
 
 // ============================================================================
-// Read-Only In-Memory PageStore & Snapshot Loader (Zero Disk Writes!)
+// Read-Only Disk-Backed Overlay PageStore / WalStore & Snapshot Loaders
 // ============================================================================
 
-/// Read-only snapshot `PageStore` backed by an owned byte buffer so `wal::recover`, `Pager::open`,
-/// `verify_integrity`, `status_report`, `doctor_report`, and `migrate-preview` never write a
-/// single byte or touch `rustsql.lock` inside `data_dir`.
-struct ReadOnlyBytesPageStore {
-    bytes: Vec<u8>,
-}
+/// RAII guard holding a shared OS lock on `<data_dir>/rustsql.lock`, explicitly unlocking before
+/// closing the handle so concurrent writers cannot race with read-only snapshots.
+struct SharedDirLock(File);
 
-impl ReadOnlyBytesPageStore {
-    fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+impl Drop for SharedDirLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
-impl PageStore for ReadOnlyBytesPageStore {
+/// Bounded-memory read-only `PageStore` backed by a read-only `File` handle on `rustsql.db` with
+/// an in-memory overlay solely for WAL-replayed dirty pages. Never modifies `rustsql.db` on disk.
+struct ReadOnlyFileOverlayPageStore {
+    db_file: File,
+    base_raw_len: u64,
+    logical_raw_len: u64,
+    overlay_pages: HashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    _lock_file: Option<SharedDirLock>,
+}
+
+impl ReadOnlyFileOverlayPageStore {
+    fn new(db_file: File, base_raw_len: u64, lock_file: Option<SharedDirLock>) -> Self {
+        Self {
+            db_file,
+            base_raw_len,
+            logical_raw_len: base_raw_len,
+            overlay_pages: HashMap::new(),
+            _lock_file: lock_file,
+        }
+    }
+}
+
+impl PageStore for ReadOnlyFileOverlayPageStore {
     fn page_count(&self) -> Result<u32, StorageError> {
-        let len = self.bytes.len() as u64;
+        let len = self.logical_raw_len;
         if len == 0 {
             return Ok(0);
         }
-        if !len.is_multiple_of(PAGE_SIZE as u64) {
+        let page_size = PAGE_SIZE as u64;
+        if !len.is_multiple_of(page_size) {
             return Err(StorageError::TruncatedFile {
                 actual_bytes: len,
-                expected_min_bytes: ((len / PAGE_SIZE as u64) + 1) * PAGE_SIZE as u64,
+                expected_min_bytes: ((len / page_size) + 1) * page_size,
             });
         }
-        u32::try_from(len / PAGE_SIZE as u64).map_err(|_| StorageError::CorruptPage {
+        u32::try_from(len / page_size).map_err(|_| StorageError::CorruptPage {
             page_id: 0,
             reason: "database file page count exceeds u32::MAX".to_owned(),
         })
     }
 
     fn raw_len(&self) -> Result<u64, StorageError> {
-        Ok(self.bytes.len() as u64)
+        Ok(self.logical_raw_len)
     }
 
     fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
-        let start = (page_id as usize).saturating_mul(PAGE_SIZE);
-        let end = start.saturating_add(PAGE_SIZE);
-        let slice = self
-            .bytes
-            .get(start..end)
-            .ok_or(StorageError::TruncatedFile {
-                actual_bytes: self.bytes.len() as u64,
-                expected_min_bytes: end as u64,
-            })?;
-        buf.copy_from_slice(slice);
+        if let Some(page) = self.overlay_pages.get(&page_id) {
+            buf.copy_from_slice(page.as_ref());
+            return Ok(());
+        }
+        let start = u64::from(page_id) * PAGE_SIZE as u64;
+        let end = start + PAGE_SIZE as u64;
+        if end > self.logical_raw_len {
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: self.logical_raw_len,
+                expected_min_bytes: end,
+            });
+        }
+        if end > self.base_raw_len {
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: self.base_raw_len,
+                expected_min_bytes: end,
+            });
+        }
+        self.db_file.seek(SeekFrom::Start(start))?;
+        self.db_file.read_exact(buf)?;
         Ok(())
     }
 
     fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
-        // In-memory only (used when replaying committed WAL frames during read-only inspection).
-        let start = (page_id as usize).saturating_mul(PAGE_SIZE);
-        let end = start.saturating_add(PAGE_SIZE);
-        if end > self.bytes.len() {
-            self.bytes.resize(end, 0);
-        }
-        self.bytes[start..end].copy_from_slice(buf);
+        // Strictly in-memory overlay (used when replaying committed WAL frames on a read-only open).
+        let mut copy = Box::new([0u8; PAGE_SIZE]);
+        copy.copy_from_slice(buf);
+        self.overlay_pages.insert(page_id, copy);
+        let end = (u64::from(page_id) + 1) * PAGE_SIZE as u64;
+        self.logical_raw_len = self.logical_raw_len.max(end);
         Ok(())
     }
 
@@ -515,15 +706,271 @@ impl PageStore for ReadOnlyBytesPageStore {
     }
 
     fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError> {
-        self.bytes.truncate((page_count as usize) * PAGE_SIZE);
+        self.logical_raw_len = u64::from(page_count) * PAGE_SIZE as u64;
+        self.base_raw_len = self.base_raw_len.min(self.logical_raw_len);
+        self.overlay_pages.retain(|&pid, _| pid < page_count);
         Ok(())
     }
 }
 
-/// Opens a persistent data directory strictly read-only in memory without creating, locking, or
-/// modifying any file on disk.
+/// Read-only `WalStore` backed by an open read-only `File` handle with a virtual in-memory
+/// fallback for recovery-time truncation or header reset (never writes to `rustsql.wal` on disk).
+struct ReadOnlyFileWalStore {
+    wal_file: Option<File>,
+    file_len: u64,
+    virtual_bytes: Option<Vec<u8>>,
+}
+
+impl ReadOnlyFileWalStore {
+    fn open_if_exists(wal_path: &Path) -> Result<Self, SqlError> {
+        match File::open(wal_path) {
+            Ok(file) => {
+                let file_len = file
+                    .metadata()
+                    .map_err(|e| {
+                        SqlError::storage(format!("failed to stat '{}': {e}", wal_path.display()))
+                    })?
+                    .len();
+                Ok(Self {
+                    wal_file: Some(file),
+                    file_len,
+                    virtual_bytes: None,
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                wal_file: None,
+                file_len: 0,
+                virtual_bytes: None,
+            }),
+            Err(e) => Err(SqlError::storage(format!(
+                "failed to open '{}': {e}",
+                wal_path.display()
+            ))),
+        }
+    }
+
+    fn materialize_virtual(&mut self) -> Result<&mut Vec<u8>, StorageError> {
+        if self.virtual_bytes.is_none() {
+            let len = usize::try_from(self.file_len).map_err(|_| {
+                StorageError::Io(std::io::Error::other("WAL file length exceeds usize::MAX"))
+            })?;
+            let mut buf = vec![0u8; len];
+            if len > 0
+                && let Some(ref mut f) = self.wal_file
+            {
+                f.seek(SeekFrom::Start(0))?;
+                f.read_exact(&mut buf)?;
+            }
+            self.virtual_bytes = Some(buf);
+        }
+        Ok(self
+            .virtual_bytes
+            .as_mut()
+            .expect("virtual_bytes initialized"))
+    }
+}
+
+impl WalStore for ReadOnlyFileWalStore {
+    fn len(&self) -> Result<u64, StorageError> {
+        match &self.virtual_bytes {
+            Some(buf) => Ok(buf.len() as u64),
+            None => Ok(self.file_len),
+        }
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        if let Some(ref vbytes) = self.virtual_bytes {
+            let start = usize::try_from(offset).map_err(|_| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WAL read offset overflow",
+                ))
+            })?;
+            let end = start.checked_add(buf.len()).ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WAL read offset overflow",
+                ))
+            })?;
+            let slice = vbytes.get(start..end).ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WAL read past EOF",
+                ))
+            })?;
+            buf.copy_from_slice(slice);
+            return Ok(());
+        }
+
+        let end = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "WAL read offset overflow",
+            ))
+        })?;
+        if end > self.file_len {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "WAL read past EOF",
+            )));
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let f = self.wal_file.as_mut().ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "WAL file absent",
+            ))
+        })?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(buf)?;
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+        let vbytes = self.materialize_virtual()?;
+        vbytes.extend_from_slice(bytes);
+        Ok(vbytes.len() as u64)
+    }
+
+    fn sync_data(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+        if let Some(ref mut vbytes) = self.virtual_bytes {
+            let trunc = usize::try_from(new_len).unwrap_or(usize::MAX);
+            vbytes.truncate(trunc);
+        } else {
+            self.file_len = self.file_len.min(new_len);
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.virtual_bytes = Some(header.to_vec());
+        Ok(())
+    }
+}
+
+fn acquire_shared_dir_lock(dir: &Path) -> Result<Option<SharedDirLock>, SqlError> {
+    let lock_path = dir.join(LOCK_FILE_NAME);
+    let lock_file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(f) => Some(f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(f) => Some(f),
+                Err(create_err)
+                    if matches!(
+                        create_err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    // Directory is read-only and no `rustsql.lock` existed: retry read-only once
+                    // in case a concurrent writer just created it, otherwise proceed unlocked
+                    // because a read-only mount cannot host an active writer.
+                    match OpenOptions::new().read(true).open(&lock_path) {
+                        Ok(f) => Some(f),
+                        Err(retry_err) if retry_err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(retry_err) => {
+                            return Err(SqlError::from(StorageError::Io(retry_err)));
+                        }
+                    }
+                }
+                Err(create_err) => return Err(SqlError::from(StorageError::Io(create_err))),
+            }
+        }
+        Err(e) => return Err(SqlError::from(StorageError::Io(e))),
+    };
+
+    if let Some(f) = lock_file {
+        match f.try_lock_shared() {
+            Ok(()) => Ok(Some(SharedDirLock(f))),
+            Err(TryLockError::WouldBlock) => Err(SqlError::from(StorageError::DirectoryLocked(
+                dir.to_path_buf(),
+            ))),
+            Err(TryLockError::Error(err)) => Err(SqlError::from(StorageError::Io(err))),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+fn open_readonly_catalog_internal(
+    dir: &Path,
+    max_cached_pages: usize,
+    lock_file: Option<SharedDirLock>,
+) -> Result<(Catalog, RecoveryReport), SqlError> {
+    check_restore_marker(dir, false).map_err(SqlError::from)?;
+    let db_path = dir.join(DB_FILE_NAME);
+    if !db_path.exists() {
+        return Err(SqlError::storage(format!(
+            "database file '{}' not found",
+            db_path.display()
+        )));
+    }
+    let db_file = File::open(&db_path)
+        .map_err(|e| SqlError::storage(format!("failed to open '{}': {e}", db_path.display())))?;
+    let base_raw_len = db_file
+        .metadata()
+        .map_err(|e| SqlError::storage(format!("failed to stat '{}': {e}", db_path.display())))?
+        .len();
+    if base_raw_len == 0 {
+        return Err(SqlError::storage(format!(
+            "database file '{}' is empty (0 bytes)",
+            db_path.display()
+        )));
+    }
+
+    let wal_store = ReadOnlyFileWalStore::open_if_exists(&dir.join(WAL_FILE_NAME))?;
+    let page_store = ReadOnlyFileOverlayPageStore::new(db_file, base_raw_len, lock_file);
+    let (store, report) = PersistentStore::open_with_stores(
+        Box::new(page_store),
+        Box::new(wal_store),
+        PersistentStoreConfig {
+            max_cached_pages,
+            ..PersistentStoreConfig::default()
+        },
+    )
+    .map_err(SqlError::from)?;
+    Ok((Catalog::from_persistent_store(store), report))
+}
+
+/// Opens a persistent data directory strictly read-only under a shared OS lock on `rustsql.lock`,
+/// using bounded memory (disk-backed read-only `File` handles + in-memory overlay for WAL-replayed
+/// pages) without modifying `rustsql.db` or `rustsql.wal`.
+///
+/// Fails closed with `StorageError::DirectoryLocked` if an active writer/server holds the exclusive
+/// directory lock, preserving point-in-time snapshot isolation for `dump`, `check`, `status`,
+/// `doctor`, and `migrate-preview` without full-database memory loading.
 pub fn open_readonly_catalog(
     data_dir: impl AsRef<Path>,
+) -> Result<(Catalog, RecoveryReport), SqlError> {
+    open_locked_readonly_catalog(data_dir, DEFAULT_MAX_CACHED_PAGES)
+}
+
+/// Opens a persistent data directory strictly read-only under a shared OS lock on `rustsql.lock`,
+/// using bounded memory (disk-backed read-only `File` handles + in-memory overlay for WAL-replayed
+/// pages) without modifying `rustsql.db` or `rustsql.wal`.
+///
+/// Fails closed with `StorageError::DirectoryLocked` if an active writer/server holds the exclusive
+/// directory lock, preventing checkpoint torn-snapshot races while allowing concurrent read-only
+/// readers.
+pub fn open_locked_readonly_catalog(
+    data_dir: impl AsRef<Path>,
+    max_cached_pages: usize,
 ) -> Result<(Catalog, RecoveryReport), SqlError> {
     let dir = data_dir.as_ref();
     let db_path = dir.join(DB_FILE_NAME);
@@ -533,32 +980,8 @@ pub fn open_readonly_catalog(
             db_path.display()
         )));
     }
-    let db_bytes = fs::read(&db_path)
-        .map_err(|e| SqlError::storage(format!("failed to read '{}': {e}", db_path.display())))?;
-    if db_bytes.is_empty() {
-        return Err(SqlError::storage(format!(
-            "database file '{}' is empty (0 bytes)",
-            db_path.display()
-        )));
-    }
-
-    let wal_path = dir.join(WAL_FILE_NAME);
-    let mut mem_wal = MemWalStore::new();
-    if wal_path.exists() {
-        let wal_bytes = fs::read(&wal_path).map_err(|e| {
-            SqlError::storage(format!("failed to read '{}': {e}", wal_path.display()))
-        })?;
-        *mem_wal.raw_bytes_mut() = wal_bytes;
-    }
-
-    let page_store = ReadOnlyBytesPageStore::new(db_bytes);
-    let (store, report) = PersistentStore::open_with_stores(
-        Box::new(page_store),
-        Box::new(mem_wal),
-        PersistentStoreConfig::default(),
-    )
-    .map_err(SqlError::from)?;
-    Ok((Catalog::from_persistent_store(store), report))
+    let lock_file = acquire_shared_dir_lock(dir)?;
+    open_readonly_catalog_internal(dir, max_cached_pages, lock_file)
 }
 
 // ============================================================================
@@ -2673,7 +3096,32 @@ fn serialize_manifest_json(m: &BackupManifest) -> String {
     }
     out.push_str("  },\n");
     let _ = writeln!(out, "  \"total_rows\": {},", m.total_rows);
-    let _ = writeln!(out, "  \"verified\": {}", m.verified);
+    let has_pitr_fields = m.backup_lsn.is_some()
+        || m.wal_generation.is_some()
+        || m.backup_ts_us.is_some()
+        || m.timeline_id.is_some();
+    if has_pitr_fields {
+        let _ = writeln!(out, "  \"verified\": {},", m.verified);
+        let mut extras: Vec<String> = Vec::with_capacity(4);
+        if let Some(lsn) = m.backup_lsn {
+            extras.push(format!("  \"backup_lsn\": {lsn}"));
+        }
+        if let Some(wal_gen) = m.wal_generation {
+            extras.push(format!("  \"wal_generation\": {wal_gen}"));
+        }
+        if let Some(ts) = m.backup_ts_us {
+            extras.push(format!("  \"backup_ts_us\": {ts}"));
+        }
+        if let Some(ref tid) = m.timeline_id {
+            extras.push(format!("  \"timeline_id\": \"{}\"", json_escape(tid)));
+        }
+        for (i, line) in extras.iter().enumerate() {
+            let comma = if i + 1 < extras.len() { "," } else { "" };
+            let _ = writeln!(out, "{line}{comma}");
+        }
+    } else {
+        let _ = writeln!(out, "  \"verified\": {}", m.verified);
+    }
     out.push_str("}\n");
     out
 }
@@ -2684,6 +3132,7 @@ enum JsonVal {
     Null,
     Bool(bool),
     Num(u64),
+    NegNum(i64),
     Str(String),
     Arr,
     Obj(BTreeMap<String, JsonVal>),
@@ -2764,6 +3213,7 @@ impl<'a> StrictJsonParser<'a> {
                 }
             }
             b'0'..=b'9' => self.parse_u64(),
+            b'-' => self.parse_neg_i64(),
             other => Err(format!(
                 "unexpected JSON byte 0x{other:02x} at {}",
                 self.pos
@@ -2886,6 +3336,24 @@ impl<'a> StrictJsonParser<'a> {
             .map_err(|e| format!("invalid integer '{s}': {e}"))?;
         Ok(JsonVal::Num(n))
     }
+
+    fn parse_neg_i64(&mut self) -> Result<JsonVal, String> {
+        let start = self.pos;
+        self.pos += 1; // '-'
+        let digit_start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == digit_start {
+            return Err(format!("invalid negative integer at offset {start}"));
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|e| format!("invalid negative integer bytes: {e}"))?;
+        let n = s
+            .parse::<i64>()
+            .map_err(|e| format!("invalid negative integer '{s}': {e}"))?;
+        Ok(JsonVal::NegNum(n))
+    }
 }
 
 fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
@@ -3001,12 +3469,66 @@ fn parse_manifest_json(src: &str) -> Result<BackupManifest, SqlError> {
         }
     };
 
+    let backup_lsn = match root.get("backup_lsn") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) => Some(*n),
+        _ => {
+            return Err(SqlError::storage(
+                "corrupt backup manifest: 'backup_lsn' must be an integer",
+            ));
+        }
+    };
+    let wal_generation = match root.get("wal_generation") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) => Some(*n),
+        _ => {
+            return Err(SqlError::storage(
+                "corrupt backup manifest: 'wal_generation' must be an integer",
+            ));
+        }
+    };
+    let backup_ts_us = match root.get("backup_ts_us") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Num(n)) => Some(i64::try_from(*n).map_err(|_| {
+            SqlError::storage("corrupt backup manifest: 'backup_ts_us' exceeds i64::MAX")
+        })?),
+        Some(JsonVal::NegNum(n)) => Some(*n),
+        _ => {
+            return Err(SqlError::storage(
+                "corrupt backup manifest: 'backup_ts_us' must be an integer",
+            ));
+        }
+    };
+
+    let timeline_id = match root.get("timeline_id") {
+        None | Some(JsonVal::Null) => None,
+        Some(JsonVal::Str(s)) => {
+            let parsed = parse_timeline_id_hex(s).map_err(|e| {
+                SqlError::storage(format!(
+                    "corrupt backup manifest: invalid 'timeline_id': {e}"
+                ))
+            })?;
+            Some(format_timeline_id_hex(parsed).ok_or_else(|| {
+                SqlError::storage("corrupt backup manifest: 'timeline_id' must be non-zero")
+            })?)
+        }
+        _ => {
+            return Err(SqlError::storage(
+                "corrupt backup manifest: 'timeline_id' must be a 32-char hex string",
+            ));
+        }
+    };
+
     Ok(BackupManifest {
         format_version,
         file_sha256,
         table_digests,
         total_rows,
         verified,
+        backup_lsn,
+        wal_generation,
+        backup_ts_us,
+        timeline_id,
     })
 }
 
@@ -3030,6 +3552,20 @@ pub fn backup_data_dir(
     src_dir: impl AsRef<Path>,
     backup_dir: impl AsRef<Path>,
 ) -> Result<BackupManifest, SqlError> {
+    backup_data_dir_with_wal_archive(src_dir, backup_dir, None)
+}
+
+/// Creates a quiescent, checksummed snapshot backup of `src_dir` into a fresh empty `backup_dir`,
+/// writing `backup-manifest.json` with `verified: false` (never claiming verified without a restore check).
+///
+/// When `wal_archive_dir` is `Some(arch)`, opens the source catalog with WAL archiving enabled so
+/// the pre-backup checkpoint archives any pending uncheckpointed WAL generation into `arch` before
+/// recycling `rustsql.wal`, preventing archive gaps in an active PITR chain.
+pub fn backup_data_dir_with_wal_archive(
+    src_dir: impl AsRef<Path>,
+    backup_dir: impl AsRef<Path>,
+    wal_archive_dir: Option<&Path>,
+) -> Result<BackupManifest, SqlError> {
     let src = src_dir.as_ref();
     let dst = backup_dir.as_ref();
 
@@ -3041,17 +3577,50 @@ pub fn backup_data_dir(
         )));
     }
     ensure_empty_or_creatable_dir(dst, "backup directory")?;
-    if let (Ok(c_src), Ok(c_dst)) = (fs::canonicalize(src), fs::canonicalize(dst))
-        && (c_dst == c_src || c_dst.starts_with(&c_src))
-    {
+    if paths_overlap(src, dst) {
         return Err(SqlError::storage(
-            "backup directory must not be inside the source data directory",
+            "backup directory must not overlap the source data directory",
         ));
+    }
+    if let Some(arch) = wal_archive_dir {
+        if paths_overlap(src, arch) {
+            return Err(SqlError::storage(
+                "WAL archive directory must not overlap the source data directory",
+            ));
+        }
+        if paths_overlap(dst, arch) {
+            return Err(SqlError::storage(
+                "WAL archive directory must not overlap the backup directory",
+            ));
+        }
     }
 
     // 1. Open, checkpoint cleanly so rustsql.db is self-contained, verify integrity + FKs, and digest.
+    //    Validate any effective WAL archive binding (explicit OR persisted `rustsql.archive.json`)
+    //    against `src` and `dst` under the exclusive source lock BEFORE WAL recovery/recycle or
+    //    creating/writing anything inside `dst`.
     let (table_digests, total_rows) = {
-        let mut catalog = Catalog::open(src)?;
+        let cfg = PersistentStoreConfig {
+            wal_archive_dir: wal_archive_dir.map(Path::to_path_buf),
+            ..PersistentStoreConfig::default()
+        };
+        let mut catalog = Catalog::open_with_config_checked(src, cfg, |effective_arch| {
+            if let Some(arch) = effective_arch {
+                if paths_overlap(src, arch) {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "WAL archive directory must not overlap the source data directory",
+                    )));
+                }
+                if paths_overlap(dst, arch) {
+                    return Err(StorageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "WAL archive directory must not overlap the backup directory",
+                    )));
+                }
+            }
+            Ok(())
+        })?;
         catalog.flush()?;
         catalog.verify_integrity().map_err(SqlError::from)?;
         let fk_violations = verify_foreign_keys(&mut catalog)?;
@@ -3082,11 +3651,17 @@ pub fn backup_data_dir(
     copy_and_sync_file(&src_db, &dst_db)?;
     file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db)?);
 
+    let sb = read_db_superblock(&dst_db)?;
+    let backup_lsn = Some(sb.checkpoint_lsn);
+    let timeline_id = format_timeline_id_hex(sb.timeline_id);
+
+    let mut wal_generation = None;
     let src_wal = src.join(WAL_FILE_NAME);
     if src_wal.exists() {
         let dst_wal = dst.join(WAL_FILE_NAME);
         copy_and_sync_file(&src_wal, &dst_wal)?;
         file_sha256.insert(WAL_FILE_NAME.to_owned(), sha256_file_hex(&dst_wal)?);
+        wal_generation = read_wal_file_generation(&dst_wal)?;
     }
 
     let auth_file = "rustsql.auth";
@@ -3103,6 +3678,10 @@ pub fn backup_data_dir(
         table_digests,
         total_rows,
         verified: false,
+        backup_lsn,
+        wal_generation,
+        backup_ts_us: Some(current_utc_datetime_us_precise()),
+        timeline_id,
     };
 
     let manifest_path = dst.join(BACKUP_MANIFEST_FILE);
@@ -3130,8 +3709,19 @@ pub fn backup_data_dir(
     Ok(manifest)
 }
 
+/// Atomically initializes `<dst>/rustsql.wal` to a fresh synced 32-byte header at
+/// `wal_generation` (`0o600` on Unix, synced temp file + atomic rename + parent directory sync).
+fn write_fresh_wal_header(dst: &Path, wal_generation: u64) -> Result<(), SqlError> {
+    let fresh_hdr = WalHeader::new(wal_generation).encode();
+    write_file_atomic_replace(dst, WAL_FILE_NAME, &fresh_hdr).map_err(SqlError::from)
+}
+
 /// Restores a snapshot backup from `backup_dir` into a fresh empty `target_dir`, failing closed on
 /// non-empty targets, SHA-256 mismatch, page/B+tree/WAL corruption, FK violations, or digest drift.
+///
+/// After verifying integrity and durably checkpointing recovered pages, forks the restored database
+/// onto a fresh distinct 128-bit `timeline_id` and resets `rustsql.wal` cleanly so future writes
+/// and WAL archives from the restored copy can never collide with the source timeline.
 pub fn restore_backup(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
@@ -3140,6 +3730,11 @@ pub fn restore_backup(
     let dst = target_dir.as_ref();
 
     ensure_empty_or_creatable_dir(dst, "restore target directory")?;
+    if paths_overlap(src, dst) {
+        return Err(SqlError::storage(
+            "restore target directory must not overlap backup directory",
+        ));
+    }
 
     let manifest_path = src.join(BACKUP_MANIFEST_FILE);
     let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
@@ -3174,42 +3769,77 @@ pub fn restore_backup(
         }
     }
 
-    // 2. Copy verified files into target_dir.
-    fs::create_dir_all(dst).map_err(|e| {
-        SqlError::storage(format!(
-            "failed to create restore target directory '{}': {e}",
-            dst.display()
-        ))
-    })?;
-    for filename in manifest.file_sha256.keys() {
-        copy_and_sync_file(&src.join(filename), &dst.join(filename))?;
-    }
-    sync_dir_if_unix(dst)?;
+    // 2. Restore, verify, fork timeline, and reset WAL inside an exclusively owned staging
+    //    directory, publishing into `target_dir` only after every check succeeds.
+    let staging = RestoreStaging::new(dst)?;
+    let work = staging.path();
 
-    // 3. Open restored catalog (running full WAL recovery), verify page/B+tree/index integrity,
-    //    verify FK referential integrity, and recompute & assert 100% digest match!
-    let mut catalog = Catalog::open(dst)?;
-    catalog.verify_integrity().map_err(SqlError::from)?;
-    let fk_violations = verify_foreign_keys(&mut catalog)?;
-    if !fk_violations.is_empty() {
-        return Err(SqlError::storage(format!(
-            "restored database failed foreign key integrity check ({} violations)",
-            fk_violations.len()
-        )));
+    for filename in manifest.file_sha256.keys() {
+        copy_and_sync_file(&src.join(filename), &work.join(filename))?;
     }
-    let actual_digests = compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
-    if actual_digests != manifest.table_digests {
-        return Err(SqlError::storage(
-            "restored database table schema/row digests do not match backup manifest",
-        ));
+    sync_dir_if_unix(work)?;
+
+    // 3. Open staged catalog (running full WAL recovery), verify page/B+tree/index integrity,
+    //    verify FK referential integrity, assert 100% digest match, and durably checkpoint!
+    let (actual_digests, actual_total_rows) = {
+        let mut catalog = Catalog::open(work)?;
+        catalog.verify_integrity().map_err(SqlError::from)?;
+        let fk_violations = verify_foreign_keys(&mut catalog)?;
+        if !fk_violations.is_empty() {
+            return Err(SqlError::storage(format!(
+                "restored database failed foreign key integrity check ({} violations)",
+                fk_violations.len()
+            )));
+        }
+        let actual_digests =
+            compute_table_digests_for_version(&mut catalog, manifest.format_version)?;
+        if actual_digests != manifest.table_digests {
+            return Err(SqlError::storage(
+                "restored database table schema/row digests do not match backup manifest",
+            ));
+        }
+        let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
+        if actual_total_rows != manifest.total_rows {
+            return Err(SqlError::storage(format!(
+                "restored database row count {actual_total_rows} != manifest total_rows {}",
+                manifest.total_rows
+            )));
+        }
+        catalog.flush()?;
+        (actual_digests, actual_total_rows)
+    }; // Catalog dropped & staging lock released cleanly!
+
+    // 4. Fork staged Page 0 onto a fresh distinct 128-bit timeline ID and reset rustsql.wal
+    //    so this writable restored copy can never mix WAL archives with the source timeline.
+    let work_wal = work.join(WAL_FILE_NAME);
+    let disk_wal_gen = if work_wal.exists() {
+        read_wal_file_generation(&work_wal)?.unwrap_or(1)
+    } else {
+        1
+    };
+    let next_wal_gen = disk_wal_gen
+        .max(manifest.wal_generation.unwrap_or(1))
+        .checked_add(1)
+        .ok_or_else(|| SqlError::storage("WAL generation overflow"))?
+        .max(2);
+    {
+        let mut page_store = FilePageStore::open(work).map_err(SqlError::from)?;
+        let mut page0 = Box::new([0u8; PAGE_SIZE]);
+        page_store
+            .read_page(0, &mut page0)
+            .map_err(SqlError::from)?;
+        let (mut sb, hdr) =
+            Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
+        let prev_tid = (sb.timeline_id != [0u8; 16]).then_some(sb.timeline_id);
+        sb.timeline_id = generate_distinct_timeline_id(prev_tid);
+        let stamped = sb.encode_page_with_lsn(hdr.lsn);
+        page_store.write_page(0, &stamped).map_err(SqlError::from)?;
+        page_store.sync_all().map_err(SqlError::from)?;
+        write_fresh_wal_header(work, next_wal_gen)?;
     }
-    let actual_total_rows: u64 = actual_digests.values().map(|d| d.row_count).sum();
-    if actual_total_rows != manifest.total_rows {
-        return Err(SqlError::storage(format!(
-            "restored database row count {actual_total_rows} != manifest total_rows {}",
-            manifest.total_rows
-        )));
-    }
+
+    // 5. Publish the verified, timeline-forked database atomically into `target_dir`.
+    staging.publish()?;
 
     Ok(RestoreReport {
         backup_dir: src.to_path_buf(),
@@ -3241,6 +3871,1107 @@ pub fn verify_backup(backup_dir: impl AsRef<Path>) -> Result<RestoreReport, SqlE
     let res = restore_backup(backup_dir, &temp_dir);
     let _ = fs::remove_dir_all(&temp_dir);
     res
+}
+
+// ============================================================================
+// Block R1: Point-in-Time Recovery (PITR) & WAL Archive Operations
+// ============================================================================
+
+fn read_db_superblock(db_path: &Path) -> Result<Superblock, SqlError> {
+    let mut f = File::open(db_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to open '{}' to read superblock: {e}",
+            db_path.display()
+        ))
+    })?;
+    let mut page0 = [0u8; PAGE_SIZE];
+    f.read_exact(&mut page0).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read Page 0 of '{}': {e}",
+            db_path.display()
+        ))
+    })?;
+    let (sb, _) = Superblock::decode_without_size_check(&page0).map_err(SqlError::from)?;
+    Ok(sb)
+}
+
+fn read_wal_file_generation(wal_path: &Path) -> Result<Option<u64>, SqlError> {
+    let bytes = fs::read(wal_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read WAL file '{}': {e}",
+            wal_path.display()
+        ))
+    })?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let hdr = WalHeader::decode_and_verify(&bytes).map_err(SqlError::from)?;
+    Ok(Some(hdr.wal_generation))
+}
+
+/// Parses an ISO-8601 / RFC 3339 UTC timestamp string (`YYYY-MM-DD HH:MM:SS[.ffffff]` or
+/// `YYYY-MM-DDTHH:MM:SS[.ffffff]Z`) into UTC microseconds since Unix epoch for `--target-time`.
+pub fn parse_pitr_timestamp_utc(raw: &str) -> Result<i64, SqlError> {
+    parse_datetime_str(raw)
+        .map_err(|e| SqlError::storage(format!("invalid PITR UTC timestamp '{raw}': {e}")))
+}
+
+/// Atomically snapshots `<data_dir>/rustsql.wal` into `<archive_dir>` as a non-colliding
+/// recovery-tail file (`wal-{gen:020}.live.wal`), suitable for passing via `--live-wal` /
+/// `PitrRestoreOptions::with_live_wal`.
+///
+/// Finalized archive segment names (`wal-{gen:020}.wal`) remain immutable and untouched by live
+/// snapshots so future checkpoints and backups of the same WAL generation never collide.
+pub fn archive_live_wal_snapshot(
+    data_dir: impl AsRef<Path>,
+    archive_dir: impl AsRef<Path>,
+) -> Result<ArchivedSegmentMeta, SqlError> {
+    let data = data_dir.as_ref();
+    let arch = archive_dir.as_ref();
+    if paths_overlap(data, arch) {
+        return Err(SqlError::storage(
+            "WAL archive directory must not overlap the source data directory",
+        ));
+    }
+    let wal_path = data.join(WAL_FILE_NAME);
+    let bytes = fs::read(&wal_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read live WAL '{}': {e}",
+            wal_path.display()
+        ))
+    })?;
+    archive_live_wal_snapshot_bytes(arch, &bytes).map_err(SqlError::from)
+}
+
+/// Disables persisted WAL archiving (`rustsql.archive.json`) for `data_dir`.
+///
+/// - Without `force`: acquires the exclusive directory lock via `Catalog::open(data_dir)` (which
+///   automatically enforces the persisted archive configuration), cleanly checkpoints and archives
+///   any pending WAL via `catalog.flush()`, and removes `rustsql.archive.json` while still holding
+///   the exclusive lock.
+/// - With `force`: acquires the exclusive directory lock via `FilePageStore::open(data_dir)`
+///   (refusing to race a live server) and removes `rustsql.archive.json` without checkpointing
+///   (break-glass when the archive destination is permanently unreachable).
+///
+/// Take a new base backup before starting a new PITR archive chain.
+pub fn disable_wal_archiving(
+    data_dir: impl AsRef<Path>,
+    force: bool,
+) -> Result<ArchiveDisableReport, SqlError> {
+    let dir = data_dir.as_ref();
+    let db_path = dir.join(DB_FILE_NAME);
+    if !dir.is_dir() || !db_path.exists() {
+        return Err(SqlError::storage(format!(
+            "data directory '{}' does not contain an initialized '{DB_FILE_NAME}'",
+            dir.display()
+        )));
+    }
+
+    let persisted = match load_persisted_wal_archive_config(dir) {
+        Ok(cfg) => cfg,
+        Err(err) if force => {
+            if !dir.join(WAL_ARCHIVE_CONFIG_FILE).exists() {
+                return Err(SqlError::from(err));
+            }
+            let lock = FilePageStore::open(dir).map_err(SqlError::from)?;
+            let removed = remove_persisted_wal_archive_config(dir).map_err(SqlError::from)?;
+            drop(lock);
+            return Ok(ArchiveDisableReport {
+                data_dir: dir.to_path_buf(),
+                previous_archive_dir: None,
+                forced: true,
+                disabled: removed,
+            });
+        }
+        Err(err) => return Err(SqlError::from(err)),
+    };
+
+    let Some(cfg) = persisted else {
+        return Ok(ArchiveDisableReport {
+            data_dir: dir.to_path_buf(),
+            previous_archive_dir: None,
+            forced: force,
+            disabled: false,
+        });
+    };
+
+    let removed = if !force {
+        let mut catalog = Catalog::open(dir)?;
+        catalog.flush()?;
+        let removed = remove_persisted_wal_archive_config(dir).map_err(SqlError::from)?;
+        drop(catalog);
+        removed
+    } else {
+        let lock = FilePageStore::open(dir).map_err(SqlError::from)?;
+        let removed = remove_persisted_wal_archive_config(dir).map_err(SqlError::from)?;
+        drop(lock);
+        removed
+    };
+
+    Ok(ArchiveDisableReport {
+        data_dir: dir.to_path_buf(),
+        previous_archive_dir: Some(cfg.archive_dir),
+        forced: force,
+        disabled: removed,
+    })
+}
+
+fn verify_segment_timeline_matches(
+    base_timeline_hex: Option<&str>,
+    seg_timeline_hex: Option<&str>,
+    has_timeline_bearing_frames: bool,
+    source_desc: &str,
+) -> Result<(), SqlError> {
+    match base_timeline_hex {
+        Some(expected_hex) => {
+            if seg_timeline_hex != Some(expected_hex)
+                && (has_timeline_bearing_frames || seg_timeline_hex.is_some())
+            {
+                return Err(SqlError::storage(format!(
+                    "WAL archive timeline mismatch: {source_desc} has timeline_id '{}' but base backup has '{expected_hex}'",
+                    seg_timeline_hex.unwrap_or("<legacy-unbound>")
+                )));
+            }
+        }
+        None => {
+            if let Some(found_hex) = seg_timeline_hex {
+                return Err(SqlError::storage(format!(
+                    "WAL archive timeline mismatch: timeline-bound archive ({source_desc}, timeline_id='{found_hex}') cannot be replayed onto legacy unbound backup"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every archived WAL segment's SHA-256, frame CRCs, and generation/LSN continuity.
+pub fn verify_wal_archive_dir(archive_dir: impl AsRef<Path>) -> Result<WalArchiveReport, SqlError> {
+    verify_wal_archive(archive_dir.as_ref()).map_err(SqlError::from)
+}
+
+/// Safely removes the oldest contiguous prefix of archived WAL segments strictly older than
+/// `retain_from_lsn`, refusing to prune corrupt or gap-containing archives.
+pub fn prune_wal_archive_dir(
+    archive_dir: impl AsRef<Path>,
+    retain_from_lsn: u64,
+) -> Result<ArchivePruneReport, SqlError> {
+    prune_wal_archive(archive_dir.as_ref(), retain_from_lsn).map_err(SqlError::from)
+}
+
+fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+
+    let mut comps: Vec<Component<'_>> = abs.components().collect();
+    let mut trailing: Vec<Component<'_>> = Vec::new();
+    let mut base = PathBuf::new();
+
+    while let Some(last) = comps.pop() {
+        trailing.push(last);
+        if comps.is_empty() {
+            break;
+        }
+        let candidate: PathBuf = comps.iter().collect();
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            base = canon;
+            break;
+        }
+    }
+
+    for comp in trailing.into_iter().rev() {
+        match comp {
+            Component::Prefix(p) => base.push(p.as_os_str()),
+            Component::RootDir => base.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(base.components().next_back(), Some(Component::Normal(_))) {
+                    base.pop();
+                } else if base.as_os_str().is_empty()
+                    || matches!(base.components().next_back(), Some(Component::ParentDir))
+                {
+                    base.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => {
+                base.push(s);
+                if let Ok(canon) = fs::canonicalize(&base) {
+                    base = canon;
+                }
+            }
+        }
+    }
+
+    base
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = resolve_canonical_or_ancestor(a);
+    let cb = resolve_canonical_or_ancestor(b);
+    ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
+}
+
+/// Exclusively owned staging directory for `restore_backup` and `restore_backup_pitr`.
+///
+/// - When `target_dir` does not yet exist, stages inside a private sibling directory and publishes
+///   atomically via `fs::rename(staging_dir, target_dir)` only after verification & timeline fork.
+/// - When `target_dir` already exists as an empty directory, acquires and holds an exclusive OS
+///   lock on `target_dir/rustsql.lock` from before creating the private staging subdirectory until
+///   after publishing the finished files (or rolling back only the private staging subdirectory),
+///   guaranteeing no concurrent server can open half-restored files and restore cleanup can never
+///   delete another process's files.
+struct RestoreStaging {
+    dst: PathBuf,
+    dst_existed: bool,
+    staging_dir: PathBuf,
+    dst_lock: Option<File>,
+    published: bool,
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_non_unix(path: &Path) -> std::io::Result<()> {
+    let meta = fs::metadata(path)?;
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
+fn finalize_restore_marker(
+    marker_path: &Path,
+    mut marker_file: File,
+    sync_fn: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<(), SqlError> {
+    let res = marker_file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| marker_file.write_all(RESTORE_MARKER_COMPLETE))
+        .and_then(|()| marker_file.set_len(RESTORE_MARKER_COMPLETE.len() as u64))
+        .and_then(|()| sync_fn(&marker_file));
+    drop(marker_file);
+    res.map_err(|e| {
+        SqlError::storage(format!(
+            "failed to durably mark restore completion in '{}': {e}",
+            marker_path.display()
+        ))
+    })
+}
+
+impl RestoreStaging {
+    fn new(dst: &Path) -> Result<Self, SqlError> {
+        let mut rand_bytes = [0u8; 8];
+        let _ = getrandom::getrandom(&mut rand_bytes);
+        let suffix = u64::from_le_bytes(rand_bytes);
+        let seq = VERIFY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_name = format!(
+            ".rustsql-restore-stage-{}_{}_{:016x}",
+            std::process::id(),
+            seq,
+            suffix
+        );
+
+        if dst.exists() {
+            let lock_path = dst.join(LOCK_FILE_NAME);
+            let mut lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to open restore lock '{}': {e}",
+                        lock_path.display()
+                    ))
+                })?;
+            match lock_file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    return Err(SqlError::from(StorageError::DirectoryLocked(
+                        dst.to_path_buf(),
+                    )));
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err(SqlError::from(StorageError::Io(err)));
+                }
+            }
+            // Verify under the exclusive lock that no other files exist in `dst`.
+            let has_other_entries = fs::read_dir(dst)
+                .map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to inspect restore target directory '{}': {e}",
+                        dst.display()
+                    ))
+                })?
+                .any(|entry| {
+                    entry
+                        .map(|e| e.file_name() != LOCK_FILE_NAME)
+                        .unwrap_or(true)
+                });
+            if has_other_entries {
+                let _ = lock_file.unlock();
+                return Err(SqlError::storage(format!(
+                    "restore target directory '{}' is not empty (refusing to overwrite existing files)",
+                    dst.display()
+                )));
+            }
+            let _ = lock_file.set_len(0);
+            let _ = lock_file.seek(SeekFrom::Start(0));
+            let _ = writeln!(lock_file, "{}", std::process::id());
+            let _ = lock_file.flush();
+
+            let staging_dir = dst.join(&stage_name);
+            fs::create_dir(&staging_dir).map_err(|e| {
+                let _ = lock_file.unlock();
+                SqlError::storage(format!(
+                    "failed to create restore staging directory '{}': {e}",
+                    staging_dir.display()
+                ))
+            })?;
+            Ok(Self {
+                dst: dst.to_path_buf(),
+                dst_existed: true,
+                staging_dir,
+                dst_lock: Some(lock_file),
+                published: false,
+            })
+        } else {
+            let parent = dst
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            create_dir_all_durable(parent).map_err(SqlError::from)?;
+            let staging_dir = parent.join(&stage_name);
+            fs::create_dir(&staging_dir).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to create restore staging directory '{}': {e}",
+                    staging_dir.display()
+                ))
+            })?;
+            Ok(Self {
+                dst: dst.to_path_buf(),
+                dst_existed: false,
+                staging_dir,
+                dst_lock: None,
+                published: false,
+            })
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    fn publish(mut self) -> Result<(), SqlError> {
+        let stage_lock = self.staging_dir.join(LOCK_FILE_NAME);
+        match fs::remove_file(&stage_lock) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SqlError::storage(format!(
+                    "failed to remove staging lock '{}': {e}",
+                    stage_lock.display()
+                )));
+            }
+        }
+
+        if !self.dst_existed {
+            fs::rename(&self.staging_dir, &self.dst).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to publish restored database from '{}' to '{}': {e}",
+                    self.staging_dir.display(),
+                    self.dst.display()
+                ))
+            })?;
+            let parent = self
+                .dst
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            sync_dir_best_effort(parent).map_err(SqlError::from)?;
+            self.published = true;
+            return Ok(());
+        }
+
+        // Pre-existing empty directory: write a durable `.rustsql-restore-in-progress` marker
+        // BEFORE moving any file so an interrupted publish fails closed on every storage/server
+        // open (never omitting `rustsql.auth` or exposing partial files). Move auxiliary files
+        // (`rustsql.auth`, `rustsql.wal`) before `rustsql.db`, sync the target directory, and
+        // clear the marker only after all files are durably in place.
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&self.staging_dir).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to list restore staging directory '{}': {e}",
+                self.staging_dir.display()
+            ))
+        })? {
+            let entry = entry.map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to read restore staging entry in '{}': {e}",
+                    self.staging_dir.display()
+                ))
+            })?;
+            entries.push(entry.path());
+        }
+        // Deterministic publish order: auxiliary files (e.g. `rustsql.auth`, `rustsql.wal`) first,
+        // `rustsql.db` last.
+        entries.sort_by(|a, b| {
+            let a_is_db = a.file_name().is_some_and(|n| n == DB_FILE_NAME);
+            let b_is_db = b.file_name().is_some_and(|n| n == DB_FILE_NAME);
+            a_is_db
+                .cmp(&b_is_db)
+                .then_with(|| a.file_name().cmp(&b.file_name()))
+        });
+
+        let marker_path = self.dst.join(RESTORE_IN_PROGRESS_MARKER);
+        let mut marker_opts = OpenOptions::new();
+        marker_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            marker_opts.mode(0o600);
+        }
+        let mut marker_file = marker_opts.open(&marker_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to create restore marker '{}': {e}",
+                marker_path.display()
+            ))
+        })?;
+        if let Err(e) = marker_file
+            .write_all(RESTORE_MARKER_IN_PROGRESS)
+            .and_then(|()| marker_file.sync_all())
+        {
+            drop(marker_file);
+            let _ = fs::remove_file(&marker_path);
+            let _ = sync_dir_best_effort(&self.dst);
+            return Err(SqlError::storage(format!(
+                "failed to sync restore marker '{}': {e}",
+                marker_path.display()
+            )));
+        }
+        if let Err(e) = sync_dir_best_effort(&self.dst) {
+            drop(marker_file);
+            let _ = fs::remove_file(&marker_path);
+            let _ = sync_dir_best_effort(&self.dst);
+            return Err(SqlError::from(e));
+        }
+
+        let mut moved: Vec<(PathBuf, Option<File>, Option<fs::Permissions>)> =
+            Vec::with_capacity(entries.len());
+        let rollback_published =
+            |dst: &Path,
+             marker_path: &Path,
+             marker_file: File,
+             mut moved: Vec<(PathBuf, Option<File>, Option<fs::Permissions>)>| {
+                // Close all open handles first so Windows allows unlinking rolled-back files.
+                for (_, handle, _) in &mut moved {
+                    let _ = handle.take();
+                }
+                let mut all_rolled_back = true;
+                for (prev, _, _) in moved.iter().rev() {
+                    #[cfg(not(unix))]
+                    let _ = clear_readonly_non_unix(prev);
+                    if fs::remove_file(prev).is_err() {
+                        all_rolled_back = false;
+                    }
+                }
+                drop(marker_file);
+                if all_rolled_back {
+                    let _ = sync_dir_best_effort(dst);
+                    let _ = fs::remove_file(marker_path);
+                    let _ = sync_dir_best_effort(dst);
+                }
+            };
+
+        for src_path in entries {
+            let Some(name) = src_path.file_name() else {
+                continue;
+            };
+            let dst_path = self.dst.join(name);
+
+            #[cfg(unix)]
+            {
+                if let Err(e) = fs::rename(&src_path, &dst_path) {
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to publish '{}' into '{}': {e}",
+                        src_path.display(),
+                        dst_path.display()
+                    )));
+                }
+                let handle = match File::open(&dst_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        moved.push((dst_path.clone(), None, None));
+                        rollback_published(&self.dst, &marker_path, marker_file, moved);
+                        return Err(SqlError::storage(format!(
+                            "failed to open published file '{}' for sync: {e}",
+                            dst_path.display()
+                        )));
+                    }
+                };
+                if let Err(e) = handle.sync_all() {
+                    moved.push((dst_path.clone(), Some(handle), None));
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to sync published file '{}': {e}",
+                        dst_path.display()
+                    )));
+                }
+                moved.push((dst_path, None, None));
+            }
+
+            #[cfg(not(unix))]
+            {
+                let orig_perms = match fs::metadata(&src_path) {
+                    Ok(m) => m.permissions(),
+                    Err(e) => {
+                        rollback_published(&self.dst, &marker_path, marker_file, moved);
+                        return Err(SqlError::storage(format!(
+                            "failed to inspect staged file '{}': {e}",
+                            src_path.display()
+                        )));
+                    }
+                };
+                let was_readonly = orig_perms.readonly();
+                if was_readonly {
+                    // Clear read-only attribute temporarily so Windows allows both
+                    // `FlushFileBuffers` via a writable handle after rename and clean unlink on
+                    // rollback.
+                    if let Err(e) = clear_readonly_non_unix(&src_path) {
+                        rollback_published(&self.dst, &marker_path, marker_file, moved);
+                        return Err(SqlError::storage(format!(
+                            "failed to make staged file '{}' writable for publish sync: {e}",
+                            src_path.display()
+                        )));
+                    }
+                }
+                if let Err(e) = fs::rename(&src_path, &dst_path) {
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to publish '{}' into '{}': {e}",
+                        src_path.display(),
+                        dst_path.display()
+                    )));
+                }
+                let handle = match OpenOptions::new().read(true).write(true).open(&dst_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        moved.push((dst_path.clone(), None, None));
+                        rollback_published(&self.dst, &marker_path, marker_file, moved);
+                        return Err(SqlError::storage(format!(
+                            "failed to open published file '{}' for sync: {e}",
+                            dst_path.display()
+                        )));
+                    }
+                };
+                if let Err(e) = handle.sync_all() {
+                    moved.push((dst_path.clone(), Some(handle), None));
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to sync published file '{}': {e}",
+                        dst_path.display()
+                    )));
+                }
+                moved.push((dst_path, Some(handle), was_readonly.then_some(orig_perms)));
+            }
+        }
+
+        // Restore any original read-only attributes through the still-open writable handles and
+        // flush again before closing them, so `FlushFileBuffers` succeeds on Windows without
+        // reopening a read-only file.
+        for idx in 0..moved.len() {
+            if let Some(perms) = moved[idx].2.take() {
+                let res = moved[idx]
+                    .1
+                    .as_ref()
+                    .expect("open writable handle")
+                    .set_permissions(perms)
+                    .and_then(|()| {
+                        moved[idx]
+                            .1
+                            .as_ref()
+                            .expect("open writable handle")
+                            .sync_all()
+                    });
+                if let Err(e) = res {
+                    let failed_path = moved[idx].0.clone();
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to restore permissions and sync published file '{}': {e}",
+                        failed_path.display()
+                    )));
+                }
+            }
+            let _ = moved[idx].1.take();
+        }
+        let _ = fs::remove_dir(&self.staging_dir);
+        if let Err(e) = sync_dir_best_effort(&self.dst) {
+            rollback_published(&self.dst, &marker_path, marker_file, moved);
+            return Err(SqlError::from(e));
+        }
+
+        // All verified restored files are now moved, synced, and directory-synced. From this
+        // point forward, NEVER delete published files: if marking completion fails, preserve the
+        // full intact file set (openers will either see the complete DB or fail closed on a
+        // non-complete marker) and return the error.
+        self.published = true;
+        let mark_res = finalize_restore_marker(&marker_path, marker_file, File::sync_all);
+        if let Err(err) = mark_res {
+            if let Some(lock_file) = self.dst_lock.take() {
+                let _ = lock_file.unlock();
+            }
+            return Err(err);
+        }
+        let _ = fs::remove_file(&marker_path);
+        let dir_sync_res = sync_dir_best_effort(&self.dst);
+        if let Some(lock_file) = self.dst_lock.take() {
+            let _ = lock_file.unlock();
+        }
+        dir_sync_res.map_err(SqlError::from)?;
+        Ok(())
+    }
+}
+
+fn remove_dir_all_clearing_readonly(dir: &Path) {
+    #[cfg(not(unix))]
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                remove_dir_all_clearing_readonly(&p);
+            } else {
+                let _ = clear_readonly_non_unix(&p);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+impl Drop for RestoreStaging {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        // Only ever remove our own private staging directory — never foreign files in `dst`.
+        remove_dir_all_clearing_readonly(&self.staging_dir);
+        if let Some(lock_file) = self.dst_lock.take() {
+            #[cfg(unix)]
+            {
+                let only_lock_remains = fs::read_dir(&self.dst).ok().is_some_and(|mut it| {
+                    it.all(|e| e.ok().is_some_and(|e| e.file_name() == LOCK_FILE_NAME))
+                });
+                if only_lock_remains {
+                    let _ = fs::remove_file(self.dst.join(LOCK_FILE_NAME));
+                }
+                let _ = lock_file.unlock();
+                drop(lock_file);
+            }
+            #[cfg(not(unix))]
+            {
+                // On Windows a locked handle must be unlocked and closed before unlinking.
+                let _ = lock_file.unlock();
+                drop(lock_file);
+                let only_lock_remains = fs::read_dir(&self.dst).ok().is_some_and(|mut it| {
+                    it.all(|e| e.ok().is_some_and(|e| e.file_name() == LOCK_FILE_NAME))
+                });
+                if only_lock_remains {
+                    let _ = fs::remove_file(self.dst.join(LOCK_FILE_NAME));
+                }
+            }
+        }
+    }
+}
+
+/// Restores a verified base backup from `backup_dir` into a fresh empty `target_dir` and replays
+/// contiguous archived WAL segments from `archive_dir` (plus an optional `live_wal_path` tail)
+/// up to `opts.target` (LSN, UTC timestamp, tx ID, or Latest).
+///
+/// Fail-closed invariants:
+/// - Verifies base backup manifest & SHA-256 checksums before modifying `target_dir`.
+/// - Verifies WAL archive SHA-256 checksums, frame CRCs, and strict generation/LSN continuity.
+/// - Refuses targets earlier than the base backup snapshot.
+/// - Cleans up `target_dir` on any failure so half-recovered directories are never left behind.
+/// - Resets `target_dir/rustsql.wal` to a fresh synced header at `next_wal_generation`.
+/// - Runs full `Catalog::verify_integrity()` and `verify_foreign_keys()` on the recovered DB.
+pub fn restore_backup_pitr(
+    backup_dir: impl AsRef<Path>,
+    archive_dir: impl AsRef<Path>,
+    target_dir: impl AsRef<Path>,
+    opts: &PitrRestoreOptions,
+) -> Result<PitrRestoreReport, SqlError> {
+    let src = backup_dir.as_ref();
+    let arch = archive_dir.as_ref();
+    let dst = target_dir.as_ref();
+
+    ensure_empty_or_creatable_dir(dst, "PITR restore target directory")?;
+    if paths_overlap(src, dst) {
+        return Err(SqlError::storage(
+            "PITR restore target directory must not overlap backup directory",
+        ));
+    }
+    if paths_overlap(arch, dst) {
+        return Err(SqlError::storage(
+            "PITR restore target directory must not overlap WAL archive directory",
+        ));
+    }
+    if let Some(ref live_wal) = opts.live_wal_path
+        && let Some(live_parent) = live_wal.parent()
+        && paths_overlap(live_parent, dst)
+    {
+        return Err(SqlError::storage(
+            "PITR restore target directory must not overlap live WAL directory",
+        ));
+    }
+
+    // 1. Read & verify base backup manifest and every backed-up file's SHA-256 BEFORE touching dst.
+    let manifest_path = src.join(BACKUP_MANIFEST_FILE);
+    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to read backup manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest = parse_manifest_json(&manifest_raw)?;
+
+    if !manifest.file_sha256.contains_key(DB_FILE_NAME) {
+        return Err(SqlError::storage(format!(
+            "backup manifest is missing required '{DB_FILE_NAME}' entry"
+        )));
+    }
+    for (filename, expected_sha) in &manifest.file_sha256 {
+        validate_safe_backup_filename(filename)?;
+        let file_path = src.join(filename);
+        if !file_path.exists() {
+            return Err(SqlError::storage(format!(
+                "backup file '{}' listed in manifest is missing",
+                file_path.display()
+            )));
+        }
+        let actual_sha = sha256_file_hex(&file_path)?;
+        if actual_sha != *expected_sha {
+            return Err(SqlError::storage(format!(
+                "backup checksum mismatch for '{filename}': expected {expected_sha}, got {actual_sha}"
+            )));
+        }
+    }
+
+    // 2. Read base backup Page 0 Superblock and determine LSN, WAL generation, and timeline anchors.
+    let base_sb = read_db_superblock(&src.join(DB_FILE_NAME))?;
+    let base_checkpoint_lsn = match manifest.backup_lsn {
+        Some(lsn) => lsn,
+        None => base_sb.checkpoint_lsn,
+    };
+    let base_timeline_id: Option<[u8; 16]> = if base_sb.timeline_id == [0u8; 16] {
+        None
+    } else {
+        Some(base_sb.timeline_id)
+    };
+    let base_timeline_hex: Option<String> = format_timeline_id_hex(base_sb.timeline_id);
+    if let Some(ref manifest_tid_hex) = manifest.timeline_id {
+        let parsed_manifest_tid =
+            parse_timeline_id_hex(manifest_tid_hex).map_err(SqlError::from)?;
+        if base_timeline_id != Some(parsed_manifest_tid) {
+            return Err(SqlError::storage(format!(
+                "backup timeline mismatch: {BACKUP_MANIFEST_FILE} declares timeline_id '{manifest_tid_hex}' but '{DB_FILE_NAME}' Page 0 has '{}'",
+                base_timeline_hex.as_deref().unwrap_or("<legacy-unbound>")
+            )));
+        }
+    }
+    let base_wal_gen = match manifest.wal_generation {
+        Some(g) => Some(g),
+        None => {
+            let bw = src.join(WAL_FILE_NAME);
+            if bw.exists() {
+                read_wal_file_generation(&bw)?
+            } else {
+                None
+            }
+        }
+    };
+
+    // 3. Verify the WAL archive integrity & continuity BEFORE writing anything into target_dir.
+    let archive_report = verify_wal_archive(arch).map_err(SqlError::from)?;
+    if !archive_report.verified {
+        return Err(SqlError::storage(format!(
+            "WAL archive '{}' failed continuity verification (missing generations: {:?}, errors: {:?})",
+            arch.display(),
+            archive_report.missing_generations,
+            archive_report.continuity_errors
+        )));
+    }
+
+    // 4. Timestamp-based PITR requires a timestamped base backup and must not precede backup_ts_us.
+    if let PitrTarget::TargetTimeUs { ts_us, inclusive } = opts.target {
+        let Some(backup_ts_us) = manifest.backup_ts_us else {
+            return Err(SqlError::storage(
+                "cannot perform timestamp-based PITR from a legacy backup without backup_ts_us; use --target-lsn or take a new timestamped base backup",
+            ));
+        };
+        if ts_us < backup_ts_us || (!inclusive && ts_us == backup_ts_us) {
+            return Err(SqlError::storage(format!(
+                "PITR target timestamp {} precedes base backup timestamp {}",
+                format_datetime(ts_us),
+                format_datetime(backup_ts_us)
+            )));
+        }
+    }
+
+    // 5. Select qualifying archived WAL segment metadata (streaming: zero WAL bytes held in RAM)
+    //    and reject wrong-timeline segments before touching target_dir.
+    let mut selected_metas: Vec<&ArchivedSegmentMeta> = Vec::new();
+    for meta in &archive_report.segments {
+        verify_segment_timeline_matches(
+            base_timeline_hex.as_deref(),
+            meta.timeline_id.as_deref(),
+            meta.committed_txs > 0 || meta.ended_with_checkpoint,
+            &format!("archived segment '{}'", meta.file_name),
+        )?;
+        let include = match base_wal_gen {
+            Some(bg) => {
+                if meta.wal_generation < bg && meta.last_commit_lsn > base_checkpoint_lsn {
+                    return Err(SqlError::storage(format!(
+                        "WAL archive timeline mismatch: generation {} precedes backup wal_generation {bg} yet commits past backup LSN {base_checkpoint_lsn}",
+                        meta.wal_generation
+                    )));
+                }
+                meta.wal_generation >= bg
+            }
+            None => meta.last_commit_lsn > base_checkpoint_lsn || meta.last_lsn == 0,
+        };
+        if include {
+            selected_metas.push(meta);
+        }
+    }
+    selected_metas.sort_by_key(|m| m.wal_generation);
+
+    // Optional live uncheckpointed WAL tail: inspect metadata/timeline/SHA-256 upfront and release
+    // bytes before copying base files; re-verified when streamed at the end of replay.
+    let mut live_tail_expected: Option<(PathBuf, u64, String)> = None;
+    if let Some(ref live_path) = opts.live_wal_path {
+        let live_bytes = fs::read(live_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to read live WAL '{}': {e}",
+                live_path.display()
+            ))
+        })?;
+        if !live_bytes.is_empty() {
+            let live_summary = inspect_wal_bytes(&live_bytes).map_err(SqlError::from)?;
+            if let Some(bg) = base_wal_gen
+                && live_summary.wal_generation < bg
+            {
+                return Err(SqlError::storage(format!(
+                    "live WAL timeline mismatch: generation {} precedes backup wal_generation {bg}",
+                    live_summary.wal_generation
+                )));
+            }
+            let live_timeline_hex = live_summary.timeline_id.and_then(format_timeline_id_hex);
+            verify_segment_timeline_matches(
+                base_timeline_hex.as_deref(),
+                live_timeline_hex.as_deref(),
+                live_summary.committed_txs > 0 || live_summary.ended_with_checkpoint,
+                &format!("live WAL '{}'", live_path.display()),
+            )?;
+            let live_sha256 = sha256_hex(&live_bytes[..live_summary.valid_bytes]);
+            if let Some(existing) = selected_metas
+                .iter()
+                .find(|m| m.wal_generation == live_summary.wal_generation)
+            {
+                if existing.sha256 != live_sha256 {
+                    return Err(SqlError::storage(format!(
+                        "live WAL generation {} diverges from archived segment '{}' (expected sha256 {}, got {live_sha256})",
+                        live_summary.wal_generation, existing.file_name, existing.sha256
+                    )));
+                }
+                // Identical to an already-archived segment; deduplicate cleanly.
+            } else {
+                if let Some(last) = selected_metas.last() {
+                    if live_summary.wal_generation <= last.wal_generation {
+                        return Err(SqlError::storage(format!(
+                            "live WAL generation {} must be strictly greater than last archived generation {}",
+                            live_summary.wal_generation, last.wal_generation
+                        )));
+                    }
+                    let expected_next = last
+                        .wal_generation
+                        .checked_add(1)
+                        .ok_or_else(|| SqlError::storage("WAL generation overflow"))?;
+                    if live_summary.wal_generation != expected_next {
+                        return Err(SqlError::storage(format!(
+                            "missing WAL generation {expected_next} between last archived segment (wal_generation={}) and live WAL (wal_generation={})",
+                            last.wal_generation, live_summary.wal_generation
+                        )));
+                    }
+                }
+                live_tail_expected =
+                    Some((live_path.clone(), live_summary.wal_generation, live_sha256));
+            }
+        }
+    }
+
+    // Ensure no generation gap right after base backup's WAL generation!
+    let first_gen = match (
+        selected_metas.first().map(|m| m.wal_generation),
+        live_tail_expected.as_ref().map(|(_, g, _)| *g),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let (Some(bg), Some(fg)) = (base_wal_gen, first_gen)
+        && fg > bg
+    {
+        return Err(SqlError::storage(format!(
+            "missing WAL generation {bg} between base backup (wal_generation={bg}) and first available WAL segment (wal_generation={fg})"
+        )));
+    }
+
+    // 6. Stage base copy, streaming WAL replay, timeline fork, WAL reset, and full integrity/FK
+    //    verification inside an exclusively owned staging directory; publish into `target_dir`
+    //    only after every check succeeds.
+    let staging = RestoreStaging::new(dst)?;
+    let work = staging.path();
+
+    for filename in manifest.file_sha256.keys() {
+        // WAL_FILE_NAME was already SHA-256 verified in Step 1 and is freshly initialized
+        // in Step 8; skipping avoids redundant I/O and PermissionDenied on read-only backups.
+        if filename == WAL_FILE_NAME {
+            continue;
+        }
+        copy_and_sync_file(&src.join(filename), &work.join(filename))?;
+    }
+    sync_dir_if_unix(work)?;
+
+    // 7. Stream WAL segments one at a time directly onto staged rustsql.db up to opts.target,
+    //    forking the restored database onto a fresh distinct timeline ID.
+    let new_timeline_id = generate_distinct_timeline_id(base_timeline_id);
+    let mut recovery = {
+        let mut page_store = FilePageStore::open(work).map_err(SqlError::from)?;
+        let mut replayer = PitrReplayer::new(&mut page_store, opts.target, base_timeline_id)
+            .map_err(SqlError::from)?;
+
+        for meta in &selected_metas {
+            if replayer.can_skip_remaining_segments() {
+                replayer
+                    .record_skipped_verified_segment(meta)
+                    .map_err(SqlError::from)?;
+            } else {
+                let seg_bytes = fs::read(arch.join(&meta.file_name)).map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to read verified archive segment '{}': {e}",
+                        meta.file_name
+                    ))
+                })?;
+                let actual_sha = sha256_hex(&seg_bytes);
+                if actual_sha != meta.sha256 {
+                    return Err(SqlError::storage(format!(
+                        "WAL archive segment '{}' SHA-256 mismatch on load: expected {}, got {actual_sha}",
+                        meta.file_name, meta.sha256
+                    )));
+                }
+                replayer
+                    .apply_segment(&mut page_store, &seg_bytes)
+                    .map_err(SqlError::from)?;
+            }
+        }
+
+        if let Some((ref live_path, expected_gen, ref expected_sha)) = live_tail_expected {
+            let live_bytes = fs::read(live_path).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to read live WAL '{}': {e}",
+                    live_path.display()
+                ))
+            })?;
+            let live_summary = inspect_wal_bytes(&live_bytes).map_err(SqlError::from)?;
+            if live_summary.wal_generation != expected_gen {
+                return Err(SqlError::storage(format!(
+                    "live WAL '{}' changed during restore: expected generation {expected_gen}, got {}",
+                    live_path.display(),
+                    live_summary.wal_generation
+                )));
+            }
+            let actual_sha = sha256_hex(&live_bytes[..live_summary.valid_bytes]);
+            if actual_sha != *expected_sha {
+                return Err(SqlError::storage(format!(
+                    "live WAL '{}' changed during restore: expected sha256 {expected_sha}, got {actual_sha}",
+                    live_path.display()
+                )));
+            }
+            replayer
+                .apply_segment(&mut page_store, &live_bytes)
+                .map_err(SqlError::from)?;
+        }
+
+        replayer
+            .finish(&mut page_store, Some(new_timeline_id))
+            .map_err(SqlError::from)?
+    };
+
+    if opts.require_target_reached && !recovery.target_reached {
+        return Err(SqlError::storage(format!(
+            "PITR target {:?} was not reached in supplied WAL archive (stopped at LSN {})",
+            opts.target, recovery.stopped_at_lsn
+        )));
+    }
+
+    let min_next_gen = base_wal_gen
+        .unwrap_or(1)
+        .checked_add(1)
+        .ok_or_else(|| SqlError::storage("WAL generation overflow"))?;
+    if recovery.next_wal_generation < min_next_gen {
+        recovery.next_wal_generation = min_next_gen;
+    }
+
+    // 8. Reset staged rustsql.wal to a fresh synced header on `recovery.next_wal_generation`
+    //    so opening `target_dir` begins cleanly on the new timeline without replaying old WAL.
+    write_fresh_wal_header(work, recovery.next_wal_generation)?;
+
+    // 9. Open staged Catalog and verify full page, B+ tree, secondary index, and FK integrity!
+    let (table_digests, total_rows) = {
+        let mut catalog = Catalog::open(work)?;
+        catalog.verify_integrity().map_err(SqlError::from)?;
+        let fk_violations = verify_foreign_keys(&mut catalog)?;
+        if !fk_violations.is_empty() {
+            return Err(SqlError::storage(format!(
+                "PITR-restored database failed foreign key integrity check ({} violations)",
+                fk_violations.len()
+            )));
+        }
+        let table_digests = compute_table_digests(&mut catalog)?;
+        let total_rows: u64 = table_digests.values().map(|d| d.row_count).sum();
+        (table_digests, total_rows)
+    }; // Catalog dropped & staging handles closed before atomic publish!
+
+    // 10. Publish the verified, timeline-forked database atomically into `target_dir`.
+    staging.publish()?;
+
+    Ok(PitrRestoreReport {
+        backup_dir: src.to_path_buf(),
+        archive_dir: arch.to_path_buf(),
+        target_dir: dst.to_path_buf(),
+        base_files_verified: manifest.file_sha256.len(),
+        recovery,
+        new_timeline_id: format_timeline_id_hex(new_timeline_id).unwrap_or_default(),
+        tables_verified: table_digests.len(),
+        total_rows,
+        table_digests,
+        integrity_ok: true,
+        fk_integrity_ok: true,
+        verified: true,
+    })
 }
 
 // ============================================================================
@@ -4461,15 +6192,31 @@ pub fn doctor_report_with_backup(
             recommendation: "Initialize by running SQL or restoring a verified backup".to_owned(),
         });
     } else if !status.healthy {
-        findings.push(DoctorFinding {
-            severity: DiagnosticSeverity::Critical,
-            code: "CORRUPT_STORAGE".to_owned(),
-            message: status
-                .error
-                .clone()
-                .unwrap_or_else(|| "Storage integrity check failed".to_owned()),
-            recommendation: "Read-only diagnosis only (no automatic destructive repair). Preserve files and restore from a verified backup into a fresh directory.".to_owned(),
-        });
+        let is_locked = status
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("already locked"));
+        if is_locked {
+            findings.push(DoctorFinding {
+                severity: DiagnosticSeverity::Warning,
+                code: "DIRECTORY_LOCKED".to_owned(),
+                message: status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Data directory is locked by a running server".to_owned()),
+                recommendation: "Stop the running RustSQL server (or inspect a quiescent backup) to run offline read-only integrity diagnostics.".to_owned(),
+            });
+        } else {
+            findings.push(DoctorFinding {
+                severity: DiagnosticSeverity::Critical,
+                code: "CORRUPT_STORAGE".to_owned(),
+                message: status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Storage integrity check failed".to_owned()),
+                recommendation: "Read-only diagnosis only (no automatic destructive repair). Preserve files and restore from a verified backup into a fresh directory.".to_owned(),
+            });
+        }
     } else if let Ok((catalog, _)) = open_readonly_catalog(dir) {
         let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
         for name in &table_names {
@@ -4872,5 +6619,638 @@ mod tests {
             .execute_one("INSERT INTO seq_t (label) VALUES ('three')")
             .expect("insert post-restore");
         assert_eq!(restored.last_insert_id(), 3);
+    }
+
+    #[test]
+    fn paths_overlap_catches_nonexistent_subpaths_and_parent_traversal() {
+        let root = TestTempDir::new("overlap");
+        let backup = root.path().join("backup");
+        let sibling = root.path().join("backup_2");
+        fs::create_dir_all(&backup).expect("create backup");
+        fs::create_dir_all(&sibling).expect("create sibling");
+
+        // Existing vs nonexistent child subpath inside it.
+        assert!(paths_overlap(&backup, &backup.join("nonexistent/nested")));
+        assert!(paths_overlap(&backup.join("nonexistent/nested"), &backup));
+        // Nonexistent path traversing back into backup via `..`.
+        assert!(paths_overlap(
+            &backup,
+            &sibling.join("..").join("backup").join("sub")
+        ));
+        // Nonexistent subpath escaping backup via `..` into sibling does NOT overlap backup.
+        assert!(!paths_overlap(
+            &backup,
+            &backup
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("backup_2")
+        ));
+        // Sibling with shared prefix string does NOT overlap.
+        assert!(!paths_overlap(&backup, &sibling));
+        assert!(!paths_overlap(&backup, &sibling.join("sub")));
+    }
+
+    #[test]
+    fn pitr_to_time_us_default_and_report_iso_utc_format() {
+        let ts = parse_pitr_timestamp_utc("2026-12-18T12:34:56.789012Z").expect("parse");
+        let opts = PitrRestoreOptions::to_time_us(ts, true);
+        assert!(opts.require_target_reached);
+
+        let report = PitrRestoreReport {
+            backup_dir: PathBuf::from("backup"),
+            archive_dir: PathBuf::from("archive"),
+            target_dir: PathBuf::from("target"),
+            base_files_verified: 2,
+            recovery: PitrRecoveryReport {
+                base_checkpoint_lsn: 1,
+                segments_scanned: 1,
+                segments_replayed: 1,
+                replayed_txs: 1,
+                replayed_pages: 1,
+                skipped_txs_after_target: 0,
+                discarded_uncommitted_txs: 0,
+                stopped_at_lsn: 5,
+                stopped_at_tx_id: 1,
+                stopped_at_ts_us: Some(ts),
+                target_reached: true,
+                next_wal_generation: 3,
+            },
+            new_timeline_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            tables_verified: 0,
+            total_rows: 0,
+            table_digests: BTreeMap::new(),
+            integrity_ok: true,
+            fk_integrity_ok: true,
+            verified: true,
+        };
+        let rendered = report.to_string();
+        assert!(
+            rendered.contains("stopped_at_time_utc: 2026-12-18T12:34:56.789012Z"),
+            "unexpected display:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("new_timeline_id: 0123456789abcdef0123456789abcdef"),
+            "unexpected display:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn backup_with_wal_archive_rejects_overlaps_and_archives_pending_wal() {
+        let root = TestTempDir::new("bkp_arch");
+        let data = root.path().join("data");
+        let backup = root.path().join("backup");
+        let archive = root.path().join("archive");
+
+        {
+            let mut s = Session::open(&data).expect("open");
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            // Intentionally drop without flush so WAL has uncheckpointed frames!
+        }
+
+        // Nonexistent nested overlap checks fail closed before touching disk.
+        let err = backup_data_dir_with_wal_archive(&data, data.join("sub/bkp"), None)
+            .expect_err("dst inside src must fail");
+        assert!(err.message.contains("overlap"), "{}", err.message);
+
+        let err2 = backup_data_dir_with_wal_archive(&data, &backup, Some(&data.join("arch")))
+            .expect_err("arch inside src must fail");
+        assert!(err2.message.contains("overlap"), "{}", err2.message);
+
+        let err3 = backup_data_dir_with_wal_archive(&data, &backup, Some(&backup.join("arch")))
+            .expect_err("arch inside dst must fail");
+        assert!(err3.message.contains("overlap"), "{}", err3.message);
+
+        let err4 = archive_live_wal_snapshot(&data, data.join("nested_arch"))
+            .expect_err("archive_live_wal_snapshot overlap must fail");
+        assert!(err4.message.contains("overlap"), "{}", err4.message);
+
+        // Valid backup with wal_archive_dir archives the pending WAL generation cleanly.
+        let manifest = backup_data_dir_with_wal_archive(&data, &backup, Some(&archive))
+            .expect("backup with wal archive");
+        assert!(manifest.backup_lsn.is_some());
+        assert!(manifest.wal_generation.is_some());
+        assert!(manifest.timeline_id.is_some());
+        assert!(
+            !backup.join(WAL_ARCHIVE_CONFIG_FILE).exists(),
+            "backup must not copy rustsql.archive.json"
+        );
+
+        let report = verify_wal_archive_dir(&archive).expect("verify archive");
+        assert!(report.verified);
+        assert_eq!(report.segments.len(), 1);
+    }
+
+    #[test]
+    fn pitr_restore_enforces_live_wal_overlap_timeline_mismatch_and_min_next_gen() {
+        let root = TestTempDir::new("pitr_harden");
+        let data_a = root.path().join("data_a");
+        let backup_a = root.path().join("backup_a");
+        let arch_a = root.path().join("arch_a");
+        let data_b = root.path().join("data_b");
+        let arch_b = root.path().join("arch_b");
+
+        // Advance DB A to wal_generation >= 3 with small LSN, archiving gens 1 & 2.
+        {
+            let mut s = Session::with_owned_catalog(
+                SessionConfig::default(),
+                Catalog::open_with_config(
+                    &data_a,
+                    PersistentStoreConfig {
+                        wal_archive_dir: Some(arch_a.clone()),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .expect("open A"),
+            );
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.flush().expect("cp 1");
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            s.flush().expect("cp 2");
+        }
+        let manifest_a =
+            backup_data_dir_with_wal_archive(&data_a, &backup_a, Some(&arch_a)).expect("backup A");
+        let base_gen_a = manifest_a.wal_generation.expect("wal_generation");
+        assert!(base_gen_a >= 3);
+
+        // 1. Live WAL overlap check rejects target inside live WAL's parent dir.
+        let overlap_err = restore_backup_pitr(
+            &backup_a,
+            &arch_a,
+            data_a.join("nested_restore"),
+            &PitrRestoreOptions::latest().with_live_wal(data_a.join(WAL_FILE_NAME)),
+        )
+        .expect_err("target inside live WAL parent must fail");
+        assert!(
+            overlap_err.message.contains("live WAL directory"),
+            "{}",
+            overlap_err.message
+        );
+
+        // 2. M2: Restoring with 0 post-backup segments still advances next_wal_generation >= base_gen + 1.
+        let target_zero = root.path().join("target_zero");
+        let rep = restore_backup_pitr(
+            &backup_a,
+            &arch_a,
+            &target_zero,
+            &PitrRestoreOptions::latest(),
+        )
+        .expect("restore with only pre-backup segments");
+        assert_eq!(rep.recovery.segments_replayed, 0);
+        assert!(rep.recovery.next_wal_generation > base_gen_a);
+        assert!(!rep.new_timeline_id.is_empty());
+        assert_ne!(
+            Some(rep.new_timeline_id.as_str()),
+            manifest_a.timeline_id.as_deref()
+        );
+        let post_hdr =
+            WalHeader::decode_and_verify(&fs::read(target_zero.join(WAL_FILE_NAME)).expect("wal"))
+                .expect("hdr");
+        assert_eq!(post_hdr.wal_generation, rep.recovery.next_wal_generation);
+
+        // 3. H2: Separate timeline DB B (wal_generation = 1) committing past A's backup_lsn must fail closed!
+        {
+            let mut s = Session::with_owned_catalog(
+                SessionConfig::default(),
+                Catalog::open_with_config(
+                    &data_b,
+                    PersistentStoreConfig {
+                        wal_archive_dir: Some(arch_b.clone()),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .expect("open B"),
+            );
+            s.execute_one("CREATE TABLE other (id INT PRIMARY KEY)")
+                .expect("create B");
+            for i in 1..=12 {
+                s.execute_one(&format!("INSERT INTO other VALUES ({i})"))
+                    .expect("insert B");
+            }
+            // Test live WAL mismatch BEFORE flushing gen 1 of B.
+            let target_live_mismatch = root.path().join("target_live_mismatch");
+            let live_err = restore_backup_pitr(
+                &backup_a,
+                &arch_a,
+                &target_live_mismatch,
+                &PitrRestoreOptions::latest().with_live_wal(data_b.join(WAL_FILE_NAME)),
+            )
+            .expect_err("wrong-timeline live WAL must fail");
+            assert!(
+                live_err.message.contains("timeline mismatch"),
+                "{}",
+                live_err.message
+            );
+            assert!(!target_live_mismatch.exists());
+
+            // Flush B so gen 1 is archived in arch_b with last_commit_lsn > A's backup_lsn.
+            s.flush().expect("flush B");
+        }
+        let target_arch_mismatch = root.path().join("target_arch_mismatch");
+        let arch_err = restore_backup_pitr(
+            &backup_a,
+            &arch_b,
+            &target_arch_mismatch,
+            &PitrRestoreOptions::latest(),
+        )
+        .expect_err("wrong-timeline archived WAL must fail");
+        assert!(
+            arch_err.message.contains("timeline mismatch"),
+            "{}",
+            arch_err.message
+        );
+        assert!(!target_arch_mismatch.exists());
+    }
+
+    #[test]
+    fn manifest_timeline_id_roundtrip_and_legacy_target_time_rejection() {
+        let root = TestTempDir::new("manifest_tid");
+        let data = root.path().join("data");
+        let backup = root.path().join("backup");
+        let arch = root.path().join("arch");
+        let target = root.path().join("target");
+
+        {
+            let mut s = Session::open(&data).expect("open");
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            s.flush().expect("flush");
+        }
+        let manifest = backup_data_dir(&data, &backup).expect("backup");
+        let tid = manifest.timeline_id.clone().expect("timeline_id");
+        assert_eq!(tid.len(), 32);
+
+        let parsed = parse_manifest_json(&serialize_manifest_json(&manifest)).expect("roundtrip");
+        assert_eq!(parsed, manifest);
+
+        // Corrupt / zero timeline_id must be rejected on parse.
+        let bad_hex = serialize_manifest_json(&manifest).replace(&tid, "not-a-valid-hex");
+        assert!(parse_manifest_json(&bad_hex).is_err());
+        let zero_hex =
+            serialize_manifest_json(&manifest).replace(&tid, "00000000000000000000000000000000");
+        assert!(parse_manifest_json(&zero_hex).is_err());
+
+        // Legacy manifest without backup_ts_us must fail closed on TargetTimeUs.
+        let mut legacy_manifest = manifest.clone();
+        legacy_manifest.backup_ts_us = None;
+        fs::write(
+            backup.join(BACKUP_MANIFEST_FILE),
+            serialize_manifest_json(&legacy_manifest),
+        )
+        .expect("write legacy manifest");
+        fs::create_dir_all(&arch).expect("arch dir");
+        let err = restore_backup_pitr(
+            &backup,
+            &arch,
+            &target,
+            &PitrRestoreOptions::to_time_us(current_utc_datetime_us_precise(), true),
+        )
+        .expect_err("legacy backup without backup_ts_us must reject TargetTimeUs");
+        assert!(
+            err.message.contains("legacy backup without backup_ts_us"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn disable_wal_archiving_flushes_or_forces_cleanly() {
+        let root = TestTempDir::new("disable_arch");
+        let data = root.path().join("data");
+        let arch = root.path().join("arch");
+
+        // Uninitialized dir fails cleanly.
+        assert!(disable_wal_archiving(&data, false).is_err());
+
+        {
+            let mut s = Session::open(&data).expect("open");
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.flush().expect("flush");
+        }
+        // Idempotent when archiving is not enabled.
+        let noop = disable_wal_archiving(&data, false).expect("noop disable");
+        assert!(!noop.disabled);
+        assert!(noop.previous_archive_dir.is_none());
+
+        // Enable archiving via open_with_config, write without flushing, then disable cleanly.
+        {
+            let mut s = Session::with_owned_catalog(
+                SessionConfig::default(),
+                Catalog::open_with_config(
+                    &data,
+                    PersistentStoreConfig {
+                        wal_archive_dir: Some(arch.clone()),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .expect("open archiving"),
+            );
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            // Drop without flushing so pending WAL must be archived by disable_wal_archiving.
+        }
+        assert!(data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+        let rep = disable_wal_archiving(&data, false).expect("clean disable");
+        assert!(rep.disabled);
+        assert!(!rep.forced);
+        assert!(rep.previous_archive_dir.is_some());
+        assert!(!data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+        let arch_rep = verify_wal_archive_dir(&arch).expect("verify arch");
+        assert!(arch_rep.verified);
+        assert!(!arch_rep.segments.is_empty());
+
+        // Re-enable archiving and test --force break-glass disable.
+        {
+            let _cat = Catalog::open_with_config(
+                &data,
+                PersistentStoreConfig {
+                    wal_archive_dir: Some(arch.clone()),
+                    ..PersistentStoreConfig::default()
+                },
+            )
+            .expect("re-enable archiving");
+        }
+        assert!(data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+        let forced = disable_wal_archiving(&data, true).expect("force disable");
+        assert!(forced.disabled);
+        assert!(forced.forced);
+        assert!(!data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+    }
+
+    #[test]
+    fn restore_backup_forks_timeline_and_resets_wal() {
+        let root = TestTempDir::new("restore_fork");
+        let src = root.path().join("src");
+        let backup = root.path().join("backup");
+        let target = root.path().join("target");
+
+        {
+            let mut s = Session::open(&src).expect("open src");
+            s.execute_one("CREATE TABLE items (id INT PRIMARY KEY, label VARCHAR(32))")
+                .expect("create");
+            s.execute_one("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
+                .expect("insert");
+            s.flush().expect("flush");
+        }
+
+        let manifest = backup_data_dir(&src, &backup).expect("backup");
+        let orig_tid = manifest.timeline_id.clone().expect("source timeline_id");
+        let orig_wal_gen = manifest.wal_generation.expect("source wal_generation");
+
+        let report = restore_backup(&backup, &target).expect("restore");
+        assert!(report.verified);
+        assert_eq!(report.total_rows, 2);
+
+        let restored_sb = read_db_superblock(&target.join(DB_FILE_NAME)).expect("restored sb");
+        let restored_tid = format_timeline_id_hex(restored_sb.timeline_id)
+            .expect("restored DB must have non-zero timeline_id");
+        assert_ne!(
+            restored_tid, orig_tid,
+            "plain restore_backup must fork onto a distinct timeline_id"
+        );
+
+        let wal_bytes = fs::read(target.join(WAL_FILE_NAME)).expect("read restored wal");
+        assert_eq!(wal_bytes.len(), WAL_HEADER_SIZE);
+        let wal_hdr = WalHeader::decode_and_verify(&wal_bytes).expect("valid fresh WAL header");
+        assert!(wal_hdr.wal_generation >= 2);
+        assert!(wal_hdr.wal_generation > orig_wal_gen);
+
+        let mut reopened = Catalog::open(&target).expect("reopen restored");
+        reopened.verify_integrity().expect("integrity ok");
+        assert_eq!(
+            scan_catalog_table_rows(&mut reopened, "items")
+                .expect("scan")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn open_locked_readonly_catalog_enforces_shared_lock_and_zero_writes() {
+        let root = TestTempDir::new("locked_ro");
+        let data = root.path().join("data");
+
+        {
+            let mut s = Session::open(&data).expect("open");
+            s.execute_one("CREATE TABLE kv (k INT PRIMARY KEY, v VARCHAR(32))")
+                .expect("create");
+            s.execute_one("INSERT INTO kv VALUES (1, 'checkpointed')")
+                .expect("insert 1");
+            s.flush().expect("flush");
+            // Leave an uncheckpointed committed row in rustsql.wal to exercise the overlay!
+            s.execute_one("INSERT INTO kv VALUES (2, 'wal_only')")
+                .expect("insert 2");
+        }
+
+        let db_sha_before = sha256_file_hex(&data.join(DB_FILE_NAME)).expect("db sha");
+        let wal_sha_before = sha256_file_hex(&data.join(WAL_FILE_NAME)).expect("wal sha");
+
+        // Two concurrent shared read-only snapshots coexist and see both checkpointed and WAL rows.
+        {
+            let (mut cat1, rep1) =
+                open_locked_readonly_catalog(&data, 16).expect("first shared readonly open");
+            assert!(rep1.replayed_pages > 0);
+            let (mut cat2, _) =
+                open_locked_readonly_catalog(&data, 16).expect("second shared readonly open");
+            assert_eq!(
+                scan_catalog_table_rows(&mut cat1, "kv")
+                    .expect("scan 1")
+                    .len(),
+                2
+            );
+            assert_eq!(
+                scan_catalog_table_rows(&mut cat2, "kv")
+                    .expect("scan 2")
+                    .len(),
+                2
+            );
+
+            // Exclusive writer must fail closed while shared readers hold the lock.
+            let writer_err =
+                Catalog::open(&data).expect_err("exclusive writer must block on shared lock");
+            assert!(
+                writer_err.message.contains("already locked"),
+                "unexpected error: {}",
+                writer_err.message
+            );
+        }
+
+        // Source files must be byte-for-byte untouched.
+        assert_eq!(
+            sha256_file_hex(&data.join(DB_FILE_NAME)).expect("db sha after"),
+            db_sha_before
+        );
+        assert_eq!(
+            sha256_file_hex(&data.join(WAL_FILE_NAME)).expect("wal sha after"),
+            wal_sha_before
+        );
+
+        // Shared reader must fail closed while an exclusive writer holds the lock.
+        {
+            let _writer = Catalog::open(&data).expect("exclusive writer after readers dropped");
+            let ro_err = open_locked_readonly_catalog(&data, 16)
+                .expect_err("shared readonly open must block on exclusive lock");
+            assert!(
+                ro_err.message.contains("already locked"),
+                "unexpected error: {}",
+                ro_err.message
+            );
+        }
+
+        // Shared reader succeeds again once the exclusive writer drops.
+        let (mut cat3, _) =
+            open_locked_readonly_catalog(&data, 16).expect("shared open after writer drop");
+        assert_eq!(
+            scan_catalog_table_rows(&mut cat3, "kv")
+                .expect("scan 3")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn backup_rejects_overlap_with_persisted_wal_archive_under_lock() {
+        let root = TestTempDir::new("bkp_persisted_overlap");
+        let data = root.path().join("data");
+        let arch = root.path().join("arch");
+        let nested_in_arch = arch.join("nested_backup");
+        let disjoint_backup = root.path().join("backup_ok");
+
+        {
+            let mut s = Session::with_owned_catalog(
+                SessionConfig::default(),
+                Catalog::open_with_config(
+                    &data,
+                    PersistentStoreConfig {
+                        wal_archive_dir: Some(arch.clone()),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .expect("open archiving"),
+            );
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.execute_one("INSERT INTO t VALUES (1)").expect("insert");
+            // Drop without flushing so pending WAL remains unarchived before backup runs.
+        }
+        assert!(data.join(WAL_ARCHIVE_CONFIG_FILE).exists());
+        let wal_sha_before = sha256_file_hex(&data.join(WAL_FILE_NAME)).expect("wal sha");
+
+        // Plain `backup_data_dir` (wal_archive_dir = None) must load persisted rustsql.archive.json
+        // under the exclusive lock and reject overlap with `arch` BEFORE WAL recovery/recycle or creating dst!
+        let err = backup_data_dir(&data, &nested_in_arch)
+            .expect_err("backup inside persisted WAL archive must fail");
+        assert!(
+            err.message.contains("overlap"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(
+            !nested_in_arch.exists(),
+            "rejected backup must not create output directory"
+        );
+        assert_eq!(
+            sha256_file_hex(&data.join(WAL_FILE_NAME)).expect("wal sha unchanged"),
+            wal_sha_before,
+            "rejected backup must not touch or recycle source WAL"
+        );
+
+        let err_same =
+            backup_data_dir(&data, &arch).expect_err("backup equal to persisted archive must fail");
+        assert!(
+            err_same.message.contains("overlap"),
+            "unexpected error: {}",
+            err_same.message
+        );
+
+        // Disjoint backup target succeeds and archives pending WAL into persisted `arch`.
+        let manifest = backup_data_dir(&data, &disjoint_backup).expect("disjoint backup");
+        assert_eq!(manifest.total_rows, 1);
+        let arch_rep = verify_wal_archive_dir(&arch).expect("verify archive");
+        assert!(arch_rep.verified);
+        assert_eq!(arch_rep.segments.len(), 1);
+    }
+
+    #[test]
+    fn finalize_restore_marker_sync_failure_preserves_full_file_set_and_stays_consistent() {
+        let root = TestTempDir::new("finalize_marker_fail");
+        let src = root.path().join("src");
+        let dir = root.path().join("target");
+        fs::create_dir_all(&dir).expect("create target");
+
+        {
+            let mut srv = crate::server::LoopbackServer::bind(
+                crate::server::ServerConfig::new(0, "root", "rootpw", "app")
+                    .with_data_dir(src.clone()),
+            )
+            .expect("start seed server");
+            let mut s =
+                Session::with_shared_catalog(SessionConfig::default(), srv.catalog().clone());
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.execute_one("INSERT INTO t VALUES (42)").expect("insert");
+            s.flush().expect("flush");
+            srv.shutdown();
+        }
+        for name in ["rustsql.auth", WAL_FILE_NAME, DB_FILE_NAME] {
+            fs::copy(src.join(name), dir.join(name)).expect("copy file");
+        }
+
+        let marker_path = dir.join(RESTORE_IN_PROGRESS_MARKER);
+        let mut marker_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&marker_path)
+            .expect("create marker");
+        marker_file
+            .write_all(RESTORE_MARKER_IN_PROGRESS)
+            .expect("write in-progress");
+        marker_file.sync_all().expect("sync in-progress");
+
+        // Injected sync failure during final completion marker write must return Err AND leave
+        // every published file untouched.
+        let err = finalize_restore_marker(&marker_path, marker_file, |_| {
+            Err(std::io::Error::other("injected marker sync failure"))
+        })
+        .expect_err("marker sync failure must return Err");
+        assert!(
+            err.message
+                .contains("failed to durably mark restore completion"),
+            "unexpected error: {}",
+            err.message
+        );
+        for name in ["rustsql.auth", WAL_FILE_NAME, DB_FILE_NAME] {
+            assert!(
+                dir.join(name).exists(),
+                "published file '{name}' must never be deleted on marker sync failure"
+            );
+        }
+
+        // Complete marker bytes match the intact file set; non-complete bytes still fail closed.
+        let store =
+            crate::auth::AccountStore::open_existing(dir.join("rustsql.auth")).expect("accounts");
+        assert!(store.has_super_or_admin("root", crate::auth::DEFAULT_ACCOUNT_HOST));
+        let mut s = Session::open(&dir).expect("complete intact database opens cleanly");
+        let rows = s.execute_one("SELECT id FROM t").expect("select");
+        match rows {
+            QueryOutput::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(42)]]),
+            other => panic!("unexpected output: {other:?}"),
+        }
+
+        for non_complete in [RESTORE_MARKER_IN_PROGRESS, b"comp".as_slice()] {
+            fs::write(&marker_path, non_complete).expect("write non-complete marker");
+            let check_err =
+                check_restore_marker(&dir, false).expect_err("non-complete marker must fail");
+            assert!(
+                check_err.to_string().contains("incomplete restore"),
+                "unexpected check error: {check_err}"
+            );
+        }
     }
 }

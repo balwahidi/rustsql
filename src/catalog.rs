@@ -20,7 +20,7 @@ use crate::storage::tx::{
     StagedCommitTicket, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
 };
 use crate::storage::{
-    CatalogEntry, KeyedRow, PersistentStore, StoreStats, TableLayoutMode,
+    CatalogEntry, KeyedRow, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
     build_secondary_index_key, encode_raw_pk, select_layout_mode,
 };
 use crate::types::{ColumnMeta, ColumnType, Value, format_date, format_datetime};
@@ -1521,12 +1521,36 @@ impl Catalog {
         Self::open_storage(data_dir).map_err(SqlError::from)
     }
 
+    /// Opens or initializes a persistent catalog with explicit storage configuration.
+    pub fn open_with_config(
+        data_dir: impl AsRef<Path>,
+        config: PersistentStoreConfig,
+    ) -> Result<Self, SqlError> {
+        Ok(Self::from_persistent_store(
+            PersistentStore::open_with_config(data_dir, config)?,
+        ))
+    }
+
+    /// Opens or initializes a persistent catalog with explicit storage configuration, validating
+    /// the resolved effective WAL archive directory while holding `rustsql.lock` and before
+    /// opening the WAL, running recovery/checkpoints, or creating any archive directory.
+    pub(crate) fn open_with_config_checked<F>(
+        data_dir: impl AsRef<Path>,
+        config: PersistentStoreConfig,
+        validate_archive: F,
+    ) -> Result<Self, SqlError>
+    where
+        F: FnOnce(Option<&Path>) -> Result<(), StorageError>,
+    {
+        Ok(Self::from_persistent_store(
+            PersistentStore::open_with_config_checked(data_dir, config, validate_archive)?,
+        ))
+    }
+
     /// Opens or initializes a persistent catalog, preserving structured `StorageError` details.
     pub fn open_storage(data_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let store = PersistentStore::open(data_dir)?;
-        Ok(Self {
-            inner: CatalogInner::Persistent(Box::new(store)),
-        })
+        Ok(Self::from_persistent_store(store))
     }
 
     /// Wraps an already-opened `PersistentStore` inside a `Catalog`.
@@ -1538,6 +1562,12 @@ impl Catalog {
 
     pub fn is_persistent(&self) -> bool {
         matches!(self.inner, CatalogInner::Persistent(_))
+    }
+
+    /// Returns the effective WAL archive directory bound to this catalog's persistent store, if any.
+    pub fn effective_wal_archive_dir(&self) -> Option<&Path> {
+        self.persistent_store()
+            .and_then(PersistentStore::effective_wal_archive_dir)
     }
 
     pub fn persistent_store(&self) -> Option<&PersistentStore> {
@@ -2659,7 +2689,12 @@ impl SharedCatalog {
         let Some(_cp_guard) = wal.try_begin_checkpoint() else {
             return Ok(());
         };
-        self.run_checkpoint_inner(wal)
+        // If the automatic post-commit checkpoint fails, `run_checkpoint_inner` has already
+        // recorded the halt in both `PersistentStore` and `WalCoordinator` so `/readyz` flips to
+        // 503 and all future writes fail with `WalHalted`. The triggering write is already durably
+        // synced in WAL and visible in Pager, so do not misreport it as failed.
+        let _ = self.run_checkpoint_inner(wal);
+        Ok(())
     }
 
     /// Runs a synchronized 2-sync checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint` +
@@ -2681,7 +2716,17 @@ impl SharedCatalog {
         let did_flush = {
             let mut cat = self.lock();
             match cat.persistent_store_mut() {
-                Some(store) => store.checkpoint_flush_only(synced_lsn)?,
+                Some(store) => match store.checkpoint_flush_only(synced_lsn) {
+                    Ok(flushed) => flushed,
+                    Err(err) => {
+                        if !matches!(err, StorageError::WalHalted(_)) {
+                            let reason = err.to_string();
+                            store.mark_halted(reason.clone());
+                            wal.complete_halt(Vec::new(), reason);
+                        }
+                        return Err(err);
+                    }
+                },
                 None => false,
             }
         };
@@ -2689,7 +2734,13 @@ impl SharedCatalog {
             return Ok(());
         }
 
-        wal.record_checkpoint_and_recycle(synced_lsn)?;
+        if let Err(err) = wal.record_checkpoint_and_recycle(synced_lsn) {
+            let mut cat = self.lock();
+            if let Some(store) = cat.persistent_store_mut() {
+                store.mark_halted(err.to_string());
+            }
+            return Err(err);
+        }
         {
             let mut cat = self.lock();
             if let Some(store) = cat.persistent_store_mut() {

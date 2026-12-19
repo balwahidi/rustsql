@@ -11,7 +11,7 @@ use rustls::ServerConfig as RustlsServerConfig;
 
 use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::TlsServerConfig;
-use crate::catalog::SharedCatalog;
+use crate::catalog::{Catalog, SharedCatalog};
 use crate::error::SqlError;
 use crate::metrics_http::MetricsHttpServer;
 use crate::observability::{
@@ -21,6 +21,7 @@ use crate::protocol::{
     ConnectionContext, DEFAULT_MAX_PACKET_BYTES, ServerTelemetry, encode_err_packet,
     serve_connection, write_packet,
 };
+use crate::storage::PersistentStoreConfig;
 
 /// Default hard cap on concurrent authenticated/handshaking connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
@@ -44,6 +45,7 @@ pub struct ServerConfig {
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
     pub data_dir: Option<PathBuf>,
+    pub wal_archive_dir: Option<PathBuf>,
     // Stage 7: TLS configuration and query execution timeout budget.
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -71,6 +73,7 @@ impl fmt::Debug for ServerConfig {
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("data_dir", &self.data_dir)
+            .field("wal_archive_dir", &self.wal_archive_dir)
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)
             .field("tls_config_loaded", &self.tls_config.is_some())
@@ -99,6 +102,7 @@ impl ServerConfig {
             read_timeout: None,
             write_timeout: Some(Duration::from_secs(30)),
             data_dir: None,
+            wal_archive_dir: None,
             tls_cert: None,
             tls_key: None,
             tls_config: None,
@@ -126,6 +130,13 @@ impl ServerConfig {
 
     pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(data_dir.into());
+        self
+    }
+
+    /// Block R1: archives completed WAL generations into `dir` before checkpoint recycling
+    /// (requires `with_data_dir`).
+    pub fn with_wal_archive_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.wal_archive_dir = Some(dir.into());
         self
     }
 
@@ -212,8 +223,21 @@ impl LoopbackServer {
     /// set or an empty in-memory `SharedCatalog` otherwise.
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
         let catalog = match &config.data_dir {
-            Some(dir) => {
-                SharedCatalog::open(dir).map_err(|err| io::Error::other(err.to_string()))?
+            Some(dir) => SharedCatalog::from_catalog(
+                Catalog::open_with_config(
+                    dir,
+                    PersistentStoreConfig {
+                        wal_archive_dir: config.wal_archive_dir.clone(),
+                        ..PersistentStoreConfig::default()
+                    },
+                )
+                .map_err(|err| io::Error::other(err.to_string()))?,
+            ),
+            None if config.wal_archive_dir.is_some() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--wal-archive-dir requires --data-dir",
+                ));
             }
             None => SharedCatalog::new(),
         };

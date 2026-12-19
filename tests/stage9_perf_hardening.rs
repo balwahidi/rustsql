@@ -238,7 +238,7 @@ fn delta_wal_crash_matrix_torn_page_fpi_then_50_deltas_and_double_crash() {
     let target_pid: u32;
 
     {
-        let (mut session, _) = open_fault_session(&disk, cfg).unwrap();
+        let (mut session, _) = open_fault_session(&disk, cfg.clone()).unwrap();
         session
             .execute_one(
                 "CREATE TABLE stock (id INT PRIMARY KEY, item VARCHAR(64) NOT NULL, qty INT NOT NULL);",
@@ -345,7 +345,7 @@ fn delta_wal_crash_matrix_torn_page_fpi_then_50_deltas_and_double_crash() {
     // ------------------------------------------------------------------------
     {
         let d = disk.clone_snapshot();
-        let (mut reopened, report) = open_fault_session(&d, cfg).unwrap();
+        let (mut reopened, report) = open_fault_session(&d, cfg.clone()).unwrap();
         assert_eq!(report.replayed_txs, 51);
         assert!(report.replayed_pages >= 51);
         let got = read_stock_map(&mut reopened);
@@ -365,14 +365,14 @@ fn delta_wal_crash_matrix_torn_page_fpi_then_50_deltas_and_double_crash() {
         {
             let d = disk.clone_snapshot();
             d.arm_fail_db_write_after(crash_after);
-            let err = open_fault_session(&d, cfg).unwrap_err();
+            let err = open_fault_session(&d, cfg.clone()).unwrap_err();
             assert!(
                 matches!(err, StorageError::Io(_)),
                 "expected injected crash after {crash_after} writes, got {err:?}"
             );
             d.simulate_power_loss();
 
-            let (mut reopened, report) = open_fault_session(&d, cfg).unwrap();
+            let (mut reopened, report) = open_fault_session(&d, cfg.clone()).unwrap();
             assert_eq!(report.replayed_txs, 51);
             let got = read_stock_map(&mut reopened);
             assert_eq!(got, ledger);
@@ -387,11 +387,11 @@ fn delta_wal_crash_matrix_torn_page_fpi_then_50_deltas_and_double_crash() {
         {
             let d = disk.clone_snapshot();
             d.arm_fail_db_write_after(crash_after);
-            let err = open_fault_session(&d, cfg).unwrap_err();
+            let err = open_fault_session(&d, cfg.clone()).unwrap_err();
             assert!(matches!(err, StorageError::Io(_)));
             d.clear_faults();
 
-            let (mut reopened, report) = open_fault_session(&d, cfg).unwrap();
+            let (mut reopened, report) = open_fault_session(&d, cfg.clone()).unwrap();
             assert_eq!(report.replayed_txs, 51);
             let got = read_stock_map(&mut reopened);
             assert_eq!(got, ledger);
@@ -410,7 +410,7 @@ fn delta_wal_crash_matrix_torn_page_fpi_then_50_deltas_and_double_crash() {
         let interior_delta = data_frames[10]; // followed by 40+ committed frames!
         assert_eq!(interior_delta.1, WalFrameKind::PageDelta);
         d.flip_durable_wal_bit(interior_delta.0 + WAL_FRAME_HEADER_SIZE + 4, 0x04);
-        let err = open_fault_session(&d, cfg).unwrap_err();
+        let err = open_fault_session(&d, cfg.clone()).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -426,7 +426,7 @@ fn delta_wal_crash_matrix_torn_page_fpi_then_50_deltas_and_double_crash() {
         let last_delta = data_frames.last().unwrap();
         assert_eq!(last_delta.1, WalFrameKind::PageDelta);
         d.flip_durable_wal_bit(last_delta.0 + WAL_FRAME_HEADER_SIZE + 2, 0x10);
-        let err = open_fault_session(&d, cfg).unwrap_err();
+        let err = open_fault_session(&d, cfg.clone()).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -488,7 +488,7 @@ fn delta_wal_crash_matrix_torn_page_fpi_then_50_deltas_and_double_crash() {
         for (label, tail) in tail_cases {
             let d = disk.clone_snapshot();
             d.append_durable_wal(&tail);
-            let (mut reopened, report) = open_fault_session(&d, cfg).unwrap();
+            let (mut reopened, report) = open_fault_session(&d, cfg.clone()).unwrap();
             assert_eq!(
                 report.truncated_tail_bytes,
                 tail.len() as u64,
@@ -509,7 +509,7 @@ fn delta_wal_crash_matrix_torn_page_fpi_then_50_deltas_and_double_crash() {
     // ------------------------------------------------------------------------
     {
         let d = disk.clone_snapshot();
-        let (mut reopened, _) = open_fault_session(&d, cfg).unwrap();
+        let (mut reopened, _) = open_fault_session(&d, cfg.clone()).unwrap();
         reopened.flush().unwrap(); // Checkpoint + recycle WAL!
         assert_eq!(
             d.durable_wal_bytes().len(),
@@ -625,11 +625,12 @@ fn randomized_5000_op_fuzz_and_mixed_load_with_delta_wal_and_reopens() {
         max_cached_pages: 48, // Force frequent CLOCK evictions + warmups!
         max_tx_dirty_pages: 1024,
         checkpoint_wal_bytes: 512 * 1024, // Mix auto-checkpoints with explicit checkpoints & crashes
+        wal_archive_dir: None,
     };
 
     let mut rng = XorShift64::new(0x57A9_E900_D317_A009);
     let mut oracle: BTreeMap<i32, FuzzRow> = BTreeMap::new();
-    let (mut session, _) = open_fault_session(&disk, cfg).unwrap();
+    let (mut session, _) = open_fault_session(&disk, cfg.clone()).unwrap();
 
     session
         .execute_one(
@@ -881,7 +882,7 @@ fn randomized_5000_op_fuzz_and_mixed_load_with_delta_wal_and_reopens() {
             total_fpi_frames += m.wal_fpi_frames.saturating_sub(prev_m.wal_fpi_frames);
             drop(session);
             disk.simulate_power_loss();
-            let (mut reopened, _) = open_fault_session(&disk, cfg).unwrap();
+            let (mut reopened, _) = open_fault_session(&disk, cfg.clone()).unwrap();
             reopened
                 .with_catalog_mut(|c| c.verify_integrity().unwrap())
                 .unwrap();

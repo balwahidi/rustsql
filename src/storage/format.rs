@@ -396,6 +396,8 @@ pub struct Superblock {
     pub next_table_id: u32,
     pub generation: u64,
     pub checkpoint_lsn: u64,
+    /// Random 128-bit database timeline identifier (`[0; 16]` for legacy untimelined databases).
+    pub timeline_id: [u8; 16],
 }
 
 impl Superblock {
@@ -412,6 +414,7 @@ impl Superblock {
             next_table_id: 1,
             generation: 1,
             checkpoint_lsn: 0,
+            timeline_id: [0u8; 16],
         }
     }
 
@@ -437,6 +440,7 @@ impl Superblock {
         page[64..68].copy_from_slice(&self.next_table_id.to_le_bytes());
         page[68..76].copy_from_slice(&self.generation.to_le_bytes());
         page[76..84].copy_from_slice(&self.checkpoint_lsn.to_le_bytes());
+        page[84..100].copy_from_slice(&self.timeline_id);
 
         stamp_page_checksum(&mut page);
         page
@@ -482,6 +486,8 @@ impl Superblock {
         let checkpoint_lsn = u64::from_le_bytes([
             page[76], page[77], page[78], page[79], page[80], page[81], page[82], page[83],
         ]);
+        let mut timeline_id = [0u8; 16];
+        timeline_id.copy_from_slice(&page[84..100]);
 
         if total_pages == 0 {
             return Err(StorageError::CorruptPage {
@@ -540,6 +546,7 @@ impl Superblock {
                 next_table_id,
                 generation,
                 checkpoint_lsn,
+                timeline_id,
             },
             header,
         ))
@@ -568,6 +575,79 @@ impl Superblock {
         }
         Ok(sb)
     }
+}
+
+/// Generates a random non-zero 128-bit database timeline identifier using the OS CSPRNG.
+pub fn generate_timeline_id() -> [u8; 16] {
+    let mut id = [0u8; 16];
+    loop {
+        getrandom::getrandom(&mut id).expect("OS CSPRNG unavailable while generating timeline_id");
+        if id != [0u8; 16] {
+            return id;
+        }
+    }
+}
+
+/// Generates a random non-zero 128-bit database timeline identifier guaranteed to differ from
+/// `exclude`.
+pub fn generate_distinct_timeline_id(exclude: Option<[u8; 16]>) -> [u8; 16] {
+    loop {
+        let id = generate_timeline_id();
+        if Some(id) != exclude {
+            return id;
+        }
+    }
+}
+
+/// Formats a 128-bit timeline identifier as 32 lowercase ASCII hexadecimal characters, returning
+/// `None` when `id` is the all-zero legacy sentinel `[0u8; 16]`.
+pub fn format_timeline_id_hex(id: [u8; 16]) -> Option<String> {
+    use std::fmt::Write as _;
+
+    if id == [0u8; 16] {
+        return None;
+    }
+    let mut out = String::with_capacity(32);
+    for b in id {
+        let _ = write!(out, "{b:02x}");
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses exactly 32 ASCII hexadecimal characters into a non-zero `[u8; 16]` timeline identifier,
+/// failing closed with `StorageError::CorruptWal` on wrong length, invalid hex, or all-zero IDs.
+pub fn parse_timeline_id_hex(s: &str) -> Result<[u8; 16], StorageError> {
+    if s.len() != 32 || !s.is_ascii() {
+        return Err(StorageError::CorruptWal(format!(
+            "invalid timeline_id '{s}': expected 32 ASCII hex characters"
+        )));
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 16];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[idx * 2]).ok_or_else(|| {
+            StorageError::CorruptWal(format!("invalid hex character in timeline_id '{s}'"))
+        })?;
+        let lo = hex_nibble(bytes[idx * 2 + 1]).ok_or_else(|| {
+            StorageError::CorruptWal(format!("invalid hex character in timeline_id '{s}'"))
+        })?;
+        *slot = (hi << 4) | lo;
+    }
+    if out == [0u8; 16] {
+        return Err(StorageError::CorruptWal(
+            "invalid timeline_id: all-zero timeline_id is reserved for legacy databases".to_owned(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Encodes a signed `i8` into 1 byte whose lexicographic order equals signed ascending order.
@@ -2970,5 +3050,35 @@ mod tests {
         let mut pos = 0;
         let decoded = decode_index_col(&key, &mut pos, dec_type).unwrap();
         assert_eq!(decoded, Value::Decimal(DecimalVal::new(150, 2)));
+    }
+
+    #[test]
+    fn superblock_timeline_id_round_trip_and_hex_helpers() {
+        let legacy = Superblock::new_empty();
+        assert_eq!(legacy.timeline_id, [0u8; 16]);
+        assert_eq!(format_timeline_id_hex(legacy.timeline_id), None);
+        let legacy_page = legacy.encode_page();
+        let (decoded_legacy, _) = Superblock::decode_without_size_check(&legacy_page).unwrap();
+        assert_eq!(decoded_legacy.timeline_id, [0u8; 16]);
+
+        let tid_a = generate_timeline_id();
+        assert_ne!(tid_a, [0u8; 16]);
+        let tid_b = generate_distinct_timeline_id(Some(tid_a));
+        assert_ne!(tid_b, [0u8; 16]);
+        assert_ne!(tid_a, tid_b);
+
+        let hex_a = format_timeline_id_hex(tid_a).unwrap();
+        assert_eq!(hex_a.len(), 32);
+        assert_eq!(parse_timeline_id_hex(&hex_a).unwrap(), tid_a);
+        assert_eq!(parse_timeline_id_hex(&hex_a.to_uppercase()).unwrap(), tid_a);
+        assert!(parse_timeline_id_hex(&"0".repeat(32)).is_err());
+        assert!(parse_timeline_id_hex("abcd").is_err());
+        assert!(parse_timeline_id_hex(&"z".repeat(32)).is_err());
+
+        let mut sb = Superblock::new_empty();
+        sb.timeline_id = tid_a;
+        let page0 = sb.encode_page();
+        let (decoded, _) = Superblock::decode_without_size_check(&page0).unwrap();
+        assert_eq!(decoded.timeline_id, tid_a);
     }
 }
