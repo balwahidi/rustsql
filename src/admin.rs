@@ -1465,22 +1465,7 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
         {
             FkColKeyMode::Float
         } else if pcol.col_type.is_text_like() && ccol.col_type.is_text_like() {
-            if pcol.collation == ccol.collation {
-                FkColKeyMode::Text(pcol.collation)
-            } else {
-                let pa = crate::collation::DerivedCollation::new(
-                    pcol.collation,
-                    crate::collation::Coercibility::Implicit,
-                );
-                let cb = crate::collation::DerivedCollation::new(
-                    ccol.collation,
-                    crate::collation::Coercibility::Implicit,
-                );
-                match crate::collation::resolve_binary_collation(pa, cb, None) {
-                    Ok(d) => FkColKeyMode::Text(d.collation),
-                    Err(_) => FkColKeyMode::Other,
-                }
-            }
+            FkColKeyMode::Text(pcol.collation)
         } else {
             FkColKeyMode::Other
         }
@@ -1612,8 +1597,23 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
             let mut pcol_indices = Vec::with_capacity(fk.ref_columns.len());
             let mut pcol_names = Vec::with_capacity(fk.ref_columns.len());
             let mut missing_col = None;
-            for rc in &fk.ref_columns {
+            for (pos, rc) in fk.ref_columns.iter().enumerate() {
                 if let Some((pidx, pcol)) = parent_schema.find_column(rc) {
+                    // A forward reference can bypass DDL collation checks during import.
+                    if let Some(&idx) = fk.columns.get(pos) {
+                        let child = &child_schema.columns[idx];
+                        if child.col_type.is_text_like()
+                            && pcol.col_type.is_text_like()
+                            && child.collation != pcol.collation
+                        {
+                            return Err(SqlError::foreign_key_incompatible_types(
+                                &child.name,
+                                &parent_display,
+                                &pcol.name,
+                                None,
+                            ));
+                        }
+                    }
                     pcol_indices.push(pidx);
                     pcol_names.push(pcol.name.clone());
                 } else {

@@ -2604,3 +2604,49 @@ fn logical_dump_preserves_set_masks_and_rejects_unsupported_float_scale() {
     import_logical_sql(&mut restored, &dump).unwrap();
     assert_eq!(query_rows(&mut restored, sql), rows);
 }
+
+#[test]
+fn logical_dump_preserves_binary_table_in_case_insensitive_database() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "ALTER DATABASE `default` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE exact_keys (k VARCHAR(10) PRIMARY KEY) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+    );
+    exec_ok(&mut s, "INSERT INTO exact_keys VALUES ('A'),('a')");
+    let dump = s.with_catalog_mut(export_logical_sql).unwrap();
+    let mut restored = Session::new();
+    import_logical_sql(&mut restored, &dump).unwrap();
+    assert_eq!(
+        query_scalar(&mut restored, "SELECT COUNT(*) FROM exact_keys WHERE k='a'"),
+        Value::BigInt(1)
+    );
+    assert_eq!(
+        query_rows(&mut restored, "SELECT k FROM exact_keys ORDER BY k"),
+        vec![vec![Value::Text("A".into())], vec![Value::Text("a".into())]]
+    );
+}
+
+#[test]
+fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
+    let mut s = Session::new();
+    exec_ok(&mut s, "SET foreign_key_checks=0");
+    exec_ok(
+        &mut s,
+        "CREATE TABLE child (id INT PRIMARY KEY, p VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, FOREIGN KEY(p) REFERENCES parent(id))",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE parent (id VARCHAR(10) COLLATE utf8mb4_bin PRIMARY KEY)",
+    );
+    exec_ok(&mut s, "INSERT INTO parent VALUES ('a')");
+    exec_ok(&mut s, "INSERT INTO child VALUES (1, 'A')");
+    exec_ok(&mut s, "SET foreign_key_checks=1");
+    assert_eq!(
+        s.with_catalog_mut(verify_foreign_keys).unwrap_err().errno,
+        3780
+    );
+}

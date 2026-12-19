@@ -780,15 +780,12 @@ impl TableSchema {
         } else {
             String::new()
         };
-        let charset_tail = if self.default_collation != Collation::Utf8mb4Bin {
-            format!(
-                " DEFAULT CHARSET={} COLLATE={}",
-                self.default_collation.charset_name(),
-                self.default_collation.name()
-            )
-        } else {
-            String::new()
-        };
+        // Replaying this DDL may inherit a different database default, even for utf8mb4_bin.
+        let charset_tail = format!(
+            " DEFAULT CHARSET={} COLLATE={}",
+            self.default_collation.charset_name(),
+            self.default_collation.name()
+        );
         format!(
             "CREATE TABLE {} (\n{}\n){auto_inc_tail}{charset_tail}",
             quote_ident(&self.name),
