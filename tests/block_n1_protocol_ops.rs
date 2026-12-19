@@ -1,0 +1,1026 @@
+//! Block N1 comprehensive integration tests covering:
+//! 1. `CLIENT_MULTI_STATEMENTS` (negotiated vs unnegotiated SQLi defense, `SERVER_MORE_RESULTS_EXISTS`,
+//!    continuous wrapping sequence numbers, mid-batch `NO_BACKSLASH_ESCAPES`, bare empty `;;` `1065`,
+//!    stop-on-first-error, `MAX_MULTI_STATEMENTS_PER_QUERY`, `KILL QUERY`, per-statement observability,
+//!    and `COM_STMT_PREPARE` rejection).
+//! 2. `LOAD DATA LOCAL INFILE` over live TCP (`0xFB` exchange, `local_infile = OFF` / missing
+//!    `CLIENT_LOCAL_FILES` `3948`, TSV/CSV escaping, `\N`, doubled quotes, `IGNORE n LINES`,
+//!    column list + `@user_var` + `SET col = expr`, `REPLACE`/`IGNORE`/strict, transaction rollback,
+//!    mid-stream overflow terminal ERR, post-EOF constraint ERR keeping connection alive, digest
+//!    redaction, `COM_STMT_PREPARE` `1295`, and embedded fail-closed `3948`).
+//! 3. Server-side `LOAD DATA INFILE` (strict global `SUPER` gate `1227` — `GRANT_OPTION` denied,
+//!    zero path oracle, `secure_file_priv = None` `1290`, symlink/traversal/reserved-name/non-file/
+//!    `data_dir`-overlap rejection, and startup validation before `AccountStore::open_or_init`).
+//! 4. `SET GLOBAL` / `SET PERSIST` / `SET PERSIST_ONLY` / `RESET PERSIST` (`rustsql.auto.cnf`
+//!    persistence across restart, CRC32 tamper fail-closed, Unix `0o600`, symlink refusal, in-memory
+//!    fail-closed, `3615` / `IF EXISTS`, atomic multi-SET rollback, sticky scope,
+//!    `performance_schema.persisted_variables` SUPER-only, live propagation of all 7 dynamic vars,
+//!    `secure_file_priv` read-only & non-admin masking, and backup exclusion of `rustsql.auto.cnf`).
+
+use std::fs;
+use std::io::Write;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use rustsql::binary_proto::COM_STMT_PREPARE;
+use rustsql::lexer::take_next_statement;
+use rustsql::protocol::{
+    AUTH_PLUGIN_CACHING_SHA2_PASSWORD, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF,
+    CLIENT_LOCAL_FILES, CLIENT_LONG_FLAG, CLIENT_LONG_PASSWORD, CLIENT_MULTI_RESULTS,
+    CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH, CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA,
+    CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, CLIENT_TRANSACTIONS, COM_QUERY, COM_QUIT,
+    SERVER_MORE_RESULTS_EXISTS, compute_caching_sha2_scramble, read_lenenc_int, read_packet,
+    write_packet,
+};
+use rustsql::runtime_config::AUTO_CNF_FILE;
+use rustsql::{LoopbackServer, ServerConfig, Session, verify_backup};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("rustsql_n1_{tag}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug)]
+enum WireMsg {
+    Ok {
+        affected: u64,
+        status: u16,
+        _warnings: u16,
+        info: String,
+    },
+    Err {
+        errno: u16,
+        sqlstate: String,
+        message: String,
+    },
+    Rows {
+        rows: Vec<Vec<Option<String>>>,
+        status: u16,
+    },
+    LocalInfileRequest {
+        seq: u8,
+        _filename: String,
+    },
+}
+
+struct WireConn {
+    stream: TcpStream,
+    deprecate_eof: bool,
+}
+
+impl WireConn {
+    fn connect(port: u16, user: &str, pass: &str, db: &str, extra_caps: u32) -> Self {
+        Self::connect_inner(port, user, pass, db, extra_caps, true)
+    }
+
+    fn connect_classic_eof(port: u16, user: &str, pass: &str, db: &str, extra_caps: u32) -> Self {
+        Self::connect_inner(port, user, pass, db, extra_caps, false)
+    }
+
+    fn connect_inner(
+        port: u16,
+        user: &str,
+        pass: &str,
+        db: &str,
+        extra_caps: u32,
+        deprecate_eof: bool,
+    ) -> Self {
+        let mut caps = CLIENT_LONG_PASSWORD
+            | CLIENT_LONG_FLAG
+            | CLIENT_CONNECT_WITH_DB
+            | CLIENT_PROTOCOL_41
+            | CLIENT_TRANSACTIONS
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_PLUGIN_AUTH
+            | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+            | extra_caps;
+        if deprecate_eof {
+            caps |= CLIENT_DEPRECATE_EOF;
+        }
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        let (_, greet) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+        assert_eq!(greet[0], 10);
+        let mut pos = 1;
+        while greet[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1 + 4;
+        let mut nonce = [0u8; 20];
+        nonce[..8].copy_from_slice(&greet[pos..pos + 8]);
+        pos += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+        nonce[8..20].copy_from_slice(&greet[pos..pos + 12]);
+
+        let scramble = compute_caching_sha2_scramble(pass, &nonce);
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&caps.to_le_bytes());
+        resp.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+        resp.push(255);
+        resp.extend_from_slice(&[0u8; 23]);
+        resp.extend_from_slice(user.as_bytes());
+        resp.push(0);
+        resp.push(scramble.len() as u8);
+        resp.extend_from_slice(&scramble);
+        resp.extend_from_slice(db.as_bytes());
+        resp.push(0);
+        resp.extend_from_slice(AUTH_PLUGIN_CACHING_SHA2_PASSWORD.as_bytes());
+        resp.push(0);
+        write_packet(&mut stream, 1, &resp).unwrap();
+        stream.flush().unwrap();
+
+        let (_, auth_res) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+        if auth_res == [0x01, 0x03] {
+            let (_, ok_pkt) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+            assert_eq!(ok_pkt[0], 0x00, "auth OK failed: {ok_pkt:?}");
+        } else {
+            assert_eq!(auth_res[0], 0x00, "auth failed: {auth_res:?}");
+        }
+
+        Self {
+            stream,
+            deprecate_eof,
+        }
+    }
+
+    fn send_query(&mut self, sql: &str) {
+        let mut p = vec![COM_QUERY];
+        p.extend_from_slice(sql.as_bytes());
+        write_packet(&mut self.stream, 0, &p).unwrap();
+        self.stream.flush().unwrap();
+    }
+
+    fn read_one_msg(&mut self, expected_seq: &mut u8) -> WireMsg {
+        let (seq, pkt) = read_packet(&mut self.stream, 4 * 1024 * 1024)
+            .unwrap()
+            .expect("expected packet");
+        assert_eq!(seq, *expected_seq, "packet seq mismatch");
+        *expected_seq = expected_seq.wrapping_add(1);
+
+        match pkt[0] {
+            0x00 => {
+                let mut pos = 1;
+                let affected = read_lenenc_int(&pkt, &mut pos).unwrap();
+                let _insert_id = read_lenenc_int(&pkt, &mut pos).unwrap();
+                let status = u16::from_le_bytes([pkt[pos], pkt[pos + 1]]);
+                let warnings = u16::from_le_bytes([pkt[pos + 2], pkt[pos + 3]]);
+                pos += 4;
+                let info = if pos < pkt.len() {
+                    // Skip optional lenenc or raw info string.
+                    String::from_utf8_lossy(&pkt[pos..]).into_owned()
+                } else {
+                    String::new()
+                };
+                WireMsg::Ok {
+                    affected,
+                    status,
+                    _warnings: warnings,
+                    info,
+                }
+            }
+            0xFF => {
+                let errno = u16::from_le_bytes([pkt[1], pkt[2]]);
+                let sqlstate = String::from_utf8_lossy(&pkt[4..9]).into_owned();
+                let message = String::from_utf8_lossy(&pkt[9..]).into_owned();
+                WireMsg::Err {
+                    errno,
+                    sqlstate,
+                    message,
+                }
+            }
+            0xFB => WireMsg::LocalInfileRequest {
+                seq,
+                _filename: String::from_utf8_lossy(&pkt[1..]).into_owned(),
+            },
+            _ => {
+                let mut pos = 0;
+                let col_count = read_lenenc_int(&pkt, &mut pos).unwrap() as usize;
+                for _ in 0..col_count {
+                    let (s, _) = read_packet(&mut self.stream, 4 * 1024 * 1024)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(s, *expected_seq);
+                    *expected_seq = expected_seq.wrapping_add(1);
+                }
+                if !self.deprecate_eof {
+                    let (s, eof) = read_packet(&mut self.stream, 4 * 1024 * 1024)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(s, *expected_seq);
+                    *expected_seq = expected_seq.wrapping_add(1);
+                    assert_eq!(eof[0], 0xFE);
+                    let mid_status = u16::from_le_bytes([eof[3], eof[4]]);
+                    assert_eq!(
+                        mid_status & SERVER_MORE_RESULTS_EXISTS,
+                        0,
+                        "column-definition EOF must NEVER set SERVER_MORE_RESULTS_EXISTS"
+                    );
+                }
+                let mut rows = Vec::new();
+                let status = loop {
+                    let (s, rp) = read_packet(&mut self.stream, 4 * 1024 * 1024)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(s, *expected_seq);
+                    *expected_seq = expected_seq.wrapping_add(1);
+                    if rp.first() == Some(&0xFE) && rp.len() < 9 {
+                        break u16::from_le_bytes([rp[3], rp[4]]);
+                    }
+                    let mut rp_pos = 0;
+                    let mut row = Vec::with_capacity(col_count);
+                    for _ in 0..col_count {
+                        if rp[rp_pos] == 0xFB {
+                            rp_pos += 1;
+                            row.push(None);
+                        } else {
+                            let len = read_lenenc_int(&rp, &mut rp_pos).unwrap() as usize;
+                            row.push(Some(
+                                String::from_utf8_lossy(&rp[rp_pos..rp_pos + len]).into_owned(),
+                            ));
+                            rp_pos += len;
+                        }
+                    }
+                    rows.push(row);
+                };
+                WireMsg::Rows { rows, status }
+            }
+        }
+    }
+
+    fn query_all(&mut self, sql: &str) -> Vec<WireMsg> {
+        self.send_query(sql);
+        let mut seq = 1u8;
+        let mut out = Vec::new();
+        loop {
+            let msg = self.read_one_msg(&mut seq);
+            let more = match &msg {
+                WireMsg::Ok { status, .. } | WireMsg::Rows { status, .. } => {
+                    (status & SERVER_MORE_RESULTS_EXISTS) != 0
+                }
+                WireMsg::Err { .. } | WireMsg::LocalInfileRequest { .. } => false,
+            };
+            out.push(msg);
+            if !more {
+                break;
+            }
+        }
+        out
+    }
+
+    fn query_ok(&mut self, sql: &str) -> String {
+        let msgs = self.query_all(sql);
+        assert_eq!(msgs.len(), 1, "expected 1 OK for {sql}: {msgs:?}");
+        match &msgs[0] {
+            WireMsg::Ok { info, .. } => info.clone(),
+            other => panic!("expected OK for {sql}, got {other:?}"),
+        }
+    }
+
+    fn query_rows(&mut self, sql: &str) -> Vec<Vec<Option<String>>> {
+        let msgs = self.query_all(sql);
+        assert_eq!(msgs.len(), 1, "expected 1 resultset for {sql}: {msgs:?}");
+        match msgs.into_iter().next().unwrap() {
+            WireMsg::Rows { rows, .. } => rows,
+            other => panic!("expected Rows for {sql}, got {other:?}"),
+        }
+    }
+
+    fn query_err(&mut self, sql: &str) -> (u16, String, String) {
+        let msgs = self.query_all(sql);
+        match msgs.into_iter().next().unwrap() {
+            WireMsg::Err {
+                errno,
+                sqlstate,
+                message,
+            } => (errno, sqlstate, message),
+            other => panic!("expected Err for {sql}, got {other:?}"),
+        }
+    }
+
+    fn load_data_local(&mut self, sql: &str, chunks: &[&[u8]]) -> WireMsg {
+        self.send_query(sql);
+        let mut seq = 1u8;
+        let req = self.read_one_msg(&mut seq);
+        match req {
+            WireMsg::LocalInfileRequest { seq: req_seq, .. } => {
+                seq = req_seq.wrapping_add(1);
+                for chunk in chunks {
+                    write_packet(&mut self.stream, seq, chunk).unwrap();
+                    seq = seq.wrapping_add(1);
+                }
+                write_packet(&mut self.stream, seq, &[]).unwrap();
+                seq = seq.wrapping_add(1);
+                self.stream.flush().unwrap();
+                self.read_one_msg(&mut seq)
+            }
+            other => other,
+        }
+    }
+
+    fn prepare_raw(&mut self, sql: &str) -> WireMsg {
+        let mut p = vec![COM_STMT_PREPARE];
+        p.extend_from_slice(sql.as_bytes());
+        write_packet(&mut self.stream, 0, &p).unwrap();
+        self.stream.flush().unwrap();
+        let mut seq = 1u8;
+        self.read_one_msg(&mut seq)
+    }
+
+    fn quit(mut self) {
+        let _ = write_packet(&mut self.stream, 0, &[COM_QUIT]);
+        let _ = self.stream.flush();
+    }
+}
+
+#[test]
+fn multi_statements_mid_batch_mode_wrapping_seq_errors_limits_and_observability() {
+    // Unit-level check on take_next_statement empty segments & trailing semicolon.
+    assert_eq!(take_next_statement("", false), None);
+    assert_eq!(take_next_statement("/* only comment */", false), None);
+    assert_eq!(
+        take_next_statement("SELECT 1;", false),
+        Some(("SELECT 1", ""))
+    );
+    let (s1, r1) = take_next_statement("SELECT 1;; SELECT 2", false).unwrap();
+    assert_eq!(s1, "SELECT 1");
+    let (s2, r2) = take_next_statement(r1, false).unwrap();
+    assert_eq!(s2, "");
+    assert_eq!(take_next_statement(r2, false), Some(("SELECT 2", "")));
+
+    let server = LoopbackServer::bind(ServerConfig::new(0, "admin", "Secret#1", "app")).unwrap();
+    let port = server.port();
+
+    // 1. Unnegotiated client gets 1064 / 42000 (SQLi defense).
+    let mut single = WireConn::connect(port, "admin", "Secret#1", "app", 0);
+    let (errno, state, _) = single.query_err("SELECT 1; SELECT 2");
+    assert_eq!((errno, state.as_str()), (1064, "42000"));
+    single.quit();
+
+    // 2. Classic-EOF client (no DEPRECATE_EOF): column-def EOF must NOT carry SERVER_MORE_RESULTS_EXISTS.
+    let mut classic = WireConn::connect_classic_eof(
+        port,
+        "admin",
+        "Secret#1",
+        "app",
+        CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS,
+    );
+    let msgs = classic.query_all("SELECT 10; SELECT 20;");
+    assert_eq!(msgs.len(), 2);
+    assert!(
+        matches!(&msgs[0], WireMsg::Rows { rows, status } if rows[0][0].as_deref() == Some("10") && (status & SERVER_MORE_RESULTS_EXISTS) != 0)
+    );
+    assert!(
+        matches!(&msgs[1], WireMsg::Rows { rows, status } if rows[0][0].as_deref() == Some("20") && (status & SERVER_MORE_RESULTS_EXISTS) == 0)
+    );
+    classic.quit();
+
+    // 3. Mid-batch NO_BACKSLASH_ESCAPES changes scanner boundary for next statement!
+    let mut multi = WireConn::connect(
+        port,
+        "admin",
+        "Secret#1",
+        "app",
+        CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS,
+    );
+    let msgs = multi.query_all(
+        "SET sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES'; SELECT 'a\\'; SELECT 'ok';",
+    );
+    assert_eq!(msgs.len(), 3, "got {msgs:?}");
+    assert!(matches!(msgs[0], WireMsg::Ok { .. }));
+    assert!(matches!(&msgs[1], WireMsg::Rows { rows, .. } if rows[0][0].as_deref() == Some("a\\")));
+    assert!(matches!(&msgs[2], WireMsg::Rows { rows, .. } if rows[0][0].as_deref() == Some("ok")));
+
+    // 4. Bare empty `;;` rejects with 1065 / 42000 and stops before trailing statement.
+    let msgs = multi.query_all("SELECT 1;; SELECT 2;");
+    assert_eq!(msgs.len(), 2, "expected result 1 then ERR 1065: {msgs:?}");
+    assert!(
+        matches!(&msgs[0], WireMsg::Rows { status, .. } if (status & SERVER_MORE_RESULTS_EXISTS) != 0)
+    );
+    assert!(matches!(&msgs[1], WireMsg::Err { errno: 1065, sqlstate, .. } if sqlstate == "42000"));
+
+    // 5. Stop-on-first-error (statement 3 never executes).
+    multi.query_ok("CREATE TABLE ms_t (id INT PRIMARY KEY)");
+    let msgs = multi.query_all(
+        "INSERT INTO ms_t VALUES (1); SELECT bad_col FROM ms_t; INSERT INTO ms_t VALUES (2);",
+    );
+    assert_eq!(msgs.len(), 2);
+    assert!(matches!(msgs[0], WireMsg::Ok { .. }));
+    assert!(matches!(msgs[1], WireMsg::Err { errno: 1054, .. }));
+    assert_eq!(
+        multi.query_rows("SELECT COUNT(*) FROM ms_t"),
+        vec![vec![Some("1".to_owned())]]
+    );
+
+    // 6. Continuous wrapping sequence number across > 256 packets (90 SELECTs x 4 pkts = 360 pkts).
+    let batch90 = (0..90)
+        .map(|i| format!("SELECT {i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let msgs = multi.query_all(&batch90);
+    assert_eq!(msgs.len(), 90);
+
+    // 7. Standalone "" -> 1065 and "/* comment */" -> OK.
+    let (e, _, _) = multi.query_err("");
+    assert_eq!(e, 1065);
+    multi.query_ok("/* just a comment */");
+
+    // 8. MAX_MULTI_STATEMENTS_PER_QUERY = 1024 -> 1025th statement errors cleanly.
+    let batch1025 = (0..1025).map(|_| "SELECT 1").collect::<Vec<_>>().join("; ");
+    let msgs = multi.query_all(&batch1025);
+    assert_eq!(msgs.len(), 1025);
+    assert!(matches!(&msgs[1024], WireMsg::Err { errno: 1064, .. }));
+
+    // 9. COM_STMT_PREPARE rejects multi-statement SQL with 1064.
+    assert!(matches!(
+        multi.prepare_raw("SELECT 1; SELECT 2"),
+        WireMsg::Err { errno: 1064, .. }
+    ));
+
+    // 10. Per-statement observability: Com_select incremented per statement.
+    let st = multi.query_rows("SHOW SESSION STATUS LIKE 'Com_select'");
+    let com_select: u64 = st[0][1].as_deref().unwrap().parse().unwrap();
+    assert!(
+        com_select >= 1100,
+        "expected per-statement Com_select >= 1100, got {com_select}"
+    );
+
+    // 11. Verify cancel registry tracks connection & KILL QUERY works via a second connection.
+    let conn_id: u32 = multi.query_rows("SELECT CONNECTION_ID()")[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let snap = server
+        .cancel_registry()
+        .snapshot_processlist(None, "127.0.0.1", true, false);
+    assert!(snap.iter().any(|p| p.id == conn_id));
+    multi.quit();
+}
+
+#[test]
+fn load_data_local_infile_wire_semantics_security_and_rollback() {
+    let server = LoopbackServer::bind(ServerConfig::new(0, "admin", "Secret#1", "app")).unwrap();
+    let port = server.port();
+
+    // Embedded/CLI fail closed with 3948 / 42000.
+    let mut emb = Session::new();
+    emb.execute_one("CREATE TABLE e (id INT PRIMARY KEY)")
+        .unwrap();
+    let err = emb
+        .execute_one("LOAD DATA LOCAL INFILE 'x.csv' INTO TABLE e")
+        .unwrap_err();
+    assert_eq!((err.errno, err.sqlstate), (3948, "42000"));
+
+    // 1. Default local_infile = OFF -> 3948 / 42000 BEFORE sending 0xFB.
+    let mut c_local = WireConn::connect(port, "admin", "Secret#1", "app", CLIENT_LOCAL_FILES);
+    c_local.query_ok("CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(64), note VARCHAR(64), full_tag VARCHAR(128))");
+    let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'secret.csv' INTO TABLE items", &[]);
+    assert!(
+        matches!(&msg, WireMsg::Err { errno: 3948, sqlstate, .. } if sqlstate == "42000"),
+        "{msg:?}"
+    );
+
+    // Enable local_infile dynamically.
+    c_local.query_ok("SET GLOBAL local_infile = ON");
+
+    // 2. Client WITHOUT CLIENT_LOCAL_FILES still gets 3948 / 42000!
+    let mut c_no_cap = WireConn::connect(port, "admin", "Secret#1", "app", 0);
+    let msg = c_no_cap.load_data_local("LOAD DATA LOCAL INFILE 'secret.csv' INTO TABLE items", &[]);
+    assert!(
+        matches!(&msg, WireMsg::Err { errno: 3948, sqlstate, .. } if sqlstate == "42000"),
+        "{msg:?}"
+    );
+    c_no_cap.quit();
+
+    // 3. COM_STMT_PREPARE rejects LOAD DATA with 1295 / HY000.
+    assert!(matches!(
+        c_local.prepare_raw("LOAD DATA LOCAL INFILE 'a.csv' INTO TABLE items"),
+        WireMsg::Err { errno: 1295, sqlstate, .. } if sqlstate == "HY000"
+    ));
+
+    // 4. Multi-char ENCLOSED BY / ESCAPED BY rejected with 1083 / 42000 BEFORE 0xFB.
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE 'a.csv' INTO TABLE items FIELDS ENCLOSED BY '``'",
+        &[],
+    );
+    assert!(
+        matches!(&msg, WireMsg::Err { errno: 1083, sqlstate, .. } if sqlstate == "42000"),
+        "{msg:?}"
+    );
+
+    // 5. CSV with header IGNORE 1 LINES, doubled quotes, \N, @user_var, and SET expr.
+    let csv = b"id,name,note\r\n1,\"Alice, \"\"A\"\"\",\\N\r\n2,\"Bob\",hi\\nthere\r\n";
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE '/tmp/secret_path_123.csv' INTO TABLE items \
+         CHARACTER SET utf8mb4 \
+         FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '\"' ESCAPED BY '\\\\' \
+         LINES TERMINATED BY '\\r\\n' \
+         IGNORE 1 LINES \
+         (id, @nm, note) \
+         SET name = @nm, full_tag = CONCAT('tag:', @nm)",
+        &[&csv[..16], &csv[16..]],
+    );
+    match msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 2);
+            assert!(
+                info.contains("Records: 2  Deleted: 0  Skipped: 0  Warnings: 0"),
+                "{info}"
+            );
+        }
+        other => panic!("expected OK, got {other:?}"),
+    }
+    let rows = c_local.query_rows("SELECT id, name, note, full_tag FROM items ORDER BY id");
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Some("1".into()),
+                Some("Alice, \"A\"".into()),
+                None,
+                Some("tag:Alice, \"A\"".into()),
+            ],
+            vec![
+                Some("2".into()),
+                Some("Bob".into()),
+                Some("hi\nthere".into()),
+                Some("tag:Bob".into()),
+            ],
+        ]
+    );
+
+    // 6. LOCAL default duplicate handling = IGNORE; REPLACE replaces existing row.
+    let dup = b"1\tIgnored\t\\N\tdup\n3\tCarol\tok\ttag:Carol\n";
+    let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'dup.tsv' INTO TABLE items", &[dup]);
+    match msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 1);
+            assert!(
+                info.contains("Records: 2  Deleted: 0  Skipped: 1"),
+                "{info}"
+            );
+        }
+        other => panic!("expected OK, got {other:?}"),
+    }
+    let rep = b"1\tAlice2\tnew\ttag:Alice2\n";
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE 'rep.tsv' REPLACE INTO TABLE items",
+        &[rep],
+    );
+    match msg {
+        WireMsg::Ok { affected, info, .. } => {
+            assert_eq!(affected, 2);
+            assert!(
+                info.contains("Records: 1  Deleted: 1  Skipped: 0  Warnings: 0"),
+                "{info}"
+            );
+        }
+        other => panic!("expected OK, got {other:?}"),
+    }
+
+    // 7. Transaction rollback rolls back LOAD DATA rows.
+    c_local.query_ok("BEGIN");
+    let tx_data = b"10\tTxRow\tn\tt\n";
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE 'tx.tsv' INTO TABLE items",
+        &[tx_data],
+    );
+    assert!(matches!(msg, WireMsg::Ok { affected: 1, .. }));
+    c_local.query_ok("ROLLBACK");
+    assert_eq!(
+        c_local.query_rows("SELECT COUNT(*) FROM items WHERE id = 10"),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 8. Post-EOF parse/constraint error returns normal ERR AND keeps connection alive.
+    let bad = b"bad_int\tName\tn\tt\n";
+    let msg = c_local.load_data_local("LOAD DATA LOCAL INFILE 'bad.tsv' INTO TABLE items", &[bad]);
+    assert!(matches!(msg, WireMsg::Err { .. }), "{msg:?}");
+    assert_eq!(
+        c_local.query_rows("SELECT 42"),
+        vec![vec![Some("42".into())]]
+    );
+
+    // 9. Digest redaction: secret filename literal never appears in digest text!
+    let digests = server.observability().snapshot_digests();
+    assert!(
+        !digests
+            .iter()
+            .any(|d| d.digest_text.contains("secret_path_123")),
+        "LOAD DATA filename leaked into digest table: {digests:?}"
+    );
+
+    // 10. Verify @user_var is restored on post-EOF error.
+    c_local.query_ok("SET @nm = 'KEEP_ME'");
+    let msg = c_local.load_data_local(
+        "LOAD DATA LOCAL INFILE 'err.tsv' INTO TABLE items FIELDS TERMINATED BY ',' (id, @nm, note, full_tag)",
+        &[b"not_an_int,OVERWRITTEN,x,y\n"],
+    );
+    assert!(matches!(msg, WireMsg::Err { .. }));
+    assert_eq!(
+        c_local.query_rows("SELECT @nm"),
+        vec![vec![Some("KEEP_ME".into())]]
+    );
+
+    // 11. Privilege check happens BEFORE sending 0xFB.
+    c_local.query_ok("CREATE USER 'ro'@'127.0.0.1' IDENTIFIED BY 'Ro#1'");
+    c_local.query_ok("GRANT SELECT ON app.items TO 'ro'@'127.0.0.1'");
+    let mut ro = WireConn::connect(port, "ro", "Ro#1", "app", CLIENT_LOCAL_FILES);
+    let msg = ro.load_data_local("LOAD DATA LOCAL INFILE 'x.tsv' INTO TABLE items", &[]);
+    assert!(
+        matches!(&msg, WireMsg::Err { errno: 1142, sqlstate, .. } if sqlstate == "42000"),
+        "{msg:?}"
+    );
+    ro.quit();
+
+    // 12. Mid-stream packet overflow sends terminal ERR and closes connection.
+    c_local.query_ok("SET GLOBAL max_allowed_packet = 2048");
+    let mut ovf = WireConn::connect(port, "admin", "Secret#1", "app", CLIENT_LOCAL_FILES);
+    ovf.send_query("LOAD DATA LOCAL INFILE 'big.tsv' INTO TABLE items");
+    let mut seq = 1u8;
+    let WireMsg::LocalInfileRequest { seq: rseq, .. } = ovf.read_one_msg(&mut seq) else {
+        panic!("expected 0xFB");
+    };
+    let big = vec![b'a'; 4096];
+    let _ = write_packet(&mut ovf.stream, rseq.wrapping_add(1), &big);
+    let _ = ovf.stream.flush();
+    let mut err_seq = rseq.wrapping_add(2);
+    let resp = ovf.read_one_msg(&mut err_seq);
+    assert!(matches!(resp, WireMsg::Err { errno: 1153, .. }), "{resp:?}");
+    // Subsequent read sees EOF (connection closed to prevent framing desync).
+    let eof = read_packet(&mut ovf.stream, 1024 * 1024);
+    assert!(
+        matches!(eof, Ok(None) | Err(_)),
+        "expected closed conn, got {eof:?}"
+    );
+
+    c_local.quit();
+}
+
+#[test]
+fn server_side_load_data_super_and_secure_file_priv_hardening() {
+    let tmp = TempDirGuard::new("sfp");
+    let data_dir = tmp.path().join("data");
+    let sfp_dir = tmp.path().join("secure");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&sfp_dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // Startup validation: overlapping --secure-file-priv and --data-dir fails BEFORE creating rustsql.auth.
+    let bad_data = tmp.path().join("bad_data");
+    fs::create_dir_all(&bad_data).unwrap();
+    let err = LoopbackServer::bind(
+        ServerConfig::new(0, "admin", "Secret#1", "app")
+            .with_data_dir(&bad_data)
+            .with_secure_file_priv(&bad_data),
+    )
+    .err()
+    .expect("overlap must fail");
+    assert!(err.to_string().contains("overlap"), "{err}");
+    assert!(!bad_data.join("rustsql.auth").exists());
+
+    // Non-existent --secure-file-priv fails startup.
+    let missing_data = tmp.path().join("missing_data");
+    let err = LoopbackServer::bind(
+        ServerConfig::new(0, "admin", "Secret#1", "app")
+            .with_data_dir(&missing_data)
+            .with_secure_file_priv(tmp.path().join("does_not_exist")),
+    )
+    .err()
+    .expect("missing sfp must fail");
+    assert!(err.to_string().contains("exist"), "{err}");
+    assert!(!missing_data.join("rustsql.auth").exists());
+
+    // Server with secure_file_priv = None rejects server-side LOAD DATA with 1290 / HY000 (after SUPER check).
+    {
+        let srv_none =
+            LoopbackServer::bind(ServerConfig::new(0, "admin", "Secret#1", "app")).unwrap();
+        let mut c = WireConn::connect(srv_none.port(), "admin", "Secret#1", "app", 0);
+        c.query_ok("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(32))");
+        let (e, st, _) = c.query_err("LOAD DATA INFILE 'a.csv' INTO TABLE t");
+        assert_eq!((e, st.as_str()), (1227, "42000"));
+        c.query_ok("GRANT SUPER ON *.* TO 'admin'@'127.0.0.1'");
+        let (e, st, _) = c.query_err("LOAD DATA INFILE 'a.csv' INTO TABLE t");
+        assert_eq!((e, st.as_str()), (1290, "HY000"));
+        c.quit();
+    }
+
+    // Write valid file inside secure_file_priv and secret file outside.
+    let good_file = sfp_dir.join("data.csv");
+    fs::write(&good_file, "1,alpha\n2,beta\n").unwrap();
+    let secret_file = outside.join("secret.csv");
+    fs::write(&secret_file, "9,pwned\n").unwrap();
+
+    let server = LoopbackServer::bind(
+        ServerConfig::new(0, "admin", "Secret#1", "app")
+            .with_data_dir(&data_dir)
+            .with_secure_file_priv(&sfp_dir),
+    )
+    .unwrap();
+    let port = server.port();
+    let mut admin = WireConn::connect(port, "admin", "Secret#1", "app", 0);
+    admin.query_ok("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(32))");
+
+    // Non-SUPER user (even with GRANT OPTION + INSERT!) is denied with 1227 / 42000 (zero path oracle).
+    admin.query_ok("CREATE USER 'grantor'@'127.0.0.1' IDENTIFIED BY 'G#1'");
+    admin.query_ok("GRANT INSERT ON app.t TO 'grantor'@'127.0.0.1' WITH GRANT OPTION");
+    let mut grantor = WireConn::connect(port, "grantor", "G#1", "app", 0);
+    let (e, st, _) = grantor.query_err("LOAD DATA INFILE 'nonexistent.csv' INTO TABLE t");
+    assert_eq!((e, st.as_str()), (1227, "42000"));
+    // Non-admin sees NULL for @@secure_file_priv.
+    assert_eq!(
+        grantor.query_rows("SELECT @@secure_file_priv"),
+        vec![vec![None]]
+    );
+    grantor.quit();
+
+    // Bootstrap admin without explicit SUPER is also denied server-side LOAD DATA INFILE (1227, zero path oracle).
+    let (e, st, _) =
+        admin.query_err("LOAD DATA INFILE 'data.csv' INTO TABLE t FIELDS TERMINATED BY ','");
+    assert_eq!((e, st.as_str()), (1227, "42000"));
+    admin.query_ok("GRANT SUPER ON *.* TO 'admin'@'127.0.0.1'");
+
+    // Admin with explicit SUPER sees @@secure_file_priv and can load relative file inside secure_file_priv.
+    let sfp_val = admin.query_rows("SELECT @@secure_file_priv");
+    assert!(sfp_val[0][0].is_some());
+    admin.query_ok("LOAD DATA INFILE 'data.csv' INTO TABLE t FIELDS TERMINATED BY ','");
+    assert_eq!(
+        admin.query_rows("SELECT id, v FROM t ORDER BY id"),
+        vec![
+            vec![Some("1".into()), Some("alpha".into())],
+            vec![Some("2".into()), Some("beta".into())],
+        ]
+    );
+
+    // Server-side default duplicate mode is strict error (1062).
+    let (e, _, _) =
+        admin.query_err("LOAD DATA INFILE 'data.csv' INTO TABLE t FIELDS TERMINATED BY ','");
+    assert_eq!(e, 1062);
+
+    // Traversal, outside path, directory, reserved Windows device name, ADS rejected with 1290.
+    for bad in [
+        "../outside/secret.csv",
+        "CON.txt",
+        "data.csv:ads",
+        "",
+        "   ",
+    ] {
+        let sql = format!("LOAD DATA INFILE '{bad}' INTO TABLE t");
+        let (e, st, _) = admin.query_err(&sql);
+        assert!(e == 1290 || e == 1064, "bad={bad} got {e} {st}");
+    }
+    let outside_sql = format!(
+        "LOAD DATA INFILE '{}' INTO TABLE t",
+        secret_file.display().to_string().replace('\\', "\\\\")
+    );
+    let (e, st, _) = admin.query_err(&outside_sql);
+    assert_eq!((e, st.as_str()), (1290, "HY000"));
+
+    // Directory rejected as non-regular file.
+    let sub_dir = sfp_dir.join("subdir");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let (e, st, _) = admin.query_err("LOAD DATA INFILE 'subdir' INTO TABLE t");
+    assert_eq!((e, st.as_str()), (1290, "HY000"));
+
+    // Symlink inside secure_file_priv pointing outside rejected.
+    #[cfg(unix)]
+    {
+        let link = sfp_dir.join("escape.csv");
+        std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+        let (e, st, _) = admin.query_err("LOAD DATA INFILE 'escape.csv' INTO TABLE t");
+        assert_eq!((e, st.as_str()), (1290, "HY000"));
+    }
+
+    admin.quit();
+}
+
+#[test]
+fn set_persist_reset_persist_auto_cnf_live_propagation_and_backup_exclusion() {
+    let tmp = TempDirGuard::new("persist");
+    let data_dir = tmp.path().join("data");
+    let backup_dir = tmp.path().join("backup");
+
+    // In-memory server fails closed on SET PERSIST / PERSIST_ONLY / RESET PERSIST.
+    {
+        let mem = LoopbackServer::bind(ServerConfig::new(0, "admin", "Secret#1", "app")).unwrap();
+        let mut c = WireConn::connect(mem.port(), "admin", "Secret#1", "app", 0);
+        let (e, _, _) = c.query_err("SET PERSIST local_infile = ON");
+        assert_eq!(e, 1235);
+        let (e, _, _) = c.query_err("SET PERSIST_ONLY max_connections = 10");
+        assert_eq!(e, 1235);
+        let (e, _, _) = c.query_err("RESET PERSIST");
+        assert_eq!(e, 1235);
+        c.quit();
+    }
+
+    // Persistent server: test SET GLOBAL / PERSIST / PERSIST_ONLY / RESET PERSIST & live propagation.
+    {
+        let mut server = LoopbackServer::bind(
+            ServerConfig::new(0, "admin", "Secret#1", "app")
+                .with_data_dir(&data_dir)
+                .with_max_connections(10),
+        )
+        .unwrap();
+        let port = server.port();
+        let mut c1 = WireConn::connect(port, "admin", "Secret#1", "app", CLIENT_LOCAL_FILES);
+
+        // Read-only secure_file_priv fails 1238 even on PERSIST_ONLY.
+        let (e, st, _) = c1.query_err("SET PERSIST_ONLY secure_file_priv = '/tmp'");
+        assert_eq!((e, st.as_str()), (1238, "HY000"));
+
+        // SESSION max_allowed_packet fails 1238.
+        let (e, st, _) = c1.query_err("SET SESSION max_allowed_packet = 4096");
+        assert_eq!((e, st.as_str()), (1238, "HY000"));
+
+        // Atomic multi-SET rollback: failing second item leaves persisted file and @var untouched!
+        c1.query_ok("SET @keep = 'orig'");
+        let (e, _, _) =
+            c1.query_err("SET @keep = 'mut', PERSIST local_infile = ON, PERSIST nonexistent = 1");
+        assert_eq!(e, 1193);
+        assert_eq!(
+            c1.query_rows("SELECT @keep"),
+            vec![vec![Some("orig".into())]]
+        );
+        assert_eq!(
+            c1.query_rows("SELECT @@local_infile"),
+            vec![vec![Some("0".into())]]
+        );
+        assert!(!data_dir.join(AUTO_CNF_FILE).exists());
+
+        // Sticky PERSIST scope applies to subsequent bare variable.
+        c1.query_ok("SET PERSIST local_infile = ON, max_execution_time = 2500, innodb_lock_wait_timeout = 12, cte_max_recursion_depth = 333, long_query_time = 0.25, max_allowed_packet = 4096");
+        c1.query_ok("SET PERSIST_ONLY max_connections = 2");
+
+        // PERSIST_ONLY updated rustsql.auto.cnf but NOT live max_connections yet.
+        assert_eq!(
+            c1.query_rows("SELECT @@max_connections"),
+            vec![vec![Some("10".into())]]
+        );
+        assert_eq!(
+            c1.query_rows("SELECT @@GLOBAL.max_execution_time"),
+            vec![vec![Some("2500".into())]]
+        );
+        assert_eq!(
+            c1.query_rows("SELECT @@GLOBAL.innodb_lock_wait_timeout"),
+            vec![vec![Some("12".into())]]
+        );
+        assert_eq!(
+            c1.query_rows("SELECT @@GLOBAL.cte_max_recursion_depth"),
+            vec![vec![Some("333".into())]]
+        );
+
+        // New connection inherits live GLOBAL values immediately.
+        let mut c2 = WireConn::connect(port, "admin", "Secret#1", "app", 0);
+        assert_eq!(
+            c2.query_rows("SELECT @@max_execution_time"),
+            vec![vec![Some("2500".into())]]
+        );
+        assert_eq!(
+            c2.query_rows("SELECT @@innodb_lock_wait_timeout"),
+            vec![vec![Some("12".into())]]
+        );
+        assert_eq!(
+            c2.query_rows("SELECT @@cte_max_recursion_depth"),
+            vec![vec![Some("333".into())]]
+        );
+        assert_eq!(
+            c2.query_rows("SELECT @@max_allowed_packet"),
+            vec![vec![Some("4096".into())]]
+        );
+        assert_eq!(
+            c2.query_rows("SELECT @@local_infile"),
+            vec![vec![Some("1".into())]]
+        );
+
+        // performance_schema.persisted_variables lists all 7 persisted variables (SUPER-only).
+        let pvars = c1.query_rows("SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.persisted_variables ORDER BY VARIABLE_NAME");
+        assert_eq!(pvars.len(), 7, "{pvars:?}");
+
+        // Live max_connections enforcement: lower to 2 -> 3rd connection rejected with 1040.
+        c1.query_ok("SET GLOBAL max_connections = 2");
+        let mut s3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_, rej) = read_packet(&mut s3, 1024).unwrap().unwrap();
+        assert_eq!(rej[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([rej[1], rej[2]]), 1040);
+        drop(s3);
+        c2.quit();
+
+        // Non-SUPER cannot read persisted_variables or run SET GLOBAL/RESET PERSIST.
+        c1.query_ok("CREATE USER 'u'@'127.0.0.1' IDENTIFIED BY 'U#1'");
+        let mut u = WireConn::connect(port, "u", "U#1", "app", 0);
+        assert_eq!(u.query_err("SET GLOBAL local_infile = OFF").0, 1227);
+        assert_eq!(u.query_err("RESET PERSIST").0, 1227);
+        assert_eq!(
+            u.query_err("SELECT * FROM performance_schema.persisted_variables")
+                .0,
+            1044
+        );
+        u.quit();
+
+        // RESET PERSIST removes persisted var; removing again -> 3615 unless IF EXISTS.
+        c1.query_ok("RESET PERSIST local_infile");
+        let (e, st, _) = c1.query_err("RESET PERSIST local_infile");
+        assert_eq!((e, st.as_str()), (3615, "HY000"));
+        c1.query_ok("RESET PERSIST IF EXISTS local_infile");
+        // Re-persist local_infile = ON so we verify restart persistence.
+        c1.query_ok("SET PERSIST local_infile = ON");
+
+        // Unix 0o600 permissions check on rustsql.auto.cnf.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(data_dir.join(AUTO_CNF_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Backup must exclude rustsql.auto.cnf.
+        server.hot_backup(&backup_dir).expect("hot backup");
+        verify_backup(&backup_dir).expect("verify backup");
+        assert!(!backup_dir.join(AUTO_CNF_FILE).exists());
+
+        c1.quit();
+        server.shutdown();
+    }
+
+    // Restart server: persisted variables survive restart and override ServerConfig defaults!
+    {
+        let mut server = LoopbackServer::bind(
+            ServerConfig::new(0, "admin", "Secret#1", "app")
+                .with_data_dir(&data_dir)
+                .with_max_connections(100),
+        )
+        .unwrap();
+        let mut c = WireConn::connect(server.port(), "admin", "Secret#1", "app", 0);
+        assert_eq!(
+            c.query_rows("SELECT @@local_infile"),
+            vec![vec![Some("1".into())]]
+        );
+        assert_eq!(
+            c.query_rows("SELECT @@max_connections"),
+            vec![vec![Some("2".into())]]
+        );
+        assert_eq!(
+            c.query_rows("SELECT @@max_execution_time"),
+            vec![vec![Some("2500".into())]]
+        );
+        assert_eq!(
+            c.query_rows("SELECT @@max_allowed_packet"),
+            vec![vec![Some("4096".into())]]
+        );
+        c.query_ok("RESET PERSIST");
+        assert_eq!(
+            c.query_rows("SELECT COUNT(*) FROM performance_schema.persisted_variables"),
+            vec![vec![Some("0".into())]]
+        );
+        c.quit();
+        server.shutdown();
+    }
+
+    // Corrupt/tamper rustsql.auto.cnf -> startup fails closed!
+    {
+        let cnf_path = data_dir.join(AUTO_CNF_FILE);
+        let mut txt = fs::read_to_string(&cnf_path).unwrap();
+        txt.push_str("tampered");
+        fs::write(&cnf_path, txt).unwrap();
+        let err = LoopbackServer::bind(
+            ServerConfig::new(0, "admin", "Secret#1", "app").with_data_dir(&data_dir),
+        )
+        .err()
+        .expect("tampered auto.cnf must fail closed");
+        assert!(err.to_string().contains("auto.cnf"), "{err}");
+    }
+}

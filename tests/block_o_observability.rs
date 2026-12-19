@@ -1440,7 +1440,7 @@ fn test_performance_schema_tables_and_privilege_isolation() {
     // H5: SUPER `SHOW FULL TABLES FROM performance_schema` returns Table_type == "BASE TABLE",
     // and `COM_STMT_PREPARE` returns column "Tables_in_performance_schema".
     let full_tables = rows_as_strings(root.query("SHOW FULL TABLES FROM performance_schema"));
-    assert_eq!(full_tables.len(), 6, "all 6 performance_schema tables");
+    assert_eq!(full_tables.len(), 7, "all 7 performance_schema tables");
     assert!(
         full_tables
             .iter()

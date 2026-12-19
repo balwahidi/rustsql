@@ -2411,7 +2411,11 @@ pub fn resolve_sysvar(
             EvalValue::Text(Cow::Borrowed(ctx.config.isolation_level.sysvar_str())),
         ))
     } else if name.eq_ignore_ascii_case("innodb_lock_wait_timeout") {
-        let secs = ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1);
+        let secs = if scope == Some(SysVarScope::Global) {
+            ctx.config.server_lock_wait_timeout_secs
+        } else {
+            ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1)
+        };
         Ok((ColumnType::BigInt, EvalValue::Int(i128::from(secs))))
     } else if name.eq_ignore_ascii_case("autocommit") {
         Ok((
@@ -2424,14 +2428,39 @@ pub fn resolve_sysvar(
             EvalValue::Text(Cow::Borrowed("RustSQL")),
         ))
     } else if name.eq_ignore_ascii_case("max_execution_time") {
-        // Stage 7:
-        let ms = ctx.config.max_execution_time_ms.unwrap_or(0);
+        // Stage 7 / Block N1:
+        let ms = if scope == Some(SysVarScope::Global) {
+            ctx.config.server_max_execution_time_ms
+        } else {
+            ctx.config.max_execution_time_ms.unwrap_or(0)
+        };
         Ok((ColumnType::BigInt, EvalValue::Int(i128::from(ms))))
     } else if name.eq_ignore_ascii_case("cte_max_recursion_depth") {
+        let depth = if scope == Some(SysVarScope::Global) {
+            ctx.config.server_cte_max_recursion_depth as i128
+        } else {
+            ctx.config.cte_max_recursion_depth as i128
+        };
+        Ok((ColumnType::BigInt, EvalValue::Int(depth)))
+    } else if name.eq_ignore_ascii_case("max_connections") {
         Ok((
             ColumnType::BigInt,
-            EvalValue::Int(ctx.config.cte_max_recursion_depth as i128),
+            EvalValue::Int(ctx.config.server_max_connections as i128),
         ))
+    } else if name.eq_ignore_ascii_case("local_infile") {
+        Ok((
+            ColumnType::BigInt,
+            EvalValue::Int(i128::from(u8::from(ctx.config.local_infile))),
+        ))
+    } else if name.eq_ignore_ascii_case("secure_file_priv") {
+        // Block N1: read-only server path; masked to NULL for non-admin sessions.
+        match &ctx.config.secure_file_priv {
+            Some(p) => Ok((
+                ColumnType::Varchar(1024),
+                EvalValue::Text(Cow::Owned(p.clone())),
+            )),
+            None => Ok((ColumnType::Varchar(1024), EvalValue::Null)),
+        }
     } else if name.eq_ignore_ascii_case("max_allowed_packet") {
         Ok((
             ColumnType::BigInt,
@@ -2520,7 +2549,21 @@ pub fn resolve_sysvar(
 /// string formatting (`"ON"` / `"OFF"` for boolean flags, decimal strings for numeric settings).
 pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String)> {
     let on_off = |b: bool| -> String { if b { "ON".to_owned() } else { "OFF".to_owned() } };
-    let lock_wait_secs = ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1);
+    let lock_wait_secs = if global {
+        ctx.config.server_lock_wait_timeout_secs
+    } else {
+        ctx.config.lock_wait_timeout_ms.div_ceil(1000).max(1)
+    };
+    let max_exec_ms = if global {
+        ctx.config.server_max_execution_time_ms
+    } else {
+        ctx.config.max_execution_time_ms.unwrap_or(0)
+    };
+    let cte_depth = if global {
+        usize::try_from(ctx.config.server_cte_max_recursion_depth).unwrap_or(usize::MAX)
+    } else {
+        ctx.config.cte_max_recursion_depth
+    };
     let iso = ctx.config.isolation_level.sysvar_str().to_owned();
     let long_query_us = if global {
         ctx.config.server_long_query_time_us
@@ -2553,10 +2596,7 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
             ctx.database_collation.name().to_owned(),
         ),
         ("collation_server", "utf8mb4_bin".to_owned()),
-        (
-            "cte_max_recursion_depth",
-            ctx.config.cte_max_recursion_depth.to_string(),
-        ),
+        ("cte_max_recursion_depth", cte_depth.to_string()),
         ("default_storage_engine", "RustSQL".to_owned()),
         ("foreign_key_checks", on_off(ctx.config.foreign_key_checks)),
         ("gtid_mode", "OFF".to_owned()),
@@ -2565,6 +2605,7 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
             ctx.config.information_schema_stats_expiry.to_string(),
         ),
         ("innodb_lock_wait_timeout", lock_wait_secs.to_string()),
+        ("local_infile", on_off(ctx.config.local_infile)),
         // Block O: fixed 6-decimal seconds (GLOBAL=server default, SESSION=override else server).
         ("long_query_time", format_long_query_time_us(long_query_us)),
         ("lower_case_table_names", "0".to_owned()),
@@ -2573,15 +2614,20 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
             ctx.config.max_packet_bytes.to_string(),
         ),
         (
-            "max_execution_time",
-            ctx.config.max_execution_time_ms.unwrap_or(0).to_string(),
+            "max_connections",
+            ctx.config.server_max_connections.to_string(),
         ),
+        ("max_execution_time", max_exec_ms.to_string()),
         ("net_read_timeout", ctx.config.net_read_timeout.to_string()),
         (
             "net_write_timeout",
             ctx.config.net_write_timeout.to_string(),
         ),
         ("port", ctx.config.port.to_string()),
+        (
+            "secure_file_priv",
+            ctx.config.secure_file_priv.clone().unwrap_or_default(),
+        ),
         // Block O: read-only server slow-query log state.
         ("slow_query_log", on_off(ctx.config.slow_query_log_enabled)),
         (

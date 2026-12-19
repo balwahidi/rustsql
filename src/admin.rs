@@ -4237,7 +4237,7 @@ fn check_backup_cancelled(cancel: BackupCancel<'_>) -> Result<(), SqlError> {
     Ok(())
 }
 
-fn path_has_nul(path: &Path) -> bool {
+pub(crate) fn path_has_nul(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -4249,7 +4249,10 @@ fn path_has_nul(path: &Path) -> bool {
     }
 }
 
-fn validate_path_component_portable(name: &str, full_display: &Path) -> Result<(), SqlError> {
+pub(crate) fn validate_path_component_portable(
+    name: &str,
+    full_display: &Path,
+) -> Result<(), SqlError> {
     if name.ends_with(' ') || name.ends_with('.') {
         return Err(SqlError::storage(format!(
             "backup output directory '{}' contains component '{name}' with trailing space or dot",
@@ -5434,7 +5437,7 @@ pub fn prune_wal_archive_dir(
     prune_wal_archive(archive_dir.as_ref(), retain_from_lsn).map_err(SqlError::from)
 }
 
-fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
+pub(crate) fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
     use std::path::Component;
 
     let abs = if path.is_absolute() {
@@ -5492,7 +5495,7 @@ fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn normalize_path_for_compare(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path_for_compare(path: &Path) -> PathBuf {
     use std::path::Prefix;
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -5519,19 +5522,19 @@ fn normalize_path_for_compare(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn normalize_path_for_compare(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path_for_compare(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_equal_platform(a: &Path, b: &Path) -> bool {
     normalize_path_for_compare(a) == normalize_path_for_compare(b)
 }
 
-fn path_starts_with_platform(path: &Path, base: &Path) -> bool {
+pub(crate) fn path_starts_with_platform(path: &Path, base: &Path) -> bool {
     normalize_path_for_compare(path).starts_with(normalize_path_for_compare(base))
 }
 
-fn paths_overlap(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
     let ca = normalize_path_for_compare(&resolve_canonical_or_ancestor(a));
     let cb = normalize_path_for_compare(&resolve_canonical_or_ancestor(b));
     ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)

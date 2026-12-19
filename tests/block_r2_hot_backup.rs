@@ -205,7 +205,12 @@ fn hot_backup_basic_api_and_sql_verify_restore() {
                 ]
             );
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0][5], Value::BigInt(19));
+            assert_eq!(rows[0][5], Value::UInt(19));
+            assert!(matches!(rows[0][1], Value::Null | Value::UInt(_)));
+            assert!(matches!(rows[0][2], Value::Null | Value::UInt(_)));
+            assert!(matches!(rows[0][4], Value::Null | Value::BigInt(_)));
+            assert!(matches!(rows[0][6], Value::UInt(_)));
+            assert!(matches!(rows[0][7], Value::UInt(_)));
         }
         other => panic!("expected Rows output, got {other:?}"),
     }
@@ -1592,7 +1597,8 @@ impl WireConn {
         }
     }
 
-    fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<u8>), (u16, String)> {
+    #[allow(clippy::type_complexity)]
+    fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<(u8, u16)>), (u16, String)> {
         let mut p = vec![COM_STMT_PREPARE];
         p.extend_from_slice(sql.as_bytes());
         write_packet(&mut self.stream, 0, &p).expect("write prepare");
@@ -1609,7 +1615,7 @@ impl WireConn {
         for _ in 0..num_params {
             let _ = read_packet(&mut self.stream, 1024 * 1024).unwrap().unwrap();
         }
-        let mut col_types = Vec::with_capacity(num_cols);
+        let mut col_meta = Vec::with_capacity(num_cols);
         for _ in 0..num_cols {
             let (_, col_pkt) = read_packet(&mut self.stream, 1024 * 1024).unwrap().unwrap();
             let mut cpos = 0;
@@ -1617,18 +1623,20 @@ impl WireConn {
                 let len = read_lenenc_int(&col_pkt, &mut cpos).unwrap() as usize;
                 cpos += len;
             }
-            // Fixed-length fields block: [len=0x0c][charset:2][col_len:4][col_type:1]...
+            // Fixed-length fields block: [len=0x0c][charset:2][col_len:4][col_type:1][flags:2]...
             let fixed_len = read_lenenc_int(&col_pkt, &mut cpos).unwrap() as usize;
-            assert!(fixed_len >= 7);
-            col_types.push(col_pkt[cpos + 6]);
+            assert!(fixed_len >= 9);
+            let col_type = col_pkt[cpos + 6];
+            let flags = u16::from_le_bytes([col_pkt[cpos + 7], col_pkt[cpos + 8]]);
+            col_meta.push((col_type, flags));
         }
-        Ok((stmt_id, col_types))
+        Ok((stmt_id, col_meta))
     }
 
     fn execute_backup_binary(
         &mut self,
         stmt_id: u32,
-        col_types: &[u8],
+        col_meta: &[(u8, u16)],
     ) -> Result<Vec<Value>, (u16, String)> {
         let mut exec = vec![COM_STMT_EXECUTE];
         exec.extend_from_slice(&stmt_id.to_le_bytes());
@@ -1644,7 +1652,7 @@ impl WireConn {
         }
         let mut pos = 0;
         let col_count = read_lenenc_int(&pkt, &mut pos).unwrap() as usize;
-        assert_eq!(col_count, col_types.len());
+        assert_eq!(col_count, col_meta.len());
         for _ in 0..col_count {
             let _ = read_packet(&mut self.stream, 1024 * 1024).unwrap().unwrap();
         }
@@ -1653,15 +1661,19 @@ impl WireConn {
         let null_bitmap_len = (col_count + 7 + 2) / 8;
         let mut rpos = 1 + null_bitmap_len;
         let mut vals = Vec::with_capacity(col_count);
-        for (i, &ctype) in col_types.iter().enumerate() {
+        for (i, &(ctype, flags)) in col_meta.iter().enumerate() {
             let bit = i + 2;
             if (rpkt[1 + bit / 8] & (1 << (bit % 8))) != 0 {
                 vals.push(Value::Null);
             } else if ctype == 0x08 {
                 // MYSQL_TYPE_LONGLONG
-                let v = i64::from_le_bytes(rpkt[rpos..rpos + 8].try_into().unwrap());
+                let raw: [u8; 8] = rpkt[rpos..rpos + 8].try_into().unwrap();
                 rpos += 8;
-                vals.push(Value::BigInt(v));
+                if (flags & rustsql::protocol::FIELD_FLAG_UNSIGNED) != 0 {
+                    vals.push(Value::UInt(u64::from_le_bytes(raw)));
+                } else {
+                    vals.push(Value::BigInt(i64::from_le_bytes(raw)));
+                }
             } else {
                 let len = read_lenenc_int(&rpkt, &mut rpos).unwrap() as usize;
                 vals.push(Value::Text(
@@ -1730,21 +1742,33 @@ fn hot_backup_wire_com_query_and_prepared_binary_and_observability() {
     assert_eq!(rows[0][5].as_deref(), Some("3"));
     verify_backup(bkp_base.join("wire_text")).expect("verify wire_text");
 
-    // 2. COM_STMT_PREPARE + COM_STMT_EXECUTE binary resultset (8 columns & types).
-    let (stmt_id, col_types) = ops
+    // 2. COM_STMT_PREPARE + COM_STMT_EXECUTE binary resultset (8 columns, types, and unsigned flags).
+    let (stmt_id, col_meta) = ops
         .prepare("BACKUP DATABASE TO 'wire_bin'")
         .expect("prepare backup");
-    assert_eq!(col_types.len(), 8);
-    assert_eq!(col_types[1], 0x08); // backup_lsn: LONGLONG
-    assert_eq!(col_types[2], 0x08); // wal_generation: LONGLONG
-    assert_eq!(col_types[4], 0x08); // backup_ts_us: LONGLONG
-    assert_eq!(col_types[5], 0x08); // total_rows: LONGLONG
-    assert_eq!(col_types[6], 0x08); // replayed_txs: LONGLONG
-    assert_eq!(col_types[7], 0x08); // duration_ms: LONGLONG
+    assert_eq!(col_meta.len(), 8);
+    let unsigned = rustsql::protocol::FIELD_FLAG_UNSIGNED;
+    assert_eq!(col_meta[1].0, 0x08); // backup_lsn: LONGLONG UNSIGNED
+    assert_ne!(col_meta[1].1 & unsigned, 0);
+    assert_eq!(col_meta[2].0, 0x08); // wal_generation: LONGLONG UNSIGNED
+    assert_ne!(col_meta[2].1 & unsigned, 0);
+    assert_eq!(col_meta[4].0, 0x08); // backup_ts_us: signed LONGLONG
+    assert_eq!(col_meta[4].1 & unsigned, 0);
+    assert_eq!(col_meta[5].0, 0x08); // total_rows: LONGLONG UNSIGNED
+    assert_ne!(col_meta[5].1 & unsigned, 0);
+    assert_eq!(col_meta[6].0, 0x08); // replayed_txs: LONGLONG UNSIGNED
+    assert_ne!(col_meta[6].1 & unsigned, 0);
+    assert_eq!(col_meta[7].0, 0x08); // duration_ms: LONGLONG UNSIGNED
+    assert_ne!(col_meta[7].1 & unsigned, 0);
     let bin_row = ops
-        .execute_backup_binary(stmt_id, &col_types)
+        .execute_backup_binary(stmt_id, &col_meta)
         .expect("execute binary backup");
-    assert_eq!(bin_row[5], Value::BigInt(3));
+    assert_eq!(bin_row[5], Value::UInt(3));
+    assert!(matches!(bin_row[1], Value::Null | Value::UInt(_)));
+    assert!(matches!(bin_row[2], Value::Null | Value::UInt(_)));
+    assert!(matches!(bin_row[4], Value::Null | Value::BigInt(_)));
+    assert!(matches!(bin_row[6], Value::UInt(_)));
+    assert!(matches!(bin_row[7], Value::UInt(_)));
     verify_backup(bkp_base.join("wire_bin")).expect("verify wire_bin");
     ops.close_stmt(stmt_id);
 
@@ -1893,4 +1917,88 @@ fn hot_backup_rejects_incompatible_forward_fk_even_with_identical_index_bytes() 
         .expect_err("foreign key type mismatch");
     assert!(err.message.contains("foreign key"), "{err}");
     assert!(!backup.exists());
+}
+
+#[test]
+fn hot_backup_and_pitr_restore_catalog_v8_collations_and_mysql84_types() {
+    let root = TempDirGuard::new("v8_pitr");
+    let data = root.path().join("data");
+    let archive = root.path().join("wal_archive");
+    let backup = root.path().join("backup");
+    let restored = root.path().join("restored");
+    fs::create_dir_all(&archive).unwrap();
+
+    let server = LoopbackServer::bind(
+        ServerConfig::new(0, "admin", "secret", "app")
+            .with_data_dir(&data)
+            .with_wal_archive_dir(&archive),
+    )
+    .unwrap();
+    let mut s = new_shared_session(server.catalog(), "app", None, "admin");
+    exec_ok(
+        &mut s,
+        "CREATE TABLE v8_items (
+            id BIGINT UNSIGNED PRIMARY KEY,
+            label VARCHAR(64) COLLATE utf8mb4_0900_ai_ci NOT NULL UNIQUE,
+            tag VARCHAR(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+            code CHAR(6) NOT NULL,
+            t TIME(3) NOT NULL,
+            status ENUM('draft','active','archived') NOT NULL,
+            flags SET('a','b','c') NOT NULL,
+            mask BIT(4) NOT NULL,
+            ratio FLOAT NOT NULL,
+            yr YEAR NOT NULL
+        )",
+    );
+    exec_ok(
+        &mut s,
+        "INSERT INTO v8_items VALUES (18446744073709551610, 'Café', 'naïve', 'AB', '12:34:56.789', 'active', 'a,c', b'1010', 1.5, 2026)",
+    );
+    let rpt = server.hot_backup(&backup).expect("hot backup v8 table");
+    assert_eq!(rpt.manifest.total_rows, 1);
+
+    // Post-backup WAL commit to be replayed by PITR from live WAL.
+    exec_ok(
+        &mut s,
+        "INSERT INTO v8_items VALUES (18446744073709551611, 'Resume', 'Über', 'XYZ', '-01:02:03.400', 'draft', 'b', b'0101', 2.25, 2025)",
+    );
+    server.catalog().flush().expect("flush post-backup tx");
+    let live_wal = data.join("rustsql.wal");
+
+    let vr = verify_backup(&backup).expect("verify v8 backup");
+    assert!(vr.verified);
+    let pr = rustsql::restore_backup_pitr(
+        &backup,
+        &archive,
+        &restored,
+        &rustsql::PitrRestoreOptions {
+            target: rustsql::PitrTarget::Latest,
+            live_wal_path: Some(live_wal),
+            require_target_reached: false,
+        },
+    )
+    .expect("pitr restore v8 backup");
+    assert!(pr.verified);
+
+    let mut rs = Session::open(&restored).expect("open restored v8 db");
+    exec_ok(&mut rs, "USE app");
+    assert_eq!(query_i64(&mut rs, "SELECT COUNT(*) FROM v8_items"), 2);
+    // Non-binary collation equality & secondary unique index lookup work after restore.
+    let ci_row = query_rows(
+        &mut rs,
+        "SELECT id, code, t, status, flags, yr FROM v8_items WHERE label = 'CAFE'",
+    );
+    assert_eq!(ci_row.len(), 1);
+    assert_eq!(ci_row[0][0], Value::UInt(18_446_744_073_709_551_610));
+    assert_eq!(ci_row[0][1], Value::Text("AB".to_owned()));
+    assert!(matches!(&ci_row[0][3], Value::Enum { label, .. } if label.as_ref() == "active"));
+    assert!(matches!(&ci_row[0][4], Value::Set { label, .. } if label.as_ref() == "a,c"));
+    assert_eq!(ci_row[0][5], Value::Year(2026));
+    let uni_row = query_rows(
+        &mut rs,
+        "SELECT id, label, ratio FROM v8_items WHERE tag = 'uber'",
+    );
+    assert_eq!(uni_row.len(), 1);
+    assert_eq!(uni_row[0][0], Value::UInt(18_446_744_073_709_551_611));
+    assert_eq!(uni_row[0][1], Value::Text("Resume".to_owned()));
 }

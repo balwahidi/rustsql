@@ -81,7 +81,7 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
            rustsql archive-verify --wal-archive <DIR>\n  \
@@ -108,6 +108,8 @@ fn print_root_help() {
            --data-dir <PATH>        Persist tables, catalog, and accounts in <PATH> across restarts\n  \
            --wal-archive-dir <DIR>  Archive WAL before checkpoint recycling (requires --data-dir)\n  \
            --backup-dir <DIR>       Confine SQL BACKUP DATABASE TO '<dir>' destinations under <DIR>\n  \
+           --local-infile           Enable LOAD DATA LOCAL INFILE (default: disabled)\n  \
+           --secure-file-priv <DIR> Confine server-side LOAD DATA INFILE reads to existing <DIR>\n  \
            --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})\n  \
            --tls-cert <PATH>        PEM certificate chain file to enable TLS (requires --tls-key)\n  \
            --tls-key <PATH>         PEM private key file to enable TLS (requires --tls-cert)\n  \
@@ -128,6 +130,8 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut wal_archive_dir = None;
     let mut backup_dir: Option<PathBuf> = None;
+    let mut local_infile = false;
+    let mut secure_file_priv: Option<PathBuf> = None;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
     // Stage 7:
@@ -175,6 +179,14 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                 args,
                 &mut i,
                 "--backup-dir",
+            )?));
+        } else if arg == "--local-infile" {
+            local_infile = true;
+        } else if flag_matches(arg, "--secure-file-priv") {
+            secure_file_priv = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--secure-file-priv",
             )?));
         } else if flag_matches(arg, "--max-connections") {
             let parsed: usize = parse_flag_num(args, &mut i, "--max-connections")?;
@@ -245,6 +257,12 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     }
     if let Some(dir) = backup_dir {
         config = config.with_backup_dir(dir);
+    }
+    if local_infile {
+        config = config.with_local_infile(true);
+    }
+    if let Some(dir) = secure_file_priv {
+        config = config.with_secure_file_priv(dir);
     }
     // Stage 7:
     match (tls_cert, tls_key) {
@@ -952,7 +970,9 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::Revoke { .. }
         | Statement::KillQuery { .. }
         | Statement::KillConnection { .. }
-        | Statement::BackupDatabase { .. } => false,
+        | Statement::BackupDatabase { .. }
+        | Statement::LoadData(_)
+        | Statement::ResetPersist { .. } => false,
     }
 }
 
