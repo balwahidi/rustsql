@@ -450,6 +450,8 @@ pub struct PersistentStore {
     halted_flag: Arc<AtomicBool>,
     /// Resolved effective WAL archive directory bound to this store, if archiving is enabled.
     wal_archive_dir: Option<PathBuf>,
+    /// Data directory path for persistent stores (`None` for pure in-memory/custom `PageStore`s).
+    data_dir: Option<PathBuf>,
 }
 
 pub(crate) fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
@@ -625,12 +627,13 @@ impl PersistentStore {
 
         let effective_archive_dir = config.wal_archive_dir.clone();
         let wal_store = FileWalStore::open(dir)?;
-        let (store, _report) = Self::open_with_stores_inner(
+        let (mut store, _report) = Self::open_with_stores_inner(
             Box::new(page_store),
             Box::new(wal_store),
             config,
             expected_persisted_tid,
         )?;
+        store.data_dir = Some(dir.to_path_buf());
 
         let store_tid_hex = format_timeline_id_hex(store.timeline_id());
         if let Some(ref p) = persisted
@@ -864,6 +867,7 @@ impl PersistentStore {
             recovery_metrics,
             halted_flag: Arc::new(AtomicBool::new(false)),
             wal_archive_dir,
+            data_dir: None,
         };
         if store.has_pending_drops()
             && let Err(err) = store.reclaim_all_pending_drops()
@@ -928,6 +932,7 @@ impl PersistentStore {
             recovery_metrics: Arc::new(RecoveryMetrics::default()),
             halted_flag: Arc::new(AtomicBool::new(false)),
             wal_archive_dir: None,
+            data_dir: None,
         })
     }
 
@@ -943,6 +948,28 @@ impl PersistentStore {
     /// Returns the effective WAL archive directory bound to this store, if archiving is enabled.
     pub fn effective_wal_archive_dir(&self) -> Option<&Path> {
         self.wal_archive_dir.as_deref()
+    }
+
+    /// Returns the persistent data directory path (`None` for in-memory/custom stores).
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    /// Captures a clean, untorn snapshot of Page 0 (`checkpoint_lsn == sb.checkpoint_lsn`) along
+    /// with its decoded `Superblock` for Block R2 online hot backups.
+    pub fn superblock_snapshot_page0(&self) -> (Superblock, Box<[u8; PAGE_SIZE]>) {
+        let sb = *self.pager.superblock();
+        let page0 = Box::new(sb.encode_page_with_lsn(sb.checkpoint_lsn));
+        (sb, page0)
+    }
+
+    /// Forces the next staged commit after a hot-backup end fence to emit fresh full-page images
+    /// (`FpiPage`) for Page 0 and every modified page so post-backup PITR replay never depends on
+    /// pre-backup `PageDelta` base images.
+    pub fn force_fpi_barrier(&mut self) {
+        self.fpi_logged_pages.clear();
+        self.last_wal_page0 = None;
+        self.needs_page0_in_wal = true;
     }
 
     pub fn pager_mut(&mut self) -> &mut Pager {

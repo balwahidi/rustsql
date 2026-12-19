@@ -112,6 +112,30 @@ rustsql check   --data-dir ./mydb-restored
 
 Verify row counts and key application invariants against `./mydb-restored` before pointing `rustsql serve --data-dir ./mydb-restored` at it and archiving the previous directory.
 
+### Online Hot Backups (Live Server, Zero Write Stall)
+
+While `rustsql serve` is actively serving concurrent reads, writes, DDL, and checkpoints, privileged sessions (`SUPER`) can capture a crash-consistent physical snapshot without stopping the server:
+
+```sh
+# Start server with backup directory confinement (optional but recommended)
+rustsql serve --port 3306 --user root --database app \
+  --data-dir ./mydb --wal-archive-dir ./wal-archive --backup-dir ./backups
+```
+
+```sql
+BACKUP DATABASE TO 'mydb-hot-20261219';
+```
+
+Returns a single-row report (`backup_dir`, `backup_lsn`, `wal_generation`, `timeline_id`, `backup_ts_us`, `total_rows`, `replayed_txs`, `duration_ms`).
+
+- **Protocol:** Serialized by top-level `hot_backup_lock` (`L_backup`) without holding `checkpoint_gate`. Captures a live WAL spool tap (`L4`) before taking an untorn Page 0 snapshot (`L2`), fuzzy-copies `rustsql.db` with zero live locks, snapshots `rustsql.auth` directly from memory (no Windows sharing-violation races), triggers an FPI barrier + monotonic `backup_ts_us` end fence (`L2 -> L3`), waits for `end_lsn` durability, replays spooled WAL offline to `end_lsn`, verifies integrity/FKs/digests strictly read-only, writes a `BackupManifest` v3 (`verified: false`), and publishes atomically.
+- **Seamless PITR Chaining:** Hot backups emit the exact `backup_lsn`, `wal_generation`, `backup_ts_us`, and `timeline_id` anchors required by `rustsql restore --backup-dir ... --wal-archive ...` (and `--live-wal`), and reset FPI tracking at `end_lsn` so post-backup WAL frames always start with fresh full-page images.
+- **Safety Guarantees:**
+  - Rejected without `SUPER` (`1227 / 42000`), inside an explicit transaction (`1314 / HY000`), or on in-memory/non-shared catalogs (`1235 / HY000`).
+  - Refuses paths overlapping `--data-dir` or `--wal-archive-dir`, non-empty targets, NUL/empty paths, and traversal/symlink escapes outside `--backup-dir`.
+  - Backup spool I/O errors fail closed for the backup only and **never** fail or halt live server checkpoints or commits.
+  - Always verify with `rustsql verify --backup-dir <path>` before relying on a backup as a recovery point.
+
 ---
 
 ## 5. Logical Export / Import & Migration Safety (`dump` / `import`)

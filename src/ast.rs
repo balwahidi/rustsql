@@ -189,6 +189,10 @@ pub enum Statement<'a> {
         connection_id: Box<Expr<'a>>,
         span: Span,
     },
+    // Block R2: `BACKUP DATABASE TO '<dir>'`.
+    BackupDatabase {
+        output_dir: String,
+    },
 }
 
 // Stage 7: account specifier `'user'[@'host']`.

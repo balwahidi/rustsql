@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rustls::ServerConfig as RustlsServerConfig;
 
+use crate::admin::{HotBackupReport, hot_backup_shared_catalog};
 use crate::auth::{AccountStore, CancelRegistry};
 use crate::binary_proto::TlsServerConfig;
 use crate::catalog::{Catalog, SharedCatalog};
@@ -58,6 +59,8 @@ pub struct ServerConfig {
     pub slow_query_log: Option<PathBuf>,
     /// Slow-query threshold in milliseconds (default `DEFAULT_LONG_QUERY_TIME_MS` = 1000).
     pub long_query_time_ms: u64,
+    // Block R2: optional base directory restricting SQL `BACKUP DATABASE TO '<dir>'` targets.
+    pub backup_base_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -81,6 +84,7 @@ impl fmt::Debug for ServerConfig {
             .field("metrics_port", &self.metrics_port)
             .field("slow_query_log", &self.slow_query_log)
             .field("long_query_time_ms", &self.long_query_time_ms)
+            .field("backup_base_dir", &self.backup_base_dir)
             .finish()
     }
 }
@@ -110,6 +114,7 @@ impl ServerConfig {
             metrics_port: None,
             slow_query_log: None,
             long_query_time_ms: DEFAULT_LONG_QUERY_TIME_MS,
+            backup_base_dir: None,
         }
     }
 
@@ -175,6 +180,12 @@ impl ServerConfig {
         self.long_query_time_ms = ms;
         self
     }
+
+    /// Block R2: restricts SQL `BACKUP DATABASE TO '<dir>'` destinations under `dir`.
+    pub fn with_backup_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.backup_base_dir = Some(dir.into());
+        self
+    }
 }
 
 struct ActiveConnGuard {
@@ -216,6 +227,8 @@ pub struct LoopbackServer {
     observability: ObservabilityRegistry,
     /// Block O: optional loopback metrics/health HTTP server.
     metrics_server: Option<MetricsHttpServer>,
+    /// Block R2: optional base directory confining SQL `BACKUP DATABASE TO '<dir>'`.
+    backup_base_dir: Option<PathBuf>,
 }
 
 impl LoopbackServer {
@@ -345,6 +358,7 @@ impl LoopbackServer {
         let accept_active = Arc::clone(&active_connections);
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_observability = observability.clone();
+        let accept_backup_base_dir = config.backup_base_dir.clone();
         let database_for_loop = config.database.clone();
         let max_connections = config.max_connections;
         let max_packet_bytes = config.max_packet_bytes;
@@ -409,6 +423,7 @@ impl LoopbackServer {
                         cancel_registry: accept_cancel.clone(),
                         max_execution_time_ms,
                         observability: accept_observability.clone(),
+                        backup_base_dir: accept_backup_base_dir.clone(),
                     };
 
                     let spawn_res = thread::Builder::new()
@@ -439,6 +454,7 @@ impl LoopbackServer {
             accept_thread: Some(accept_thread),
             observability,
             metrics_server,
+            backup_base_dir: config.backup_base_dir,
         })
     }
 
@@ -487,6 +503,18 @@ impl LoopbackServer {
     /// Block O: bound metrics/health HTTP address (`None` when disabled).
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics_server.as_ref().map(|m| m.local_addr())
+    }
+
+    /// Block R2: takes a non-blocking online hot backup of this live server's database into
+    /// `output_dir` (compatible with `verify_backup`, `restore_backup`, and `restore_backup_pitr`).
+    pub fn hot_backup(&self, output_dir: &Path) -> Result<HotBackupReport, SqlError> {
+        hot_backup_shared_catalog(
+            &self.catalog,
+            Some(&self.accounts),
+            output_dir,
+            self.backup_base_dir.as_deref(),
+            None,
+        )
     }
 
     /// Signals the listener to stop accepting new connections, joins the accept thread, and

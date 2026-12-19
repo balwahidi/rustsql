@@ -1122,6 +1122,27 @@ impl AccountStore {
         }
         Ok(())
     }
+
+    /// Encodes the current persisted `rustsql.auth` payload directly from memory without doing
+    /// disk I/O under the mutex, avoiding Windows sharing-violation races with concurrent
+    /// `CREATE USER` / `GRANT` atomic renames during online hot backups.
+    ///
+    /// Returns `Ok(None)` for pure in-memory account stores (`persist_path.is_none()`).
+    pub fn snapshot_encoded_bytes(
+        &self,
+    ) -> Result<Option<Vec<u8>>, crate::storage::format::StorageError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.persist_path.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(encode_accounts_versioned(
+            &guard.accounts,
+            guard.format_version,
+        )))
+    }
 }
 
 fn write_len_str(out: &mut Vec<u8>, s: &str) {

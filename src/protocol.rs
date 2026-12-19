@@ -1474,6 +1474,8 @@ pub struct ConnectionContext {
     pub max_execution_time_ms: Option<u64>,
     /// Block O: server-wide observability registry shared across all connections.
     pub observability: crate::observability::ObservabilityRegistry,
+    /// Block R2: optional base directory confining SQL `BACKUP DATABASE TO '<dir>'`.
+    pub backup_base_dir: Option<std::path::PathBuf>,
 }
 
 /// Block O: RAII guard pairing `record_connection_accepted` with exact classification of
@@ -2026,6 +2028,9 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         .with_account_store(ctx.accounts)
         .with_cancel_flag(cancel_guard.flag())
         .with_cancel_registry(ctx.cancel_registry);
+    if let Some(backup_dir) = ctx.backup_base_dir {
+        session = session.with_backup_dir(backup_dir);
+    }
     session.set_observability(ctx.observability.clone());
     session.record_bytes_received(handshake_bytes_in);
     session.record_bytes_sent(handshake_bytes_out);

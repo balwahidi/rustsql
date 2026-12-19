@@ -26,15 +26,15 @@ pub mod types;
 pub use admin::{
     ArchiveDisableReport, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE, BackupManifest,
     DiagnosticSeverity, DoctorFinding, DoctorReport, DuplicateIndexFinding, ForeignKeyViolation,
-    ImportPrecheck, ImportReport, IntegrityReport, LockRisk, MigrationPreview, PitrRestoreOptions,
-    PitrRestoreReport, RestoreReport, StatusReport, TableDigest, TableStatusSummary,
-    UnsupportedClause, archive_live_wal_snapshot, backup_data_dir,
+    HotBackupReport, ImportPrecheck, ImportReport, IntegrityReport, LockRisk, MigrationPreview,
+    PitrRestoreOptions, PitrRestoreReport, RestoreReport, StatusReport, TableDigest,
+    TableStatusSummary, UnsupportedClause, archive_live_wal_snapshot, backup_data_dir,
     backup_data_dir_with_wal_archive, check_import_sql, compute_table_digests,
     disable_wal_archiving, doctor_report, doctor_report_with_backup, export_logical_sql,
-    export_logical_sql_from_dir, import_logical_sql, integrity_check, open_locked_readonly_catalog,
-    open_readonly_catalog, parse_pitr_timestamp_utc, preview_alter, preview_alter_data_dir,
-    prune_wal_archive_dir, redact_secrets, restore_backup, restore_backup_pitr, status_report,
-    verify_backup, verify_foreign_keys, verify_wal_archive_dir,
+    export_logical_sql_from_dir, hot_backup_shared_catalog, import_logical_sql, integrity_check,
+    open_locked_readonly_catalog, open_readonly_catalog, parse_pitr_timestamp_utc, preview_alter,
+    preview_alter_data_dir, prune_wal_archive_dir, redact_secrets, restore_backup,
+    restore_backup_pitr, status_report, verify_backup, verify_foreign_keys, verify_wal_archive_dir,
 };
 pub use auth::{
     AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Account, AccountStore, AuthenticatedUser, CancelGuard,
@@ -75,7 +75,7 @@ pub use storage::lock_mgr::{
 };
 pub use storage::mvcc::{DEFAULT_MAX_UNDO_BYTES, IsolationLevel, MvccMetrics, MvccVersionStore};
 pub use storage::pager::PagerMetrics;
-pub use storage::tx::WalMetrics;
+pub use storage::tx::{BackupEndFence, WalMetrics};
 pub use storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, ArchivingWalStore, FaultDiskBackend, FaultPageStore,
     FaultWalStore, PitrRecoveryReport, PitrTarget, RecoveryReport, WalArchiveConfig,

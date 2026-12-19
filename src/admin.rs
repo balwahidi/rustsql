@@ -2,15 +2,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write as _};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
 use crate::ast::{AlterTableAction, ForeignKeyAst, QualifiedTable, Statement};
+use crate::auth::AccountStore;
 use crate::catalog::{
     Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
-    TABLE_KEY_SEP, TableSchema, encode_storage_table_key, format_sql_literal,
+    SharedCatalog, TABLE_KEY_SEP, TableSchema, encode_storage_table_key, format_sql_literal,
     format_storage_key_for_stats, split_storage_table_key,
 };
 use crate::error::SqlError;
@@ -3709,6 +3712,608 @@ pub fn backup_data_dir_with_wal_archive(
     Ok(manifest)
 }
 
+/// Summary returned by [`hot_backup_shared_catalog`] and `BACKUP DATABASE TO '<dir>'`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotBackupReport {
+    pub manifest: BackupManifest,
+    pub output_dir: PathBuf,
+    pub bytes_copied: u64,
+    pub wal_segments_replayed: usize,
+    pub replayed_txs: u64,
+    pub replayed_pages: u64,
+    pub duration_ms: u64,
+}
+
+impl fmt::Display for HotBackupReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "output_dir: {}", self.output_dir.display())?;
+        if let Some(lsn) = self.manifest.backup_lsn {
+            writeln!(f, "backup_lsn: {lsn}")?;
+        }
+        if let Some(wal_gen) = self.manifest.wal_generation {
+            writeln!(f, "wal_generation: {wal_gen}")?;
+        }
+        if let Some(ref tid) = self.manifest.timeline_id {
+            writeln!(f, "timeline_id: {tid}")?;
+        }
+        if let Some(ts) = self.manifest.backup_ts_us {
+            writeln!(f, "backup_ts_us: {ts}")?;
+        }
+        writeln!(f, "total_rows: {}", self.manifest.total_rows)?;
+        writeln!(f, "bytes_copied: {}", self.bytes_copied)?;
+        writeln!(f, "wal_segments_replayed: {}", self.wal_segments_replayed)?;
+        writeln!(f, "replayed_txs: {}", self.replayed_txs)?;
+        writeln!(f, "replayed_pages: {}", self.replayed_pages)?;
+        writeln!(f, "duration_ms: {}", self.duration_ms)
+    }
+}
+
+/// Private lockless `PageStore` for materializing `staging/rustsql.db` during Block R2 Phase 5
+/// (never creates or touches `rustsql.lock` inside the staged backup directory).
+struct StagingFilePageStore {
+    file: File,
+}
+
+impl StagingFilePageStore {
+    fn open(db_path: &Path) -> Result<Self, StorageError> {
+        let file = OpenOptions::new().read(true).write(true).open(db_path)?;
+        Ok(Self { file })
+    }
+}
+
+impl PageStore for StagingFilePageStore {
+    fn page_count(&self) -> Result<u32, StorageError> {
+        let len = self.file.metadata()?.len();
+        let page_size_u64 = PAGE_SIZE as u64;
+        if len % page_size_u64 != 0 {
+            let expected_min_bytes = ((len / page_size_u64) + 1) * page_size_u64;
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: len,
+                expected_min_bytes,
+            });
+        }
+        u32::try_from(len / page_size_u64).map_err(|_| StorageError::CorruptPage {
+            page_id: 0,
+            reason: "staging database page count overflow".to_owned(),
+        })
+    }
+
+    fn raw_len(&self) -> Result<u64, StorageError> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    fn read_page(&mut self, page_id: u32, buf: &mut [u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let offset = u64::from(page_id) * PAGE_SIZE as u64;
+        let len = self.file.metadata()?.len();
+        if offset + PAGE_SIZE as u64 > len {
+            return Err(StorageError::TruncatedFile {
+                actual_bytes: len,
+                expected_min_bytes: offset + PAGE_SIZE as u64,
+            });
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.read_exact(buf)?;
+        Ok(())
+    }
+
+    fn write_page(&mut self, page_id: u32, buf: &[u8; PAGE_SIZE]) -> Result<(), StorageError> {
+        let offset = u64::from(page_id) * PAGE_SIZE as u64;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(buf)?;
+        Ok(())
+    }
+
+    fn sync_all(&mut self) -> Result<(), StorageError> {
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    fn truncate_pages(&mut self, page_count: u32) -> Result<(), StorageError> {
+        let target_len = u64::from(page_count) * PAGE_SIZE as u64;
+        self.file.set_len(target_len)?;
+        Ok(())
+    }
+}
+
+fn check_backup_cancelled(cancel: Option<&AtomicBool>) -> Result<(), SqlError> {
+    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err(SqlError::query_interrupted());
+    }
+    Ok(())
+}
+
+fn path_has_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.as_os_str().to_string_lossy().contains('\0')
+    }
+}
+
+fn resolve_and_validate_hot_backup_output(
+    output_dir: &Path,
+    backup_base_dir: Option<&Path>,
+) -> Result<PathBuf, SqlError> {
+    if output_dir.as_os_str().is_empty() {
+        return Err(SqlError::storage(
+            "backup output directory must not be empty",
+        ));
+    }
+    if path_has_nul(output_dir) {
+        return Err(SqlError::storage(
+            "backup output directory must not contain NUL bytes",
+        ));
+    }
+
+    let Some(base) = backup_base_dir else {
+        return Ok(output_dir.to_path_buf());
+    };
+
+    if output_dir
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(SqlError::storage(format!(
+            "backup output directory '{}' must not contain '..' when --backup-dir is configured",
+            output_dir.display()
+        )));
+    }
+    let candidate = if output_dir.is_relative() {
+        base.join(output_dir)
+    } else {
+        output_dir.to_path_buf()
+    };
+    let resolved_base = resolve_canonical_or_ancestor(base);
+    let resolved_candidate = resolve_canonical_or_ancestor(&candidate);
+    if !resolved_candidate.starts_with(&resolved_base) {
+        return Err(SqlError::storage(format!(
+            "backup output directory '{}' escapes configured --backup-dir '{}'",
+            output_dir.display(),
+            base.display()
+        )));
+    }
+    Ok(candidate)
+}
+
+fn write_bytes_synced_private(path: &Path, bytes: &[u8]) -> Result<(), SqlError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to create '{}' for hot backup: {e}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to set permissions on '{}': {e}",
+                    path.display()
+                ))
+            })?;
+    }
+    f.write_all(bytes).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to write '{}' for hot backup: {e}",
+            path.display()
+        ))
+    })?;
+    f.sync_all()
+        .map_err(|e| SqlError::storage(format!("failed to sync '{}': {e}", path.display())))?;
+    Ok(())
+}
+
+/// Takes a non-blocking, crash-consistent online hot backup of a live persistent `SharedCatalog`
+/// using the Block R2 fuzzy-copy + live-WAL-spool + FPI barrier + offline redo-to-cutoff-LSN
+/// protocol, emitting a standard Block R1 `BackupManifest` v3 directory compatible with
+/// `verify_backup`, `restore_backup`, and `restore_backup_pitr`.
+///
+/// Lock discipline:
+/// - Acquires only `L_backup` (`catalog.hot_backup_lock()`) for the duration to serialize
+///   overlapping hot backups.
+/// - NEVER holds `checkpoint_gate` (`L1.5`), avoiding DML stalls behind checkpoints.
+/// - Performs the `rustsql.db` copy (Phase 2), offline WAL materialization (Phase 5), and
+///   read-only verification + atomic publish (Phase 6) with ZERO live catalog/WAL locks held.
+pub fn hot_backup_shared_catalog(
+    catalog: &SharedCatalog,
+    accounts: Option<&AccountStore>,
+    output_dir: impl AsRef<Path>,
+    backup_base_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Result<HotBackupReport, SqlError> {
+    let start = Instant::now();
+    check_backup_cancelled(cancel)?;
+
+    // ---- Phase 0: Validate inputs, paths, halt status, and acquire L_backup ----
+    let out = resolve_and_validate_hot_backup_output(output_dir.as_ref(), backup_base_dir)?;
+    let data_dir = catalog.data_dir().ok_or_else(|| {
+        SqlError::new(
+            crate::error::ErrorCategory::Unsupported,
+            1235,
+            "HY000",
+            "BACKUP DATABASE requires a persistent data directory",
+            None,
+        )
+    })?;
+    let wal = catalog.wal().ok_or_else(|| {
+        SqlError::new(
+            crate::error::ErrorCategory::Unsupported,
+            1235,
+            "HY000",
+            "BACKUP DATABASE requires a persistent WAL coordinator",
+            None,
+        )
+    })?;
+    if catalog.is_halted() {
+        return Err(SqlError::from(StorageError::WalHalted(
+            wal.halted_reason()
+                .unwrap_or_else(|| "storage engine halted".to_owned()),
+        )));
+    }
+    if paths_overlap(data_dir, &out) {
+        return Err(SqlError::storage(
+            "hot backup output directory must not overlap the source data directory",
+        ));
+    }
+    if let Some(arch) = catalog.wal_archive_dir()
+        && paths_overlap(&arch, &out)
+    {
+        return Err(SqlError::storage(
+            "hot backup output directory must not overlap the WAL archive directory",
+        ));
+    }
+    ensure_empty_or_creatable_dir(&out, "hot backup directory")?;
+
+    let _backup_guard = catalog
+        .hot_backup_lock()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ensure_empty_or_creatable_dir(&out, "hot backup directory")?;
+
+    let staging = RestoreStaging::new_with_prefix(&out, "backup")?;
+    let work = staging.path();
+    let spool_dir = work.join(".wal-spool");
+    fs::create_dir(&spool_dir).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to create hot backup WAL spool directory '{}': {e}",
+            spool_dir.display()
+        ))
+    })?;
+
+    // ---- Phase 1: Register live WAL capture tap (L4) BEFORE Page 0 snapshot (L2) ----
+    let (tap_guard, _start_wal_gen) = wal
+        .register_backup_tap(spool_dir.clone())
+        .map_err(SqlError::from)?;
+    let (start_sb, start_page0_bytes, start_arch_dir) =
+        catalog.backup_start_snapshot().map_err(SqlError::from)?;
+    if let Some(ref arch) = start_arch_dir
+        && paths_overlap(arch, &out)
+    {
+        return Err(SqlError::storage(
+            "hot backup output directory must not overlap the WAL archive directory",
+        ));
+    }
+    check_backup_cancelled(cancel)?;
+
+    // ---- Phase 2: Fuzzy-copy rustsql.db with ZERO live locks held ----
+    let src_db_path = data_dir.join(DB_FILE_NAME);
+    let dst_db_path = work.join(DB_FILE_NAME);
+    let bytes_copied = {
+        let mut src_db = File::open(&src_db_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to open '{}' for hot backup copy: {e}",
+                src_db_path.display()
+            ))
+        })?;
+        let src_len = src_db
+            .metadata()
+            .map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to stat '{}' for hot backup copy: {e}",
+                    src_db_path.display()
+                ))
+            })?
+            .len();
+        let aligned_len = src_len - (src_len % PAGE_SIZE as u64);
+        if aligned_len < PAGE_SIZE as u64 {
+            return Err(SqlError::from(StorageError::TruncatedFile {
+                actual_bytes: src_len,
+                expected_min_bytes: PAGE_SIZE as u64,
+            }));
+        }
+
+        let mut dst_opts = OpenOptions::new();
+        dst_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o600);
+        }
+        let mut dst_db = dst_opts.open(&dst_db_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to create staged database '{}': {e}",
+                dst_db_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_db
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to set permissions on '{}': {e}",
+                        dst_db_path.display()
+                    ))
+                })?;
+        }
+
+        dst_db.write_all(start_page0_bytes.as_ref()).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to write Page 0 snapshot to '{}': {e}",
+                dst_db_path.display()
+            ))
+        })?;
+        let mut copied = PAGE_SIZE as u64;
+        if aligned_len > PAGE_SIZE as u64 {
+            src_db
+                .seek(SeekFrom::Start(PAGE_SIZE as u64))
+                .map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to seek '{}' past Page 0: {e}",
+                        src_db_path.display()
+                    ))
+                })?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut remaining = aligned_len - PAGE_SIZE as u64;
+            while remaining > 0 {
+                check_backup_cancelled(cancel)?;
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = src_db.read(&mut buf[..want]).map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to read '{}' during hot backup copy: {e}",
+                        src_db_path.display()
+                    ))
+                })?;
+                if n == 0 {
+                    // File shrank concurrently (e.g. checkpoint truncated freed tail pages);
+                    // WAL replay in Phase 5 restores the exact target Superblock/page layout.
+                    break;
+                }
+                dst_db.write_all(&buf[..n]).map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to write '{}' during hot backup copy: {e}",
+                        dst_db_path.display()
+                    ))
+                })?;
+                copied += n as u64;
+                remaining -= n as u64;
+            }
+        }
+        dst_db.sync_all().map_err(|e| {
+            SqlError::storage(format!(
+                "failed to sync staged database '{}': {e}",
+                dst_db_path.display()
+            ))
+        })?;
+        copied
+    }; // Source and destination DB handles dropped before Phase 3!
+
+    // ---- Phase 3: Race-free rustsql.auth snapshot + FPI barrier / end fence (L2 -> L3) ----
+    let auth_file_name = "rustsql.auth";
+    let dst_auth_path = work.join(auth_file_name);
+    let has_auth = match accounts {
+        Some(acct) => match acct.snapshot_encoded_bytes().map_err(SqlError::from)? {
+            Some(encoded) => {
+                write_bytes_synced_private(&dst_auth_path, &encoded)?;
+                true
+            }
+            None => false,
+        },
+        None => {
+            let src_auth = data_dir.join(auth_file_name);
+            if src_auth.exists() {
+                copy_and_sync_file(&src_auth, &dst_auth_path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&dst_auth_path, fs::Permissions::from_mode(0o600))
+                        .map_err(|e| {
+                            SqlError::storage(format!(
+                                "failed to set permissions on '{}': {e}",
+                                dst_auth_path.display()
+                            ))
+                        })?;
+                }
+                true
+            } else {
+                false
+            }
+        }
+    };
+    let fence = catalog.backup_end_fence().map_err(SqlError::from)?;
+
+    // ---- Phase 4: Wait for end_lsn sync + capture active WAL + unregister tap ----
+    if let Err(err) = wal.wait_for_synced_lsn(fence.end_lsn, fence.abort_epoch, cancel) {
+        if cancel.is_some_and(|f| f.load(Ordering::Acquire))
+            && matches!(&err, StorageError::Io(io_err) if io_err.kind() == std::io::ErrorKind::Interrupted)
+        {
+            return Err(SqlError::query_interrupted());
+        }
+        return Err(SqlError::from(err));
+    }
+    let captured_wal = wal
+        .capture_active_wal_and_unregister(tap_guard, &spool_dir)
+        .map_err(SqlError::from)?;
+    check_backup_cancelled(cancel)?;
+
+    // ---- Phase 5: Offline redo materialization to fence.end_lsn (ZERO live locks) ----
+    for w in captured_wal.segments.windows(2) {
+        if w[0].0.checked_add(1) != Some(w[1].0) {
+            return Err(SqlError::from(StorageError::CorruptWal(format!(
+                "non-contiguous spooled WAL generations {} and {} during hot backup",
+                w[0].0, w[1].0
+            ))));
+        }
+    }
+    let mut non_empty_segs: Vec<(u64, PathBuf)> = Vec::new();
+    for (wal_gen, seg_path) in &captured_wal.segments {
+        let len = fs::metadata(seg_path)
+            .map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to stat spooled WAL segment '{}': {e}",
+                    seg_path.display()
+                ))
+            })?
+            .len();
+        if len > WAL_HEADER_SIZE as u64 {
+            non_empty_segs.push((*wal_gen, seg_path.clone()));
+        }
+    }
+
+    let expected_tid = (start_sb.timeline_id != [0u8; 16]).then_some(start_sb.timeline_id);
+    let mut wal_segments_replayed = 0usize;
+    let mut replayed_txs = 0u64;
+    let mut replayed_pages = 0u64;
+    let final_backup_lsn;
+    {
+        let mut staging_ps = StagingFilePageStore::open(&dst_db_path).map_err(SqlError::from)?;
+        if !non_empty_segs.is_empty() && fence.end_lsn > start_sb.checkpoint_lsn {
+            let mut replayer = PitrReplayer::new(
+                &mut staging_ps,
+                PitrTarget::TargetLsn {
+                    lsn: fence.end_lsn,
+                    inclusive: true,
+                },
+                expected_tid,
+            )
+            .map_err(SqlError::from)?;
+            for (_wal_gen, seg_path) in &non_empty_segs {
+                check_backup_cancelled(cancel)?;
+                let seg_bytes = fs::read(seg_path).map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to read spooled WAL segment '{}': {e}",
+                        seg_path.display()
+                    ))
+                })?;
+                replayer
+                    .apply_segment(&mut staging_ps, &seg_bytes)
+                    .map_err(SqlError::from)?;
+            }
+            // Preserve the source database's timeline_id verbatim (restore forks timelines).
+            let report = replayer
+                .finish(&mut staging_ps, None)
+                .map_err(SqlError::from)?;
+            final_backup_lsn = report.stopped_at_lsn.max(start_sb.checkpoint_lsn);
+            wal_segments_replayed = report.segments_replayed;
+            replayed_txs = report.replayed_txs;
+            replayed_pages = report.replayed_pages;
+        } else {
+            let expected_bytes = u64::from(start_sb.total_pages) * PAGE_SIZE as u64;
+            if staging_ps.raw_len().map_err(SqlError::from)? > expected_bytes {
+                staging_ps
+                    .truncate_pages(start_sb.total_pages)
+                    .map_err(SqlError::from)?;
+            }
+            final_backup_lsn = start_sb.checkpoint_lsn;
+        }
+        staging_ps.sync_all().map_err(SqlError::from)?;
+    }
+
+    // ---- Phase 6: Clean spool, write fresh WAL header, read-only verify, manifest, publish ----
+    remove_dir_all_clearing_readonly(&spool_dir);
+    if spool_dir.exists() {
+        return Err(SqlError::storage(format!(
+            "failed to clean up hot backup WAL spool directory '{}'",
+            spool_dir.display()
+        )));
+    }
+    write_fresh_wal_header(work, fence.end_wal_gen)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dst_db_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to set permissions on '{}': {e}",
+                dst_db_path.display()
+            ))
+        })?;
+    }
+
+    // Open strictly read-only in-memory overlay so verification never mutates rustsql.db,
+    // never writes frames into rustsql.wal (preserving PITR chaining at end_wal_gen), and never
+    // creates rustsql.lock inside the backup directory.
+    let (table_digests, total_rows) = {
+        let (mut ro_catalog, _rec) =
+            open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
+        ro_catalog.verify_integrity().map_err(SqlError::from)?;
+        let fk_violations = verify_foreign_keys(&mut ro_catalog)?;
+        if !fk_violations.is_empty() {
+            return Err(SqlError::storage(format!(
+                "hot backup failed foreign key integrity check ({} violation(s); first: {}.{} value '{}')",
+                fk_violations.len(),
+                fk_violations[0].child_table,
+                fk_violations[0].child_column,
+                fk_violations[0].orphan_value
+            )));
+        }
+        let digests = compute_table_digests(&mut ro_catalog)?;
+        let rows = digests.values().map(|d| d.row_count).sum();
+        (digests, rows)
+    };
+
+    let mut file_sha256 = BTreeMap::new();
+    file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db_path)?);
+    file_sha256.insert(
+        WAL_FILE_NAME.to_owned(),
+        sha256_file_hex(&work.join(WAL_FILE_NAME))?,
+    );
+    if has_auth {
+        file_sha256.insert(auth_file_name.to_owned(), sha256_file_hex(&dst_auth_path)?);
+    }
+
+    let manifest = BackupManifest {
+        format_version: BACKUP_FORMAT_VERSION,
+        file_sha256,
+        table_digests,
+        total_rows,
+        verified: false,
+        backup_lsn: Some(final_backup_lsn),
+        wal_generation: Some(fence.end_wal_gen),
+        backup_ts_us: Some(fence.backup_ts_us),
+        timeline_id: format_timeline_id_hex(start_sb.timeline_id),
+    };
+
+    let manifest_json = serialize_manifest_json(&manifest);
+    write_bytes_synced_private(&work.join(BACKUP_MANIFEST_FILE), manifest_json.as_bytes())?;
+    sync_dir_if_unix(work)?;
+    check_backup_cancelled(cancel)?;
+    staging.publish()?;
+
+    let duration_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    Ok(HotBackupReport {
+        manifest,
+        output_dir: out,
+        bytes_copied,
+        wal_segments_replayed,
+        replayed_txs,
+        replayed_pages,
+        duration_ms,
+    })
+}
+
 /// Atomically initializes `<dst>/rustsql.wal` to a fresh synced 32-byte header at
 /// `wal_generation` (`0o600` on Unix, synced temp file + atomic rename + parent directory sync).
 fn write_fresh_wal_header(dst: &Path, wal_generation: u64) -> Result<(), SqlError> {
@@ -4171,12 +4776,16 @@ fn finalize_restore_marker(
 
 impl RestoreStaging {
     fn new(dst: &Path) -> Result<Self, SqlError> {
+        Self::new_with_prefix(dst, "restore")
+    }
+
+    fn new_with_prefix(dst: &Path, kind: &str) -> Result<Self, SqlError> {
         let mut rand_bytes = [0u8; 8];
         let _ = getrandom::getrandom(&mut rand_bytes);
         let suffix = u64::from_le_bytes(rand_bytes);
         let seq = VERIFY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_name = format!(
-            ".rustsql-restore-stage-{}_{}_{:016x}",
+            ".rustsql-{kind}-stage-{}_{}_{:016x}",
             std::process::id(),
             seq,
             suffix
