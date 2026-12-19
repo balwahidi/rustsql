@@ -16,8 +16,9 @@ use crate::ast::SortDirection;
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction,
     TABLE_KEY_SEP, TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
-    is_empty_default_catalog_state, is_information_schema_name, is_reserved_database_name,
-    resolve_database_in_set, resolve_table_key_in_map, split_storage_table_key,
+    is_empty_default_catalog_state, is_information_schema_name, is_performance_schema_name,
+    is_reserved_database_name, resolve_database_in_set, resolve_table_key_in_map,
+    split_storage_table_key,
 };
 pub use crate::storage::format::{
     format_timeline_id_hex, generate_distinct_timeline_id, generate_timeline_id,
@@ -33,15 +34,18 @@ pub use crate::storage::wal::{
     write_file_atomic_replace,
 };
 
+use crate::collation::Collation;
 use crate::storage::btree::{BTree, BTreeStats};
 use crate::storage::format::{
     DecodedLocator, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader,
-    PageType, RawColSpan, RowColFilter, StorageError, Superblock, compare_raw_encoded_col,
-    decode_f64_key, decode_i8_key, decode_i32_key, decode_i64_key, decode_i128_key, decode_row,
-    decode_row_projected, decode_secondary_index_key, decode_u64_key, encode_f64_key,
-    encode_i8_key, encode_i32_key, encode_i64_key, encode_i128_key, encode_index_prefix,
-    encode_pk_locator, encode_raw_row_text_cells, encode_row, encode_u64_key,
-    leading_index_col_slice, next_prefix_key, pack_row_id, scan_raw_row_spans,
+    PageType, RawColSpan, RowColFilter, StorageError, Superblock,
+    compare_raw_encoded_col_with_collation, decode_f32_key, decode_f64_key, decode_i8_key,
+    decode_i16_key, decode_i32_key, decode_i64_key, decode_i128_key, decode_row,
+    decode_row_projected, decode_secondary_index_key, decode_u16_key, decode_u64_key,
+    encode_f32_key, encode_f64_key, encode_i8_key, encode_i16_key, encode_i32_key, encode_i64_key,
+    encode_i128_key, encode_index_prefix, encode_pk_locator, encode_raw_row_text_cells, encode_row,
+    encode_u16_key, encode_u64_key, leading_index_col_slice, next_prefix_key, pack_row_id,
+    reconstruct_enum_label, reconstruct_set_label, scan_raw_row_spans,
 };
 use crate::storage::mvcc::{BeforeImage, RowMutation, TxWriteBuffer};
 use crate::storage::pager::{
@@ -64,7 +68,8 @@ const CATALOG_FORMAT_VERSION_V3: u32 = 3;
 const CATALOG_FORMAT_VERSION_V4: u32 = 4;
 const CATALOG_FORMAT_VERSION_V5: u32 = 5;
 const CATALOG_FORMAT_VERSION_V6: u32 = 6;
-const CATALOG_FORMAT_VERSION: u32 = 7;
+const CATALOG_FORMAT_VERSION_V7: u32 = 7;
+const CATALOG_FORMAT_VERSION: u32 = 8;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -80,12 +85,28 @@ const COL_TYPE_JSON: u8 = 11;
 const COL_TYPE_BLOB: u8 = 12;
 const COL_TYPE_VARBINARY: u8 = 13;
 const COL_TYPE_BINARY: u8 = 14;
+const COL_TYPE_TINYINT_UNSIGNED: u8 = 15;
+const COL_TYPE_SMALLINT: u8 = 16;
+const COL_TYPE_SMALLINT_UNSIGNED: u8 = 17;
+const COL_TYPE_MEDIUMINT: u8 = 18;
+const COL_TYPE_MEDIUMINT_UNSIGNED: u8 = 19;
+const COL_TYPE_INT_UNSIGNED: u8 = 20;
+const COL_TYPE_BIGINT_UNSIGNED: u8 = 21;
+const COL_TYPE_FLOAT: u8 = 22;
+const COL_TYPE_CHAR: u8 = 23;
+const COL_TYPE_TIME: u8 = 24;
+const COL_TYPE_YEAR: u8 = 25;
+const COL_TYPE_BIT: u8 = 26;
+const COL_TYPE_ENUM: u8 = 27;
+const COL_TYPE_SET: u8 = 28;
 const COL_FLAG_NOT_NULL: u8 = 0x01;
 const COL_FLAG_PRIMARY_KEY: u8 = 0x02;
 const COL_FLAG_AUTO_INCREMENT: u8 = 0x04;
 const COL_FLAG_DEFAULT_CURRENT_TIMESTAMP: u8 = 0x08;
 const COL_FLAG_DEFAULT_TS_FSP_SHIFT: u8 = 4;
 const COL_FLAG_DEFAULT_TS_FSP_MASK: u8 = 0x70;
+const COL_EXT_ZEROFILL: u8 = 0x01;
+const COL_EXT_HAS_DISPLAY_WIDTH: u8 = 0x02;
 const DEF_TAG_NONE: u8 = 0;
 const DEF_TAG_NULL: u8 = 1;
 const DEF_TAG_INT: u8 = 2;
@@ -98,6 +119,14 @@ const DEF_TAG_DATE: u8 = 8;
 const DEF_TAG_DATETIME: u8 = 9;
 const DEF_TAG_JSON: u8 = 10;
 const DEF_TAG_BYTES: u8 = 11;
+const DEF_TAG_SMALLINT: u8 = 12;
+const DEF_TAG_UINT: u8 = 13;
+const DEF_TAG_FLOAT32: u8 = 14;
+const DEF_TAG_TIME: u8 = 15;
+const DEF_TAG_YEAR: u8 = 16;
+const DEF_TAG_BIT: u8 = 17;
+const DEF_TAG_ENUM: u8 = 18;
+const DEF_TAG_SET: u8 = 19;
 
 /// Lightweight resolved B+ tree root handle for hoisting PK lookup metadata out of join loops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,25 +158,52 @@ pub fn select_layout_mode(schema: &TableSchema) -> TableLayoutMode {
     }
     match schema.pk_index {
         None => TableLayoutMode::RowId,
-        Some(pk_idx) => match schema.columns[pk_idx].col_type {
-            ColumnType::TinyInt
-            | ColumnType::Int
-            | ColumnType::BigInt
-            | ColumnType::Double
-            | ColumnType::Decimal { .. }
-            | ColumnType::Date
-            | ColumnType::DateTime
-            | ColumnType::Timestamp => TableLayoutMode::Clustered,
-            ColumnType::Varchar(n) | ColumnType::VarBinary(n) | ColumnType::Binary(n) if n <= 8 => {
-                TableLayoutMode::Clustered
+        Some(pk_idx) => {
+            let pk_col = &schema.columns[pk_idx];
+            if pk_col.col_type.is_text_like() && !pk_col.collation.is_binary() {
+                // Non-binary collated text/char PKs store lossy sort keys in the PK map while
+                // primary rows preserve original casing/accents.
+                return TableLayoutMode::RowId;
             }
-            ColumnType::Varchar(_)
-            | ColumnType::Text
-            | ColumnType::VarBinary(_)
-            | ColumnType::Binary(_)
-            | ColumnType::Blob
-            | ColumnType::Json => TableLayoutMode::RowId,
-        },
+            match pk_col.col_type {
+                ColumnType::TinyInt
+                | ColumnType::TinyIntUnsigned
+                | ColumnType::SmallInt
+                | ColumnType::SmallIntUnsigned
+                | ColumnType::MediumInt
+                | ColumnType::MediumIntUnsigned
+                | ColumnType::Int
+                | ColumnType::IntUnsigned
+                | ColumnType::BigInt
+                | ColumnType::BigIntUnsigned
+                | ColumnType::Float
+                | ColumnType::Double
+                | ColumnType::Decimal { .. }
+                | ColumnType::Date
+                | ColumnType::DateTime
+                | ColumnType::Timestamp
+                | ColumnType::Time
+                | ColumnType::Year
+                | ColumnType::Bit(_)
+                | ColumnType::Enum
+                | ColumnType::Set => TableLayoutMode::Clustered,
+                ColumnType::Char(n)
+                | ColumnType::Varchar(n)
+                | ColumnType::VarBinary(n)
+                | ColumnType::Binary(n)
+                    if n <= 8 =>
+                {
+                    TableLayoutMode::Clustered
+                }
+                ColumnType::Char(_)
+                | ColumnType::Varchar(_)
+                | ColumnType::Text
+                | ColumnType::VarBinary(_)
+                | ColumnType::Binary(_)
+                | ColumnType::Blob
+                | ColumnType::Json => TableLayoutMode::RowId,
+            }
+        }
     }
 }
 
@@ -159,7 +215,7 @@ pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u
     }
     if pk_cols.len() == 1 {
         let pk_col = pk_cols[0];
-        return encode_raw_pk_val(schema.columns[pk_col].col_type, &row[pk_col]).map(Some);
+        return encode_raw_pk_val(&schema.columns[pk_col], &row[pk_col]).map(Some);
     }
     let (bytes, has_null) = encode_index_prefix(row, &schema.columns, pk_cols)?;
     if has_null {
@@ -178,11 +234,22 @@ pub fn encode_raw_pk(schema: &TableSchema, row: &[Value]) -> Result<Option<Vec<u
 }
 
 /// Encodes a single typed primary key `Value` into raw B+ tree key bytes.
-pub fn encode_raw_pk_val(col_type: ColumnType, val: &Value) -> Result<Vec<u8>, StorageError> {
+pub fn encode_raw_pk_val(col: &ColumnDef, val: &Value) -> Result<Vec<u8>, StorageError> {
+    let col_type = col.col_type;
     match (col_type, val) {
         (ColumnType::TinyInt, Value::TinyInt(k)) => Ok(encode_i8_key(*k).to_vec()),
-        (ColumnType::Int, Value::Int(k)) => Ok(encode_i32_key(*k).to_vec()),
+        (ColumnType::SmallInt, Value::SmallInt(k)) => Ok(encode_i16_key(*k).to_vec()),
+        (ColumnType::MediumInt | ColumnType::Int, Value::Int(k)) => Ok(encode_i32_key(*k).to_vec()),
         (ColumnType::BigInt, Value::BigInt(k)) => Ok(encode_i64_key(*k).to_vec()),
+        (
+            ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned,
+            Value::UInt(k),
+        ) => Ok(encode_u64_key(*k).to_vec()),
+        (ColumnType::Float, Value::Float32(k)) => Ok(encode_f32_key(*k).to_vec()),
         (ColumnType::Double, Value::Float(k)) => Ok(encode_f64_key(*k).to_vec()),
         (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => {
             let unscaled = if d.scale() == scale {
@@ -203,14 +270,20 @@ pub fn encode_raw_pk_val(col_type: ColumnType, val: &Value) -> Result<Vec<u8>, S
         (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(us)) => {
             Ok(encode_i64_key(*us).to_vec())
         }
-        (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
-            if s.len() > MAX_KEY_BYTES {
+        (ColumnType::Time, Value::Time(us)) => Ok(encode_i64_key(*us).to_vec()),
+        (ColumnType::Year, Value::Year(y)) => Ok(encode_u16_key(*y).to_vec()),
+        (ColumnType::Bit(_), Value::Bit { value, .. }) => Ok(encode_u64_key(*value).to_vec()),
+        (ColumnType::Enum, Value::Enum { idx, .. }) => Ok(encode_u16_key(*idx).to_vec()),
+        (ColumnType::Set, Value::Set { bits, .. }) => Ok(encode_u64_key(*bits).to_vec()),
+        (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
+            let key = col.collation.sort_key(s);
+            if key.len() > MAX_KEY_BYTES {
                 return Err(StorageError::KeyTooLarge {
-                    len: s.len(),
+                    len: key.len(),
                     max: MAX_KEY_BYTES,
                 });
             }
-            Ok(s.as_bytes().to_vec())
+            Ok(key.into_owned())
         }
         (ColumnType::VarBinary(_) | ColumnType::Binary(_), Value::Bytes(b)) => {
             if b.len() > MAX_KEY_BYTES {
@@ -229,11 +302,19 @@ pub fn encode_raw_pk_val(col_type: ColumnType, val: &Value) -> Result<Vec<u8>, S
 }
 
 /// Decodes raw primary B+ tree key bytes back into a typed `Value`.
-pub fn decode_raw_pk(col_type: ColumnType, bytes: &[u8]) -> Result<Value, StorageError> {
+pub fn decode_raw_pk(col: &ColumnDef, bytes: &[u8]) -> Result<Value, StorageError> {
+    let col_type = col.col_type;
     match col_type {
         ColumnType::TinyInt => Ok(Value::TinyInt(decode_i8_key(bytes)?)),
-        ColumnType::Int => Ok(Value::Int(decode_i32_key(bytes)?)),
+        ColumnType::SmallInt => Ok(Value::SmallInt(decode_i16_key(bytes)?)),
+        ColumnType::MediumInt | ColumnType::Int => Ok(Value::Int(decode_i32_key(bytes)?)),
         ColumnType::BigInt => Ok(Value::BigInt(decode_i64_key(bytes)?)),
+        ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => Ok(Value::UInt(decode_u64_key(bytes)?)),
+        ColumnType::Float => Ok(Value::float32(decode_f32_key(bytes)?)),
         ColumnType::Double => Ok(Value::float(decode_f64_key(bytes)?)),
         ColumnType::Decimal { scale, .. } => Ok(Value::Decimal(DecimalVal::new(
             decode_i128_key(bytes)?,
@@ -241,7 +322,36 @@ pub fn decode_raw_pk(col_type: ColumnType, bytes: &[u8]) -> Result<Value, Storag
         ))),
         ColumnType::Date => Ok(Value::Date(decode_i32_key(bytes)?)),
         ColumnType::DateTime | ColumnType::Timestamp => Ok(Value::DateTime(decode_i64_key(bytes)?)),
-        ColumnType::Varchar(_) | ColumnType::Text => {
+        ColumnType::Time => Ok(Value::Time(decode_i64_key(bytes)?)),
+        ColumnType::Year => Ok(Value::Year(decode_u16_key(bytes)?)),
+        ColumnType::Bit(width) => Ok(Value::Bit {
+            value: decode_u64_key(bytes)?,
+            width,
+        }),
+        ColumnType::Enum => {
+            let idx = decode_u16_key(bytes)?;
+            Ok(Value::Enum {
+                idx,
+                label: reconstruct_enum_label(&col.enum_values, idx),
+            })
+        }
+        ColumnType::Set => {
+            let bits = decode_u64_key(bytes)?;
+            Ok(Value::Set {
+                bits,
+                label: reconstruct_set_label(&col.enum_values, bits),
+            })
+        }
+        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => {
+            if !col.collation.is_binary() {
+                return Err(StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!(
+                        "cannot reconstruct non-binary collated primary key '{}' from sort key",
+                        col.name
+                    ),
+                });
+            }
             let s = std::str::from_utf8(bytes).map_err(|err| StorageError::CorruptPage {
                 page_id: 0,
                 reason: format!("invalid UTF-8 in primary key bytes: {err}"),
@@ -272,7 +382,7 @@ pub fn encode_row_locator(
                 reason: "clustered table missing pk_index".to_owned(),
             })?;
             let mut out = Vec::with_capacity(16);
-            encode_pk_locator(&mut out, schema.columns[pk_col].col_type, &row[pk_col])?;
+            encode_pk_locator(&mut out, &schema.columns[pk_col], &row[pk_col])?;
             Ok(out)
         }
         TableLayoutMode::RowId => {
@@ -405,6 +515,7 @@ struct StagedTx {
     entries: Option<Arc<BTreeMap<String, CatalogEntry>>>,
     views: Option<Arc<BTreeMap<String, ViewDef>>>,
     databases: Option<Arc<BTreeSet<String>>>,
+    database_collations: Option<Arc<BTreeMap<String, Collation>>>,
     default_db: Option<Option<String>>,
     databases_explicit: Option<bool>,
     pending_drop_roots: Option<Vec<u32>>,
@@ -431,6 +542,7 @@ pub struct PersistentStore {
     entries: Arc<BTreeMap<String, CatalogEntry>>,
     views: Arc<BTreeMap<String, ViewDef>>,
     databases: Arc<BTreeSet<String>>,
+    database_collations: Arc<BTreeMap<String, Collation>>,
     default_db: Option<String>,
     databases_explicit: bool,
     pending_drop_roots: Vec<u32>,
@@ -851,6 +963,7 @@ impl PersistentStore {
             entries: Arc::new(decoded.entries),
             views: Arc::new(decoded.views),
             databases: Arc::new(decoded.databases),
+            database_collations: Arc::new(decoded.database_collations),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
             pending_drop_roots: decoded.pending_drop_roots,
@@ -916,6 +1029,7 @@ impl PersistentStore {
             entries: Arc::new(decoded.entries),
             views: Arc::new(decoded.views),
             databases: Arc::new(decoded.databases),
+            database_collations: Arc::new(decoded.database_collations),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
             pending_drop_roots: decoded.pending_drop_roots,
@@ -1220,6 +1334,70 @@ impl PersistentStore {
         &self.databases
     }
 
+    fn latest_database_collations_for_writer(&self) -> &Arc<BTreeMap<String, Collation>> {
+        for tx in self.staged.iter().rev() {
+            if let Some(ref map) = tx.database_collations {
+                return map;
+            }
+        }
+        &self.database_collations
+    }
+
+    /// Returns the default collation for `db` (`Collation::Utf8mb4Bin` if unspecified).
+    pub fn database_collation(&self, db: &str) -> Collation {
+        let key = resolve_database_in_set(&self.databases, db).unwrap_or(db);
+        self.database_collations
+            .get(key)
+            .copied()
+            .or_else(|| {
+                self.database_collations
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(db))
+                    .map(|(_, &c)| c)
+            })
+            .unwrap_or(Collation::Utf8mb4Bin)
+    }
+
+    /// Returns a cloned snapshot of all non-default database collations.
+    pub fn database_collations_map(&self) -> &BTreeMap<String, Collation> {
+        &self.database_collations
+    }
+
+    /// Sets the default collation for an existing database inside `overlay`.
+    pub fn set_database_collation_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        db: &str,
+        collation: Collation,
+    ) -> Result<(), StorageError> {
+        let canonical = resolve_database_in_set(&overlay.staged_databases, db)
+            .map(str::to_owned)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("unknown database '{db}'"),
+            })?;
+        let map = Arc::make_mut(&mut overlay.staged_database_collations);
+        if collation == Collation::Utf8mb4Bin {
+            map.remove(&canonical);
+        } else {
+            map.insert(canonical, collation);
+        }
+        overlay.staged_databases_explicit = true;
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)
+    }
+
+    /// Updates the default collation for an existing database durably.
+    pub fn set_database_collation(
+        &mut self,
+        db: &str,
+        collation: Collation,
+    ) -> Result<(), StorageError> {
+        let mut overlay = self.begin_overlay()?;
+        self.set_database_collation_in_tx(&mut overlay, db, collation)?;
+        self.commit_overlay_owned(overlay)
+    }
+
     fn latest_default_db_for_writer(&self) -> Option<String> {
         for tx in self.staged.iter().rev() {
             if let Some(ref def) = tx.default_db {
@@ -1256,6 +1434,7 @@ impl PersistentStore {
             Arc::clone(self.latest_entries_for_writer()),
             Arc::clone(self.latest_views_for_writer()),
             Arc::clone(self.latest_databases_for_writer()),
+            Arc::clone(self.latest_database_collations_for_writer()),
             self.latest_default_db_for_writer(),
             self.latest_databases_explicit_for_writer(),
             self.latest_pending_drops_for_writer().to_vec(),
@@ -1703,11 +1882,8 @@ impl PersistentStore {
             })?
             .clone();
         let idx_def = &entry.schema.indexes[idx_pos];
-        let clustered_pk_type = if entry.layout_mode == TableLayoutMode::Clustered {
-            entry
-                .schema
-                .pk_index
-                .map(|c| entry.schema.columns[c].col_type)
+        let clustered_pk_col = if entry.layout_mode == TableLayoutMode::Clustered {
+            entry.schema.pk_index.map(|c| &entry.schema.columns[c])
         } else {
             None
         };
@@ -1726,7 +1902,7 @@ impl PersistentStore {
                 &sec_key,
                 &entry.schema.columns,
                 &idx_def.columns,
-                clustered_pk_type,
+                clustered_pk_col,
             )?;
             let primary_key: &[u8] = match &loc {
                 DecodedLocator::Clustered { raw_pk, .. } => raw_pk.as_slice(),
@@ -2442,10 +2618,9 @@ impl PersistentStore {
                 }
             }
         } else {
-            let pk_type = entry
+            let pk_col = entry
                 .schema
                 .pk_index
-                .map(|c| columns[c].col_type)
                 .ok_or_else(|| StorageError::CorruptPage {
                     page_id: entry.root_page_id,
                     reason: "Clustered table missing pk_index".to_owned(),
@@ -2473,7 +2648,7 @@ impl PersistentStore {
                         sec_key,
                         columns,
                         &idx_def.columns,
-                        Some(pk_type),
+                        Some(&columns[pk_col]),
                     )?;
                     let DecodedLocator::Clustered { raw_pk, .. } = loc else {
                         unreachable!();
@@ -2547,14 +2722,15 @@ impl PersistentStore {
         if !order_specs.is_empty() && raw_entries.len() > 1 {
             let num_keys = order_specs.len();
             raw_entries.sort_by(|a, b| {
-                for (k_i, &(_, dir)) in order_specs.iter().enumerate().take(num_keys) {
+                for (k_i, &(col_idx, dir)) in order_specs.iter().enumerate().take(num_keys) {
                     let (ta, sa, la) = a.sort_keys[k_i];
                     let (tb, sb, lb) = b.sort_keys[k_i];
-                    let ord = compare_raw_encoded_col(
+                    let ord = compare_raw_encoded_col_with_collation(
                         ta,
                         &sort_arena[sa..sa + la],
                         tb,
                         &sort_arena[sb..sb + lb],
+                        columns[col_idx].collation,
                     );
                     let directed = match dir {
                         SortDirection::Asc => ord,
@@ -2790,13 +2966,26 @@ impl PersistentStore {
         Ok(table_id)
     }
 
-    /// Creates database `db` inside `overlay` and persists the updated V6 catalog.
+    /// Creates database `db` inside `overlay` and persists the updated V8 catalog.
     pub fn create_database_in_tx(
         &mut self,
         overlay: &mut TxOverlay,
         db: &str,
     ) -> Result<(), StorageError> {
+        self.create_database_with_collation_in_tx(overlay, db, Collation::Utf8mb4Bin)
+    }
+
+    /// Creates database `db` with explicit default collation inside `overlay`.
+    pub fn create_database_with_collation_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        db: &str,
+        collation: Collation,
+    ) -> Result<(), StorageError> {
         Arc::make_mut(&mut overlay.staged_databases).insert(db.to_owned());
+        if collation != Collation::Utf8mb4Bin {
+            Arc::make_mut(&mut overlay.staged_database_collations).insert(db.to_owned(), collation);
+        }
         overlay.staged_databases_explicit = true;
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)
@@ -2850,6 +3039,7 @@ impl PersistentStore {
             }
         }
         Arc::make_mut(&mut overlay.staged_databases).remove(canonical_db);
+        Arc::make_mut(&mut overlay.staged_database_collations).remove(canonical_db);
         overlay.staged_databases_explicit = true;
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
@@ -2858,8 +3048,17 @@ impl PersistentStore {
 
     /// Creates database `db` durably as one atomic WAL-committed transaction.
     pub fn create_database(&mut self, db: &str) -> Result<(), StorageError> {
+        self.create_database_with_collation(db, Collation::Utf8mb4Bin)
+    }
+
+    /// Creates database `db` with explicit default collation durably.
+    pub fn create_database_with_collation(
+        &mut self,
+        db: &str,
+        collation: Collation,
+    ) -> Result<(), StorageError> {
         let mut overlay = self.begin_overlay()?;
-        self.create_database_in_tx(&mut overlay, db)?;
+        self.create_database_with_collation_in_tx(&mut overlay, db, collation)?;
         self.commit_overlay_owned(overlay)?;
         self.databases_explicit = true;
         Ok(())
@@ -3651,10 +3850,10 @@ impl PersistentStore {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             for row in &rows {
                 if let Some(c) = ai_col
-                    && let Some(v) = row.get(c).and_then(Value::as_i64)
+                    && let Some(v) = row.get(c).and_then(Value::as_u64)
                     && v > 0
                 {
-                    next_auto_inc = next_auto_inc.max((v as u64).saturating_add(1));
+                    next_auto_inc = next_auto_inc.max(v.saturating_add(1));
                 }
                 let maybe_pk = encode_raw_pk(&new_schema, row)?;
                 let encoded = encode_row(row);
@@ -3934,10 +4133,10 @@ impl PersistentStore {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             for (maybe_pk, row) in rows {
                 if let Some(ai_idx) = ai_col
-                    && let Some(v) = row[ai_idx].as_i64()
+                    && let Some(v) = row[ai_idx].as_u64()
                     && v >= 1
                 {
-                    next_auto_inc = next_auto_inc.max((v as u64).saturating_add(1));
+                    next_auto_inc = next_auto_inc.max(v.saturating_add(1));
                 }
                 let (primary_key, allocated_row_id) = match entry.layout_mode {
                     TableLayoutMode::Clustered => {
@@ -4065,10 +4264,10 @@ impl PersistentStore {
                 continue;
             }
             if let Some(ai_idx) = ai_col
-                && let Some(v) = u.new_row[ai_idx].as_i64()
+                && let Some(v) = u.new_row[ai_idx].as_u64()
                 && v >= 1
             {
-                next_auto_inc = next_auto_inc.max((v as u64).saturating_add(1));
+                next_auto_inc = next_auto_inc.max(v.saturating_add(1));
             }
             let row_id = if entry.layout_mode == TableLayoutMode::RowId {
                 Some(decode_u64_key(&u.old_primary_key)?)
@@ -4264,6 +4463,7 @@ impl PersistentStore {
             overlay.staged_pending_drops.is_empty(),
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
+            overlay.staged_database_collations.is_empty(),
         );
         if is_default_clean {
             return Ok(());
@@ -4276,6 +4476,7 @@ impl PersistentStore {
         let dbs = Arc::make_mut(&mut overlay.staged_databases);
         dbs.clear();
         dbs.insert(DEFAULT_DATABASE.to_owned());
+        Arc::make_mut(&mut overlay.staged_database_collations).clear();
         overlay.staged_default_db = None;
         overlay.staged_databases_explicit = false;
         overlay.catalog_dirty = true;
@@ -4299,6 +4500,7 @@ impl PersistentStore {
             overlay.staged_pending_drops.is_empty(),
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
+            overlay.staged_database_collations.is_empty(),
         ) {
             INVALID_PAGE_ID
         } else {
@@ -4308,8 +4510,9 @@ impl PersistentStore {
                 &overlay.staged_views,
                 overlay.staged_default_db.as_deref(),
                 &overlay.staged_databases,
+                &overlay.staged_database_collations,
                 overlay.staged_databases_explicit,
-            );
+            )?;
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             write_catalog_pages(&mut op, &payload)?
         };
@@ -4410,6 +4613,9 @@ impl PersistentStore {
             entries: overlay.catalog_dirty.then_some(overlay.staged_entries),
             views: overlay.catalog_dirty.then_some(overlay.staged_views),
             databases: overlay.catalog_dirty.then_some(overlay.staged_databases),
+            database_collations: overlay
+                .catalog_dirty
+                .then_some(overlay.staged_database_collations),
             default_db: overlay.catalog_dirty.then_some(overlay.staged_default_db),
             databases_explicit: overlay
                 .catalog_dirty
@@ -4449,6 +4655,9 @@ impl PersistentStore {
                     }
                     if let Some(new_dbs) = tx.databases {
                         self.databases = new_dbs;
+                    }
+                    if let Some(new_colls) = tx.database_collations {
+                        self.database_collations = new_colls;
                     }
                     if let Some(new_default_db) = tx.default_db {
                         self.default_db = new_default_db;
@@ -4891,11 +5100,8 @@ fn unique_prefix_canonical_key_with_pager<P: PageAccess + ?Sized>(
     let Some((sec_key, _)) = found.into_iter().next() else {
         return Ok(None);
     };
-    let clustered_pk_type = if entry.layout_mode == TableLayoutMode::Clustered {
-        entry
-            .schema
-            .pk_index
-            .map(|c| entry.schema.columns[c].col_type)
+    let clustered_pk_col = if entry.layout_mode == TableLayoutMode::Clustered {
+        entry.schema.pk_index.map(|c| &entry.schema.columns[c])
     } else {
         None
     };
@@ -4903,7 +5109,7 @@ fn unique_prefix_canonical_key_with_pager<P: PageAccess + ?Sized>(
         &sec_key,
         &entry.schema.columns,
         &idx_def.columns,
-        clustered_pk_type,
+        clustered_pk_col,
     )?;
     match loc {
         DecodedLocator::Clustered { raw_pk, .. } => Ok(Some(raw_pk)),
@@ -4974,7 +5180,7 @@ fn scan_pk_range_with_pager<P: PageAccess + ?Sized>(
             && filter.is_none()
             && let Some(pk_col) = entry.schema.pk_index
         {
-            let pk_type = entry.schema.columns[pk_col].col_type;
+            let pk_col_def = &entry.schema.columns[pk_col];
             let mut out = Vec::with_capacity(limit.unwrap_or(64).min(1024));
             BTree::visit_range(
                 pager,
@@ -4985,7 +5191,7 @@ fn scan_pk_range_with_pager<P: PageAccess + ?Sized>(
                 end_inc,
                 |raw_pk, _| {
                     let mut row = vec![Value::Null; entry.schema.columns.len()];
-                    row[pk_col] = decode_raw_pk(pk_type, raw_pk)?;
+                    row[pk_col] = decode_raw_pk(pk_col_def, raw_pk)?;
                     out.push(row);
                     Ok(limit.is_none_or(|lim| out.len() < lim))
                 },
@@ -5200,11 +5406,8 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
     }
     let idx_def = &entry.schema.indexes[idx_pos];
     let lead_col_type = entry.schema.columns[idx_def.columns[0]].col_type;
-    let clustered_pk_type = if entry.layout_mode == TableLayoutMode::Clustered {
-        entry
-            .schema
-            .pk_index
-            .map(|c| entry.schema.columns[c].col_type)
+    let clustered_pk_col = if entry.layout_mode == TableLayoutMode::Clustered {
+        entry.schema.pk_index.map(|c| &entry.schema.columns[c])
     } else {
         None
     };
@@ -5233,7 +5436,7 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                     sec_key,
                     &entry.schema.columns,
                     &idx_def.columns,
-                    clustered_pk_type,
+                    clustered_pk_col,
                 )?;
                 let mut row = vec![Value::Null; entry.schema.columns.len()];
                 for (&col_idx, val) in idx_def.columns.iter().zip(vals) {
@@ -5392,7 +5595,7 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
                 sec_key,
                 &entry.schema.columns,
                 &idx_def.columns,
-                clustered_pk_type,
+                clustered_pk_col,
             )?;
             let raw_pk = match loc {
                 DecodedLocator::Clustered { raw_pk, .. } => raw_pk,
@@ -5442,6 +5645,7 @@ struct DecodedCatalog {
     views: BTreeMap<String, ViewDef>,
     pending_drop_roots: Vec<u32>,
     databases: BTreeSet<String>,
+    database_collations: BTreeMap<String, Collation>,
     default_db: Option<String>,
     databases_explicit: bool,
 }
@@ -5455,6 +5659,7 @@ impl DecodedCatalog {
             views: BTreeMap::new(),
             pending_drop_roots: Vec::new(),
             databases,
+            database_collations: BTreeMap::new(),
             default_db: None,
             databases_explicit: false,
         }
@@ -5467,8 +5672,9 @@ fn encode_catalog(
     views: &BTreeMap<String, ViewDef>,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
+    database_collations: &BTreeMap<String, Collation>,
     databases_explicit: bool,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, StorageError> {
     let mut out = Vec::with_capacity(
         256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
     );
@@ -5517,6 +5723,20 @@ fn encode_catalog(
                 ColumnType::Blob => (COL_TYPE_BLOB, 0u32),
                 ColumnType::VarBinary(n) => (COL_TYPE_VARBINARY, n),
                 ColumnType::Binary(n) => (COL_TYPE_BINARY, n),
+                ColumnType::TinyIntUnsigned => (COL_TYPE_TINYINT_UNSIGNED, 0u32),
+                ColumnType::SmallInt => (COL_TYPE_SMALLINT, 0u32),
+                ColumnType::SmallIntUnsigned => (COL_TYPE_SMALLINT_UNSIGNED, 0u32),
+                ColumnType::MediumInt => (COL_TYPE_MEDIUMINT, 0u32),
+                ColumnType::MediumIntUnsigned => (COL_TYPE_MEDIUMINT_UNSIGNED, 0u32),
+                ColumnType::IntUnsigned => (COL_TYPE_INT_UNSIGNED, 0u32),
+                ColumnType::BigIntUnsigned => (COL_TYPE_BIGINT_UNSIGNED, 0u32),
+                ColumnType::Float => (COL_TYPE_FLOAT, 0u32),
+                ColumnType::Char(n) => (COL_TYPE_CHAR, n),
+                ColumnType::Time => (COL_TYPE_TIME, u32::from(col.temporal_fsp.min(6))),
+                ColumnType::Year => (COL_TYPE_YEAR, 0u32),
+                ColumnType::Bit(w) => (COL_TYPE_BIT, u32::from(w.clamp(1, 64))),
+                ColumnType::Enum => (COL_TYPE_ENUM, 0u32),
+                ColumnType::Set => (COL_TYPE_SET, 0u32),
             };
             out.push(type_tag);
             out.extend_from_slice(&type_arg.to_le_bytes());
@@ -5538,6 +5758,46 @@ fn encode_catalog(
                     & COL_FLAG_DEFAULT_TS_FSP_MASK;
             }
             out.push(flags);
+
+            // Catalog v8+: per-column collation, zerofill, display_width, and ENUM/SET values.
+            out.extend_from_slice(&col.collation.wire_id().to_le_bytes());
+            let mut ext_flags = 0u8;
+            if col.zerofill {
+                ext_flags |= COL_EXT_ZEROFILL;
+            }
+            if col.display_width.is_some() {
+                ext_flags |= COL_EXT_HAS_DISPLAY_WIDTH;
+            }
+            out.push(ext_flags);
+            if let Some(w) = col.display_width {
+                out.push(w);
+            }
+            if matches!(col.col_type, ColumnType::Enum | ColumnType::Set) {
+                let mc = u16::try_from(col.enum_values.len()).map_err(|_| {
+                    StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: format!(
+                            "ENUM/SET column '{}' has {} members (exceeds u16::MAX)",
+                            col.name,
+                            col.enum_values.len()
+                        ),
+                    }
+                })?;
+                out.extend_from_slice(&mc.to_le_bytes());
+                for member in &col.enum_values {
+                    let mb = member.as_bytes();
+                    let ml = u16::try_from(mb.len()).map_err(|_| StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: format!(
+                            "ENUM/SET member in column '{}' has {} bytes (exceeds u16::MAX)",
+                            col.name,
+                            mb.len()
+                        ),
+                    })?;
+                    out.extend_from_slice(&ml.to_le_bytes());
+                    out.extend_from_slice(mb);
+                }
+            }
         }
 
         out.extend_from_slice(&(entry.schema.indexes.len() as u16).to_le_bytes());
@@ -5581,6 +5841,39 @@ fn encode_catalog(
                 Some(Value::TinyInt(v)) => {
                     out.push(DEF_TAG_TINYINT);
                     out.push(*v as u8);
+                }
+                Some(Value::SmallInt(v)) => {
+                    out.push(DEF_TAG_SMALLINT);
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                Some(Value::UInt(v)) => {
+                    out.push(DEF_TAG_UINT);
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                Some(Value::Float32(v)) => {
+                    out.push(DEF_TAG_FLOAT32);
+                    out.extend_from_slice(&crate::types::normalize_f32(*v).to_bits().to_le_bytes());
+                }
+                Some(Value::Time(us)) => {
+                    out.push(DEF_TAG_TIME);
+                    out.extend_from_slice(&us.to_le_bytes());
+                }
+                Some(Value::Year(y)) => {
+                    out.push(DEF_TAG_YEAR);
+                    out.extend_from_slice(&y.to_le_bytes());
+                }
+                Some(Value::Bit { value, width }) => {
+                    out.push(DEF_TAG_BIT);
+                    out.push(*width);
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                Some(Value::Enum { idx, .. }) => {
+                    out.push(DEF_TAG_ENUM);
+                    out.extend_from_slice(&idx.to_le_bytes());
+                }
+                Some(Value::Set { bits, .. }) => {
+                    out.push(DEF_TAG_SET);
+                    out.extend_from_slice(&bits.to_le_bytes());
                 }
                 Some(Value::Decimal(d)) => {
                     out.push(DEF_TAG_DECIMAL);
@@ -5643,6 +5936,9 @@ fn encode_catalog(
             out.extend_from_slice(&(expr.len() as u32).to_le_bytes());
             out.extend_from_slice(expr);
         }
+
+        // Catalog v8+: table default collation.
+        out.extend_from_slice(&entry.schema.default_collation.wire_id().to_le_bytes());
     }
 
     // Catalog v5+: durable pending-drop B+ tree / overflow roots awaiting bounded reclamation.
@@ -5680,7 +5976,27 @@ fn encode_catalog(
         }
     }
 
-    out
+    // Catalog v8+: non-default per-database collations.
+    let non_default_db_colls: Vec<(&String, &Collation)> = database_collations
+        .iter()
+        .filter(|(_, c)| **c != Collation::Utf8mb4Bin)
+        .collect();
+    out.extend_from_slice(&(non_default_db_colls.len() as u32).to_le_bytes());
+    for (db_name, coll) in non_default_db_colls {
+        let db_b = db_name.as_bytes();
+        let db_len = u16::try_from(db_b.len()).map_err(|_| StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!(
+                "database name '{db_name}' length {} exceeds u16::MAX",
+                db_b.len()
+            ),
+        })?;
+        out.extend_from_slice(&db_len.to_le_bytes());
+        out.extend_from_slice(db_b);
+        out.extend_from_slice(&coll.wire_id().to_le_bytes());
+    }
+
+    Ok(out)
 }
 
 fn decode_catalog(
@@ -5894,6 +6210,42 @@ fn decode_catalog(
                     }
                     ColumnType::Binary(type_arg)
                 }
+                COL_TYPE_TINYINT_UNSIGNED => ColumnType::TinyIntUnsigned,
+                COL_TYPE_SMALLINT => ColumnType::SmallInt,
+                COL_TYPE_SMALLINT_UNSIGNED => ColumnType::SmallIntUnsigned,
+                COL_TYPE_MEDIUMINT => ColumnType::MediumInt,
+                COL_TYPE_MEDIUMINT_UNSIGNED => ColumnType::MediumIntUnsigned,
+                COL_TYPE_INT_UNSIGNED => ColumnType::IntUnsigned,
+                COL_TYPE_BIGINT_UNSIGNED => ColumnType::BigIntUnsigned,
+                COL_TYPE_FLOAT => ColumnType::Float,
+                COL_TYPE_CHAR => {
+                    if type_arg > 255 {
+                        return Err(corrupt(format!(
+                            "invalid catalog CHAR length {type_arg} for column '{cname}'"
+                        )));
+                    }
+                    ColumnType::Char(type_arg)
+                }
+                COL_TYPE_TIME => {
+                    if type_arg > 6 {
+                        return Err(corrupt(format!(
+                            "invalid catalog TIME precision {type_arg} for column '{cname}'"
+                        )));
+                    }
+                    temporal_fsp = type_arg as u8;
+                    ColumnType::Time
+                }
+                COL_TYPE_YEAR => ColumnType::Year,
+                COL_TYPE_BIT => {
+                    if type_arg == 0 || type_arg > 64 {
+                        return Err(corrupt(format!(
+                            "invalid catalog BIT width {type_arg} for column '{cname}'"
+                        )));
+                    }
+                    ColumnType::Bit(type_arg as u8)
+                }
+                COL_TYPE_ENUM => ColumnType::Enum,
+                COL_TYPE_SET => ColumnType::Set,
                 other => {
                     return Err(corrupt(format!(
                         "unknown column type tag {other} for column '{cname}'"
@@ -5926,6 +6278,56 @@ fn decode_catalog(
             } else {
                 temporal_fsp
             };
+            let (collation, zerofill, display_width, enum_values) = if ver >= CATALOG_FORMAT_VERSION
+            {
+                let cid_b = read_exact_slice(&mut pos, 2)?;
+                let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
+                let coll = Collation::from_wire_id(cid).ok_or_else(|| {
+                    corrupt(format!(
+                        "unknown collation wire ID {cid} for column '{cname}'"
+                    ))
+                })?;
+                let ext = read_exact_slice(&mut pos, 1)?[0];
+                let zf = (ext & COL_EXT_ZEROFILL) != 0;
+                let dw = if (ext & COL_EXT_HAS_DISPLAY_WIDTH) != 0 {
+                    Some(read_exact_slice(&mut pos, 1)?[0])
+                } else {
+                    None
+                };
+                let mut members = Vec::new();
+                if matches!(col_type, ColumnType::Enum | ColumnType::Set) {
+                    let mc_b = read_exact_slice(&mut pos, 2)?;
+                    let mc = u16::from_le_bytes([mc_b[0], mc_b[1]]) as usize;
+                    let remaining = bytes.len() - pos;
+                    if mc > remaining / 2 {
+                        return Err(corrupt(format!(
+                            "ENUM/SET member count {mc} for column '{cname}' exceeds remaining {remaining} bytes"
+                        )));
+                    }
+                    members.reserve(mc);
+                    for _ in 0..mc {
+                        let ml_b = read_exact_slice(&mut pos, 2)?;
+                        let ml = u16::from_le_bytes([ml_b[0], ml_b[1]]) as usize;
+                        let mb = read_exact_slice(&mut pos, ml)?;
+                        let ms = std::str::from_utf8(mb)
+                            .map_err(|err| {
+                                corrupt(format!(
+                                    "invalid UTF-8 ENUM/SET value in column '{cname}': {err}"
+                                ))
+                            })?
+                            .to_owned();
+                        members.push(ms);
+                    }
+                }
+                (coll, zf, dw, members)
+            } else {
+                let default_coll = if col_type.is_text_like() {
+                    Collation::Utf8mb4Bin
+                } else {
+                    Collation::Binary
+                };
+                (default_coll, false, None, Vec::new())
+            };
             columns.push(ColumnDef {
                 name: cname,
                 col_type,
@@ -5935,6 +6337,10 @@ fn decode_catalog(
                 auto_increment: (flags & COL_FLAG_AUTO_INCREMENT) != 0,
                 default_current_timestamp,
                 default_current_timestamp_fsp,
+                collation,
+                zerofill,
+                display_width,
+                enum_values,
             });
         }
 
@@ -6021,7 +6427,7 @@ fn decode_catalog(
                     columns.len()
                 )));
             }
-            for slot in &mut column_defaults {
+            for (col_idx, slot) in column_defaults.iter_mut().enumerate() {
                 let tag = read_exact_slice(&mut pos, 1)?[0];
                 *slot = match tag {
                     DEF_TAG_NONE => None,
@@ -6058,6 +6464,49 @@ fn decode_catalog(
                     DEF_TAG_TINYINT => {
                         let b = read_exact_slice(&mut pos, 1)?[0];
                         Some(Value::TinyInt(b as i8))
+                    }
+                    DEF_TAG_SMALLINT => {
+                        let b = read_exact_slice(&mut pos, 2)?;
+                        Some(Value::SmallInt(i16::from_le_bytes([b[0], b[1]])))
+                    }
+                    DEF_TAG_UINT => {
+                        let b = read_exact_slice(&mut pos, 8)?;
+                        Some(Value::UInt(u64::from_le_bytes(
+                            b.try_into().expect("8 bytes"),
+                        )))
+                    }
+                    DEF_TAG_FLOAT32 => {
+                        let b = read_exact_slice(&mut pos, 4)?;
+                        let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        Some(Value::float32(f32::from_bits(bits)))
+                    }
+                    DEF_TAG_TIME => {
+                        let b = read_exact_slice(&mut pos, 8)?;
+                        Some(Value::Time(i64::from_le_bytes(
+                            b.try_into().expect("8 bytes"),
+                        )))
+                    }
+                    DEF_TAG_YEAR => {
+                        let b = read_exact_slice(&mut pos, 2)?;
+                        Some(Value::Year(u16::from_le_bytes([b[0], b[1]])))
+                    }
+                    DEF_TAG_BIT => {
+                        let b = read_exact_slice(&mut pos, 9)?;
+                        let width = b[0];
+                        let value = u64::from_le_bytes(b[1..9].try_into().expect("8 bytes"));
+                        Some(Value::Bit { value, width })
+                    }
+                    DEF_TAG_ENUM => {
+                        let b = read_exact_slice(&mut pos, 2)?;
+                        let idx = u16::from_le_bytes([b[0], b[1]]);
+                        let label = reconstruct_enum_label(&columns[col_idx].enum_values, idx);
+                        Some(Value::Enum { idx, label })
+                    }
+                    DEF_TAG_SET => {
+                        let b = read_exact_slice(&mut pos, 8)?;
+                        let bits = u64::from_le_bytes(b.try_into().expect("8 bytes"));
+                        let label = reconstruct_set_label(&columns[col_idx].enum_values, bits);
+                        Some(Value::Set { bits, label })
                     }
                     DEF_TAG_DECIMAL => {
                         let b = read_exact_slice(&mut pos, 17)?;
@@ -6118,7 +6567,7 @@ fn decode_catalog(
                     .map_err(|err| corrupt(format!("invalid UTF-8 FK name in catalog: {err}")))?
                     .to_owned();
 
-                if ver >= CATALOG_FORMAT_VERSION {
+                if ver >= CATALOG_FORMAT_VERSION_V7 {
                     let fc_count_b = read_exact_slice(&mut pos, 2)?;
                     let fc_count = u16::from_le_bytes([fc_count_b[0], fc_count_b[1]]) as usize;
                     if fc_count == 0 {
@@ -6257,7 +6706,7 @@ fn decode_catalog(
         }
 
         let mut check_constraints = Vec::new();
-        if ver >= CATALOG_FORMAT_VERSION {
+        if ver >= CATALOG_FORMAT_VERSION_V7 {
             let chk_count_b = read_exact_slice(&mut pos, 2)?;
             let chk_count = u16::from_le_bytes([chk_count_b[0], chk_count_b[1]]) as usize;
             check_constraints.reserve(chk_count);
@@ -6283,6 +6732,18 @@ fn decode_catalog(
             }
         }
 
+        let default_collation = if ver >= CATALOG_FORMAT_VERSION {
+            let cid_b = read_exact_slice(&mut pos, 2)?;
+            let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
+            Collation::from_wire_id(cid).ok_or_else(|| {
+                corrupt(format!(
+                    "unknown default collation wire ID {cid} for table '{name}'"
+                ))
+            })?
+        } else {
+            Collation::Utf8mb4Bin
+        };
+
         let schema = TableSchema {
             name: name.clone(),
             columns,
@@ -6292,6 +6753,7 @@ fn decode_catalog(
             column_defaults,
             foreign_keys,
             check_constraints,
+            default_collation,
         };
         if entries
             .insert(
@@ -6417,7 +6879,7 @@ fn decode_catalog(
     };
 
     let mut views = BTreeMap::new();
-    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+    if ver >= CATALOG_FORMAT_VERSION_V7 && pos < bytes.len() {
         let v_count_b = read_exact_slice(&mut pos, 4)?;
         let v_count =
             u32::from_le_bytes([v_count_b[0], v_count_b[1], v_count_b[2], v_count_b[3]]) as usize;
@@ -6476,6 +6938,61 @@ fn decode_catalog(
         }
     }
 
+    let mut database_collations = BTreeMap::new();
+    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+        let dc_count_b = read_exact_slice(&mut pos, 4)?;
+        let dc_count =
+            u32::from_le_bytes([dc_count_b[0], dc_count_b[1], dc_count_b[2], dc_count_b[3]])
+                as usize;
+        let remaining = bytes.len() - pos;
+        if dc_count > remaining / 5 {
+            return Err(corrupt(format!(
+                "catalog database collation count {dc_count} exceeds remaining {remaining} bytes"
+            )));
+        }
+        let mut seen_lower = HashSet::with_capacity(dc_count);
+        for _ in 0..dc_count {
+            let db_len_b = read_exact_slice(&mut pos, 2)?;
+            let db_len = u16::from_le_bytes([db_len_b[0], db_len_b[1]]) as usize;
+            if db_len == 0 {
+                return Err(corrupt(
+                    "empty database name in collation map of catalog payload".to_owned(),
+                ));
+            }
+            let db_bytes = read_exact_slice(&mut pos, db_len)?;
+            let db_name = std::str::from_utf8(db_bytes)
+                .map_err(|err| {
+                    corrupt(format!(
+                        "invalid UTF-8 database name in collation map: {err}"
+                    ))
+                })?
+                .to_owned();
+            if db_name.contains(TABLE_KEY_SEP)
+                || is_information_schema_name(&db_name)
+                || is_performance_schema_name(&db_name)
+            {
+                return Err(corrupt(format!(
+                    "invalid database name '{db_name}' in collation map"
+                )));
+            }
+            if !seen_lower.insert(db_name.to_ascii_lowercase()) {
+                return Err(corrupt(format!(
+                    "duplicate database '{db_name}' in collation map"
+                )));
+            }
+            let cid_b = read_exact_slice(&mut pos, 2)?;
+            let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
+            let coll = Collation::from_wire_id(cid).ok_or_else(|| {
+                corrupt(format!(
+                    "unknown collation wire ID {cid} for database '{db_name}'"
+                ))
+            })?;
+            if coll != Collation::Utf8mb4Bin {
+                database_collations.insert(db_name, coll);
+            }
+        }
+    }
+
     if pos != bytes.len() {
         return Err(corrupt(format!(
             "trailing {} bytes in catalog payload",
@@ -6487,6 +7004,7 @@ fn decode_catalog(
         views,
         pending_drop_roots,
         databases,
+        database_collations,
         default_db,
         databases_explicit,
     })
@@ -6719,6 +7237,10 @@ mod tests {
                     auto_increment: true,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "active".to_owned(),
@@ -6729,6 +7251,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "amount".to_owned(),
@@ -6742,6 +7268,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "order_date".to_owned(),
@@ -6752,6 +7282,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "updated_at".to_owned(),
@@ -6762,6 +7296,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "created_at".to_owned(),
@@ -6772,6 +7310,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: true,
                     default_current_timestamp_fsp: 3,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "notes".to_owned(),
@@ -6782,6 +7324,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
             ],
             pk_index: Some(0),
@@ -6809,6 +7355,7 @@ mod tests {
                 name: "orders_chk_1".to_owned(),
                 expr_sql: "active >= 0".to_owned(),
             }],
+            default_collation: Collation::Utf8mb4Bin,
         };
         v5_entries.insert(
             "orders".to_owned(),
@@ -6834,6 +7381,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -6844,6 +7395,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -6854,6 +7409,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
             ],
             pk_index: None,
@@ -6862,6 +7421,7 @@ mod tests {
             column_defaults: vec![None, None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: Collation::Utf8mb4Bin,
         };
         v5_entries.insert(
             "memberships".to_owned(),
@@ -6886,6 +7446,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: Collation::Utf8mb4Bin,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             }],
             pk_index: None,
             pk_columns: Vec::new(),
@@ -6893,6 +7457,7 @@ mod tests {
             column_defaults: vec![None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: Collation::Utf8mb4Bin,
         };
         v5_entries.insert(
             "audit_log".to_owned(),
@@ -6926,7 +7491,16 @@ mod tests {
         let mut default_dbs = BTreeSet::new();
         default_dbs.insert(DEFAULT_DATABASE.to_owned());
         default_dbs.insert("analytics".to_owned());
-        let encoded_v7 = encode_catalog(&v5_entries, &[], &v7_views, None, &default_dbs, true);
+        let encoded_v7 = encode_catalog(
+            &v5_entries,
+            &[],
+            &v7_views,
+            None,
+            &default_dbs,
+            &BTreeMap::new(),
+            true,
+        )
+        .expect("encode v7");
         let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
         assert_eq!(decoded_v7.entries, v5_entries);
         let orders_dec = &decoded_v7.entries["orders"].schema;
@@ -7095,8 +7669,10 @@ mod tests {
             &v7_views,
             Some("appdb"),
             &default_dbs,
+            &BTreeMap::new(),
             true,
-        );
+        )
+        .expect("encode v7 pending");
         let decoded_v7_p =
             decode_catalog(&encoded_v7_pending, 8, 1).expect("v7 with pending drops");
         assert_eq!(decoded_v7_p.entries, v5_entries);
@@ -7112,8 +7688,10 @@ mod tests {
             &empty_views,
             None,
             &default_dbs,
+            &BTreeMap::new(),
             true,
-        );
+        )
+        .expect("encode v7 only pending");
         let decoded_empty =
             decode_catalog(&encoded_v7_only_pending, 8, 1).expect("v7 with 0 tables + pending");
         assert!(decoded_empty.entries.is_empty());
@@ -7143,6 +7721,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "tenant_id".to_owned(),
@@ -7153,6 +7735,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -7163,6 +7749,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "email".to_owned(),
@@ -7173,6 +7763,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
             ],
             pk_index: None,
@@ -7186,6 +7780,7 @@ mod tests {
             column_defaults: vec![None, None, None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: Collation::Utf8mb4Bin,
         };
 
         assert_eq!(select_layout_mode(&schema), TableLayoutMode::RowId);
@@ -7382,6 +7977,10 @@ mod tests {
                     auto_increment: true,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "tag".to_owned(),
@@ -7392,6 +7991,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "body".to_owned(),
@@ -7402,6 +8005,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
             ],
             pk_index: Some(0),
@@ -7415,6 +8022,7 @@ mod tests {
             column_defaults: vec![None, None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: Collation::Utf8mb4Bin,
         };
 
         let populate_large = |store: &mut PersistentStore| {
@@ -7618,6 +8226,10 @@ mod tests {
                         auto_increment: false,
                         default_current_timestamp: false,
                         default_current_timestamp_fsp: 0,
+                        collation: Collation::Binary,
+                        zerofill: false,
+                        display_width: None,
+                        enum_values: Vec::new(),
                     },
                     ColumnDef {
                         name: "pad".to_owned(),
@@ -7628,6 +8240,10 @@ mod tests {
                         auto_increment: false,
                         default_current_timestamp: false,
                         default_current_timestamp_fsp: 0,
+                        collation: Collation::Binary,
+                        zerofill: false,
+                        display_width: None,
+                        enum_values: Vec::new(),
                     },
                 ],
                 pk_index: Some(0),
@@ -7636,6 +8252,7 @@ mod tests {
                 column_defaults: vec![None, None],
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
+                default_collation: Collation::Utf8mb4Bin,
             };
             store
                 .create_table(drop_schema.clone())
@@ -7662,8 +8279,10 @@ mod tests {
                     store.views.as_ref(),
                     store.default_db.as_deref(),
                     store.databases.as_ref(),
+                    store.database_collations.as_ref(),
                     store.databases_explicit,
                 )
+                .expect("encode catalog")
                 .len();
                 if payload_len + 200 >= CATALOG_PAGE_CAPACITY {
                     break;
@@ -7681,6 +8300,10 @@ mod tests {
                             auto_increment: false,
                             default_current_timestamp: false,
                             default_current_timestamp_fsp: 0,
+                            collation: Collation::Binary,
+                            zerofill: false,
+                            display_width: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnDef {
                             name: "c1".to_owned(),
@@ -7691,6 +8314,10 @@ mod tests {
                             auto_increment: false,
                             default_current_timestamp: false,
                             default_current_timestamp_fsp: 0,
+                            collation: Collation::Binary,
+                            zerofill: false,
+                            display_width: None,
+                            enum_values: Vec::new(),
                         },
                         ColumnDef {
                             name: "c2".to_owned(),
@@ -7701,6 +8328,10 @@ mod tests {
                             auto_increment: false,
                             default_current_timestamp: false,
                             default_current_timestamp_fsp: 0,
+                            collation: Collation::Binary,
+                            zerofill: false,
+                            display_width: None,
+                            enum_values: Vec::new(),
                         },
                     ],
                     pk_index: Some(0),
@@ -7709,6 +8340,7 @@ mod tests {
                     column_defaults: vec![None, None, None],
                     foreign_keys: Vec::new(),
                     check_constraints: Vec::new(),
+                    default_collation: Collation::Utf8mb4Bin,
                 };
                 store
                     .create_table(s)
@@ -7781,6 +8413,10 @@ mod tests {
                         auto_increment: false,
                         default_current_timestamp: false,
                         default_current_timestamp_fsp: 0,
+                        collation: Collation::Binary,
+                        zerofill: false,
+                        display_width: None,
+                        enum_values: Vec::new(),
                     },
                     ColumnDef {
                         name: "created_at".to_owned(),
@@ -7792,6 +8428,10 @@ mod tests {
                         auto_increment: false,
                         default_current_timestamp: true,
                         default_current_timestamp_fsp: 3,
+                        collation: Collation::Binary,
+                        zerofill: false,
+                        display_width: None,
+                        enum_values: Vec::new(),
                     },
                 ],
                 pk_index: Some(0),
@@ -7800,12 +8440,22 @@ mod tests {
                 column_defaults: vec![None, None],
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
+                default_collation: Collation::Utf8mb4Bin,
             },
         };
         let mut entries = BTreeMap::new();
         entries.insert("legacy_ts".to_owned(), legacy_entry);
         let dbs = BTreeSet::from(["test".to_owned()]);
-        let encoded = encode_catalog(&entries, &[], &BTreeMap::new(), Some("test"), &dbs, true);
+        let encoded = encode_catalog(
+            &entries,
+            &[],
+            &BTreeMap::new(),
+            Some("test"),
+            &dbs,
+            &BTreeMap::new(),
+            true,
+        )
+        .expect("encode legacy ts");
         let decoded =
             decode_catalog(&encoded, 16, 1).expect("decode legacy fractional default catalog");
         let col = &decoded.entries["legacy_ts"].schema.columns[1];
@@ -7824,7 +8474,16 @@ mod tests {
     fn decode_catalog_accepts_legacy_physical_performance_schema_db() {
         let entries = BTreeMap::new();
         let dbs = BTreeSet::from(["app".to_owned(), "performance_schema".to_owned()]);
-        let encoded = encode_catalog(&entries, &[], &BTreeMap::new(), Some("app"), &dbs, true);
+        let encoded = encode_catalog(
+            &entries,
+            &[],
+            &BTreeMap::new(),
+            Some("app"),
+            &dbs,
+            &BTreeMap::new(),
+            true,
+        )
+        .expect("encode legacy ps");
         let decoded = decode_catalog(&encoded, 16, 1)
             .expect("upgraded decoder must open legacy dir containing performance_schema");
         assert!(decoded.databases.contains("app"));
@@ -7833,8 +8492,16 @@ mod tests {
 
         // `information_schema` remains strictly rejected on disk.
         let bad_dbs = BTreeSet::from(["app".to_owned(), "information_schema".to_owned()]);
-        let bad_encoded =
-            encode_catalog(&entries, &[], &BTreeMap::new(), Some("app"), &bad_dbs, true);
+        let bad_encoded = encode_catalog(
+            &entries,
+            &[],
+            &BTreeMap::new(),
+            Some("app"),
+            &bad_dbs,
+            &BTreeMap::new(),
+            true,
+        )
+        .expect("encode bad db");
         assert!(decode_catalog(&bad_encoded, 16, 1).is_err());
     }
 
@@ -7921,6 +8588,10 @@ mod tests {
                         auto_increment: false,
                         default_current_timestamp: false,
                         default_current_timestamp_fsp: 0,
+                        collation: Collation::Binary,
+                        zerofill: false,
+                        display_width: None,
+                        enum_values: Vec::new(),
                     }],
                     pk_index: Some(0),
                     pk_columns: vec![0],
@@ -7928,6 +8599,7 @@ mod tests {
                     column_defaults: vec![None],
                     foreign_keys: Vec::new(),
                     check_constraints: Vec::new(),
+                    default_collation: Collation::Utf8mb4Bin,
                 })
                 .expect("create table");
             store.checkpoint().expect("archive gen 1");

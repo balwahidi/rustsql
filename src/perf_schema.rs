@@ -21,7 +21,9 @@ use crate::types::{ColumnType, Value};
 
 /// Canonical alphabetically sorted list of `INFORMATION_SCHEMA` virtual tables.
 pub const INFO_SCHEMA_TABLES: &[&str] = &[
+    "CHARACTER_SETS",
     "CHECK_CONSTRAINTS",
+    "COLLATIONS",
     "COLUMNS",
     "FILES",
     "KEY_COLUMN_USAGE",
@@ -318,6 +320,14 @@ fn make_perf_schema(name: &str, cols: &[(&str, ColumnType, u8, bool)]) -> TableS
             auto_increment: false,
             default_current_timestamp: false,
             default_current_timestamp_fsp: 0,
+            collation: if col_type.is_text_like() {
+                crate::collation::Collation::Utf8mb4Bin
+            } else {
+                crate::collation::Collation::Binary
+            },
+            zerofill: false,
+            display_width: None,
+            enum_values: Vec::new(),
         })
         .collect();
     let column_defaults = vec![None; columns.len()];
@@ -330,6 +340,7 @@ fn make_perf_schema(name: &str, cols: &[(&str, ColumnType, u8, bool)]) -> TableS
         column_defaults,
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
+        default_collation: crate::collation::Collation::Utf8mb4Bin,
     }
 }
 
@@ -828,7 +839,7 @@ mod tests {
 
     #[test]
     fn canonical_table_lists_are_sorted_and_complete() {
-        assert_eq!(INFO_SCHEMA_TABLES.len(), 11);
+        assert_eq!(INFO_SCHEMA_TABLES.len(), 13);
         assert!(INFO_SCHEMA_TABLES.windows(2).all(|w| w[0] < w[1]));
 
         assert_eq!(PERF_SCHEMA_TABLES.len(), 6);

@@ -2967,12 +2967,49 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len);
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 7);
-
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 8);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // non_default_db_colls = 0
         // Compute exact size of V6 DB block:
         // default_db(len=0 -> 2B) + db_count(2 -> 4B) + ("app_v6": 2+6=8B) + ("default": 2+7=9B) + explicit(1B) = 24B
         let db_block_len = 2 + 4 + (2 + 6) + (2 + 7) + 1;
         let tail_len = 2 + 4 + db_block_len + 4;
+        // Strip V8 -> V7 first (per-col 3B*2, table default_coll 2B, non_default_db_colls 4B).
+        let mut p = 4usize;
+        assert_eq!(u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()), 1);
+        p += 4 + 4 + 1 + 4 + 4 + 8 + 8;
+        let sk_len = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap()) as usize;
+        p += 2 + sk_len;
+        let pk_len = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap()) as usize;
+        p += 2 + pk_len * 2;
+        let col_cnt = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap()) as usize;
+        p += 2;
+        assert_eq!(col_cnt, 2);
+        let mut v7_buf: Vec<u8> = Vec::with_capacity(old_len);
+        let mut cursor = 0usize;
+        v7_buf.extend_from_slice(&7u32.to_le_bytes());
+        cursor += 4;
+        for _ in 0..col_cnt {
+            let cn_len = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap()) as usize;
+            p += 2 + cn_len + 1 + 4 + 1;
+            v7_buf.extend_from_slice(&payload[cursor..p]);
+            let cid = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap());
+            assert!(matches!(cid, 46 | 63), "unexpected col collation id {cid}");
+            assert_eq!(payload[p + 2], 0);
+            p += 3;
+            cursor = p;
+        }
+        let v7_tail_end = old_len - 4;
+        let tbl_coll_pos = v7_tail_end - (tail_len - 2) - 2;
+        v7_buf.extend_from_slice(&payload[cursor..tbl_coll_pos]);
+        assert_eq!(
+            u16::from_le_bytes(payload[tbl_coll_pos..tbl_coll_pos + 2].try_into().unwrap()),
+            46
+        );
+        v7_buf.extend_from_slice(&payload[tbl_coll_pos + 2..v7_tail_end]);
+        let old_len = v7_buf.len();
+        let payload = &mut v7_buf[..];
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 7);
+
         let tail_start = old_len - tail_len;
         assert_eq!(&payload[tail_start..tail_start + 2], &0u16.to_le_bytes()); // check_count=0
         assert_eq!(
@@ -2985,7 +3022,8 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         payload[0..4].copy_from_slice(&6u32.to_le_bytes());
         let new_len = old_len - 6;
         payload[tail_start..new_len].copy_from_slice(&v6_tail);
-        cat_page[PAGE_HEADER_SIZE + new_len..PAGE_HEADER_SIZE + old_len].fill(0);
+        cat_page[PAGE_HEADER_SIZE..].fill(0);
+        cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + new_len].copy_from_slice(&payload[..new_len]);
         hdr.aux0 = new_len as u32;
         hdr.aux2 = new_len as u32;
         hdr.encode(&mut cat_page);

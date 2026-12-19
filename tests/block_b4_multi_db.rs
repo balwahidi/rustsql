@@ -1439,7 +1439,46 @@ fn block_b4_admin_backup_dump_and_v5_legacy_compat() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len, "single-page catalog expected");
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        // Verify it is currently V7 (version=7) and ends with:
+        // Verify it is currently V8 (version=8) and downgrade V8 -> V7 -> V5 cleanly!
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 8);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // non_default_db_colls = 0
+        // Single table with 2 default cols, 0 indexes, 0 fks, 0 checks -> strip per-col (3B*2), table coll (2B), tail (4B).
+        let mut p = 4usize;
+        assert_eq!(u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()), 1); // entry_count = 1
+        p += 4 + 4 + 1 + 4 + 4 + 8 + 8; // entry_count + table_id..next_auto_inc
+        let sk_len = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap()) as usize;
+        p += 2 + sk_len;
+        let pk_len = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap()) as usize;
+        p += 2 + pk_len * 2;
+        let col_cnt = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap()) as usize;
+        p += 2;
+        assert_eq!(col_cnt, 2);
+        let mut v7: Vec<u8> = Vec::with_capacity(old_len);
+        let mut cursor = 0usize;
+        v7.extend_from_slice(&7u32.to_le_bytes());
+        cursor += 4;
+        for _ in 0..col_cnt {
+            let cn_len = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap()) as usize;
+            p += 2 + cn_len + 1 + 4 + 1;
+            v7.extend_from_slice(&payload[cursor..p]);
+            let cid = u16::from_le_bytes(payload[p..p + 2].try_into().unwrap());
+            assert!(matches!(cid, 46 | 63), "unexpected col collation id {cid}");
+            assert_eq!(payload[p + 2], 0);
+            p += 3;
+            cursor = p;
+        }
+        // Copy through check_count(=0u16) at old_len - 26 - 2 - 4, strip table_coll(2B) and tail(4B).
+        let v7_tail_end = old_len - 4;
+        let tbl_coll_pos = v7_tail_end - 24 - 2;
+        v7.extend_from_slice(&payload[cursor..tbl_coll_pos]);
+        assert_eq!(
+            u16::from_le_bytes(payload[tbl_coll_pos..tbl_coll_pos + 2].try_into().unwrap()),
+            46
+        );
+        v7.extend_from_slice(&payload[tbl_coll_pos + 2..v7_tail_end]);
+        let old_len = v7.len();
+        let payload = &mut v7[..];
+        // Now payload is V7 ending with:
         //   check_count(0u16, 2B) + pending_drops(0u32, 4B)
         //   + default_db(0) + 1 db("default") + explicit_flag(1) (16B)
         //   + view_count(0u32, 4B)  ==> 26 bytes total.
@@ -1458,7 +1497,8 @@ fn block_b4_admin_backup_dump_and_v5_legacy_compat() {
         payload[0..4].copy_from_slice(&5u32.to_le_bytes());
         let new_len = old_len - 22;
         payload[new_len - 4..new_len].copy_from_slice(&0u32.to_le_bytes());
-        cat_page[PAGE_HEADER_SIZE + new_len..PAGE_HEADER_SIZE + old_len].fill(0);
+        cat_page[PAGE_HEADER_SIZE..].fill(0);
+        cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + new_len].copy_from_slice(&payload[..new_len]);
         hdr.aux0 = new_len as u32;
         hdr.aux2 = new_len as u32;
         hdr.encode(&mut cat_page);
@@ -1930,6 +1970,42 @@ fn block_b4_pr9_v5_pending_drops_recovery_and_script_runner_db_adoption() {
         let mut chdr = PageHeader::decode(&cat_page, cat_pid).expect("decode cat hdr");
         let old_len = chdr.aux0 as usize;
         let orig = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(orig[0..4].try_into().unwrap()), 8);
+        assert_eq!(&orig[old_len - 4..old_len], &0u32.to_le_bytes()); // non_default_db_colls = 0
+        let mut p = 4usize;
+        assert_eq!(u32::from_le_bytes(orig[p..p + 4].try_into().unwrap()), 1);
+        p += 4 + 4 + 1 + 4 + 4 + 8 + 8;
+        let sk_len = u16::from_le_bytes(orig[p..p + 2].try_into().unwrap()) as usize;
+        p += 2 + sk_len;
+        let pk_len = u16::from_le_bytes(orig[p..p + 2].try_into().unwrap()) as usize;
+        p += 2 + pk_len * 2;
+        let col_cnt = u16::from_le_bytes(orig[p..p + 2].try_into().unwrap()) as usize;
+        p += 2;
+        assert_eq!(col_cnt, 2);
+        let mut v7_buf: Vec<u8> = Vec::with_capacity(old_len);
+        let mut cursor = 0usize;
+        v7_buf.extend_from_slice(&7u32.to_le_bytes());
+        cursor += 4;
+        for _ in 0..col_cnt {
+            let cn_len = u16::from_le_bytes(orig[p..p + 2].try_into().unwrap()) as usize;
+            p += 2 + cn_len + 1 + 4 + 1;
+            v7_buf.extend_from_slice(&orig[cursor..p]);
+            let cid = u16::from_le_bytes(orig[p..p + 2].try_into().unwrap());
+            assert!(matches!(cid, 46 | 63), "unexpected col collation id {cid}");
+            assert_eq!(orig[p + 2], 0);
+            p += 3;
+            cursor = p;
+        }
+        let v7_tail_end = old_len - 4;
+        let tbl_coll_pos = v7_tail_end - 24 - 2;
+        v7_buf.extend_from_slice(&orig[cursor..tbl_coll_pos]);
+        assert_eq!(
+            u16::from_le_bytes(orig[tbl_coll_pos..tbl_coll_pos + 2].try_into().unwrap()),
+            46
+        );
+        v7_buf.extend_from_slice(&orig[tbl_coll_pos + 2..v7_tail_end]);
+        let old_len = v7_buf.len();
+        let orig = &v7_buf[..];
         assert_eq!(u32::from_le_bytes(orig[0..4].try_into().unwrap()), 7);
         assert_eq!(&orig[old_len - 26..old_len - 24], &0u16.to_le_bytes()); // check_count = 0
         assert_eq!(&orig[old_len - 24..old_len - 20], &0u32.to_le_bytes()); // pending_drops = 0

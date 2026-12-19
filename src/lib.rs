@@ -6,6 +6,7 @@ pub mod ast;
 pub mod auth;
 pub mod binary_proto;
 pub mod catalog;
+pub mod collation;
 pub mod error;
 pub mod exec;
 pub mod explain;
@@ -48,6 +49,9 @@ pub use binary_proto::{
 pub use catalog::{
     Catalog, CheckConstraintDef, ColumnDef, ConcurrencyMetrics, ForeignKeyDef, IndexDef,
     OnDeleteAction, SharedCatalog, Table, TableSchema, ViewDef,
+};
+pub use collation::{
+    ALL_COLLATIONS, Coercibility, Collation, DerivedCollation, resolve_binary_collation,
 };
 pub use error::{ErrorCategory, Span, SqlError};
 pub use lexer::split_statements;
@@ -94,8 +98,9 @@ pub use storage::{
 };
 pub use storage::{RESTORE_IN_PROGRESS_MARKER, RecoveryMetrics};
 pub use types::{
-    ColumnMeta, ColumnType, DecimalVal, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME,
-    MYSQL_TYPE_DOUBLE, MYSQL_TYPE_JSON, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG,
-    MYSQL_TYPE_NEWDECIMAL, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING,
-    QueryOutput, TriBool, Value,
+    ColumnMeta, ColumnType, DecimalVal, MYSQL_TYPE_BIT, MYSQL_TYPE_BLOB, MYSQL_TYPE_DATE,
+    MYSQL_TYPE_DATETIME, MYSQL_TYPE_DOUBLE, MYSQL_TYPE_ENUM, MYSQL_TYPE_FLOAT, MYSQL_TYPE_INT24,
+    MYSQL_TYPE_JSON, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_NEWDECIMAL, MYSQL_TYPE_SET,
+    MYSQL_TYPE_SHORT, MYSQL_TYPE_TIME, MYSQL_TYPE_TIMESTAMP, MYSQL_TYPE_TINY,
+    MYSQL_TYPE_VAR_STRING, MYSQL_TYPE_YEAR, QueryOutput, TriBool, Value,
 };

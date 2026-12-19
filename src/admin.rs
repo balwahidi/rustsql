@@ -1076,6 +1076,38 @@ fn hash_value(hasher: &mut Sha256, val: &Value) {
             hasher.update((b.len() as u32).to_le_bytes());
             hasher.update(b);
         }
+        Value::SmallInt(v) => {
+            hasher.update([11u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        Value::UInt(v) => {
+            hasher.update([12u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        Value::Float32(v) => {
+            hasher.update([13u8]);
+            hasher.update(crate::types::normalize_f32(*v).to_bits().to_le_bytes());
+        }
+        Value::Time(us) => {
+            hasher.update([14u8]);
+            hasher.update(us.to_le_bytes());
+        }
+        Value::Year(y) => {
+            hasher.update([15u8]);
+            hasher.update(y.to_le_bytes());
+        }
+        Value::Bit { value, width } => {
+            hasher.update([16u8, *width]);
+            hasher.update(value.to_le_bytes());
+        }
+        Value::Enum { idx, .. } => {
+            hasher.update([17u8]);
+            hasher.update(idx.to_le_bytes());
+        }
+        Value::Set { bits, .. } => {
+            hasher.update([18u8]);
+            hasher.update(bits.to_le_bytes());
+        }
     }
 }
 
@@ -1115,6 +1147,23 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
                 h.update([14u8]);
                 h.update(n.to_le_bytes());
             }
+            ColumnType::TinyIntUnsigned => h.update([15u8, 0, 0, 0, 0]),
+            ColumnType::SmallInt => h.update([16u8, 0, 0, 0, 0]),
+            ColumnType::SmallIntUnsigned => h.update([17u8, 0, 0, 0, 0]),
+            ColumnType::MediumInt => h.update([18u8, 0, 0, 0, 0]),
+            ColumnType::MediumIntUnsigned => h.update([19u8, 0, 0, 0, 0]),
+            ColumnType::IntUnsigned => h.update([20u8, 0, 0, 0, 0]),
+            ColumnType::BigIntUnsigned => h.update([21u8, 0, 0, 0, 0]),
+            ColumnType::Float => h.update([22u8, 0, 0, 0, 0]),
+            ColumnType::Char(n) => {
+                h.update([23u8]);
+                h.update(n.to_le_bytes());
+            }
+            ColumnType::Time => h.update([24u8, 0, 0, 0, 0]),
+            ColumnType::Year => h.update([25u8, 0, 0, 0, 0]),
+            ColumnType::Bit(w) => h.update([26u8, w, 0, 0, 0]),
+            ColumnType::Enum => h.update([27u8, 0, 0, 0, 0]),
+            ColumnType::Set => h.update([28u8, 0, 0, 0, 0]),
         }
         h.update([u8::from(col.not_null), u8::from(col.primary_key)]);
         match schema.column_default(idx) {
@@ -1174,6 +1223,39 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
                 h.update([14u8]);
                 h.update(n.to_le_bytes());
             }
+            ColumnType::TinyIntUnsigned => h.update([15u8, 0, 0, 0, 0]),
+            ColumnType::SmallInt => h.update([16u8, 0, 0, 0, 0]),
+            ColumnType::SmallIntUnsigned => h.update([17u8, 0, 0, 0, 0]),
+            ColumnType::MediumInt => h.update([18u8, 0, 0, 0, 0]),
+            ColumnType::MediumIntUnsigned => h.update([19u8, 0, 0, 0, 0]),
+            ColumnType::IntUnsigned => h.update([20u8, 0, 0, 0, 0]),
+            ColumnType::BigIntUnsigned => h.update([21u8, 0, 0, 0, 0]),
+            ColumnType::Float => h.update([22u8, 0, 0, 0, 0]),
+            ColumnType::Char(n) => {
+                h.update([23u8]);
+                h.update(n.to_le_bytes());
+            }
+            ColumnType::Time => h.update([24u8, col.temporal_fsp.min(6), 0, 0, 0]),
+            ColumnType::Year => h.update([25u8, 0, 0, 0, 0]),
+            ColumnType::Bit(w) => h.update([26u8, w, 0, 0, 0]),
+            ColumnType::Enum => h.update([27u8, 0, 0, 0, 0]),
+            ColumnType::Set => h.update([28u8, 0, 0, 0, 0]),
+        }
+        if col.col_type.is_text_like() && col.collation != crate::collation::Collation::Utf8mb4Bin {
+            h.update(b"COLL");
+            h.update(col.collation.wire_id().to_le_bytes());
+        }
+        if col.zerofill {
+            h.update(b"ZF");
+            h.update([col.display_width.unwrap_or(0)]);
+        }
+        if !col.enum_values.is_empty() {
+            h.update(b"ENUM");
+            h.update((col.enum_values.len() as u32).to_le_bytes());
+            for m in &col.enum_values {
+                h.update((m.len() as u32).to_le_bytes());
+                h.update(m.as_bytes());
+            }
         }
         h.update([
             u8::from(col.not_null),
@@ -1207,6 +1289,10 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
         }
     }
 
+    if schema.default_collation != crate::collation::Collation::Utf8mb4Bin {
+        h.update(b"TCOLL");
+        h.update(schema.default_collation.wire_id().to_le_bytes());
+    }
     hash_schema_indexes_and_fks(&mut h, schema);
     hex_lower(&h.finalize())
 }
@@ -1371,8 +1457,114 @@ fn verify_fk_inner(
     }
 
     let mut violations = Vec::new();
-    let mut parent_tuple_cache: HashMap<(String, Vec<String>), BTreeSet<Vec<Value>>> =
-        HashMap::new();
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum FkColKeyMode {
+        Int,
+        Decimal,
+        Float,
+        Text(crate::collation::Collation),
+        Other,
+    }
+    let fk_col_key_mode = |pcol: &crate::catalog::ColumnDef,
+                           ccol: &crate::catalog::ColumnDef|
+     -> FkColKeyMode {
+        let is_int_like =
+            |t: ColumnType| t.is_integer() || matches!(t, ColumnType::Year | ColumnType::Bit(_));
+        if is_int_like(pcol.col_type) && is_int_like(ccol.col_type) {
+            FkColKeyMode::Int
+        } else if (is_int_like(pcol.col_type)
+            || matches!(pcol.col_type, ColumnType::Decimal { .. }))
+            && (is_int_like(ccol.col_type) || matches!(ccol.col_type, ColumnType::Decimal { .. }))
+        {
+            FkColKeyMode::Decimal
+        } else if matches!(pcol.col_type, ColumnType::Float | ColumnType::Double)
+            && matches!(ccol.col_type, ColumnType::Float | ColumnType::Double)
+        {
+            FkColKeyMode::Float
+        } else if pcol.col_type.is_text_like() && ccol.col_type.is_text_like() {
+            FkColKeyMode::Text(pcol.collation)
+        } else {
+            FkColKeyMode::Other
+        }
+    };
+    let fk_tuple_key = |vals: &[Value], modes: &[FkColKeyMode]| -> Vec<Vec<u8>> {
+        vals.iter()
+            .zip(modes.iter())
+            .map(|(v, mode)| match mode {
+                FkColKeyMode::Int => {
+                    if let Some(i) = v.as_i128() {
+                        let mut b = Vec::with_capacity(17);
+                        b.push(1u8);
+                        b.extend_from_slice(&i.to_le_bytes());
+                        b
+                    } else {
+                        let mut h = Sha256::new();
+                        hash_value(&mut h, v);
+                        h.finalize().to_vec()
+                    }
+                }
+                FkColKeyMode::Decimal => {
+                    if let Some(d) = v.as_decimal() {
+                        let (m, s) = crate::hash_join::canonicalize_decimal(d);
+                        let mut b = Vec::with_capacity(18);
+                        b.push(2u8);
+                        b.extend_from_slice(&m.to_le_bytes());
+                        b.push(s);
+                        b
+                    } else {
+                        let mut h = Sha256::new();
+                        hash_value(&mut h, v);
+                        h.finalize().to_vec()
+                    }
+                }
+                FkColKeyMode::Float => {
+                    if let Some(f) = v.as_f64() {
+                        let mut b = Vec::with_capacity(9);
+                        b.push(3u8);
+                        b.extend_from_slice(
+                            &crate::types::normalize_f64(f).to_bits().to_le_bytes(),
+                        );
+                        b
+                    } else {
+                        let mut h = Sha256::new();
+                        hash_value(&mut h, v);
+                        h.finalize().to_vec()
+                    }
+                }
+                FkColKeyMode::Text(coll) => match v {
+                    Value::Text(s) => {
+                        let sk = coll.sort_key(s);
+                        let mut b = Vec::with_capacity(1 + sk.len());
+                        b.push(4u8);
+                        b.extend_from_slice(&sk);
+                        b
+                    }
+                    Value::Enum { label, .. } | Value::Set { label, .. } => {
+                        let sk = coll.sort_key(label);
+                        let mut b = Vec::with_capacity(1 + sk.len());
+                        b.push(4u8);
+                        b.extend_from_slice(&sk);
+                        b
+                    }
+                    other => {
+                        let mut h = Sha256::new();
+                        hash_value(&mut h, other);
+                        h.finalize().to_vec()
+                    }
+                },
+                FkColKeyMode::Other => {
+                    let mut h = Sha256::new();
+                    hash_value(&mut h, v);
+                    h.finalize().to_vec()
+                }
+            })
+            .collect()
+    };
+    type FkTupleKey = Vec<Vec<u8>>;
+    let mut parent_tuple_cache: HashMap<
+        (String, Vec<String>, Vec<FkColKeyMode>),
+        BTreeSet<FkTupleKey>,
+    > = HashMap::new();
 
     for (child_key, child_schema) in &schemas {
         if child_schema.foreign_keys.is_empty() {
@@ -1426,8 +1618,23 @@ fn verify_fk_inner(
             let mut pcol_indices = Vec::with_capacity(fk.ref_columns.len());
             let mut pcol_names = Vec::with_capacity(fk.ref_columns.len());
             let mut missing_col = None;
-            for rc in &fk.ref_columns {
+            for (pos, rc) in fk.ref_columns.iter().enumerate() {
                 if let Some((pidx, pcol)) = parent_schema.find_column(rc) {
+                    // A forward reference can bypass DDL collation checks during import.
+                    if let Some(&idx) = fk.columns.get(pos) {
+                        let child = &child_schema.columns[idx];
+                        if child.col_type.is_text_like()
+                            && pcol.col_type.is_text_like()
+                            && child.collation != pcol.collation
+                        {
+                            return Err(SqlError::foreign_key_incompatible_types(
+                                &child.name,
+                                &parent_display,
+                                &pcol.name,
+                                None,
+                            ));
+                        }
+                    }
                     pcol_indices.push(pidx);
                     pcol_names.push(pcol.name.clone());
                 } else {
@@ -1478,14 +1685,28 @@ fn verify_fk_inner(
                 continue;
             }
 
-            let cache_key = (parent_key.clone(), pcol_names.clone());
+            let parent_col_defs: Vec<&crate::catalog::ColumnDef> = pcol_indices
+                .iter()
+                .map(|&i| &parent_schema.columns[i])
+                .collect();
+            let child_col_defs: Vec<&crate::catalog::ColumnDef> = fk
+                .columns
+                .iter()
+                .map(|&i| &child_schema.columns[i])
+                .collect();
+            let modes: Vec<FkColKeyMode> = parent_col_defs
+                .iter()
+                .zip(child_col_defs.iter())
+                .map(|(pc, cc)| fk_col_key_mode(pc, cc))
+                .collect();
+            let cache_key = (parent_key.clone(), pcol_names.clone(), modes.clone());
             if !parent_tuple_cache.contains_key(&cache_key) {
                 let parent_rows = scan_catalog_table_rows(catalog, parent_key)?;
                 let mut tuples = BTreeSet::new();
                 for r in parent_rows {
                     let tuple: Vec<Value> = pcol_indices.iter().map(|&i| r[i].clone()).collect();
                     if !tuple.iter().any(|v| matches!(v, Value::Null)) {
-                        tuples.insert(tuple);
+                        tuples.insert(fk_tuple_key(&tuple, &modes));
                     }
                 }
                 parent_tuple_cache.insert(cache_key.clone(), tuples);
@@ -1499,7 +1720,7 @@ fn verify_fk_inner(
                 if tuple.iter().any(|v| matches!(v, Value::Null)) {
                     continue;
                 }
-                if !parent_tuples.contains(&tuple) {
+                if !parent_tuples.contains(&fk_tuple_key(&tuple, &modes)) {
                     let orphan_val = tuple
                         .iter()
                         .map(ToString::to_string)
@@ -1584,6 +1805,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             user_vars: None,
             dml_target_db: Some(sim_db.as_str()),
             live_database: None,
+            database_collation: catalog.database_collation(&sim_db),
         };
 
         let step: Result<MigrationPreview, SqlError> = match action {
@@ -1610,12 +1832,19 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     auto_increment: col_ast.auto_increment,
                     default_current_timestamp: col_ast.default_current_timestamp,
                     default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
+                    collation: col_ast
+                        .collation
+                        .unwrap_or(if col_ast.col_type.is_text_like() {
+                            sim_schema.default_collation
+                        } else {
+                            crate::collation::Collation::Binary
+                        }),
+                    zerofill: col_ast.zerofill,
+                    display_width: col_ast.display_width,
+                    enum_values: col_ast.enum_values.clone(),
                 };
                 if col_ast.auto_increment {
-                    if !matches!(
-                        col_ast.col_type,
-                        ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt
-                    ) {
+                    if !col_ast.col_type.is_integer() {
                         precheck_errors.push(format!(
                             "AUTO_INCREMENT column '{col_name}' must be an integer type"
                         ));
@@ -2737,6 +2966,45 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     affected_rows: 0,
                     estimated_rewrite_bytes: 0,
                     lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: true,
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::SetDefaultCollation(coll) => {
+                sim_schema.default_collation = *coll;
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation: format!("DEFAULT COLLATE {}", coll.name()),
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: true,
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::ConvertToCharset { collation } => {
+                sim_schema.default_collation = *collation;
+                for col in &mut sim_schema.columns {
+                    if col.col_type.is_text_like() {
+                        col.collation = *collation;
+                    }
+                }
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation: format!(
+                        "CONVERT TO CHARACTER SET utf8mb4 COLLATE {}",
+                        collation.name()
+                    ),
+                    requires_table_rewrite: true,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: sim_rows
+                        .iter()
+                        .map(|r| crate::storage::format::encode_row(r).len() as u64)
+                        .sum(),
+                    lock_risk: LockRisk::ExclusiveTableRewrite,
                     warnings,
                     safe_to_execute: true,
                     precheck_errors,
@@ -6362,7 +6630,35 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
     if is_multi_db {
         for db in &databases {
-            let _ = writeln!(out, "CREATE DATABASE IF NOT EXISTS {};", quote_ident(db));
+            let db_coll = catalog.database_collation(db);
+            if db_coll != crate::collation::Collation::Utf8mb4Bin {
+                let _ = writeln!(
+                    out,
+                    "CREATE DATABASE IF NOT EXISTS {} DEFAULT CHARACTER SET {} COLLATE {};",
+                    quote_ident(db),
+                    db_coll.charset_name(),
+                    db_coll.name()
+                );
+                let _ = writeln!(
+                    out,
+                    "ALTER DATABASE {} DEFAULT CHARACTER SET {} COLLATE {};",
+                    quote_ident(db),
+                    db_coll.charset_name(),
+                    db_coll.name()
+                );
+            } else {
+                let _ = writeln!(out, "CREATE DATABASE IF NOT EXISTS {};", quote_ident(db));
+            }
+        }
+    } else {
+        let db_coll = catalog.database_collation(&eff_default);
+        if db_coll != crate::collation::Collation::Utf8mb4Bin {
+            let _ = writeln!(
+                out,
+                "ALTER DATABASE DEFAULT CHARACTER SET {} COLLATE {};",
+                db_coll.charset_name(),
+                db_coll.name()
+            );
         }
     }
 
@@ -6426,7 +6722,11 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             for row in &rows {
                 let vals = row
                     .iter()
-                    .map(format_sql_literal)
+                    .map(|value| match value {
+                        // Empty and comma-containing SET members cannot round-trip as labels.
+                        Value::Set { bits, .. } => bits.to_string(),
+                        _ => format_sql_literal(value),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(
@@ -7057,7 +7357,6 @@ pub fn status_report(data_dir: impl AsRef<Path>) -> Result<StatusReport, SqlErro
                 .unwrap_or(0);
             match catalog.verify_integrity() {
                 Ok(Some(stats)) => {
-                    let fk_violations = verify_foreign_keys(&mut catalog).unwrap_or_default();
                     let table_names: Vec<String> =
                         catalog.table_names().map(str::to_owned).collect();
                     let mut tables = Vec::with_capacity(table_names.len());
@@ -7090,13 +7389,13 @@ pub fn status_report(data_dir: impl AsRef<Path>) -> Result<StatusReport, SqlErro
                         }
                     }
 
-                    let error = if fk_violations.is_empty() {
-                        None
-                    } else {
-                        Some(format!(
+                    let error = match verify_foreign_keys(&mut catalog) {
+                        Ok(violations) if violations.is_empty() => None,
+                        Ok(violations) => Some(format!(
                             "{} foreign key referential integrity violation(s) detected",
-                            fk_violations.len()
-                        ))
+                            violations.len()
+                        )),
+                        Err(err) => Some(redact_secrets(&err.to_string())),
                     };
                     let healthy = error.is_none();
 
@@ -7625,6 +7924,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: crate::collation::Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -7635,6 +7938,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: crate::collation::Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -7645,6 +7952,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: crate::collation::Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
             ],
             pk_index,
@@ -7653,6 +7964,7 @@ mod tests {
             column_defaults: vec![None, None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: crate::collation::Collation::Utf8mb4Bin,
         }
     }
 
@@ -7682,6 +7994,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             }],
             pk_index: None,
             pk_columns: Vec::new(),
@@ -7689,6 +8005,7 @@ mod tests {
             column_defaults: vec![None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: crate::collation::Collation::Utf8mb4Bin,
         };
 
         let dt0 = make_ts_schema(ColumnType::DateTime, 0);

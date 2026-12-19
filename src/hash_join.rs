@@ -10,46 +10,118 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
+use crate::collation::{Coercibility, Collation};
 use crate::types::{ColumnType, DecimalVal, MICROS_PER_DAY, Value, normalize_f64};
 
 /// Lossless, error-free SQL equality domain shared by both sides of an equi-join key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HashJoinDomain {
-    /// `TinyInt` / `Int` / `BigInt` -> `i128`.
+    /// All integer widths (signed/unsigned) / `Year` / `Bit` -> `i128`.
     Int,
-    /// `TinyInt` / `Int` / `BigInt` / `Decimal` -> reduced `(mantissa, scale)`.
+    /// Integers / `Year` / `Bit` / `Decimal` -> reduced `(mantissa, scale)`.
     Decimal,
-    /// `Double` vs `Double` only -> `normalize_f64(f).to_bits()` (`NaN` -> `None`).
+    /// `Float` / `Double` -> `normalize_f64(f).to_bits()` (`NaN` -> `None`).
     Float,
-    /// `Varchar` / `Text` -> exact UTF-8 byte order matching `compare_eval_values`.
-    Text,
+    /// `Char` / `Varchar` / `Text` under matching `Collation` -> `coll.sort_key(s)`.
+    Text(Collation),
     /// `VarBinary` / `Binary` / `Blob` (or mixed text + binary) -> exact raw bytes.
     Bytes,
     /// `Date` / `DateTime` / `Timestamp` -> microseconds since `1970-01-01 00:00:00`.
     Temporal,
+    /// `Time` -> signed microseconds duration.
+    Time,
 }
 
 /// Returns the shared lossless [`HashJoinDomain`] for an equi-join predicate
-/// `left = right`, or `None` when comparing `left` and `right` requires runtime
-/// coercion, lossy numeric conversion, JSON normalization, or fallible parsing.
+/// `left = right` assuming `Collation::Utf8mb4Bin` for text columns.
 pub const fn hash_join_domain(left: ColumnType, right: ColumnType) -> Option<HashJoinDomain> {
+    hash_join_domain_with_collations(
+        left,
+        right,
+        Collation::Utf8mb4Bin,
+        Coercibility::Implicit,
+        Collation::Utf8mb4Bin,
+        Coercibility::Implicit,
+    )
+}
+
+/// Returns the shared lossless [`HashJoinDomain`] for an equi-join predicate
+/// `left = right` using each operand's column collation and coercibility.
+///
+/// Returns `None` when comparing text columns with differing collations or when an explicit
+/// text collation mixes with a binary column so execution falls back to nested loop and surfaces
+/// `1267 / HY000` (illegal mix of collations) where appropriate.
+pub const fn hash_join_domain_with_collations(
+    left: ColumnType,
+    right: ColumnType,
+    left_coll: Collation,
+    left_coerc: Coercibility,
+    right_coll: Collation,
+    right_coerc: Coercibility,
+) -> Option<HashJoinDomain> {
     use ColumnType::{
-        BigInt, Binary, Blob, Date, DateTime, Decimal, Double, Int, Text, Timestamp, TinyInt,
-        VarBinary, Varchar,
+        BigInt, BigIntUnsigned, Binary, Bit, Blob, Char, Date, DateTime, Decimal, Double, Float,
+        Int, IntUnsigned, MediumInt, MediumIntUnsigned, SmallInt, SmallIntUnsigned, Text, Time,
+        Timestamp, TinyInt, TinyIntUnsigned, VarBinary, Varchar, Year,
     };
 
     match (left, right) {
-        (TinyInt | Int | BigInt, TinyInt | Int | BigInt) => Some(HashJoinDomain::Int),
-        (TinyInt | Int | BigInt | Decimal { .. }, Decimal { .. })
-        | (Decimal { .. }, TinyInt | Int | BigInt) => Some(HashJoinDomain::Decimal),
-        (Double, Double) => Some(HashJoinDomain::Float),
-        (Varchar(_) | Text, Varchar(_) | Text) => Some(HashJoinDomain::Text),
-        (VarBinary(_) | Binary(_) | Blob, VarBinary(_) | Binary(_) | Blob)
-        | (Varchar(_) | Text, VarBinary(_) | Binary(_) | Blob)
-        | (VarBinary(_) | Binary(_) | Blob, Varchar(_) | Text) => Some(HashJoinDomain::Bytes),
+        (
+            TinyInt | TinyIntUnsigned | SmallInt | SmallIntUnsigned | MediumInt | MediumIntUnsigned
+            | Int | IntUnsigned | BigInt | BigIntUnsigned | Year | Bit(_),
+            TinyInt | TinyIntUnsigned | SmallInt | SmallIntUnsigned | MediumInt | MediumIntUnsigned
+            | Int | IntUnsigned | BigInt | BigIntUnsigned | Year | Bit(_),
+        ) => Some(HashJoinDomain::Int),
+        (
+            TinyInt
+            | TinyIntUnsigned
+            | SmallInt
+            | SmallIntUnsigned
+            | MediumInt
+            | MediumIntUnsigned
+            | Int
+            | IntUnsigned
+            | BigInt
+            | BigIntUnsigned
+            | Year
+            | Bit(_)
+            | Decimal { .. },
+            Decimal { .. },
+        )
+        | (
+            Decimal { .. },
+            TinyInt | TinyIntUnsigned | SmallInt | SmallIntUnsigned | MediumInt | MediumIntUnsigned
+            | Int | IntUnsigned | BigInt | BigIntUnsigned | Year | Bit(_),
+        ) => Some(HashJoinDomain::Decimal),
+        (Float | Double, Float | Double) => Some(HashJoinDomain::Float),
+        (Char(_) | Varchar(_) | Text, Char(_) | Varchar(_) | Text) => {
+            if left_coll.wire_id() == right_coll.wire_id() {
+                Some(HashJoinDomain::Text(left_coll))
+            } else {
+                None
+            }
+        }
+        (VarBinary(_) | Binary(_) | Blob, VarBinary(_) | Binary(_) | Blob) => {
+            Some(HashJoinDomain::Bytes)
+        }
+        (Char(_) | Varchar(_) | Text, VarBinary(_) | Binary(_) | Blob) => {
+            if matches!(left_coerc, Coercibility::Explicit) && !left_coll.is_binary() {
+                None
+            } else {
+                Some(HashJoinDomain::Bytes)
+            }
+        }
+        (VarBinary(_) | Binary(_) | Blob, Char(_) | Varchar(_) | Text) => {
+            if matches!(right_coerc, Coercibility::Explicit) && !right_coll.is_binary() {
+                None
+            } else {
+                Some(HashJoinDomain::Bytes)
+            }
+        }
         (Date | DateTime | Timestamp, Date | DateTime | Timestamp) => {
             Some(HashJoinDomain::Temporal)
         }
+        (Time, Time) => Some(HashJoinDomain::Time),
         _ => None,
     }
 }
@@ -60,9 +132,10 @@ pub enum HashJoinKeyPart {
     Int(i128),
     Decimal { mantissa: i128, scale: u8 },
     Float(u64),
-    Text(String),
+    Text(Vec<u8>),
     Bytes(Vec<u8>),
     Temporal(i64),
+    Time(i64),
 }
 
 /// Canonicalized equi-join key for single-column or composite hash joins.
@@ -96,7 +169,7 @@ pub const fn canonicalize_decimal(d: DecimalVal) -> (i128, u8) {
 
 #[inline]
 fn canonicalize_int(val: &Value) -> Option<i128> {
-    val.as_i64().map(i128::from)
+    val.as_i128()
 }
 
 #[inline]
@@ -108,6 +181,7 @@ fn canonicalize_decimal_value(val: &Value) -> Option<(i128, u8)> {
 fn canonicalize_float(val: &Value) -> Option<u64> {
     match val {
         Value::Float(f) if !f.is_nan() => Some(normalize_f64(*f).to_bits()),
+        Value::Float32(f) if !f.is_nan() => Some(normalize_f64(f64::from(*f)).to_bits()),
         _ => None,
     }
 }
@@ -138,6 +212,14 @@ fn canonicalize_temporal(val: &Value) -> Option<i64> {
     }
 }
 
+#[inline]
+fn canonicalize_time(val: &Value) -> Option<i64> {
+    match val {
+        Value::Time(us) => Some(*us),
+        _ => None,
+    }
+}
+
 /// Canonicalizes a single runtime [`Value`] within `domain`.
 ///
 /// Returns `None` for `Value::Null`, `NaN` floats (neither matches under SQL
@@ -148,13 +230,14 @@ pub fn canonicalize_hash_key_part(domain: HashJoinDomain, val: &Value) -> Option
         HashJoinDomain::Decimal => canonicalize_decimal_value(val)
             .map(|(mantissa, scale)| HashJoinKeyPart::Decimal { mantissa, scale }),
         HashJoinDomain::Float => canonicalize_float(val).map(HashJoinKeyPart::Float),
-        HashJoinDomain::Text => {
-            canonicalize_text_ref(val).map(|s| HashJoinKeyPart::Text(s.to_owned()))
+        HashJoinDomain::Text(coll) => {
+            canonicalize_text_ref(val).map(|s| HashJoinKeyPart::Text(coll.sort_key(s).into_owned()))
         }
         HashJoinDomain::Bytes => {
             canonicalize_bytes_ref(val).map(|b| HashJoinKeyPart::Bytes(b.to_vec()))
         }
         HashJoinDomain::Temporal => canonicalize_temporal(val).map(HashJoinKeyPart::Temporal),
+        HashJoinDomain::Time => canonicalize_time(val).map(HashJoinKeyPart::Time),
     }
 }
 
@@ -233,13 +316,14 @@ impl RowIndexBucket {
 
 #[derive(Debug, Clone)]
 enum InnerMap {
-    Int(HashMap<i64, RowIndexBucket>),
-    Int2(HashMap<(i64, i64), RowIndexBucket>),
+    Int(HashMap<i128, RowIndexBucket>),
+    Int2(HashMap<(i128, i128), RowIndexBucket>),
     Decimal(HashMap<(i128, u8), RowIndexBucket>),
     Float(HashMap<u64, RowIndexBucket>),
-    Text(HashMap<String, RowIndexBucket>),
+    Text(HashMap<Vec<u8>, RowIndexBucket>),
     Bytes(HashMap<Vec<u8>, RowIndexBucket>),
     Temporal(HashMap<i64, RowIndexBucket>),
+    Time(HashMap<i64, RowIndexBucket>),
     Generic(HashMap<HashJoinKey, RowIndexBucket>),
 }
 
@@ -261,7 +345,7 @@ fn insert_single_value(
 ) -> bool {
     match (inner, domain) {
         (InnerMap::Int(map), HashJoinDomain::Int) => {
-            let Some(key) = val.as_i64() else {
+            let Some(key) = val.as_i128() else {
                 return false;
             };
             insert_bucket(map, key, row_idx);
@@ -281,14 +365,15 @@ fn insert_single_value(
             insert_bucket(map, key, row_idx);
             true
         }
-        (InnerMap::Text(map), HashJoinDomain::Text) => {
+        (InnerMap::Text(map), HashJoinDomain::Text(coll)) => {
             let Some(s) = canonicalize_text_ref(val) else {
                 return false;
             };
-            if let Some(bucket) = map.get_mut(s) {
+            let sk = coll.sort_key(s);
+            if let Some(bucket) = map.get_mut(sk.as_ref()) {
                 bucket.push(row_idx);
             } else {
-                map.insert(s.to_owned(), RowIndexBucket::Single(row_idx));
+                map.insert(sk.into_owned(), RowIndexBucket::Single(row_idx));
             }
             true
         }
@@ -310,6 +395,13 @@ fn insert_single_value(
             insert_bucket(map, key, row_idx);
             true
         }
+        (InnerMap::Time(map), HashJoinDomain::Time) => {
+            let Some(key) = canonicalize_time(val) else {
+                return false;
+            };
+            insert_bucket(map, key, row_idx);
+            true
+        }
         (InnerMap::Generic(map), domain) => {
             let Some(part) = canonicalize_hash_key_part(domain, val) else {
                 return false;
@@ -324,7 +416,7 @@ fn insert_single_value(
 fn probe_single_value<'a>(inner: &'a InnerMap, domain: HashJoinDomain, val: &Value) -> &'a [usize] {
     match (inner, domain) {
         (InnerMap::Int(map), HashJoinDomain::Int) => val
-            .as_i64()
+            .as_i128()
             .and_then(|key| map.get(&key))
             .map_or(&[], RowIndexBucket::as_slice),
         (InnerMap::Decimal(map), HashJoinDomain::Decimal) => canonicalize_decimal_value(val)
@@ -333,13 +425,19 @@ fn probe_single_value<'a>(inner: &'a InnerMap, domain: HashJoinDomain, val: &Val
         (InnerMap::Float(map), HashJoinDomain::Float) => canonicalize_float(val)
             .and_then(|key| map.get(&key))
             .map_or(&[], RowIndexBucket::as_slice),
-        (InnerMap::Text(map), HashJoinDomain::Text) => canonicalize_text_ref(val)
-            .and_then(|s| map.get(s))
+        (InnerMap::Text(map), HashJoinDomain::Text(coll)) => canonicalize_text_ref(val)
+            .and_then(|s| {
+                let sk = coll.sort_key(s);
+                map.get(sk.as_ref())
+            })
             .map_or(&[], RowIndexBucket::as_slice),
         (InnerMap::Bytes(map), HashJoinDomain::Bytes) => canonicalize_bytes_ref(val)
             .and_then(|bytes| map.get(bytes))
             .map_or(&[], RowIndexBucket::as_slice),
         (InnerMap::Temporal(map), HashJoinDomain::Temporal) => canonicalize_temporal(val)
+            .and_then(|key| map.get(&key))
+            .map_or(&[], RowIndexBucket::as_slice),
+        (InnerMap::Time(map), HashJoinDomain::Time) => canonicalize_time(val)
             .and_then(|key| map.get(&key))
             .map_or(&[], RowIndexBucket::as_slice),
         (InnerMap::Generic(map), domain) => canonicalize_hash_key_part(domain, val)
@@ -369,9 +467,10 @@ impl HashJoinTable {
             }
             [HashJoinDomain::Decimal] => InnerMap::Decimal(HashMap::with_capacity(capacity)),
             [HashJoinDomain::Float] => InnerMap::Float(HashMap::with_capacity(capacity)),
-            [HashJoinDomain::Text] => InnerMap::Text(HashMap::with_capacity(capacity)),
+            [HashJoinDomain::Text(_)] => InnerMap::Text(HashMap::with_capacity(capacity)),
             [HashJoinDomain::Bytes] => InnerMap::Bytes(HashMap::with_capacity(capacity)),
             [HashJoinDomain::Temporal] => InnerMap::Temporal(HashMap::with_capacity(capacity)),
+            [HashJoinDomain::Time] => InnerMap::Time(HashMap::with_capacity(capacity)),
             [] => InnerMap::Generic(HashMap::new()),
             _ => InnerMap::Generic(HashMap::with_capacity(capacity)),
         };
@@ -406,10 +505,10 @@ impl HashJoinTable {
                     if !matches!(domains, [HashJoinDomain::Int, HashJoinDomain::Int]) {
                         return false;
                     }
-                    let Some(k0) = row.get(cols[0]).and_then(Value::as_i64) else {
+                    let Some(k0) = row.get(cols[0]).and_then(Value::as_i128) else {
                         return false;
                     };
-                    let Some(k1) = row.get(cols[1]).and_then(Value::as_i64) else {
+                    let Some(k1) = row.get(cols[1]).and_then(Value::as_i128) else {
                         return false;
                     };
                     insert_bucket(map, (k0, k1), row_idx);
@@ -453,10 +552,10 @@ impl HashJoinTable {
                     if !matches!(domains, [HashJoinDomain::Int, HashJoinDomain::Int]) {
                         return false;
                     }
-                    let Some(k0) = vals[0].as_i64() else {
+                    let Some(k0) = vals[0].as_i128() else {
                         return false;
                     };
-                    let Some(k1) = vals[1].as_i64() else {
+                    let Some(k1) = vals[1].as_i128() else {
                         return false;
                     };
                     insert_bucket(map, (k0, k1), row_idx);
@@ -500,10 +599,10 @@ impl HashJoinTable {
                 if !matches!(domains, [HashJoinDomain::Int, HashJoinDomain::Int]) {
                     return &[];
                 }
-                let Some(k0) = row.get(cols[0]).and_then(Value::as_i64) else {
+                let Some(k0) = row.get(cols[0]).and_then(Value::as_i128) else {
                     return &[];
                 };
-                let Some(k1) = row.get(cols[1]).and_then(Value::as_i64) else {
+                let Some(k1) = row.get(cols[1]).and_then(Value::as_i128) else {
                     return &[];
                 };
                 map.get(&(k0, k1)).map_or(&[], RowIndexBucket::as_slice)
@@ -532,10 +631,10 @@ impl HashJoinTable {
                 if !matches!(domains, [HashJoinDomain::Int, HashJoinDomain::Int]) {
                     return &[];
                 }
-                let Some(k0) = vals[0].as_i64() else {
+                let Some(k0) = vals[0].as_i128() else {
                     return &[];
                 };
-                let Some(k1) = vals[1].as_i64() else {
+                let Some(k1) = vals[1].as_i128() else {
                     return &[];
                 };
                 map.get(&(k0, k1)).map_or(&[], RowIndexBucket::as_slice)
@@ -590,6 +689,7 @@ impl HashJoinTable {
             InnerMap::Text(map) => map.len(),
             InnerMap::Bytes(map) => map.len(),
             InnerMap::Temporal(map) => map.len(),
+            InnerMap::Time(map) => map.len(),
             InnerMap::Generic(map) => map.len(),
         }
     }
@@ -714,7 +814,10 @@ mod tests {
         // Text family
         for a in [ColumnType::Varchar(32), ColumnType::Text] {
             for b in [ColumnType::Varchar(128), ColumnType::Text] {
-                assert_eq!(hash_join_domain(a, b), Some(HashJoinDomain::Text));
+                assert_eq!(
+                    hash_join_domain(a, b),
+                    Some(HashJoinDomain::Text(Collation::Utf8mb4Bin))
+                );
             }
         }
 
@@ -1010,7 +1113,7 @@ mod tests {
     #[test]
     fn text_and_bytes_maps_zero_alloc_probe_and_cross_domain() {
         // Pure Text domain
-        let text_domains = [HashJoinDomain::Text];
+        let text_domains = [HashJoinDomain::Text(Collation::Utf8mb4Bin)];
         let mut text_table = HashJoinTable::with_domains(&text_domains, 8);
         assert!(text_table.insert_from_values(
             &[Value::Text("alpha".to_owned())],

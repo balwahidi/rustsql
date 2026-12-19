@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::catalog::OnDeleteAction;
+use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::types::{ColumnType, Value};
 
@@ -76,6 +77,11 @@ pub enum Statement<'a> {
     CreateDatabase {
         if_not_exists: bool,
         name: Ident<'a>,
+        collation: Option<Collation>,
+    },
+    AlterDatabase {
+        name: Option<Ident<'a>>,
+        collation: Collation,
     },
     DropDatabase {
         if_exists: bool,
@@ -107,6 +113,13 @@ pub enum Statement<'a> {
     ShowWarnings,
     ShowCreateTable(QualifiedTable<'a>),
     ShowCreateView(QualifiedTable<'a>),
+    ShowCreateDatabase(Ident<'a>),
+    ShowCollation {
+        like: Option<Cow<'a, str>>,
+    },
+    ShowCharset {
+        like: Option<Cow<'a, str>>,
+    },
     DescribeTable {
         table: QualifiedTable<'a>,
         full: bool,
@@ -377,9 +390,11 @@ pub enum CastType {
     Unsigned,
     Decimal { precision: u8, scale: u8 },
     Char(Option<u32>),
+    Binary(Option<u32>),
     Double,
     Date,
     DateTime,
+    Time(u8),
     Json,
 }
 
@@ -610,6 +625,10 @@ pub struct ColumnDefAst<'a> {
     pub default_value: Option<Expr<'a>>,
     pub references: Option<InlineForeignKeyAst<'a>>,
     pub checks: Vec<CheckConstraintAst<'a>>,
+    pub collation: Option<Collation>,
+    pub zerofill: bool,
+    pub display_width: Option<u8>,
+    pub enum_values: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,6 +649,7 @@ pub struct CreateTableStmt<'a> {
     pub foreign_keys: Vec<ForeignKeyAst<'a>>,
     pub check_constraints: Vec<CheckConstraintAst<'a>>,
     pub auto_increment_start: Option<u64>,
+    pub default_collation: Option<Collation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,6 +689,10 @@ pub enum AlterTableAction<'a> {
     },
     DisableKeys,
     EnableKeys,
+    SetDefaultCollation(Collation),
+    ConvertToCharset {
+        collation: Collation,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -765,6 +789,7 @@ pub enum BinaryOp {
     Div,
     Mod,
     Eq,
+    NullSafeEq,
     Neq,
     Lt,
     LtEq,
@@ -860,6 +885,7 @@ pub enum ExprKind<'a> {
     DecLit(&'a str),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
+    BitLit(u64, u8),
     Placeholder(usize),
     Column {
         schema: Option<Box<Ident<'a>>>,
@@ -944,6 +970,14 @@ pub enum ExprKind<'a> {
     Cast {
         expr: Box<Expr<'a>>,
         target: CastType,
+    },
+    Collate {
+        expr: Box<Expr<'a>>,
+        collation: Collation,
+    },
+    ConvertUsing {
+        expr: Box<Expr<'a>>,
+        charset_binary: bool,
     },
     ScalarSubquery(Box<QueryBody<'a>>),
     Exists {

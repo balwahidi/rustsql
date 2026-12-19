@@ -17,13 +17,15 @@ use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, Table, TableSchema, ViewDef, encode_storage_table_key,
     is_reserved_database_name, resolve_database_in_set, resolve_table_key_in_map,
 };
+use crate::collation::{Coercibility, Collation, DerivedCollation, resolve_binary_collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::explain::{
     JoinExecTelemetry, OpTiming, PlanNode, QueryExecTelemetry, duration_ms, render_explain_json,
     render_explain_tree,
 };
 use crate::hash_join::{
-    HashJoinDomain, HashJoinTable, hash_join_domain, should_use_top_k, top_k_sort_in_place,
+    HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, should_use_top_k,
+    top_k_sort_in_place,
 };
 use crate::json::{
     JsonKey, JsonModifyMode, JsonValue, json_compare, json_compare_str, json_contains,
@@ -45,10 +47,12 @@ use crate::storage::{
     WireTextRowBatch, build_secondary_index_key, encode_raw_pk, encode_raw_pk_val,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MICROS_PER_DAY,
-    MICROS_PER_SEC, QueryOutput, TriBool, Value, datetime_to_ymdhms_us, days_in_month, days_to_ymd,
-    format_date, format_datetime, normalize_f64, parse_date_str, parse_datetime_str, pow10_i128,
-    sql_cmp_values, truncate_datetime_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
+    ColumnMeta, ColumnType, DecimalVal, MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MAX_TIME_MICROS,
+    MICROS_PER_DAY, MICROS_PER_SEC, QueryOutput, TriBool, Value, bit_to_be_bytes, compare_u64_f64,
+    datetime_to_ymdhms_us, days_in_month, days_to_ymd, format_date, format_datetime, format_time,
+    normalize_f32, normalize_f64, parse_date_str, parse_datetime_str, parse_time_str,
+    parse_year_i64, parse_year_str, pow10_i128, sql_cmp_values_with_collation, time_to_parts,
+    truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 /// Read-only execution context carrying session flags and session-scoped user variables.
@@ -70,6 +74,13 @@ pub struct EvalCtx<'a> {
     /// Live session database override for `DATABASE()` / `SCHEMA()` during prepared statement
     /// execution (when `config.database` is temporarily switched to the prepare-time database).
     pub live_database: Option<Option<&'a str>>,
+    /// Active database default collation (used for `@@collation_database` and schema metadata).
+    pub database_collation: Collation,
+}
+
+#[inline]
+pub(crate) fn session_connection_collation(ctx: EvalCtx<'_>) -> Collation {
+    Collation::from_name(&ctx.config.collation_connection).unwrap_or(Collation::Utf8mb4Bin)
 }
 
 impl EvalCtx<'_> {
@@ -219,50 +230,87 @@ fn same_pk_type_family(a: ColumnType, b: ColumnType) -> bool {
 }
 
 #[inline]
-fn encode_sec_prefix_val(out: &mut Vec<u8>, col_type: ColumnType, val: &Value) -> bool {
+fn encode_sec_prefix_val(out: &mut Vec<u8>, col: &ColumnDef, val: &Value) -> bool {
     out.clear();
+    let col_type = col.col_type;
     match (col_type, val) {
         (_, Value::Null) => false,
         (ColumnType::TinyInt, Value::TinyInt(v)) => {
-            encode_index_col(out, ColumnType::TinyInt, &Value::TinyInt(*v)).is_ok()
+            encode_index_col(out, col, &Value::TinyInt(*v)).is_ok()
         }
-        (ColumnType::TinyInt, Value::Int(v)) => i8::try_from(*v).ok().is_some_and(|v8| {
-            encode_index_col(out, ColumnType::TinyInt, &Value::TinyInt(v8)).is_ok()
-        }),
-        (ColumnType::TinyInt, Value::BigInt(v)) => i8::try_from(*v).ok().is_some_and(|v8| {
-            encode_index_col(out, ColumnType::TinyInt, &Value::TinyInt(v8)).is_ok()
-        }),
-        (ColumnType::Int, Value::TinyInt(v)) => {
-            encode_index_col(out, ColumnType::Int, &Value::Int(i32::from(*v))).is_ok()
-        }
-        (ColumnType::Int, Value::Int(v)) => {
-            encode_index_col(out, ColumnType::Int, &Value::Int(*v)).is_ok()
-        }
-        (ColumnType::Int, Value::BigInt(v)) => i32::try_from(*v)
+        (ColumnType::TinyInt, Value::Int(v)) => i8::try_from(*v)
             .ok()
-            .is_some_and(|v32| encode_index_col(out, ColumnType::Int, &Value::Int(v32)).is_ok()),
+            .is_some_and(|v8| encode_index_col(out, col, &Value::TinyInt(v8)).is_ok()),
+        (ColumnType::TinyInt, Value::BigInt(v)) => i8::try_from(*v)
+            .ok()
+            .is_some_and(|v8| encode_index_col(out, col, &Value::TinyInt(v8)).is_ok()),
+        (ColumnType::SmallInt, Value::SmallInt(v)) => {
+            encode_index_col(out, col, &Value::SmallInt(*v)).is_ok()
+        }
+        (ColumnType::SmallInt, Value::Int(v)) => i16::try_from(*v)
+            .ok()
+            .is_some_and(|v16| encode_index_col(out, col, &Value::SmallInt(v16)).is_ok()),
+        (ColumnType::Int | ColumnType::MediumInt, Value::TinyInt(v)) => {
+            encode_index_col(out, col, &Value::Int(i32::from(*v))).is_ok()
+        }
+        (ColumnType::Int | ColumnType::MediumInt, Value::SmallInt(v)) => {
+            encode_index_col(out, col, &Value::Int(i32::from(*v))).is_ok()
+        }
+        (ColumnType::Int | ColumnType::MediumInt, Value::Int(v)) => {
+            encode_index_col(out, col, &Value::Int(*v)).is_ok()
+        }
+        (ColumnType::Int | ColumnType::MediumInt, Value::BigInt(v)) => i32::try_from(*v)
+            .ok()
+            .is_some_and(|v32| encode_index_col(out, col, &Value::Int(v32)).is_ok()),
         (ColumnType::BigInt, Value::TinyInt(v)) => {
-            encode_index_col(out, ColumnType::BigInt, &Value::BigInt(i64::from(*v))).is_ok()
+            encode_index_col(out, col, &Value::BigInt(i64::from(*v))).is_ok()
+        }
+        (ColumnType::BigInt, Value::SmallInt(v)) => {
+            encode_index_col(out, col, &Value::BigInt(i64::from(*v))).is_ok()
         }
         (ColumnType::BigInt, Value::BigInt(v)) => {
-            encode_index_col(out, ColumnType::BigInt, &Value::BigInt(*v)).is_ok()
+            encode_index_col(out, col, &Value::BigInt(*v)).is_ok()
         }
         (ColumnType::BigInt, Value::Int(v)) => {
-            encode_index_col(out, ColumnType::BigInt, &Value::BigInt(i64::from(*v))).is_ok()
+            encode_index_col(out, col, &Value::BigInt(i64::from(*v))).is_ok()
+        }
+        (
+            ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned,
+            Value::UInt(u),
+        ) => encode_index_col(out, col, &Value::UInt(*u)).is_ok(),
+        (ColumnType::Float, Value::Float32(v)) => {
+            encode_index_col(out, col, &Value::Float32(*v)).is_ok()
+        }
+        (ColumnType::Float, Value::Float(v)) => {
+            v.is_finite()
+                && f64::from(*v as f32) == *v
+                && encode_index_col(out, col, &Value::Float32(*v as f32)).is_ok()
         }
         (ColumnType::Double, Value::Float(v)) => {
-            encode_index_col(out, ColumnType::Double, &Value::Float(*v)).is_ok()
+            v.is_finite() && encode_index_col(out, col, &Value::Float(*v)).is_ok()
+        }
+        (ColumnType::Double, Value::Float32(v)) => {
+            v.is_finite() && encode_index_col(out, col, &Value::Float(f64::from(*v))).is_ok()
         }
         (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => d
             .rescale(precision, scale)
             .ok()
             .filter(|r| r.cmp_numeric(*d) == Ordering::Equal)
-            .is_some_and(|r| encode_index_col(out, col_type, &Value::Decimal(r)).is_ok()),
+            .is_some_and(|r| encode_index_col(out, col, &Value::Decimal(r)).is_ok()),
         (ColumnType::Date, Value::Date(_))
         | (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(_))
-        | (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(_))
+        | (ColumnType::Time, Value::Time(_))
+        | (ColumnType::Year, Value::Year(_))
+        | (ColumnType::Bit(_), Value::Bit { .. })
+        | (ColumnType::Enum, Value::Enum { .. })
+        | (ColumnType::Set, Value::Set { .. })
+        | (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, Value::Text(_))
         | (ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob, Value::Bytes(_)) => {
-            encode_index_col(out, col_type, val).is_ok()
+            encode_index_col(out, col, val).is_ok()
         }
         _ => false,
     }
@@ -323,12 +371,20 @@ fn value_matches_hash_domain(domain: HashJoinDomain, val: &Value) -> bool {
             }
             HashJoinDomain::Decimal => matches!(
                 val,
-                Value::TinyInt(_) | Value::Int(_) | Value::BigInt(_) | Value::Decimal(_)
+                Value::TinyInt(_)
+                    | Value::SmallInt(_)
+                    | Value::Int(_)
+                    | Value::BigInt(_)
+                    | Value::UInt(_)
+                    | Value::Year(_)
+                    | Value::Bit { .. }
+                    | Value::Decimal(_)
             ),
-            HashJoinDomain::Float => matches!(val, Value::Float(_)),
-            HashJoinDomain::Text => matches!(val, Value::Text(_)),
+            HashJoinDomain::Float => matches!(val, Value::Float(_) | Value::Float32(_)),
+            HashJoinDomain::Text(_) => matches!(val, Value::Text(_)),
             HashJoinDomain::Bytes => matches!(val, Value::Bytes(_) | Value::Text(_)),
             HashJoinDomain::Temporal => matches!(val, Value::Date(_) | Value::DateTime(_)),
+            HashJoinDomain::Time => matches!(val, Value::Time(_)),
         },
     }
 }
@@ -1429,10 +1485,26 @@ pub enum EvalValue<'a> {
     Null,
     Bool(bool),
     Int(i128),
+    UInt(u64),
+    Float32(f32),
     Float(f64),
     Decimal(DecimalVal),
     Date(i32),
     DateTime(i64),
+    Time(i64),
+    Year(u16),
+    Bit {
+        value: u64,
+        width: u8,
+    },
+    Enum {
+        idx: u16,
+        label: Cow<'a, str>,
+    },
+    Set {
+        bits: u64,
+        label: Cow<'a, str>,
+    },
     Text(Cow<'a, str>),
     Json(Cow<'a, str>),
     Bytes(Cow<'a, [u8]>),
@@ -1448,10 +1520,23 @@ impl EvalValue<'_> {
             Self::Null => EvalValue::Null,
             Self::Bool(b) => EvalValue::Bool(b),
             Self::Int(n) => EvalValue::Int(n),
+            Self::UInt(u) => EvalValue::UInt(u),
+            Self::Float32(f) => EvalValue::Float32(f),
             Self::Float(f) => EvalValue::Float(f),
             Self::Decimal(d) => EvalValue::Decimal(d),
             Self::Date(d) => EvalValue::Date(d),
             Self::DateTime(us) => EvalValue::DateTime(us),
+            Self::Time(us) => EvalValue::Time(us),
+            Self::Year(y) => EvalValue::Year(y),
+            Self::Bit { value, width } => EvalValue::Bit { value, width },
+            Self::Enum { idx, label } => EvalValue::Enum {
+                idx,
+                label: Cow::Owned(label.into_owned()),
+            },
+            Self::Set { bits, label } => EvalValue::Set {
+                bits,
+                label: Cow::Owned(label.into_owned()),
+            },
             Self::Text(s) => EvalValue::Text(Cow::Owned(s.into_owned())),
             Self::Json(s) => EvalValue::Json(Cow::Owned(s.into_owned())),
             Self::Bytes(b) => EvalValue::Bytes(Cow::Owned(b.into_owned())),
@@ -1472,10 +1557,26 @@ impl EvalValue<'_> {
                 })?;
                 Ok(Value::BigInt(v))
             }
+            Self::UInt(u) => Ok(Value::UInt(*u)),
+            Self::Float32(f) => Ok(Value::Float32(normalize_f32(*f))),
             Self::Float(f) => Ok(Value::float(*f)),
             Self::Decimal(d) => Ok(Value::Decimal(*d)),
             Self::Date(d) => Ok(Value::Date(*d)),
             Self::DateTime(us) => Ok(Value::DateTime(*us)),
+            Self::Time(us) => Ok(Value::Time(*us)),
+            Self::Year(y) => Ok(Value::Year(*y)),
+            Self::Bit { value, width } => Ok(Value::Bit {
+                value: *value,
+                width: *width,
+            }),
+            Self::Enum { idx, label } => Ok(Value::Enum {
+                idx: *idx,
+                label: label.as_ref().to_owned().into_boxed_str(),
+            }),
+            Self::Set { bits, label } => Ok(Value::Set {
+                bits: *bits,
+                label: label.as_ref().to_owned().into_boxed_str(),
+            }),
             Self::Text(s) => Ok(Value::Text(s.as_ref().to_owned())),
             Self::Json(s) => Ok(Value::Json(s.as_ref().to_owned().into_boxed_str())),
             Self::Bytes(b) | Self::RawStringBytes(b) => {
@@ -1508,10 +1609,18 @@ fn eval_value_to_string(val: &EvalValue<'_>) -> String {
             }
         }
         EvalValue::Int(n) => n.to_string(),
+        EvalValue::UInt(u) => u.to_string(),
+        EvalValue::Float32(f) => format!("{}", normalize_f32(*f)),
         EvalValue::Float(f) => format!("{}", normalize_f64(*f)),
         EvalValue::Decimal(d) => d.to_string(),
         EvalValue::Date(days) => format_date(*days),
         EvalValue::DateTime(us) => format_datetime(*us),
+        EvalValue::Time(us) => format_time(*us),
+        EvalValue::Year(y) => format!("{y:04}"),
+        EvalValue::Bit { value, width } => {
+            String::from_utf8_lossy(&bit_to_be_bytes(*value, *width)).into_owned()
+        }
+        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => label.as_ref().to_owned(),
         EvalValue::Text(s) => s.as_ref().to_owned(),
         EvalValue::Json(s) => s.as_ref().to_owned(),
         EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
@@ -1523,7 +1632,11 @@ fn eval_value_to_string(val: &EvalValue<'_>) -> String {
 fn eval_value_to_bytes<'a>(val: &'a EvalValue<'_>) -> Cow<'a, [u8]> {
     match val {
         EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => Cow::Borrowed(b.as_ref()),
-        EvalValue::Text(s) | EvalValue::Json(s) => Cow::Borrowed(s.as_bytes()),
+        EvalValue::Bit { value, width } => Cow::Owned(bit_to_be_bytes(*value, *width)),
+        EvalValue::Text(s)
+        | EvalValue::Json(s)
+        | EvalValue::Enum { label: s, .. }
+        | EvalValue::Set { label: s, .. } => Cow::Borrowed(s.as_bytes()),
         other => Cow::Owned(eval_value_to_string(other).into_bytes()),
     }
 }
@@ -1826,12 +1939,27 @@ fn schema_from_column_metas(
         col_defs.push(ColumnDef {
             name: col.name.clone(),
             col_type: col.col_type,
-            temporal_fsp: 0,
+            temporal_fsp: if matches!(
+                col.col_type,
+                ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+            ) {
+                col.decimals.min(6)
+            } else {
+                0
+            },
             not_null: col.not_null,
             primary_key: false,
             auto_increment: false,
             default_current_timestamp: false,
             default_current_timestamp_fsp: 0,
+            collation: if col.col_type.is_text_like() {
+                Collation::from_wire_id(col.collation_id).unwrap_or(Collation::Utf8mb4Bin)
+            } else {
+                Collation::Binary
+            },
+            zerofill: col.zerofill,
+            display_width: col.display_width,
+            enum_values: Vec::new(),
         });
     }
     let defaults = vec![None; col_defs.len()];
@@ -1844,6 +1972,7 @@ fn schema_from_column_metas(
         column_defaults: defaults,
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
+        default_collation: Collation::Utf8mb4Bin,
     })
 }
 
@@ -1897,7 +2026,7 @@ enum OuterScope<'a> {
     Ctx(&'a OuterCtx<'a>),
 }
 
-impl OuterScope<'_> {
+impl<'a> OuterScope<'a> {
     fn resolve_column_type(
         &self,
         schema: Option<&Ident<'_>>,
@@ -1905,7 +2034,19 @@ impl OuterScope<'_> {
         column: &Ident<'_>,
         context: &str,
     ) -> Result<Option<(ColumnType, bool)>, SqlError> {
-        let (sc, next): (&QueryScope, Option<OuterScope<'_>>) = match *self {
+        Ok(self
+            .resolve_column_meta(schema, table, column, context)?
+            .map(|(_, col, not_null)| (col.col_type, not_null)))
+    }
+
+    fn resolve_column_meta(
+        &self,
+        schema: Option<&Ident<'_>>,
+        table: Option<&Ident<'_>>,
+        column: &Ident<'_>,
+        context: &str,
+    ) -> Result<Option<(&'a BoundTable, &'a ColumnDef, bool)>, SqlError> {
+        let (sc, next): (&'a QueryScope, Option<OuterScope<'a>>) = match *self {
             Self::Scope { scope, parent } => (scope, parent.copied()),
             Self::Ctx(c) => (c.scope, c.parent.map(Self::Ctx)),
         };
@@ -1913,11 +2054,11 @@ impl OuterScope<'_> {
             Ok((t_idx, local_idx, _)) => {
                 let bt = &sc.tables[t_idx];
                 let col = &bt.schema.columns[local_idx];
-                Ok(Some((col.col_type, col.not_null && !bt.nullable_from_join)))
+                Ok(Some((bt, col, col.not_null && !bt.nullable_from_join)))
             }
             Err(e) if e.errno == 1052 => Err(e),
             Err(_) => match next {
-                Some(p) => p.resolve_column_type(schema, table, column, context),
+                Some(p) => p.resolve_column_meta(schema, table, column, context),
                 None => Ok(None),
             },
         }
@@ -1939,6 +2080,8 @@ struct CachedInSet {
     is_empty: bool,
     has_null: bool,
     family: Option<CachedInFamily>,
+    rhs_collation: DerivedCollation,
+    collation: Collation,
     set: BTreeSet<GroupKey>,
     values: Vec<Value>,
 }
@@ -1964,11 +2107,34 @@ struct SubqueryExecCtx<'s, 'q> {
 /// Wrapper for `Value` that implements SQL grouping/DISTINCT equality (`Int(5) == BigInt(5)`,
 /// `Null == Null`) and total ordering for deterministic `BTreeMap` keys.
 #[derive(Debug, Clone)]
-struct GroupKey(Value);
+struct GroupKey {
+    val: Value,
+    collation: Collation,
+}
+
+impl GroupKey {
+    #[inline]
+    fn with_collation(val: Value, collation: Collation) -> Self {
+        Self { val, collation }
+    }
+}
+
+fn row_group_key(row: &[Value], metas: &[ColumnMeta]) -> Vec<GroupKey> {
+    row.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let coll = metas
+                .get(i)
+                .and_then(|m| Collation::from_wire_id(m.collation_id))
+                .unwrap_or(Collation::Utf8mb4Bin);
+            GroupKey::with_collation(v.clone(), coll)
+        })
+        .collect()
+}
 
 impl PartialEq for GroupKey {
     fn eq(&self, other: &Self) -> bool {
-        sql_cmp_values(&self.0, &other.0) == Ordering::Equal
+        sql_cmp_values_with_collation(&self.val, &other.val, self.collation) == Ordering::Equal
     }
 }
 
@@ -1982,7 +2148,7 @@ impl PartialOrd for GroupKey {
 
 impl Ord for GroupKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        sql_cmp_values(&self.0, &other.0)
+        sql_cmp_values_with_collation(&self.val, &other.val, self.collation)
     }
 }
 
@@ -2112,18 +2278,48 @@ struct ExpandedSelectItem<'a> {
     alias_name: String,
     kind: ExpandedSelectKind<'a>,
     is_untyped_null: bool,
+    derived_collation: DerivedCollation,
 }
 
 #[derive(Debug, Clone)]
 struct TypedCol {
     meta: ColumnMeta,
     is_untyped_null: bool,
+    derived_collation: DerivedCollation,
 }
 
 struct QueryRows {
     columns: Vec<ColumnMeta>,
     untyped_nulls: Vec<bool>,
+    derived_collations: Vec<DerivedCollation>,
     rows: Vec<Vec<Value>>,
+}
+
+fn default_derived_for_meta(meta: &ColumnMeta, is_untyped_null: bool) -> DerivedCollation {
+    if is_untyped_null {
+        return DerivedCollation::ignorable();
+    }
+    if meta.col_type.is_text_like() {
+        let coll = Collation::from_wire_id(meta.collation_id).unwrap_or(Collation::Utf8mb4Bin);
+        let coerc = if !meta.table.is_empty() {
+            Coercibility::Implicit
+        } else {
+            Coercibility::Coercible
+        };
+        DerivedCollation::new(coll, coerc)
+    } else if matches!(
+        meta.col_type,
+        ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
+    ) {
+        let coerc = if !meta.table.is_empty() {
+            Coercibility::Implicit
+        } else {
+            Coercibility::Coercible
+        };
+        DerivedCollation::new(Collation::Binary, coerc)
+    } else {
+        DerivedCollation::numeric()
+    }
 }
 
 enum ExpandedSelectKind<'a> {
@@ -2192,6 +2388,16 @@ pub fn resolve_sysvar(
     } else if name.eq_ignore_ascii_case("collation_connection") {
         let coll = ctx.config.collation_connection.clone();
         Ok((ColumnType::Varchar(32), EvalValue::Text(Cow::Owned(coll))))
+    } else if name.eq_ignore_ascii_case("collation_database") {
+        Ok((
+            ColumnType::Varchar(32),
+            EvalValue::Text(Cow::Borrowed(ctx.database_collation.name())),
+        ))
+    } else if name.eq_ignore_ascii_case("character_set_database") {
+        Ok((
+            ColumnType::Varchar(16),
+            EvalValue::Text(Cow::Borrowed(ctx.database_collation.charset_name())),
+        ))
     } else if name.eq_ignore_ascii_case("collation_server") {
         Ok((
             ColumnType::Varchar(32),
@@ -2330,6 +2536,10 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
         ("character_set_client", "utf8mb4".to_owned()),
         ("character_set_connection", "utf8mb4".to_owned()),
         (
+            "character_set_database",
+            ctx.database_collation.charset_name().to_owned(),
+        ),
+        (
             "character_set_results",
             ctx.config.character_set_results.clone(),
         ),
@@ -2337,6 +2547,10 @@ pub fn list_sysvars(ctx: EvalCtx<'_>, global: bool) -> Vec<(&'static str, String
         (
             "collation_connection",
             ctx.config.collation_connection.clone(),
+        ),
+        (
+            "collation_database",
+            ctx.database_collation.name().to_owned(),
         ),
         ("collation_server", "utf8mb4_bin".to_owned()),
         (
@@ -2446,6 +2660,340 @@ fn coerce_i128_to_bigint(
     }
 }
 
+fn coerce_i128_to_smallint(
+    n: i128,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    match i16::try_from(n) {
+        Ok(v) => Ok(Value::SmallInt(v)),
+        Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+        Err(_) => Ok(Value::SmallInt(if n < i128::from(i16::MIN) {
+            i16::MIN
+        } else {
+            i16::MAX
+        })),
+    }
+}
+
+fn coerce_i128_to_mediumint(
+    n: i128,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    const MIN_M: i128 = -8_388_608;
+    const MAX_M: i128 = 8_388_607;
+    if (MIN_M..=MAX_M).contains(&n) {
+        Ok(Value::Int(n as i32))
+    } else if strict_mode {
+        Err(SqlError::out_of_range(&col.name, row_num))
+    } else {
+        Ok(Value::Int(if n < MIN_M {
+            MIN_M as i32
+        } else {
+            MAX_M as i32
+        }))
+    }
+}
+
+fn coerce_i128_to_uint_max(
+    n: i128,
+    max: u64,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    if n < 0 {
+        if strict_mode {
+            return Err(SqlError::out_of_range(&col.name, row_num));
+        }
+        return Ok(Value::UInt(0));
+    }
+    if n > i128::from(max) {
+        if strict_mode {
+            return Err(SqlError::out_of_range(&col.name, row_num));
+        }
+        return Ok(Value::UInt(max));
+    }
+    Ok(Value::UInt(n as u64))
+}
+
+fn coerce_eval_to_i128_int(
+    val: &EvalValue<'_>,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<i128, SqlError> {
+    match val {
+        EvalValue::Int(n) => Ok(*n),
+        EvalValue::UInt(u) => Ok(i128::from(*u)),
+        EvalValue::Bool(b) => Ok(i128::from(*b)),
+        EvalValue::Year(y) => Ok(i128::from(*y)),
+        EvalValue::Bit { value, .. } => Ok(i128::from(*value)),
+        EvalValue::Enum { idx, .. } => Ok(i128::from(*idx)),
+        EvalValue::Set { bits, .. } => Ok(i128::from(*bits)),
+        EvalValue::Decimal(d) => Ok(d.to_i128_rounded()),
+        EvalValue::Float32(f) if f.is_finite() => {
+            let fv = f64::from(*f);
+            if fv.fract() == 0.0 || !strict_mode {
+                Ok(fv.round() as i128)
+            } else {
+                Err(SqlError::type_error(
+                    format!(
+                        "Incorrect integer value for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                ))
+            }
+        }
+        EvalValue::Float(f) if f.is_finite() => {
+            if f.fract() == 0.0 || !strict_mode {
+                if *f < i128::MIN as f64 || *f >= 1.701_411_834_604_692_3e38 {
+                    Err(SqlError::out_of_range(&col.name, row_num))
+                } else {
+                    Ok(f.round() as i128)
+                }
+            } else {
+                Err(SqlError::type_error(
+                    format!(
+                        "Incorrect integer value for column '{}' at row {row_num}",
+                        col.name
+                    ),
+                    None,
+                ))
+            }
+        }
+        EvalValue::Text(s) => s.trim().parse::<i128>().map_err(|_| {
+            SqlError::type_error(
+                format!(
+                    "Incorrect integer value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )
+        }),
+        EvalValue::Bytes(b) => bytes_to_u64_be(b)
+            .map(i128::from)
+            .ok_or_else(|| SqlError::out_of_range(&col.name, row_num)),
+        _ => Err(SqlError::type_error(
+            format!(
+                "Incorrect integer value for column '{}' at row {row_num}",
+                col.name
+            ),
+            None,
+        )),
+    }
+}
+
+fn coerce_enum_value(
+    val: EvalValue<'_>,
+    col: &ColumnDef,
+    row_num: usize,
+) -> Result<Value, SqlError> {
+    let members = &col.enum_values;
+    match val {
+        EvalValue::Int(n) => {
+            if n >= 1 && n <= members.len() as i128 {
+                let idx = n as u16;
+                Ok(Value::Enum {
+                    idx,
+                    label: members[(idx - 1) as usize].clone().into_boxed_str(),
+                })
+            } else {
+                Err(SqlError::data_truncated(&col.name, row_num))
+            }
+        }
+        EvalValue::UInt(u) => {
+            if u >= 1 && u <= members.len() as u64 {
+                let idx = u as u16;
+                Ok(Value::Enum {
+                    idx,
+                    label: members[(idx - 1) as usize].clone().into_boxed_str(),
+                })
+            } else {
+                Err(SqlError::data_truncated(&col.name, row_num))
+            }
+        }
+        EvalValue::Enum { label, .. } | EvalValue::Text(label) | EvalValue::Json(label) => {
+            let trimmed = label.trim_end_matches(' ');
+            if let Some((pos, m)) = members.iter().enumerate().find(|(_, m)| {
+                col.collation.eq_str(m, label.as_ref()) || col.collation.eq_str(m, trimmed)
+            }) {
+                Ok(Value::Enum {
+                    idx: (pos + 1) as u16,
+                    label: m.clone().into_boxed_str(),
+                })
+            } else {
+                Err(SqlError::data_truncated(&col.name, row_num))
+            }
+        }
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+            let s = String::from_utf8(b.into_owned())
+                .map_err(|_| SqlError::data_truncated(&col.name, row_num))?;
+            if let Some((pos, m)) = members
+                .iter()
+                .enumerate()
+                .find(|(_, m)| col.collation.eq_str(m, &s))
+            {
+                Ok(Value::Enum {
+                    idx: (pos + 1) as u16,
+                    label: m.clone().into_boxed_str(),
+                })
+            } else {
+                Err(SqlError::data_truncated(&col.name, row_num))
+            }
+        }
+        _ => Err(SqlError::data_truncated(&col.name, row_num)),
+    }
+}
+
+fn format_set_bits(bits: u64, members: &[String]) -> Box<str> {
+    if bits == 0 {
+        return Box::from("");
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for (i, m) in members.iter().enumerate() {
+        if i < 64 && (bits & (1u64 << i)) != 0 {
+            parts.push(m.as_str());
+        }
+    }
+    parts.join(",").into_boxed_str()
+}
+
+fn coerce_set_value(
+    val: EvalValue<'_>,
+    col: &ColumnDef,
+    row_num: usize,
+) -> Result<Value, SqlError> {
+    let members = &col.enum_values;
+    let valid_mask: u64 = if members.len() >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << members.len()) - 1
+    };
+    match val {
+        EvalValue::Int(n) => {
+            if n < 0 || n > i128::from(valid_mask) {
+                return Err(SqlError::data_truncated(&col.name, row_num));
+            }
+            let bits = n as u64;
+            Ok(Value::Set {
+                bits,
+                label: format_set_bits(bits, members),
+            })
+        }
+        EvalValue::UInt(u) => {
+            if u > valid_mask {
+                return Err(SqlError::data_truncated(&col.name, row_num));
+            }
+            Ok(Value::Set {
+                bits: u,
+                label: format_set_bits(u, members),
+            })
+        }
+        EvalValue::Text(s) | EvalValue::Json(s) | EvalValue::Set { label: s, .. } => {
+            if s.is_empty() {
+                return Ok(Value::Set {
+                    bits: 0,
+                    label: Box::from(""),
+                });
+            }
+            let mut bits = 0u64;
+            for part in s.split(',') {
+                if let Some((pos, _)) = members
+                    .iter()
+                    .enumerate()
+                    .find(|(_, m)| col.collation.eq_str(m, part))
+                {
+                    if pos < 64 {
+                        bits |= 1u64 << pos;
+                    }
+                } else {
+                    return Err(SqlError::data_truncated(&col.name, row_num));
+                }
+            }
+            Ok(Value::Set {
+                bits,
+                label: format_set_bits(bits, members),
+            })
+        }
+        _ => Err(SqlError::data_truncated(&col.name, row_num)),
+    }
+}
+
+fn coerce_bit_value(
+    val: EvalValue<'_>,
+    width: u8,
+    col: &ColumnDef,
+    row_num: usize,
+    strict_mode: bool,
+) -> Result<Value, SqlError> {
+    let max_val: u64 = if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    let raw_u64 = match val {
+        EvalValue::Bit { value, .. } => value,
+        EvalValue::Int(n) => {
+            if n < 0 || n > i128::from(max_val) {
+                return if strict_mode {
+                    Err(SqlError::data_too_long(&col.name, row_num))
+                } else {
+                    Ok(Value::Bit {
+                        value: max_val,
+                        width,
+                    })
+                };
+            }
+            n as u64
+        }
+        EvalValue::UInt(u) => u,
+        EvalValue::Bool(b) => u64::from(b),
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+            bytes_to_u64_be(&b).ok_or_else(|| SqlError::data_too_long(&col.name, row_num))?
+        }
+        EvalValue::Text(s) => {
+            let mut acc = 0u64;
+            let bytes = s.as_bytes();
+            if bytes.len() > 8 {
+                return Err(SqlError::data_too_long(&col.name, row_num));
+            }
+            for &byte in bytes {
+                acc = (acc << 8) | u64::from(byte);
+            }
+            acc
+        }
+        _ => {
+            return Err(SqlError::type_error(
+                format!(
+                    "Incorrect bit value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            ));
+        }
+    };
+    if raw_u64 > max_val {
+        if strict_mode {
+            Err(SqlError::data_too_long(&col.name, row_num))
+        } else {
+            Ok(Value::Bit {
+                value: max_val,
+                width,
+            })
+        }
+    } else {
+        Ok(Value::Bit {
+            value: raw_u64,
+            width,
+        })
+    }
+}
+
 fn finalize_decimal_for_col(
     d: DecimalVal,
     precision: u8,
@@ -2502,157 +3050,104 @@ pub fn coerce_for_column(
     }
 
     match col.col_type {
-        ColumnType::TinyInt => match val {
-            EvalValue::Int(n) => coerce_i128_to_tinyint(n, col, row_num, strict_mode),
-            EvalValue::Bool(b) => Ok(Value::TinyInt(i8::from(b))),
-            EvalValue::Decimal(d) => {
-                coerce_i128_to_tinyint(d.to_i128_rounded(), col, row_num, strict_mode)
-            }
-            EvalValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
-                if (f64::from(i8::MIN)..=f64::from(i8::MAX)).contains(&f) {
-                    Ok(Value::TinyInt(f as i8))
-                } else if strict_mode {
-                    Err(SqlError::out_of_range(&col.name, row_num))
-                } else if f < f64::from(i8::MIN) {
-                    Ok(Value::TinyInt(i8::MIN))
-                } else {
-                    Ok(Value::TinyInt(i8::MAX))
-                }
-            }
-            EvalValue::Text(ref s) => {
-                if let Ok(n) = s.trim().parse::<i128>() {
-                    coerce_i128_to_tinyint(n, col, row_num, strict_mode)
-                } else {
-                    Err(SqlError::type_error(
+        ColumnType::TinyInt => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_tinyint(n, col, row_num, strict_mode)
+        }
+        ColumnType::TinyIntUnsigned => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_uint_max(n, u64::from(u8::MAX), col, row_num, strict_mode)
+        }
+        ColumnType::SmallInt => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_smallint(n, col, row_num, strict_mode)
+        }
+        ColumnType::SmallIntUnsigned => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_uint_max(n, u64::from(u16::MAX), col, row_num, strict_mode)
+        }
+        ColumnType::MediumInt => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_mediumint(n, col, row_num, strict_mode)
+        }
+        ColumnType::MediumIntUnsigned => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_uint_max(n, 16_777_215, col, row_num, strict_mode)
+        }
+        ColumnType::Int => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_int(n, col, row_num, strict_mode)
+        }
+        ColumnType::IntUnsigned => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_uint_max(n, u64::from(u32::MAX), col, row_num, strict_mode)
+        }
+        ColumnType::BigInt => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_bigint(n, col, row_num, strict_mode)
+        }
+        ColumnType::BigIntUnsigned => {
+            let n = coerce_eval_to_i128_int(&val, col, row_num, strict_mode)?;
+            coerce_i128_to_uint_max(n, u64::MAX, col, row_num, strict_mode)
+        }
+        ColumnType::Float => {
+            let f64_val = match val {
+                EvalValue::Float32(f) => f64::from(f),
+                EvalValue::Float(f) => f,
+                EvalValue::Int(n) => n as f64,
+                EvalValue::UInt(u) => u as f64,
+                EvalValue::Bool(b) => f64::from(u8::from(b)),
+                EvalValue::Decimal(d) => d.to_f64(),
+                EvalValue::Year(y) => f64::from(y),
+                EvalValue::Bit { value, .. } => value as f64,
+                EvalValue::Enum { idx, .. } => f64::from(idx),
+                EvalValue::Set { bits, .. } => bits as f64,
+                EvalValue::Bytes(ref b) => bytes_to_u64_be(b)
+                    .map(|u| u as f64)
+                    .ok_or_else(|| SqlError::out_of_range(&col.name, row_num))?,
+                EvalValue::Text(ref s) => s.trim().parse::<f64>().map_err(|_| {
+                    SqlError::type_error(
                         format!(
-                            "Incorrect integer value for column '{}' at row {row_num}",
+                            "Incorrect float value for column '{}' at row {row_num}",
                             col.name
                         ),
                         None,
-                    ))
-                }
-            }
-            EvalValue::Bytes(ref b) => match bytes_to_u64_be(b) {
-                Some(u) => coerce_i128_to_tinyint(i128::from(u), col, row_num, strict_mode),
-                None => Err(SqlError::out_of_range(&col.name, row_num)),
-            },
-            EvalValue::Float(_)
-            | EvalValue::Date(_)
-            | EvalValue::DateTime(_)
-            | EvalValue::Json(_)
-            | EvalValue::RawStringBytes(_)
-            | EvalValue::Null => Err(SqlError::type_error(
-                format!(
-                    "Incorrect integer value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
-        },
-        ColumnType::Int => match val {
-            EvalValue::Int(n) => coerce_i128_to_int(n, col, row_num, strict_mode),
-            EvalValue::Bool(b) => Ok(Value::Int(i32::from(b))),
-            EvalValue::Decimal(d) => {
-                coerce_i128_to_int(d.to_i128_rounded(), col, row_num, strict_mode)
-            }
-            EvalValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
-                // Stage 7: Node `mysql2` encodes JS numbers as MYSQL_TYPE_DOUBLE.
-                if f >= f64::from(i32::MIN) && f <= f64::from(i32::MAX) {
-                    Ok(Value::Int(f as i32))
-                } else if strict_mode {
-                    Err(SqlError::out_of_range(&col.name, row_num))
-                } else if f < f64::from(i32::MIN) {
-                    Ok(Value::Int(i32::MIN))
-                } else {
-                    Ok(Value::Int(i32::MAX))
-                }
-            }
-            EvalValue::Text(ref s) => {
-                // Stage 7: PHP PDO default `PARAM_STR` sends integer strings via binary protocol.
-                if let Ok(n) = s.trim().parse::<i128>() {
-                    coerce_i128_to_int(n, col, row_num, strict_mode)
-                } else {
-                    Err(SqlError::type_error(
+                    )
+                })?,
+                _ => {
+                    return Err(SqlError::type_error(
                         format!(
-                            "Incorrect integer value for column '{}' at row {row_num}",
+                            "Incorrect float value for column '{}' at row {row_num}",
                             col.name
                         ),
                         None,
-                    ))
+                    ));
                 }
-            }
-            EvalValue::Bytes(ref b) => match bytes_to_u64_be(b) {
-                Some(u) => coerce_i128_to_int(i128::from(u), col, row_num, strict_mode),
-                None => Err(SqlError::out_of_range(&col.name, row_num)),
-            },
-            EvalValue::Float(_)
-            | EvalValue::Date(_)
-            | EvalValue::DateTime(_)
-            | EvalValue::Json(_)
-            | EvalValue::RawStringBytes(_)
-            | EvalValue::Null => Err(SqlError::type_error(
-                format!(
-                    "Incorrect integer value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
-        },
-        ColumnType::BigInt => match val {
-            EvalValue::Int(n) => coerce_i128_to_bigint(n, col, row_num, strict_mode),
-            EvalValue::Bool(b) => Ok(Value::BigInt(i64::from(b))),
-            EvalValue::Decimal(d) => {
-                coerce_i128_to_bigint(d.to_i128_rounded(), col, row_num, strict_mode)
-            }
-            EvalValue::Float(f) if f.is_finite() && f.fract() == 0.0 => {
-                // Stage 7: Node `mysql2` encodes JS numbers as MYSQL_TYPE_DOUBLE.
-                const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-                if (-TWO_POW_63..TWO_POW_63).contains(&f) {
-                    Ok(Value::BigInt(f as i64))
-                } else if strict_mode {
-                    Err(SqlError::out_of_range(&col.name, row_num))
-                } else if f < -TWO_POW_63 {
-                    Ok(Value::BigInt(i64::MIN))
+            };
+            let f32_val = f64_val as f32;
+            if !f64_val.is_finite() || !f32_val.is_finite() {
+                if strict_mode {
+                    return Err(SqlError::out_of_range(&col.name, row_num));
+                }
+                return Ok(Value::Float32(if f64_val.is_sign_negative() {
+                    f32::MIN
                 } else {
-                    Ok(Value::BigInt(i64::MAX))
-                }
+                    f32::MAX
+                }));
             }
-            EvalValue::Text(ref s) => {
-                // Stage 7: PHP PDO default `PARAM_STR` sends integer strings via binary protocol.
-                if let Ok(n) = s.trim().parse::<i128>() {
-                    coerce_i128_to_bigint(n, col, row_num, strict_mode)
-                } else {
-                    Err(SqlError::type_error(
-                        format!(
-                            "Incorrect integer value for column '{}' at row {row_num}",
-                            col.name
-                        ),
-                        None,
-                    ))
-                }
-            }
-            EvalValue::Bytes(ref b) => match bytes_to_u64_be(b) {
-                Some(u) => coerce_i128_to_bigint(i128::from(u), col, row_num, strict_mode),
-                None => Err(SqlError::out_of_range(&col.name, row_num)),
-            },
-            EvalValue::Float(_)
-            | EvalValue::Date(_)
-            | EvalValue::DateTime(_)
-            | EvalValue::Json(_)
-            | EvalValue::RawStringBytes(_)
-            | EvalValue::Null => Err(SqlError::type_error(
-                format!(
-                    "Incorrect integer value for column '{}' at row {row_num}",
-                    col.name
-                ),
-                None,
-            )),
-        },
+            Ok(Value::Float32(normalize_f32(f32_val)))
+        }
         ColumnType::Double => match val {
             EvalValue::Float(f) => Ok(Value::float(f)),
+            EvalValue::Float32(f) => Ok(Value::float(f64::from(f))),
             EvalValue::Int(n) => Ok(Value::float(n as f64)),
+            EvalValue::UInt(u) => Ok(Value::float(u as f64)),
             EvalValue::Bool(b) => Ok(Value::float(f64::from(u8::from(b)))),
             EvalValue::Decimal(d) => Ok(Value::float(d.to_f64())),
+            EvalValue::Year(y) => Ok(Value::float(f64::from(y))),
+            EvalValue::Bit { value, .. } => Ok(Value::float(value as f64)),
+            EvalValue::Enum { idx, .. } => Ok(Value::float(f64::from(idx))),
+            EvalValue::Set { bits, .. } => Ok(Value::float(bits as f64)),
             EvalValue::Bytes(ref b) => match bytes_to_u64_be(b) {
                 Some(u) => Ok(Value::float(u as f64)),
                 None => Err(SqlError::out_of_range(&col.name, row_num)),
@@ -2673,11 +3168,7 @@ pub fn coerce_for_column(
                     ))
                 }
             }
-            EvalValue::Date(_)
-            | EvalValue::DateTime(_)
-            | EvalValue::Json(_)
-            | EvalValue::RawStringBytes(_)
-            | EvalValue::Null => Err(SqlError::type_error(
+            _ => Err(SqlError::type_error(
                 format!(
                     "Incorrect double value for column '{}' at row {row_num}",
                     col.name
@@ -2697,8 +3188,32 @@ pub fn coerce_for_column(
                 row_num,
                 strict_mode,
             ),
+            EvalValue::UInt(u) => finalize_decimal_for_col(
+                DecimalVal::from_i128(i128::from(u)),
+                precision,
+                scale,
+                col,
+                row_num,
+                strict_mode,
+            ),
             EvalValue::Bool(b) => finalize_decimal_for_col(
                 DecimalVal::from_i128(i128::from(b)),
+                precision,
+                scale,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Year(y) => finalize_decimal_for_col(
+                DecimalVal::from_i128(i128::from(y)),
+                precision,
+                scale,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Bit { value, .. } => finalize_decimal_for_col(
+                DecimalVal::from_i128(i128::from(value)),
                 precision,
                 scale,
                 col,
@@ -2716,6 +3231,28 @@ pub fn coerce_for_column(
                 ),
                 None => Err(SqlError::out_of_range(&col.name, row_num)),
             },
+            EvalValue::Float32(f) => {
+                if !f.is_finite() {
+                    return Err(SqlError::out_of_range(&col.name, row_num));
+                }
+                let norm = normalize_f64(f64::from(f));
+                match DecimalVal::parse_str(&format!("{norm}")) {
+                    Ok(d) => {
+                        finalize_decimal_for_col(d, precision, scale, col, row_num, strict_mode)
+                    }
+                    Err(_) if strict_mode => Err(SqlError::out_of_range(&col.name, row_num)),
+                    Err(_) => {
+                        let p = precision.clamp(1, MAX_DECIMAL_PRECISION);
+                        let max_unscaled = pow10_i128(p) - 1;
+                        let clamped = if norm < 0.0 {
+                            -max_unscaled
+                        } else {
+                            max_unscaled
+                        };
+                        Ok(Value::Decimal(DecimalVal::new(clamped, scale)))
+                    }
+                }
+            }
             EvalValue::Float(f) => {
                 if !f.is_finite() {
                     return Err(SqlError::out_of_range(&col.name, row_num));
@@ -2748,11 +3285,7 @@ pub fn coerce_for_column(
                     None,
                 )),
             },
-            EvalValue::Date(_)
-            | EvalValue::DateTime(_)
-            | EvalValue::Json(_)
-            | EvalValue::RawStringBytes(_)
-            | EvalValue::Null => Err(SqlError::type_error(
+            _ => Err(SqlError::type_error(
                 format!(
                     "Incorrect decimal value for column '{}' at row {row_num}",
                     col.name
@@ -2760,6 +3293,87 @@ pub fn coerce_for_column(
                 None,
             )),
         },
+        ColumnType::Time => {
+            let us = match val {
+                EvalValue::Time(us) => truncate_time_us_to_fsp(us, col.temporal_fsp),
+                EvalValue::DateTime(dt_us) => {
+                    let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(dt_us);
+                    let total = ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss))
+                        * MICROS_PER_SEC)
+                        + i64::from(micro);
+                    truncate_time_us_to_fsp(total, col.temporal_fsp)
+                }
+                EvalValue::Text(ref s) => {
+                    let raw = parse_time_str(s).map_err(|reason| {
+                        if reason.starts_with("TIME value out of range") {
+                            SqlError::out_of_range(&col.name, row_num)
+                        } else {
+                            SqlError::new(
+                                ErrorCategory::TypeError,
+                                1292,
+                                "22007",
+                                format!(
+                                    "Incorrect time value: '{s}' for column '{}' at row {row_num}",
+                                    col.name
+                                ),
+                                None,
+                            )
+                        }
+                    })?;
+                    truncate_time_us_to_fsp(raw, col.temporal_fsp)
+                }
+                _ => {
+                    return Err(SqlError::new(
+                        ErrorCategory::TypeError,
+                        1292,
+                        "22007",
+                        format!(
+                            "Incorrect time value for column '{}' at row {row_num}",
+                            col.name
+                        ),
+                        None,
+                    ));
+                }
+            };
+            if us.abs() > MAX_TIME_MICROS {
+                return Err(SqlError::out_of_range(&col.name, row_num));
+            }
+            Ok(Value::Time(us))
+        }
+        ColumnType::Year => {
+            let yr = match val {
+                EvalValue::Year(y) => Ok(y),
+                EvalValue::Int(n) => parse_year_i64(i64::try_from(n).unwrap_or(-1)).map_err(|_| ()),
+                EvalValue::UInt(u) => {
+                    parse_year_i64(i64::try_from(u).unwrap_or(-1)).map_err(|_| ())
+                }
+                EvalValue::Text(ref s) => parse_year_str(s).map_err(|_| ()),
+                EvalValue::Date(d) => {
+                    let (y, _, _) = days_to_ymd(d);
+                    if y == 0 || (1901..=2155).contains(&y) {
+                        Ok(y as u16)
+                    } else {
+                        Err(())
+                    }
+                }
+                EvalValue::DateTime(us) => {
+                    let (y, _, _, _, _, _, _) = datetime_to_ymdhms_us(us);
+                    if y == 0 || (1901..=2155).contains(&y) {
+                        Ok(y as u16)
+                    } else {
+                        Err(())
+                    }
+                }
+                _ => Err(()),
+            };
+            match yr {
+                Ok(y) => Ok(Value::Year(y)),
+                Err(()) => Err(SqlError::out_of_range(&col.name, row_num)),
+            }
+        }
+        ColumnType::Bit(width) => coerce_bit_value(val, width, col, row_num, strict_mode),
+        ColumnType::Enum => coerce_enum_value(val, col, row_num),
+        ColumnType::Set => coerce_set_value(val, col, row_num),
         ColumnType::Date => match val {
             EvalValue::Date(d) => Ok(Value::Date(d)),
             EvalValue::DateTime(us) => Ok(Value::Date(us.div_euclid(MICROS_PER_DAY) as i32)),
@@ -2839,8 +3453,40 @@ pub fn coerce_for_column(
             }
             Ok(Value::DateTime(us))
         }
+        ColumnType::Char(max_chars) => {
+            let s = match val {
+                EvalValue::Text(s)
+                | EvalValue::Json(s)
+                | EvalValue::Enum { label: s, .. }
+                | EvalValue::Set { label: s, .. } => s.into_owned(),
+                EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+                    String::from_utf8(b.into_owned()).map_err(|_| {
+                        SqlError::type_error(
+                            format!(
+                                "Incorrect string value for column '{}' at row {row_num}",
+                                col.name
+                            ),
+                            None,
+                        )
+                    })?
+                }
+                other => eval_value_to_string(&other),
+            };
+            // MySQL 8.4 strips trailing spaces when storing into CHAR(N).
+            let stripped = s.trim_end_matches(' ');
+            coerce_string_len(
+                Cow::Owned(stripped.to_owned()),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            )
+        }
         ColumnType::Varchar(max_chars) => match val {
-            EvalValue::Text(s) | EvalValue::Json(s) => {
+            EvalValue::Text(s)
+            | EvalValue::Json(s)
+            | EvalValue::Enum { label: s, .. }
+            | EvalValue::Set { label: s, .. } => {
                 coerce_string_len(s, max_chars as usize, col, row_num, strict_mode)
             }
             EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
@@ -2889,18 +3535,45 @@ pub fn coerce_for_column(
                 row_num,
                 strict_mode,
             ),
-            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_) | EvalValue::Null => {
-                Err(SqlError::type_error(
-                    format!(
-                        "Incorrect string value for column '{}' at row {row_num}",
-                        col.name
-                    ),
-                    None,
-                ))
-            }
+            EvalValue::Time(us) => coerce_string_len(
+                Cow::Owned(format_time(us)),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Year(y) => coerce_string_len(
+                Cow::Owned(format!("{y:04}")),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Bit { value, width } => coerce_string_len(
+                Cow::Owned(String::from_utf8_lossy(&bit_to_be_bytes(value, width)).into_owned()),
+                max_chars as usize,
+                col,
+                row_num,
+                strict_mode,
+            ),
+            EvalValue::Int(_)
+            | EvalValue::UInt(_)
+            | EvalValue::Float32(_)
+            | EvalValue::Float(_)
+            | EvalValue::Bool(_)
+            | EvalValue::Null => Err(SqlError::type_error(
+                format!(
+                    "Incorrect string value for column '{}' at row {row_num}",
+                    col.name
+                ),
+                None,
+            )),
         },
         ColumnType::Text => match val {
-            EvalValue::Text(s) | EvalValue::Json(s) => {
+            EvalValue::Text(s)
+            | EvalValue::Json(s)
+            | EvalValue::Enum { label: s, .. }
+            | EvalValue::Set { label: s, .. } => {
                 coerce_string_len(s, MAX_TEXT_CHARS, col, row_num, strict_mode)
             }
             EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
@@ -4198,10 +4871,18 @@ pub fn sort_keyed_join_rows_for_select(
         )?;
         keyed.push((jr, keys));
     }
-    let dirs: Vec<SortDirection> = stmt.order_by.iter().map(|o| o.direction).collect();
+    let dirs: Vec<(SortDirection, Collation)> = stmt
+        .order_by
+        .iter()
+        .map(|o| {
+            let c = infer_expr_collation(&o.expr, Some(scope), Some(&aliases), ctx)
+                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+            (o.direction, c)
+        })
+        .collect();
     keyed.sort_by(|(_, ka), (_, kb)| {
-        for ((va, vb), &dir) in ka.iter().zip(kb.iter()).zip(dirs.iter()) {
-            let ord = sql_cmp_values(va, vb);
+        for ((va, vb), &(dir, coll)) in ka.iter().zip(kb.iter()).zip(dirs.iter()) {
+            let ord = sql_cmp_values_with_collation(va, vb, coll);
             let directed = match dir {
                 SortDirection::Asc => ord,
                 SortDirection::Desc => ord.reverse(),
@@ -4324,7 +5005,9 @@ pub fn execute_select_from_locked_rows(
                         "group statement",
                         Some(&mut sq),
                     )?;
-                    gkey.push(GroupKey(gv));
+                    let gcoll =
+                        infer_expr_collation(gexpr, Some(scope), Some(&aliases), ctx)?.collation;
+                    gkey.push(GroupKey::with_collation(gv, gcoll));
                 }
                 map.entry(gkey).or_default().push(row);
             }
@@ -4571,10 +5254,18 @@ pub fn execute_select_from_locked_rows(
     }
 
     if !stmt.order_by.is_empty() && rows_with_keys.len() > 1 {
-        let dirs: Vec<SortDirection> = stmt.order_by.iter().map(|o| o.direction).collect();
+        let dirs: Vec<(SortDirection, Collation)> = stmt
+            .order_by
+            .iter()
+            .map(|o| {
+                let c = infer_expr_collation(&o.expr, Some(scope), Some(&aliases), ctx)
+                    .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                (o.direction, c)
+            })
+            .collect();
         rows_with_keys.sort_by(|a, b| {
-            for ((va, vb), &dir) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
-                let ord = sql_cmp_values(va, vb);
+            for ((va, vb), &(dir, coll)) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
+                let ord = sql_cmp_values_with_collation(va, vb, coll);
                 let directed = match dir {
                     SortDirection::Asc => ord,
                     SortDirection::Desc => ord.reverse(),
@@ -4595,7 +5286,7 @@ pub fn execute_select_from_locked_rows(
             if (row_idx & 0xFF) == 0 {
                 ctx.check_cancelled()?;
             }
-            let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+            let key = row_group_key(&row, &columns);
             if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
                 e.insert(());
                 unique_rows.push(row);
@@ -4651,10 +5342,10 @@ pub fn try_extract_dml_point_pk(
         params,
         "where clause",
     )?;
-    let pk_type = schema.columns[pk_col].col_type;
-    match classify_bound_const(pk_type, &rhs, val_expr.span)? {
+    let pk_col_def = &schema.columns[pk_col];
+    match classify_bound_const(pk_col_def.col_type, &rhs, val_expr.span)? {
         BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => Ok(Some(None)),
-        BoundConst::Exact(val) => match encode_raw_pk_val(pk_type, &val) {
+        BoundConst::Exact(val) => match encode_raw_pk_val(pk_col_def, &val) {
             Ok(raw_pk) => Ok(Some(Some(raw_pk))),
             Err(_) => Ok(None),
         },
@@ -4698,6 +5389,7 @@ pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -4708,6 +5400,8 @@ pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -4777,6 +5471,7 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::CurrentUser
@@ -4785,6 +5480,8 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. } => expr_has_any_column(e),
@@ -4844,6 +5541,7 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -4856,6 +5554,8 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -4915,6 +5615,7 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -4927,6 +5628,8 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -4997,6 +5700,7 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -5009,6 +5713,8 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -5130,6 +5836,7 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -5146,6 +5853,8 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. } => expr_has_user_var_assign(e),
@@ -5224,6 +5933,22 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
             }
             s
         }
+        ExprKind::BitLit(v, w) => format!("b'{v:0width$b}'", width = (*w as usize).max(1)),
+        ExprKind::Collate { expr: e, collation } => {
+            format!(
+                "{} COLLATE {}",
+                format_expr_brief(e, scope),
+                collation.name()
+            )
+        }
+        ExprKind::ConvertUsing {
+            expr: e,
+            charset_binary,
+        } => format!(
+            "convert({} using {})",
+            format_expr_brief(e, scope),
+            if *charset_binary { "binary" } else { "utf8mb4" }
+        ),
         ExprKind::Placeholder(_) => "?".to_owned(),
         ExprKind::Column {
             schema,
@@ -5257,6 +5982,7 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
                 BinaryOp::Mod => "%",
                 BinaryOp::Eq => "=",
                 BinaryOp::Neq => "<>",
+                BinaryOp::NullSafeEq => "<=>",
                 BinaryOp::Lt => "<",
                 BinaryOp::LtEq => "<=",
                 BinaryOp::Gt => ">",
@@ -5535,6 +6261,7 @@ fn collect_expr_outer_table_refs_best_effort(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -5544,6 +6271,8 @@ fn collect_expr_outer_table_refs_best_effort(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -5830,6 +6559,7 @@ fn collect_expr_table_refs(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -5839,6 +6569,8 @@ fn collect_expr_table_refs(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -6008,6 +6740,19 @@ enum ScalarFunc {
     JsonRemove,
     JsonContains,
     JsonContainsPath,
+    // Block C: collation-aware string functions & TIME temporal functions
+    Strcmp,
+    FindInSet,
+    Field,
+    SubstringIndex,
+    Microsecond,
+    TimeToSec,
+    SecToTime,
+    TimeDiff,
+    AddTime,
+    SubTime,
+    Time,
+    CurTime,
 }
 
 fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
@@ -6127,6 +6872,30 @@ fn resolve_scalar_func(name: &str) -> Option<ScalarFunc> {
         Some(ScalarFunc::JsonContains)
     } else if name.eq_ignore_ascii_case("JSON_CONTAINS_PATH") {
         Some(ScalarFunc::JsonContainsPath)
+    } else if name.eq_ignore_ascii_case("STRCMP") {
+        Some(ScalarFunc::Strcmp)
+    } else if name.eq_ignore_ascii_case("FIND_IN_SET") {
+        Some(ScalarFunc::FindInSet)
+    } else if name.eq_ignore_ascii_case("FIELD") {
+        Some(ScalarFunc::Field)
+    } else if name.eq_ignore_ascii_case("SUBSTRING_INDEX") {
+        Some(ScalarFunc::SubstringIndex)
+    } else if name.eq_ignore_ascii_case("MICROSECOND") {
+        Some(ScalarFunc::Microsecond)
+    } else if name.eq_ignore_ascii_case("TIME_TO_SEC") {
+        Some(ScalarFunc::TimeToSec)
+    } else if name.eq_ignore_ascii_case("SEC_TO_TIME") {
+        Some(ScalarFunc::SecToTime)
+    } else if name.eq_ignore_ascii_case("TIMEDIFF") {
+        Some(ScalarFunc::TimeDiff)
+    } else if name.eq_ignore_ascii_case("ADDTIME") {
+        Some(ScalarFunc::AddTime)
+    } else if name.eq_ignore_ascii_case("SUBTIME") {
+        Some(ScalarFunc::SubTime)
+    } else if name.eq_ignore_ascii_case("TIME") {
+        Some(ScalarFunc::Time)
+    } else if name.eq_ignore_ascii_case("CURTIME") || name.eq_ignore_ascii_case("CURRENT_TIME") {
+        Some(ScalarFunc::CurTime)
     } else {
         None
     }
@@ -6136,7 +6905,7 @@ impl ScalarFunc {
     fn validate_arity(self, name: &str, argc: usize, span: Span) -> Result<(), SqlError> {
         let ok = match self {
             Self::CurrentDate | Self::LastInsertId | Self::Database | Self::Version => argc == 0,
-            Self::Now => matches!(argc, 0 | 1),
+            Self::Now | Self::CurTime => matches!(argc, 0 | 1),
             Self::Lower
             | Self::Upper
             | Self::Length
@@ -6159,15 +6928,25 @@ impl ScalarFunc {
             | Self::Day
             | Self::Hour
             | Self::Minute
-            | Self::Second => argc == 1,
+            | Self::Second
+            | Self::Microsecond
+            | Self::TimeToSec
+            | Self::SecToTime
+            | Self::Time => argc == 1,
             Self::IfNull
             | Self::NullIf
             | Self::Left
             | Self::Right
             | Self::Instr
             | Self::Mod
-            | Self::DateDiff => argc == 2,
-            Self::If | Self::Replace | Self::Lpad | Self::Rpad => argc == 3,
+            | Self::DateDiff
+            | Self::Strcmp
+            | Self::FindInSet
+            | Self::TimeDiff
+            | Self::AddTime
+            | Self::SubTime => argc == 2,
+            Self::If | Self::Replace | Self::Lpad | Self::Rpad | Self::SubstringIndex => argc == 3,
+            Self::Field => argc >= 2,
             Self::Round | Self::JsonLength | Self::JsonKeys => matches!(argc, 1 | 2),
             Self::Substring | Self::Locate | Self::JsonContains | Self::RegexpLike => {
                 matches!(argc, 2 | 3)
@@ -6298,6 +7077,7 @@ fn validate_expr_full(
         | ExprKind::IntLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId => Ok(()),
         ExprKind::DefaultVal => Err(SqlError::syntax(
@@ -6410,6 +7190,8 @@ fn validate_expr_full(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. } => validate_expr_full(
             e,
@@ -7082,6 +7864,30 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
     if types.iter().all(|t| matches!(t, ColumnType::Json)) {
         return ColumnType::Json;
     }
+    if types.iter().all(|t| matches!(t, ColumnType::Enum)) {
+        return ColumnType::Enum;
+    }
+    if types.iter().all(|t| matches!(t, ColumnType::Set)) {
+        return ColumnType::Set;
+    }
+    if types.iter().all(|t| matches!(t, ColumnType::Time)) {
+        return ColumnType::Time;
+    }
+    if types.iter().all(|t| matches!(t, ColumnType::Year)) {
+        return ColumnType::Year;
+    }
+    if types.iter().all(|t| matches!(t, ColumnType::Bit(_))) {
+        let max_w = types
+            .iter()
+            .map(|t| match *t {
+                ColumnType::Bit(w) => w,
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 64);
+        return ColumnType::Bit(max_w);
+    }
     if types.iter().all(|t| {
         matches!(
             t,
@@ -7112,7 +7918,10 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
         let max_len = types
             .iter()
             .map(|t| match *t {
-                ColumnType::VarBinary(n) | ColumnType::Binary(n) | ColumnType::Varchar(n) => n,
+                ColumnType::VarBinary(n)
+                | ColumnType::Binary(n)
+                | ColumnType::Varchar(n)
+                | ColumnType::Char(n) => n,
                 _ => 64,
             })
             .max()
@@ -7126,11 +7935,25 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
     {
         return ColumnType::Text;
     }
-    if types.iter().any(|t| matches!(t, ColumnType::Varchar(_))) {
+    if types.iter().all(|t| matches!(t, ColumnType::Char(_))) {
         let max_len = types
             .iter()
             .map(|t| match *t {
-                ColumnType::Varchar(n) => n,
+                ColumnType::Char(n) => n,
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(1);
+        return ColumnType::Char(max_len);
+    }
+    if types
+        .iter()
+        .any(|t| matches!(t, ColumnType::Varchar(_) | ColumnType::Char(_)))
+    {
+        let max_len = types
+            .iter()
+            .map(|t| match *t {
+                ColumnType::Varchar(n) | ColumnType::Char(n) => n,
                 _ => 64,
             })
             .max()
@@ -7152,18 +7975,28 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
         };
     }
     let all_numeric = types.iter().all(|t| {
-        matches!(
-            t,
-            ColumnType::TinyInt
-                | ColumnType::Int
-                | ColumnType::BigInt
-                | ColumnType::Decimal { .. }
-                | ColumnType::Double
-        )
+        t.is_integer()
+            || matches!(
+                t,
+                ColumnType::Year
+                    | ColumnType::Decimal { .. }
+                    | ColumnType::Float
+                    | ColumnType::Double
+            )
     });
     if all_numeric {
         if types.iter().any(|t| matches!(t, ColumnType::Double)) {
             return ColumnType::Double;
+        }
+        if types.iter().any(|t| matches!(t, ColumnType::Float)) {
+            return if types
+                .iter()
+                .any(|t| matches!(t, ColumnType::Decimal { .. }))
+            {
+                ColumnType::Double
+            } else {
+                ColumnType::Float
+            };
         }
         if types
             .iter()
@@ -7176,9 +8009,14 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
                     ColumnType::Decimal { precision, scale } => {
                         (precision.saturating_sub(scale), scale)
                     }
-                    ColumnType::TinyInt => (3, 0),
-                    ColumnType::Int => (10, 0),
+                    ColumnType::TinyInt | ColumnType::TinyIntUnsigned => (3, 0),
+                    ColumnType::SmallInt | ColumnType::SmallIntUnsigned => (5, 0),
+                    ColumnType::MediumInt => (7, 0),
+                    ColumnType::MediumIntUnsigned => (8, 0),
+                    ColumnType::Int | ColumnType::IntUnsigned => (10, 0),
                     ColumnType::BigInt => (19, 0),
+                    ColumnType::BigIntUnsigned => (20, 0),
+                    ColumnType::Year => (4, 0),
                     _ => (1, 0),
                 };
                 max_int = max_int.max(int_d);
@@ -7193,13 +8031,62 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
                 scale: max_scale,
             };
         }
-        if types.iter().any(|t| matches!(t, ColumnType::BigInt)) {
-            return ColumnType::BigInt;
+        let mut max_signed_bits = 0u8;
+        let mut max_unsigned_bits = 0u8;
+        for t in types {
+            match *t {
+                ColumnType::TinyInt => max_signed_bits = max_signed_bits.max(8),
+                ColumnType::SmallInt => max_signed_bits = max_signed_bits.max(16),
+                ColumnType::MediumInt => max_signed_bits = max_signed_bits.max(24),
+                ColumnType::Int => max_signed_bits = max_signed_bits.max(32),
+                ColumnType::BigInt => max_signed_bits = max_signed_bits.max(64),
+                ColumnType::TinyIntUnsigned => max_unsigned_bits = max_unsigned_bits.max(8),
+                ColumnType::SmallIntUnsigned => max_unsigned_bits = max_unsigned_bits.max(16),
+                ColumnType::MediumIntUnsigned => max_unsigned_bits = max_unsigned_bits.max(24),
+                ColumnType::IntUnsigned => max_unsigned_bits = max_unsigned_bits.max(32),
+                ColumnType::BigIntUnsigned => max_unsigned_bits = max_unsigned_bits.max(64),
+                ColumnType::Year => max_unsigned_bits = max_unsigned_bits.max(16),
+                _ => {}
+            }
         }
-        if types.iter().any(|t| matches!(t, ColumnType::Int)) {
-            return ColumnType::Int;
+        if max_signed_bits == 0 {
+            return match max_unsigned_bits {
+                64 => ColumnType::BigIntUnsigned,
+                32 => ColumnType::IntUnsigned,
+                24 => ColumnType::MediumIntUnsigned,
+                16 => ColumnType::SmallIntUnsigned,
+                _ => ColumnType::TinyIntUnsigned,
+            };
         }
-        return ColumnType::TinyInt;
+        if max_unsigned_bits == 0 {
+            return match max_signed_bits {
+                64 => ColumnType::BigInt,
+                32 => ColumnType::Int,
+                24 => ColumnType::MediumInt,
+                16 => ColumnType::SmallInt,
+                _ => ColumnType::TinyInt,
+            };
+        }
+        // Mixed signed + unsigned: widen to the smallest signed type covering both ranges, or
+        // DECIMAL(20,0) when BIGINT UNSIGNED is combined with any signed integer.
+        let min_signed_for_unsigned = match max_unsigned_bits {
+            64 => {
+                return ColumnType::Decimal {
+                    precision: 20,
+                    scale: 0,
+                };
+            }
+            32 => 64,
+            24 => 32,
+            16 => 24,
+            _ => 16,
+        };
+        return match max_signed_bits.max(min_signed_for_unsigned) {
+            64 => ColumnType::BigInt,
+            32 => ColumnType::Int,
+            24 => ColumnType::MediumInt,
+            _ => ColumnType::SmallInt,
+        };
     }
     ColumnType::Varchar(255)
 }
@@ -7284,6 +8171,24 @@ fn infer_expr_type(
         }
         ExprKind::StrLit(s) => Ok((ColumnType::Varchar(s.chars().count() as u32), true)),
         ExprKind::HexLit(bytes) => Ok((ColumnType::VarBinary(bytes.len() as u32), true)),
+        ExprKind::BitLit(_, width) => Ok((ColumnType::Bit(*width), true)),
+        ExprKind::Collate { expr: e, .. } => {
+            infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)
+        }
+        ExprKind::ConvertUsing {
+            expr: e,
+            charset_binary,
+        } => {
+            let (_, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
+            Ok((
+                if *charset_binary {
+                    ColumnType::VarBinary(255)
+                } else {
+                    ColumnType::Varchar(255)
+                },
+                nn,
+            ))
+        }
         ExprKind::SysVar { name, scope } => {
             let (ct, _) = resolve_sysvar(name, *scope, ctx, expr.span)?;
             Ok((ct, true))
@@ -7291,7 +8196,11 @@ fn infer_expr_type(
         ExprKind::UserVar(name) => {
             let val = ctx.get_user_var(name.as_ref());
             let ct = match val {
-                Value::TinyInt(_) | Value::Int(_) | Value::BigInt(_) => ColumnType::BigInt,
+                Value::TinyInt(_) | Value::SmallInt(_) | Value::Int(_) | Value::BigInt(_) => {
+                    ColumnType::BigInt
+                }
+                Value::UInt(_) => ColumnType::BigIntUnsigned,
+                Value::Float32(_) => ColumnType::Float,
                 Value::Float(_) => ColumnType::Double,
                 Value::Decimal(d) => ColumnType::Decimal {
                     precision: decimal_precision(d),
@@ -7299,6 +8208,12 @@ fn infer_expr_type(
                 },
                 Value::Date(_) => ColumnType::Date,
                 Value::DateTime(_) => ColumnType::DateTime,
+                Value::Time(_) => ColumnType::Time,
+                Value::Year(_) => ColumnType::Year,
+                Value::Bit { width, .. } => ColumnType::Bit(width),
+                Value::Enum { ref label, .. } | Value::Set { ref label, .. } => {
+                    ColumnType::Varchar((label.chars().count().max(16)) as u32)
+                }
                 Value::Text(ref s) => ColumnType::Varchar((s.chars().count().max(16)) as u32),
                 Value::Json(_) => ColumnType::Json,
                 Value::Bytes(ref b) => ColumnType::VarBinary((b.len().max(16)) as u32),
@@ -7327,9 +8242,13 @@ fn infer_expr_type(
                 .get(*idx)
                 .ok_or_else(|| SqlError::unbound_placeholder(Some(expr.span)))?;
             let ct = match val {
-                Value::TinyInt(_) | Value::Int(_) | Value::BigInt(_) | Value::Null => {
-                    ColumnType::BigInt
-                }
+                Value::TinyInt(_)
+                | Value::SmallInt(_)
+                | Value::Int(_)
+                | Value::BigInt(_)
+                | Value::Null => ColumnType::BigInt,
+                Value::UInt(_) => ColumnType::BigIntUnsigned,
+                Value::Float32(_) => ColumnType::Float,
                 Value::Float(_) => ColumnType::Double,
                 Value::Decimal(d) => ColumnType::Decimal {
                     precision: decimal_precision(*d),
@@ -7337,6 +8256,12 @@ fn infer_expr_type(
                 },
                 Value::Date(_) => ColumnType::Date,
                 Value::DateTime(_) => ColumnType::DateTime,
+                Value::Time(_) => ColumnType::Time,
+                Value::Year(_) => ColumnType::Year,
+                Value::Bit { width, .. } => ColumnType::Bit(*width),
+                Value::Enum { label, .. } | Value::Set { label, .. } => {
+                    ColumnType::Varchar(label.chars().count() as u32)
+                }
                 Value::Text(s) => ColumnType::Varchar(s.chars().count() as u32),
                 Value::Json(_) => ColumnType::Json,
                 Value::Bytes(b) => ColumnType::VarBinary(b.len() as u32),
@@ -7412,12 +8337,15 @@ fn infer_expr_type(
         ExprKind::Cast { expr: e, target } => {
             let (_, nn) = infer_expr_type(e, scope, store, outer, ctes, ctx, params, depth)?;
             let out_ct = match *target {
-                CastType::Signed | CastType::Unsigned => ColumnType::BigInt,
+                CastType::Signed => ColumnType::BigInt,
+                CastType::Unsigned => ColumnType::BigIntUnsigned,
                 CastType::Decimal { precision, scale } => ColumnType::Decimal { precision, scale },
                 CastType::Char(n) => ColumnType::Varchar(n.unwrap_or(255)),
+                CastType::Binary(n) => ColumnType::VarBinary(n.unwrap_or(64)),
                 CastType::Double => ColumnType::Double,
                 CastType::Date => ColumnType::Date,
                 CastType::DateTime => ColumnType::DateTime,
+                CastType::Time(_) => ColumnType::Time,
                 CastType::Json => ColumnType::Json,
             };
             Ok((out_ct, nn))
@@ -7781,6 +8709,26 @@ fn infer_expr_type(
                     parse_now_fsp_arg(name, args, expr.span)?;
                     Ok((ColumnType::DateTime, true))
                 }
+                ScalarFunc::CurTime => {
+                    parse_now_fsp_arg(name, args, expr.span)?;
+                    Ok((ColumnType::Time, true))
+                }
+                ScalarFunc::SecToTime | ScalarFunc::TimeDiff | ScalarFunc::Time => {
+                    Ok((ColumnType::Time, false))
+                }
+                ScalarFunc::AddTime | ScalarFunc::SubTime => {
+                    let (ct0, _) =
+                        infer_expr_type(&args[0], scope, store, outer, ctes, ctx, params, depth)?;
+                    if matches!(
+                        ct0,
+                        ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Date
+                    ) {
+                        Ok((ColumnType::DateTime, false))
+                    } else {
+                        Ok((ColumnType::Time, false))
+                    }
+                }
+                ScalarFunc::SubstringIndex => Ok((ColumnType::Varchar(255), false)),
                 ScalarFunc::CurrentDate => Ok((ColumnType::Date, true)),
                 ScalarFunc::Year
                 | ScalarFunc::Month
@@ -7788,6 +8736,11 @@ fn infer_expr_type(
                 | ScalarFunc::Hour
                 | ScalarFunc::Minute
                 | ScalarFunc::Second
+                | ScalarFunc::Microsecond
+                | ScalarFunc::TimeToSec
+                | ScalarFunc::Strcmp
+                | ScalarFunc::FindInSet
+                | ScalarFunc::Field
                 | ScalarFunc::DateDiff
                 | ScalarFunc::RegexpLike => Ok((ColumnType::BigInt, false)),
                 ScalarFunc::LastInsertId => Ok((ColumnType::BigInt, true)),
@@ -7990,18 +8943,46 @@ fn check_col_const_type_compat(
         (_, EvalValue::Null) => Ok(()),
         (
             ColumnType::TinyInt
+            | ColumnType::TinyIntUnsigned
+            | ColumnType::SmallInt
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumInt
+            | ColumnType::MediumIntUnsigned
             | ColumnType::Int
+            | ColumnType::IntUnsigned
             | ColumnType::BigInt
+            | ColumnType::BigIntUnsigned
+            | ColumnType::Float
             | ColumnType::Double
-            | ColumnType::Decimal { .. },
-            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_) | EvalValue::Decimal(_),
+            | ColumnType::Decimal { .. }
+            | ColumnType::Year
+            | ColumnType::Bit(_),
+            EvalValue::Int(_)
+            | EvalValue::UInt(_)
+            | EvalValue::Float32(_)
+            | EvalValue::Float(_)
+            | EvalValue::Bool(_)
+            | EvalValue::Decimal(_)
+            | EvalValue::Year(_)
+            | EvalValue::Bit { .. }
+            | EvalValue::Bytes(_),
         ) => Ok(()),
         (
             ColumnType::TinyInt
+            | ColumnType::TinyIntUnsigned
+            | ColumnType::SmallInt
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumInt
+            | ColumnType::MediumIntUnsigned
             | ColumnType::Int
+            | ColumnType::IntUnsigned
             | ColumnType::BigInt
+            | ColumnType::BigIntUnsigned
+            | ColumnType::Float
             | ColumnType::Double
-            | ColumnType::Decimal { .. },
+            | ColumnType::Decimal { .. }
+            | ColumnType::Year
+            | ColumnType::Bit(_),
             EvalValue::Text(s),
         ) => {
             // Stage 7: allow exact numeric strings (e.g. PHP PDO default PARAM_STR bindings).
@@ -8017,6 +8998,28 @@ fn check_col_const_type_compat(
                 ))
             }
         }
+        (ColumnType::Time, EvalValue::Time(_)) => Ok(()),
+        (ColumnType::Time, EvalValue::Text(s)) => {
+            if parse_time_str(s).is_ok() {
+                Ok(())
+            } else {
+                Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect TIME value: '{s}'"),
+                    Some(span),
+                ))
+            }
+        }
+        (
+            ColumnType::Enum,
+            EvalValue::Enum { .. } | EvalValue::Text(_) | EvalValue::Int(_) | EvalValue::UInt(_),
+        ) => Ok(()),
+        (
+            ColumnType::Set,
+            EvalValue::Set { .. } | EvalValue::Text(_) | EvalValue::Int(_) | EvalValue::UInt(_),
+        ) => Ok(()),
         (
             ColumnType::Date | ColumnType::DateTime | ColumnType::Timestamp,
             EvalValue::Date(_) | EvalValue::DateTime(_),
@@ -8048,8 +9051,12 @@ fn check_col_const_type_compat(
             }
         }
         (
-            ColumnType::Varchar(_) | ColumnType::Text,
-            EvalValue::Text(_) | EvalValue::Bytes(_) | EvalValue::RawStringBytes(_),
+            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text,
+            EvalValue::Text(_)
+            | EvalValue::Bytes(_)
+            | EvalValue::RawStringBytes(_)
+            | EvalValue::Enum { .. }
+            | EvalValue::Set { .. },
         ) => Ok(()),
         (
             ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob,
@@ -8057,16 +9064,13 @@ fn check_col_const_type_compat(
         ) => Ok(()),
         (ColumnType::Json, _) => Ok(()),
         (
-            ColumnType::TinyInt
-            | ColumnType::Int
-            | ColumnType::BigInt
-            | ColumnType::Double
-            | ColumnType::Decimal { .. },
-            EvalValue::Bytes(_),
-        ) => Ok(()),
-        (
-            ColumnType::Varchar(_) | ColumnType::Text,
-            EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Bool(_) | EvalValue::Decimal(_),
+            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text,
+            EvalValue::Int(_)
+            | EvalValue::UInt(_)
+            | EvalValue::Float32(_)
+            | EvalValue::Float(_)
+            | EvalValue::Bool(_)
+            | EvalValue::Decimal(_),
         ) => Err(SqlError::type_error(
             "Cannot compare VARCHAR column against numeric literal",
             Some(span),
@@ -8085,6 +9089,26 @@ fn eval_to_json_value(val: &EvalValue<'_>, span: Span) -> Result<JsonValue, SqlE
         EvalValue::Int(n) => Ok(i64::try_from(*n)
             .map(JsonValue::Int)
             .unwrap_or_else(|_| JsonValue::Double(*n as f64))),
+        EvalValue::UInt(u) => Ok(i64::try_from(*u)
+            .map(JsonValue::Int)
+            .unwrap_or_else(|_| JsonValue::Double(*u as f64))),
+        EvalValue::Year(y) => Ok(JsonValue::Int(i64::from(*y))),
+        EvalValue::Bit { value, .. } => Ok(i64::try_from(*value)
+            .map(JsonValue::Int)
+            .unwrap_or_else(|_| JsonValue::Double(*value as f64))),
+        EvalValue::Enum { label, .. } | EvalValue::Set { label, .. } => {
+            Ok(JsonValue::String(label.as_ref().to_owned()))
+        }
+        EvalValue::Time(us) => Ok(JsonValue::String(format_time(*us))),
+        EvalValue::Float32(f) => {
+            if !f.is_finite() {
+                return Err(SqlError::invalid_json_text(
+                    "Invalid JSON number (NaN/Inf)",
+                    Some(span),
+                ));
+            }
+            Ok(JsonValue::Double(normalize_f64(f64::from(*f))))
+        }
         EvalValue::Float(f) => {
             if !f.is_finite() {
                 return Err(SqlError::invalid_json_text(
@@ -8133,23 +9157,477 @@ fn eval_to_json_doc(
     }
 }
 
-fn compare_eval_values(
+fn infer_expr_collation(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+) -> Result<DerivedCollation, SqlError> {
+    let numeric = DerivedCollation {
+        collation: Collation::Binary,
+        coercibility: Coercibility::Numeric,
+    };
+    let ignorable = DerivedCollation {
+        collation: Collation::Binary,
+        coercibility: Coercibility::Ignorable,
+    };
+    let conn_coercible = DerivedCollation {
+        collation: session_connection_collation(ctx),
+        coercibility: Coercibility::Coercible,
+    };
+    match &expr.kind {
+        ExprKind::NullLit => Ok(ignorable),
+        ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::ConnectionId => Ok(numeric),
+        ExprKind::StrLit(_) | ExprKind::Placeholder(_) => Ok(conn_coercible),
+        ExprKind::HexLit(_) | ExprKind::BitLit(_, _) => Ok(DerivedCollation {
+            collation: Collation::Binary,
+            coercibility: Coercibility::Coercible,
+        }),
+        ExprKind::SysVar { name, .. } => {
+            if name.eq_ignore_ascii_case("collation_database")
+                || name.eq_ignore_ascii_case("character_set_database")
+                || name.eq_ignore_ascii_case("collation_connection")
+                || name.eq_ignore_ascii_case("collation_server")
+                || name.eq_ignore_ascii_case("version")
+                || name.eq_ignore_ascii_case("version_comment")
+                || name.eq_ignore_ascii_case("sql_mode")
+                || name.eq_ignore_ascii_case("time_zone")
+            {
+                Ok(DerivedCollation {
+                    collation: session_connection_collation(ctx),
+                    coercibility: Coercibility::SysConst,
+                })
+            } else {
+                Ok(conn_coercible)
+            }
+        }
+        ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => Ok(DerivedCollation {
+            collation: session_connection_collation(ctx),
+            coercibility: Coercibility::Coercible,
+        }),
+        ExprKind::CurrentUser => Ok(DerivedCollation {
+            collation: session_connection_collation(ctx),
+            coercibility: Coercibility::SysConst,
+        }),
+        ExprKind::Collate { collation, .. } => Ok(DerivedCollation {
+            collation: *collation,
+            coercibility: Coercibility::Explicit,
+        }),
+        ExprKind::UnaryBinary(_) => Ok(DerivedCollation {
+            collation: Collation::Binary,
+            coercibility: Coercibility::Implicit,
+        }),
+        ExprKind::ConvertUsing { charset_binary, .. } => Ok(DerivedCollation {
+            collation: if *charset_binary {
+                Collation::Binary
+            } else {
+                session_connection_collation(ctx)
+            },
+            coercibility: Coercibility::Coercible,
+        }),
+        ExprKind::Cast { target, .. } => match target {
+            CastType::Binary(_) => Ok(DerivedCollation {
+                collation: Collation::Binary,
+                coercibility: Coercibility::Coercible,
+            }),
+            CastType::Char(_) => Ok(conn_coercible),
+            _ => Ok(numeric),
+        },
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
+            if schema.is_none()
+                && table.is_none()
+                && let Some(am) = aliases
+                && let Some(idx) = am.find_index(column.name.as_ref())
+            {
+                return match am.items[idx].kind {
+                    ExpandedSelectKind::Expr(e) => infer_expr_collation(e, scope, None, ctx),
+                    ExpandedSelectKind::ColumnGlobal(g_idx) => {
+                        if let Some(sc) = scope
+                            && let Some((_, col_def)) = find_col_def_by_global(sc, g_idx)
+                        {
+                            if col_def.col_type.is_text_like() {
+                                Ok(DerivedCollation {
+                                    collation: col_def.collation,
+                                    coercibility: Coercibility::Implicit,
+                                })
+                            } else if matches!(
+                                col_def.col_type,
+                                ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
+                            ) {
+                                Ok(DerivedCollation {
+                                    collation: Collation::Binary,
+                                    coercibility: Coercibility::Implicit,
+                                })
+                            } else {
+                                Ok(numeric)
+                            }
+                        } else {
+                            Ok(conn_coercible)
+                        }
+                    }
+                };
+            }
+            if let Some(sc) = scope
+                && let Ok((t_idx, l_idx, _)) =
+                    sc.resolve_column(schema.as_deref(), table.as_ref(), column, "expression")
+            {
+                let col_def = &sc.tables[t_idx].schema.columns[l_idx];
+                if col_def.col_type.is_text_like() {
+                    Ok(DerivedCollation {
+                        collation: col_def.collation,
+                        coercibility: Coercibility::Implicit,
+                    })
+                } else if matches!(
+                    col_def.col_type,
+                    ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
+                ) {
+                    Ok(DerivedCollation {
+                        collation: Collation::Binary,
+                        coercibility: Coercibility::Implicit,
+                    })
+                } else {
+                    Ok(numeric)
+                }
+            } else {
+                Ok(conn_coercible)
+            }
+        }
+        ExprKind::Case {
+            when_clauses,
+            else_expr,
+            ..
+        } => {
+            let mut acc = ignorable;
+            for (_, then_e) in when_clauses {
+                let c = infer_expr_collation(then_e, scope, aliases, ctx)?;
+                acc = resolve_binary_collation(acc, c, Some(then_e.span))?;
+            }
+            if let Some(e) = else_expr {
+                let c = infer_expr_collation(e, scope, aliases, ctx)?;
+                acc = resolve_binary_collation(acc, c, Some(e.span))?;
+            }
+            Ok(acc)
+        }
+        ExprKind::FuncCall { name, args } => {
+            let upper = name.to_ascii_uppercase();
+            match upper.as_str() {
+                "LOWER" | "LCASE" | "UPPER" | "UCASE" | "TRIM" | "LTRIM" | "RTRIM"
+                | "SUBSTRING" | "SUBSTR" | "LEFT" | "RIGHT" | "REPLACE" | "REVERSE" | "REPEAT"
+                | "LPAD" | "RPAD" | "SUBSTRING_INDEX" => {
+                    if let Some(a0) = args.first() {
+                        infer_expr_collation(a0, scope, aliases, ctx)
+                    } else {
+                        Ok(conn_coercible)
+                    }
+                }
+                "CONCAT" | "CONCAT_WS" | "COALESCE" | "IFNULL" | "NULLIF" => {
+                    let mut acc = ignorable;
+                    for a in args {
+                        let c = infer_expr_collation(a, scope, aliases, ctx)?;
+                        acc = resolve_binary_collation(acc, c, Some(a.span))?;
+                    }
+                    Ok(acc)
+                }
+                "IF" if args.len() == 3 => {
+                    let a = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+                    let b = infer_expr_collation(&args[2], scope, aliases, ctx)?;
+                    resolve_binary_collation(a, b, Some(expr.span))
+                }
+                "DATABASE" | "SCHEMA" | "VERSION" | "USER" | "CURRENT_USER" => {
+                    Ok(DerivedCollation {
+                        collation: session_connection_collation(ctx),
+                        coercibility: Coercibility::SysConst,
+                    })
+                }
+                "HEX" | "UNHEX" => Ok(DerivedCollation {
+                    collation: session_connection_collation(ctx),
+                    coercibility: Coercibility::Coercible,
+                }),
+                _ => Ok(numeric),
+            }
+        }
+        ExprKind::Aggregate { func, args, .. } => {
+            if matches!(func, AggFunc::Min | AggFunc::Max)
+                && let Some(a0) = args.first()
+            {
+                infer_expr_collation(a0, scope, aliases, ctx)
+            } else {
+                Ok(numeric)
+            }
+        }
+        ExprKind::GroupConcat { .. } => Ok(conn_coercible),
+        _ => Ok(numeric),
+    }
+}
+
+fn is_ascii_decimal_str(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let Some((int_part, frac_part)) = s.split_once('.') else {
+        return false;
+    };
+    !frac_part.is_empty()
+        && (int_part.is_empty() || int_part.bytes().all(|b| b.is_ascii_digit()))
+        && frac_part.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_expr_temporal_fsp(
+    expr: &Expr<'_>,
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    store: Option<&QueryStore<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    ctx: Option<EvalCtx<'_>>,
+    params: &[Value],
+    depth: usize,
+) -> u8 {
+    match &expr.kind {
+        ExprKind::Cast {
+            target: CastType::Time(fsp),
+            ..
+        } => (*fsp).min(6),
+        ExprKind::StrLit(s) => {
+            if (parse_time_str(s).is_ok()
+                || parse_datetime_str(s).is_ok()
+                || is_ascii_decimal_str(s))
+                && let Some((_, frac)) = s.split_once('.')
+            {
+                frac.bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count()
+                    .min(6) as u8
+            } else {
+                0
+            }
+        }
+        ExprKind::DecLit(d) => d.split_once('.').map_or(0, |(_, f)| {
+            f.bytes().take_while(|b| b.is_ascii_digit()).count().min(6) as u8
+        }),
+        ExprKind::Column {
+            schema,
+            table,
+            column,
+        } => {
+            if schema.is_none()
+                && table.is_none()
+                && let Some(am) = aliases
+                && let Some(idx) = am.find_index(column.name.as_ref())
+            {
+                return match am.items[idx].kind {
+                    ExpandedSelectKind::Expr(e) => infer_expr_temporal_fsp(
+                        e, scope, None, store, outer, ctes, ctx, params, depth,
+                    ),
+                    ExpandedSelectKind::ColumnGlobal(g_idx) => scope
+                        .and_then(|sc| find_col_def_by_global(sc, g_idx))
+                        .filter(|(_, c)| {
+                            matches!(
+                                c.col_type,
+                                ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                            )
+                        })
+                        .map_or(0, |(_, c)| c.temporal_fsp.min(6)),
+                };
+            }
+            if let Some(sc) = scope
+                && let Ok((t_idx, l_idx, _)) =
+                    sc.resolve_column(schema.as_deref(), table.as_ref(), column, "field list")
+            {
+                let c = &sc.tables[t_idx].schema.columns[l_idx];
+                if matches!(
+                    c.col_type,
+                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                ) {
+                    return c.temporal_fsp.min(6);
+                }
+            }
+            0
+        }
+        ExprKind::ScalarSubquery(query) => {
+            if let (Some(st), Some(ev_ctx)) = (store, ctx)
+                && depth < ev_ctx.config.max_nesting
+            {
+                let child_outer = scope.map(|sc| OuterScope::Scope {
+                    scope: sc,
+                    parent: outer,
+                });
+                let eff_outer = child_outer.as_ref().or(outer);
+                if let Ok(cols) =
+                    infer_query_body_columns(st, query, ev_ctx, params, eff_outer, ctes, depth + 1)
+                    && cols.len() == 1
+                    && matches!(
+                        cols[0].meta.col_type,
+                        ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                    )
+                {
+                    return cols[0].meta.decimals.min(6);
+                }
+            }
+            0
+        }
+        ExprKind::FuncCall { name, args } => {
+            let upper = name.to_ascii_uppercase();
+            match upper.as_str() {
+                "CURTIME" | "CURRENT_TIME" => match args.first().map(|a| &a.kind) {
+                    Some(ExprKind::IntLit(n)) => (*n).clamp(0, 6) as u8,
+                    _ => 0,
+                },
+                "TIME" | "SEC_TO_TIME" => args.first().map_or(0, |a| {
+                    infer_expr_temporal_fsp(
+                        a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                    )
+                }),
+                "TIMEDIFF" | "ADDTIME" | "SUBTIME" | "COALESCE" | "IFNULL" | "NULLIF" => args
+                    .iter()
+                    .map(|a| {
+                        infer_expr_temporal_fsp(
+                            a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                        )
+                    })
+                    .max()
+                    .unwrap_or(0),
+                "IF" if args.len() == 3 => infer_expr_temporal_fsp(
+                    &args[1], scope, aliases, store, outer, ctes, ctx, params, depth,
+                )
+                .max(infer_expr_temporal_fsp(
+                    &args[2], scope, aliases, store, outer, ctes, ctx, params, depth,
+                )),
+                _ => 0,
+            }
+        }
+        ExprKind::Case {
+            when_clauses,
+            else_expr,
+            ..
+        } => {
+            let mut max_fsp = 0u8;
+            for (_, then_e) in when_clauses {
+                max_fsp = max_fsp.max(infer_expr_temporal_fsp(
+                    then_e, scope, aliases, store, outer, ctes, ctx, params, depth,
+                ));
+            }
+            if let Some(e) = else_expr {
+                max_fsp = max_fsp.max(infer_expr_temporal_fsp(
+                    e, scope, aliases, store, outer, ctes, ctx, params, depth,
+                ));
+            }
+            max_fsp
+        }
+        ExprKind::Aggregate {
+            func: AggFunc::Min | AggFunc::Max,
+            args,
+            ..
+        } => args.first().map_or(0, |a| {
+            infer_expr_temporal_fsp(a, scope, aliases, store, outer, ctes, ctx, params, depth)
+        }),
+        _ => 0,
+    }
+}
+
+fn col_def_to_meta(
+    col: &ColumnDef,
+    out_name: String,
+    table: impl Into<String>,
+    not_null: bool,
+    primary_key: bool,
+) -> ColumnMeta {
+    let mut meta = ColumnMeta::new(out_name, table, col.col_type, not_null, primary_key);
+    if col.col_type.is_text_like() {
+        meta = meta.with_collation(col.collation);
+    }
+    meta = meta
+        .with_zerofill(col.zerofill, col.display_width)
+        .with_auto_increment(col.auto_increment);
+    if matches!(
+        col.col_type,
+        ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+    ) {
+        meta = meta.with_decimals(col.temporal_fsp);
+    }
+    meta
+}
+
+fn find_col_def_by_global(scope: &QueryScope, g_idx: usize) -> Option<(&BoundTable, &ColumnDef)> {
+    let mut rem = g_idx;
+    for bt in &scope.tables {
+        let len = bt.schema.columns.len();
+        if rem < len {
+            return Some((bt, &bt.schema.columns[rem]));
+        }
+        rem -= len;
+    }
+    None
+}
+
+fn compare_eval_values_collated(
     l: &EvalValue<'_>,
     r: &EvalValue<'_>,
     op: BinaryOp,
+    collation: Collation,
     span: Span,
 ) -> Result<TriBool, SqlError> {
+    if matches!(op, BinaryOp::NullSafeEq) {
+        if matches!(l, EvalValue::Null) && matches!(r, EvalValue::Null) {
+            return Ok(TriBool::True);
+        }
+        if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
+            return Ok(TriBool::False);
+        }
+        return compare_eval_values_collated(l, r, BinaryOp::Eq, collation, span);
+    }
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(TriBool::Unknown);
     }
     let ord = match (l, r) {
         (EvalValue::Int(a), EvalValue::Int(b)) => a.cmp(b),
+        (EvalValue::UInt(a), EvalValue::UInt(b)) => a.cmp(b),
+        (EvalValue::UInt(a), EvalValue::Int(b)) => i128::from(*a).cmp(b),
+        (EvalValue::Int(a), EvalValue::UInt(b)) => a.cmp(&i128::from(*b)),
         (EvalValue::Bool(a), EvalValue::Bool(b)) => a.cmp(b),
         (EvalValue::Bool(a), EvalValue::Int(b)) => i128::from(*a).cmp(b),
         (EvalValue::Int(a), EvalValue::Bool(b)) => a.cmp(&i128::from(*b)),
+        (EvalValue::Bool(a), EvalValue::UInt(b)) => u64::from(*a).cmp(b),
+        (EvalValue::UInt(a), EvalValue::Bool(b)) => a.cmp(&u64::from(*b)),
+        (EvalValue::Year(a), EvalValue::Year(b)) => a.cmp(b),
+        (EvalValue::Year(a), EvalValue::Int(b)) => i128::from(*a).cmp(b),
+        (EvalValue::Int(a), EvalValue::Year(b)) => a.cmp(&i128::from(*b)),
+        (EvalValue::Year(a), EvalValue::UInt(b)) => u64::from(*a).cmp(b),
+        (EvalValue::UInt(a), EvalValue::Year(b)) => a.cmp(&u64::from(*b)),
+        (EvalValue::Bit { value: a, .. }, EvalValue::Bit { value: b, .. }) => a.cmp(b),
+        (EvalValue::Bit { value: a, .. }, EvalValue::Int(b)) => i128::from(*a).cmp(b),
+        (EvalValue::Int(a), EvalValue::Bit { value: b, .. }) => a.cmp(&i128::from(*b)),
+        (EvalValue::Bit { value: a, .. }, EvalValue::UInt(b)) => a.cmp(b),
+        (EvalValue::UInt(a), EvalValue::Bit { value: b, .. }) => a.cmp(b),
+        (EvalValue::Enum { idx: a, .. }, EvalValue::Enum { idx: b, .. }) => a.cmp(b),
+        (EvalValue::Enum { idx: a, .. }, EvalValue::Int(b)) => i128::from(*a).cmp(b),
+        (EvalValue::Int(a), EvalValue::Enum { idx: b, .. }) => a.cmp(&i128::from(*b)),
+        (EvalValue::Enum { idx: a, .. }, EvalValue::UInt(b)) => u64::from(*a).cmp(b),
+        (EvalValue::UInt(a), EvalValue::Enum { idx: b, .. }) => a.cmp(&u64::from(*b)),
+        (EvalValue::Enum { label: a, .. }, EvalValue::Text(b)) => collation.cmp_str(a, b),
+        (EvalValue::Text(a), EvalValue::Enum { label: b, .. }) => collation.cmp_str(a, b),
+        (EvalValue::Set { bits: a, .. }, EvalValue::Set { bits: b, .. }) => a.cmp(b),
+        (EvalValue::Set { bits: a, .. }, EvalValue::Int(b)) => i128::from(*a).cmp(b),
+        (EvalValue::Int(a), EvalValue::Set { bits: b, .. }) => a.cmp(&i128::from(*b)),
+        (EvalValue::Set { bits: a, .. }, EvalValue::UInt(b)) => a.cmp(b),
+        (EvalValue::UInt(a), EvalValue::Set { bits: b, .. }) => a.cmp(b),
+        (EvalValue::Set { label: a, .. }, EvalValue::Text(b)) => collation.cmp_str(a, b),
+        (EvalValue::Text(a), EvalValue::Set { label: b, .. }) => collation.cmp_str(a, b),
         (EvalValue::Decimal(a), EvalValue::Decimal(b)) => a.cmp_numeric(*b),
         (EvalValue::Decimal(a), EvalValue::Int(b)) => a.cmp_numeric(DecimalVal::from_i128(*b)),
         (EvalValue::Int(a), EvalValue::Decimal(b)) => DecimalVal::from_i128(*a).cmp_numeric(*b),
+        (EvalValue::Decimal(a), EvalValue::UInt(b)) => {
+            a.cmp_numeric(DecimalVal::from_i128(i128::from(*b)))
+        }
+        (EvalValue::UInt(a), EvalValue::Decimal(b)) => {
+            DecimalVal::from_i128(i128::from(*a)).cmp_numeric(*b)
+        }
         (EvalValue::Decimal(a), EvalValue::Bool(b)) => {
             a.cmp_numeric(DecimalVal::from_i128(i128::from(*b)))
         }
@@ -8159,11 +9637,42 @@ fn compare_eval_values(
         (EvalValue::Float(a), EvalValue::Float(b)) => {
             normalize_f64(*a).total_cmp(&normalize_f64(*b))
         }
+        (EvalValue::Float32(a), EvalValue::Float32(b)) => {
+            normalize_f32(*a).total_cmp(&normalize_f32(*b))
+        }
+        (EvalValue::Float32(a), EvalValue::Float(b)) => {
+            normalize_f64(f64::from(*a)).total_cmp(&normalize_f64(*b))
+        }
+        (EvalValue::Float(a), EvalValue::Float32(b)) => {
+            normalize_f64(*a).total_cmp(&normalize_f64(f64::from(*b)))
+        }
+        (EvalValue::UInt(a), EvalValue::Float(b)) => compare_u64_f64(*a, *b),
+        (EvalValue::Float(a), EvalValue::UInt(b)) => compare_u64_f64(*b, *a).reverse(),
+        (EvalValue::UInt(a), EvalValue::Float32(b)) => compare_u64_f64(*a, f64::from(*b)),
+        (EvalValue::Float32(a), EvalValue::UInt(b)) => compare_u64_f64(*b, f64::from(*a)).reverse(),
         (EvalValue::Int(a), EvalValue::Float(b)) => {
             normalize_f64(*a as f64).total_cmp(&normalize_f64(*b))
         }
         (EvalValue::Float(a), EvalValue::Int(b)) => {
             normalize_f64(*a).total_cmp(&normalize_f64(*b as f64))
+        }
+        (EvalValue::Int(a), EvalValue::Float32(b)) => {
+            normalize_f64(*a as f64).total_cmp(&normalize_f64(f64::from(*b)))
+        }
+        (EvalValue::Float32(a), EvalValue::Int(b)) => {
+            normalize_f64(f64::from(*a)).total_cmp(&normalize_f64(*b as f64))
+        }
+        (EvalValue::Bool(a), EvalValue::Float32(b)) => {
+            normalize_f64(f64::from(u8::from(*a))).total_cmp(&normalize_f64(f64::from(*b)))
+        }
+        (EvalValue::Float32(a), EvalValue::Bool(b)) => {
+            normalize_f64(f64::from(*a)).total_cmp(&normalize_f64(f64::from(u8::from(*b))))
+        }
+        (EvalValue::Decimal(a), EvalValue::Float32(b)) => {
+            normalize_f64(a.to_f64()).total_cmp(&normalize_f64(f64::from(*b)))
+        }
+        (EvalValue::Float32(a), EvalValue::Decimal(b)) => {
+            normalize_f64(f64::from(*a)).total_cmp(&normalize_f64(b.to_f64()))
         }
         (EvalValue::Bool(a), EvalValue::Float(b)) => {
             normalize_f64(f64::from(u8::from(*a))).total_cmp(&normalize_f64(*b))
@@ -8177,6 +9686,31 @@ fn compare_eval_values(
         (EvalValue::Float(a), EvalValue::Decimal(b)) => {
             normalize_f64(*a).total_cmp(&normalize_f64(b.to_f64()))
         }
+        (EvalValue::Time(a), EvalValue::Time(b)) => a.cmp(b),
+        (EvalValue::Time(a), EvalValue::Text(s)) => match parse_time_str(s) {
+            Ok(b_us) => a.cmp(&b_us),
+            Err(_) => {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect TIME value: '{s}'"),
+                    Some(span),
+                ));
+            }
+        },
+        (EvalValue::Text(s), EvalValue::Time(b)) => match parse_time_str(s) {
+            Ok(a_us) => a_us.cmp(b),
+            Err(_) => {
+                return Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1292,
+                    "22007",
+                    format!("Incorrect TIME value: '{s}'"),
+                    Some(span),
+                ));
+            }
+        },
         (EvalValue::Date(a), EvalValue::Date(b)) => a.cmp(b),
         (EvalValue::DateTime(a), EvalValue::DateTime(b)) => a.cmp(b),
         (EvalValue::Date(a), EvalValue::DateTime(b)) => (i64::from(*a) * MICROS_PER_DAY).cmp(b),
@@ -8235,7 +9769,7 @@ fn compare_eval_values(
                 ));
             }
         },
-        (EvalValue::Text(a), EvalValue::Text(b)) => a.as_ref().cmp(b.as_ref()),
+        (EvalValue::Text(a), EvalValue::Text(b)) => collation.cmp_str(a.as_ref(), b.as_ref()),
         (
             EvalValue::Bytes(a) | EvalValue::RawStringBytes(a),
             EvalValue::Bytes(b) | EvalValue::RawStringBytes(b),
@@ -8260,6 +9794,22 @@ fn compare_eval_values(
         },
         (EvalValue::Bool(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
             Some(u) => i128::from(*a).cmp(&i128::from(u)),
+            None => Ordering::Less,
+        },
+        (EvalValue::Bytes(a), EvalValue::UInt(b)) => match bytes_to_u64_be(a) {
+            Some(u) => u.cmp(b),
+            None => Ordering::Greater,
+        },
+        (EvalValue::UInt(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
+            Some(u) => a.cmp(&u),
+            None => Ordering::Less,
+        },
+        (EvalValue::Bytes(a), EvalValue::Float32(b)) => match bytes_to_u64_be(a) {
+            Some(u) => compare_u64_f64(u, f64::from(*b)),
+            None => Ordering::Greater,
+        },
+        (EvalValue::Float32(a), EvalValue::Bytes(b)) => match bytes_to_u64_be(b) {
+            Some(u) => compare_u64_f64(u, f64::from(*a)).reverse(),
             None => Ordering::Less,
         },
         (EvalValue::Bytes(a), EvalValue::Float(b)) => match bytes_to_u64_be(a) {
@@ -8343,6 +9893,62 @@ fn compare_eval_values(
                 && a.is_finite()
             {
                 normalize_f64(a).total_cmp(&normalize_f64(b.to_f64()))
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::UInt(a), EvalValue::Text(s)) => {
+            if let Ok(b) = s.trim().parse::<i128>() {
+                i128::from(*a).cmp(&b)
+            } else if let Ok(d) = DecimalVal::parse_str(s) {
+                DecimalVal::from_i128(i128::from(*a)).cmp_numeric(d)
+            } else if let Ok(b) = s.trim().parse::<f64>()
+                && b.is_finite()
+            {
+                compare_u64_f64(*a, b)
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Text(s), EvalValue::UInt(b)) => {
+            if let Ok(a) = s.trim().parse::<i128>() {
+                a.cmp(&i128::from(*b))
+            } else if let Ok(d) = DecimalVal::parse_str(s) {
+                d.cmp_numeric(DecimalVal::from_i128(i128::from(*b)))
+            } else if let Ok(a) = s.trim().parse::<f64>()
+                && a.is_finite()
+            {
+                compare_u64_f64(*b, a).reverse()
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Float32(a), EvalValue::Text(s)) => {
+            if let Ok(b) = s.trim().parse::<f64>()
+                && b.is_finite()
+            {
+                normalize_f64(f64::from(*a)).total_cmp(&normalize_f64(b))
+            } else {
+                return Err(SqlError::type_error(
+                    "Cannot compare incompatible types (string vs numeric)",
+                    Some(span),
+                ));
+            }
+        }
+        (EvalValue::Text(s), EvalValue::Float32(b)) => {
+            if let Ok(a) = s.trim().parse::<f64>()
+                && a.is_finite()
+            {
+                normalize_f64(a).total_cmp(&normalize_f64(f64::from(*b)))
             } else {
                 return Err(SqlError::type_error(
                     "Cannot compare incompatible types (string vs numeric)",
@@ -8651,8 +10257,31 @@ fn eval_cast_to_i128(
     match val {
         EvalValue::Null => unreachable!("NULL handled by eval_cast_value"),
         EvalValue::Int(n) => Ok(*n),
+        EvalValue::UInt(u) => Ok(i128::from(*u)),
+        EvalValue::Year(y) => Ok(i128::from(*y)),
+        EvalValue::Bit { value, .. } => Ok(i128::from(*value)),
+        EvalValue::Enum { idx, .. } => Ok(i128::from(*idx)),
+        EvalValue::Set { bits, .. } => Ok(i128::from(*bits)),
         EvalValue::Bool(b) => Ok(i128::from(*b)),
         EvalValue::Decimal(d) => Ok(d.to_i128_rounded()),
+        EvalValue::Float32(f) => {
+            if !f.is_finite() {
+                return Err(SqlError::scalar_out_of_range(
+                    format!("{target_label} value is out of range"),
+                    Some(span),
+                ));
+            }
+            let r = f64::from(*f).round();
+            const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+            if (-TWO_POW_63..TWO_POW_63).contains(&r) {
+                Ok(i128::from(r as i64))
+            } else {
+                Err(SqlError::scalar_out_of_range(
+                    format!("{target_label} value is out of range"),
+                    Some(span),
+                ))
+            }
+        }
         EvalValue::Float(f) => {
             if !f.is_finite() {
                 return Err(SqlError::scalar_out_of_range(
@@ -8674,6 +10303,11 @@ fn eval_cast_to_i128(
         EvalValue::Date(days) => {
             let (y, m, d) = days_to_ymd(*days);
             Ok(i128::from(y) * 10_000 + i128::from(m) * 100 + i128::from(d))
+        }
+        EvalValue::Time(us) => {
+            let (neg, hh, mm, ss, _) = time_to_parts(*us);
+            let mag = i128::from(hh) * 10_000 + i128::from(mm) * 100 + i128::from(ss);
+            Ok(if neg { -mag } else { mag })
         }
         EvalValue::DateTime(us) => {
             let micros = us.rem_euclid(1_000_000);
@@ -8793,20 +10427,87 @@ fn eval_cast_value(
                     Some(span),
                 ));
             }
-            let v = i64::try_from(n).map_err(|_| {
+            let u = u64::try_from(n).map_err(|_| {
                 SqlError::scalar_out_of_range(
                     format!("UNSIGNED value is out of range: {n}"),
                     Some(span),
                 )
             })?;
-            Ok(EvalValue::Int(i128::from(v)))
+            Ok(EvalValue::UInt(u))
+        }
+        CastType::Time(fsp) => {
+            let us = match &val {
+                EvalValue::Null => unreachable!(),
+                EvalValue::Time(us) => truncate_time_us_to_fsp(*us, fsp),
+                EvalValue::DateTime(dt_us) => {
+                    let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(*dt_us);
+                    let total = ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss))
+                        * MICROS_PER_SEC)
+                        + i64::from(micro);
+                    truncate_time_us_to_fsp(total, fsp)
+                }
+                EvalValue::Text(s) => {
+                    let raw = parse_time_str(s)
+                        .map_err(|_| SqlError::invalid_cast_value("TIME", s, Some(span)))?;
+                    truncate_time_us_to_fsp(raw, fsp)
+                }
+                _ => {
+                    return Err(SqlError::invalid_cast_value(
+                        "TIME",
+                        &eval_value_to_string(&val),
+                        Some(span),
+                    ));
+                }
+            };
+            Ok(EvalValue::Time(us))
+        }
+        CastType::Binary(max_len) => {
+            let mut bytes = eval_value_to_bytes(&val).into_owned();
+            if let Some(n) = max_len {
+                if (n as usize) > crate::storage::format::MAX_VALUE_BYTES {
+                    return Err(SqlError::scalar_out_of_range(
+                        format!(
+                            "BINARY length {n} exceeds maximum value size of {}",
+                            crate::storage::format::MAX_VALUE_BYTES
+                        ),
+                        Some(span),
+                    ));
+                }
+                bytes.resize(n as usize, 0u8);
+            }
+            Ok(EvalValue::Bytes(Cow::Owned(bytes)))
         }
         CastType::Decimal { precision, scale } => {
             let dec = match &val {
                 EvalValue::Null => unreachable!(),
                 EvalValue::Decimal(d) => *d,
                 EvalValue::Int(n) => DecimalVal::from_i128(*n),
+                EvalValue::UInt(u) => DecimalVal::from_i128(i128::from(*u)),
+                EvalValue::Year(y) => DecimalVal::from_i128(i128::from(*y)),
+                EvalValue::Bit { value, .. } => DecimalVal::from_i128(i128::from(*value)),
+                EvalValue::Enum { idx, .. } => DecimalVal::from_i128(i128::from(*idx)),
+                EvalValue::Set { bits, .. } => DecimalVal::from_i128(i128::from(*bits)),
                 EvalValue::Bool(b) => DecimalVal::from_i128(i128::from(*b)),
+                EvalValue::Float32(f) => {
+                    if !f.is_finite() || f.abs() >= 1e38 {
+                        return Err(SqlError::scalar_out_of_range(
+                            format!("DECIMAL({precision},{scale}) value is out of range"),
+                            Some(span),
+                        ));
+                    }
+                    let norm = normalize_f64(f64::from(*f));
+                    let fmt_prec = (usize::from(scale) + 4).min(usize::from(MAX_DECIMAL_SCALE));
+                    DecimalVal::parse_str(&format!("{norm}"))
+                        .or_else(|_| DecimalVal::parse_str(&format!("{norm:.fmt_prec$}")))
+                        .map_err(|msg| {
+                            SqlError::scalar_out_of_range(
+                                format!(
+                                    "DECIMAL({precision},{scale}) value is out of range: {msg}"
+                                ),
+                                Some(span),
+                            )
+                        })?
+                }
                 EvalValue::Float(f) => {
                     if !f.is_finite() || f.abs() >= 1e38 {
                         return Err(SqlError::scalar_out_of_range(
@@ -8845,6 +10546,21 @@ fn eval_cast_value(
                         DecimalVal::from_i128(whole)
                     } else {
                         DecimalVal::new(whole * 1_000_000 + i128::from(micros), 6)
+                    }
+                }
+                EvalValue::Time(us) => {
+                    let (neg, hh, mm, ss, micros) = time_to_parts(*us);
+                    let mag = i128::from(hh) * 10_000 + i128::from(mm) * 100 + i128::from(ss);
+                    let signed = if neg { -mag } else { mag };
+                    if micros == 0 {
+                        DecimalVal::from_i128(signed)
+                    } else {
+                        let signed_micros = if neg {
+                            -i128::from(micros)
+                        } else {
+                            i128::from(micros)
+                        };
+                        DecimalVal::new(signed * 1_000_000 + signed_micros, 6)
                     }
                 }
                 EvalValue::Json(s) => match parse_json(s, Some(span)) {
@@ -8930,7 +10646,14 @@ fn eval_cast_value(
         CastType::Double => match &val {
             EvalValue::Null => unreachable!(),
             EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(*f))),
+            EvalValue::Float32(f) => Ok(EvalValue::Float(normalize_f64(f64::from(*f)))),
             EvalValue::Int(n) => Ok(EvalValue::Float(normalize_f64(*n as f64))),
+            EvalValue::UInt(u) => Ok(EvalValue::Float(normalize_f64(*u as f64))),
+            EvalValue::Year(y) => Ok(EvalValue::Float(f64::from(*y))),
+            EvalValue::Bit { value, .. } => Ok(EvalValue::Float(normalize_f64(*value as f64))),
+            EvalValue::Enum { idx, .. } => Ok(EvalValue::Float(f64::from(*idx))),
+            EvalValue::Set { bits, .. } => Ok(EvalValue::Float(normalize_f64(*bits as f64))),
+            EvalValue::Time(us) => Ok(EvalValue::Float(normalize_f64(*us as f64 / 1_000_000.0))),
             EvalValue::Bool(b) => Ok(EvalValue::Float(f64::from(u8::from(*b)))),
             EvalValue::Decimal(d) => Ok(EvalValue::Float(normalize_f64(d.to_f64()))),
             EvalValue::Date(days) => {
@@ -9050,12 +10773,17 @@ fn value_in_family(v: &Value) -> Option<CachedInFamily> {
     match v {
         Value::Null => None,
         Value::TinyInt(_)
+        | Value::SmallInt(_)
         | Value::Int(_)
         | Value::BigInt(_)
+        | Value::UInt(_)
+        | Value::Year(_)
+        | Value::Bit { .. }
+        | Value::Float32(_)
         | Value::Float(_)
         | Value::Decimal(_) => Some(CachedInFamily::Numeric),
-        Value::Text(_) => Some(CachedInFamily::Text),
-        Value::Date(_) | Value::DateTime(_) => Some(CachedInFamily::Temporal),
+        Value::Text(_) | Value::Enum { .. } | Value::Set { .. } => Some(CachedInFamily::Text),
+        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => Some(CachedInFamily::Temporal),
         Value::Json(_) => Some(CachedInFamily::Json),
         Value::Bytes(_) => Some(CachedInFamily::Bytes),
     }
@@ -9064,17 +10792,30 @@ fn value_in_family(v: &Value) -> Option<CachedInFamily> {
 fn eval_value_in_family(v: &EvalValue<'_>) -> Option<CachedInFamily> {
     match v {
         EvalValue::Null => None,
-        EvalValue::Bool(_) | EvalValue::Int(_) | EvalValue::Float(_) | EvalValue::Decimal(_) => {
-            Some(CachedInFamily::Numeric)
+        EvalValue::Bool(_)
+        | EvalValue::Int(_)
+        | EvalValue::UInt(_)
+        | EvalValue::Year(_)
+        | EvalValue::Bit { .. }
+        | EvalValue::Float32(_)
+        | EvalValue::Float(_)
+        | EvalValue::Decimal(_) => Some(CachedInFamily::Numeric),
+        EvalValue::Text(_) | EvalValue::Enum { .. } | EvalValue::Set { .. } => {
+            Some(CachedInFamily::Text)
         }
-        EvalValue::Text(_) => Some(CachedInFamily::Text),
-        EvalValue::Date(_) | EvalValue::DateTime(_) => Some(CachedInFamily::Temporal),
+        EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => {
+            Some(CachedInFamily::Temporal)
+        }
         EvalValue::Json(_) => Some(CachedInFamily::Json),
         EvalValue::Bytes(_) | EvalValue::RawStringBytes(_) => Some(CachedInFamily::Bytes),
     }
 }
 
-fn build_cached_in_set(rows: Vec<Vec<Value>>) -> CachedInSet {
+fn build_cached_in_set(
+    rows: Vec<Vec<Value>>,
+    rhs_collation: DerivedCollation,
+    collation: Collation,
+) -> CachedInSet {
     let is_empty = rows.is_empty();
     let mut has_null = false;
     let mut family: Option<CachedInFamily> = None;
@@ -9095,7 +10836,7 @@ fn build_cached_in_set(rows: Vec<Vec<Value>>) -> CachedInSet {
                 Some(_) => Some(CachedInFamily::Mixed),
             };
         }
-        if set.insert(GroupKey(v.clone())) {
+        if set.insert(GroupKey::with_collation(v.clone(), collation)) {
             values.push(v);
         }
     }
@@ -9103,6 +10844,8 @@ fn build_cached_in_set(rows: Vec<Vec<Value>>) -> CachedInSet {
         is_empty,
         has_null,
         family,
+        rhs_collation,
+        collation,
         set,
         values,
     }
@@ -9132,10 +10875,26 @@ fn eval_in_set(
             EvalValue::Null => None,
             EvalValue::Bool(b) => Some(Value::BigInt(i64::from(*b))),
             EvalValue::Int(n) => i64::try_from(*n).ok().map(Value::BigInt),
+            EvalValue::UInt(u) => Some(Value::UInt(*u)),
+            EvalValue::Float32(f) => Some(Value::Float32(*f)),
             EvalValue::Float(f) => Some(Value::float(*f)),
             EvalValue::Decimal(d) => Some(Value::Decimal(*d)),
             EvalValue::Date(d) => Some(Value::Date(*d)),
             EvalValue::DateTime(us) => Some(Value::DateTime(*us)),
+            EvalValue::Time(us) => Some(Value::Time(*us)),
+            EvalValue::Year(y) => Some(Value::Year(*y)),
+            EvalValue::Bit { value, width } => Some(Value::Bit {
+                value: *value,
+                width: *width,
+            }),
+            EvalValue::Enum { idx, label } => Some(Value::Enum {
+                idx: *idx,
+                label: label.as_ref().to_owned().into_boxed_str(),
+            }),
+            EvalValue::Set { bits, label } => Some(Value::Set {
+                bits: *bits,
+                label: label.as_ref().to_owned().into_boxed_str(),
+            }),
             EvalValue::Text(s) => Some(Value::Text(s.as_ref().to_owned())),
             EvalValue::Json(s) => Some(Value::Json(s.as_ref().to_owned().into_boxed_str())),
             EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
@@ -9143,7 +10902,10 @@ fn eval_in_set(
             }
         };
         if let Some(lhs_val) = lhs_val_opt {
-            if cached.set.contains(&GroupKey(lhs_val)) {
+            if cached
+                .set
+                .contains(&GroupKey::with_collation(lhs_val, cached.collation))
+            {
                 return Ok(TriBool::from_bool(!negated));
             }
             return Ok(if cached.has_null {
@@ -9154,7 +10916,15 @@ fn eval_in_set(
         }
     }
     for v in &cached.values {
-        if compare_eval_values(lhs, &value_to_eval(v), BinaryOp::Eq, span)?.is_true() {
+        if compare_eval_values_collated(
+            lhs,
+            &value_to_eval(v),
+            BinaryOp::Eq,
+            cached.collation,
+            span,
+        )?
+        .is_true()
+        {
             return Ok(TriBool::from_bool(!negated));
         }
     }
@@ -9299,6 +11069,7 @@ fn eval_exists_subquery(
 #[allow(clippy::too_many_arguments)]
 fn eval_in_subquery(
     lhs: &EvalValue<'_>,
+    lhs_coll: DerivedCollation,
     query: &QueryBody<'_>,
     negated: bool,
     expr_span: Span,
@@ -9327,7 +11098,20 @@ fn eval_in_subquery(
     let key = (expr_span.start, expr_span.end);
     let is_uncorrelated = sq.uncorrelated.contains(&key);
     if is_uncorrelated && let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) {
-        return eval_in_set(lhs, cached, negated, expr_span);
+        let resolved =
+            resolve_binary_collation(lhs_coll, cached.rhs_collation, Some(expr_span))?.collation;
+        if cached.collation == resolved {
+            return eval_in_set(lhs, cached, negated, expr_span);
+        }
+        let rebuilt = build_cached_in_set(
+            cached.values.iter().cloned().map(|v| vec![v]).collect(),
+            cached.rhs_collation,
+            resolved,
+        );
+        let mut rebuilt = rebuilt;
+        rebuilt.is_empty = cached.is_empty;
+        rebuilt.has_null = cached.has_null;
+        return eval_in_set(lhs, &rebuilt, negated, expr_span);
     }
     let next_outer = if is_uncorrelated {
         None
@@ -9343,7 +11127,12 @@ fn eval_in_subquery(
     } else {
         next_outer.as_ref().or(sq.outer)
     };
-    let QueryRows { columns, rows, .. } = execute_query_body_inner(
+    let QueryRows {
+        columns,
+        derived_collations,
+        rows,
+        ..
+    } = execute_query_body_inner(
         sq.store,
         query,
         ctx,
@@ -9356,7 +11145,12 @@ fn eval_in_subquery(
     if columns.len() != 1 {
         return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
     }
-    let in_set = build_cached_in_set(rows);
+    let rhs_coll = derived_collations
+        .first()
+        .copied()
+        .unwrap_or_else(DerivedCollation::ignorable);
+    let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
+    let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
     if is_uncorrelated {
         sq.cache.insert(key, CachedSubquery::InSet(in_set));
         let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
@@ -9402,6 +11196,7 @@ fn collect_uncorrelated_in_expr(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -9412,6 +11207,8 @@ fn collect_uncorrelated_in_expr(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. }
@@ -9675,8 +11472,30 @@ fn eval_bool_with_upsert(
             let hi = eval_expr_with_upsert(
                 high, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            let ge = compare_eval_values(&v, &lo, BinaryOp::GtEq, expr.span)?;
-            let le = compare_eval_values(&v, &hi, BinaryOp::LtEq, expr.span)?;
+            let is_numeric_lit = |e: &Expr<'_>| {
+                matches!(
+                    e.kind,
+                    ExprKind::BoolLit(_)
+                        | ExprKind::IntLit(_)
+                        | ExprKind::DecLit(_)
+                        | ExprKind::ConnectionId
+                )
+            };
+            let coll = if !is_numeric_lit(target) || !is_numeric_lit(low) || !is_numeric_lit(high) {
+                let c_v = infer_expr_collation(target, scope, aliases, ctx)?;
+                let c_lo = infer_expr_collation(low, scope, aliases, ctx)?;
+                let c_hi = infer_expr_collation(high, scope, aliases, ctx)?;
+                resolve_binary_collation(
+                    resolve_binary_collation(c_v, c_lo, Some(expr.span))?,
+                    c_hi,
+                    Some(expr.span),
+                )?
+                .collation
+            } else {
+                Collation::Utf8mb4Bin
+            };
+            let ge = compare_eval_values_collated(&v, &lo, BinaryOp::GtEq, coll, expr.span)?;
+            let le = compare_eval_values_collated(&v, &hi, BinaryOp::LtEq, coll, expr.span)?;
             let res = ge.and(le);
             Ok(if *negated { res.not() } else { res })
         }
@@ -9696,6 +11515,16 @@ fn eval_bool_with_upsert(
                 upsert,
                 subq.as_deref_mut(),
             )?;
+            let is_numeric_lit = |e: &Expr<'_>| {
+                matches!(
+                    e.kind,
+                    ExprKind::BoolLit(_)
+                        | ExprKind::IntLit(_)
+                        | ExprKind::DecLit(_)
+                        | ExprKind::ConnectionId
+                )
+            };
+            let mut c_v_opt: Option<DerivedCollation> = None;
             let mut acc = TriBool::False;
             for item in list {
                 let iv = eval_expr_with_upsert(
@@ -9709,7 +11538,21 @@ fn eval_bool_with_upsert(
                     upsert,
                     subq.as_deref_mut(),
                 )?;
-                let eq = compare_eval_values(&v, &iv, BinaryOp::Eq, expr.span)?;
+                let coll = if !is_numeric_lit(target) || !is_numeric_lit(item) {
+                    let c_v = match c_v_opt {
+                        Some(c) => c,
+                        None => {
+                            let c = infer_expr_collation(target, scope, aliases, ctx)?;
+                            c_v_opt = Some(c);
+                            c
+                        }
+                    };
+                    let c_item = infer_expr_collation(item, scope, aliases, ctx)?;
+                    resolve_binary_collation(c_v, c_item, Some(expr.span))?.collation
+                } else {
+                    Collation::Utf8mb4Bin
+                };
+                let eq = compare_eval_values_collated(&v, &iv, BinaryOp::Eq, coll, expr.span)?;
                 acc = acc.or(eq);
             }
             Ok(if *negated { acc.not() } else { acc })
@@ -9734,8 +11577,9 @@ fn eval_bool_with_upsert(
                 upsert,
                 subq.as_deref_mut(),
             )?;
+            let lhs_coll = infer_expr_collation(target, scope, aliases, ctx)?;
             eval_in_subquery(
-                &lhs, query, *negated, expr.span, scope, src, ctx, params, subq,
+                &lhs, lhs_coll, query, *negated, expr.span, scope, src, ctx, params, subq,
             )
         }
         ExprKind::Like {
@@ -9772,12 +11616,19 @@ fn eval_bool_with_upsert(
                 )?),
                 None => None,
             };
-            if matches!(esc_val, Some(EvalValue::Null)) {
-                return Ok(TriBool::Unknown);
-            }
             let is_binary_operand =
                 matches!(val, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
                     || matches!(pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
+            let resolved_coll = if !is_binary_operand {
+                let c_t = infer_expr_collation(target, scope, aliases, ctx)?;
+                let c_p = infer_expr_collation(pattern, scope, aliases, ctx)?;
+                Some(resolve_binary_collation(c_t, c_p, Some(expr.span))?.collation)
+            } else {
+                None
+            };
+            if matches!(esc_val, Some(EvalValue::Null)) {
+                return Ok(TriBool::Unknown);
+            }
             let matched = if is_binary_operand {
                 let esc_byte = match esc_val {
                     None => Some(b'\\'),
@@ -9828,13 +11679,13 @@ fn eval_bool_with_upsert(
                         }
                     }
                 };
+                let coll = resolved_coll.expect("non-binary operand resolved collation");
                 if matches!(val, EvalValue::Null) || matches!(pat, EvalValue::Null) {
                     return Ok(TriBool::Unknown);
                 }
                 let text_str = eval_value_to_string(&val);
                 let pat_str = eval_value_to_string(&pat);
-                let case_insensitive = ctx.config.collation_connection.ends_with("_ci");
-                sql_like_match_inner(&text_str, &pat_str, esc_char, case_insensitive)
+                coll.like_match(&text_str, &pat_str, esc_char)
             };
             Ok(TriBool::from_bool(if *negated {
                 !matched
@@ -9861,6 +11712,9 @@ fn eval_bool_with_upsert(
             let pat = eval_expr_with_upsert(
                 pattern, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
+            let c_t = infer_expr_collation(target, scope, aliases, ctx)?;
+            let c_p = infer_expr_collation(pattern, scope, aliases, ctx)?;
+            let coll = resolve_binary_collation(c_t, c_p, Some(expr.span))?.collation;
             if matches!(val, EvalValue::Null) || matches!(pat, EvalValue::Null) {
                 return Ok(TriBool::Unknown);
             }
@@ -9869,7 +11723,7 @@ fn eval_bool_with_upsert(
             let is_binary_operand =
                 matches!(val, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
                     || matches!(pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
-            let default_ci = ctx.config.collation_connection.ends_with("_ci") && !is_binary_operand;
+            let default_ci = coll.is_ci() && !is_binary_operand;
             let flags =
                 RegexFlags::from_collation_and_match_type(default_ci, None, Some(expr.span))?;
             let matched = regex_is_match(&text_str, &pat_str, flags, Some(expr.span))?;
@@ -9883,6 +11737,7 @@ fn eval_bool_with_upsert(
             op:
                 op @ (BinaryOp::Eq
                 | BinaryOp::Neq
+                | BinaryOp::NullSafeEq
                 | BinaryOp::Lt
                 | BinaryOp::LtEq
                 | BinaryOp::Gt
@@ -9904,7 +11759,23 @@ fn eval_bool_with_upsert(
             let r = eval_expr_with_upsert(
                 right, scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            compare_eval_values(&l, &r, *op, expr.span)
+            let is_numeric_lit = |e: &Expr<'_>| {
+                matches!(
+                    e.kind,
+                    ExprKind::BoolLit(_)
+                        | ExprKind::IntLit(_)
+                        | ExprKind::DecLit(_)
+                        | ExprKind::ConnectionId
+                )
+            };
+            let coll = if !is_numeric_lit(left) || !is_numeric_lit(right) {
+                let c_l = infer_expr_collation(left, scope, aliases, ctx)?;
+                let c_r = infer_expr_collation(right, scope, aliases, ctx)?;
+                resolve_binary_collation(c_l, c_r, Some(expr.span))?.collation
+            } else {
+                Collation::Utf8mb4Bin
+            };
+            compare_eval_values_collated(&l, &r, *op, coll, expr.span)
         }
         _ => {
             match eval_expr_with_upsert(
@@ -9913,6 +11784,12 @@ fn eval_bool_with_upsert(
                 EvalValue::Null => Ok(TriBool::Unknown),
                 EvalValue::Bool(b) => Ok(TriBool::from_bool(b)),
                 EvalValue::Int(n) => Ok(TriBool::from_bool(n != 0)),
+                EvalValue::UInt(u) => Ok(TriBool::from_bool(u != 0)),
+                EvalValue::Year(y) => Ok(TriBool::from_bool(y != 0)),
+                EvalValue::Bit { value, .. } => Ok(TriBool::from_bool(value != 0)),
+                EvalValue::Enum { idx, .. } => Ok(TriBool::from_bool(idx != 0)),
+                EvalValue::Set { bits, .. } => Ok(TriBool::from_bool(bits != 0)),
+                EvalValue::Float32(f) => Ok(TriBool::from_bool(f != 0.0)),
                 EvalValue::Float(f) => Ok(TriBool::from_bool(f != 0.0)),
                 EvalValue::Decimal(d) => Ok(TriBool::from_bool(!d.is_zero())),
                 EvalValue::Bytes(b) => Ok(TriBool::from_bool(
@@ -9920,6 +11797,7 @@ fn eval_bool_with_upsert(
                 )),
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
+                | EvalValue::Time(_)
                 | EvalValue::Text(_)
                 | EvalValue::Json(_)
                 | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
@@ -9935,12 +11813,29 @@ fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
     match val {
         Value::Null => EvalValue::Null,
         Value::TinyInt(v) => EvalValue::Int(i128::from(*v)),
+        Value::SmallInt(v) => EvalValue::Int(i128::from(*v)),
         Value::Int(v) => EvalValue::Int(i128::from(*v)),
         Value::BigInt(v) => EvalValue::Int(i128::from(*v)),
+        Value::UInt(u) => EvalValue::UInt(*u),
+        Value::Float32(v) => EvalValue::Float32(*v),
         Value::Float(v) => EvalValue::Float(*v),
         Value::Decimal(d) => EvalValue::Decimal(*d),
         Value::Date(d) => EvalValue::Date(*d),
         Value::DateTime(us) => EvalValue::DateTime(*us),
+        Value::Time(us) => EvalValue::Time(*us),
+        Value::Year(y) => EvalValue::Year(*y),
+        Value::Bit { value, width } => EvalValue::Bit {
+            value: *value,
+            width: *width,
+        },
+        Value::Enum { idx, label } => EvalValue::Enum {
+            idx: *idx,
+            label: Cow::Borrowed(label.as_ref()),
+        },
+        Value::Set { bits, label } => EvalValue::Set {
+            bits: *bits,
+            label: Cow::Borrowed(label.as_ref()),
+        },
         Value::Text(s) => EvalValue::Text(Cow::Borrowed(s.as_str())),
         Value::Json(s) => EvalValue::Json(Cow::Borrowed(s.as_ref())),
         Value::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b.as_ref())),
@@ -9951,9 +11846,15 @@ fn value_to_eval<'a>(val: &'a Value) -> EvalValue<'a> {
 fn eval_as_f64(val: &EvalValue<'_>) -> Option<f64> {
     match val {
         EvalValue::Float(f) => Some(*f),
+        EvalValue::Float32(f) => Some(f64::from(*f)),
         EvalValue::Int(n) => Some(*n as f64),
+        EvalValue::UInt(u) => Some(*u as f64),
         EvalValue::Bool(b) => Some(f64::from(u8::from(*b))),
         EvalValue::Decimal(d) => Some(d.to_f64()),
+        EvalValue::Year(y) => Some(f64::from(*y)),
+        EvalValue::Bit { value, .. } => Some(*value as f64),
+        EvalValue::Enum { idx, .. } => Some(f64::from(*idx)),
+        EvalValue::Set { bits, .. } => Some(*bits as f64),
         EvalValue::Bytes(b) => bytes_to_u64_be(b).map(|u| u as f64),
         _ => None,
     }
@@ -9964,7 +11865,12 @@ fn eval_as_decimal(val: &EvalValue<'_>) -> Option<DecimalVal> {
     match val {
         EvalValue::Decimal(d) => Some(*d),
         EvalValue::Int(n) => Some(DecimalVal::from_i128(*n)),
+        EvalValue::UInt(u) => Some(DecimalVal::from_i128(i128::from(*u))),
         EvalValue::Bool(b) => Some(DecimalVal::from_i128(i128::from(*b))),
+        EvalValue::Year(y) => Some(DecimalVal::from_i128(i128::from(*y))),
+        EvalValue::Bit { value, .. } => Some(DecimalVal::from_i128(i128::from(*value))),
+        EvalValue::Enum { idx, .. } => Some(DecimalVal::from_i128(i128::from(*idx))),
+        EvalValue::Set { bits, .. } => Some(DecimalVal::from_i128(i128::from(*bits))),
         EvalValue::Bytes(b) => bytes_to_u64_be(b).map(|u| DecimalVal::from_i128(i128::from(u))),
         _ => None,
     }
@@ -9974,7 +11880,12 @@ fn eval_as_decimal(val: &EvalValue<'_>) -> Option<DecimalVal> {
 fn eval_as_i128(val: &EvalValue<'_>) -> Option<i128> {
     match val {
         EvalValue::Int(n) => Some(*n),
+        EvalValue::UInt(u) => Some(i128::from(*u)),
         EvalValue::Bool(b) => Some(i128::from(*b)),
+        EvalValue::Year(y) => Some(i128::from(*y)),
+        EvalValue::Bit { value, .. } => Some(i128::from(*value)),
+        EvalValue::Enum { idx, .. } => Some(i128::from(*idx)),
+        EvalValue::Set { bits, .. } => Some(i128::from(*bits)),
         EvalValue::Bytes(b) => bytes_to_u64_be(b).map(i128::from),
         _ => None,
     }
@@ -9983,8 +11894,14 @@ fn eval_as_i128(val: &EvalValue<'_>) -> Option<i128> {
 fn eval_to_int_arg(val: &EvalValue<'_>, span: Span) -> Result<i128, SqlError> {
     match val {
         EvalValue::Int(n) => Ok(*n),
+        EvalValue::UInt(u) => Ok(i128::from(*u)),
         EvalValue::Bool(b) => Ok(i128::from(*b)),
+        EvalValue::Year(y) => Ok(i128::from(*y)),
+        EvalValue::Bit { value, .. } => Ok(i128::from(*value)),
+        EvalValue::Enum { idx, .. } => Ok(i128::from(*idx)),
+        EvalValue::Set { bits, .. } => Ok(i128::from(*bits)),
         EvalValue::Decimal(d) => Ok(d.to_i128_rounded()),
+        EvalValue::Float32(f) if f.is_finite() => Ok(f64::from(*f).round() as i128),
         EvalValue::Float(f) if f.is_finite() => Ok(f.round() as i128),
         EvalValue::Bytes(b) => bytes_to_u64_be(b).map(i128::from).ok_or_else(|| {
             SqlError::scalar_out_of_range("Integer argument out of range", Some(span))
@@ -9999,32 +11916,7 @@ fn eval_to_int_arg(val: &EvalValue<'_>, span: Span) -> Result<i128, SqlError> {
     }
 }
 
-fn locate_char_pos(haystack: &str, needle: &str, pos: i128) -> i128 {
-    if pos < 1 {
-        return 0;
-    }
-    let hay_chars: Vec<char> = haystack.chars().collect();
-    let total = hay_chars.len() as i128;
-    if needle.is_empty() {
-        return if pos <= total + 1 { pos } else { 0 };
-    }
-    if pos > total {
-        return 0;
-    }
-    let needle_chars: Vec<char> = needle.chars().collect();
-    let start = (pos - 1) as usize;
-    if needle_chars.len() > hay_chars.len().saturating_sub(start) {
-        return 0;
-    }
-    for i in start..=(hay_chars.len() - needle_chars.len()) {
-        if hay_chars[i..i + needle_chars.len()] == needle_chars[..] {
-            return (i + 1) as i128;
-        }
-    }
-    0
-}
-
-fn parse_time_str(raw: &str) -> Option<(i64, u8, u8)> {
+fn parse_time_hms_opt(raw: &str) -> Option<(i64, u8, u8)> {
     let s = raw.trim();
     let s = s
         .strip_prefix('-')
@@ -10079,9 +11971,34 @@ fn eval_to_hms_opt(val: &EvalValue<'_>) -> Option<(i64, u8, u8)> {
                 let (_, _, _, hh, mm, ss, _) = datetime_to_ymdhms_us(us);
                 Some((i64::from(hh), mm, ss))
             } else {
-                parse_time_str(s)
+                parse_time_hms_opt(s)
             }
         }
+        EvalValue::Time(us) => {
+            let (_, hh, mm, ss, _) = time_to_parts(*us);
+            Some((i64::from(hh), mm, ss))
+        }
+        _ => None,
+    }
+}
+
+fn eval_to_time_us_opt(val: &EvalValue<'_>) -> Option<i64> {
+    match val {
+        EvalValue::Time(us) => Some(*us),
+        EvalValue::DateTime(dt_us) => {
+            let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(*dt_us);
+            Some(
+                ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss)) * MICROS_PER_SEC)
+                    + i64::from(micro),
+            )
+        }
+        EvalValue::Text(s) => parse_time_str(s).ok().or_else(|| {
+            parse_datetime_str(s).ok().map(|dt_us| {
+                let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(dt_us);
+                ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss)) * MICROS_PER_SEC)
+                    + i64::from(micro)
+            })
+        }),
         _ => None,
     }
 }
@@ -10326,7 +12243,9 @@ fn eval_mod_values<'a>(
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
-    if matches!(l, EvalValue::Float(_)) || matches!(r, EvalValue::Float(_)) {
+    if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
+        || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
+    {
         let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
             return Err(SqlError::type_error(
                 "Modulo operator requires numeric operands",
@@ -10435,6 +12354,9 @@ fn eval_scalar_func<'a>(
             )
         }
         ScalarFunc::NullIf => {
+            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
+            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
             let a = eval_expr_with_upsert(
                 &args[0],
                 scope,
@@ -10452,7 +12374,7 @@ fn eval_scalar_func<'a>(
             let b = eval_expr_with_upsert(
                 &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
             )?;
-            if compare_eval_values(&a, &b, BinaryOp::Eq, span)?.is_true() {
+            if compare_eval_values_collated(&a, &b, BinaryOp::Eq, coll, span)?.is_true() {
                 Ok(EvalValue::Null)
             } else {
                 Ok(a)
@@ -10474,9 +12396,15 @@ fn eval_scalar_func<'a>(
                 EvalValue::Null => false,
                 EvalValue::Bool(b) => b,
                 EvalValue::Int(n) => n != 0,
+                EvalValue::UInt(u) => u != 0,
+                EvalValue::Year(y) => y != 0,
+                EvalValue::Bit { value, .. } => value != 0,
+                EvalValue::Enum { idx, .. } => idx != 0,
+                EvalValue::Set { bits, .. } => bits != 0,
+                EvalValue::Float32(f) => f != 0.0,
                 EvalValue::Float(f) => f != 0.0,
                 EvalValue::Decimal(d) => !d.is_zero(),
-                EvalValue::Date(_) | EvalValue::DateTime(_) => true,
+                EvalValue::Date(_) | EvalValue::DateTime(_) | EvalValue::Time(_) => true,
                 EvalValue::Text(ref s) => parse_leading_f64_mysql(s) != 0.0,
                 EvalValue::Json(ref s) => match parse_json(s, None) {
                     Ok(JsonValue::Bool(b)) => b,
@@ -10826,6 +12754,9 @@ fn eval_scalar_func<'a>(
             Ok(EvalValue::Text(Cow::Owned(out)))
         }
         ScalarFunc::Instr => {
+            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
+            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
             let str_val = eval_expr_with_upsert(
                 &args[0],
                 scope,
@@ -10845,9 +12776,14 @@ fn eval_scalar_func<'a>(
             }
             let haystack = eval_value_to_string(&str_val);
             let needle = eval_value_to_string(&sub_val);
-            Ok(EvalValue::Int(locate_char_pos(&haystack, &needle, 1)))
+            Ok(EvalValue::Int(
+                coll.locate_char_pos(&haystack, &needle, 1) as i128
+            ))
         }
         ScalarFunc::Locate => {
+            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
+            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let coll = resolve_binary_collation(c1, c0, Some(span))?.collation;
             let sub_val = eval_expr_with_upsert(
                 &args[0],
                 scope,
@@ -10888,7 +12824,349 @@ fn eval_scalar_func<'a>(
                 Some(ref pv) => eval_to_int_arg(pv, args[2].span)?,
                 None => 1,
             };
-            Ok(EvalValue::Int(locate_char_pos(&haystack, &needle, pos)))
+            if pos < 1 {
+                return Ok(EvalValue::Int(0));
+            }
+            Ok(EvalValue::Int(
+                coll.locate_char_pos(&haystack, &needle, pos as usize) as i128,
+            ))
+        }
+        ScalarFunc::Strcmp => {
+            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
+            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
+            let v0 = eval_expr_with_upsert(
+                &args[0],
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            let v1 = eval_expr_with_upsert(
+                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(v0, EvalValue::Null) || matches!(v1, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let s0 = eval_value_to_string(&v0);
+            let s1 = eval_value_to_string(&v1);
+            let ord = coll.cmp_str(&s0, &s1);
+            Ok(EvalValue::Int(match ord {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            }))
+        }
+        ScalarFunc::FindInSet => {
+            let c0 = infer_expr_collation(&args[0], scope, aliases, ctx)?;
+            let c1 = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let coll = resolve_binary_collation(c0, c1, Some(span))?.collation;
+            let v0 = eval_expr_with_upsert(
+                &args[0],
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            let v1 = eval_expr_with_upsert(
+                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(v0, EvalValue::Null) || matches!(v1, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let needle = eval_value_to_string(&v0);
+            let list = eval_value_to_string(&v1);
+            if list.is_empty() || needle.contains(',') {
+                return Ok(EvalValue::Int(0));
+            }
+            let idx = list
+                .split(',')
+                .position(|part| coll.eq_str(part, &needle))
+                .map_or(0i128, |i| (i + 1) as i128);
+            Ok(EvalValue::Int(idx))
+        }
+        ScalarFunc::Field => {
+            let mut acc_coll = infer_expr_collation(&args[0], scope, aliases, ctx)?;
+            for a in &args[1..] {
+                let ca = infer_expr_collation(a, scope, aliases, ctx)?;
+                acc_coll = resolve_binary_collation(acc_coll, ca, Some(span))?;
+            }
+            let coll = acc_coll.collation;
+            let needle = eval_expr_with_upsert(
+                &args[0],
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            if matches!(needle, EvalValue::Null) {
+                return Ok(EvalValue::Int(0));
+            }
+            for (i, a) in args[1..].iter().enumerate() {
+                let cand = eval_expr_with_upsert(
+                    a,
+                    scope,
+                    src,
+                    aliases,
+                    ctx,
+                    params,
+                    context,
+                    upsert,
+                    subq.as_deref_mut(),
+                )?;
+                if !matches!(cand, EvalValue::Null)
+                    && compare_eval_values_collated(&needle, &cand, BinaryOp::Eq, coll, span)?
+                        .is_true()
+                {
+                    return Ok(EvalValue::Int((i + 1) as i128));
+                }
+            }
+            Ok(EvalValue::Int(0))
+        }
+        ScalarFunc::SubstringIndex => {
+            let s_val = eval_expr_with_upsert(
+                &args[0],
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            let d_val = eval_expr_with_upsert(
+                &args[1],
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            let c_val = eval_expr_with_upsert(
+                &args[2], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(s_val, EvalValue::Null)
+                || matches!(d_val, EvalValue::Null)
+                || matches!(c_val, EvalValue::Null)
+            {
+                return Ok(EvalValue::Null);
+            }
+            let s = eval_value_to_string(&s_val);
+            let delim = eval_value_to_string(&d_val);
+            let count = eval_to_int_arg(&c_val, args[2].span)?;
+            if delim.is_empty() || count == 0 {
+                return Ok(EvalValue::Text(Cow::Owned(String::new())));
+            }
+            let out = if count > 0 {
+                let mut seen = 0i128;
+                let mut end = s.len();
+                for (pos, _) in s.match_indices(&delim) {
+                    seen += 1;
+                    if seen == count {
+                        end = pos;
+                        break;
+                    }
+                }
+                s[..end].to_owned()
+            } else {
+                let target = count.unsigned_abs();
+                let mut seen = 0u128;
+                let mut start = 0usize;
+                for (pos, _) in s.rmatch_indices(&delim) {
+                    seen += 1;
+                    if seen == target {
+                        start = pos + delim.len();
+                        break;
+                    }
+                }
+                s[start..].to_owned()
+            };
+            Ok(EvalValue::Text(Cow::Owned(out)))
+        }
+        ScalarFunc::CurTime => {
+            let fsp = parse_now_fsp_arg(name, args, span)?;
+            let (_, _, _, hh, mm, ss, micro) = datetime_to_ymdhms_us(ctx.now_utc_us);
+            let total = ((i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss))
+                * MICROS_PER_SEC)
+                + i64::from(micro);
+            Ok(EvalValue::Time(truncate_time_us_to_fsp(total, fsp)))
+        }
+        ScalarFunc::Time => {
+            let v = eval_expr_with_upsert(
+                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            match eval_to_time_us_opt(&v) {
+                Some(us) => Ok(EvalValue::Time(us)),
+                None => Ok(EvalValue::Null),
+            }
+        }
+        ScalarFunc::Microsecond => {
+            let v = eval_expr_with_upsert(
+                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let micro = match v {
+                EvalValue::Time(us) => us.unsigned_abs() % (MICROS_PER_SEC as u64),
+                EvalValue::DateTime(us) => us.rem_euclid(MICROS_PER_SEC) as u64,
+                EvalValue::Text(ref s) => {
+                    if let Ok(t) = parse_time_str(s) {
+                        t.unsigned_abs() % (MICROS_PER_SEC as u64)
+                    } else if let Ok(dt) = parse_datetime_str(s) {
+                        dt.rem_euclid(MICROS_PER_SEC) as u64
+                    } else {
+                        return Ok(EvalValue::Null);
+                    }
+                }
+                _ => return Ok(EvalValue::Null),
+            };
+            Ok(EvalValue::Int(i128::from(micro)))
+        }
+        ScalarFunc::TimeToSec => {
+            let v = eval_expr_with_upsert(
+                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let Some(us) = eval_to_time_us_opt(&v) else {
+                return Ok(EvalValue::Null);
+            };
+            Ok(EvalValue::Int(i128::from(us / MICROS_PER_SEC)))
+        }
+        ScalarFunc::SecToTime => {
+            let v = eval_expr_with_upsert(
+                &args[0], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(v, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let secs = match v {
+                EvalValue::Int(n) => n as f64,
+                EvalValue::UInt(u) => u as f64,
+                EvalValue::Float(f) => f,
+                EvalValue::Float32(f) => f64::from(f),
+                EvalValue::Decimal(d) => d.to_f64(),
+                EvalValue::Text(ref s) => match s.trim().parse::<f64>() {
+                    Ok(f) if f.is_finite() => f,
+                    _ => return Ok(EvalValue::Null),
+                },
+                _ => return Ok(EvalValue::Null),
+            };
+            let raw_us = (secs * (MICROS_PER_SEC as f64)).round() as i128;
+            let clamped = raw_us.clamp(-i128::from(MAX_TIME_MICROS), i128::from(MAX_TIME_MICROS));
+            Ok(EvalValue::Time(clamped as i64))
+        }
+        ScalarFunc::TimeDiff => {
+            let v1 = eval_expr_with_upsert(
+                &args[0],
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            let v2 = eval_expr_with_upsert(
+                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(v1, EvalValue::Null) || matches!(v2, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let diff = match (&v1, &v2) {
+                (EvalValue::DateTime(a), EvalValue::DateTime(b)) => a.saturating_sub(*b),
+                (EvalValue::Time(a), EvalValue::Time(b)) => a.saturating_sub(*b),
+                (EvalValue::Text(a), EvalValue::Text(b)) => {
+                    match (parse_datetime_str(a), parse_datetime_str(b)) {
+                        (Ok(da), Ok(db)) => da.saturating_sub(db),
+                        (Ok(_), Err(_)) | (Err(_), Ok(_)) => return Ok(EvalValue::Null),
+                        (Err(_), Err(_)) => {
+                            if let (Some(ta), Some(tb)) =
+                                (eval_to_time_us_opt(&v1), eval_to_time_us_opt(&v2))
+                            {
+                                ta.saturating_sub(tb)
+                            } else {
+                                return Ok(EvalValue::Null);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let (Some(a), Some(b)) = (eval_to_time_us_opt(&v1), eval_to_time_us_opt(&v2))
+                    {
+                        a.saturating_sub(b)
+                    } else {
+                        return Ok(EvalValue::Null);
+                    }
+                }
+            };
+            Ok(EvalValue::Time(
+                diff.clamp(-MAX_TIME_MICROS, MAX_TIME_MICROS),
+            ))
+        }
+        ScalarFunc::AddTime | ScalarFunc::SubTime => {
+            let v1 = eval_expr_with_upsert(
+                &args[0],
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            let v2 = eval_expr_with_upsert(
+                &args[1], scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(v1, EvalValue::Null) || matches!(v2, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let Some(delta) = eval_to_time_us_opt(&v2) else {
+                return Ok(EvalValue::Null);
+            };
+            let signed_delta = if func == ScalarFunc::AddTime {
+                delta
+            } else {
+                -delta
+            };
+            match v1 {
+                EvalValue::DateTime(dt) => Ok(EvalValue::DateTime(dt.saturating_add(signed_delta))),
+                EvalValue::Date(d) => Ok(EvalValue::DateTime(
+                    (i64::from(d) * MICROS_PER_DAY).saturating_add(signed_delta),
+                )),
+                _ => {
+                    let Some(base) = eval_to_time_us_opt(&v1) else {
+                        return Ok(EvalValue::Null);
+                    };
+                    let sum = base.saturating_add(signed_delta);
+                    Ok(EvalValue::Time(
+                        sum.clamp(-MAX_TIME_MICROS, MAX_TIME_MICROS),
+                    ))
+                }
+            }
         }
         ScalarFunc::Abs => {
             let v = eval_expr_with_upsert(
@@ -10899,10 +13177,16 @@ fn eval_scalar_func<'a>(
                 EvalValue::Int(n) => n.checked_abs().map(EvalValue::Int).ok_or_else(|| {
                     SqlError::scalar_out_of_range("ABS integer overflow", Some(span))
                 }),
+                EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
+                EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
+                EvalValue::Bit { value, .. } => Ok(EvalValue::UInt(value)),
+                EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(i128::from(idx))),
+                EvalValue::Set { bits, .. } => Ok(EvalValue::UInt(bits)),
                 EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
                 EvalValue::Decimal(d) => d.abs().map(EvalValue::Decimal).ok_or_else(|| {
                     SqlError::scalar_out_of_range("ABS decimal overflow", Some(span))
                 }),
+                EvalValue::Float32(f) => Ok(EvalValue::Float(normalize_f64(f64::from(f).abs()))),
                 EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(f.abs()))),
                 EvalValue::Text(ref s) => {
                     if let Ok(d) = DecimalVal::parse_str(s) {
@@ -10922,6 +13206,7 @@ fn eval_scalar_func<'a>(
                 }
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
+                | EvalValue::Time(_)
                 | EvalValue::Json(_)
                 | EvalValue::Bytes(_)
                 | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
@@ -10957,7 +13242,34 @@ fn eval_scalar_func<'a>(
                     .clamp(i128::from(i32::MIN), i128::from(i32::MAX))
                     as i32,
             };
+            let x_val = match x_val {
+                EvalValue::UInt(u) => EvalValue::Int(i128::from(u)),
+                EvalValue::Year(y) => EvalValue::Int(i128::from(y)),
+                EvalValue::Bit { value, .. } => EvalValue::Int(i128::from(value)),
+                EvalValue::Enum { idx, .. } => EvalValue::Int(i128::from(idx)),
+                EvalValue::Set { bits, .. } => EvalValue::Int(i128::from(bits)),
+                EvalValue::Float32(f) => EvalValue::Float(f64::from(f)),
+                EvalValue::Time(us) => {
+                    let (neg, hh, mm, ss, micro) = time_to_parts(us);
+                    let mag = i128::from(hh) * 10_000 + i128::from(mm) * 100 + i128::from(ss);
+                    let signed = if neg { -mag } else { mag };
+                    let s_mic = if neg {
+                        -i128::from(micro)
+                    } else {
+                        i128::from(micro)
+                    };
+                    EvalValue::Decimal(DecimalVal::new(signed * 1_000_000 + s_mic, 6))
+                }
+                other => other,
+            };
             match x_val {
+                EvalValue::UInt(_)
+                | EvalValue::Year(_)
+                | EvalValue::Bit { .. }
+                | EvalValue::Enum { .. }
+                | EvalValue::Set { .. }
+                | EvalValue::Float32(_)
+                | EvalValue::Time(_) => unreachable!(),
                 EvalValue::Int(n) => {
                     if d >= 0 {
                         Ok(EvalValue::Int(n))
@@ -11027,12 +13339,18 @@ fn eval_scalar_func<'a>(
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => Ok(EvalValue::Int(n)),
+                EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
+                EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
+                EvalValue::Bit { value, .. } => Ok(EvalValue::UInt(value)),
+                EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(i128::from(idx))),
+                EvalValue::Set { bits, .. } => Ok(EvalValue::UInt(bits)),
                 EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
                 EvalValue::Decimal(d) => Ok(EvalValue::Int(if is_floor {
                     d.floor_i128()
                 } else {
                     d.ceil_i128()
                 })),
+                EvalValue::Float32(f) => floor_or_ceil_f64(f64::from(f), is_floor, span),
                 EvalValue::Float(f) => floor_or_ceil_f64(f, is_floor, span),
                 EvalValue::Text(ref s) => {
                     if let Ok(d) = DecimalVal::parse_str(s) {
@@ -11054,6 +13372,7 @@ fn eval_scalar_func<'a>(
                 }
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
+                | EvalValue::Time(_)
                 | EvalValue::Json(_)
                 | EvalValue::Bytes(_)
                 | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
@@ -11111,7 +13430,20 @@ fn eval_scalar_func<'a>(
             if matches!(v, EvalValue::Null) {
                 return Ok(EvalValue::Null);
             }
-            let Some((hh, mm, ss)) = eval_to_hms_opt(&v) else {
+            let Some((hh, mm, ss)) = (match &v {
+                EvalValue::Time(us) => {
+                    let (_, h, m, s, _) = time_to_parts(*us);
+                    Some((i64::from(h), m, s))
+                }
+                EvalValue::Text(s) => parse_time_str(s)
+                    .ok()
+                    .map(|us| {
+                        let (_, h, m, s, _) = time_to_parts(us);
+                        (i64::from(h), m, s)
+                    })
+                    .or_else(|| eval_to_hms_opt(&v)),
+                _ => eval_to_hms_opt(&v),
+            }) else {
                 return Ok(EvalValue::Null);
             };
             Ok(EvalValue::Int(match func {
@@ -11187,7 +13519,10 @@ fn eval_scalar_func<'a>(
             let is_binary_operand =
                 matches!(v_text, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
                     || matches!(v_pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
-            let default_ci = ctx.config.collation_connection.ends_with("_ci") && !is_binary_operand;
+            let c_t = infer_expr_collation(&args[0], scope, aliases, ctx)?;
+            let c_p = infer_expr_collation(&args[1], scope, aliases, ctx)?;
+            let coll = resolve_binary_collation(c_t, c_p, Some(span))?.collation;
+            let default_ci = coll.is_ci() && !is_binary_operand;
             let flags = RegexFlags::from_collation_and_match_type(
                 default_ci,
                 mt_str.as_deref(),
@@ -11211,7 +13546,16 @@ fn eval_scalar_func<'a>(
             match v {
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Int(n) => Ok(EvalValue::Text(Cow::Owned(format!("{:X}", n as u64)))),
+                EvalValue::UInt(u) => Ok(EvalValue::Text(Cow::Owned(format!("{u:X}")))),
+                EvalValue::Year(y) => Ok(EvalValue::Text(Cow::Owned(format!("{y:X}")))),
+                EvalValue::Bit { value, .. } => {
+                    Ok(EvalValue::Text(Cow::Owned(format!("{value:X}"))))
+                }
                 EvalValue::Bool(b) => Ok(EvalValue::Text(Cow::Borrowed(if b { "1" } else { "0" }))),
+                EvalValue::Float32(f) => Ok(EvalValue::Text(Cow::Owned(format!(
+                    "{:X}",
+                    f64::from(f).round() as i64 as u64
+                )))),
                 EvalValue::Float(f) => Ok(EvalValue::Text(Cow::Owned(format!(
                     "{:X}",
                     f.round() as i64 as u64
@@ -11738,6 +14082,31 @@ fn eval_expr_with_upsert<'a>(
         }
         ExprKind::StrLit(s) => Ok(EvalValue::Text(Cow::Borrowed(s.as_ref()))),
         ExprKind::HexLit(bytes) => Ok(EvalValue::Bytes(Cow::Borrowed(bytes.as_ref()))),
+        ExprKind::BitLit(value, width) => Ok(EvalValue::Bit {
+            value: *value,
+            width: *width,
+        }),
+        ExprKind::Collate { expr: inner, .. } => eval_expr_with_upsert(
+            inner, scope, src, aliases, ctx, params, context, upsert, subq,
+        ),
+        ExprKind::ConvertUsing {
+            expr: inner,
+            charset_binary,
+        } => {
+            let val = eval_expr_with_upsert(
+                inner, scope, src, aliases, ctx, params, context, upsert, subq,
+            )?;
+            if matches!(val, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            if *charset_binary {
+                Ok(EvalValue::Bytes(Cow::Owned(
+                    eval_value_to_bytes(&val).into_owned(),
+                )))
+            } else {
+                Ok(EvalValue::Text(Cow::Owned(eval_value_to_string(&val))))
+            }
+        }
         ExprKind::SysVar { name, scope } => {
             let (_, val) = resolve_sysvar(name, *scope, ctx, expr.span)?;
             Ok(val)
@@ -11872,6 +14241,12 @@ fn eval_expr_with_upsert<'a>(
                 inner, scope, src, aliases, ctx, params, context, upsert, subq,
             )? {
                 EvalValue::Int(n) => Ok(EvalValue::Int(n)),
+                EvalValue::UInt(u) => Ok(EvalValue::UInt(u)),
+                EvalValue::Year(y) => Ok(EvalValue::Int(i128::from(y))),
+                EvalValue::Bit { value, .. } => Ok(EvalValue::UInt(value)),
+                EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(i128::from(idx))),
+                EvalValue::Set { bits, .. } => Ok(EvalValue::UInt(bits)),
+                EvalValue::Float32(f) => Ok(EvalValue::Float(f64::from(f))),
                 EvalValue::Float(f) => Ok(EvalValue::Float(f)),
                 EvalValue::Decimal(d) => Ok(EvalValue::Decimal(d)),
                 EvalValue::Bool(b) => Ok(EvalValue::Int(i128::from(b))),
@@ -11883,6 +14258,7 @@ fn eval_expr_with_upsert<'a>(
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
+                | EvalValue::Time(_)
                 | EvalValue::Text(_)
                 | EvalValue::Json(_)
                 | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
@@ -11898,6 +14274,12 @@ fn eval_expr_with_upsert<'a>(
                 EvalValue::Int(n) => n.checked_neg().map(EvalValue::Int).ok_or_else(|| {
                     SqlError::scalar_out_of_range("Integer negation overflow", Some(expr.span))
                 }),
+                EvalValue::UInt(u) => Ok(EvalValue::Int(-i128::from(u))),
+                EvalValue::Year(y) => Ok(EvalValue::Int(-i128::from(y))),
+                EvalValue::Bit { value, .. } => Ok(EvalValue::Int(-i128::from(value))),
+                EvalValue::Enum { idx, .. } => Ok(EvalValue::Int(-i128::from(idx))),
+                EvalValue::Set { bits, .. } => Ok(EvalValue::Int(-i128::from(bits))),
+                EvalValue::Float32(f) => Ok(EvalValue::Float(normalize_f64(-f64::from(f)))),
                 EvalValue::Float(f) => Ok(EvalValue::Float(normalize_f64(-f))),
                 EvalValue::Decimal(d) => d.checked_neg().map(EvalValue::Decimal).ok_or_else(|| {
                     SqlError::scalar_out_of_range("Decimal negation overflow", Some(expr.span))
@@ -11911,6 +14293,7 @@ fn eval_expr_with_upsert<'a>(
                 EvalValue::Null => Ok(EvalValue::Null),
                 EvalValue::Date(_)
                 | EvalValue::DateTime(_)
+                | EvalValue::Time(_)
                 | EvalValue::Text(_)
                 | EvalValue::Json(_)
                 | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
@@ -11993,8 +14376,20 @@ fn eval_expr_with_upsert<'a>(
                             upsert,
                             subq.as_deref_mut(),
                         )?;
-                        if compare_eval_values(&op_val, &w_val, BinaryOp::Eq, when_expr.span)?
-                            .is_true()
+                        let coll = resolve_binary_collation(
+                            infer_expr_collation(op_expr, scope, aliases, ctx)?,
+                            infer_expr_collation(when_expr, scope, aliases, ctx)?,
+                            Some(when_expr.span),
+                        )?
+                        .collation;
+                        if compare_eval_values_collated(
+                            &op_val,
+                            &w_val,
+                            BinaryOp::Eq,
+                            coll,
+                            when_expr.span,
+                        )?
+                        .is_true()
                         {
                             return eval_expr_with_upsert(
                                 then_expr, scope, src, aliases, ctx, params, context, upsert, subq,
@@ -12100,7 +14495,9 @@ fn eval_expr_with_upsert<'a>(
                 if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
-                if matches!(l, EvalValue::Float(_)) || matches!(r, EvalValue::Float(_)) {
+                if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
+                    || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
+                {
                     let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
                         return Err(SqlError::type_error(
                             "Arithmetic operators require numeric operands",
@@ -12130,18 +14527,35 @@ fn eval_expr_with_upsert<'a>(
                     });
                 }
                 if let (Some(a), Some(b)) = (eval_as_i128(&l), eval_as_i128(&r)) {
+                    let any_uint =
+                        matches!(l, EvalValue::UInt(_)) || matches!(r, EvalValue::UInt(_));
                     let res = match op {
                         BinaryOp::Add => a.checked_add(b),
                         BinaryOp::Sub => a.checked_sub(b),
                         BinaryOp::Mul => a.checked_mul(b),
                         _ => unreachable!(),
                     };
-                    res.map(EvalValue::Int).ok_or_else(|| {
-                        SqlError::scalar_out_of_range(
-                            "Integer arithmetic overflow",
-                            Some(expr.span),
-                        )
-                    })
+                    match res {
+                        Some(v) if any_uint && (v < 0 || v > i128::from(u64::MAX)) => {
+                            Err(SqlError::unsigned_out_of_range(
+                                "BIGINT UNSIGNED value is out of range",
+                                Some(expr.span),
+                            ))
+                        }
+                        Some(v) if any_uint => Ok(EvalValue::UInt(v as u64)),
+                        Some(v) => Ok(EvalValue::Int(v)),
+                        None => Err(if any_uint {
+                            SqlError::unsigned_out_of_range(
+                                "BIGINT UNSIGNED value is out of range",
+                                Some(expr.span),
+                            )
+                        } else {
+                            SqlError::scalar_out_of_range(
+                                "Integer arithmetic overflow",
+                                Some(expr.span),
+                            )
+                        }),
+                    }
                 } else {
                     Err(SqlError::type_error(
                         "Arithmetic operators require numeric operands",
@@ -12167,7 +14581,9 @@ fn eval_expr_with_upsert<'a>(
                 if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
                     return Ok(EvalValue::Null);
                 }
-                if matches!(l, EvalValue::Float(_)) || matches!(r, EvalValue::Float(_)) {
+                if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
+                    || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
+                {
                     let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
                         return Err(SqlError::type_error(
                             "Division operator requires numeric operands",
@@ -12221,6 +14637,7 @@ fn eval_expr_with_upsert<'a>(
             }
             BinaryOp::Eq
             | BinaryOp::Neq
+            | BinaryOp::NullSafeEq
             | BinaryOp::Lt
             | BinaryOp::LtEq
             | BinaryOp::Gt
@@ -12326,7 +14743,9 @@ fn eval_value_binary_arith(
     if matches!(l, EvalValue::Null) || matches!(r, EvalValue::Null) {
         return Ok(EvalValue::Null);
     }
-    if matches!(l, EvalValue::Float(_)) || matches!(r, EvalValue::Float(_)) {
+    if matches!(l, EvalValue::Float(_) | EvalValue::Float32(_))
+        || matches!(r, EvalValue::Float(_) | EvalValue::Float32(_))
+    {
         let (Some(a), Some(b)) = (eval_as_f64(&l), eval_as_f64(&r)) else {
             return Err(SqlError::type_error(
                 "Arithmetic operators require numeric operands",
@@ -12353,14 +14772,28 @@ fn eval_value_binary_arith(
         });
     }
     if let (Some(a), Some(b)) = (eval_as_i128(&l), eval_as_i128(&r)) {
+        let any_uint = matches!(l, EvalValue::UInt(_)) || matches!(r, EvalValue::UInt(_));
         let res = match op {
             BinaryOp::Add => a.checked_add(b),
             BinaryOp::Sub => a.checked_sub(b),
             BinaryOp::Mul => a.checked_mul(b),
             _ => unreachable!(),
         };
-        res.map(EvalValue::Int)
-            .ok_or_else(|| SqlError::scalar_out_of_range("Integer arithmetic overflow", Some(span)))
+        match res {
+            Some(v) if any_uint && (v < 0 || v > i128::from(u64::MAX)) => {
+                Err(SqlError::unsigned_out_of_range(
+                    "BIGINT UNSIGNED value is out of range",
+                    Some(span),
+                ))
+            }
+            Some(v) if any_uint => Ok(EvalValue::UInt(v as u64)),
+            Some(v) => Ok(EvalValue::Int(v)),
+            None => Err(if any_uint {
+                SqlError::unsigned_out_of_range("BIGINT UNSIGNED value is out of range", Some(span))
+            } else {
+                SqlError::scalar_out_of_range("Integer arithmetic overflow", Some(span))
+            }),
+        }
     } else {
         Err(SqlError::type_error(
             "Arithmetic operators require numeric operands",
@@ -12378,24 +14811,19 @@ enum SumAcc {
 }
 
 impl SumAcc {
-    #[inline]
-    fn add_i128(&mut self, n: i128, func_name: &str, span: Span) -> Result<(), SqlError> {
-        match self {
-            Self::Empty => *self = Self::Int(n),
-            Self::Int(cur) => {
-                *cur = cur.checked_add(n).ok_or_else(|| {
-                    SqlError::scalar_out_of_range(format!("{func_name} overflow"), Some(span))
-                })?;
-            }
-            Self::Decimal(cur) => {
-                *cur = cur.checked_add(DecimalVal::from_i128(n)).ok_or_else(|| {
-                    SqlError::scalar_out_of_range(format!("{func_name} overflow"), Some(span))
-                })?;
-            }
-            Self::Float(cur) => *cur += n as f64,
-        }
+    fn add_binary(
+        &mut self,
+        lv: &Value,
+        rv: &Value,
+        op: BinaryOp,
+        bin_span: Span,
+        span: Span,
+    ) -> Result<(), SqlError> {
+        let ev = eval_value_binary_arith(lv, rv, op, bin_span)?;
+        self.add_eval(&ev, "SUM", span)?;
         Ok(())
     }
+
     fn from_eval(
         val: &EvalValue<'_>,
         func_name: &str,
@@ -12404,12 +14832,19 @@ impl SumAcc {
         match val {
             EvalValue::Null => Ok((Self::Empty, 0)),
             EvalValue::Int(n) => Ok((Self::Int(*n), 1)),
+            EvalValue::UInt(u) => Ok((Self::Int(i128::from(*u)), 1)),
+            EvalValue::Year(y) => Ok((Self::Int(i128::from(*y)), 1)),
+            EvalValue::Bit { value, .. } => Ok((Self::Int(i128::from(*value)), 1)),
+            EvalValue::Enum { idx, .. } => Ok((Self::Int(i128::from(*idx)), 1)),
+            EvalValue::Set { bits, .. } => Ok((Self::Int(i128::from(*bits)), 1)),
             EvalValue::Bool(b) => Ok((Self::Int(i128::from(*b)), 1)),
             EvalValue::Decimal(d) => Ok((Self::Decimal(*d), 1)),
+            EvalValue::Float32(f) => Ok((Self::Float(f64::from(*f)), 1)),
             EvalValue::Float(f) => Ok((Self::Float(*f), 1)),
             EvalValue::Text(_)
             | EvalValue::Date(_)
             | EvalValue::DateTime(_)
+            | EvalValue::Time(_)
             | EvalValue::Json(_)
             | EvalValue::Bytes(_)
             | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
@@ -12451,6 +14886,20 @@ impl SumAcc {
     ) -> Result<bool, SqlError> {
         match val {
             EvalValue::Null => Ok(false),
+            EvalValue::UInt(u) => self.add_eval(&EvalValue::Int(i128::from(*u)), func_name, span),
+            EvalValue::Year(y) => self.add_eval(&EvalValue::Int(i128::from(*y)), func_name, span),
+            EvalValue::Bit { value, .. } => {
+                self.add_eval(&EvalValue::Int(i128::from(*value)), func_name, span)
+            }
+            EvalValue::Enum { idx, .. } => {
+                self.add_eval(&EvalValue::Int(i128::from(*idx)), func_name, span)
+            }
+            EvalValue::Set { bits, .. } => {
+                self.add_eval(&EvalValue::Int(i128::from(*bits)), func_name, span)
+            }
+            EvalValue::Float32(f) => {
+                self.add_eval(&EvalValue::Float(f64::from(*f)), func_name, span)
+            }
             EvalValue::Int(n) => {
                 match self {
                     Self::Empty => *self = Self::Int(*n),
@@ -12511,6 +14960,7 @@ impl SumAcc {
             EvalValue::Text(_)
             | EvalValue::Date(_)
             | EvalValue::DateTime(_)
+            | EvalValue::Time(_)
             | EvalValue::Json(_)
             | EvalValue::Bytes(_)
             | EvalValue::RawStringBytes(_) => Err(SqlError::type_error(
@@ -12582,7 +15032,8 @@ fn eval_aggregate(
                         subq.as_deref_mut(),
                     )?;
                     if !matches!(v, Value::Null) {
-                        seen.insert(GroupKey(v));
+                        let coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
+                        seen.insert(GroupKey::with_collation(v, coll));
                     }
                 }
                 Ok(EvalValue::Int(seen.len() as i128))
@@ -12634,7 +15085,8 @@ fn eval_aggregate(
                 }
                 if let Some(ref mut s) = seen {
                     let sql_v = v.to_sql_value(arg_expr.span)?;
-                    if !s.insert(GroupKey(sql_v)) {
+                    let coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
+                    if !s.insert(GroupKey::with_collation(sql_v, coll)) {
                         continue;
                     }
                 }
@@ -12667,7 +15119,8 @@ fn eval_aggregate(
                 }
                 if let Some(ref mut s) = seen {
                     let sql_v = v.to_sql_value(arg_expr.span)?;
-                    if !s.insert(GroupKey(sql_v)) {
+                    let coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
+                    if !s.insert(GroupKey::with_collation(sql_v, coll)) {
                         continue;
                     }
                 }
@@ -12679,6 +15132,7 @@ fn eval_aggregate(
         }
         AggFunc::Min | AggFunc::Max => {
             let arg_expr = args.first().expect("MIN/MAX has argument");
+            let agg_coll = infer_expr_collation(arg_expr, scope, None, ctx)?.collation;
             let mut best: Option<Value> = None;
             for (row_idx, r) in group_rows.iter().enumerate() {
                 if (row_idx & 0xFF) == 0 {
@@ -12700,7 +15154,7 @@ fn eval_aggregate(
                 match &best {
                     None => best = Some(v),
                     Some(cur) => {
-                        let ord = sql_cmp_values(&v, cur);
+                        let ord = sql_cmp_values_with_collation(&v, cur, agg_coll);
                         let better = match func {
                             AggFunc::Min => ord == Ordering::Less,
                             AggFunc::Max => ord == Ordering::Greater,
@@ -12714,16 +15168,7 @@ fn eval_aggregate(
             }
             Ok(match best {
                 None | Some(Value::Null) => EvalValue::Null,
-                Some(Value::TinyInt(v)) => EvalValue::Int(i128::from(v)),
-                Some(Value::Int(v)) => EvalValue::Int(i128::from(v)),
-                Some(Value::BigInt(v)) => EvalValue::Int(i128::from(v)),
-                Some(Value::Float(v)) => EvalValue::Float(v),
-                Some(Value::Decimal(d)) => EvalValue::Decimal(d),
-                Some(Value::Date(d)) => EvalValue::Date(d),
-                Some(Value::DateTime(us)) => EvalValue::DateTime(us),
-                Some(Value::Text(s)) => EvalValue::Text(Cow::Owned(s)),
-                Some(Value::Json(s)) => EvalValue::Json(Cow::Owned(s.into_string())),
-                Some(Value::Bytes(b)) => EvalValue::Bytes(Cow::Owned(b.into_vec())),
+                Some(v) => value_to_eval(&v).into_owned(),
             })
         }
         AggFunc::JsonArrayAgg => {
@@ -12810,19 +15255,34 @@ fn eval_group_concat(
     params: &[Value],
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<EvalValue<'static>, SqlError> {
-    let mut entries: Vec<(String, Vec<String>, Vec<Value>)> = Vec::with_capacity(group_rows.len());
+    let mut entries = Vec::with_capacity(group_rows.len());
+    let mut distinct_colls = Vec::new();
+    if distinct {
+        for expr in exprs {
+            distinct_colls.push(infer_expr_collation(expr, scope, None, ctx)?.collation);
+        }
+    }
+    let mut order_exprs = Vec::with_capacity(order_by.len());
+    let mut dirs = Vec::with_capacity(order_by.len());
+    for ob in order_by {
+        let key = match ob.expr.kind {
+            ExprKind::IntLit(n) if n >= 1 && (n as usize) <= exprs.len() => &exprs[n as usize - 1],
+            _ => &ob.expr,
+        };
+        order_exprs.push(key);
+        dirs.push((
+            ob.direction,
+            infer_expr_collation(key, scope, None, ctx)?.collation,
+        ));
+    }
     for (row_idx, r) in group_rows.iter().enumerate() {
         if (row_idx & 0xFF) == 0 {
             ctx.check_cancelled()?;
         }
         let mut item = String::new();
-        let mut parts: Vec<String> = if distinct {
-            Vec::with_capacity(exprs.len())
-        } else {
-            Vec::new()
-        };
+        let mut parts = Vec::with_capacity(distinct_colls.len());
         let mut has_null = false;
-        for e in exprs {
+        for (idx, e) in exprs.iter().enumerate() {
             let v = eval_expr_with_upsert(
                 e,
                 scope,
@@ -12841,20 +15301,14 @@ fn eval_group_concat(
             let part = eval_value_to_string(&v);
             item.push_str(&part);
             if distinct {
-                parts.push(part);
+                parts.push(distinct_colls[idx].sort_key(&part).into_owned());
             }
         }
         if has_null {
             continue;
         }
         let mut keys = Vec::with_capacity(order_by.len());
-        for ob in order_by {
-            let key_expr = match ob.expr.kind {
-                ExprKind::IntLit(n) if n >= 1 && (n as usize) <= exprs.len() => {
-                    &exprs[(n as usize) - 1]
-                }
-                _ => &ob.expr,
-            };
+        for &key_expr in &order_exprs {
             let k = eval_projected_with_subq(
                 key_expr,
                 scope,
@@ -12875,27 +15329,14 @@ fn eval_group_concat(
     }
 
     if !order_by.is_empty() && entries.len() > 1 {
-        let dirs: Vec<SortDirection> = order_by.iter().map(|o| o.direction).collect();
-        entries.sort_by(|a, b| {
-            for ((va, vb), &dir) in a.2.iter().zip(b.2.iter()).zip(dirs.iter()) {
-                let ord = sql_cmp_values(va, vb);
-                let directed = match dir {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                };
-                if directed != Ordering::Equal {
-                    return directed;
-                }
-            }
-            Ordering::Equal
-        });
+        entries.sort_by(|a, b| compare_order_keys(&a.2, &b.2, &dirs));
     }
 
     let sep = separator.unwrap_or(",");
     let mut out = String::new();
     let mut first = true;
     if distinct {
-        let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(entries.len());
+        let mut seen = HashSet::with_capacity(entries.len());
         for (item, parts, _) in entries {
             if seen.insert(parts) {
                 if !first {
@@ -13017,6 +15458,7 @@ fn eval_projected_with_subq<'a>(
         && let Some(inner) = args.first()
         && let Some(group_rows) = src.group_rows()
     {
+        let coll = infer_expr_collation(inner, scope, None, ctx)?.collation;
         let mut best: Option<Value> = None;
         for r in group_rows {
             let v = eval_projected_with_subq(
@@ -13035,7 +15477,7 @@ fn eval_projected_with_subq<'a>(
             match &best {
                 None => best = Some(v),
                 Some(cur) => {
-                    let ord = sql_cmp_values(&v, cur);
+                    let ord = sql_cmp_values_with_collation(&v, cur, coll);
                     let better = match func {
                         AggFunc::Min => ord == Ordering::Less,
                         AggFunc::Max => ord == Ordering::Greater,
@@ -13241,6 +15683,36 @@ fn classify_i128_bound_int(n: i128) -> BoundConst {
     }
 }
 
+fn classify_i128_bound_smallint(n: i128) -> BoundConst {
+    if let Ok(v) = i16::try_from(n) {
+        BoundConst::Exact(Value::SmallInt(v))
+    } else if n < i128::from(i16::MIN) {
+        BoundConst::BelowMin
+    } else {
+        BoundConst::AboveMax
+    }
+}
+
+fn classify_i128_bound_mediumint(n: i128) -> BoundConst {
+    if (-8_388_608..=8_388_607).contains(&n) {
+        BoundConst::Exact(Value::Int(n as i32))
+    } else if n < -8_388_608 {
+        BoundConst::BelowMin
+    } else {
+        BoundConst::AboveMax
+    }
+}
+
+fn classify_i128_bound_uint(n: i128, max: u64) -> BoundConst {
+    if n < 0 {
+        BoundConst::BelowMin
+    } else if n > i128::from(max) {
+        BoundConst::AboveMax
+    } else {
+        BoundConst::Exact(Value::UInt(n as u64))
+    }
+}
+
 fn classify_i128_bound_bigint(n: i128) -> BoundConst {
     if let Ok(v) = i64::try_from(n) {
         BoundConst::Exact(Value::BigInt(v))
@@ -13271,7 +15743,73 @@ fn classify_bound_const(
             .parse::<i128>()
             .ok()
             .map_or(BoundConst::NonIndexable, classify_i128_bound_tinyint)),
+        (ColumnType::SmallInt, EvalValue::Int(n)) => Ok(classify_i128_bound_smallint(*n)),
+        (ColumnType::SmallInt, EvalValue::UInt(u)) => {
+            Ok(classify_i128_bound_smallint(i128::from(*u)))
+        }
+        (ColumnType::SmallInt, EvalValue::Bool(b)) => {
+            Ok(BoundConst::Exact(Value::SmallInt(i16::from(*b))))
+        }
+        (ColumnType::SmallInt, EvalValue::Decimal(d)) => Ok(d
+            .to_i128_exact()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_smallint)),
+        (ColumnType::SmallInt, EvalValue::Text(s)) => Ok(s
+            .trim()
+            .parse::<i128>()
+            .ok()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_smallint)),
+        (ColumnType::MediumInt, EvalValue::Int(n)) => Ok(classify_i128_bound_mediumint(*n)),
+        (ColumnType::MediumInt, EvalValue::UInt(u)) => {
+            Ok(classify_i128_bound_mediumint(i128::from(*u)))
+        }
+        (ColumnType::MediumInt, EvalValue::Bool(b)) => {
+            Ok(BoundConst::Exact(Value::Int(i32::from(*b))))
+        }
+        (ColumnType::MediumInt, EvalValue::Decimal(d)) => Ok(d
+            .to_i128_exact()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_mediumint)),
+        (ColumnType::MediumInt, EvalValue::Text(s)) => Ok(s
+            .trim()
+            .parse::<i128>()
+            .ok()
+            .map_or(BoundConst::NonIndexable, classify_i128_bound_mediumint)),
+        (
+            ct @ (ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned),
+            ev,
+        ) => {
+            let max = match ct {
+                ColumnType::TinyIntUnsigned => u64::from(u8::MAX),
+                ColumnType::SmallIntUnsigned => u64::from(u16::MAX),
+                ColumnType::MediumIntUnsigned => 16_777_215,
+                ColumnType::IntUnsigned => u64::from(u32::MAX),
+                ColumnType::BigIntUnsigned => u64::MAX,
+                _ => unreachable!(),
+            };
+            match ev {
+                EvalValue::Int(n) => Ok(classify_i128_bound_uint(*n, max)),
+                EvalValue::UInt(u) => Ok(classify_i128_bound_uint(i128::from(*u), max)),
+                EvalValue::Bool(b) => Ok(BoundConst::Exact(Value::UInt(u64::from(*b)))),
+                EvalValue::Decimal(d) => {
+                    Ok(d.to_i128_exact().map_or(BoundConst::NonIndexable, |n| {
+                        classify_i128_bound_uint(n, max)
+                    }))
+                }
+                EvalValue::Text(s) => Ok(s
+                    .trim()
+                    .parse::<i128>()
+                    .ok()
+                    .map_or(BoundConst::NonIndexable, |n| {
+                        classify_i128_bound_uint(n, max)
+                    })),
+                _ => Ok(BoundConst::NonIndexable),
+            }
+        }
         (ColumnType::Int, EvalValue::Int(n)) => Ok(classify_i128_bound_int(*n)),
+        (ColumnType::Int, EvalValue::UInt(u)) => Ok(classify_i128_bound_int(i128::from(*u))),
         (ColumnType::Int, EvalValue::Bool(b)) => Ok(BoundConst::Exact(Value::Int(i32::from(*b)))),
         (ColumnType::Int, EvalValue::Decimal(d)) => Ok(d
             .to_i128_exact()
@@ -13282,6 +15820,7 @@ fn classify_bound_const(
             .ok()
             .map_or(BoundConst::NonIndexable, classify_i128_bound_int)),
         (ColumnType::BigInt, EvalValue::Int(n)) => Ok(classify_i128_bound_bigint(*n)),
+        (ColumnType::BigInt, EvalValue::UInt(u)) => Ok(classify_i128_bound_bigint(i128::from(*u))),
         (ColumnType::BigInt, EvalValue::Bool(b)) => {
             Ok(BoundConst::Exact(Value::BigInt(i64::from(*b))))
         }
@@ -13293,6 +15832,28 @@ fn classify_bound_const(
             .parse::<i128>()
             .ok()
             .map_or(BoundConst::NonIndexable, classify_i128_bound_bigint)),
+        (ColumnType::Float, EvalValue::Float32(f)) => {
+            Ok(BoundConst::Exact(Value::Float32(normalize_f32(*f))))
+        }
+        (ColumnType::Float, EvalValue::Float(f)) => {
+            let f32v = *f as f32;
+            if f32v.is_finite() && f64::from(f32v) == normalize_f64(*f) {
+                Ok(BoundConst::Exact(Value::Float32(normalize_f32(f32v))))
+            } else {
+                Ok(BoundConst::NonIndexable)
+            }
+        }
+        (ColumnType::Float, EvalValue::Int(n)) => {
+            let f32v = *n as f32;
+            if f32v.is_finite() && (f32v as i128) == *n {
+                Ok(BoundConst::Exact(Value::Float32(normalize_f32(f32v))))
+            } else {
+                Ok(BoundConst::NonIndexable)
+            }
+        }
+        (ColumnType::Double, EvalValue::Float32(f)) => {
+            Ok(BoundConst::Exact(Value::float(f64::from(*f))))
+        }
         (ColumnType::Double, EvalValue::Float(f)) => Ok(BoundConst::Exact(Value::float(*f))),
         (ColumnType::Double, EvalValue::Int(n)) => Ok(BoundConst::Exact(Value::float(*n as f64))),
         (ColumnType::Double, EvalValue::Bool(b)) => {
@@ -13368,7 +15929,35 @@ fn classify_bound_const(
                 Ok(BoundConst::NonIndexable)
             }
         }
-        (ColumnType::Varchar(_) | ColumnType::Text, EvalValue::Text(s)) => {
+        (ColumnType::Time, EvalValue::Time(us)) => Ok(BoundConst::Exact(Value::Time(*us))),
+        (ColumnType::Time, EvalValue::Text(s)) => match parse_time_str(s) {
+            Ok(us) => Ok(BoundConst::Exact(Value::Time(us))),
+            Err(_) => Ok(BoundConst::NonIndexable),
+        },
+        (ColumnType::Year, EvalValue::Year(y)) => Ok(BoundConst::Exact(Value::Year(*y))),
+        (ColumnType::Year, EvalValue::Int(n)) => {
+            if *n == 0 || (1901..=2155).contains(n) {
+                Ok(BoundConst::Exact(Value::Year(*n as u16)))
+            } else if *n < 0 {
+                Ok(BoundConst::BelowMin)
+            } else if *n > 2155 {
+                Ok(BoundConst::AboveMax)
+            } else {
+                Ok(BoundConst::NonIndexable)
+            }
+        }
+        (ColumnType::Bit(w), EvalValue::Bit { value, .. }) => {
+            let max_ok = w == 64 || *value < (1u64 << w);
+            if max_ok {
+                Ok(BoundConst::Exact(Value::Bit {
+                    value: *value,
+                    width: w,
+                }))
+            } else {
+                Ok(BoundConst::AboveMax)
+            }
+        }
+        (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, EvalValue::Text(s)) => {
             if s.len() <= MAX_KEY_BYTES {
                 Ok(BoundConst::Exact(Value::Text(s.as_ref().to_owned())))
             } else {
@@ -13471,35 +16060,54 @@ fn extract_table_predicates(
                     )
                     && t_idx == target_table_idx
                 {
-                    let col_type = schema.columns[local_idx].col_type;
-                    let lo_ev = eval_expr_inner(
-                        low,
-                        None,
-                        EvalSource::None,
-                        None,
-                        ctx,
-                        params,
-                        "where clause",
-                    )?;
-                    let hi_ev = eval_expr_inner(
-                        high,
-                        None,
-                        EvalSource::None,
-                        None,
-                        ctx,
-                        params,
-                        "where clause",
-                    )?;
-                    push_cmp_pred(
-                        preds.entry(local_idx).or_default(),
-                        BinaryOp::GtEq,
-                        classify_bound_const(col_type, &lo_ev, low.span)?,
-                    );
-                    push_cmp_pred(
-                        preds.entry(local_idx).or_default(),
-                        BinaryOp::LtEq,
-                        classify_bound_const(col_type, &hi_ev, high.span)?,
-                    );
+                    let col_def = &schema.columns[local_idx];
+                    let col_type = col_def.col_type;
+                    let push_ok = if col_type.is_text_like() {
+                        let c_col = DerivedCollation {
+                            collation: col_def.collation,
+                            coercibility: Coercibility::Implicit,
+                        };
+                        let c_lo = infer_expr_collation(low, None, None, ctx)?;
+                        let c_hi = infer_expr_collation(high, None, None, ctx)?;
+                        resolve_binary_collation(
+                            resolve_binary_collation(c_col, c_lo, Some(low.span))?,
+                            c_hi,
+                            Some(high.span),
+                        )
+                        .is_ok_and(|d| d.collation == col_def.collation)
+                    } else {
+                        true
+                    };
+                    if push_ok {
+                        let lo_ev = eval_expr_inner(
+                            low,
+                            None,
+                            EvalSource::None,
+                            None,
+                            ctx,
+                            params,
+                            "where clause",
+                        )?;
+                        let hi_ev = eval_expr_inner(
+                            high,
+                            None,
+                            EvalSource::None,
+                            None,
+                            ctx,
+                            params,
+                            "where clause",
+                        )?;
+                        push_cmp_pred(
+                            preds.entry(local_idx).or_default(),
+                            BinaryOp::GtEq,
+                            classify_bound_const(col_type, &lo_ev, low.span)?,
+                        );
+                        push_cmp_pred(
+                            preds.entry(local_idx).or_default(),
+                            BinaryOp::LtEq,
+                            classify_bound_const(col_type, &hi_ev, high.span)?,
+                        );
+                    }
                 }
             }
             ExprKind::InList {
@@ -13521,43 +16129,62 @@ fn extract_table_predicates(
                     )
                     && t_idx == target_table_idx
                 {
-                    let col_type = schema.columns[local_idx].col_type;
-                    let mut vals = Vec::new();
-                    let mut all_indexable = true;
-                    for item in list {
-                        let iv = eval_expr_inner(
-                            item,
-                            None,
-                            EvalSource::None,
-                            None,
-                            ctx,
-                            params,
-                            "where clause",
-                        )?;
-                        match classify_bound_const(col_type, &iv, item.span)? {
-                            BoundConst::Exact(v) => vals.push(v),
-                            BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => {}
-                            BoundConst::NonIndexable => {
-                                all_indexable = false;
-                                break;
+                    let col_def = &schema.columns[local_idx];
+                    let col_type = col_def.col_type;
+                    let push_ok = if col_type.is_text_like() {
+                        let c_col = DerivedCollation {
+                            collation: col_def.collation,
+                            coercibility: Coercibility::Implicit,
+                        };
+                        list.iter().all(|item| {
+                            infer_expr_collation(item, None, None, ctx)
+                                .and_then(|ci| resolve_binary_collation(c_col, ci, Some(item.span)))
+                                .is_ok_and(|d| d.collation == col_def.collation)
+                        })
+                    } else {
+                        true
+                    };
+                    if push_ok {
+                        let mut vals = Vec::new();
+                        let mut all_indexable = true;
+                        for item in list {
+                            let iv = eval_expr_inner(
+                                item,
+                                None,
+                                EvalSource::None,
+                                None,
+                                ctx,
+                                params,
+                                "where clause",
+                            )?;
+                            match classify_bound_const(col_type, &iv, item.span)? {
+                                BoundConst::Exact(v) => vals.push(v),
+                                BoundConst::Null | BoundConst::BelowMin | BoundConst::AboveMax => {}
+                                BoundConst::NonIndexable => {
+                                    all_indexable = false;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if all_indexable {
-                        vals.sort_by(sql_cmp_values);
-                        vals.dedup_by(|a, b| sql_cmp_values(a, b) == Ordering::Equal);
-                        if vals.is_empty() {
-                            preds
-                                .entry(local_idx)
-                                .or_default()
-                                .push(ColPred::Impossible);
-                        } else if vals.len() == 1 {
-                            preds
-                                .entry(local_idx)
-                                .or_default()
-                                .push(ColPred::Eq(vals.into_iter().next().unwrap()));
-                        } else {
-                            preds.entry(local_idx).or_default().push(ColPred::In(vals));
+                        if all_indexable {
+                            let coll = col_def.collation;
+                            vals.sort_by(|a, b| sql_cmp_values_with_collation(a, b, coll));
+                            vals.dedup_by(|a, b| {
+                                sql_cmp_values_with_collation(a, b, coll) == Ordering::Equal
+                            });
+                            if vals.is_empty() {
+                                preds
+                                    .entry(local_idx)
+                                    .or_default()
+                                    .push(ColPred::Impossible);
+                            } else if vals.len() == 1 {
+                                preds
+                                    .entry(local_idx)
+                                    .or_default()
+                                    .push(ColPred::Eq(vals.into_iter().next().unwrap()));
+                            } else {
+                                preds.entry(local_idx).or_default().push(ColPred::In(vals));
+                            }
                         }
                     }
                 }
@@ -13607,18 +16234,32 @@ fn extract_table_predicates(
                 };
 
                 if let Some((local_idx, eff_op, val_expr)) = matched {
-                    let col_type = schema.columns[local_idx].col_type;
-                    let ev = eval_expr_inner(
-                        val_expr,
-                        None,
-                        EvalSource::None,
-                        None,
-                        ctx,
-                        params,
-                        "where clause",
-                    )?;
-                    let bc = classify_bound_const(col_type, &ev, val_expr.span)?;
-                    push_cmp_pred(preds.entry(local_idx).or_default(), eff_op, bc);
+                    let col_def = &schema.columns[local_idx];
+                    let col_type = col_def.col_type;
+                    let push_ok = if col_type.is_text_like() {
+                        let c_col = DerivedCollation {
+                            collation: col_def.collation,
+                            coercibility: Coercibility::Implicit,
+                        };
+                        infer_expr_collation(val_expr, None, None, ctx)
+                            .and_then(|cv| resolve_binary_collation(c_col, cv, Some(val_expr.span)))
+                            .is_ok_and(|d| d.collation == col_def.collation)
+                    } else {
+                        true
+                    };
+                    if push_ok {
+                        let ev = eval_expr_inner(
+                            val_expr,
+                            None,
+                            EvalSource::None,
+                            None,
+                            ctx,
+                            params,
+                            "where clause",
+                        )?;
+                        let bc = classify_bound_const(col_type, &ev, val_expr.span)?;
+                        push_cmp_pred(preds.entry(local_idx).or_default(), eff_op, bc);
+                    }
                 }
             }
             _ => {}
@@ -13666,7 +16307,7 @@ enum ColConstraint {
     None,
 }
 
-fn summarize_col_preds(preds: &[ColPred]) -> ColConstraint {
+fn summarize_col_preds(preds: &[ColPred], coll: Collation) -> ColConstraint {
     if preds.is_empty() {
         return ColConstraint::None;
     }
@@ -13685,7 +16326,7 @@ fn summarize_col_preds(preds: &[ColPred]) -> ColConstraint {
             ColPred::Eq(v) => {
                 not_null = true;
                 if let Some(ref prev) = eq_val {
-                    if sql_cmp_values(prev, v) != Ordering::Equal {
+                    if sql_cmp_values_with_collation(prev, v, coll) != Ordering::Equal {
                         return ColConstraint::Impossible;
                     }
                 } else {
@@ -13694,25 +16335,27 @@ fn summarize_col_preds(preds: &[ColPred]) -> ColConstraint {
             }
             ColPred::Gt(v) => {
                 not_null = true;
-                tighten_low(&mut low, v.clone(), false);
+                tighten_low(&mut low, v.clone(), false, coll);
             }
             ColPred::GtEq(v) => {
                 not_null = true;
-                tighten_low(&mut low, v.clone(), true);
+                tighten_low(&mut low, v.clone(), true, coll);
             }
             ColPred::Lt(v) => {
                 not_null = true;
-                tighten_high(&mut high, v.clone(), false);
+                tighten_high(&mut high, v.clone(), false, coll);
             }
             ColPred::LtEq(v) => {
                 not_null = true;
-                tighten_high(&mut high, v.clone(), true);
+                tighten_high(&mut high, v.clone(), true, coll);
             }
             ColPred::In(vals) => {
                 not_null = true;
                 if let Some(ref mut existing) = in_list {
-                    existing
-                        .retain(|x| vals.iter().any(|y| sql_cmp_values(x, y) == Ordering::Equal));
+                    existing.retain(|x| {
+                        vals.iter()
+                            .any(|y| sql_cmp_values_with_collation(x, y, coll) == Ordering::Equal)
+                    });
                 } else {
                     in_list = Some(vals.clone());
                 }
@@ -13728,13 +16371,13 @@ fn summarize_col_preds(preds: &[ColPred]) -> ColConstraint {
     }
 
     if let Some(eq) = eq_val {
-        if !value_satisfies_bounds(&eq, low.as_ref(), high.as_ref()) {
+        if !value_satisfies_bounds(&eq, low.as_ref(), high.as_ref(), coll) {
             return ColConstraint::Impossible;
         }
         if let Some(ref list) = in_list
             && !list
                 .iter()
-                .any(|x| sql_cmp_values(x, &eq) == Ordering::Equal)
+                .any(|x| sql_cmp_values_with_collation(x, &eq, coll) == Ordering::Equal)
         {
             return ColConstraint::Impossible;
         }
@@ -13742,7 +16385,7 @@ fn summarize_col_preds(preds: &[ColPred]) -> ColConstraint {
     }
 
     if let Some(mut list) = in_list {
-        list.retain(|x| value_satisfies_bounds(x, low.as_ref(), high.as_ref()));
+        list.retain(|x| value_satisfies_bounds(x, low.as_ref(), high.as_ref(), coll));
         return if list.is_empty() {
             ColConstraint::Impossible
         } else if list.len() == 1 {
@@ -13753,7 +16396,7 @@ fn summarize_col_preds(preds: &[ColPred]) -> ColConstraint {
     }
 
     if let (Some((lo, lo_inc)), Some((hi, hi_inc))) = (&low, &high) {
-        match sql_cmp_values(lo, hi) {
+        match sql_cmp_values_with_collation(lo, hi, coll) {
             Ordering::Greater => return ColConstraint::Impossible,
             Ordering::Equal if !*lo_inc || !*hi_inc => return ColConstraint::Impossible,
             Ordering::Equal => return ColConstraint::Eq(lo.clone()),
@@ -13772,10 +16415,10 @@ fn summarize_col_preds(preds: &[ColPred]) -> ColConstraint {
     }
 }
 
-fn tighten_low(cur: &mut Option<(Value, bool)>, val: Value, inc: bool) {
+fn tighten_low(cur: &mut Option<(Value, bool)>, val: Value, inc: bool, coll: Collation) {
     match cur {
         None => *cur = Some((val, inc)),
-        Some((prev, prev_inc)) => match sql_cmp_values(&val, prev) {
+        Some((prev, prev_inc)) => match sql_cmp_values_with_collation(&val, prev, coll) {
             Ordering::Greater => *cur = Some((val, inc)),
             Ordering::Equal => *prev_inc = *prev_inc && inc,
             Ordering::Less => {}
@@ -13783,10 +16426,10 @@ fn tighten_low(cur: &mut Option<(Value, bool)>, val: Value, inc: bool) {
     }
 }
 
-fn tighten_high(cur: &mut Option<(Value, bool)>, val: Value, inc: bool) {
+fn tighten_high(cur: &mut Option<(Value, bool)>, val: Value, inc: bool, coll: Collation) {
     match cur {
         None => *cur = Some((val, inc)),
-        Some((prev, prev_inc)) => match sql_cmp_values(&val, prev) {
+        Some((prev, prev_inc)) => match sql_cmp_values_with_collation(&val, prev, coll) {
             Ordering::Less => *cur = Some((val, inc)),
             Ordering::Equal => *prev_inc = *prev_inc && inc,
             Ordering::Greater => {}
@@ -13798,16 +16441,17 @@ fn value_satisfies_bounds(
     v: &Value,
     low: Option<&(Value, bool)>,
     high: Option<&(Value, bool)>,
+    coll: Collation,
 ) -> bool {
     if let Some((lo, inc)) = low {
-        match sql_cmp_values(v, lo) {
+        match sql_cmp_values_with_collation(v, lo, coll) {
             Ordering::Less => return false,
             Ordering::Equal if !*inc => return false,
             _ => {}
         }
     }
     if let Some((hi, inc)) = high {
-        match sql_cmp_values(v, hi) {
+        match sql_cmp_values_with_collation(v, hi, coll) {
             Ordering::Greater => return false,
             Ordering::Equal if !*inc => return false,
             _ => {}
@@ -13818,6 +16462,10 @@ fn value_satisfies_bounds(
 
 fn is_secondary_covering(bt: &BoundTable, idx: &IndexDef, needed_cols: &HashSet<usize>) -> bool {
     needed_cols.iter().all(|c| {
+        let col = &bt.schema.columns[*c];
+        if col.col_type.is_text_like() && !col.collation.is_binary() {
+            return false;
+        }
         idx.columns.contains(c)
             || (bt.layout_mode == TableLayoutMode::Clustered && bt.schema.pk_index == Some(*c))
     })
@@ -13825,10 +16473,13 @@ fn is_secondary_covering(bt: &BoundTable, idx: &IndexDef, needed_cols: &HashSet<
 
 fn is_pk_map_covering(bt: &BoundTable, needed_cols: &HashSet<usize>) -> bool {
     bt.has_pk_map
-        && bt
-            .schema
-            .pk_index
-            .is_some_and(|pk| needed_cols.iter().all(|&c| c == pk))
+        && bt.schema.pk_index.is_some_and(|pk| {
+            let col = &bt.schema.columns[pk];
+            if col.col_type.is_text_like() && !col.collation.is_binary() {
+                return false;
+            }
+            needed_cols.iter().all(|&c| c == pk)
+        })
 }
 
 fn plan_base_table(
@@ -13856,7 +16507,7 @@ fn plan_base_table(
     // Check for any column-level contradiction -> Impossible WHERE (0 rows).
     let mut col_summaries: BTreeMap<usize, ColConstraint> = BTreeMap::new();
     for (&col_idx, list) in &preds {
-        let sum = summarize_col_preds(list);
+        let sum = summarize_col_preds(list, bt.schema.columns[col_idx].collation);
         if matches!(sum, ColConstraint::Impossible) {
             return Ok(BaseTablePlan {
                 method: AccessMethod::Impossible,
@@ -13882,12 +16533,12 @@ fn plan_base_table(
 
     // 1. Evaluate PRIMARY key access paths.
     if let Some(pk_col) = bt.schema.pk_index {
-        let pk_type = bt.schema.columns[pk_col].col_type;
+        let pk_col_def = &bt.schema.columns[pk_col];
         let pk_cov = is_pk_map_covering(bt, needed_cols);
         if let Some(c) = col_summaries.get(&pk_col) {
             match c {
                 ColConstraint::Eq(val) => {
-                    if let Ok(raw_pk) = encode_raw_pk_val(pk_type, val) {
+                    if let Ok(raw_pk) = encode_raw_pk_val(pk_col_def, val) {
                         possible_keys.push("PRIMARY".to_owned());
                         consider(
                             1,
@@ -13910,7 +16561,7 @@ fn plan_base_table(
                 ColConstraint::In(vals) => {
                     let mut ranges = Vec::with_capacity(vals.len());
                     for v in vals {
-                        if let Ok(raw) = encode_raw_pk_val(pk_type, v) {
+                        if let Ok(raw) = encode_raw_pk_val(pk_col_def, v) {
                             ranges.push(KeyRange {
                                 start: Some(raw.clone()),
                                 start_inc: true,
@@ -13935,11 +16586,11 @@ fn plan_base_table(
                 ColConstraint::Range { low, high, .. } if low.is_some() || high.is_some() => {
                     let start = low
                         .as_ref()
-                        .and_then(|(v, _)| encode_raw_pk_val(pk_type, v).ok());
+                        .and_then(|(v, _)| encode_raw_pk_val(pk_col_def, v).ok());
                     let start_inc = low.as_ref().is_none_or(|(_, inc)| *inc);
                     let end = high
                         .as_ref()
-                        .and_then(|(v, _)| encode_raw_pk_val(pk_type, v).ok());
+                        .and_then(|(v, _)| encode_raw_pk_val(pk_col_def, v).ok());
                     let end_inc = high.as_ref().is_none_or(|(_, inc)| *inc);
                     if start.is_some() || end.is_some() {
                         possible_keys.push("PRIMARY".to_owned());
@@ -13983,9 +16634,9 @@ fn plan_base_table(
         let mut eq_prefix = Vec::new();
         let mut eq_cols = 0usize;
         for &col_idx in pk_cols {
-            let col_type = bt.schema.columns[col_idx].col_type;
+            let col_def = &bt.schema.columns[col_idx];
             if let Some(ColConstraint::Eq(val)) = col_summaries.get(&col_idx)
-                && encode_index_col(&mut eq_prefix, col_type, val).is_ok()
+                && encode_index_col(&mut eq_prefix, col_def, val).is_ok()
             {
                 eq_cols += 1;
             } else {
@@ -14006,13 +16657,13 @@ fn plan_base_table(
         } else {
             let next_col_range = if eq_cols < pk_cols.len() {
                 let next_col = pk_cols[eq_cols];
-                let next_type = bt.schema.columns[next_col].col_type;
+                let next_col_def = &bt.schema.columns[next_col];
                 match col_summaries.get(&next_col) {
                     Some(ColConstraint::In(vals)) => {
                         let mut ranges = Vec::with_capacity(vals.len());
                         for v in vals {
                             let mut p = eq_prefix.clone();
-                            if encode_index_col(&mut p, next_type, v).is_ok()
+                            if encode_index_col(&mut p, next_col_def, v).is_ok()
                                 && p.len() <= MAX_KEY_BYTES
                             {
                                 let end = next_prefix_key(&p);
@@ -14036,7 +16687,7 @@ fn plan_base_table(
                         let mut impossible_range = false;
                         let start = if let Some((v, inc)) = low {
                             let mut p = eq_prefix.clone();
-                            if encode_index_col(&mut p, next_type, v).is_ok() {
+                            if encode_index_col(&mut p, next_col_def, v).is_ok() {
                                 if *inc {
                                     Some(p)
                                 } else if let Some(np) = next_prefix_key(&p) {
@@ -14057,7 +16708,7 @@ fn plan_base_table(
                         };
                         let end = if let Some((v, inc)) = high {
                             let mut p = eq_prefix.clone();
-                            if encode_index_col(&mut p, next_type, v).is_ok() {
+                            if encode_index_col(&mut p, next_col_def, v).is_ok() {
                                 if *inc { next_prefix_key(&p) } else { Some(p) }
                             } else if eq_cols > 0 {
                                 next_prefix_key(&eq_prefix)
@@ -14135,10 +16786,10 @@ fn plan_base_table(
         let mut any_eq_is_null = false;
 
         for &col_idx in &idx.columns {
-            let col_type = bt.schema.columns[col_idx].col_type;
+            let col_def = &bt.schema.columns[col_idx];
             match col_summaries.get(&col_idx) {
                 Some(ColConstraint::Eq(val)) => {
-                    if encode_index_col(&mut eq_prefix, col_type, val).is_ok() {
+                    if encode_index_col(&mut eq_prefix, col_def, val).is_ok() {
                         eq_cols += 1;
                     } else {
                         break;
@@ -14156,13 +16807,13 @@ fn plan_base_table(
         // Check if the column immediately following the equality prefix has a range/IN predicate!
         let next_col_range = if eq_cols < idx.columns.len() {
             let next_col = idx.columns[eq_cols];
-            let next_type = bt.schema.columns[next_col].col_type;
+            let next_col_def = &bt.schema.columns[next_col];
             match col_summaries.get(&next_col) {
                 Some(ColConstraint::In(vals)) => {
                     let mut ranges = Vec::with_capacity(vals.len());
                     for v in vals {
                         let mut p = eq_prefix.clone();
-                        if encode_index_col(&mut p, next_type, v).is_ok() {
+                        if encode_index_col(&mut p, next_col_def, v).is_ok() {
                             let end = next_prefix_key(&p);
                             ranges.push(KeyRange {
                                 start: Some(p),
@@ -14211,7 +16862,7 @@ fn plan_base_table(
                     } else {
                         let start = if let Some((v, inc)) = low {
                             let mut p = eq_prefix.clone();
-                            if encode_index_col(&mut p, next_type, v).is_ok() {
+                            if encode_index_col(&mut p, next_col_def, v).is_ok() {
                                 if *inc { Some(p) } else { next_prefix_key(&p) }
                             } else {
                                 None
@@ -14224,7 +16875,7 @@ fn plan_base_table(
                         };
                         let end = if let Some((v, inc)) = high {
                             let mut p = eq_prefix.clone();
-                            if encode_index_col(&mut p, next_type, v).is_ok() {
+                            if encode_index_col(&mut p, next_col_def, v).is_ok() {
                                 if *inc { next_prefix_key(&p) } else { Some(p) }
                             } else {
                                 None
@@ -14547,10 +17198,37 @@ fn plan_join_step<'a>(
                 BoundTableSource::UserTable | BoundTableSource::VirtualTable
             )
         });
+        let inner_col_def = &bt.schema.columns[local_idx];
+        let (outer_coll_opt, outer_coll_err) = if outer_type.is_text_like() {
+            match infer_expr_collation(other_expr, Some(term_scope), None, ctx) {
+                Ok(d) => (Some(d), false),
+                Err(_) => (None, true),
+            }
+        } else {
+            (None, false)
+        };
+        let inner_coll_opt = if inner_type.is_text_like() {
+            Some(DerivedCollation::new(
+                inner_col_def.collation,
+                Coercibility::Implicit,
+            ))
+        } else {
+            None
+        };
+        let join_coll_compatible = if outer_coll_err {
+            false
+        } else {
+            match (outer_coll_opt, inner_coll_opt) {
+                (Some(oc), Some(ic)) => oc.collation == ic.collation,
+                (None, None) => true,
+                _ => !outer_type.is_text_like() && !inner_type.is_text_like(),
+            }
+        };
         if can_index_probe
             && probe_scope_ok
             && outer_refs_schema_typed
             && is_join_probe_compatible(outer_type, inner_type)
+            && join_coll_compatible
         {
             let probe_label = if outer_col_global.is_some() {
                 outer_label.clone()
@@ -14565,7 +17243,16 @@ fn plan_join_step<'a>(
         }
 
         // Record candidate for Hash Join (all table sources, all join types!).
-        if let Some(domain) = hash_join_domain(outer_type, inner_type) {
+        if !outer_coll_err
+            && let Some(domain) = hash_join_domain_with_collations(
+                outer_type,
+                inner_type,
+                outer_coll_opt.map_or(Collation::Utf8mb4Bin, |d| d.collation),
+                outer_coll_opt.map_or(Coercibility::Implicit, |d| d.coercibility),
+                inner_coll_opt.map_or(Collation::Utf8mb4Bin, |d| d.collation),
+                inner_coll_opt.map_or(Coercibility::Implicit, |d| d.coercibility),
+            )
+        {
             let duplicate_exact = outer_col_global.is_some()
                 && hash_keys.iter().any(|k| {
                     k.inner_col_idx == local_idx && k.outer_col_global == outer_col_global
@@ -14623,7 +17310,10 @@ fn plan_join_step<'a>(
                     obt.source,
                     BoundTableSource::UserTable | BoundTableSource::VirtualTable
                 );
+                let pk_col_is_binary_if_text =
+                    !pk_type.is_text_like() || bt.schema.columns[pk_col].collation.is_binary();
                 let exact = col_schema_typed
+                    && pk_col_is_binary_if_text
                     && if *from_on {
                         single_on_term && same_pk_type_family(outer_type, pk_type)
                     } else {
@@ -14752,6 +17442,7 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -14762,6 +17453,8 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -15217,7 +17910,7 @@ fn validate_or_infer_recursive_cte(
         anchor_branch_cols.push(br_cols);
     }
 
-    let anchor_merged = merge_union_column_metas(&anchor_branch_cols);
+    let anchor_merged = merge_union_column_metas(&anchor_branch_cols)?;
     let mut anchor_metas: Vec<ColumnMeta> = anchor_merged.iter().map(|c| c.meta.clone()).collect();
     let anchor_untyped_nulls: Vec<bool> = anchor_merged.iter().map(|c| c.is_untyped_null).collect();
     let anchor_schema = build_cte_schema(cte, &anchor_metas)?;
@@ -15346,6 +18039,59 @@ fn coerce_recursive_cte_value(
             let v = i64::try_from(n).map_err(|_| SqlError::out_of_range(col_name, 1))?;
             Ok(Value::BigInt(v))
         }
+        ColumnType::SmallInt => {
+            let n = to_rounded_i128(&val)?;
+            let v = i16::try_from(n).map_err(|_| SqlError::out_of_range(col_name, 1))?;
+            Ok(Value::SmallInt(v))
+        }
+        ColumnType::MediumInt => {
+            let n = to_rounded_i128(&val)?;
+            if !(-8_388_608..=8_388_607).contains(&n) {
+                return Err(SqlError::out_of_range(col_name, 1));
+            }
+            Ok(Value::Int(n as i32))
+        }
+        ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => {
+            let n = to_rounded_i128(&val)?;
+            let max = match target {
+                ColumnType::TinyIntUnsigned => u64::from(u8::MAX),
+                ColumnType::SmallIntUnsigned => u64::from(u16::MAX),
+                ColumnType::MediumIntUnsigned => 16_777_215,
+                ColumnType::IntUnsigned => u64::from(u32::MAX),
+                ColumnType::BigIntUnsigned => u64::MAX,
+                _ => unreachable!(),
+            };
+            if n < 0 || n > i128::from(max) {
+                return Err(SqlError::out_of_range(col_name, 1));
+            }
+            Ok(Value::UInt(n as u64))
+        }
+        ColumnType::Float => {
+            let f = eval_as_f64(&value_to_eval(&val))
+                .ok_or_else(|| SqlError::out_of_range(col_name, 1))?;
+            let f32v = f as f32;
+            if !f.is_finite() || !f32v.is_finite() {
+                return Err(SqlError::out_of_range(col_name, 1));
+            }
+            Ok(Value::Float32(normalize_f32(f32v)))
+        }
+        ColumnType::Char(max_len) => {
+            let s = eval_value_to_string(&value_to_eval(&val));
+            let trimmed = s.trim_end_matches(' ');
+            if trimmed.chars().count() > max_len as usize {
+                return Err(SqlError::data_too_long(col_name, 1));
+            }
+            Ok(Value::Text(trimmed.to_owned()))
+        }
+        ColumnType::Time
+        | ColumnType::Year
+        | ColumnType::Bit(_)
+        | ColumnType::Enum
+        | ColumnType::Set => Ok(val),
         ColumnType::Double => match val {
             Value::Float(_) => Ok(val),
             Value::TinyInt(v) => Ok(Value::float(f64::from(v))),
@@ -15561,7 +18307,7 @@ fn execute_recursive_cte(
             let mut seen_a: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
             let mut uniq = Vec::with_capacity(anchor_rows.len());
             for row in anchor_rows {
-                let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+                let key = row_group_key(&row, &final_metas);
                 if seen_a.insert(key) {
                     uniq.push(row);
                 }
@@ -15580,7 +18326,7 @@ fn execute_recursive_cte(
         total_rows = Vec::with_capacity(anchor_rows.len());
         working_rows = Vec::with_capacity(anchor_rows.len());
         for row in anchor_rows {
-            let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+            let key = row_group_key(&row, &final_metas);
             if seen.insert(key) {
                 total_rows.push(row.clone());
                 working_rows.push(row);
@@ -15638,7 +18384,7 @@ fn execute_recursive_cte(
                     if (row_idx & 0xFF) == 0 {
                         ctx.check_cancelled()?;
                     }
-                    let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+                    let key = row_group_key(&row, &final_metas);
                     if seen.insert(key) {
                         total_rows.push(row.clone());
                         next_working.push(row);
@@ -15708,10 +18454,18 @@ fn execute_recursive_cte(
             }
             rows_with_keys.push((row, keys));
         }
-        let dirs: Vec<SortDirection> = u.order_by.iter().map(|o| o.direction).collect();
+        let dirs: Vec<(SortDirection, Collation)> = u
+            .order_by
+            .iter()
+            .map(|o| {
+                let c = infer_expr_collation(&o.expr, Some(&union_scope), None, ctx)
+                    .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                (o.direction, c)
+            })
+            .collect();
         let cmp = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| {
-            for ((va, vb), &dir) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
-                let ord = sql_cmp_values(va, vb);
+            for ((va, vb), &(dir, coll)) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
+                let ord = sql_cmp_values_with_collation(va, vb, coll);
                 let directed = match dir {
                     SortDirection::Asc => ord,
                     SortDirection::Desc => ord.reverse(),
@@ -16966,16 +19720,17 @@ fn expand_select_projection<'a>(
                         ));
                     };
                     for (local_idx, col) in bt.schema.columns.iter().enumerate() {
-                        let meta = ColumnMeta::new(
+                        let meta = col_def_to_meta(
+                            col,
                             col.name.clone(),
                             bt.alias.clone(),
-                            col.col_type,
                             col.not_null && !bt.nullable_from_join,
                             col.primary_key && !bt.nullable_from_join,
                         )
                         .with_schema(bt.db_name.as_deref().unwrap_or(""));
                         items.push(ExpandedSelectItem {
                             alias_name: col.name.clone(),
+                            derived_collation: default_derived_for_meta(&meta, false),
                             meta,
                             kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
                             is_untyped_null: false,
@@ -16995,16 +19750,17 @@ fn expand_select_projection<'a>(
                     }
                     for bt in matching {
                         for (local_idx, col) in bt.schema.columns.iter().enumerate() {
-                            let meta = ColumnMeta::new(
+                            let meta = col_def_to_meta(
+                                col,
                                 col.name.clone(),
                                 bt.alias.clone(),
-                                col.col_type,
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
                             )
                             .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             items.push(ExpandedSelectItem {
                                 alias_name: col.name.clone(),
+                                derived_collation: default_derived_for_meta(&meta, false),
                                 meta,
                                 kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
                                 is_untyped_null: false,
@@ -17014,16 +19770,17 @@ fn expand_select_projection<'a>(
                 } else {
                     for bt in &sc.tables {
                         for (local_idx, col) in bt.schema.columns.iter().enumerate() {
-                            let meta = ColumnMeta::new(
+                            let meta = col_def_to_meta(
+                                col,
                                 col.name.clone(),
                                 bt.alias.clone(),
-                                col.col_type,
                                 col.not_null && !bt.nullable_from_join,
                                 col.primary_key && !bt.nullable_from_join,
                             )
                             .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             items.push(ExpandedSelectItem {
                                 alias_name: col.name.clone(),
+                                derived_collation: default_derived_for_meta(&meta, false),
                                 meta,
                                 kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
                                 is_untyped_null: false,
@@ -17037,7 +19794,8 @@ fn expand_select_projection<'a>(
                 alias,
                 raw_text,
             } => {
-                let (meta, alias_name, kind, is_untyped_null) = match &expr.kind {
+                let (meta, alias_name, kind, is_untyped_null, derived_collation) = match &expr.kind
+                {
                     ExprKind::ScalarSubquery(query) => {
                         if depth + 1 > ctx.config.max_nesting {
                             return Err(SqlError::limit_exceeded(
@@ -17074,18 +19832,29 @@ fn expand_select_projection<'a>(
                         let out_name = alias
                             .as_ref()
                             .map_or_else(|| (*raw_text).to_owned(), |a| a.name.as_ref().to_owned());
-                        let meta = ColumnMeta::new(
+                        let mut meta = ColumnMeta::new(
                             out_name.clone(),
                             "",
                             cols[0].meta.col_type,
                             false,
                             false,
                         );
+                        if cols[0].meta.col_type.is_text_like() {
+                            if let Some(c) = Collation::from_wire_id(cols[0].meta.collation_id) {
+                                meta = meta.with_collation(c);
+                            }
+                        } else if matches!(
+                            cols[0].meta.col_type,
+                            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                        ) {
+                            meta = meta.with_decimals(cols[0].meta.decimals.min(6));
+                        }
                         (
                             meta,
                             out_name,
                             ExpandedSelectKind::Expr(expr),
                             cols[0].is_untyped_null,
+                            cols[0].derived_collation,
                         )
                     }
                     _ => {
@@ -17124,22 +19893,24 @@ fn expand_select_projection<'a>(
                                         || col.name.clone(),
                                         |a| a.name.as_ref().to_owned(),
                                     );
-                                    let meta = ColumnMeta::new(
+                                    let meta = col_def_to_meta(
+                                        col,
                                         out_name.clone(),
                                         bt.alias.clone(),
-                                        col.col_type,
                                         col.not_null && !bt.nullable_from_join,
                                         col.primary_key && !bt.nullable_from_join,
                                     )
                                     .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                    let dc = default_derived_for_meta(&meta, false);
                                     (
                                         meta,
                                         out_name,
                                         ExpandedSelectKind::ColumnGlobal(g_idx),
                                         false,
+                                        dc,
                                     )
                                 } else if let Some(out_sc) = outer
-                                    && let Some((col_type, not_null)) = out_sc.resolve_column_type(
+                                    && let Some((bt, col, not_null)) = out_sc.resolve_column_meta(
                                         schema.as_deref(),
                                         table.as_ref(),
                                         column,
@@ -17150,14 +19921,16 @@ fn expand_select_projection<'a>(
                                         || column.name.as_ref().to_owned(),
                                         |a| a.name.as_ref().to_owned(),
                                     );
-                                    let meta = ColumnMeta::new(
+                                    let meta = col_def_to_meta(
+                                        col,
                                         out_name.clone(),
-                                        "",
-                                        col_type,
+                                        bt.alias.clone(),
                                         not_null,
                                         false,
-                                    );
-                                    (meta, out_name, ExpandedSelectKind::Expr(expr), false)
+                                    )
+                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                    let dc = default_derived_for_meta(&meta, false);
+                                    (meta, out_name, ExpandedSelectKind::Expr(expr), false, dc)
                                 } else {
                                     let display = format_qualified_col(
                                         schema.as_deref(),
@@ -17176,14 +19949,22 @@ fn expand_select_projection<'a>(
                                     || s.as_ref().to_owned(),
                                     |a| a.name.as_ref().to_owned(),
                                 );
+                                let conn_coll = session_connection_collation(ctx);
                                 let meta = ColumnMeta::new(
                                     out_name.clone(),
                                     "",
                                     ColumnType::Varchar(s.chars().count() as u32),
                                     true,
                                     false,
-                                );
-                                (meta, out_name, ExpandedSelectKind::Expr(expr), false)
+                                )
+                                .with_collation(conn_coll);
+                                (
+                                    meta,
+                                    out_name,
+                                    ExpandedSelectKind::Expr(expr),
+                                    false,
+                                    DerivedCollation::new(conn_coll, Coercibility::Coercible),
+                                )
                             }
                             _ => {
                                 let (col_type, not_null) = infer_expr_type(
@@ -17193,18 +19974,48 @@ fn expand_select_projection<'a>(
                                     || (*raw_text).to_owned(),
                                     |a| a.name.as_ref().to_owned(),
                                 );
-                                let meta = ColumnMeta::new(
+                                let mut meta = ColumnMeta::new(
                                     out_name.clone(),
                                     "",
                                     col_type,
                                     not_null,
                                     false,
                                 );
+                                let is_untyped_null = is_untyped_null_expr(expr, params);
+                                let derived_collation = if is_untyped_null {
+                                    DerivedCollation::ignorable()
+                                } else {
+                                    let d = infer_expr_collation(expr, scope, None, ctx)?;
+                                    if col_type.is_text_like() {
+                                        meta = meta.with_collation(d.collation);
+                                    }
+                                    d
+                                };
+                                if matches!(
+                                    col_type,
+                                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                                ) {
+                                    meta = meta.with_decimals(
+                                        infer_expr_temporal_fsp(
+                                            expr,
+                                            scope,
+                                            None,
+                                            store,
+                                            outer,
+                                            ctes,
+                                            Some(ctx),
+                                            params,
+                                            depth,
+                                        )
+                                        .min(6),
+                                    );
+                                }
                                 (
                                     meta,
                                     out_name,
                                     ExpandedSelectKind::Expr(expr),
-                                    is_untyped_null_expr(expr, params),
+                                    is_untyped_null,
+                                    derived_collation,
                                 )
                             }
                         }
@@ -17215,6 +20026,7 @@ fn expand_select_projection<'a>(
                     alias_name,
                     kind,
                     is_untyped_null,
+                    derived_collation,
                 });
             }
         }
@@ -17272,6 +20084,7 @@ fn record_expr_deps_with_aliases(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -17281,6 +20094,8 @@ fn record_expr_deps_with_aliases(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -17679,20 +20494,27 @@ fn build_plan<'a>(
 // Query Execution & EXPLAIN Output
 // ============================================================================
 
-fn merge_union_column_metas(branches: &[Vec<TypedCol>]) -> Vec<TypedCol> {
+fn merge_union_column_metas(branches: &[Vec<TypedCol>]) -> Result<Vec<TypedCol>, SqlError> {
     let Some(first) = branches.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::with_capacity(first.len());
     for (col_idx, first_col) in first.iter().enumerate() {
         let mut typed = Vec::with_capacity(branches.len());
         let mut all_not_null = true;
+        let mut max_time_fsp = 0u8;
         for br in branches {
             let col = &br[col_idx];
             if col.is_untyped_null {
                 all_not_null = false;
             } else {
                 typed.push(col.meta.col_type);
+                if matches!(
+                    col.meta.col_type,
+                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                ) {
+                    max_time_fsp = max_time_fsp.max(col.meta.decimals.min(6));
+                }
                 if !col.meta.not_null {
                     all_not_null = false;
                 }
@@ -17700,18 +20522,44 @@ fn merge_union_column_metas(branches: &[Vec<TypedCol>]) -> Vec<TypedCol> {
         }
         let all_untyped_null = typed.is_empty();
         let col_type = merge_column_types(&typed);
+        let mut meta = ColumnMeta::new(
+            first_col.meta.name.clone(),
+            "",
+            col_type,
+            all_not_null && !all_untyped_null,
+            false,
+        );
+        if matches!(
+            col_type,
+            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+        ) {
+            meta = meta.with_decimals(max_time_fsp);
+        }
+        let derived_collation = if col_type.is_text_like() {
+            let mut acc = DerivedCollation::ignorable();
+            for br in branches {
+                let c = &br[col_idx];
+                if c.is_untyped_null || !c.meta.col_type.is_text_like() {
+                    continue;
+                }
+                acc = resolve_binary_collation(acc, c.derived_collation, None)?;
+            }
+            if acc.coercibility != Coercibility::Ignorable {
+                meta = meta.with_collation(acc.collation);
+                acc
+            } else {
+                default_derived_for_meta(&meta, all_untyped_null)
+            }
+        } else {
+            default_derived_for_meta(&meta, all_untyped_null)
+        };
         out.push(TypedCol {
-            meta: ColumnMeta::new(
-                first_col.meta.name.clone(),
-                "",
-                col_type,
-                all_not_null && !all_untyped_null,
-                false,
-            ),
+            meta,
             is_untyped_null: all_untyped_null,
+            derived_collation,
         });
     }
-    out
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17780,15 +20628,17 @@ fn infer_select_columns(
                         ));
                     };
                     for col in &bt.schema.columns {
+                        let meta = col_def_to_meta(
+                            col,
+                            col.name.clone(),
+                            bt.alias.clone(),
+                            col.not_null && !bt.nullable_from_join,
+                            col.primary_key && !bt.nullable_from_join,
+                        )
+                        .with_schema(bt.db_name.as_deref().unwrap_or(""));
                         cols.push(TypedCol {
-                            meta: ColumnMeta::new(
-                                col.name.clone(),
-                                bt.alias.clone(),
-                                col.col_type,
-                                col.not_null && !bt.nullable_from_join,
-                                col.primary_key && !bt.nullable_from_join,
-                            )
-                            .with_schema(bt.db_name.as_deref().unwrap_or("")),
+                            derived_collation: default_derived_for_meta(&meta, false),
+                            meta,
                             is_untyped_null: false,
                         });
                     }
@@ -17806,15 +20656,17 @@ fn infer_select_columns(
                     }
                     for bt in matching {
                         for col in &bt.schema.columns {
+                            let meta = col_def_to_meta(
+                                col,
+                                col.name.clone(),
+                                bt.alias.clone(),
+                                col.not_null && !bt.nullable_from_join,
+                                col.primary_key && !bt.nullable_from_join,
+                            )
+                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             cols.push(TypedCol {
-                                meta: ColumnMeta::new(
-                                    col.name.clone(),
-                                    bt.alias.clone(),
-                                    col.col_type,
-                                    col.not_null && !bt.nullable_from_join,
-                                    col.primary_key && !bt.nullable_from_join,
-                                )
-                                .with_schema(bt.db_name.as_deref().unwrap_or("")),
+                                derived_collation: default_derived_for_meta(&meta, false),
+                                meta,
                                 is_untyped_null: false,
                             });
                         }
@@ -17822,15 +20674,17 @@ fn infer_select_columns(
                 } else {
                     for bt in &sc.tables {
                         for col in &bt.schema.columns {
+                            let meta = col_def_to_meta(
+                                col,
+                                col.name.clone(),
+                                bt.alias.clone(),
+                                col.not_null && !bt.nullable_from_join,
+                                col.primary_key && !bt.nullable_from_join,
+                            )
+                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             cols.push(TypedCol {
-                                meta: ColumnMeta::new(
-                                    col.name.clone(),
-                                    bt.alias.clone(),
-                                    col.col_type,
-                                    col.not_null && !bt.nullable_from_join,
-                                    col.primary_key && !bt.nullable_from_join,
-                                )
-                                .with_schema(bt.db_name.as_deref().unwrap_or("")),
+                                derived_collation: default_derived_for_meta(&meta, false),
+                                meta,
                                 is_untyped_null: false,
                             });
                         }
@@ -17842,7 +20696,7 @@ fn infer_select_columns(
                 alias,
                 raw_text,
             } => {
-                let (meta, is_untyped_null) = match &expr.kind {
+                let (meta, is_untyped_null, derived_collation) = match &expr.kind {
                     ExprKind::Column {
                         schema,
                         table,
@@ -17863,10 +20717,10 @@ fn infer_select_columns(
                                         |a| a.name.as_ref().to_owned(),
                                     );
                                     Some(
-                                        ColumnMeta::new(
+                                        col_def_to_meta(
+                                            col,
                                             out_name,
                                             bt.alias.clone(),
-                                            col.col_type,
                                             col.not_null && !bt.nullable_from_join,
                                             col.primary_key && !bt.nullable_from_join,
                                         )
@@ -17880,9 +20734,10 @@ fn infer_select_columns(
                             None
                         };
                         if let Some(m) = resolved {
-                            (m, false)
+                            let dc = default_derived_for_meta(&m, false);
+                            (m, false, dc)
                         } else if let Some(out_sc) = outer
-                            && let Some((col_type, not_null)) = out_sc.resolve_column_type(
+                            && let Some((bt, col, not_null)) = out_sc.resolve_column_meta(
                                 schema.as_deref(),
                                 table.as_ref(),
                                 column,
@@ -17893,10 +20748,11 @@ fn infer_select_columns(
                                 || column.name.as_ref().to_owned(),
                                 |a| a.name.as_ref().to_owned(),
                             );
-                            (
-                                ColumnMeta::new(out_name, "", col_type, not_null, false),
-                                false,
-                            )
+                            let m =
+                                col_def_to_meta(col, out_name, bt.alias.clone(), not_null, false)
+                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                            let dc = default_derived_for_meta(&m, false);
+                            (m, false, dc)
                         } else {
                             let display =
                                 format_qualified_col(schema.as_deref(), table.as_ref(), column);
@@ -17911,6 +20767,7 @@ fn infer_select_columns(
                         let out_name = alias
                             .as_ref()
                             .map_or_else(|| s.as_ref().to_owned(), |a| a.name.as_ref().to_owned());
+                        let conn_coll = session_connection_collation(ctx);
                         (
                             ColumnMeta::new(
                                 out_name,
@@ -17918,8 +20775,10 @@ fn infer_select_columns(
                                 ColumnType::Varchar(s.chars().count() as u32),
                                 true,
                                 false,
-                            ),
+                            )
+                            .with_collation(conn_coll),
                             false,
+                            DerivedCollation::new(conn_coll, Coercibility::Coercible),
                         )
                     }
                     ExprKind::ScalarSubquery(query) => {
@@ -17952,9 +20811,16 @@ fn infer_select_columns(
                         let out_name = alias
                             .as_ref()
                             .map_or_else(|| (*raw_text).to_owned(), |a| a.name.as_ref().to_owned());
+                        let mut m = sub_cols[0].meta.clone();
+                        m.name = out_name;
+                        m.table = String::new();
+                        m.schema = None;
+                        m.not_null = false;
+                        m.primary_key = false;
                         (
-                            ColumnMeta::new(out_name, "", sub_cols[0].meta.col_type, false, false),
+                            m,
                             sub_cols[0].is_untyped_null,
+                            sub_cols[0].derived_collation,
                         )
                     }
                     _ => {
@@ -17971,15 +20837,43 @@ fn infer_select_columns(
                         let out_name = alias
                             .as_ref()
                             .map_or_else(|| (*raw_text).to_owned(), |a| a.name.as_ref().to_owned());
-                        (
-                            ColumnMeta::new(out_name, "", col_type, not_null, false),
-                            is_untyped_null_expr(expr, params),
-                        )
+                        let mut meta = ColumnMeta::new(out_name, "", col_type, not_null, false);
+                        let is_untyped_null = is_untyped_null_expr(expr, params);
+                        let derived_collation = if is_untyped_null {
+                            DerivedCollation::ignorable()
+                        } else {
+                            let d = infer_expr_collation(expr, scope_ref, None, ctx)?;
+                            if col_type.is_text_like() {
+                                meta = meta.with_collation(d.collation);
+                            }
+                            d
+                        };
+                        if matches!(
+                            col_type,
+                            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                        ) {
+                            meta = meta.with_decimals(
+                                infer_expr_temporal_fsp(
+                                    expr,
+                                    scope_ref,
+                                    None,
+                                    Some(store),
+                                    outer,
+                                    active_ctes,
+                                    Some(ctx),
+                                    params,
+                                    depth,
+                                )
+                                .min(6),
+                            );
+                        }
+                        (meta, is_untyped_null, derived_collation)
                     }
                 };
                 cols.push(TypedCol {
                     meta,
                     is_untyped_null,
+                    derived_collation,
                 });
             }
         }
@@ -18033,7 +20927,7 @@ fn infer_union_columns(
         }
         all_cols.push(cols);
     }
-    Ok(merge_union_column_metas(&all_cols))
+    merge_union_column_metas(&all_cols)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -18244,6 +21138,7 @@ fn validate_select_inner(
             .map(|it| TypedCol {
                 meta: it.meta,
                 is_untyped_null: it.is_untyped_null,
+                derived_collation: it.derived_collation,
             })
             .collect());
     }
@@ -18358,6 +21253,7 @@ fn validate_select_inner(
         .map(|it| TypedCol {
             meta: it.meta,
             is_untyped_null: it.is_untyped_null,
+            derived_collation: it.derived_collation,
         })
         .collect())
 }
@@ -18411,7 +21307,7 @@ fn validate_union_inner(
         }
         all_cols.push(cols);
     }
-    let output_cols = merge_union_column_metas(&all_cols);
+    let output_cols = merge_union_column_metas(&all_cols)?;
     let output_metas: Vec<ColumnMeta> = output_cols.iter().map(|c| c.meta.clone()).collect();
     validate_union_order_by(
         &stmt.order_by,
@@ -18859,17 +21755,27 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
     match target {
         ColumnType::BigInt => match val {
             Value::TinyInt(v) => Value::BigInt(i64::from(v)),
+            Value::SmallInt(v) => Value::BigInt(i64::from(v)),
             Value::Int(v) => Value::BigInt(i64::from(v)),
+            Value::UInt(v) => i64::try_from(v).map_or(val, Value::BigInt),
+            Value::Year(y) => Value::BigInt(i64::from(y)),
             other => other,
         },
         ColumnType::Int => match val {
             Value::TinyInt(v) => Value::Int(i32::from(v)),
+            Value::SmallInt(v) => Value::Int(i32::from(v)),
+            Value::UInt(v) => i32::try_from(v).map_or(val, Value::Int),
+            Value::Year(y) => Value::Int(i32::from(y)),
             other => other,
         },
         ColumnType::Double => match val {
             Value::TinyInt(v) => Value::float(f64::from(v)),
+            Value::SmallInt(v) => Value::float(f64::from(v)),
             Value::Int(v) => Value::float(f64::from(v)),
             Value::BigInt(v) => Value::float(v as f64),
+            Value::UInt(v) => Value::float(v as f64),
+            Value::Float32(v) => Value::float(f64::from(v)),
+            Value::Year(y) => Value::float(f64::from(y)),
             Value::Decimal(d) => Value::float(d.to_f64()),
             other => other,
         },
@@ -18877,10 +21783,19 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
             Value::TinyInt(v) => DecimalVal::from_i128(i128::from(v))
                 .rescale(precision, scale)
                 .map_or(val, Value::Decimal),
+            Value::SmallInt(v) => DecimalVal::from_i128(i128::from(v))
+                .rescale(precision, scale)
+                .map_or(val, Value::Decimal),
             Value::Int(v) => DecimalVal::from_i128(i128::from(v))
                 .rescale(precision, scale)
                 .map_or(val, Value::Decimal),
             Value::BigInt(v) => DecimalVal::from_i128(i128::from(v))
+                .rescale(precision, scale)
+                .map_or(val, Value::Decimal),
+            Value::UInt(v) => DecimalVal::from_i128(i128::from(v))
+                .rescale(precision, scale)
+                .map_or(val, Value::Decimal),
+            Value::Year(y) => DecimalVal::from_i128(i128::from(y))
                 .rescale(precision, scale)
                 .map_or(val, Value::Decimal),
             Value::Decimal(d) => d.rescale(precision, scale).map_or(val, Value::Decimal),
@@ -18890,10 +21805,49 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
             Value::Date(d) => Value::DateTime(i64::from(d) * MICROS_PER_DAY),
             other => other,
         },
-        ColumnType::Varchar(_) | ColumnType::Text => match val {
+        ColumnType::Varchar(_) | ColumnType::Char(_) | ColumnType::Text => match val {
             Value::Text(_) => val,
             other => Value::Text(eval_value_to_string(&value_to_eval(&other))),
         },
+        ColumnType::BigIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::TinyIntUnsigned => match val {
+            Value::TinyInt(v) if v >= 0 => Value::UInt(v as u64),
+            Value::SmallInt(v) if v >= 0 => Value::UInt(v as u64),
+            Value::Int(v) if v >= 0 => Value::UInt(v as u64),
+            Value::BigInt(v) if v >= 0 => Value::UInt(v as u64),
+            Value::Year(y) => Value::UInt(u64::from(y)),
+            other => other,
+        },
+        ColumnType::SmallInt => match val {
+            Value::TinyInt(v) => Value::SmallInt(i16::from(v)),
+            Value::Year(y) => i16::try_from(y).map_or(val, Value::SmallInt),
+            other => other,
+        },
+        ColumnType::MediumInt => match val {
+            Value::TinyInt(v) => Value::Int(i32::from(v)),
+            Value::SmallInt(v) => Value::Int(i32::from(v)),
+            Value::UInt(v) => i32::try_from(v).map_or(val, Value::Int),
+            Value::Year(y) => Value::Int(i32::from(y)),
+            other => other,
+        },
+        ColumnType::Float => match val {
+            Value::Float(f) => Value::Float32(normalize_f32(f as f32)),
+            Value::TinyInt(v) => Value::Float32(f32::from(v)),
+            Value::SmallInt(v) => Value::Float32(f32::from(v)),
+            Value::Int(v) => Value::Float32(v as f32),
+            Value::BigInt(v) => Value::Float32(v as f32),
+            Value::UInt(u) => Value::Float32(u as f32),
+            Value::Year(y) => Value::Float32(f32::from(y)),
+            other => other,
+        },
+        ColumnType::Time
+        | ColumnType::Year
+        | ColumnType::Bit(_)
+        | ColumnType::Enum
+        | ColumnType::Set => val,
         ColumnType::VarBinary(_) | ColumnType::Binary(_) | ColumnType::Blob => match val {
             Value::Bytes(_) => val,
             other => Value::Bytes(
@@ -18966,11 +21920,14 @@ fn execute_union_inner(
             validate_union_inner(store, stmt, ctx, params, outer_scope.as_ref(), ctes, depth)?;
         let output_cols: Vec<ColumnMeta> = typed_cols.iter().map(|c| c.meta.clone()).collect();
         let untyped_nulls: Vec<bool> = typed_cols.iter().map(|c| c.is_untyped_null).collect();
+        let derived_collations: Vec<DerivedCollation> =
+            typed_cols.iter().map(|c| c.derived_collation).collect();
         let ncols = output_cols.len();
         if resolved_limit.is_some_and(|l| l.count == 0) {
             return Ok(QueryRows {
                 columns: output_cols,
                 untyped_nulls,
+                derived_collations,
                 rows: Vec::new(),
             });
         }
@@ -18997,6 +21954,7 @@ fn execute_union_inner(
             return Ok(QueryRows {
                 columns: output_cols,
                 untyped_nulls,
+                derived_collations,
                 rows: vec![vec![Value::Null; ncols]],
             });
         }
@@ -19017,6 +21975,7 @@ fn execute_union_inner(
                 return Ok(QueryRows {
                     columns: output_cols,
                     untyped_nulls,
+                    derived_collations,
                     rows: vec![vec![Value::Null; ncols]],
                 });
             }
@@ -19024,6 +21983,7 @@ fn execute_union_inner(
         return Ok(QueryRows {
             columns: output_cols,
             untyped_nulls,
+            derived_collations,
             rows: Vec::new(),
         });
     }
@@ -19061,9 +22021,11 @@ fn execute_union_inner(
             .columns
             .into_iter()
             .zip(first_res.untyped_nulls)
-            .map(|(meta, is_untyped_null)| TypedCol {
+            .zip(first_res.derived_collations)
+            .map(|((meta, is_untyped_null), derived_collation)| TypedCol {
                 meta,
                 is_untyped_null,
+                derived_collation,
             })
             .collect(),
     );
@@ -19093,18 +22055,22 @@ fn execute_union_inner(
                 .columns
                 .into_iter()
                 .zip(br_res.untyped_nulls)
-                .map(|(meta, is_untyped_null)| TypedCol {
+                .zip(br_res.derived_collations)
+                .map(|((meta, is_untyped_null), derived_collation)| TypedCol {
                     meta,
                     is_untyped_null,
+                    derived_collation,
                 })
                 .collect(),
         );
         branch_results.push((branch.all, br_res.rows));
     }
 
-    let merged_cols = merge_union_column_metas(&all_branch_cols);
+    let merged_cols = merge_union_column_metas(&all_branch_cols)?;
     let output_cols: Vec<ColumnMeta> = merged_cols.iter().map(|c| c.meta.clone()).collect();
     let untyped_nulls: Vec<bool> = merged_cols.iter().map(|c| c.is_untyped_null).collect();
+    let derived_collations: Vec<DerivedCollation> =
+        merged_cols.iter().map(|c| c.derived_collation).collect();
     validate_union_order_by(
         &stmt.order_by,
         &output_cols,
@@ -19131,7 +22097,7 @@ fn execute_union_inner(
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+                let key = row_group_key(&row, &output_cols);
                 if seen.insert(key) {
                     unique.push(row);
                 }
@@ -19197,10 +22163,30 @@ fn execute_union_inner(
                 }
                 rows_with_keys.push((row, keys));
             }
-            let dirs: Vec<SortDirection> = stmt.order_by.iter().map(|o| o.direction).collect();
+            let dirs: Vec<(SortDirection, Collation)> = stmt
+                .order_by
+                .iter()
+                .map(|o| {
+                    let c = if let ExprKind::IntLit(n) = o.expr.kind
+                        && n >= 1
+                        && let Some(meta) = output_cols.get((n as usize) - 1)
+                    {
+                        if meta.col_type.is_text_like() {
+                            Collation::from_wire_id(meta.collation_id)
+                                .unwrap_or(Collation::Utf8mb4Bin)
+                        } else {
+                            Collation::Binary
+                        }
+                    } else {
+                        infer_expr_collation(&o.expr, Some(&union_scope), None, ctx)
+                            .map_or(Collation::Utf8mb4Bin, |d| d.collation)
+                    };
+                    (o.direction, c)
+                })
+                .collect();
             let cmp = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| {
-                for ((va, vb), &dir) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
-                    let ord = sql_cmp_values(va, vb);
+                for ((va, vb), &(dir, coll)) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
+                    let ord = sql_cmp_values_with_collation(va, vb, coll);
                     let directed = match dir {
                         SortDirection::Asc => ord,
                         SortDirection::Desc => ord.reverse(),
@@ -19245,6 +22231,7 @@ fn execute_union_inner(
     Ok(QueryRows {
         columns: output_cols,
         untyped_nulls,
+        derived_collations,
         rows,
     })
 }
@@ -19252,7 +22239,7 @@ fn execute_union_inner(
 struct DirectTopKEntry<'a> {
     row_idx: usize,
     rows: &'a [Vec<Value>],
-    specs: &'a [(usize, SortDirection)],
+    specs: &'a [(usize, SortDirection, Collation)],
 }
 
 impl DirectTopKEntry<'_> {
@@ -19261,12 +22248,12 @@ impl DirectTopKEntry<'_> {
         a_idx: usize,
         b_idx: usize,
         rows: &[Vec<Value>],
-        specs: &[(usize, SortDirection)],
+        specs: &[(usize, SortDirection, Collation)],
     ) -> Ordering {
         let ra = &rows[a_idx];
         let rb = &rows[b_idx];
-        for &(col_idx, dir) in specs {
-            let ord = sql_cmp_values(&ra[col_idx], &rb[col_idx]);
+        for &(col_idx, dir, coll) in specs {
+            let ord = sql_cmp_values_with_collation(&ra[col_idx], &rb[col_idx], coll);
             let directed = match dir {
                 SortDirection::Asc => ord,
                 SortDirection::Desc => ord.reverse(),
@@ -19304,7 +22291,7 @@ impl PartialOrd for DirectTopKEntry<'_> {
 struct ExprTopKEntry<'a> {
     keys: Vec<Value>,
     row_idx: usize,
-    dirs: &'a [SortDirection],
+    dirs: &'a [(SortDirection, Collation)],
 }
 
 impl ExprTopKEntry<'_> {
@@ -19314,19 +22301,9 @@ impl ExprTopKEntry<'_> {
         a_idx: usize,
         b_keys: &[Value],
         b_idx: usize,
-        dirs: &[SortDirection],
+        dirs: &[(SortDirection, Collation)],
     ) -> Ordering {
-        for ((va, vb), &dir) in a_keys.iter().zip(b_keys.iter()).zip(dirs.iter()) {
-            let ord = sql_cmp_values(va, vb);
-            let directed = match dir {
-                SortDirection::Asc => ord,
-                SortDirection::Desc => ord.reverse(),
-            };
-            if directed != Ordering::Equal {
-                return directed;
-            }
-        }
-        a_idx.cmp(&b_idx)
+        compare_order_keys(a_keys, b_keys, dirs).then_with(|| a_idx.cmp(&b_idx))
     }
 }
 
@@ -19362,7 +22339,7 @@ struct EagerTopKEntry<'a> {
     keys: Vec<Value>,
     proj: Vec<Value>,
     row_idx: usize,
-    dirs: &'a [SortDirection],
+    dirs: &'a [(SortDirection, Collation)],
 }
 
 impl PartialEq for EagerTopKEntry<'_> {
@@ -19517,6 +22494,8 @@ fn execute_select_inner(
         }
         let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
         let untyped_nulls: Vec<bool> = expanded.iter().map(|it| it.is_untyped_null).collect();
+        let derived_collations: Vec<DerivedCollation> =
+            expanded.iter().map(|it| it.derived_collation).collect();
 
         let has_agg = expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
@@ -19572,6 +22551,7 @@ fn execute_select_inner(
             return Ok(QueryRows {
                 columns,
                 untyped_nulls,
+                derived_collations,
                 rows: Vec::new(),
             });
         }
@@ -19628,6 +22608,7 @@ fn execute_select_inner(
                 return Ok(QueryRows {
                     columns,
                     untyped_nulls,
+                    derived_collations,
                     rows: Vec::new(),
                 });
             }
@@ -19642,6 +22623,7 @@ fn execute_select_inner(
             return Ok(QueryRows {
                 columns,
                 untyped_nulls,
+                derived_collations,
                 rows,
             });
         }
@@ -19728,6 +22710,7 @@ fn execute_select_inner(
         return Ok(QueryRows {
             columns,
             untyped_nulls,
+            derived_collations,
             rows,
         });
     }
@@ -19756,12 +22739,15 @@ fn execute_select_inner(
     )?;
     let columns: Vec<ColumnMeta> = expanded.iter().map(|it| it.meta.clone()).collect();
     let untyped_nulls: Vec<bool> = expanded.iter().map(|it| it.is_untyped_null).collect();
+    let derived_collations: Vec<DerivedCollation> =
+        expanded.iter().map(|it| it.derived_collation).collect();
     let aliases = AliasMap::new(&expanded);
 
     if exists_early_stop && resolved_limit.is_some_and(|l| l.count == 0) {
         return Ok(QueryRows {
             columns,
             untyped_nulls,
+            derived_collations,
             rows: Vec::new(),
         });
     }
@@ -19819,6 +22805,7 @@ fn execute_select_inner(
             return Ok(QueryRows {
                 columns,
                 untyped_nulls,
+                derived_collations,
                 rows,
             });
         }
@@ -20120,6 +23107,7 @@ fn execute_select_inner(
         return Ok(QueryRows {
             columns,
             untyped_nulls,
+            derived_collations,
             rows,
         });
     }
@@ -20827,7 +23815,9 @@ fn execute_select_inner(
                             };
                             match bc {
                                 BoundConst::Exact(v) => {
-                                    if let Ok(raw_pk) = encode_raw_pk_val(pk_type, &v) {
+                                    let pk_col_def =
+                                        &inner_bt.schema.columns[inner_bt.schema.pk_index.unwrap()];
+                                    if let Ok(raw_pk) = encode_raw_pk_val(pk_col_def, &v) {
                                         if *covering {
                                             store
                                                 .pk_range(
@@ -20943,7 +23933,7 @@ fn execute_select_inner(
                     let outer_count = combined_rows.len() as u64;
                     let mut inner_hits: u64 = 0;
                     let lead_col = inner_bt.schema.indexes[*idx_pos].columns[0];
-                    let lead_type = inner_bt.schema.columns[lead_col].col_type;
+                    let lead_col_def = &inner_bt.schema.columns[lead_col];
                     let fast_sec = store.resolve_fast_sec_lookup(&inner_bt.table_name, *idx_pos)?;
                     let mut prefix_buf = Vec::with_capacity(64);
                     let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(combined_rows.len());
@@ -20955,7 +23945,7 @@ fn execute_select_inner(
                             ctx.check_cancelled()?;
                         }
                         let exists =
-                            if encode_sec_prefix_val(&mut prefix_buf, lead_type, &outer[*og]) {
+                            if encode_sec_prefix_val(&mut prefix_buf, lead_col_def, &outer[*og]) {
                                 if let Some(roots) = fast_sec {
                                     store.sec_prefix_exists_by_root(roots, &prefix_buf)?
                                 } else {
@@ -21104,7 +24094,12 @@ fn execute_select_inner(
                                 };
                                 match val_opt {
                                     Some(v)
-                                        if encode_index_col(&mut prefix, col_type, &v).is_ok() => {}
+                                        if encode_index_col(
+                                            &mut prefix,
+                                            &inner_bt.schema.columns[col_idx],
+                                            &v,
+                                        )
+                                        .is_ok() => {}
                                     _ => {
                                         valid = false;
                                         break;
@@ -21274,6 +24269,7 @@ fn execute_select_inner(
         return Ok(QueryRows {
             columns,
             untyped_nulls,
+            derived_collations,
             rows,
         });
     }
@@ -21313,6 +24309,7 @@ fn execute_select_inner(
             return Ok(QueryRows {
                 columns,
                 untyped_nulls,
+                derived_collations,
                 rows,
             });
         }
@@ -21352,7 +24349,7 @@ fn execute_select_inner(
                 if (row_idx & 0xFF) == 0 {
                     ctx.check_cancelled()?;
                 }
-                let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+                let key = row_group_key(&row, &columns);
                 if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
                     e.insert(());
                     unique_rows.push(row);
@@ -21385,6 +24382,7 @@ fn execute_select_inner(
         return Ok(QueryRows {
             columns,
             untyped_nulls,
+            derived_collations,
             rows,
         });
     }
@@ -21403,6 +24401,7 @@ fn execute_select_inner(
                 | ExprKind::DecLit(_)
                 | ExprKind::StrLit(_)
                 | ExprKind::HexLit(_)
+                | ExprKind::BitLit(_, _)
                 | ExprKind::Placeholder(_)
                 | ExprKind::Column { .. }
                 | ExprKind::SysVar { .. }
@@ -21480,6 +24479,7 @@ fn execute_select_inner(
             return Ok(QueryRows {
                 columns,
                 untyped_nulls,
+                derived_collations,
                 rows: Vec::new(),
             });
         }
@@ -21490,8 +24490,16 @@ fn execute_select_inner(
                 // Bounded-memory eager Top-K heap: evaluates EVERY row's SELECT & ORDER BY
                 // (preserving all subquery/cast/arithmetic errors and @user_var assignments)
                 // while retaining at most `keep_k` projected rows in memory instead of O(N)!
-                let dirs: Vec<SortDirection> =
-                    stmt.order_by.iter().map(|ob| ob.direction).collect();
+                let dirs: Vec<(SortDirection, Collation)> = stmt
+                    .order_by
+                    .iter()
+                    .map(|ob| {
+                        let c =
+                            infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
+                                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                        (ob.direction, c)
+                    })
+                    .collect();
                 let mut heap: BinaryHeap<EagerTopKEntry<'_>> =
                     BinaryHeap::with_capacity(keep_k + 1);
                 for (row_idx, row) in combined_rows.iter().enumerate() {
@@ -21574,6 +24582,7 @@ fn execute_select_inner(
                 return Ok(QueryRows {
                     columns,
                     untyped_nulls,
+                    derived_collations,
                     rows,
                 });
             }
@@ -21587,10 +24596,15 @@ fn execute_select_inner(
 
             let winner_indices: Vec<usize> = if order_cols.iter().all(Option::is_some) {
                 // Zero-allocation direct-column bounded max-heap!
-                let order_specs: Vec<(usize, SortDirection)> = order_cols
+                let order_specs: Vec<(usize, SortDirection, Collation)> = order_cols
                     .into_iter()
                     .zip(stmt.order_by.iter())
-                    .map(|(col_opt, ob)| (col_opt.expect("all Some"), ob.direction))
+                    .map(|(col_opt, ob)| {
+                        let c =
+                            infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
+                                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                        (col_opt.expect("all Some"), ob.direction, c)
+                    })
                     .collect();
                 let mut heap: BinaryHeap<DirectTopKEntry<'_>> =
                     BinaryHeap::with_capacity(keep_k + 1);
@@ -21625,8 +24639,16 @@ fn execute_select_inner(
                     .collect()
             } else {
                 // General ORDER BY expressions with reusable candidate key buffer!
-                let dirs: Vec<SortDirection> =
-                    stmt.order_by.iter().map(|ob| ob.direction).collect();
+                let dirs: Vec<(SortDirection, Collation)> = stmt
+                    .order_by
+                    .iter()
+                    .map(|ob| {
+                        let c =
+                            infer_expr_collation(&ob.expr, Some(&plan.scope), Some(&aliases), ctx)
+                                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                        (ob.direction, c)
+                    })
+                    .collect();
                 let mut heap: BinaryHeap<ExprTopKEntry<'_>> = BinaryHeap::with_capacity(keep_k + 1);
                 let mut cand_keys: Vec<Value> = Vec::with_capacity(stmt.order_by.len());
                 for (row_idx, row) in combined_rows.iter().enumerate() {
@@ -21748,6 +24770,7 @@ fn execute_select_inner(
             return Ok(QueryRows {
                 columns,
                 untyped_nulls,
+                derived_collations,
                 rows,
             });
         }
@@ -21768,16 +24791,19 @@ fn execute_select_inner(
             .iter()
             .map(|ob| {
                 resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause")
-                    .map(|col_idx| (col_idx, ob.direction))
+                    .and_then(|col_idx| {
+                        let (_, col) = find_col_def_by_global(&plan.scope, col_idx)?;
+                        Some((col_idx, ob.direction, col.collation))
+                    })
             })
-            .collect::<Option<Vec<(usize, SortDirection)>>>()
+            .collect::<Option<Vec<_>>>()
     {
         ctx.check_cancelled()?;
         let t_sort = collect_timing.then(Instant::now);
         let mut used_top_k = false;
         let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
-            for &(col_idx, dir) in &order_specs {
-                let ord = sql_cmp_values(&a[col_idx], &b[col_idx]);
+            for &(col_idx, dir, coll) in &order_specs {
+                let ord = sql_cmp_values_with_collation(&a[col_idx], &b[col_idx], coll);
                 let directed = match dir {
                     SortDirection::Asc => ord,
                     SortDirection::Desc => ord.reverse(),
@@ -21831,6 +24857,7 @@ fn execute_select_inner(
         return Ok(QueryRows {
             columns,
             untyped_nulls,
+            derived_collations,
             rows,
         });
     }
@@ -21869,7 +24896,10 @@ fn execute_select_inner(
                         "group statement",
                         Some(&mut sq),
                     )?;
-                    gkey.push(GroupKey(gv));
+                    let gcoll =
+                        infer_expr_collation(gexpr, Some(&plan.scope), Some(&aliases), ctx)?
+                            .collation;
+                    gkey.push(GroupKey::with_collation(gv, gcoll));
                 }
                 map.entry(gkey).or_default().push(row);
             }
@@ -21923,6 +24953,7 @@ fn execute_select_inner(
                     return Ok(QueryRows {
                         columns,
                         untyped_nulls,
+                        derived_collations,
                         rows: vec![vec![Value::Null; col_len]],
                     });
                 }
@@ -21930,6 +24961,7 @@ fn execute_select_inner(
             return Ok(QueryRows {
                 columns,
                 untyped_nulls,
+                derived_collations,
                 rows: Vec::new(),
             });
         }
@@ -22110,6 +25142,7 @@ fn execute_select_inner(
                     return Ok(QueryRows {
                         columns,
                         untyped_nulls,
+                        derived_collations,
                         rows: vec![vec![Value::Null; col_len]],
                     });
                 }
@@ -22117,6 +25150,7 @@ fn execute_select_inner(
             return Ok(QueryRows {
                 columns,
                 untyped_nulls,
+                derived_collations,
                 rows: Vec::new(),
             });
         }
@@ -22265,10 +25299,18 @@ fn execute_select_inner(
         let t_sort = collect_timing.then(Instant::now);
         let mut used_top_k = false;
         if rows_with_keys.len() > 1 {
-            let dirs: Vec<SortDirection> = stmt.order_by.iter().map(|o| o.direction).collect();
+            let dirs: Vec<(SortDirection, Collation)> = stmt
+                .order_by
+                .iter()
+                .map(|o| {
+                    let c = infer_expr_collation(&o.expr, Some(&plan.scope), Some(&aliases), ctx)
+                        .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                    (o.direction, c)
+                })
+                .collect();
             let cmp = |a: &(Vec<Value>, Vec<Value>), b: &(Vec<Value>, Vec<Value>)| {
-                for ((va, vb), &dir) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
-                    let ord = sql_cmp_values(va, vb);
+                for ((va, vb), &(dir, coll)) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
+                    let ord = sql_cmp_values_with_collation(va, vb, coll);
                     let directed = match dir {
                         SortDirection::Asc => ord,
                         SortDirection::Desc => ord.reverse(),
@@ -22311,7 +25353,7 @@ fn execute_select_inner(
             if (row_idx & 0xFF) == 0 {
                 ctx.check_cancelled()?;
             }
-            let key: Vec<GroupKey> = row.iter().cloned().map(GroupKey).collect();
+            let key = row_group_key(&row, &columns);
             if let std::collections::btree_map::Entry::Vacant(e) = seen.entry(key) {
                 e.insert(());
                 unique_rows.push(row);
@@ -22348,6 +25390,7 @@ fn execute_select_inner(
     Ok(QueryRows {
         columns,
         untyped_nulls,
+        derived_collations,
         rows,
     })
 }
@@ -22370,6 +25413,7 @@ fn collect_window_exprs<'a>(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -22384,6 +25428,8 @@ fn collect_window_exprs<'a>(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -22453,11 +25499,69 @@ fn collect_window_exprs<'a>(
 }
 
 #[inline]
-fn order_keys_equal(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| sql_cmp_values(x, y) == Ordering::Equal)
+fn compare_order_keys(
+    a_keys: &[Value],
+    b_keys: &[Value],
+    dirs: &[(SortDirection, Collation)],
+) -> Ordering {
+    for ((va, vb), &(dir, coll)) in a_keys.iter().zip(b_keys.iter()).zip(dirs.iter()) {
+        let ord = sql_cmp_values_with_collation(va, vb, coll);
+        let directed = match dir {
+            SortDirection::Asc => ord,
+            SortDirection::Desc => ord.reverse(),
+        };
+        if directed != Ordering::Equal {
+            return directed;
+        }
+    }
+    Ordering::Equal
+}
+
+fn order_specs(
+    order_by: &[OrderByItem<'_>],
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+) -> Result<Vec<(SortDirection, Collation)>, SqlError> {
+    order_by
+        .iter()
+        .map(|ob| {
+            Ok((
+                ob.direction,
+                infer_expr_collation(&ob.expr, scope, aliases, ctx)?.collation,
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn sort_dml_rows(
+    rows: &mut Vec<crate::storage::KeyedRow>,
+    scope: &QueryScope,
+    order_by: &[OrderByItem<'_>],
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    let specs = order_specs(order_by, Some(scope), None, ctx)?;
+    let mut keyed = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        let mut keys = Vec::with_capacity(order_by.len());
+        for ob in order_by {
+            keys.push(eval_projected_with_subq(
+                &ob.expr,
+                Some(scope),
+                EvalSource::Row(&row.1),
+                None,
+                ctx,
+                params,
+                "order clause",
+                None,
+            )?);
+        }
+        keyed.push((row, keys));
+    }
+    keyed.sort_by(|a, b| compare_order_keys(&a.1, &b.1, &specs));
+    rows.extend(keyed.into_iter().map(|(row, _)| row));
+    Ok(())
 }
 
 fn window_frame_bounds(
@@ -22701,12 +25805,13 @@ fn combine_minmax_idx(
     right: &Option<usize>,
     vals: &[Value],
     is_max: bool,
+    coll: Collation,
 ) -> Option<usize> {
     match (*left, *right) {
         (None, r) => r,
         (l, None) => l,
         (Some(li), Some(ri)) => {
-            let ord = sql_cmp_values(&vals[ri], &vals[li]);
+            let ord = sql_cmp_values_with_collation(&vals[ri], &vals[li], coll);
             let better = if is_max {
                 ord == Ordering::Greater
             } else {
@@ -22796,14 +25901,15 @@ fn evaluate_windows<'a>(
                         eval_ctx_name,
                         Some(&mut sq),
                     )?;
-                    pkey.push(GroupKey(pv));
+                    let pcoll = infer_expr_collation(pexpr, scope, win_aliases, ctx)?.collation;
+                    pkey.push(GroupKey::with_collation(pv, pcoll));
                 }
                 part_map.entry(pkey).or_default().push(row_idx);
             }
             part_map.into_values().collect()
         };
 
-        let dirs: Vec<SortDirection> = over.order_by.iter().map(|o| o.direction).collect();
+        let dir_colls = order_specs(&over.order_by, scope, win_aliases, ctx)?;
         let has_win_order = !over.partition_by.is_empty() || !over.order_by.is_empty();
         let mut win_perm: Vec<usize> = if has_win_order {
             Vec::with_capacity(n)
@@ -22850,19 +25956,7 @@ fn evaluate_windows<'a>(
                     items.push((row_idx, keys));
                 }
                 if items.len() > 1 {
-                    items.sort_by(|a, b| {
-                        for ((va, vb), &dir) in a.1.iter().zip(b.1.iter()).zip(dirs.iter()) {
-                            let ord = sql_cmp_values(va, vb);
-                            let directed = match dir {
-                                SortDirection::Asc => ord,
-                                SortDirection::Desc => ord.reverse(),
-                            };
-                            if directed != Ordering::Equal {
-                                return directed;
-                            }
-                        }
-                        Ordering::Equal
-                    });
+                    items.sort_by(|a, b| compare_order_keys(&a.1, &b.1, &dir_colls));
                 }
             }
             if has_win_order {
@@ -22878,7 +25972,10 @@ fn evaluate_windows<'a>(
                 WindowFunc::Rank => {
                     let mut cur_rank: i64 = 1;
                     for i in 0..len {
-                        if i > 0 && !order_keys_equal(&items[i - 1].1, &items[i].1) {
+                        if i > 0
+                            && compare_order_keys(&items[i - 1].1, &items[i].1, &dir_colls)
+                                != Ordering::Equal
+                        {
                             cur_rank = (i + 1) as i64;
                         }
                         out_vals[items[i].0] = Value::BigInt(cur_rank);
@@ -22887,7 +25984,10 @@ fn evaluate_windows<'a>(
                 WindowFunc::DenseRank => {
                     let mut cur_rank: i64 = 1;
                     for i in 0..len {
-                        if i > 0 && !order_keys_equal(&items[i - 1].1, &items[i].1) {
+                        if i > 0
+                            && compare_order_keys(&items[i - 1].1, &items[i].1, &dir_colls)
+                                != Ordering::Equal
+                        {
                             cur_rank += 1;
                         }
                         out_vals[items[i].0] = Value::BigInt(cur_rank);
@@ -23015,7 +26115,11 @@ fn evaluate_windows<'a>(
                         while start < len {
                             let mut end = start;
                             while end + 1 < len
-                                && order_keys_equal(&items[start].1, &items[end + 1].1)
+                                && compare_order_keys(
+                                    &items[start].1,
+                                    &items[end + 1].1,
+                                    &dir_colls,
+                                ) == Ordering::Equal
                             {
                                 end += 1;
                             }
@@ -23142,6 +26246,9 @@ fn evaluate_windows<'a>(
                                 }
                                 WindowFunc::Min | WindowFunc::Max => {
                                     let is_max = matches!(func, WindowFunc::Max);
+                                    let coll =
+                                        infer_expr_collation(&args[0], scope, win_aliases, ctx)?
+                                            .collation;
                                     if is_full_partition && len > 0 {
                                         let mut best: Option<usize> = None;
                                         for (k, v) in part_vals.iter().enumerate() {
@@ -23154,6 +26261,7 @@ fn evaluate_windows<'a>(
                                                     &Some(k),
                                                     &part_vals,
                                                     is_max,
+                                                    coll,
                                                 );
                                             }
                                         }
@@ -23187,6 +26295,7 @@ fn evaluate_windows<'a>(
                                                             &Some(next_idx),
                                                             &part_vals,
                                                             is_max,
+                                                            coll,
                                                         );
                                                     }
                                                     next_idx += 1;
@@ -23201,7 +26310,7 @@ fn evaluate_windows<'a>(
                                         }
                                     } else if sliding_minmax_is_associative(&part_vals) {
                                         let combine = |l: &Option<usize>, r: &Option<usize>| {
-                                            combine_minmax_idx(l, r, &part_vals, is_max)
+                                            combine_minmax_idx(l, r, &part_vals, is_max, coll)
                                         };
                                         let mut swag: SlidingWindowAgg<Option<usize>> =
                                             SlidingWindowAgg::new();
@@ -23290,6 +26399,7 @@ fn evaluate_windows<'a>(
                                                                 &Some(j),
                                                                 &part_vals,
                                                                 is_max,
+                                                                coll,
                                                             );
                                                         }
                                                     }
@@ -23650,6 +26760,20 @@ fn where_fully_covered_by_single_col(
                 let Some(val_expr) = pair else {
                     return Ok(false);
                 };
+                if col_type.is_text_like() {
+                    let c_col = DerivedCollation::new(
+                        schema.columns[target_col].collation,
+                        Coercibility::Implicit,
+                    );
+                    let Ok(c_val) = infer_expr_collation(val_expr, None, None, ctx) else {
+                        return Ok(false);
+                    };
+                    if !resolve_binary_collation(c_col, c_val, Some(val_expr.span))
+                        .is_ok_and(|d| d.collation == schema.columns[target_col].collation)
+                    {
+                        return Ok(false);
+                    }
+                }
                 let ev = eval_expr_inner(
                     val_expr,
                     None,
@@ -23673,7 +26797,7 @@ fn where_fully_covered_by_single_col(
                 negated: false,
             } => {
                 let ExprKind::Column {
-                    schema,
+                    schema: col_schema,
                     table,
                     column,
                 } = &expr.kind
@@ -23683,13 +26807,34 @@ fn where_fully_covered_by_single_col(
                 if expr_has_any_column(low) || expr_has_any_column(high) {
                     return Ok(false);
                 }
-                let Ok((0, local_idx, _)) =
-                    scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
-                else {
+                let Ok((0, local_idx, _)) = scope.resolve_column(
+                    col_schema.as_deref(),
+                    table.as_ref(),
+                    column,
+                    "where clause",
+                ) else {
                     return Ok(false);
                 };
                 if local_idx != target_col {
                     return Ok(false);
+                }
+                if col_type.is_text_like() {
+                    let c_col = DerivedCollation::new(
+                        schema.columns[target_col].collation,
+                        Coercibility::Implicit,
+                    );
+                    let Ok(c_lo) = infer_expr_collation(low, None, None, ctx) else {
+                        return Ok(false);
+                    };
+                    let Ok(c_hi) = infer_expr_collation(high, None, None, ctx) else {
+                        return Ok(false);
+                    };
+                    let ok = resolve_binary_collation(c_col, c_lo, Some(low.span))
+                        .and_then(|d| resolve_binary_collation(d, c_hi, Some(high.span)))
+                        .is_ok_and(|d| d.collation == schema.columns[target_col].collation);
+                    if !ok {
+                        return Ok(false);
+                    }
                 }
                 let lo_ev = eval_expr_inner(
                     low,
@@ -24168,7 +27313,9 @@ fn execute_streaming_single_join(
                         )?;
                         match classify_bound_const(pk_type, &ev, outer_expr.span)? {
                             BoundConst::Exact(v) => {
-                                if let Ok(raw_pk) = encode_raw_pk_val(pk_type, &v) {
+                                let pk_col_def =
+                                    &inner_bt.schema.columns[inner_bt.schema.pk_index.unwrap()];
+                                if let Ok(raw_pk) = encode_raw_pk_val(pk_col_def, &v) {
                                     if *covering {
                                         store
                                             .pk_range(
@@ -24250,9 +27397,9 @@ fn execute_streaming_single_join(
                         && *exact_on
                         && let Some(og) = *outer_col_global
                     {
-                        let lead_type = inner_bt.schema.columns[idx_def.columns[0]].col_type;
+                        let lead_col_def = &inner_bt.schema.columns[idx_def.columns[0]];
                         let exists =
-                            if encode_sec_prefix_val(&mut prefix_buf, lead_type, &outer[og]) {
+                            if encode_sec_prefix_val(&mut prefix_buf, lead_col_def, &outer[og]) {
                                 if let Some(roots) = fast_sec_roots {
                                     store.sec_prefix_exists_by_root(roots, &prefix_buf)?
                                 } else {
@@ -24288,8 +27435,8 @@ fn execute_streaming_single_join(
                     prefix_buf.clear();
                     let mut valid = true;
                     if *exact_on && let Some(og) = *outer_col_global {
-                        let lead_type = inner_bt.schema.columns[idx_def.columns[0]].col_type;
-                        valid = encode_sec_prefix_val(&mut prefix_buf, lead_type, &outer[og]);
+                        let lead_col_def = &inner_bt.schema.columns[idx_def.columns[0]];
+                        valid = encode_sec_prefix_val(&mut prefix_buf, lead_col_def, &outer[og]);
                     } else {
                         for (k_i, src) in key_sources.iter().enumerate() {
                             let col_idx = idx_def.columns[k_i];
@@ -24314,7 +27461,12 @@ fn execute_streaming_single_join(
                             };
                             match val_opt {
                                 Some(v)
-                                    if encode_index_col(&mut prefix_buf, col_type, &v).is_ok() => {}
+                                    if encode_index_col(
+                                        &mut prefix_buf,
+                                        &inner_bt.schema.columns[col_idx],
+                                        &v,
+                                    )
+                                    .is_ok() => {}
                                 _ => {
                                     valid = false;
                                     break;
@@ -24619,8 +27771,8 @@ enum StreamProjSpec {
     CountCol(usize),
     SumCol(usize, Span),
     AvgCol(usize, Span),
-    MinCol(usize),
-    MaxCol(usize),
+    MinCol(usize, Collation),
+    MaxCol(usize, Collation),
 }
 
 enum StreamProjAcc {
@@ -24646,8 +27798,8 @@ impl StreamProjAcc {
                 count: 0,
                 span,
             },
-            StreamProjSpec::MinCol(_) => Self::Min(None),
-            StreamProjSpec::MaxCol(_) => Self::Max(None),
+            StreamProjSpec::MinCol(..) => Self::Min(None),
+            StreamProjSpec::MaxCol(..) => Self::Max(None),
         }
     }
 
@@ -24674,22 +27826,22 @@ impl StreamProjAcc {
                     *count += 1;
                 }
             }
-            (Self::Min(best), StreamProjSpec::MinCol(col)) => {
+            (Self::Min(best), StreamProjSpec::MinCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Less)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
+                    })
                 {
                     *best = Some(v.clone());
                 }
             }
-            (Self::Max(best), StreamProjSpec::MaxCol(col)) => {
+            (Self::Max(best), StreamProjSpec::MaxCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Greater)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
+                    })
                 {
                     *best = Some(v.clone());
                 }
@@ -24832,8 +27984,14 @@ fn try_execute_streaming_group_by(
                         AggFunc::Count => StreamProjSpec::CountCol(arg_g),
                         AggFunc::Sum => StreamProjSpec::SumCol(arg_g, e.span),
                         AggFunc::Avg => StreamProjSpec::AvgCol(arg_g, e.span),
-                        AggFunc::Min => StreamProjSpec::MinCol(arg_g),
-                        AggFunc::Max => StreamProjSpec::MaxCol(arg_g),
+                        AggFunc::Min => StreamProjSpec::MinCol(
+                            arg_g,
+                            infer_expr_collation(arg_expr, Some(scope), None, ctx)?.collation,
+                        ),
+                        AggFunc::Max => StreamProjSpec::MaxCol(
+                            arg_g,
+                            infer_expr_collation(arg_expr, Some(scope), None, ctx)?.collation,
+                        ),
                         _ => return Ok(None),
                     };
                     specs.push(spec);
@@ -24843,12 +28001,15 @@ fn try_execute_streaming_group_by(
         }
     }
 
+    let gcoll = find_col_def_by_global(scope, group_col)
+        .map(|(_, c)| c.collation)
+        .unwrap_or(Collation::Utf8mb4Bin);
     let mut groups: BTreeMap<GroupKey, Vec<StreamProjAcc>> = BTreeMap::new();
     for (row_idx, row) in combined_rows.iter().enumerate() {
         if (row_idx & 0xFF) == 0 {
             ctx.check_cancelled()?;
         }
-        let gkey = GroupKey(row[group_col].clone());
+        let gkey = GroupKey::with_collation(row[group_col].clone(), gcoll);
         let accs = groups
             .entry(gkey)
             .or_insert_with(|| specs.iter().map(StreamProjAcc::from_spec).collect());
@@ -26073,10 +29234,10 @@ enum HashAggItemSpec<'a> {
     SumExpr(&'a Expr<'a>, Span),
     AvgCol(usize, Span),
     AvgExpr(&'a Expr<'a>, Span),
-    MinCol(usize),
-    MinExpr(&'a Expr<'a>),
-    MaxCol(usize),
-    MaxExpr(&'a Expr<'a>),
+    MinCol(usize, Collation),
+    MinExpr(&'a Expr<'a>, Collation),
+    MaxCol(usize, Collation),
+    MaxExpr(&'a Expr<'a>, Collation),
 }
 
 enum HashAggAcc {
@@ -26104,8 +29265,8 @@ impl HashAggAcc {
                 count: 0,
                 span,
             },
-            HashAggItemSpec::MinCol(_) | HashAggItemSpec::MinExpr(_) => Self::Min(None),
-            HashAggItemSpec::MaxCol(_) | HashAggItemSpec::MaxExpr(_) => Self::Max(None),
+            HashAggItemSpec::MinCol(..) | HashAggItemSpec::MinExpr(..) => Self::Min(None),
+            HashAggItemSpec::MaxCol(..) | HashAggItemSpec::MaxExpr(..) => Self::Max(None),
         }
     }
 
@@ -26148,43 +29309,29 @@ impl HashAggAcc {
             ) => {
                 let lv = get_col(left_col);
                 let rv = get_col(right_col);
-                if !matches!(lv, Value::Null) && !matches!(rv, Value::Null) {
-                    if let (Some(a), Some(b)) = (lv.as_i64(), rv.as_i64()) {
-                        let (a, b) = (i128::from(a), i128::from(b));
-                        let res = match op {
-                            BinaryOp::Add => a + b,
-                            BinaryOp::Sub => a - b,
-                            BinaryOp::Mul => a * b,
-                            _ => unreachable!(),
-                        };
-                        acc.add_i128(res, "SUM", *span)?;
-                    } else {
-                        let ev = eval_value_binary_arith(lv, rv, op, bin_span)?;
-                        let _ = acc.add_eval(&ev, "SUM", *span)?;
-                    }
-                }
+                acc.add_binary(lv, rv, op, bin_span, *span)?;
             }
             (Self::Avg { acc, count, span }, HashAggItemSpec::AvgCol(col, _)) => {
                 if acc.add_value(get_col(col), "AVG", *span)? {
                     *count += 1;
                 }
             }
-            (Self::Min(best), HashAggItemSpec::MinCol(col)) => {
+            (Self::Min(best), HashAggItemSpec::MinCol(col, coll)) => {
                 let v = get_col(col);
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Less)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
+                    })
                 {
                     *best = Some(v.clone());
                 }
             }
-            (Self::Max(best), HashAggItemSpec::MaxCol(col)) => {
+            (Self::Max(best), HashAggItemSpec::MaxCol(col, coll)) => {
                 let v = get_col(col);
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Greater)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
+                    })
                 {
                     *best = Some(v.clone());
                 }
@@ -26241,21 +29388,7 @@ impl HashAggAcc {
             ) => {
                 let lv = &row[left_col];
                 let rv = &row[right_col];
-                if !matches!(lv, Value::Null) && !matches!(rv, Value::Null) {
-                    if let (Some(a), Some(b)) = (lv.as_i64(), rv.as_i64()) {
-                        let (a, b) = (i128::from(a), i128::from(b));
-                        let res = match op {
-                            BinaryOp::Add => a + b,
-                            BinaryOp::Sub => a - b,
-                            BinaryOp::Mul => a * b,
-                            _ => unreachable!(),
-                        };
-                        acc.add_i128(res, "SUM", *span)?;
-                    } else {
-                        let ev = eval_value_binary_arith(lv, rv, op, bin_span)?;
-                        let _ = acc.add_eval(&ev, "SUM", *span)?;
-                    }
-                }
+                acc.add_binary(lv, rv, op, bin_span, *span)?;
             }
             (Self::Sum { acc, span }, HashAggItemSpec::SumExpr(e, _)) => {
                 let ev = eval_expr_inner(
@@ -26288,17 +29421,17 @@ impl HashAggAcc {
                     *count += 1;
                 }
             }
-            (Self::Min(best), HashAggItemSpec::MinCol(col)) => {
+            (Self::Min(best), HashAggItemSpec::MinCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Less)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
+                    })
                 {
                     *best = Some(v.clone());
                 }
             }
-            (Self::Min(best), HashAggItemSpec::MinExpr(e)) => {
+            (Self::Min(best), HashAggItemSpec::MinExpr(e, coll)) => {
                 let v = eval_projected_with_subq(
                     e,
                     Some(scope),
@@ -26310,24 +29443,24 @@ impl HashAggAcc {
                     None,
                 )?;
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(&v, cur) == Ordering::Less)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(&v, cur, coll) == Ordering::Less
+                    })
                 {
                     *best = Some(v);
                 }
             }
-            (Self::Max(best), HashAggItemSpec::MaxCol(col)) => {
+            (Self::Max(best), HashAggItemSpec::MaxCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Greater)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
+                    })
                 {
                     *best = Some(v.clone());
                 }
             }
-            (Self::Max(best), HashAggItemSpec::MaxExpr(e)) => {
+            (Self::Max(best), HashAggItemSpec::MaxExpr(e, coll)) => {
                 let v = eval_projected_with_subq(
                     e,
                     Some(scope),
@@ -26339,9 +29472,9 @@ impl HashAggAcc {
                     None,
                 )?;
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(&v, cur) == Ordering::Greater)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(&v, cur, coll) == Ordering::Greater
+                    })
                 {
                     *best = Some(v);
                 }
@@ -26454,6 +29587,10 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
                 } else {
                     None
                 };
+                let arg_collation = || {
+                    infer_expr_collation(arg_expr, Some(&plan.scope), None, ctx)
+                        .map(|c| c.collation)
+                };
                 let spec = match (func, col_g) {
                     (AggFunc::Count, Some(g)) => HashAggItemSpec::CountCol(g),
                     (AggFunc::Count, None) => HashAggItemSpec::CountExpr(arg_expr),
@@ -26500,10 +29637,10 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
                     }
                     (AggFunc::Avg, Some(g)) => HashAggItemSpec::AvgCol(g, e.span),
                     (AggFunc::Avg, None) => HashAggItemSpec::AvgExpr(arg_expr, e.span),
-                    (AggFunc::Min, Some(g)) => HashAggItemSpec::MinCol(g),
-                    (AggFunc::Min, None) => HashAggItemSpec::MinExpr(arg_expr),
-                    (AggFunc::Max, Some(g)) => HashAggItemSpec::MaxCol(g),
-                    (AggFunc::Max, None) => HashAggItemSpec::MaxExpr(arg_expr),
+                    (AggFunc::Min, Some(g)) => HashAggItemSpec::MinCol(g, arg_collation()?),
+                    (AggFunc::Min, None) => HashAggItemSpec::MinExpr(arg_expr, arg_collation()?),
+                    (AggFunc::Max, Some(g)) => HashAggItemSpec::MaxCol(g, arg_collation()?),
+                    (AggFunc::Max, None) => HashAggItemSpec::MaxExpr(arg_expr, arg_collation()?),
                     (AggFunc::CountStar, _) => HashAggItemSpec::CountStar,
                     (AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg, _) => unreachable!(),
                 };
@@ -26546,8 +29683,8 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
                 | HashAggItemSpec::SumCol(_, _)
                 | HashAggItemSpec::SumColBinOp { .. }
                 | HashAggItemSpec::AvgCol(_, _)
-                | HashAggItemSpec::MinCol(_)
-                | HashAggItemSpec::MaxCol(_)
+                | HashAggItemSpec::MinCol(..)
+                | HashAggItemSpec::MaxCol(..)
         )
     });
     let all_count_star = specs
@@ -27682,11 +30819,21 @@ fn execute_base_access(
 
 fn col_type_key_len(col: &ColumnDef) -> usize {
     let base = match col.col_type {
-        ColumnType::TinyInt => 1,
-        ColumnType::Int | ColumnType::Date => 4,
-        ColumnType::BigInt | ColumnType::Double | ColumnType::DateTime | ColumnType::Timestamp => 8,
+        ColumnType::TinyInt | ColumnType::TinyIntUnsigned => 1,
+        ColumnType::SmallInt | ColumnType::SmallIntUnsigned | ColumnType::Year => 2,
+        ColumnType::MediumInt | ColumnType::MediumIntUnsigned => 3,
+        ColumnType::Int | ColumnType::IntUnsigned | ColumnType::Float | ColumnType::Date => 4,
+        ColumnType::BigInt
+        | ColumnType::BigIntUnsigned
+        | ColumnType::Double
+        | ColumnType::DateTime
+        | ColumnType::Timestamp
+        | ColumnType::Time
+        | ColumnType::Bit(_)
+        | ColumnType::Set => 8,
+        ColumnType::Enum => 2,
         ColumnType::Decimal { .. } => 16,
-        ColumnType::Varchar(n) => (n as usize) * 4 + 2,
+        ColumnType::Char(n) | ColumnType::Varchar(n) => (n as usize) * 4 + 2,
         ColumnType::VarBinary(n) => (n as usize) + 2,
         ColumnType::Binary(n) => n as usize,
         ColumnType::Text | ColumnType::Blob | ColumnType::Json => 256,
@@ -29803,7 +32950,8 @@ fn check_expr_disallowed_constructs(
         | ExprKind::IntLit(_)
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
-        | ExprKind::HexLit(_) => Ok(()),
+        | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _) => Ok(()),
         ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -29856,6 +33004,8 @@ fn check_expr_disallowed_constructs(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. } => {
@@ -30264,6 +33414,8 @@ fn collect_expr_subquery_wildcard_rewrites(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. } => collect_expr_subquery_wildcard_rewrites(
@@ -30996,6 +34148,7 @@ fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::SysVar { .. }
         | ExprKind::UserVar(_)
@@ -31007,6 +34160,8 @@ fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -31237,6 +34392,7 @@ mod tests {
                 column_defaults: Vec::new(),
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
+                default_collation: Collation::Utf8mb4Bin,
             })
         };
         let mut info = BTreeMap::new();

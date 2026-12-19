@@ -11,11 +11,13 @@ pub enum TokenKind<'a> {
     DecLit(&'a str),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
+    BitLit(u64, u8),
     LParen,
     RParen,
     Comma,
     Semicolon,
     Eq,
+    NullSafeEq,
     Neq,
     Lt,
     LtEq,
@@ -509,7 +511,12 @@ impl<'a> Lexer<'a> {
                 match self.peek() {
                     Some(b'=') => {
                         self.bump();
-                        TokenKind::LtEq
+                        if self.peek() == Some(b'>') {
+                            self.bump();
+                            TokenKind::NullSafeEq
+                        } else {
+                            TokenKind::LtEq
+                        }
                     }
                     Some(b'>') => {
                         self.bump();
@@ -585,14 +592,22 @@ impl<'a> Lexer<'a> {
             }
             b'\'' => self.lex_string(start, line, col)?,
             b'`' => self.lex_quoted_ident(start, line, col)?,
-            b'0' if self.peek_at(1) == Some(b'x')
+            b'0' if matches!(self.peek_at(1), Some(b'x' | b'X'))
                 && self.peek_at(2).is_some_and(|c| c.is_ascii_hexdigit()) =>
             {
                 self.lex_0x_hex(start, line, col)?
             }
+            b'0' if matches!(self.peek_at(1), Some(b'b' | b'B'))
+                && matches!(self.peek_at(2), Some(b'0' | b'1')) =>
+            {
+                self.lex_0b_bit(start, line, col)?
+            }
             b'0'..=b'9' => self.lex_number(start, line, col)?,
             b'X' | b'x' if self.peek_at(1) == Some(b'\'') => {
                 self.lex_x_quoted_hex(start, line, col)?
+            }
+            b'B' | b'b' if self.peek_at(1) == Some(b'\'') => {
+                self.lex_b_quoted_bit(start, line, col)?
             }
             _ if is_ident_start_byte(b, &self.src[self.pos..]) => self.lex_word(),
             _ => {
@@ -878,6 +893,58 @@ impl<'a> Lexer<'a> {
         ))
     }
 
+    fn lex_0b_bit(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        self.bump(); // '0'
+        self.bump(); // 'b' / 'B'
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b'0' | b'1')) {
+            self.bump();
+        }
+        if self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(SqlError::syntax(
+                format!(
+                    "Invalid bit literal near '{}'",
+                    &self.src[start..self.pos + 1]
+                ),
+                Some(Span::new(start, self.pos + 1, line, col)),
+            ));
+        }
+        let bits = &self.bytes[digits_start..self.pos];
+        decode_bit_digits(bits, start, self.pos, line, col)
+    }
+
+    fn lex_b_quoted_bit(
+        &mut self,
+        start: usize,
+        line: usize,
+        col: usize,
+    ) -> Result<TokenKind<'a>, SqlError> {
+        self.bump(); // 'b' / 'B'
+        self.bump(); // '\''
+        let digits_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b'\'' {
+                let digits_end = self.pos;
+                self.bump(); // closing '\''
+                let bits = &self.bytes[digits_start..digits_end];
+                return decode_bit_digits(bits, start, self.pos, line, col);
+            }
+            self.bump();
+        }
+        Err(SqlError::syntax(
+            "Unterminated bit literal",
+            Some(Span::new(start, self.pos, line, col)),
+        ))
+    }
+
     fn lex_word(&mut self) -> TokenKind<'a> {
         let start = self.pos;
         let bytes = self.bytes;
@@ -910,6 +977,42 @@ impl<'a> Lexer<'a> {
 }
 
 #[inline]
+fn decode_bit_digits<'a>(
+    bits: &[u8],
+    start: usize,
+    end: usize,
+    line: usize,
+    col: usize,
+) -> Result<TokenKind<'a>, SqlError> {
+    if bits.is_empty() {
+        return Ok(TokenKind::BitLit(0, 1));
+    }
+    let mut trimmed = bits;
+    while trimmed.len() > 64 && trimmed[0] == b'0' {
+        trimmed = &trimmed[1..];
+    }
+    if trimmed.len() > 64 {
+        return Err(SqlError::syntax(
+            "Bit literal exceeds maximum width of 64 bits",
+            Some(Span::new(start, end, line, col)),
+        ));
+    }
+    let mut value = 0u64;
+    for &b in trimmed {
+        match b {
+            b'0' => value <<= 1,
+            b'1' => value = (value << 1) | 1,
+            _ => {
+                return Err(SqlError::syntax(
+                    "Invalid digit inside bit literal (expected '0' or '1')",
+                    Some(Span::new(start, end, line, col)),
+                ));
+            }
+        }
+    }
+    Ok(TokenKind::BitLit(value, trimmed.len().max(1) as u8))
+}
+
 pub fn decode_hex_digits(hex: &[u8], allow_odd: bool) -> Option<Vec<u8>> {
     #[inline]
     fn nibble(b: u8) -> Option<u8> {
