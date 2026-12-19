@@ -486,6 +486,16 @@ impl SqlError {
         )
     }
 
+    pub fn secure_transport_required() -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            3159,
+            "HY000",
+            "Connections using insecure transport are prohibited while --tls-require-client-cert is ON.",
+            None,
+        )
+    }
+
     pub fn option_prevents_statement(option: &str) -> Self {
         Self::new(
             ErrorCategory::Unsupported,

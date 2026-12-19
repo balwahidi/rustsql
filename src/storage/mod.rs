@@ -1207,6 +1207,10 @@ impl PersistentStore {
         self.latest_entries_for_writer().get(name)
     }
 
+    pub fn latest_entries(&self) -> &BTreeMap<String, CatalogEntry> {
+        self.latest_entries_for_writer().as_ref()
+    }
+
     pub fn set_checkpoint_wal_bytes(&self, bytes: u64) {
         self.wal.set_checkpoint_wal_bytes(bytes);
     }

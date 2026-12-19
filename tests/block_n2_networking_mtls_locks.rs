@@ -746,7 +746,8 @@ fn host_acls_cidr_precedence_no_fallback_and_auth_v1_v2_v3() {
     let (_, wild_lines) = reloaded.show_grants("app", Some("%"), None).unwrap();
     assert!(!wild_lines[0].contains("REQUIRE"));
 
-    // 6. V2 file skips legacy V1 conflict checks and upgrades to V3 on write.
+    // 6. Real V2 file (no trailing RequireTls section) skips legacy V1 conflict checks and upgrades
+    //    to V3 on write, while raw V3 -> V2 header rewrite fails closed!
     let v2_dir = TempDirGuard::new("auth_v2");
     let v2_path = v2_dir.path().join("rustsql.auth");
     let mut sess = Session::new();
@@ -767,9 +768,35 @@ fn host_acls_cidr_precedence_no_fallback_and_auth_v1_v2_v3() {
             None,
         )
         .unwrap();
-    let mut bytes = fs::read(&v2_path).unwrap();
-    bytes[8..12].copy_from_slice(&AUTH_FILE_VERSION_V2.to_le_bytes());
-    fs::write(&v2_path, &bytes).unwrap();
+    // Raw V3 -> V2 version rewrite MUST fail closed (trailing RequireTls bytes rejected in V2).
+    let mut downgraded_v2 = fs::read(&v2_path).unwrap();
+    downgraded_v2[8..12].copy_from_slice(&AUTH_FILE_VERSION_V2.to_le_bytes());
+    let bad_v2_path = v2_dir.path().join("bad_v2.auth");
+    fs::write(&bad_v2_path, &downgraded_v2).unwrap();
+    assert!(AccountStore::open_existing(&bad_v2_path).is_err());
+
+    // Build a genuine V2 file by stripping the trailing V3 RequireTls section (u32 count=1 + 1 byte None).
+    let full_v3 = fs::read(&v2_path).unwrap();
+    let body_v2 = &full_v3[20..full_v3.len() - 5];
+    let mut real_v2 = Vec::with_capacity(20 + body_v2.len());
+    real_v2.extend_from_slice(b"RSQLAUTH");
+    real_v2.extend_from_slice(&AUTH_FILE_VERSION_V2.to_le_bytes());
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in body_v2 {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc = !crc;
+    real_v2.extend_from_slice(&crc.to_le_bytes());
+    real_v2.extend_from_slice(&(body_v2.len() as u32).to_le_bytes());
+    real_v2.extend_from_slice(body_v2);
+    fs::write(&v2_path, &real_v2).unwrap();
     let opened_v2 = AccountStore::open_existing(&v2_path).unwrap();
     assert_eq!(opened_v2.format_version(), AUTH_FILE_VERSION_V2);
     assert!(
@@ -1029,7 +1056,8 @@ fn sql_mtls_require_ssl_x509_issuer_subject_coexist_and_strict_mode() {
     assert!(WireClient::connect(port, "u_dn", "pw4", "appdb", Some(tls_rogue), false).is_err());
     srv.shutdown();
 
-    // 2. Strict mode (`tls_require_client_cert = true`) rejects TLS clients without a cert.
+    // 2. Strict mode (`tls_require_client_cert = true`) rejects BOTH plaintext clients (3159)
+    //    and TLS clients without a cert.
     let mut strict_srv = LoopbackServer::bind(
         ServerConfig::new(0, "root", "rootpw", "appdb")
             .with_tls_files(&srv_crt, &srv_key)
@@ -1038,6 +1066,13 @@ fn sql_mtls_require_ssl_x509_issuer_subject_coexist_and_strict_mode() {
     )
     .unwrap();
     let sp = strict_srv.port();
+    let plain_err = WireClient::connect(sp, "root", "rootpw", "appdb", None, false)
+        .err()
+        .expect("plaintext client must be rejected when tls_require_client_cert is ON");
+    assert!(
+        plain_err.starts_with("ERR 3159:"),
+        "expected ERR 3159, got: {plain_err}"
+    );
     assert!(WireClient::connect(sp, "root", "rootpw", "appdb", Some(tls_no_cert), false).is_err());
     WireClient::connect(sp, "root", "rootpw", "appdb", Some(tls_c1), false)
         .unwrap()
@@ -1130,11 +1165,31 @@ fn replication_privileges_mtls_and_live_require_tightening() {
     mon.expect_err("PROMOTE REPLICA", 1227);
     mon.quit();
 
-    // Dedicated REPLICATION SLAVE + REQUIRE X509 user (NO SUPER!).
+    // Consecutive `AND AND` in REQUIRE clause must be rejected.
+    admin.expect_err(
+        &format!(
+            "CREATE USER 'badand'@'127.0.0.1' IDENTIFIED BY 'pw' REQUIRE ISSUER '{EXPECTED_ISSUER}' AND AND SUBJECT '{CLIENT1_SUBJECT}'"
+        ),
+        1064,
+    );
+
+    // Dedicated REPLICATION SLAVE + REQUIRE X509 user (NO SUPER, NO REPLICATION CLIENT!).
     admin.exec_ok(&format!(
         "CREATE USER 'repl'@'127.0.0.1' IDENTIFIED BY 'replpw' REQUIRE ISSUER '{EXPECTED_ISSUER}' AND SUBJECT '{CLIENT1_SUBJECT}'"
     ));
     admin.exec_ok("GRANT REPLICATION SLAVE ON *.* TO 'repl'@'127.0.0.1'");
+    let mut slave_only = WireClient::connect(
+        sql_port,
+        "repl",
+        "replpw",
+        "appdb",
+        Some(tls_c1.clone()),
+        false,
+    )
+    .unwrap();
+    slave_only.expect_err("SHOW REPLICA STATUS", 1227);
+    slave_only.expect_err("SHOW REPLICAS", 1227);
+    slave_only.quit();
 
     // Read primary timeline ID for raw replication auth checks.
     let tid_hex = admin.query_rows("SHOW REPLICA STATUS")[0][4]
@@ -1225,61 +1280,79 @@ fn replication_privileges_mtls_and_live_require_tightening() {
     ));
     admin.exec_ok("INSERT INTO r_items VALUES (2, 'trigger-check')");
 
-    let mut saw_error = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let mut hdr = [0u8; 5];
-        match active_stream.read_exact(&mut hdr) {
-            Ok(()) => {
-                let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-                let mut body = vec![0u8; len];
-                active_stream.read_exact(&mut body).unwrap();
-                if hdr[0] == 4 {
-                    // FRAME_ERROR
-                    assert_eq!(body[0], ReplErrorCode::Forbidden as u8);
-                    saw_error = true;
+    let wait_stream_terminated = |stream: &mut ClientStream, label: &str| {
+        if let ClientStream::Tls(ts) = stream {
+            let _ = ts.sock.set_read_timeout(Some(Duration::from_millis(250)));
+        }
+        let mut saw_termination = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let mut hdr = [0u8; 5];
+            match stream.read_exact(&mut hdr) {
+                Ok(()) => {
+                    let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                    let mut body = vec![0u8; len];
+                    stream.read_exact(&mut body).unwrap();
+                    if hdr[0] == 4 {
+                        assert_eq!(body[0], ReplErrorCode::Forbidden as u8, "{label}");
+                        saw_termination = true;
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    saw_termination = true;
                     break;
                 }
-            }
-            Err(_) => {
-                saw_error = true;
-                break;
+                Err(e) => panic!("{label}: unexpected stream error: {e}"),
             }
         }
-    }
-    assert!(
-        saw_error,
-        "live ALTER USER REQUIRE tightening must terminate replication stream"
+        assert!(
+            saw_termination,
+            "{label}: timed out waiting for disconnect/FRAME_ERROR"
+        );
+    };
+
+    wait_stream_terminated(
+        &mut active_stream,
+        "live ALTER USER REQUIRE tightening must terminate replication stream",
     );
 
     // Now client2 connects, then mid-stream REVOKE REPLICATION SLAVE disconnects it!
-    let mut stream2 = try_repl_auth("repl", "replpw", tls_c2).expect("client2 after ALTER USER");
+    let mut stream2 =
+        try_repl_auth("repl", "replpw", tls_c2.clone()).expect("client2 after ALTER USER");
     admin.exec_ok("REVOKE REPLICATION SLAVE ON *.* FROM 'repl'@'127.0.0.1'");
     admin.exec_ok("INSERT INTO r_items VALUES (3, 'after-revoke')");
-    let mut saw_revoke = false;
-    let deadline2 = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline2 {
-        let mut hdr = [0u8; 5];
-        match stream2.read_exact(&mut hdr) {
-            Ok(()) => {
-                let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-                let mut body = vec![0u8; len];
-                stream2.read_exact(&mut body).unwrap();
-                if hdr[0] == 4 {
-                    assert_eq!(body[0], ReplErrorCode::Forbidden as u8);
-                    saw_revoke = true;
-                    break;
-                }
-            }
-            Err(_) => {
-                saw_revoke = true;
-                break;
-            }
-        }
-    }
-    assert!(
-        saw_revoke,
-        "mid-stream REVOKE REPLICATION SLAVE must terminate stream"
+    wait_stream_terminated(
+        &mut stream2,
+        "mid-stream REVOKE REPLICATION SLAVE must terminate stream",
+    );
+
+    // Adding a more-specific denying account for the peer IP kicks a stream matched on a CIDR account!
+    admin.exec_ok("DROP USER 'repl'@'127.0.0.1'");
+    admin.exec_ok("CREATE USER 'repl'@'127.0.0.0/8' IDENTIFIED BY 'replpw'");
+    admin.exec_ok("GRANT REPLICATION SLAVE ON *.* TO 'repl'@'127.0.0.0/8'");
+    let mut stream3 = try_repl_auth("repl", "replpw", tls_c2).expect("CIDR repl stream");
+    admin.exec_ok("CREATE USER 'repl'@'127.0.0.1' IDENTIFIED BY 'otherpw'");
+    admin.exec_ok("INSERT INTO r_items VALUES (4, 'after-shadow')");
+    wait_stream_terminated(
+        &mut stream3,
+        "more-specific denying account must kick active CIDR replication stream",
     );
 
     admin.quit();
@@ -1443,8 +1516,13 @@ fn cross_session_lock_tables_all_entry_points_and_cleanup() {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     c.exec_ok("LOCK TABLES t2 WRITE");
     let flag_setter = Arc::clone(&cancel_flag);
+    let mgr_for_wait = Arc::clone(cat.table_lock_mgr());
     let canceller = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while mgr_for_wait.active_waiters() == 0 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(mgr_for_wait.active_waiters() >= 1, "waiter never queued");
         flag_setter.store(true, Ordering::Release);
     });
     let mut waiter = Session::with_shared_catalog(
@@ -1491,6 +1569,124 @@ fn cross_session_lock_tables_all_entry_points_and_cleanup() {
         QueryOutput::Exec { .. }
     ));
     let _ = Value::Null;
+    b.quit();
+    c.quit();
+    srv.shutdown();
+}
+
+#[test]
+fn round1_audit_lock_tables_privs_readonly_fk_views_and_ddl_deadlocks() {
+    let dir = TempDirGuard::new("n2_r1_locks");
+    let mut srv = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "pw", "appdb")
+            .with_data_dir(dir.path())
+            .with_local_infile(true),
+    )
+    .unwrap();
+    let port = srv.port();
+    let mut a = WireClient::connect(port, "root", "pw", "appdb", None, true).unwrap();
+    let mut b = WireClient::connect(port, "root", "pw", "appdb", None, true).unwrap();
+    let mut c = WireClient::connect(port, "root", "pw", "appdb", None, true).unwrap();
+
+    a.exec_ok("CREATE TABLE t1 (id INT PRIMARY KEY, v VARCHAR(32))");
+    a.exec_ok("CREATE TABLE t2 (id INT PRIMARY KEY, v VARCHAR(32))");
+    a.exec_ok("CREATE TABLE parent (id INT PRIMARY KEY)");
+    a.exec_ok(
+        "CREATE TABLE child (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE)",
+    );
+    a.exec_ok("CREATE VIEW v1 AS SELECT id, v FROM t1");
+    a.exec_ok("INSERT INTO t1 VALUES (1, 'one')");
+    a.exec_ok("INSERT INTO t2 VALUES (1, 'two')");
+    a.exec_ok("INSERT INTO parent VALUES (1)");
+    a.exec_ok("INSERT INTO child VALUES (10, 1)");
+    b.exec_ok("SET SESSION innodb_lock_wait_timeout = 1");
+    c.exec_ok("SET SESSION innodb_lock_wait_timeout = 1");
+
+    // 1. LOCK TABLES v1 WRITE enforces base-table SELECT + UPDATE privileges (1142).
+    a.exec_ok("CREATE USER 'vuser'@'127.0.0.1' IDENTIFIED BY 'vpw'");
+    a.exec_ok("GRANT SELECT, UPDATE ON appdb.v1 TO 'vuser'@'127.0.0.1'");
+    let mut vu = WireClient::connect(port, "vuser", "vpw", "appdb", None, false).unwrap();
+    vu.expect_err("LOCK TABLES v1 READ", 1142);
+    vu.expect_err("LOCK TABLES v1 WRITE", 1142);
+    a.exec_ok("GRANT SELECT ON appdb.t1 TO 'vuser'@'127.0.0.1'");
+    vu.exec_ok("LOCK TABLES v1 READ");
+    vu.exec_ok("UNLOCK TABLES");
+    vu.expect_err("LOCK TABLES v1 WRITE", 1142);
+    vu.quit();
+
+    // 2. read_only / super_read_only blocks LOCK TABLES ... WRITE (1290), allows READ.
+    a.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    a.exec_ok("CREATE USER 'ro_u'@'127.0.0.1' IDENTIFIED BY 'ropw'");
+    a.exec_ok("GRANT SELECT, UPDATE ON appdb.* TO 'ro_u'@'127.0.0.1'");
+    a.exec_ok("SET GLOBAL read_only = ON");
+    let mut ro_u = WireClient::connect(port, "ro_u", "ropw", "appdb", None, false).unwrap();
+    ro_u.exec_ok("LOCK TABLES t1 READ");
+    ro_u.exec_ok("UNLOCK TABLES");
+    ro_u.expect_err("LOCK TABLES t1 WRITE", 1290);
+    ro_u.quit();
+    a.exec_ok("SET GLOBAL super_read_only = ON");
+    a.exec_ok("LOCK TABLES t1 READ");
+    a.exec_ok("UNLOCK TABLES");
+    a.expect_err("LOCK TABLES t1 WRITE", 1290);
+    a.exec_ok("SET GLOBAL super_read_only = OFF");
+    a.exec_ok("SET GLOBAL read_only = OFF");
+
+    // 3. autocommit = 0 + LOCK TABLES WRITE + INSERT + UNLOCK TABLES + ROLLBACK commits on UNLOCK.
+    a.exec_ok("SET autocommit = 0");
+    a.exec_ok("LOCK TABLES t1 WRITE");
+    a.exec_ok("INSERT INTO t1 VALUES (2, 'committed')");
+    a.exec_ok("UNLOCK TABLES");
+    a.exec_ok("ROLLBACK");
+    a.exec_ok("SET autocommit = 1");
+    assert_eq!(
+        b.query_rows("SELECT v FROM t1 WHERE id = 2"),
+        vec![vec![Some("committed".to_owned())]]
+    );
+
+    // 4. SELECT * FROM v1 FOR UPDATE is blocked by LOCK TABLES t1 READ (1205).
+    a.exec_ok("LOCK TABLES t1 READ");
+    b.expect_err("SELECT * FROM v1 FOR UPDATE", 1205);
+    a.exec_ok("UNLOCK TABLES");
+
+    // 5. LOCK TABLES v1 READ, v1 WRITE upgrades t1 to WRITE (blocks reader b with 1205).
+    a.exec_ok("LOCK TABLES v1 READ, v1 WRITE");
+    a.exec_ok("INSERT INTO t1 VALUES (3, 'via-upgrade')");
+    b.expect_err("SELECT * FROM t1", 1205);
+    a.exec_ok("UNLOCK TABLES");
+
+    // 6. Foreign-key ON DELETE CASCADE blocked by LOCK TABLES child WRITE (1205).
+    a.exec_ok("LOCK TABLES child WRITE");
+    b.expect_err("DELETE FROM parent WHERE id = 1", 1205);
+    a.exec_ok("UNLOCK TABLES");
+
+    // 7. LOAD DATA LOCAL INFILE lock check runs BEFORE validation: READ -> 1099, unlocked -> 1100.
+    a.exec_ok("LOCK TABLES t1 READ");
+    a.expect_err(
+        "LOAD DATA LOCAL INFILE 'x.csv' INTO TABLE t1 (no_such_col)",
+        1099,
+    );
+    a.expect_err("LOAD DATA LOCAL INFILE 'x.csv' INTO TABLE t2", 1100);
+    a.exec_ok("UNLOCK TABLES");
+
+    // 8. DDL against open BEGIN; SELECT * FROM unrelated times out cleanly with 1205 (no hang).
+    a.exec_ok("BEGIN");
+    let _ = a.query_rows("SELECT * FROM t2");
+    b.expect_err("CREATE TABLE t3 (id INT PRIMARY KEY)", 1205);
+    b.expect_err("ALTER TABLE t1 ADD COLUMN extra INT", 1205);
+    b.expect_err("DROP TABLE t1", 1205);
+    a.exec_ok("ROLLBACK");
+
+    // 9. AB-BA deadlock: B holds LOCK TABLES t1 WRITE and runs ALTER TABLE t1, while C holds
+    //    L0::read (BEGIN; SELECT * FROM t2) and requests SELECT * FROM t1 -> breaks with 1205.
+    b.exec_ok("LOCK TABLES t1 WRITE");
+    c.exec_ok("BEGIN");
+    let _ = c.query_rows("SELECT * FROM t2");
+    b.expect_err("ALTER TABLE t1 ADD COLUMN extra INT", 1205);
+    c.expect_err("SELECT * FROM t1", 1205);
+    c.exec_ok("ROLLBACK");
+    b.exec_ok("UNLOCK TABLES");
+
+    a.quit();
     b.quit();
     c.quit();
     srv.shutdown();

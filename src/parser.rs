@@ -4231,7 +4231,7 @@ impl<'a> Parser<'a> {
         let mut first = true;
         loop {
             if self.consume_kw("AND")? {
-                if first && !allow_initial_and {
+                if need_clause || (first && !allow_initial_and) {
                     return Err(self.unexpected_token("ISSUER or SUBJECT"));
                 }
                 need_clause = true;
@@ -4250,12 +4250,8 @@ impl<'a> Parser<'a> {
                 let TokenKind::StrLit(s) = tok.kind else {
                     unreachable!();
                 };
-                if s.is_empty() {
-                    return Err(SqlError::syntax(
-                        "REQUIRE ISSUER value must not be empty",
-                        Some(tok.span),
-                    ));
-                }
+                crate::auth::validate_dn_string(&s, "REQUIRE ISSUER")
+                    .map_err(|msg| SqlError::syntax(msg, Some(tok.span)))?;
                 issuer = Some(s.into_owned());
                 need_clause = false;
             } else if self.consume_kw("SUBJECT")? {
@@ -4271,12 +4267,8 @@ impl<'a> Parser<'a> {
                 let TokenKind::StrLit(s) = tok.kind else {
                     unreachable!();
                 };
-                if s.is_empty() {
-                    return Err(SqlError::syntax(
-                        "REQUIRE SUBJECT value must not be empty",
-                        Some(tok.span),
-                    ));
-                }
+                crate::auth::validate_dn_string(&s, "REQUIRE SUBJECT")
+                    .map_err(|msg| SqlError::syntax(msg, Some(tok.span)))?;
                 subject = Some(s.into_owned());
                 need_clause = false;
             } else if need_clause {

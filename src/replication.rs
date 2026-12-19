@@ -1319,6 +1319,7 @@ fn serve_primary_replica(
                         if !accounts.verify_replication_unchanged(
                             &authed.username,
                             &authed.host,
+                            Some(peer_ip),
                             &auth_stage2,
                             is_tls,
                             client_cert_info.as_ref(),
@@ -1409,6 +1410,7 @@ fn serve_primary_replica(
         if !accounts.verify_replication_unchanged(
             &authed.username,
             &authed.host,
+            Some(peer_ip),
             &auth_stage2,
             is_tls,
             client_cert_info.as_ref(),

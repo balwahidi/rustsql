@@ -30,6 +30,25 @@ pub const AUTH_FILE_VERSION_V2: u32 = 2;
 /// Current auth file format version with exact-case table-level grants and trailing `RequireTls`.
 pub const AUTH_FILE_VERSION: u32 = 3;
 
+/// Maximum permitted byte length of an X.509 `REQUIRE ISSUER` / `REQUIRE SUBJECT` DN string.
+pub const MAX_DN_LEN: usize = 1024;
+
+/// Validates an X.509 DN string for `REQUIRE ISSUER` / `REQUIRE SUBJECT` and `rustsql.auth` V3.
+pub fn validate_dn_string(s: &str, label: &str) -> Result<(), String> {
+    if s.is_empty() {
+        return Err(format!("{label} value must not be empty"));
+    }
+    if s.len() > MAX_DN_LEN {
+        return Err(format!(
+            "{label} value exceeds maximum length of {MAX_DN_LEN} bytes"
+        ));
+    }
+    if s.chars().any(char::is_control) {
+        return Err(format!("{label} value must not contain control characters"));
+    }
+    Ok(())
+}
+
 /// Default loopback host used when `@'host'` is omitted in account DDL.
 pub const DEFAULT_ACCOUNT_HOST: &str = "127.0.0.1";
 
@@ -198,10 +217,10 @@ impl Privilege {
         Ok(mask)
     }
 
-    /// Formats the non-`GRANT_OPTION` privileges for `SHOW GRANTS` output.
+    /// Formats the non-`GRANT_OPTION` privileges using global scope semantics (consistent with
+    /// `format_grant_list_for_scope(true)`).
     pub fn format_grant_list(self) -> String {
-        let is_global = (self.0 & Self::GLOBAL_ONLY.0) != 0;
-        self.format_grant_list_for_scope(is_global)
+        self.format_grant_list_for_scope(true)
     }
 
     /// Scope-aware formatter distinguishing object `ALL_OBJECT` from global `ALL`.
@@ -366,9 +385,6 @@ impl RequireTls {
 
     /// Formats the trailing `REQUIRE ...` clause for `SHOW GRANTS` (empty for `RequireTls::None`).
     pub fn format_sql_clause(&self) -> String {
-        fn escape_sq(s: &str) -> String {
-            s.replace('\\', "\\\\").replace('\'', "\\'")
-        }
         match self {
             Self::None => String::new(),
             Self::Ssl => " REQUIRE SSL".to_owned(),
@@ -379,21 +395,40 @@ impl RequireTls {
             Self::X509 {
                 issuer: Some(i),
                 subject: None,
-            } => format!(" REQUIRE ISSUER '{}'", escape_sq(i)),
+            } => format!(" REQUIRE ISSUER '{}'", escape_sql_single_quoted(i)),
             Self::X509 {
                 issuer: None,
                 subject: Some(s),
-            } => format!(" REQUIRE SUBJECT '{}'", escape_sq(s)),
+            } => format!(" REQUIRE SUBJECT '{}'", escape_sql_single_quoted(s)),
             Self::X509 {
                 issuer: Some(i),
                 subject: Some(s),
             } => format!(
                 " REQUIRE ISSUER '{}' AND SUBJECT '{}'",
-                escape_sq(i),
-                escape_sq(s)
+                escape_sql_single_quoted(i),
+                escape_sql_single_quoted(s)
             ),
         }
     }
+}
+
+fn escape_sql_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_sql_backtick(s: &str) -> String {
+    s.replace('`', "``")
 }
 
 /// Strictly bounded pure-Rust ASN.1 DER TLV reader (rejects BER indefinite lengths and truncation).
@@ -436,6 +471,23 @@ fn read_der_tlv<'a>(data: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
     Some((tag, val))
 }
 
+fn decode_oid_subid(bytes: &[u8], pos: &mut usize) -> Option<u128> {
+    let first = *bytes.get(*pos)?;
+    // Reject non-minimal leading 0x80 continuation byte (X.690 §8.19.2).
+    if first == 0x80 {
+        return None;
+    }
+    let mut val: u128 = 0;
+    loop {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        val = val.checked_shl(7)?.checked_add(u128::from(byte & 0x7F))?;
+        if (byte & 0x80) == 0 {
+            return Some(val);
+        }
+    }
+}
+
 fn format_der_oid(oid: &[u8]) -> Option<String> {
     match oid {
         [0x55, 0x04, 0x06] => Some("C".to_owned()),
@@ -449,28 +501,18 @@ fn format_der_oid(oid: &[u8]) -> Option<String> {
             if oid.is_empty() {
                 return None;
             }
-            let first = u32::from(oid[0]);
+            let mut pos = 0usize;
+            let first = decode_oid_subid(oid, &mut pos)?;
             let (a, b) = if first < 40 {
-                (0u32, first)
+                (0u128, first)
             } else if first < 80 {
-                (1u32, first - 40)
+                (1u128, first - 40)
             } else {
-                (2u32, first - 80)
+                (2u128, first - 80)
             };
             let mut parts = vec![a.to_string(), b.to_string()];
-            let mut val: u128 = 0;
-            let mut in_arc = false;
-            for &byte in &oid[1..] {
-                in_arc = true;
-                val = val.checked_shl(7)?.checked_add(u128::from(byte & 0x7F))?;
-                if (byte & 0x80) == 0 {
-                    parts.push(val.to_string());
-                    val = 0;
-                    in_arc = false;
-                }
-            }
-            if in_arc {
-                return None;
+            while pos < oid.len() {
+                parts.push(decode_oid_subid(oid, &mut pos)?.to_string());
             }
             Some(parts.join("."))
         }
@@ -503,10 +545,22 @@ fn decode_x509_attr_value(tag: u8, val: &[u8]) -> Option<String> {
         }
         _ => return None,
     };
-    if s.contains('\0') {
+    if s.chars().any(char::is_control) {
         return None;
     }
     Some(s)
+}
+
+fn escape_dn_attr_value(value: &str, out: &mut String) {
+    for ch in value.chars() {
+        match ch {
+            '\\' | '/' | '=' | '+' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
 }
 
 fn parse_x509_name_slash(name_der: &[u8]) -> Option<String> {
@@ -514,10 +568,11 @@ fn parse_x509_name_slash(name_der: &[u8]) -> Option<String> {
     let mut out = String::new();
     while pos < name_der.len() {
         let (rdn_tag, rdn_val) = read_der_tlv(name_der, &mut pos)?;
-        if rdn_tag != 0x31 {
+        if rdn_tag != 0x31 || rdn_val.is_empty() {
             return None;
         }
         let mut rpos = 0usize;
+        let mut first_in_rdn = true;
         while rpos < rdn_val.len() {
             let (atv_tag, atv_val) = read_der_tlv(rdn_val, &mut rpos)?;
             if atv_tag != 0x30 {
@@ -534,10 +589,11 @@ fn parse_x509_name_slash(name_der: &[u8]) -> Option<String> {
             }
             let key = format_der_oid(oid_val)?;
             let value = decode_x509_attr_value(str_tag, str_val)?;
-            out.push('/');
+            out.push(if first_in_rdn { '/' } else { '+' });
+            first_in_rdn = false;
             out.push_str(&key);
             out.push('=');
-            out.push_str(&value);
+            escape_dn_attr_value(&value, &mut out);
         }
     }
     if out.is_empty() { None } else { Some(out) }
@@ -560,8 +616,16 @@ pub fn parse_x509_cert_dn_info(cert_der: &[u8]) -> Option<ClientCertInfo> {
 
     let mut tbs_pos = 0usize;
     let (mut tag, mut val) = read_der_tlv(tbs_val, &mut tbs_pos)?;
-    // Optional explicit [0] version tag
+    // Optional explicit [0] version tag (RFC 5280: v2 = 1, v3 = 2; v1 = 0 must be omitted).
     if tag == 0xA0 {
+        let mut vpos = 0usize;
+        let (ver_tag, ver_val) = read_der_tlv(val, &mut vpos)?;
+        if ver_tag != 0x02 || vpos != val.len() || ver_val.len() != 1 {
+            return None;
+        }
+        if !matches!(ver_val[0], 1 | 2) {
+            return None;
+        }
         (tag, val) = read_der_tlv(tbs_val, &mut tbs_pos)?;
     }
     // serialNumber INTEGER
@@ -586,6 +650,40 @@ pub fn parse_x509_cert_dn_info(cert_der: &[u8]) -> Option<ClientCertInfo> {
     // subject Name SEQUENCE
     let (subject_tag, subject_der) = read_der_tlv(tbs_val, &mut tbs_pos)?;
     if subject_tag != 0x30 {
+        return None;
+    }
+    // subjectPublicKeyInfo SubjectPublicKeyInfo SEQUENCE
+    let (spki_tag, _) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    // Optional trailing TBSCertificate fields in strict tag order:
+    // [1] issuerUniqueID (0x81), [2] subjectUniqueID (0x82), [3] extensions (0xA3).
+    let mut min_next_order = 0u8;
+    while tbs_pos < tbs_val.len() {
+        let (opt_tag, _) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+        let order = match opt_tag {
+            0x81 => 1u8,
+            0x82 => 2u8,
+            0xA3 => 3u8,
+            _ => return None,
+        };
+        if order <= min_next_order {
+            return None;
+        }
+        min_next_order = order;
+    }
+    // Certificate signatureAlgorithm AlgorithmIdentifier SEQUENCE
+    let (cert_sig_alg_tag, _) = read_der_tlv(cert_val, &mut cert_pos)?;
+    if cert_sig_alg_tag != 0x30 {
+        return None;
+    }
+    // Certificate signatureValue BIT STRING
+    let (cert_sig_val_tag, cert_sig_val) = read_der_tlv(cert_val, &mut cert_pos)?;
+    if cert_sig_val_tag != 0x03 || cert_sig_val.is_empty() || cert_sig_val[0] > 7 {
+        return None;
+    }
+    if cert_pos != cert_val.len() {
         return None;
     }
 
@@ -625,6 +723,11 @@ fn parse_cidr_pattern(pattern: &str) -> Result<(IpAddr, u8), String> {
     match addr {
         IpAddr::V4(_) => {
             if mask_part.bytes().all(|b| b.is_ascii_digit()) {
+                if mask_part.len() > 1 && mask_part.starts_with('0') {
+                    return Err(format!(
+                        "leading zero in IPv4 prefix length '{mask_part}' in '{pattern}'"
+                    ));
+                }
                 let prefix: u8 = mask_part.parse().map_err(|_| {
                     format!("invalid IPv4 prefix length '{mask_part}' in '{pattern}'")
                 })?;
@@ -652,6 +755,11 @@ fn parse_cidr_pattern(pattern: &str) -> Result<(IpAddr, u8), String> {
             if !mask_part.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!(
                     "invalid IPv6 prefix length '{mask_part}' in '{pattern}'"
+                ));
+            }
+            if mask_part.len() > 1 && mask_part.starts_with('0') {
+                return Err(format!(
+                    "leading zero in IPv6 prefix length '{mask_part}' in '{pattern}'"
                 ));
             }
             let prefix: u8 = mask_part
@@ -742,14 +850,17 @@ pub fn host_match_precedence(pattern: &str, peer_ip: IpAddr) -> Option<(u8, u32,
     // Tier 2: CIDR / IPv4 netmask (`/32 > /24 > ... > /0`).
     if pattern.contains('/') {
         let (net_ip, prefix) = parse_cidr_pattern(pattern).ok()?;
-        let matched = match (net_ip, norm_peer) {
+        let (matched, effective_prefix) = match (net_ip, norm_peer) {
             (IpAddr::V4(net_v4), IpAddr::V4(peer_v4)) => {
                 let mask = if prefix == 0 {
                     0u32
                 } else {
                     u32::MAX << (32 - prefix)
                 };
-                (u32::from(peer_v4) & mask) == (u32::from(net_v4) & mask)
+                (
+                    (u32::from(peer_v4) & mask) == (u32::from(net_v4) & mask),
+                    u32::from(prefix),
+                )
             }
             (IpAddr::V6(net_v6), IpAddr::V4(peer_v4)) => {
                 if let Some(net_mapped) = net_v6.to_ipv4_mapped()
@@ -761,9 +872,12 @@ pub fn host_match_precedence(pattern: &str, peer_ip: IpAddr) -> Option<(u8, u32,
                     } else {
                         u32::MAX << (32 - v4_prefix)
                     };
-                    (u32::from(peer_v4) & mask) == (u32::from(net_mapped) & mask)
+                    (
+                        (u32::from(peer_v4) & mask) == (u32::from(net_mapped) & mask),
+                        u32::from(v4_prefix),
+                    )
                 } else {
-                    false
+                    (false, 0)
                 }
             }
             (IpAddr::V6(net_v6), IpAddr::V6(peer_v6)) => {
@@ -772,11 +886,14 @@ pub fn host_match_precedence(pattern: &str, peer_ip: IpAddr) -> Option<(u8, u32,
                 } else {
                     u128::MAX << (128 - prefix)
                 };
-                (u128::from(peer_v6) & mask) == (u128::from(net_v6) & mask)
+                (
+                    (u128::from(peer_v6) & mask) == (u128::from(net_v6) & mask),
+                    u32::from(prefix),
+                )
             }
-            (IpAddr::V4(_), IpAddr::V6(_)) => false,
+            (IpAddr::V4(_), IpAddr::V6(_)) => (false, 0),
         };
-        return matched.then_some((2, u32::from(prefix), pattern.len(), pattern));
+        return matched.then_some((2, effective_prefix, pattern.len(), pattern));
     }
 
     // Tier 0: "%" catch-all (including repeated "%%").
@@ -917,7 +1034,11 @@ impl Account {
 
     pub fn render_grants(&self) -> Vec<String> {
         let mut out = Vec::new();
-        let user_spec = format!("'{}'@'{}'", self.username, self.host);
+        let user_spec = format!(
+            "'{}'@'{}'",
+            escape_sql_single_quoted(&self.username),
+            escape_sql_single_quoted(&self.host)
+        );
 
         let global_list = self.global_privs.format_grant_list_for_scope(true);
         let global_grant_opt = if self.global_privs.contains(Privilege::GRANT_OPTION) {
@@ -940,7 +1061,10 @@ impl Account {
             } else {
                 ""
             };
-            out.push(format!("GRANT {list} ON `{db}`.* TO {user_spec}{opt}"));
+            out.push(format!(
+                "GRANT {list} ON `{}`.* TO {user_spec}{opt}",
+                escape_sql_backtick(db)
+            ));
         }
 
         for ((db, tbl), &privs) in &self.table_privs {
@@ -954,7 +1078,9 @@ impl Account {
                 ""
             };
             out.push(format!(
-                "GRANT {list} ON `{db}`.`{tbl}` TO {user_spec}{opt}"
+                "GRANT {list} ON `{}`.`{}` TO {user_spec}{opt}",
+                escape_sql_backtick(db),
+                escape_sql_backtick(tbl)
             ));
         }
 
@@ -990,7 +1116,7 @@ impl fmt::Display for LegacyTableGrantConflict {
             "'{}'@'{}': legacy grant {} ON `{}`.`{}` matches catalog object(s): {}",
             self.username,
             self.host,
-            self.privileges.format_grant_list(),
+            self.privileges.format_grant_list_for_scope(false),
             self.grant_db,
             self.grant_table,
             objects
@@ -1065,7 +1191,7 @@ impl AccountStore {
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
 
         let existed = path.exists();
-        let (mut accounts, format_version) = if existed {
+        let (mut accounts, mut format_version) = if existed {
             let bytes = fs::read(&path)?;
             decode_accounts(&bytes)?
         } else {
@@ -1076,6 +1202,9 @@ impl AccountStore {
         let seeded = !accounts.contains_key(&key);
         if seeded {
             accounts.insert(key, admin);
+            if format_version == AUTH_FILE_VERSION_V2 {
+                format_version = AUTH_FILE_VERSION;
+            }
         }
 
         if seeded || !existed {
@@ -1215,7 +1344,7 @@ impl AccountStore {
         let conflicts = Self::find_legacy_table_grant_conflicts_locked(&guard, catalog);
         if !conflicts.is_empty() {
             let mut details = String::from(
-                "Legacy rustsql.auth v1 contains table-level grant(s) incompatible with exact-case table grants (v2):\n",
+                "Legacy rustsql.auth v1 contains table-level grant(s) incompatible with exact-case table grants (v3):\n",
             );
             for conflict in &conflicts {
                 details.push_str("  - ");
@@ -1223,7 +1352,7 @@ impl AccountStore {
                 details.push('\n');
             }
             details.push_str(
-                "Run `rustsql auth-upgrade --data-dir <DIR> --clear-conflicting-grants` to remove only these conflicting legacy grants and upgrade rustsql.auth to v2, then reapply the intended exact-case GRANT statements.",
+                "Run `rustsql auth-upgrade --data-dir <DIR> --clear-conflicting-grants` to remove only these conflicting legacy grants and upgrade rustsql.auth to v3, then reapply the intended exact-case GRANT statements.",
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, details));
         }
@@ -1235,7 +1364,7 @@ impl AccountStore {
     }
 
     /// Removes ONLY conflicting legacy V1 table-level grants (never copying privileges to any
-    /// catalog object), upgrades `rustsql.auth` to V2, persists atomically, and returns the
+    /// catalog object), upgrades `rustsql.auth` to V3, persists atomically, and returns the
     /// cleared conflicts so an administrator can reapply the intended exact-case `GRANT`s.
     pub fn clear_conflicting_legacy_table_grants(
         &self,
@@ -1571,12 +1700,14 @@ impl AccountStore {
     }
 
     /// Returns true if the exact `(username, host)` account still exists, still holds global
-    /// `REPLICATION SLAVE` or `SUPER`, still has the exact same `stage2` credential digest, and
-    /// still satisfies `RequireTls` for the active transport/certificate.
+    /// `REPLICATION SLAVE` or `SUPER`, still has the exact same `stage2` credential digest,
+    /// still satisfies `RequireTls` for the active transport/certificate, and (when `peer_ip` is
+    /// provided) is still the highest-precedence host ACL match for that peer.
     pub fn verify_replication_unchanged(
         &self,
         username: &str,
         host: &str,
+        peer_ip: Option<IpAddr>,
         expected_stage2: &[u8; 32],
         tls_active: bool,
         client_cert: Option<&ClientCertInfo>,
@@ -1586,6 +1717,11 @@ impl AccountStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = (username.to_owned(), host.to_owned());
+        if let Some(ip) = peer_ip
+            && Self::find_best_matching_key(&guard.accounts, username, ip).as_ref() != Some(&key)
+        {
+            return false;
+        }
         guard.accounts.get(&key).is_some_and(|a| {
             (a.global_privs.contains(Privilege::REPLICATION_SLAVE)
                 || a.global_privs.contains(Privilege::SUPER))
@@ -1976,7 +2112,8 @@ impl AccountStore {
         if let Some(acct) = guard.accounts.get_mut(&key) {
             match (db, table) {
                 (None, None) => {
-                    // `REVOKE ALL [PRIVILEGES]` clears all global bits and GRANT_OPTION.
+                    // `REVOKE ALL [PRIVILEGES]` clears all global bits in `privs` (object + REPLICATION)
+                    // plus GRANT_OPTION; `SUPER` must be revoked explicitly.
                     let effective_revoke = if privs.contains(Privilege::ALL) {
                         privs | Privilege::GRANT_OPTION
                     } else {
@@ -2101,30 +2238,50 @@ fn write_len_str(out: &mut Vec<u8>, s: &str) {
 }
 
 fn read_u32(data: &[u8], pos: &mut usize) -> io::Result<u32> {
-    if *pos + 4 > data.len() {
+    let end = (*pos).checked_add(4).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "truncated u32 in rustsql.auth")
+    })?;
+    if end > data.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "truncated u32 in rustsql.auth",
         ));
     }
-    let val = u32::from_le_bytes(data[*pos..*pos + 4].try_into().expect("4 bytes"));
-    *pos += 4;
+    let val = u32::from_le_bytes(data[*pos..end].try_into().expect("4 bytes"));
+    *pos = end;
     Ok(val)
 }
 
 fn read_len_str(data: &[u8], pos: &mut usize) -> io::Result<String> {
     let len = read_u32(data, pos)? as usize;
-    if *pos + len > data.len() {
+    let end = (*pos).checked_add(len).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated string in rustsql.auth",
+        )
+    })?;
+    if end > data.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "truncated string in rustsql.auth",
         ));
     }
-    let s = std::str::from_utf8(&data[*pos..*pos + len])
+    let s = std::str::from_utf8(&data[*pos..end])
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in rustsql.auth"))?
         .to_owned();
-    *pos += len;
+    *pos = end;
     Ok(s)
+}
+
+fn decode_privilege_bits(raw: u32, version: u32) -> io::Result<Privilege> {
+    let valid_mask = Privilege::ALL_WITH_GRANT.bits() | Privilege::SUPER.bits();
+    if version >= AUTH_FILE_VERSION && (raw & !valid_mask) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown privilege bits 0x{raw:08X} in rustsql.auth v3"),
+        ));
+    }
+    Ok(Privilege::from_bits(raw))
 }
 
 fn encode_accounts_versioned(
@@ -2210,7 +2367,7 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
     }
     let expected_crc = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes"));
     let body_len = u32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes")) as usize;
-    if 20 + body_len != bytes.len() {
+    if 20usize.checked_add(body_len) != Some(bytes.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "truncated rustsql.auth body",
@@ -2226,42 +2383,89 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
         ));
     }
 
+    const MIN_ACCOUNT_BYTES: usize = 52; // 4 user + 4 host + 32 stage2 + 4 privs + 4 db_cnt + 4 tbl_cnt
+    const MIN_DB_PRIV_BYTES: usize = 8; // 4 db_len + 4 privs
+    const MIN_TBL_PRIV_BYTES: usize = 12; // 4 db_len + 4 tbl_len + 4 privs
+
     let mut pos = 0usize;
     let count = read_u32(body, &mut pos)? as usize;
+    let max_accounts = body.len().saturating_sub(pos) / MIN_ACCOUNT_BYTES;
+    if count > max_accounts {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "account count exceeds rustsql.auth body size",
+        ));
+    }
     let mut accounts = BTreeMap::new();
-    let mut ordered_keys = Vec::with_capacity(count);
+    let mut ordered_keys = Vec::new();
     for _ in 0..count {
         let username = read_len_str(body, &mut pos)?;
         let host = read_len_str(body, &mut pos)?;
-        if pos + 32 > body.len() {
+        let stage2_end = pos.checked_add(32).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated stage2 hash in rustsql.auth",
+            )
+        })?;
+        if stage2_end > body.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "truncated stage2 hash in rustsql.auth",
             ));
         }
         let mut stage2 = [0u8; 32];
-        stage2.copy_from_slice(&body[pos..pos + 32]);
-        pos += 32;
-        let global_privs = Privilege::from_bits(read_u32(body, &mut pos)?);
+        stage2.copy_from_slice(&body[pos..stage2_end]);
+        pos = stage2_end;
+        let global_privs = decode_privilege_bits(read_u32(body, &mut pos)?, version)?;
 
         let db_count = read_u32(body, &mut pos)? as usize;
+        let max_dbs = body.len().saturating_sub(pos) / MIN_DB_PRIV_BYTES;
+        if db_count > max_dbs {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "db_privs count exceeds rustsql.auth body size",
+            ));
+        }
         let mut db_privs = BTreeMap::new();
         for _ in 0..db_count {
             let db = read_len_str(body, &mut pos)?;
-            let p = Privilege::from_bits(read_u32(body, &mut pos)?);
-            db_privs.insert(db, p);
+            let p = decode_privilege_bits(read_u32(body, &mut pos)?, version)?;
+            if db_privs.insert(db, p).is_some() && version >= AUTH_FILE_VERSION {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate db_privs key in rustsql.auth v3",
+                ));
+            }
         }
 
         let tbl_count = read_u32(body, &mut pos)? as usize;
+        let max_tbls = body.len().saturating_sub(pos) / MIN_TBL_PRIV_BYTES;
+        if tbl_count > max_tbls {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "table_privs count exceeds rustsql.auth body size",
+            ));
+        }
         let mut table_privs = BTreeMap::new();
         for _ in 0..tbl_count {
             let db = read_len_str(body, &mut pos)?;
             let tbl = read_len_str(body, &mut pos)?;
-            let p = Privilege::from_bits(read_u32(body, &mut pos)?);
-            table_privs.insert((db, tbl), p);
+            let p = decode_privilege_bits(read_u32(body, &mut pos)?, version)?;
+            if table_privs.insert((db, tbl), p).is_some() && version >= AUTH_FILE_VERSION {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate table_privs key in rustsql.auth v3",
+                ));
+            }
         }
 
         let key = (username.clone(), host.clone());
+        if version >= AUTH_FILE_VERSION_V2 && accounts.contains_key(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate account key in rustsql.auth",
+            ));
+        }
         ordered_keys.push(key.clone());
         accounts.insert(
             key,
@@ -2275,6 +2479,13 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
                 require_tls: RequireTls::None,
             },
         );
+    }
+
+    if version == AUTH_FILE_VERSION_V2 && pos != body.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes in rustsql.auth v2",
+        ));
     }
 
     if version >= AUTH_FILE_VERSION {
@@ -2311,12 +2522,26 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
                         ));
                     }
                     let issuer = if (flags & 0x01) != 0 {
-                        Some(read_len_str(body, &mut pos)?)
+                        let s = read_len_str(body, &mut pos)?;
+                        validate_dn_string(&s, "RequireTls issuer").map_err(|msg| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("{msg} in rustsql.auth v3"),
+                            )
+                        })?;
+                        Some(s)
                     } else {
                         None
                     };
                     let subject = if (flags & 0x02) != 0 {
-                        Some(read_len_str(body, &mut pos)?)
+                        let s = read_len_str(body, &mut pos)?;
+                        validate_dn_string(&s, "RequireTls subject").map_err(|msg| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("{msg} in rustsql.auth v3"),
+                            )
+                        })?;
+                        Some(s)
                     } else {
                         None
                     };
@@ -3557,7 +3782,7 @@ mod tests {
         assert_eq!(fs::read(&auth_path).unwrap(), v1_bytes_before);
 
         // Clearing conflicting grants removes ONLY the 3 conflicting entries, never copies
-        // privileges to either table, preserves `orders`, and upgrades on-disk file to V2.
+        // privileges to either table, preserves `orders`, and upgrades on-disk file to V3.
         let cleared = loaded.clear_conflicting_legacy_table_grants(&cat).unwrap();
         assert_eq!(cleared.len(), 3);
         assert_eq!(loaded.format_version(), AUTH_FILE_VERSION);
@@ -3593,5 +3818,337 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if val.len() < 128 {
+            out.push(val.len() as u8);
+        } else {
+            let len_bytes = val.len().to_be_bytes();
+            let first = len_bytes.iter().position(|&b| b != 0).unwrap();
+            let n = len_bytes.len() - first;
+            out.push(0x80 | (n as u8));
+            out.extend_from_slice(&len_bytes[first..]);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    fn der_atv(oid: &[u8], tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut inner = der_tlv(0x06, oid);
+        inner.extend(der_tlv(tag, val));
+        der_tlv(0x30, &inner)
+    }
+
+    fn der_cert_with_names(
+        version: Option<u8>,
+        issuer_der: &[u8],
+        subject_der: &[u8],
+        sig_unused_bits: u8,
+        extra_tbs: &[u8],
+    ) -> Vec<u8> {
+        let mut tbs = Vec::new();
+        if let Some(v) = version {
+            tbs.extend(der_tlv(0xA0, &der_tlv(0x02, &[v])));
+        }
+        tbs.extend(der_tlv(0x02, &[1])); // serial
+        tbs.extend(der_tlv(0x30, &[])); // sig alg
+        tbs.extend(der_tlv(0x30, issuer_der));
+        tbs.extend(der_tlv(0x30, &[])); // validity
+        tbs.extend(der_tlv(0x30, subject_der));
+        tbs.extend(der_tlv(0x30, &[])); // SPKI
+        tbs.extend_from_slice(extra_tbs);
+        let mut cert = der_tlv(0x30, &tbs);
+        cert.extend(der_tlv(0x30, &[])); // cert sig alg
+        cert.extend(der_tlv(0x03, &[sig_unused_bits, 0x00])); // sig value
+        der_tlv(0x30, &cert)
+    }
+
+    #[test]
+    fn round1_audit_x509_dn_injection_multivalued_rdn_and_strict_der() {
+        let oid_o = [0x55, 0x04, 0x0A];
+        let oid_ou = [0x55, 0x04, 0x0B];
+        let oid_cn = [0x55, 0x04, 0x03];
+
+        // 1. Slash/equals/plus/backslash injection in attribute value is escaped, never spoofed!
+        let rdn_inj = der_tlv(0x31, &der_atv(&oid_o, 0x0C, b"Acme/CN=primary+x\\y"));
+        let cert_inj = der_cert_with_names(Some(2), &rdn_inj, &rdn_inj, 0, &[]);
+        let parsed = parse_x509_cert_dn_info(&cert_inj).unwrap();
+        assert_eq!(parsed.subject, "/O=Acme\\/CN\\=primary\\+x\\\\y");
+        assert_ne!(parsed.subject, "/O=Acme/CN=primary");
+
+        // 2. Multi-valued RDN SET uses `+`, never flattened to `/`.
+        let mut multi_inner = der_atv(&oid_cn, 0x0C, b"alice");
+        multi_inner.extend(der_atv(&oid_ou, 0x0C, b"eng"));
+        let rdn_multi = der_tlv(0x31, &multi_inner);
+        let cert_multi = der_cert_with_names(Some(2), &rdn_inj, &rdn_multi, 0, &[]);
+        let parsed_multi = parse_x509_cert_dn_info(&cert_multi).unwrap();
+        assert_eq!(parsed_multi.subject, "/CN=alice+OU=eng");
+        assert_ne!(parsed_multi.subject, "/CN=alice/OU=eng");
+
+        // 3. Empty RDN SET rejected.
+        let rdn_empty = der_tlv(0x31, &[]);
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(2), &rdn_empty, &rdn_inj, 0, &[]))
+                .is_none()
+        );
+
+        // 4. Control characters (\r, \n, \0) rejected.
+        for bad in [&b"a\rb"[..], &b"a\nb"[..], &b"a\0b"[..]] {
+            let rdn_bad = der_tlv(0x31, &der_atv(&oid_cn, 0x0C, bad));
+            assert!(
+                parse_x509_cert_dn_info(&der_cert_with_names(Some(2), &rdn_inj, &rdn_bad, 0, &[]))
+                    .is_none()
+            );
+        }
+
+        // 5. Invalid [0] version integers (v1 explicit 0 or v4 = 3) rejected; omitted v1 accepted.
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(0), &rdn_inj, &rdn_inj, 0, &[]))
+                .is_none()
+        );
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(3), &rdn_inj, &rdn_inj, 0, &[]))
+                .is_none()
+        );
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(None, &rdn_inj, &rdn_inj, 0, &[]))
+                .is_some()
+        );
+
+        // 6. Invalid signature unused-bits byte (> 7) and junk trailing TBS field rejected.
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(Some(2), &rdn_inj, &rdn_inj, 8, &[]))
+                .is_none()
+        );
+        assert!(
+            parse_x509_cert_dn_info(&der_cert_with_names(
+                Some(2),
+                &rdn_inj,
+                &rdn_inj,
+                0,
+                &der_tlv(0x05, &[])
+            ))
+            .is_none()
+        );
+
+        // 7. Base-128 OID decoding accepts 2.999.1 and rejects leading 0x80 continuation bytes.
+        assert_eq!(
+            format_der_oid(&[0x88, 0x37, 0x01]).as_deref(),
+            Some("2.999.1")
+        );
+        assert!(format_der_oid(&[0x80, 0x01]).is_none());
+        assert!(format_der_oid(&[0x55, 0x80, 0x01]).is_none());
+    }
+
+    #[test]
+    fn round1_audit_auth_v3_validation_downgrade_cidr_escaping_and_repl_ip() {
+        fn wrap_auth_frame(version: u32, body: &[u8]) -> Vec<u8> {
+            let mut crc = Crc32Hasher::new();
+            crc.update(body);
+            let mut out = Vec::with_capacity(20 + body.len());
+            out.extend_from_slice(AUTH_FILE_MAGIC);
+            out.extend_from_slice(&version.to_le_bytes());
+            out.extend_from_slice(&crc.finalize().to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        // 1. V3 -> V2 header rewrite fails closed (trailing RequireTls rejected in V2).
+        let mut accts = BTreeMap::new();
+        let a = Account::new_with_require_tls(
+            "tls",
+            "10.0.0.0/8",
+            "pw",
+            Privilege::REPLICATION_SLAVE,
+            RequireTls::Ssl,
+        )
+        .unwrap();
+        accts.insert((a.username.clone(), a.host.clone()), a);
+        let mut v3_bytes = encode_accounts_versioned(&accts, AUTH_FILE_VERSION);
+        assert!(decode_accounts(&v3_bytes).is_ok());
+        v3_bytes[8..12].copy_from_slice(&AUTH_FILE_VERSION_V2.to_le_bytes());
+        assert_eq!(
+            decode_accounts(&v3_bytes).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 2. Untrusted count = u32::MAX rejected without OOM.
+        let huge = wrap_auth_frame(AUTH_FILE_VERSION, &u32::MAX.to_le_bytes());
+        assert_eq!(
+            decode_accounts(&huge).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 3. Unknown privilege bit (reserved bit 10) rejected in V3.
+        let mut bad_priv_body = Vec::new();
+        bad_priv_body.extend_from_slice(&1u32.to_le_bytes());
+        write_len_str(&mut bad_priv_body, "u");
+        write_len_str(&mut bad_priv_body, "%");
+        bad_priv_body.extend_from_slice(&[0u8; 32]);
+        bad_priv_body.extend_from_slice(&(1u32 << 10).to_le_bytes());
+        bad_priv_body.extend_from_slice(&0u32.to_le_bytes()); // db_count
+        bad_priv_body.extend_from_slice(&0u32.to_le_bytes()); // tbl_count
+        bad_priv_body.extend_from_slice(&1u32.to_le_bytes()); // tls_count
+        bad_priv_body.push(0); // None
+        assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION, &bad_priv_body)).is_err());
+
+        // 4. Duplicate account key rejected in V2/V3; duplicate db_privs & table_privs rejected in V3.
+        let mut dup_acct = Vec::new();
+        dup_acct.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            write_len_str(&mut dup_acct, "u");
+            write_len_str(&mut dup_acct, "%");
+            dup_acct.extend_from_slice(&[0u8; 32]);
+            dup_acct.extend_from_slice(&0u32.to_le_bytes());
+            dup_acct.extend_from_slice(&0u32.to_le_bytes());
+            dup_acct.extend_from_slice(&0u32.to_le_bytes());
+        }
+        assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION_V2, &dup_acct)).is_err());
+        dup_acct.extend_from_slice(&2u32.to_le_bytes());
+        dup_acct.extend_from_slice(&[0, 0]);
+        assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION, &dup_acct)).is_err());
+
+        let mut dup_db = Vec::new();
+        dup_db.extend_from_slice(&1u32.to_le_bytes());
+        write_len_str(&mut dup_db, "u");
+        write_len_str(&mut dup_db, "%");
+        dup_db.extend_from_slice(&[0u8; 32]);
+        dup_db.extend_from_slice(&0u32.to_le_bytes());
+        dup_db.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            write_len_str(&mut dup_db, "app");
+            dup_db.extend_from_slice(&1u32.to_le_bytes());
+        }
+        dup_db.extend_from_slice(&0u32.to_le_bytes());
+        dup_db.extend_from_slice(&1u32.to_le_bytes());
+        dup_db.push(0);
+        assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION, &dup_db)).is_err());
+
+        // 5. Empty, control-char, and >MAX_DN_LEN DNs rejected in V3.
+        for bad_dn in [
+            "",
+            "/CN=a\rb",
+            "/CN=a\nb",
+            "/CN=a\0b",
+            &"x".repeat(MAX_DN_LEN + 1),
+        ] {
+            let mut b = Vec::new();
+            b.extend_from_slice(&1u32.to_le_bytes());
+            write_len_str(&mut b, "u");
+            write_len_str(&mut b, "%");
+            b.extend_from_slice(&[0u8; 32]);
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.push(2); // X509
+            b.push(0x01); // issuer only
+            write_len_str(&mut b, bad_dn);
+            assert!(decode_accounts(&wrap_auth_frame(AUTH_FILE_VERSION, &b)).is_err());
+        }
+
+        // 6. open_or_init seeding bootstrap admin upgrades a genuine V2 file to V3.
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql_auth_v2_seed_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rustsql.auth");
+        let v2_bytes = encode_accounts_versioned(&accts, AUTH_FILE_VERSION_V2);
+        fs::write(&path, &v2_bytes).unwrap();
+        let upgraded = AccountStore::open_or_init(&path, "root", "rootpw").unwrap();
+        assert_eq!(upgraded.format_version(), AUTH_FILE_VERSION);
+        assert_eq!(
+            AccountStore::open_existing(&path).unwrap().format_version(),
+            AUTH_FILE_VERSION
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 7. IPv4-mapped IPv6 CIDR uses effective IPv4 prefix (0..=32) and leading-zero CIDRs fail.
+        let peer_v4: IpAddr = "10.0.0.5".parse().unwrap();
+        let p_v4 = host_match_precedence("10.0.0.5/32", peer_v4).unwrap();
+        let p_mapped = host_match_precedence("::ffff:0.0.0.0/96", peer_v4).unwrap();
+        assert!(
+            p_v4 > p_mapped,
+            "10.0.0.5/32 ({p_v4:?}) must beat ::ffff:0.0.0.0/96 ({p_mapped:?})"
+        );
+        assert!(validate_host_pattern("10.0.0.0/08").is_err());
+        assert!(validate_host_pattern("::1/064").is_err());
+        assert!(validate_host_pattern("10.0.0.0/0").is_ok());
+
+        // 8. format_grant_list() consistent with format_grant_list_for_scope(true) for 0xFF / 0x1FF.
+        for bits in [0xFFu32, 0x1FFu32] {
+            let p = Privilege::from_bits(bits);
+            assert_eq!(p.format_grant_list(), p.format_grant_list_for_scope(true));
+            assert!(!p.format_grant_list().contains("ALL PRIVILEGES"));
+        }
+
+        // 9. SHOW GRANTS escapes single quotes, backslashes, CR/LF, and backticks.
+        let mut esc_acct = Account::new_with_require_tls(
+            "a'b\\c\nd",
+            "127.0.0.1",
+            "pw",
+            Privilege::NONE,
+            RequireTls::X509 {
+                issuer: Some("/CN=i'\\\r\n".to_owned()),
+                subject: None,
+            },
+        )
+        .unwrap();
+        esc_acct
+            .table_privs
+            .insert(("d`b".to_owned(), "t`1".to_owned()), Privilege::SELECT);
+        let rendered = esc_acct.render_grants();
+        assert_eq!(
+            rendered[0],
+            "GRANT USAGE ON *.* TO 'a\\'b\\\\c\\nd'@'127.0.0.1' REQUIRE ISSUER '/CN=i\\'\\\\\\r\\n'"
+        );
+        assert_eq!(
+            rendered[1],
+            "GRANT SELECT ON `d``b`.`t``1` TO 'a\\'b\\\\c\\nd'@'127.0.0.1'"
+        );
+
+        // 10. verify_replication_unchanged kicks active replica when a more-specific denying account is added.
+        let store = AccountStore::new_in_memory("root", "rootpw").unwrap();
+        store
+            .create_user("repl", Some("10.0.0.0/8"), "rpw", false, None, None)
+            .unwrap();
+        store
+            .grant(
+                "repl",
+                Some("10.0.0.0/8"),
+                None,
+                None,
+                Privilege::REPLICATION_SLAVE,
+                None,
+            )
+            .unwrap();
+        let s2 = compute_password_stage2("rpw");
+        assert!(store.verify_replication_unchanged(
+            "repl",
+            "10.0.0.0/8",
+            Some(peer_v4),
+            &s2,
+            false,
+            None
+        ));
+        store
+            .create_user("repl", Some("10.0.0.5"), "otherpw", false, None, None)
+            .unwrap();
+        assert!(!store.verify_replication_unchanged(
+            "repl",
+            "10.0.0.0/8",
+            Some(peer_v4),
+            &s2,
+            false,
+            None
+        ));
     }
 }

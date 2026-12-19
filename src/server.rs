@@ -800,6 +800,7 @@ impl LoopbackServer {
         let accept_accounts = accounts.clone();
         let accept_cancel = cancel_registry.clone();
         let accept_tls = tls_config;
+        let accept_tls_require_client_cert = config.tls_require_client_cert;
         let accept_active = Arc::clone(&active_connections);
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_observability = observability.clone();
@@ -866,6 +867,7 @@ impl LoopbackServer {
                         catalog: accept_catalog.clone(),
                         telemetry: accept_telemetry.clone(),
                         tls_config: accept_tls.clone(),
+                        tls_require_client_cert: accept_tls_require_client_cert,
                         cancel_registry: accept_cancel.clone(),
                         max_execution_time_ms: {
                             let ms = accept_runtime_config.max_execution_time_ms();

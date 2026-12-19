@@ -1681,6 +1681,7 @@ pub struct ConnectionContext {
     pub catalog: SharedCatalog,
     pub telemetry: ServerTelemetry,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
+    pub tls_require_client_cert: bool,
     pub cancel_registry: CancelRegistry,
     pub max_execution_time_ms: Option<u64>,
     /// Block O: server-wide observability registry shared across all connections.
@@ -2476,6 +2477,37 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 }
             }
         }
+    }
+
+    if ctx.tls_require_client_cert && !tls_active {
+        let err = SqlError::secure_transport_required();
+        let client_capabilities = if payload.len() >= 4 {
+            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+        } else {
+            0
+        };
+        ctx.telemetry.record_connection(ConnectionTelemetry {
+            connection_id: ctx.connection_id,
+            username: String::new(),
+            auth_plugin_sent: None,
+            database_requested: None,
+            offered_capabilities: offered_caps,
+            client_capabilities,
+            negotiated_capabilities: 0,
+            authenticated: false,
+            tls_active: false,
+            rejection_reason: Some(err.message.clone()),
+            startup_queries: Vec::new(),
+        });
+        send_terminal_err(
+            &mut conn,
+            last_seq.wrapping_add(1),
+            err.errno,
+            err.sqlstate,
+            &err.message,
+            &ctx.observability,
+        );
+        return;
     }
 
     // 3. Parse and validate capabilities.
