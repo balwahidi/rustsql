@@ -30,7 +30,8 @@ pub const MAX_STATS_SAMPLE_ROWS: usize = 50_000;
 const MAX_DECODED_STATS_TABLES: usize = 1_000_000;
 const MAX_DECODED_STATS_COLS: usize = 16_384;
 const MAX_DECODED_STATS_INDEXES: usize = 4_096;
-const MAX_DECODED_INDEX_PREFIX: usize = 256;
+// A valid index may span every column. Keep the encoder and decoder in sync.
+const MAX_DECODED_INDEX_PREFIX: usize = MAX_DECODED_STATS_COLS;
 
 // Self-describing binary tags for `encode_stats_value` / `decode_stats_value`
 // covering all 19 `Value` variants.
@@ -1088,6 +1089,21 @@ pub fn encode_table_stats_section(
     out: &mut Vec<u8>,
     table_stats: &BTreeMap<String, TableStats>,
 ) -> Result<(), StorageError> {
+    if table_stats.len() > MAX_DECODED_STATS_TABLES
+        || table_stats.values().any(|stats| {
+            stats.columns.len() > MAX_DECODED_STATS_COLS
+                || stats.indexes.len() > MAX_DECODED_STATS_INDEXES
+                || stats
+                    .indexes
+                    .iter()
+                    .any(|idx| idx.prefix_ndv.len() > MAX_DECODED_INDEX_PREFIX)
+        })
+    {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: "statistics exceed catalog decoder limits".to_owned(),
+        });
+    }
     let tcount = u32::try_from(table_stats.len()).map_err(|_| StorageError::CorruptPage {
         page_id: 0,
         reason: "table_stats entry count exceeds u32::MAX".to_owned(),

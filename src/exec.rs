@@ -15872,10 +15872,15 @@ fn compute_inner_join_exec_order<'a>(
         || has_comma_then_right
         || query_has_user_var_assign
         || stmt.joins.iter().any(|j| j.table.lateral)
-        || stmt
-            .joins
-            .iter()
-            .any(|j| j.on.as_ref().is_some_and(expr_has_subquery))
+        || stmt.joins.iter().any(|j| {
+            j.on.as_ref().is_some_and(|on| {
+                // ON was validated against its lexical join prefix. A later table
+                // may make an unqualified column ambiguous in the full scope.
+                expr_has_subquery(on)
+                    || collect_expr_table_refs(on, scope, &mut HashSet::new(), &mut Vec::new())
+                        .is_err()
+            })
+        })
         || !scope.tables.iter().all(BoundTable::is_user_table)
         || !scope.tables.iter().any(|bt| bt.table_stats.is_some())
     {
@@ -19084,15 +19089,8 @@ fn execute_recursive_cte(
             }
             Ordering::Equal
         };
-        if let Some(lim) = resolved_limit {
-            top_k_sort_in_place(
-                &mut rows_with_keys,
-                lim.offset.saturating_add(lim.count),
-                cmp,
-            );
-        } else {
-            rows_with_keys.sort_by(cmp);
-        }
+        let keep = resolved_limit.map(|lim| lim.offset.saturating_add(lim.count));
+        sort_query_pairs(&mut rows_with_keys, keep, ctx, cmp)?;
         total_rows = rows_with_keys.into_iter().map(|(r, _)| r).collect();
     }
     if let Some(lim) = resolved_limit {
@@ -22332,6 +22330,51 @@ fn estimate_pairs_bytes(pairs: &[(Vec<Value>, Vec<Value>)]) -> usize {
     })
 }
 
+fn top_k_fits<T>(rows: &[T], k: usize, budget: usize, size: impl Fn(&T) -> usize) -> bool {
+    should_use_top_k(rows.len(), k) && rows.iter().all(|row| size(row) <= budget / k)
+}
+
+type SortPair = (Vec<Value>, Vec<Value>);
+
+/// Apply LIMIT after sorting. Only select in memory when a small top-k fits;
+/// a large LIMIT must not disable the spill budget.
+fn sort_query_pairs(
+    rows: &mut Vec<SortPair>,
+    keep: Option<usize>,
+    ctx: EvalCtx<'_>,
+    cmp: impl Fn(&SortPair, &SortPair) -> Ordering,
+) -> Result<bool, SqlError> {
+    let budget = ctx.config.sort_buffer_size;
+    if let Some(k) = keep
+        && top_k_fits(rows, k, budget, |(r, keys)| {
+            estimate_row_bytes(r).saturating_add(estimate_row_bytes(keys))
+        })
+    {
+        top_k_sort_in_place(rows, k, cmp);
+        return Ok(true);
+    }
+    if let Some(arena) = ctx.spill_arena
+        && estimate_pairs_bytes(rows) > budget
+    {
+        let mut sorter = ExternalPairSorter::new(arena, budget, cmp);
+        for (i, (row, keys)) in rows.drain(..).enumerate() {
+            if (i & 0xff) == 0 {
+                ctx.check_cancelled()?;
+            }
+            sorter.push_with_cancel(row, keys, &mut || ctx.check_cancelled())?;
+        }
+        *rows = sorter
+            .finish_collected(0, keep, || ctx.check_cancelled())?
+            .0;
+    } else {
+        rows.sort_by(cmp);
+        if let Some(k) = keep {
+            rows.truncate(k);
+        }
+    }
+    Ok(false)
+}
+
 /// Compact runtime shape signature for one bound prepared-statement parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachedParamShape {
@@ -22955,25 +22998,8 @@ fn execute_union_inner(
                 }
                 Ordering::Equal
             };
-            if let Some(lim) = resolved_limit {
-                let keep_k = lim.offset.saturating_add(lim.count);
-                used_top_k = should_use_top_k(rows_with_keys.len(), keep_k);
-                top_k_sort_in_place(&mut rows_with_keys, keep_k, cmp);
-            } else if let Some(arena) = ctx.spill_arena
-                && estimate_pairs_bytes(&rows_with_keys) > ctx.config.sort_buffer_size
-            {
-                let mut sorter = ExternalPairSorter::new(arena, ctx.config.sort_buffer_size, cmp);
-                for (i, (r, k)) in rows_with_keys.drain(..).enumerate() {
-                    if (i & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    sorter.push_with_cancel(r, k, &mut || ctx.check_cancelled())?;
-                }
-                let (sorted, _) = sorter.finish_collected(0, None, || ctx.check_cancelled())?;
-                rows_with_keys = sorted;
-            } else {
-                rows_with_keys.sort_by(cmp);
-            }
+            let keep = resolved_limit.map(|lim| lim.offset.saturating_add(lim.count));
+            used_top_k = sort_query_pairs(&mut rows_with_keys, keep, ctx, cmp)?;
             rows = rows_with_keys.into_iter().map(|(r, _)| r).collect();
         }
         if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_sort) {
@@ -25286,7 +25312,11 @@ fn execute_select_inner(
             });
         }
         let keep_k = lim.offset.saturating_add(lim.count);
-        if should_use_top_k(combined_rows.len(), keep_k) && keep_k <= 8192 {
+        if keep_k <= 8192
+            && top_k_fits(&combined_rows, keep_k, ctx.config.sort_buffer_size, |r| {
+                estimate_row_bytes(r)
+            })
+        {
             let t_sort = collect_timing.then(Instant::now);
             if !(select_projection_safe_to_defer && !order_has_user_var_assign) {
                 // Bounded-memory eager Top-K heap: evaluates EVERY row's SELECT & ORDER BY
@@ -25617,10 +25647,14 @@ fn execute_select_inner(
             Ordering::Equal
         };
         if combined_rows.len() > 1 {
-            if let Some(lim) = resolved_limit {
-                let keep_k = lim.offset.saturating_add(lim.count);
-                used_top_k = should_use_top_k(combined_rows.len(), keep_k);
-                top_k_sort_in_place(&mut combined_rows, keep_k, cmp);
+            let keep = resolved_limit.map(|lim| lim.offset.saturating_add(lim.count));
+            if let Some(k) = keep
+                && top_k_fits(&combined_rows, k, ctx.config.sort_buffer_size, |r| {
+                    estimate_row_bytes(r)
+                })
+            {
+                used_top_k = true;
+                top_k_sort_in_place(&mut combined_rows, k, cmp);
             } else if let Some(arena) = ctx.spill_arena
                 && estimate_rows_bytes(&combined_rows) > ctx.config.sort_buffer_size
             {
@@ -25634,7 +25668,7 @@ fn execute_select_inner(
                     }
                     sorter.push_with_cancel(r, Vec::new(), &mut || ctx.check_cancelled())?;
                 }
-                let (sorted, _) = sorter.finish_collected(0, None, || ctx.check_cancelled())?;
+                let (sorted, _) = sorter.finish_collected(0, keep, || ctx.check_cancelled())?;
                 combined_rows = sorted.into_iter().map(|(r, _)| r).collect();
             } else {
                 combined_rows.sort_by(cmp);
@@ -26227,27 +26261,10 @@ fn execute_select_inner(
                 }
                 Ordering::Equal
             };
-            if !stmt.distinct
-                && let Some(lim) = resolved_limit
-            {
-                let keep_k = lim.offset.saturating_add(lim.count);
-                used_top_k = should_use_top_k(rows_with_keys.len(), keep_k);
-                top_k_sort_in_place(&mut rows_with_keys, keep_k, cmp);
-            } else if let Some(arena) = ctx.spill_arena
-                && estimate_pairs_bytes(&rows_with_keys) > ctx.config.sort_buffer_size
-            {
-                let mut sorter = ExternalPairSorter::new(arena, ctx.config.sort_buffer_size, cmp);
-                for (i, (r, k)) in rows_with_keys.drain(..).enumerate() {
-                    if (i & 0xFF) == 0 {
-                        ctx.check_cancelled()?;
-                    }
-                    sorter.push_with_cancel(r, k, &mut || ctx.check_cancelled())?;
-                }
-                let (sorted, _) = sorter.finish_collected(0, None, || ctx.check_cancelled())?;
-                rows_with_keys = sorted;
-            } else {
-                rows_with_keys.sort_by(cmp);
-            }
+            let keep = resolved_limit
+                .filter(|_| !stmt.distinct)
+                .map(|lim| lim.offset.saturating_add(lim.count));
+            used_top_k = sort_query_pairs(&mut rows_with_keys, keep, ctx, cmp)?;
         }
         if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_sort) {
             tel.sort = Some(OpTiming::from_elapsed(
@@ -36397,9 +36414,8 @@ fn build_reordered_join_plan<'a>(
                 if !expr_has_subquery(term) {
                     let mut refs = HashSet::new();
                     let mut cols = Vec::new();
-                    if collect_expr_table_refs(term, &plan.scope, &mut refs, &mut cols).is_ok() {
-                        remaining.push((None, term, refs));
-                    }
+                    collect_expr_table_refs(term, &plan.scope, &mut refs, &mut cols)?;
+                    remaining.push((None, term, refs));
                 }
             }
         }

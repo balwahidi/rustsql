@@ -293,7 +293,11 @@ impl SpillArena {
             let candidate = base.join(format!("rustsql_spill_{pid}_{id}_{hex}"));
             match create_private_dir(&candidate) {
                 Ok(()) => {
-                    let _ = self.dir.set(candidate);
+                    if let Err(unused) = self.dir.set(candidate) {
+                        fs::remove_dir(unused).map_err(|e| {
+                            spill_io_err(format!("failed to remove unused spill directory: {e}"))
+                        })?;
+                    }
                     return Ok(self.dir.get().expect("dir just set").as_path());
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -341,6 +345,15 @@ impl SpillArena {
             removed: false,
             arena: self,
         })
+    }
+}
+
+// Keep accounting for an undeletable run until the arena is dropped.
+fn remove_run(arena: &SpillArena, path: &Path, bytes: u64) {
+    match fs::remove_file(path) {
+        Ok(()) => arena.budget.release(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => arena.budget.release(bytes),
+        Err(_) => {}
     }
 }
 
@@ -460,12 +473,7 @@ impl Drop for SpillFile<'_> {
             drop(writer);
         }
         if !self.removed {
-            let _ = fs::remove_file(&self.path);
-            self.removed = true;
-        }
-        if self.bytes_written > 0 {
-            self.arena.budget.release(self.bytes_written);
-            self.bytes_written = 0;
+            remove_run(self.arena, &self.path, self.bytes_written);
         }
     }
 }
@@ -499,6 +507,12 @@ impl<'a> SpillRunRef<'a> {
             .metadata()
             .map_err(|err| spill_io_err(format!("spill metadata failed: {err}")))?
             .len();
+        if file_len != self.bytes_charged {
+            return Err(spill_io_err(format!(
+                "spill length changed: expected {} bytes, found {file_len}",
+                self.bytes_charged
+            )));
+        }
         // Transfer ownership of `path` and `bytes_charged` to `SpillReader`.
         self.removed = true;
         let bytes_charged = self.bytes_charged;
@@ -519,12 +533,7 @@ impl<'a> SpillRunRef<'a> {
 impl Drop for SpillRunRef<'_> {
     fn drop(&mut self) {
         if !self.removed {
-            let _ = fs::remove_file(&self.path);
-            self.removed = true;
-        }
-        if self.bytes_charged > 0 {
-            self.arena.budget.release(self.bytes_charged);
-            self.bytes_charged = 0;
+            remove_run(self.arena, &self.path, self.bytes_charged);
         }
     }
 }
@@ -549,13 +558,7 @@ impl SpillReader<'_> {
         }
         let r = self.reader.as_mut().expect("spill reader open");
         let mut hdr = [0u8; 8];
-        match r.read(&mut hdr[..1]) {
-            Ok(0) => return Ok(None),
-            Ok(1) => {}
-            Ok(_) => unreachable!(),
-            Err(err) => return Err(spill_io_err(format!("spill read failed: {err}"))),
-        }
-        r.read_exact(&mut hdr[1..])
+        r.read_exact(&mut hdr)
             .map_err(|err| spill_io_err(format!("spill truncated header: {err}")))?;
         self.bytes_read = self.bytes_read.saturating_add(8);
         let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
@@ -621,12 +624,7 @@ impl Drop for SpillReader<'_> {
             drop(reader);
         }
         if !self.removed {
-            let _ = fs::remove_file(&self.path);
-            self.removed = true;
-        }
-        if self.bytes_charged > 0 {
-            self.arena.budget.release(self.bytes_charged);
-            self.bytes_charged = 0;
+            remove_run(self.arena, &self.path, self.bytes_charged);
         }
     }
 }
@@ -1099,10 +1097,16 @@ where
         }
         self.arena.budget.record_spill_op();
 
+        // Heap ties use run position. Merge adjacent runs one level at a time
+        // so earlier input always wins a tie, including an incomplete final batch.
         while self.runs.len() > MAX_MERGE_FAN_IN {
-            let batch_refs: Vec<SpillRunRef<'a>> = self.runs.drain(..MAX_MERGE_FAN_IN).collect();
-            let merged = self.merge_batch_to_run(batch_refs, &mut check_cancelled)?;
-            self.runs.push(merged);
+            let mut runs = std::mem::take(&mut self.runs).into_iter();
+            while runs.len() > 1 {
+                let batch = runs.by_ref().take(MAX_MERGE_FAN_IN).collect();
+                let merged = self.merge_batch_to_run(batch, &mut check_cancelled)?;
+                self.runs.push(merged);
+            }
+            self.runs.extend(runs);
         }
 
         self.arena.budget.record_merge_pass();
@@ -1627,6 +1631,36 @@ mod tests {
     }
 
     #[test]
+    fn spill_rejects_whole_frame_loss_and_keeps_equal_keys_stable_across_passes() {
+        let arena = SpillArena::new(1024 * 1024);
+        for after_open in [false, true] {
+            let mut writer = arena.create_file("truncate").unwrap();
+            writer.write_record(b"abc").unwrap();
+            let run = writer.finish_closed().unwrap();
+            let path = run.path().to_path_buf();
+            if after_open {
+                let mut reader = run.open().unwrap();
+                fs::write(path, []).unwrap();
+                assert_eq!(reader.read_record().unwrap_err().errno, 1030);
+            } else {
+                fs::write(path, []).unwrap();
+                assert!(run.open().is_err());
+            }
+        }
+        let mut sorter = ExternalPairSorter::new(&arena, 1, |_, _| Ordering::Equal);
+        for i in 0..=MAX_MERGE_FAN_IN {
+            sorter.push(vec![Value::Int(i as i32)], Vec::new()).unwrap();
+        }
+        let (rows, spilled) = sorter.finish_collected(0, None, || Ok(())).unwrap();
+        assert!(spilled);
+        assert_eq!(rows.len(), MAX_MERGE_FAN_IN + 1);
+        for (i, (row, _)) in rows.iter().enumerate() {
+            assert_eq!(row[0], Value::Int(i as i32));
+        }
+        assert_eq!(arena.budget().live_bytes(), 0);
+    }
+
+    #[test]
     fn external_sorter_handles_320_runs_multi_pass_without_emfile() {
         let dir_path;
         {
@@ -1771,9 +1805,10 @@ mod tests {
         hdr.extend_from_slice(&0u32.to_le_bytes());
         hdr.extend_from_slice(&[1, 2]);
         fs::write(&over_path, &hdr).unwrap();
+        arena.budget.reserve(hdr.len() as u64).unwrap();
         let rr = SpillRunRef {
             path: over_path,
-            bytes_charged: 0,
+            bytes_charged: hdr.len() as u64,
             removed: false,
             arena: &arena,
         };
@@ -1808,9 +1843,10 @@ mod tests {
         let tr_path = f_tr.path.clone();
         drop(f_tr);
         fs::write(&tr_path, [1, 2, 3]).unwrap();
+        arena.budget.reserve(3).unwrap();
         let mut tr_reader = SpillRunRef {
             path: tr_path,
-            bytes_charged: 0,
+            bytes_charged: 3,
             removed: false,
             arena: &arena,
         }

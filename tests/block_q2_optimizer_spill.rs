@@ -937,6 +937,13 @@ fn spill_to_disk_all_operators_types_budget_and_cleanup() {
         .expect_err("expected SpillBudget breach");
     assert_eq!(budget_err.errno, 1038);
     assert_eq!(budget_err.sqlstate, "HY001");
+    for sql in [
+        "SELECT id,k,pad FROM a ORDER BY pad DESC LIMIT 999999",
+        "SELECT pad FROM a ORDER BY LOWER(pad) LIMIT 999999",
+        "SELECT pad FROM a UNION ALL SELECT pad FROM a ORDER BY pad LIMIT 999999",
+    ] {
+        assert_eq!(s_tiny.execute_one(sql).unwrap_err().errno, 1038, "{sql}");
+    }
 
     // Cooperative cancel / KILL QUERY cleans up spill arena.
     let cancel = Arc::new(AtomicBool::new(true));
@@ -1626,4 +1633,57 @@ fn audit_r1_sysvars_ordering_and_live_tcp_plan_cache() {
     stream.flush().unwrap();
     drop(stream);
     server.shutdown();
+}
+
+#[test]
+fn lexical_join_predicate_survives_later_column_name_collision() {
+    run_on_all_backends("lexical_on", |s, backend| {
+        for sql in [
+            "CREATE TABLE a (id INT PRIMARY KEY, x INT)",
+            "CREATE TABLE b (id INT PRIMARY KEY)",
+            "CREATE TABLE c (id INT PRIMARY KEY, x INT)",
+            "INSERT INTO a VALUES (1,1),(2,2),(3,3)",
+            "INSERT INTO b VALUES (1)",
+            "INSERT INTO c VALUES (1,9)",
+        ] {
+            exec_ok(s, sql);
+        }
+        let sql = "SELECT a.id FROM a JOIN b ON x=b.id JOIN c ON c.id=b.id";
+        let baseline = query_rows(s, sql).1;
+        assert_eq!(baseline, vec![vec![Value::Int(1)]], "{backend}");
+        query_rows(s, "ANALYZE TABLE a,b,c");
+        assert_eq!(query_rows(s, sql).1, baseline, "{backend}");
+    });
+}
+
+#[test]
+fn analyze_wide_index_reopens_with_all_prefixes() {
+    let dir = TempDirGuard::new("wide_stats");
+    let cols: Vec<_> = (0..257).map(|i| format!("c{i}")).collect();
+    let definitions = cols
+        .iter()
+        .map(|c| format!("{c} TINYINT"))
+        .collect::<Vec<_>>()
+        .join(",");
+    {
+        let mut s = Session::open_with_config(
+            SessionConfig {
+                max_sql_bytes: 16384,
+                ..SessionConfig::default()
+            },
+            dir.path(),
+        )
+        .unwrap();
+        exec_ok(
+            &mut s,
+            &format!(
+                "CREATE TABLE wide (id INT PRIMARY KEY,{definitions}, INDEX wide_idx ({}))",
+                cols.join(",")
+            ),
+        );
+        exec_ok(&mut s, "INSERT INTO wide(id) VALUES (1)");
+        query_rows(&mut s, "ANALYZE TABLE wide");
+    }
+    let mut s = Session::open(dir.path()).unwrap();
+    assert_eq!(query_rows(&mut s, "SHOW INDEX FROM wide").1.len(), 258);
 }

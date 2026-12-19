@@ -6366,7 +6366,8 @@ fn decode_catalog(
             } else {
                 temporal_fsp
             };
-            let (collation, zerofill, display_width, enum_values) = if ver >= CATALOG_FORMAT_VERSION
+            let (collation, zerofill, display_width, enum_values) = if ver
+                >= CATALOG_FORMAT_VERSION_V8
             {
                 let cid_b = read_exact_slice(&mut pos, 2)?;
                 let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
@@ -6820,7 +6821,7 @@ fn decode_catalog(
             }
         }
 
-        let default_collation = if ver >= CATALOG_FORMAT_VERSION {
+        let default_collation = if ver >= CATALOG_FORMAT_VERSION_V8 {
             let cid_b = read_exact_slice(&mut pos, 2)?;
             let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
             Collation::from_wire_id(cid).ok_or_else(|| {
@@ -7598,6 +7599,14 @@ mod tests {
             &BTreeMap::new(),
         )
         .expect("encode v7");
+        // V8 has the same column and table metadata as V9, without the trailing
+        // four-byte count for an empty statistics section.
+        let mut v8 = encoded_v7[..encoded_v7.len() - 4].to_vec();
+        v8[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V8.to_le_bytes());
+        let decoded_v8 = decode_catalog(&v8, 8, 1).expect("upgrade V8 catalog");
+        assert_eq!(decoded_v8.entries, v5_entries);
+        assert!(decoded_v8.table_stats.is_empty());
+
         let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
         assert_eq!(decoded_v7.entries, v5_entries);
         let orders_dec = &decoded_v7.entries["orders"].schema;
