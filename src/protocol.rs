@@ -1854,6 +1854,19 @@ fn handle_com_query(
                         buf.extend_from_slice(ld.file_name.as_bytes());
                     });
                     let Ok(sent) = flush_wire_buf(conn, out_buf, observability) else {
+                        record_query_observability(
+                            observability,
+                            session,
+                            stmt_sql,
+                            nbe_before,
+                            "Query",
+                            t0.elapsed().as_micros() as u64,
+                            lock_wait_before,
+                            0,
+                            0,
+                            1158,
+                            connection_id,
+                        );
                         keep_open = false;
                         break;
                     };

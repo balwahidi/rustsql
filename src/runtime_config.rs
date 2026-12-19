@@ -587,18 +587,6 @@ pub(crate) const fn unix_nofollow_nonblock_flags() -> i32 {
 
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    const FLAGS: i32 = 0x8000 | 0x4000;
-
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "mips", target_arch = "mips64")
-    ))]
-    const FLAGS: i32 = 0x0100 | 0x0080;
-
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
         not(any(
             target_arch = "x86_64",
             target_arch = "x86",
@@ -610,10 +598,6 @@ pub(crate) const fn unix_nofollow_nonblock_flags() -> i32 {
             target_arch = "arm",
             target_arch = "powerpc",
             target_arch = "powerpc64",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-            target_arch = "mips",
-            target_arch = "mips64",
         ))
     ))]
     compile_error!("Verify O_NOFOLLOW | O_NONBLOCK constants for this Linux/Android target_arch");

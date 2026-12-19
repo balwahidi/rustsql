@@ -9419,10 +9419,14 @@ impl Session {
                                 .iter()
                                 .map(|v| match v {
                                     Value::Text(s) => s.len(),
+                                    Value::Json(s) => s.len(),
+                                    Value::Enum { label, .. } | Value::Set { label, .. } => {
+                                        label.len()
+                                    }
                                     Value::Bytes(b) => b.len(),
                                     _ => 0,
                                 })
-                                .sum::<usize>(),
+                                .fold(0usize, usize::saturating_add),
                         );
                     decoded_bytes = decoded_bytes
                         .checked_add(row_bytes)
