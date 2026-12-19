@@ -838,6 +838,49 @@ impl AccountStore {
             .is_some_and(|a| a.global_privs.contains(Privilege::SUPER))
     }
 
+    /// Authenticates `(username, nonce, response)` and verifies global `Privilege::SUPER` under a
+    /// single lock acquisition, returning `(AuthenticatedUser, stage2)` with no TOCTOU window.
+    ///
+    /// Distinguishes bad credentials (`Err(false)`) from valid credentials lacking global `SUPER`
+    /// (`Err(true)`).
+    pub fn authenticate_super_with_stage2(
+        &self,
+        username: &str,
+        nonce: &[u8; 20],
+        response: &[u8],
+    ) -> Result<(AuthenticatedUser, [u8; 32]), bool> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let candidate_key = ["127.0.0.1", "localhost", "%"].into_iter().find_map(|h| {
+            let key = (username.to_owned(), h.to_owned());
+            guard.accounts.contains_key(&key).then_some(key)
+        });
+
+        let Some(key) = candidate_key else {
+            let dummy = [0u8; 32];
+            let _ = verify_stage2_scramble(&dummy, nonce, response);
+            return Err(false);
+        };
+
+        let acct = &guard.accounts[&key];
+        if !verify_stage2_scramble(&acct.stage2, nonce, response) {
+            return Err(false);
+        }
+        if !acct.global_privs.contains(Privilege::SUPER) {
+            return Err(true);
+        }
+        Ok((
+            AuthenticatedUser {
+                username: acct.username.clone(),
+                host: acct.host.clone(),
+            },
+            acct.stage2,
+        ))
+    }
+
     /// Returns the `stage2` credential digest for the exact `(username, host)` account if it
     /// exists and holds global `Privilege::SUPER`.
     pub fn super_stage2_if_authorized(&self, username: &str, host: &str) -> Option<[u8; 32]> {

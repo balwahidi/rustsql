@@ -814,7 +814,6 @@ impl PersistentStore {
         expected_timeline_id: Option<[u8; 16]>,
     ) -> Result<(Self, RecoveryReport), StorageError> {
         let wal_archive_dir = config.wal_archive_dir;
-        let archiving = wal_archive_dir.is_some();
 
         // 1. Crash recovery runs on raw stores BEFORE Pager::open() validates Page 0!
         let recovery_start = Instant::now();
@@ -942,14 +941,15 @@ impl PersistentStore {
                 }
             }
             wal_store.reset(&WalHeader::new(wal_generation).encode())?;
-        } else if archiving
+        } else if !config.standby_mode
             && report.trailing_checkpoint_lsn.is_some_and(|lsn| {
                 lsn == pager.superblock().checkpoint_lsn
                     || report.last_lsn == pager.superblock().checkpoint_lsn
             })
         {
-            // A crash can leave a synced checkpoint and a fully or partially published archive.
-            // Finish that recycle before a new writer can change the generation's bytes.
+            // A crash can leave a synced checkpoint (with or without a published archive) before
+            // the WAL file is reset to `wal_generation + 1`. Finish that recycle before a new
+            // writer can append further frames to the checkpointed generation.
             wal_generation = wal_generation
                 .checked_add(1)
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation exhausted".into()))?;

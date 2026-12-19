@@ -1040,27 +1040,30 @@ fn serve_primary_replica(
         }
     };
 
-    let Some(authed) = accounts.authenticate(&username, &nonce, &scramble) else {
-        send_error(
-            &mut stream,
-            ReplErrorCode::AuthFailed,
-            "authentication failed for replication user",
-            &metrics,
-        );
-        stream.shutdown();
-        return;
-    };
-    let Some(auth_stage2) = accounts.super_stage2_if_authorized(&authed.username, &authed.host)
-    else {
-        send_error(
-            &mut stream,
-            ReplErrorCode::Forbidden,
-            "replication user requires global SUPER privilege",
-            &metrics,
-        );
-        stream.shutdown();
-        return;
-    };
+    let (authed, auth_stage2) =
+        match accounts.authenticate_super_with_stage2(&username, &nonce, &scramble) {
+            Ok(pair) => pair,
+            Err(false) => {
+                send_error(
+                    &mut stream,
+                    ReplErrorCode::AuthFailed,
+                    "authentication failed for replication user",
+                    &metrics,
+                );
+                stream.shutdown();
+                return;
+            }
+            Err(true) => {
+                send_error(
+                    &mut stream,
+                    ReplErrorCode::Forbidden,
+                    "replication user requires global SUPER privilege",
+                    &metrics,
+                );
+                stream.shutdown();
+                return;
+            }
+        };
     if expected_tid != primary_tid {
         send_error(
             &mut stream,
@@ -1086,24 +1089,9 @@ fn serve_primary_replica(
         return;
     }
 
-    // Locate starting `(cur_gen, cur_offset)` with strict LSN seek (`lsn > start_lsn`).
-    let mut cached_archived: Option<Arc<RetainedWalSegment>> = None;
-    let seek_res = seek_start_wal_position(&wal, start_gen, start_lsn, &mut cached_archived);
-    let (mut cur_gen, mut cur_offset, cp_bridge_lsn) = match seek_res {
-        Ok(pos) => pos,
-        Err(ReplSeekError::Gap(msg)) => {
-            send_error(&mut stream, ReplErrorCode::WalGap, &msg, &metrics);
-            stream.shutdown();
-            return;
-        }
-        Err(ReplSeekError::Halted(msg) | ReplSeekError::Fatal(msg)) => {
-            send_error(&mut stream, ReplErrorCode::Halted, &msg, &metrics);
-            stream.shutdown();
-            return;
-        }
-    };
-
-    // Register replica in `peers` (pure leaf lock), rejecting duplicate active `replica_id`.
+    // Reserve `replica_id` in `peers` (pure leaf lock) BEFORE seeking archived WAL segments so
+    // duplicate active `replica_id` connections fail fast without triggering disk reads/CRC scans.
+    // `ActiveReplicaGuard` removes the entry and decrements `metrics` on any early return.
     {
         let mut guard = peers.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.values().any(|p| p.info.replica_id == replica_id) {
@@ -1124,7 +1112,7 @@ fn serve_primary_replica(
                     replica_id,
                     peer_addr: peer_addr.to_string(),
                     username: authed.username.clone(),
-                    wal_generation: cur_gen,
+                    wal_generation: start_gen,
                     received_lsn: start_lsn,
                     applied_lsn: start_lsn,
                     lag_lsn: primary_lsn.saturating_sub(start_lsn),
@@ -1133,6 +1121,30 @@ fn serve_primary_replica(
             },
         );
         metrics.inc_replicas();
+    }
+
+    // Locate starting `(cur_gen, cur_offset)` with strict LSN seek (`lsn > start_lsn`).
+    let mut cached_archived: Option<Arc<RetainedWalSegment>> = None;
+    let seek_res = seek_start_wal_position(&wal, start_gen, start_lsn, &mut cached_archived);
+    let (mut cur_gen, mut cur_offset, cp_bridge_lsn) = match seek_res {
+        Ok(pos) => pos,
+        Err(ReplSeekError::Gap(msg)) => {
+            send_error(&mut stream, ReplErrorCode::WalGap, &msg, &metrics);
+            stream.shutdown();
+            return;
+        }
+        Err(ReplSeekError::Halted(msg) | ReplSeekError::Fatal(msg)) => {
+            send_error(&mut stream, ReplErrorCode::Halted, &msg, &metrics);
+            stream.shutdown();
+            return;
+        }
+    };
+
+    if cur_gen != start_gen {
+        let mut guard = peers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&peer_id) {
+            entry.info.wal_generation = cur_gen;
+        }
     }
 
     // Send AuthOk with optional verified checkpoint bridge LSN (`first_frame_lsn == start_lsn + 2`
@@ -2263,6 +2275,7 @@ impl ReplicaController {
 
         let mut fpi_logged_pages: HashSet<u32> = HashSet::new();
         let mut rx_buf: Vec<u8> = Vec::new();
+        let mut pending_roll_gen: Option<u64> = None;
         let mut pending_tx: Vec<RawTxFrame> = Vec::new();
         let mut pending_tx_bytes = 0usize;
         let mut prev_lsn = applied_lsn;
@@ -2360,10 +2373,68 @@ impl ReplicaController {
                         .map_err(|e| StandbySessionError::Fatal(e.to_string()))?;
                     let chunk_bytes = &payload[p..];
 
-                    if chunk_gen == cur_gen.saturating_add(1)
+                    let next_gen = cur_gen.checked_add(1);
+                    if let Some(target_gen) = pending_roll_gen {
+                        if chunk_gen != target_gen {
+                            stream.shutdown();
+                            return Err(StandbySessionError::Fatal(format!(
+                                "unexpected WAL chunk generation {chunk_gen} (expected {target_gen})"
+                            )));
+                        }
+                    } else if next_gen == Some(chunk_gen)
                         && pending_tx.is_empty()
                         && rx_buf.is_empty()
                     {
+                        pending_roll_gen = Some(chunk_gen);
+                    } else if chunk_gen != cur_gen {
+                        stream.shutdown();
+                        return Err(StandbySessionError::Fatal(format!(
+                            "unexpected WAL chunk generation {chunk_gen} (expected {cur_gen})"
+                        )));
+                    }
+
+                    if rx_buf.len().saturating_add(chunk_bytes.len()) > MAX_STANDBY_RX_BUF_BYTES {
+                        stream.shutdown();
+                        return Err(StandbySessionError::Fatal(format!(
+                            "standby rx_buf exceeded {MAX_STANDBY_RX_BUF_BYTES} bytes"
+                        )));
+                    }
+                    rx_buf.extend_from_slice(chunk_bytes);
+
+                    if let Some(target_gen) = pending_roll_gen {
+                        // Validate the first frame's header/CRC and LSN monotonicity BEFORE
+                        // checkpoint-flushing and recycling the local WAL to `target_gen`.
+                        if rx_buf.is_empty() {
+                            continue;
+                        }
+                        match scan_wal_frame(&rx_buf, 0, target_gen) {
+                            WalFrameScan::Truncated => continue,
+                            WalFrameScan::EndOfWal => {
+                                stream.shutdown();
+                                return Err(StandbySessionError::Fatal(format!(
+                                    "unexpected zero-filled end-of-WAL padding mid-stream (gen {target_gen})"
+                                )));
+                            }
+                            WalFrameScan::Corrupt(msg) => {
+                                stream.shutdown();
+                                return Err(StandbySessionError::Fatal(format!(
+                                    "corrupt WAL frame in replication stream (gen {target_gen}): {msg}"
+                                )));
+                            }
+                            WalFrameScan::Valid(frame) => {
+                                let expected_next = prev_lsn.saturating_add(1);
+                                if frame.lsn != expected_next
+                                    && !(allow_cp_bridge && frame.lsn == prev_lsn.saturating_add(2))
+                                {
+                                    stream.shutdown();
+                                    return Err(StandbySessionError::Fatal(format!(
+                                        "LSN monotonicity violation: expected {expected_next}, got {} (gen {target_gen})",
+                                        frame.lsn
+                                    )));
+                                }
+                            }
+                        }
+
                         // Primary advanced past a checkpoint we had already synced before crashing
                         // prior to local WAL reset. Checkpoint-flush `rustsql.db` + Page 0 BEFORE
                         // resetting local `rustsql.wal` (strict `L1.5 write -> L1 -> L2`).
@@ -2387,7 +2458,7 @@ impl ReplicaController {
                             return Err(StandbySessionError::Fatal(reason));
                         }
                         if let Err(e) =
-                            wal.finish_replicated_wal_recycle(chunk_gen, applied_lsn, expected_tid)
+                            wal.finish_replicated_wal_recycle(target_gen, applied_lsn, expected_tid)
                         {
                             let reason = format!("standby WAL recycle failed: {e}");
                             self.halt_standby(&wal, &reason);
@@ -2401,26 +2472,14 @@ impl ReplicaController {
                             }
                         }
                         fpi_logged_pages.clear();
-                        cur_gen = chunk_gen;
+                        cur_gen = target_gen;
+                        pending_roll_gen = None;
                         local_wal_len = WAL_HEADER_SIZE as u64;
                         self.state
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .wal_generation = cur_gen;
-                    } else if chunk_gen != cur_gen {
-                        stream.shutdown();
-                        return Err(StandbySessionError::Fatal(format!(
-                            "unexpected WAL chunk generation {chunk_gen} (expected {cur_gen})"
-                        )));
                     }
-
-                    if rx_buf.len().saturating_add(chunk_bytes.len()) > MAX_STANDBY_RX_BUF_BYTES {
-                        stream.shutdown();
-                        return Err(StandbySessionError::Fatal(format!(
-                            "standby rx_buf exceeded {MAX_STANDBY_RX_BUF_BYTES} bytes"
-                        )));
-                    }
-                    rx_buf.extend_from_slice(chunk_bytes);
 
                     // Parse all complete frames currently buffered for `cur_gen`.
                     let mut scan_pos = 0usize;

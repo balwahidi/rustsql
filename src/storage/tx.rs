@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::catalog::ViewDef;
@@ -1288,6 +1288,9 @@ pub struct WalCoordinator {
     wal_keep_bytes: AtomicU64,
     /// Block R3: optional archive directory for unlocked replica catch-up fallback.
     wal_archive_dir: OnceLock<PathBuf>,
+    /// Block R3: pure leaf weak cache of verified archived segments keyed by `wal_gen` (never held
+    /// across disk I/O or CRC verification) so concurrent replicas share one `Arc`.
+    archived_cache: Mutex<HashMap<u64, Weak<RetainedWalSegment>>>,
     /// Block R3: active replica waiter count; when `0`, primary writers pay one relaxed load.
     repl_waiters: AtomicUsize,
     /// Block R3: pure leaf `(seq, cvar)` notified when synced LSN, generation, or halt advances.
@@ -1372,6 +1375,7 @@ impl WalCoordinator {
             halted: AtomicBool::new(false),
             wal_keep_bytes: AtomicU64::new(0),
             wal_archive_dir: OnceLock::new(),
+            archived_cache: Mutex::new(HashMap::new()),
             repl_waiters: AtomicUsize::new(0),
             repl_notify: Arc::new((Mutex::new(0), Condvar::new())),
         }
@@ -1466,6 +1470,36 @@ impl WalCoordinator {
         (st.wal_generation, st.wal_len, st.synced_lsn, st.timeline_id)
     }
 
+    fn read_cached_archived_segment(
+        &self,
+        arch_dir: &Path,
+        wal_gen: u64,
+    ) -> Result<Option<Arc<RetainedWalSegment>>, StorageError> {
+        {
+            let mut cache = self
+                .archived_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.retain(|_, w| w.strong_count() > 0);
+            if let Some(seg) = cache.get(&wal_gen).and_then(Weak::upgrade) {
+                return Ok(Some(seg));
+            }
+        }
+        let Some(seg) = read_verified_archived_wal_segment(arch_dir, wal_gen)? else {
+            return Ok(None);
+        };
+        let mut cache = self
+            .archived_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = cache.get(&wal_gen).and_then(Weak::upgrade) {
+            return Ok(Some(existing));
+        }
+        cache.insert(wal_gen, Arc::downgrade(&seg));
+        Ok(Some(seg))
+    }
+
     /// Zero-copy lookup of a completed WAL segment (`wal_gen < active_wal_gen`) in
     /// `retained_segments` (returning cloned `Arc`), falling back to `wal_archive_dir` unlocked.
     /// Never swallows archive corruption errors.
@@ -1499,7 +1533,7 @@ impl WalCoordinator {
             return Ok(retained_opt);
         }
         if let Some(arch_dir) = self.wal_archive_dir() {
-            return read_verified_archived_wal_segment(arch_dir, wal_gen);
+            return self.read_cached_archived_segment(arch_dir, wal_gen);
         }
         Ok(None)
     }
@@ -1572,7 +1606,7 @@ impl WalCoordinator {
             return Ok(WalReplicaRead::CompletedSegment(seg));
         }
         if let Some(arch_dir) = self.wal_archive_dir()
-            && let Some(seg) = read_verified_archived_wal_segment(arch_dir, wal_gen)?
+            && let Some(seg) = self.read_cached_archived_segment(arch_dir, wal_gen)?
         {
             return Ok(WalReplicaRead::CompletedSegment(seg));
         }
@@ -1669,7 +1703,7 @@ impl WalCoordinator {
         }
 
         if let Some(arch_dir) = self.wal_archive_dir()
-            && let Some(seg) = read_verified_archived_wal_segment(arch_dir, wal_gen)?
+            && let Some(seg) = self.read_cached_archived_segment(arch_dir, wal_gen)?
         {
             let seg_len = seg.bytes.len() as u64;
             if offset >= seg_len {
@@ -2473,10 +2507,18 @@ impl WalCoordinator {
                 return Err(StorageError::WalHalted(halted.clone()));
             }
             debug_assert!(!st.flushing && st.pending.is_empty());
-            let new_gen = st
-                .wal_generation
-                .checked_add(1)
-                .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?;
+            let new_gen = match st.wal_generation.checked_add(1) {
+                Some(g) => g,
+                None => {
+                    let msg = "WAL generation overflow".to_owned();
+                    st.halted_error = Some(msg.clone());
+                    st.pending_checkpoint_new_gen = None;
+                    self.halted.store(true, Ordering::Release);
+                    drop(st);
+                    self.complete_halt(Vec::new(), msg.clone());
+                    return Err(StorageError::CorruptWal(msg));
+                }
+            };
             let lsn = st.next_lsn;
             st.next_lsn += 1;
             st.pending_checkpoint_new_gen = Some(new_gen);
@@ -3134,5 +3176,62 @@ mod tests {
         let st = wal.state.lock().unwrap();
         assert_eq!(st.abort_epoch, 1);
         assert_eq!(st.pending_checkpoint_new_gen, None);
+    }
+
+    #[test]
+    fn shared_weak_archived_segment_cache_deduplicates_and_prunes() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql_tx_weak_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut seg_bytes = WalHeader::new(1).encode().to_vec();
+        let tid = [0x42u8; 16];
+        encode_commit_timed_with_timeline_frame(&mut seg_bytes, 1, 1, 1, 1000, tid);
+        fs::write(dir.join("wal-00000000000000000001.wal"), &seg_bytes).unwrap();
+
+        let mut mem_wal = MemWalStore::new();
+        mem_wal.reset(&WalHeader::new(2).encode()).unwrap();
+        let wal = WalCoordinator::new(
+            Box::new(mem_wal),
+            Arc::new(WriteGate::new()),
+            2,
+            2,
+            2,
+            1,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        );
+        wal.set_wal_archive_dir(Some(dir.clone()));
+
+        let s1 = wal
+            .load_completed_segment(1)
+            .unwrap()
+            .expect("archived gen 1");
+        let s2 = wal
+            .load_completed_segment(1)
+            .unwrap()
+            .expect("cached archived gen 1");
+        assert!(
+            Arc::ptr_eq(&s1, &s2),
+            "concurrent callers for the same archived gen must share one Arc allocation"
+        );
+        assert_eq!(wal.archived_cache.lock().unwrap().len(), 1);
+
+        drop(s1);
+        drop(s2);
+        assert!(wal.load_completed_segment(0).unwrap().is_none());
+        assert!(
+            wal.archived_cache.lock().unwrap().is_empty(),
+            "dead Weak entries must be pruned on lookup"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3436,9 +3436,16 @@ fn copy_sync_and_sha256_file(src: &Path, dst: &Path) -> Result<String, SqlError>
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = src_file
-            .read(&mut buf)
-            .map_err(|e| SqlError::storage(format!("failed to read '{}': {e}", src.display())))?;
+        let n = match src_file.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(SqlError::storage(format!(
+                    "failed to read '{}': {e}",
+                    src.display()
+                )));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -5186,12 +5193,22 @@ pub fn restore_backup(
     }
 
     let manifest_path = src.join(BACKUP_MANIFEST_FILE);
-    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+    let mut manifest_file = crate::runtime_config::open_regular_readonly_nofollow(&manifest_path)
+        .map_err(|e| {
         SqlError::storage(format!(
-            "failed to read backup manifest '{}': {e}",
+            "failed to open backup manifest '{}': {e}",
             manifest_path.display()
         ))
     })?;
+    let mut manifest_raw = String::new();
+    manifest_file
+        .read_to_string(&mut manifest_raw)
+        .map_err(|e| {
+            SqlError::storage(format!(
+                "failed to read backup manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
     let manifest = parse_manifest_json(&manifest_raw)?;
 
     if !manifest.file_sha256.contains_key(DB_FILE_NAME) {
@@ -5321,12 +5338,22 @@ pub fn seed_replica_from_backup(
     }
 
     let manifest_path = src.join(BACKUP_MANIFEST_FILE);
-    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+    let mut manifest_file = crate::runtime_config::open_regular_readonly_nofollow(&manifest_path)
+        .map_err(|e| {
         SqlError::storage(format!(
-            "failed to read backup manifest '{}': {e}",
+            "failed to open backup manifest '{}': {e}",
             manifest_path.display()
         ))
     })?;
+    let mut manifest_raw = String::new();
+    manifest_file
+        .read_to_string(&mut manifest_raw)
+        .map_err(|e| {
+            SqlError::storage(format!(
+                "failed to read backup manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
     let manifest = parse_manifest_json(&manifest_raw)?;
 
     if !manifest.file_sha256.contains_key(DB_FILE_NAME) {
@@ -6384,12 +6411,22 @@ pub fn restore_backup_pitr(
 
     // 1. Read & verify base backup manifest and every backed-up file's SHA-256 BEFORE touching dst.
     let manifest_path = src.join(BACKUP_MANIFEST_FILE);
-    let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+    let mut manifest_file = crate::runtime_config::open_regular_readonly_nofollow(&manifest_path)
+        .map_err(|e| {
         SqlError::storage(format!(
-            "failed to read backup manifest '{}': {e}",
+            "failed to open backup manifest '{}': {e}",
             manifest_path.display()
         ))
     })?;
+    let mut manifest_raw = String::new();
+    manifest_file
+        .read_to_string(&mut manifest_raw)
+        .map_err(|e| {
+            SqlError::storage(format!(
+                "failed to read backup manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
     let manifest = parse_manifest_json(&manifest_raw)?;
 
     if !manifest.file_sha256.contains_key(DB_FILE_NAME) {

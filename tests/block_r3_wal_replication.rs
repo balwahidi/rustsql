@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -24,7 +24,8 @@ use rustsql::protocol::{
 use rustsql::storage::format::{PAGE_SIZE, Superblock, format_timeline_id_hex};
 use rustsql::storage::pager::{DB_FILE_NAME, FilePageStore, PageStore};
 use rustsql::storage::wal::{
-    FileWalStore, WAL_FILE_NAME, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader,
+    FileWalStore, WAL_FILE_NAME, WAL_HEADER_SIZE, WalFrameKind, WalFrameScan, WalHeader, WalStore,
+    encode_checkpoint_with_timeline_frame, encode_commit_timed_with_timeline_frame,
     recover_with_expected_timeline, scan_wal_frame,
 };
 use rustsql::{
@@ -119,6 +120,7 @@ struct WireClient {
     stream: TcpStream,
 }
 
+#[derive(Debug)]
 enum QueryReply {
     Ok {
         info: String,
@@ -1961,4 +1963,357 @@ fn replica_id_validation_duplicate_rejection_trailing_bytes_and_oversized_auth()
 
     pc.quit();
     prim.shutdown();
+}
+
+#[test]
+fn non_archiving_primary_crash_at_checkpoint_step_3_to_4_finishes_recycle() {
+    let root = TempDir::new("non_arch_cp34");
+    let prim_dir = root.path().join("primary");
+    let bkp_dir = root.path().join("backup");
+    let rep_dir = root.path().join("replica");
+    fs::create_dir_all(&prim_dir).unwrap();
+
+    // Start primary with NO wal_archive_dir (`archiving == false`).
+    let prim_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_replication_port(0);
+    let mut prim = LoopbackServer::bind(prim_cfg).unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    pc.exec_ok("CREATE TABLE cp34_t (id INT PRIMARY KEY, v VARCHAR(32))");
+    pc.exec_ok("INSERT INTO cp34_t VALUES (1, 'before-crash')");
+    pc.quit();
+    prim.shutdown();
+    drop(prim);
+
+    // Simulate exact crash between checkpoint step 3 and step 4 on the non-archiving primary:
+    // Page 0 records `checkpoint_lsn = cp_frame_lsn`, while `rustsql.wal` (still at `gen = G`)
+    // ends with the synced `Checkpoint(old_cp_lsn)` frame at `cp_frame_lsn`.
+    let old_gen = read_wal_gen(&prim_dir);
+    let (old_cp_lsn, tid, cp_frame_lsn) = {
+        let mut ps = FilePageStore::open(&prim_dir).unwrap();
+        let mut p0 = Box::new([0u8; PAGE_SIZE]);
+        ps.read_page(0, &mut p0).unwrap();
+        let (mut sb, _) = Superblock::decode_without_size_check(&p0).unwrap();
+        let old_cp = sb.checkpoint_lsn;
+        let tid = sb.timeline_id;
+        let cp_frame_lsn = old_cp + 1;
+
+        let mut cp_frame = Vec::new();
+        encode_checkpoint_with_timeline_frame(&mut cp_frame, old_gen, cp_frame_lsn, old_cp, tid);
+        let mut ws = FileWalStore::open(&prim_dir).unwrap();
+        ws.append(&cp_frame).unwrap();
+        ws.sync_data().unwrap();
+
+        sb.checkpoint_lsn = cp_frame_lsn;
+        sb.generation = sb.generation.saturating_add(1);
+        let new_p0 = sb.encode_page();
+        ps.write_page(0, &new_p0).unwrap();
+        ps.sync_all().unwrap();
+        (old_cp, tid, cp_frame_lsn)
+    };
+    let _ = old_cp_lsn;
+    assert_eq!(read_wal_gen(&prim_dir), old_gen);
+    assert_eq!(read_db_checkpoint_lsn(&prim_dir), cp_frame_lsn);
+
+    // Restart non-archiving primary: MUST finish recycling WAL to `old_gen + 1`!
+    let prim_cfg2 = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_replication_port(0);
+    let mut prim2 = LoopbackServer::bind(prim_cfg2).unwrap();
+    let repl_port2 = prim2.replication_port().unwrap();
+    let (post_gen, post_lsn, post_tid, _) = prim2
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn();
+    assert_eq!(
+        post_gen,
+        old_gen + 1,
+        "non-archiving primary must finish recycling wal_gen after step 3->4 crash"
+    );
+    assert_eq!(post_tid, tid);
+    assert!(post_lsn >= cp_frame_lsn);
+    assert_eq!(read_wal_gen(&prim_dir), old_gen + 1);
+
+    // Take a hot backup before writing post-restart rows, seed a standby, write post-restart row,
+    // and verify standby replicates seamlessly AND a raw probe starting at `(old_gen + 1, cp_frame_lsn)`
+    // succeeds with `AuthOk` in `old_gen + 1`.
+    let (_probe_s, probe_kind, probe_payload) = raw_repl_open_stream(
+        repl_port2,
+        "root",
+        "pw",
+        "cp34-probe",
+        tid,
+        old_gen + 1,
+        cp_frame_lsn,
+        &[],
+    );
+    assert_eq!(probe_kind, 3, "expected AuthOk on gen {}", old_gen + 1);
+    let auth_gen = u64::from_le_bytes(probe_payload[0..8].try_into().unwrap());
+    assert_eq!(auth_gen, old_gen + 1);
+    drop(_probe_s);
+
+    prim2.hot_backup(&bkp_dir).unwrap();
+    seed_replica_from_backup(&bkp_dir, &rep_dir).unwrap();
+    let mut pc2 = WireClient::connect(prim2.port(), "root", "pw", "app", false);
+    pc2.exec_ok("INSERT INTO cp34_t VALUES (2, 'after-cp34')");
+
+    let rep_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&rep_dir)
+        .with_replica_of(format!("127.0.0.1:{repl_port2}"), "root", "pw");
+    let mut rep = LoopbackServer::bind(rep_cfg).unwrap();
+    let mut rc = WireClient::connect(rep.port(), "root", "pw", "app", false);
+    wait_until(
+        Duration::from_secs(5),
+        "standby replicates seamlessly after non-archiving primary step 3->4 crash",
+        || {
+            matches!(
+                rc.query("SELECT v FROM cp34_t WHERE id = 2"),
+                QueryReply::Rows { ref rows, .. }
+                    if rows.first().and_then(|r| r[0].as_deref()) == Some("after-cp34")
+            )
+        },
+    );
+
+    rc.quit();
+    pc2.quit();
+    rep.shutdown();
+    prim2.shutdown();
+}
+
+#[test]
+fn stop_replica_inside_active_transaction_fails_with_1235_no_deadlock() {
+    let root = TempDir::new("stop_in_tx");
+    let prim_dir = root.path().join("primary");
+    let bkp_dir = root.path().join("backup");
+    let rep_dir = root.path().join("replica");
+    fs::create_dir_all(&prim_dir).unwrap();
+
+    let prim_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_replication_port(0);
+    let mut prim = LoopbackServer::bind(prim_cfg).unwrap();
+    let repl_port = prim.replication_port().unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    pc.exec_ok("CREATE TABLE stx (id INT PRIMARY KEY)");
+    pc.exec_ok("INSERT INTO stx VALUES (1)");
+    prim.hot_backup(&bkp_dir).unwrap();
+    seed_replica_from_backup(&bkp_dir, &rep_dir).unwrap();
+
+    let rep_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&rep_dir)
+        .with_replica_of(format!("127.0.0.1:{repl_port}"), "root", "pw");
+    let mut rep = LoopbackServer::bind(rep_cfg).unwrap();
+    let mut rc = WireClient::connect(rep.port(), "root", "pw", "app", false);
+
+    rc.exec_ok("BEGIN");
+    assert!(matches!(
+        rc.query("SELECT COUNT(*) FROM stx"),
+        QueryReply::Rows { .. }
+    ));
+    match rc.query("STOP REPLICA") {
+        QueryReply::Err { errno, msg } => {
+            assert_eq!(errno, 1235, "expected 1235, got {errno}: {msg}");
+            assert!(
+                msg.contains("active transaction"),
+                "unexpected error message: {msg}"
+            );
+        }
+        other => panic!("expected error 1235 for STOP REPLICA inside tx, got {other:?}"),
+    }
+    rc.exec_ok("COMMIT");
+    rc.exec_ok("STOP REPLICA");
+
+    rc.quit();
+    pc.quit();
+    rep.shutdown();
+    prim.shutdown();
+}
+
+#[test]
+fn duplicate_replica_id_rejected_before_seeking_corrupt_archive() {
+    let root = TempDir::new("dup_before_seek");
+    let prim_dir = root.path().join("primary");
+    let arch_dir = root.path().join("archive");
+    fs::create_dir_all(&prim_dir).unwrap();
+    fs::create_dir_all(&arch_dir).unwrap();
+
+    let prim_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_wal_archive_dir(&arch_dir)
+        .with_wal_keep_bytes(0)
+        .with_replication_port(0);
+    let mut prim = LoopbackServer::bind(prim_cfg).unwrap();
+    let repl_port = prim.replication_port().unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    pc.exec_ok("CREATE TABLE da_t (id INT PRIMARY KEY)");
+    pc.exec_ok("INSERT INTO da_t VALUES (1)");
+    prim.catalog().checkpoint().unwrap();
+
+    let (active_gen, _, tid, _) = prim
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn();
+    assert!(active_gen >= 2);
+
+    // Connect active replica on live generation.
+    let (s_active, k_ok, _) =
+        raw_repl_open_stream(repl_port, "root", "pw", "dup-arch", tid, active_gen, 0, &[]);
+    assert_eq!(k_ok, 3, "expected AuthOk for first dup-arch");
+
+    // Corrupt archived gen 1 so seeking it would fail with `ReplErrorCode::Halted` instead of
+    // `ReplErrorCode::ProtocolError`.
+    let arch_seg1 = arch_dir.join("wal-00000000000000000001.wal");
+    assert!(arch_seg1.exists(), "expected archived gen 1");
+    fs::write(&arch_seg1, b"corrupted-archive-bytes").unwrap();
+
+    let (_s_dup, k_dup, p_dup) =
+        raw_repl_open_stream(repl_port, "root", "pw", "dup-arch", tid, 1, 0, &[]);
+    assert_eq!(k_dup, 4, "expected FRAME_ERROR for duplicate replica_id");
+    assert_eq!(
+        p_dup[0],
+        ReplErrorCode::ProtocolError as u8,
+        "duplicate replica_id must be rejected BEFORE seeking archived gen 1"
+    );
+    let mlen = u16::from_le_bytes([p_dup[1], p_dup[2]]) as usize;
+    let msg = String::from_utf8_lossy(&p_dup[3..3 + mlen]);
+    assert!(
+        msg.contains("duplicate active replica_id"),
+        "unexpected error message: {msg}"
+    );
+
+    drop(s_active);
+    pc.quit();
+    prim.shutdown();
+}
+
+#[test]
+fn standby_rejects_gapped_next_gen_chunk_without_bumping_wal_generation() {
+    let root = TempDir::new("gap_gen_roll");
+    let prim_dir = root.path().join("primary");
+    let bkp_dir = root.path().join("backup");
+    let rep_dir = root.path().join("replica");
+    fs::create_dir_all(&prim_dir).unwrap();
+
+    let prim_cfg = ServerConfig::new(0, "root", "pw", "app").with_data_dir(&prim_dir);
+    let mut prim = LoopbackServer::bind(prim_cfg).unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    pc.exec_ok("CREATE TABLE gr_t (id INT PRIMARY KEY)");
+    pc.exec_ok("INSERT INTO gr_t VALUES (1)");
+    prim.hot_backup(&bkp_dir).unwrap();
+    let (start_gen, start_lsn, tid, _) = prim
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn();
+    pc.quit();
+    prim.shutdown();
+
+    seed_replica_from_backup(&bkp_dir, &rep_dir).unwrap();
+    assert_eq!(read_wal_gen(&rep_dir), start_gen);
+
+    // Minimal fake primary speaking ServerHello -> AuthOk -> gapped WAL chunk at `start_gen + 1`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake_port = listener.local_addr().unwrap().port();
+    let server_thread = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let mut hello = Vec::with_capacity(64);
+        hello.extend_from_slice(&REPL_MAGIC);
+        hello.extend_from_slice(&REPL_PROTO_VERSION.to_le_bytes());
+        hello.extend_from_slice(&[0x11u8; 20]);
+        hello.extend_from_slice(&tid);
+        hello.extend_from_slice(&start_gen.to_le_bytes());
+        hello.extend_from_slice(&start_lsn.to_le_bytes());
+        let mut h = [0u8; 5];
+        h[0] = 1; // FRAME_SERVER_HELLO
+        h[1..5].copy_from_slice(&(hello.len() as u32).to_le_bytes());
+        sock.write_all(&h).unwrap();
+        sock.write_all(&hello).unwrap();
+        sock.flush().unwrap();
+
+        // Read ClientAuth.
+        let mut ah = [0u8; 5];
+        sock.read_exact(&mut ah).unwrap();
+        assert_eq!(ah[0], 2);
+        let alen = u32::from_le_bytes([ah[1], ah[2], ah[3], ah[4]]) as usize;
+        let mut abuf = vec![0u8; alen];
+        sock.read_exact(&mut abuf).unwrap();
+
+        // Send AuthOk.
+        let mut ok = Vec::with_capacity(24);
+        ok.extend_from_slice(&start_gen.to_le_bytes());
+        ok.extend_from_slice(&start_lsn.to_le_bytes());
+        ok.extend_from_slice(&0u64.to_le_bytes());
+        let mut oh = [0u8; 5];
+        oh[0] = 3; // FRAME_AUTH_OK
+        oh[1..5].copy_from_slice(&(ok.len() as u32).to_le_bytes());
+        sock.write_all(&oh).unwrap();
+        sock.write_all(&ok).unwrap();
+
+        // Send valid-CRC CommitTimed frame for `start_gen + 1` with gapped LSN (`start_lsn + 5`).
+        let mut bad_frame_bytes = Vec::new();
+        encode_commit_timed_with_timeline_frame(
+            &mut bad_frame_bytes,
+            start_gen + 1,
+            start_lsn + 5,
+            99,
+            1_000_000,
+            tid,
+        );
+        let mut chunk = Vec::with_capacity(17 + bad_frame_bytes.len());
+        chunk.extend_from_slice(&(start_gen + 1).to_le_bytes());
+        chunk.extend_from_slice(&(WAL_HEADER_SIZE as u64).to_le_bytes());
+        chunk.push(0);
+        chunk.extend_from_slice(&bad_frame_bytes);
+        let mut ch = [0u8; 5];
+        ch[0] = 5; // FRAME_WAL_CHUNK
+        ch[1..5].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+        sock.write_all(&ch).unwrap();
+        sock.write_all(&chunk).unwrap();
+        sock.flush().unwrap();
+
+        let mut drain = [0u8; 16];
+        let _ = sock.read(&mut drain);
+    });
+
+    let rep_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&rep_dir)
+        .with_replica_of(format!("127.0.0.1:{fake_port}"), "root", "pw");
+    let mut rep = LoopbackServer::bind(rep_cfg).unwrap();
+    server_thread.join().unwrap();
+
+    // Give standby a moment to record the fatal error, then verify local wal_generation did NOT bump.
+    let mut rc = WireClient::connect(rep.port(), "root", "pw", "app", false);
+    wait_until(
+        Duration::from_secs(5),
+        "standby reports LSN monotonicity violation on gapped gen roll",
+        || match rc.query("SHOW REPLICA STATUS") {
+            QueryReply::Rows { cols, rows } => {
+                let err_idx = cols
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case("last_error"));
+                rows.first()
+                    .and_then(|r| err_idx.and_then(|i| r[i].as_deref()))
+                    .is_some_and(|e| e.contains("LSN monotonicity violation"))
+            }
+            QueryReply::Err { errno, msg } => {
+                panic!("SHOW REPLICA STATUS failed: {errno}: {msg}");
+            }
+            other => panic!("unexpected SHOW REPLICA STATUS reply: {other:?}"),
+        },
+    );
+    assert_eq!(
+        read_wal_gen(&rep_dir),
+        start_gen,
+        "gapped chunk_gen == cur_gen + 1 must NOT recycle local WAL generation"
+    );
+    rc.quit();
+    rep.shutdown();
 }

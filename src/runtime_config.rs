@@ -378,9 +378,6 @@ impl RuntimeConfig {
     /// server stays writable across restarts.
     pub fn clear_for_promotion(&self) -> Result<(), SqlError> {
         let mut store = self.lock_persisted();
-        self.inner.standby_locked.store(false, Ordering::Release);
-        self.inner.super_read_only.store(false, Ordering::Release);
-        self.inner.read_only.store(false, Ordering::Release);
         if let Some(dir) = self.inner.auto_cnf_dir.as_deref()
             && (store.vars.contains_key("read_only") || store.vars.contains_key("super_read_only"))
         {
@@ -390,6 +387,9 @@ impl RuntimeConfig {
             write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
             store.vars = next;
         }
+        self.inner.standby_locked.store(false, Ordering::Release);
+        self.inner.super_read_only.store(false, Ordering::Release);
+        self.inner.read_only.store(false, Ordering::Release);
         Ok(())
     }
 

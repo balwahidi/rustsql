@@ -6251,6 +6251,15 @@ impl Session {
         if !self.caller_has_super() {
             return Err(SqlError::super_privilege_required(None));
         }
+        if self.active_tx.is_some() {
+            return Err(SqlError::new(
+                ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "Cannot execute STOP REPLICA inside an active transaction",
+                None,
+            ));
+        }
         let Some(ctrl) = &self.replica_controller else {
             return Err(SqlError::new(
                 ErrorCategory::Unsupported,
