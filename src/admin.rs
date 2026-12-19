@@ -26,7 +26,8 @@ use crate::storage::format::{
 };
 use crate::storage::pager::{
     DB_FILE_NAME, DEFAULT_MAX_CACHED_PAGES, FilePageStore, LOCK_FILE_NAME, PageStore,
-    RESTORE_IN_PROGRESS_MARKER,
+    RESTORE_IN_PROGRESS_MARKER, RESTORE_MARKER_COMPLETE, RESTORE_MARKER_IN_PROGRESS,
+    check_restore_marker,
 };
 use crate::storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, PitrRecoveryReport, PitrTarget, RecoveryReport,
@@ -912,12 +913,7 @@ fn open_readonly_catalog_internal(
     max_cached_pages: usize,
     lock_file: Option<SharedDirLock>,
 ) -> Result<(Catalog, RecoveryReport), SqlError> {
-    if dir.join(RESTORE_IN_PROGRESS_MARKER).exists() {
-        return Err(SqlError::from(StorageError::CorruptWal(format!(
-            "data directory '{}' has an incomplete restore ({RESTORE_IN_PROGRESS_MARKER}); discard it and restore into a fresh directory",
-            dir.display()
-        ))));
-    }
+    check_restore_marker(dir, false).map_err(SqlError::from)?;
     let db_path = dir.join(DB_FILE_NAME);
     if !db_path.exists() {
         return Err(SqlError::storage(format!(
@@ -4308,12 +4304,30 @@ impl RestoreStaging {
                 .then_with(|| a.file_name().cmp(&b.file_name()))
         });
 
-        write_file_atomic_replace(
-            &self.dst,
-            RESTORE_IN_PROGRESS_MARKER,
-            b"restore-in-progress\n",
-        )
-        .map_err(SqlError::from)?;
+        let marker_path = self.dst.join(RESTORE_IN_PROGRESS_MARKER);
+        let mut marker_opts = OpenOptions::new();
+        marker_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            marker_opts.mode(0o600);
+        }
+        let mut marker_file = marker_opts.open(&marker_path).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to create restore marker '{}': {e}",
+                marker_path.display()
+            ))
+        })?;
+        marker_file
+            .write_all(RESTORE_MARKER_IN_PROGRESS)
+            .and_then(|()| marker_file.sync_all())
+            .map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to sync restore marker '{}': {e}",
+                    marker_path.display()
+                ))
+            })?;
+        sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
 
         let mut moved: Vec<PathBuf> = Vec::with_capacity(entries.len());
         for src_path in entries {
@@ -4328,9 +4342,10 @@ impl RestoreStaging {
                         all_rolled_back = false;
                     }
                 }
+                drop(marker_file);
                 if all_rolled_back {
                     let _ = sync_dir_best_effort(&self.dst);
-                    let _ = fs::remove_file(self.dst.join(RESTORE_IN_PROGRESS_MARKER));
+                    let _ = fs::remove_file(&marker_path);
                     let _ = sync_dir_best_effort(&self.dst);
                 }
                 return Err(SqlError::storage(format!(
@@ -4341,15 +4356,58 @@ impl RestoreStaging {
             }
             moved.push(dst_path);
         }
+
+        // Flush every published file's data and namespace metadata (`FlushFileBuffers` on Windows,
+        // `fsync` on Unix) plus parent directory entry sync BEFORE durably marking completion.
+        for dst_path in &moved {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dst_path)
+                .or_else(|_| File::open(dst_path))
+                .map_err(|e| {
+                    SqlError::storage(format!(
+                        "failed to open published file '{}' for sync: {e}",
+                        dst_path.display()
+                    ))
+                })?;
+            f.sync_all().map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to sync published file '{}': {e}",
+                    dst_path.display()
+                ))
+            })?;
+        }
         let _ = fs::remove_dir(&self.staging_dir);
         sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
-        fs::remove_file(self.dst.join(RESTORE_IN_PROGRESS_MARKER)).map_err(|e| {
-            SqlError::storage(format!(
-                "failed to clear restore marker '{}' in '{}': {e}",
-                RESTORE_IN_PROGRESS_MARKER,
-                self.dst.display()
-            ))
-        })?;
+
+        // Durably record completion inside the marker file via `File::sync_all()` so even if a
+        // subsequent power loss on Windows replays the directory before the best-effort unlink
+        // persists, every opener sees `RESTORE_MARKER_COMPLETE` and accepts the complete DB.
+        marker_file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| marker_file.write_all(RESTORE_MARKER_COMPLETE))
+            .and_then(|()| marker_file.set_len(RESTORE_MARKER_COMPLETE.len() as u64))
+            .and_then(|()| marker_file.sync_all())
+            .map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to durably mark restore completion in '{}': {e}",
+                    marker_path.display()
+                ))
+            })?;
+        drop(marker_file);
+
+        match fs::remove_file(&marker_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SqlError::storage(format!(
+                    "failed to clear restore marker '{}' in '{}': {e}",
+                    RESTORE_IN_PROGRESS_MARKER,
+                    self.dst.display()
+                )));
+            }
+        }
         sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
         self.published = true;
         if let Some(lock_file) = self.dst_lock.take() {

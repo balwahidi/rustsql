@@ -19,7 +19,10 @@ use rustsql::storage::format::{
     PAGE_SIZE, PageHeader, PageType, Superblock, format_timeline_id_hex,
     stamp_page_lsn_and_checksum,
 };
-use rustsql::storage::pager::{FilePageStore, MemPageStore, PageStore, RESTORE_IN_PROGRESS_MARKER};
+use rustsql::storage::pager::{
+    FilePageStore, MemPageStore, PageStore, RESTORE_IN_PROGRESS_MARKER, RESTORE_MARKER_COMPLETE,
+    RESTORE_MARKER_IN_PROGRESS,
+};
 use rustsql::storage::wal::{
     ArchivingWalStore, MemWalStore, PitrReplayer, PitrTarget, WAL_ARCHIVE_CONFIG_FILE,
     WAL_FILE_NAME, WAL_FRAME_HEADER_SIZE, WAL_FRAME_OVERHEAD, WAL_HEADER_SIZE, WalArchiveConfig,
@@ -3101,7 +3104,7 @@ fn test_restore_relative_target_and_interrupted_publish_marker_blocks_account_bo
     .unwrap();
     fs::write(
         interrupted.join(RESTORE_IN_PROGRESS_MARKER),
-        b"restore-in-progress\n",
+        RESTORE_MARKER_IN_PROGRESS,
     )
     .unwrap();
     assert!(!interrupted.join("rustsql.auth").exists());
@@ -3133,5 +3136,40 @@ fn test_restore_relative_target_and_interrupted_publish_marker_blocks_account_bo
     assert!(
         ro_err.to_string().contains("incomplete restore"),
         "{ro_err}"
+    );
+
+    // 4. Simulate post-completion power loss where the unlink of the marker did not persist on
+    //    Windows, leaving `RESTORE_MARKER_COMPLETE` alongside all published files: read-only open
+    //    succeeds without mutating disk, and writable open succeeds & cleans up the stale marker!
+    fs::copy(
+        rel_restored.join("rustsql.auth"),
+        interrupted.join("rustsql.auth"),
+    )
+    .unwrap();
+    fs::write(
+        interrupted.join(RESTORE_IN_PROGRESS_MARKER),
+        RESTORE_MARKER_COMPLETE,
+    )
+    .unwrap();
+    {
+        let (ro_cat, _) = open_readonly_catalog(&interrupted)
+            .expect("read-only open must accept durable complete marker");
+        let mut ro_s = Session::with_owned_catalog(SessionConfig::default(), ro_cat);
+        assert_eq!(
+            query_rows(&mut ro_s, "SELECT id FROM secrets"),
+            vec![vec![Value::Int(7)]]
+        );
+        // Read-only open does not mutate the directory.
+        assert!(interrupted.join(RESTORE_IN_PROGRESS_MARKER).exists());
+    }
+    let mut completed =
+        Session::open(&interrupted).expect("writable open must accept durable complete marker");
+    assert!(
+        !interrupted.join(RESTORE_IN_PROGRESS_MARKER).exists(),
+        "writable open cleans up stale complete marker under exclusive lock"
+    );
+    assert_eq!(
+        query_rows(&mut completed, "SELECT id FROM secrets"),
+        vec![vec![Value::Int(7)]]
     );
 }

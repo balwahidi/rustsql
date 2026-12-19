@@ -76,8 +76,52 @@ pub const LOCK_FILE_NAME: &str = "rustsql.lock";
 
 /// Durable marker placed inside a pre-existing restore target directory while restored files
 /// (such as `rustsql.auth`, `rustsql.wal`, and `rustsql.db`) are being published into place.
-/// Any storage open that observes this marker under the directory lock fails closed.
+///
+/// The marker starts with [`RESTORE_MARKER_IN_PROGRESS`] (synced via `File::sync_all`) before any
+/// file is moved, and is durably overwritten with [`RESTORE_MARKER_COMPLETE`] + `File::sync_all`
+/// AFTER every restored file is moved and synced (providing a real `FlushFileBuffers`/`fsync`
+/// completion barrier on both Windows and Unix before the best-effort unlink). Any storage open
+/// that observes a marker without [`RESTORE_MARKER_COMPLETE`] fails closed; a surviving
+/// [`RESTORE_MARKER_COMPLETE`] marker after a post-commit power loss is safely accepted and
+/// cleaned up under the exclusive directory lock.
 pub const RESTORE_IN_PROGRESS_MARKER: &str = ".rustsql-restore-in-progress";
+
+/// Contents of [`RESTORE_IN_PROGRESS_MARKER`] while restored files are still being published.
+pub const RESTORE_MARKER_IN_PROGRESS: &[u8] = b"in-progress\n";
+
+/// Contents of [`RESTORE_IN_PROGRESS_MARKER`] durably synced once all restored files are in place.
+pub const RESTORE_MARKER_COMPLETE: &[u8] = b"complete\n";
+
+/// Validates [`RESTORE_IN_PROGRESS_MARKER`] under a directory lock.
+///
+/// - Absent marker -> `Ok(())`.
+/// - Marker equal to [`RESTORE_MARKER_COMPLETE`] -> `Ok(())` (and unlinked when `clean_complete`
+///   is `true`, i.e., under an exclusive lock).
+/// - Any other contents (including [`RESTORE_MARKER_IN_PROGRESS`], empty, or unreadable) -> fails
+///   closed with `StorageError::CorruptWal`.
+pub(crate) fn check_restore_marker(dir: &Path, clean_complete: bool) -> Result<(), StorageError> {
+    let marker_path = dir.join(RESTORE_IN_PROGRESS_MARKER);
+    let bytes = match fs::read(&marker_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(StorageError::CorruptWal(format!(
+                "data directory '{}' has an unreadable restore marker ({RESTORE_IN_PROGRESS_MARKER}): {e}",
+                dir.display()
+            )));
+        }
+    };
+    if bytes == RESTORE_MARKER_COMPLETE {
+        if clean_complete {
+            let _ = fs::remove_file(&marker_path);
+        }
+        return Ok(());
+    }
+    Err(StorageError::CorruptWal(format!(
+        "data directory '{}' has an incomplete restore ({RESTORE_IN_PROGRESS_MARKER}); discard it and restore into a fresh directory",
+        dir.display()
+    )))
+}
 
 /// Clean page-level I/O abstraction so Stage 4's Redo WAL and deterministic `FaultDisk`
 /// slot cleanly underneath `Pager` without changing storage engine logic.
@@ -158,12 +202,9 @@ impl FilePageStore {
             }
         }
 
-        if dir.join(RESTORE_IN_PROGRESS_MARKER).exists() {
+        if let Err(err) = check_restore_marker(&dir, true) {
             let _ = lock_file.unlock();
-            return Err(StorageError::CorruptWal(format!(
-                "data directory '{}' has an incomplete restore ({RESTORE_IN_PROGRESS_MARKER}); discard it and restore into a fresh directory",
-                dir.display()
-            )));
+            return Err(err);
         }
 
         // Write diagnostic PID into the lock file (best-effort; OS lock enforces exclusivity).
