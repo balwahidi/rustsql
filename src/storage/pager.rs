@@ -957,6 +957,27 @@ impl Pager {
         Ok((old_tid, new_tid))
     }
 
+    /// Writes a pre-selected `new_timeline_id` onto Page 0 (with `generation += 1` and
+    /// `checkpoint_lsn = max(cur, checkpoint_lsn)`) and issues `sync_all()`.
+    /// Used by promotion after `rustsql.wal` has already been checkpointed and reset.
+    pub fn commit_timeline_fork(
+        &mut self,
+        new_timeline_id: [u8; 16],
+        checkpoint_lsn: u64,
+    ) -> Result<(), StorageError> {
+        self.superblock.timeline_id = new_timeline_id;
+        if checkpoint_lsn > self.superblock.checkpoint_lsn {
+            self.superblock.checkpoint_lsn = checkpoint_lsn;
+        }
+        self.superblock.generation = self.superblock.generation.saturating_add(1);
+        let page0 = self.superblock.encode_page();
+        self.store.write_page(0, &page0)?;
+        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+        self.superblock_dirty = false;
+        self.store.sync_all()?;
+        Ok(())
+    }
+
     /// Publishes an already WAL-synced transaction's dirty pages and updated Superblock into
     /// `Pager` frames. Every page image must already be stamped with `commit_lsn` and CRC32.
     pub fn apply_committed_batch(

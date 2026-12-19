@@ -838,6 +838,39 @@ impl AccountStore {
             .is_some_and(|a| a.global_privs.contains(Privilege::SUPER))
     }
 
+    /// Returns the `stage2` credential digest for the exact `(username, host)` account if it
+    /// exists and holds global `Privilege::SUPER`.
+    pub fn super_stage2_if_authorized(&self, username: &str, host: &str) -> Option<[u8; 32]> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        guard
+            .accounts
+            .get(&key)
+            .filter(|a| a.global_privs.contains(Privilege::SUPER))
+            .map(|a| a.stage2)
+    }
+
+    /// Returns true if the exact `(username, host)` account still exists, still holds global
+    /// `Privilege::SUPER`, and still has the exact same `stage2` credential digest (constant-time).
+    pub fn verify_super_unchanged(
+        &self,
+        username: &str,
+        host: &str,
+        expected_stage2: &[u8; 32],
+    ) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        guard.accounts.get(&key).is_some_and(|a| {
+            a.global_privs.contains(Privilege::SUPER) && bool::from(a.stage2.ct_eq(expected_stage2))
+        })
+    }
+
     /// Returns true if the exact `(username, host)` account holds global administrative/SUPER
     /// privileges (used for `SHOW PROCESSLIST` visibility of all threads and `KILL` of other
     /// users' threads). Never falls back to another host's account if the connection's account

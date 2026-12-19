@@ -318,6 +318,155 @@ impl WireClient {
         let _ = write_packet(&mut self.stream, 0, &[COM_QUIT]);
         let _ = write_lenenc_str;
     }
+
+    fn prepare_and_exec_err(&mut self, sql: &str, expected_errno: u16) -> String {
+        let mut req = Vec::with_capacity(1 + sql.len());
+        req.push(0x16); // COM_STMT_PREPARE
+        req.extend_from_slice(sql.as_bytes());
+        write_packet(&mut self.stream, 0, &req).expect("write COM_STMT_PREPARE");
+        let (_seq, first) = read_packet(&mut self.stream, 16 * 1024 * 1024)
+            .expect("prepare reply")
+            .expect("eof");
+        if first[0] == 0xFF {
+            let errno = u16::from_le_bytes([first[1], first[2]]);
+            let msg = String::from_utf8_lossy(&first[9..]).into_owned();
+            assert_eq!(errno, expected_errno, "PREPARE '{sql}': {msg}");
+            return msg;
+        }
+        assert_eq!(first[0], 0x00, "unexpected PREPARE reply");
+        let stmt_id = u32::from_le_bytes([first[1], first[2], first[3], first[4]]);
+        let num_cols = u16::from_le_bytes([first[5], first[6]]) as usize;
+        let num_params = u16::from_le_bytes([first[7], first[8]]) as usize;
+        for _ in 0..num_params {
+            let _ = read_packet(&mut self.stream, 16 * 1024 * 1024)
+                .unwrap()
+                .expect("eof");
+        }
+        if num_params > 0 {
+            let _ = read_packet(&mut self.stream, 16 * 1024 * 1024)
+                .unwrap()
+                .expect("eof");
+        }
+        for _ in 0..num_cols {
+            let _ = read_packet(&mut self.stream, 16 * 1024 * 1024)
+                .unwrap()
+                .expect("eof");
+        }
+        if num_cols > 0 {
+            let _ = read_packet(&mut self.stream, 16 * 1024 * 1024)
+                .unwrap()
+                .expect("eof");
+        }
+        assert_eq!(num_params, 0, "helper expects zero-param prepared stmt");
+        let mut exec = Vec::with_capacity(10);
+        exec.push(0x17); // COM_STMT_EXECUTE
+        exec.extend_from_slice(&stmt_id.to_le_bytes());
+        exec.push(0); // flags
+        exec.extend_from_slice(&1u32.to_le_bytes()); // iteration_count
+        write_packet(&mut self.stream, 0, &exec).expect("write COM_STMT_EXECUTE");
+        let (_s, reply) = read_packet(&mut self.stream, 16 * 1024 * 1024)
+            .expect("exec reply")
+            .expect("eof");
+        assert_eq!(
+            reply[0], 0xFF,
+            "COM_STMT_EXECUTE '{sql}' unexpectedly succeeded"
+        );
+        let errno = u16::from_le_bytes([reply[1], reply[2]]);
+        let msg = String::from_utf8_lossy(&reply[9..]).into_owned();
+        assert_eq!(errno, expected_errno, "EXECUTE '{sql}': {msg}");
+        msg
+    }
+}
+
+fn parse_prom_metric(body: &str, name: &str) -> String {
+    body.lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix(name)?;
+            rest.strip_prefix(' ').map(str::to_owned)
+        })
+        .unwrap_or_else(|| panic!("missing Prometheus sample '{name}' in:\n{body}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raw_repl_open_stream(
+    repl_port: u16,
+    user: &str,
+    password: &str,
+    replica_id: &str,
+    expected_tid: [u8; 16],
+    start_gen: u64,
+    start_lsn: u64,
+    extra_trailing: &[u8],
+) -> (TcpStream, u8, Vec<u8>) {
+    let mut s = TcpStream::connect(("127.0.0.1", repl_port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let read_f = |s: &mut TcpStream| -> (u8, Vec<u8>) {
+        let mut h = [0u8; 5];
+        s.read_exact(&mut h).unwrap();
+        let len = u32::from_le_bytes([h[1], h[2], h[3], h[4]]) as usize;
+        let mut p = vec![0u8; len];
+        if len > 0 {
+            s.read_exact(&mut p).unwrap();
+        }
+        (h[0], p)
+    };
+    let (k, hello) = read_f(&mut s);
+    assert_eq!(k, 1, "expected ServerHello");
+    assert_eq!(&hello[0..8], &REPL_MAGIC);
+    let mut nonce = [0u8; 20];
+    nonce.copy_from_slice(&hello[10..30]);
+    let scramble = compute_caching_sha2_scramble(password, &nonce);
+
+    let mut auth = Vec::new();
+    auth.extend_from_slice(&REPL_MAGIC);
+    auth.extend_from_slice(&REPL_PROTO_VERSION.to_le_bytes());
+    auth.extend_from_slice(&(user.len() as u16).to_le_bytes());
+    auth.extend_from_slice(user.as_bytes());
+    auth.extend_from_slice(&scramble);
+    auth.extend_from_slice(&(replica_id.len() as u16).to_le_bytes());
+    auth.extend_from_slice(replica_id.as_bytes());
+    auth.extend_from_slice(&expected_tid);
+    auth.extend_from_slice(&start_gen.to_le_bytes());
+    auth.extend_from_slice(&start_lsn.to_le_bytes());
+    auth.extend_from_slice(extra_trailing);
+
+    let mut hdr = [0u8; 5];
+    hdr[0] = 2;
+    hdr[1..5].copy_from_slice(&(auth.len() as u32).to_le_bytes());
+    s.write_all(&hdr).unwrap();
+    s.write_all(&auth).unwrap();
+    s.flush().unwrap();
+
+    let (rk, rp) = read_f(&mut s);
+    (s, rk, rp)
+}
+
+fn read_repl_error_until_forbidden(s: &mut TcpStream) -> (ReplErrorCode, String) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let mut h = [0u8; 5];
+        s.read_exact(&mut h).expect("expected frame before close");
+        let len = u32::from_le_bytes([h[1], h[2], h[3], h[4]]) as usize;
+        let mut p = vec![0u8; len];
+        if len > 0 {
+            s.read_exact(&mut p).expect("read frame payload");
+        }
+        if h[0] == 4 {
+            let code = match p[0] {
+                1 => ReplErrorCode::AuthFailed,
+                2 => ReplErrorCode::Forbidden,
+                3 => ReplErrorCode::TooManyReplicas,
+                4 => ReplErrorCode::TimelineMismatch,
+                5 => ReplErrorCode::WalGap,
+                7 => ReplErrorCode::Halted,
+                _ => ReplErrorCode::ProtocolError,
+            };
+            let mlen = u16::from_le_bytes([p[1], p[2]]) as usize;
+            let msg = String::from_utf8_lossy(&p[3..3 + mlen]).into_owned();
+            return (code, msg);
+        }
+    }
+    panic!("timed out waiting for FRAME_ERROR on active replication stream");
 }
 
 fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
@@ -530,7 +679,7 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
     pc.exec_ok("CREATE TABLE extra_tbl (k INT PRIMARY KEY, v VARCHAR(32))");
     pc.exec_ok("INSERT INTO extra_tbl VALUES (42, 'hello')");
 
-    // Verify standby catches up completely!
+    // Verify standby catches up completely (including ANALYZE TABLE statistics!).
     wait_until(
         Duration::from_secs(10),
         "replica caught up DML/DDL/ANALYZE",
@@ -549,7 +698,25 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
                 QueryReply::Rows { ref rows, .. }
                     if rows.first().and_then(|r| r[0].as_deref()) == Some("1001")
             );
-            count_ok && extra_ok && view_ok
+            let prim_stats = {
+                let pcat = primary.catalog().lock();
+                pcat.table_stats("items")
+                    .or_else(|| pcat.table_stats("app.items"))
+            };
+            let rep_stats = {
+                let rcat = replica.catalog().lock();
+                rcat.table_stats("items")
+                    .or_else(|| rcat.table_stats("app.items"))
+            };
+            let cache_ok = replica
+                .catalog()
+                .cached_table_stats("items")
+                .or_else(|| replica.catalog().cached_table_stats("app.items"))
+                .is_some_and(|st| st.row_count == 20);
+            let stats_ok = prim_stats
+                .zip(rep_stats)
+                .is_some_and(|(p, r)| p.row_count == 20 && r == p);
+            count_ok && extra_ok && view_ok && stats_ok && cache_ok
         },
     );
 
@@ -591,7 +758,11 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
     assert_eq!(rep_status[0][1].as_deref(), Some("ON"));
     assert_eq!(rep_status[0][2].as_deref(), Some("YES"));
 
-    // Verify Prometheus `/metrics` contains all 10 `rustsql_replication_*` metrics in strict ASCII order!
+    // Wait for standby to report caught-up lag == 0 against idle primary, then check all 10 values!
+    wait_until(Duration::from_secs(5), "standby lag caught up to 0", || {
+        let st = replica.replica_controller().status();
+        st.connected && st.lag_lsn == 0 && st.lag_us == 0
+    });
     let metrics_body = http_get(rep_metrics_addr, "/metrics");
     let repl_names: Vec<&str> = metrics_body
         .lines()
@@ -621,6 +792,45 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
             "missing Prometheus metric rustsql_{expected}"
         );
     }
+    let applied_v: u64 = parse_prom_metric(&metrics_body, "rustsql_replication_applied_lsn")
+        .parse()
+        .unwrap();
+    let recv_v: u64 = parse_prom_metric(&metrics_body, "rustsql_replication_received_lsn")
+        .parse()
+        .unwrap();
+    let rx_bytes: u64 =
+        parse_prom_metric(&metrics_body, "rustsql_replication_bytes_received_total")
+            .parse()
+            .unwrap();
+    let tx_bytes: u64 = parse_prom_metric(&metrics_body, "rustsql_replication_bytes_sent_total")
+        .parse()
+        .unwrap();
+    let lag_secs: f64 = parse_prom_metric(&metrics_body, "rustsql_replication_lag_seconds")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        parse_prom_metric(&metrics_body, "rustsql_replication_is_replica"),
+        "1"
+    );
+    assert_eq!(
+        parse_prom_metric(&metrics_body, "rustsql_replication_connected"),
+        "1"
+    );
+    assert_eq!(
+        parse_prom_metric(&metrics_body, "rustsql_replication_connected_replicas"),
+        "0"
+    );
+    assert_eq!(
+        parse_prom_metric(&metrics_body, "rustsql_replication_lag_lsn"),
+        "0"
+    );
+    assert_eq!(lag_secs, 0.0, "idle caught-up standby must report lag 0");
+    assert_eq!(
+        parse_prom_metric(&metrics_body, "rustsql_replication_reconnects_total"),
+        "0"
+    );
+    assert!(applied_v > 0 && recv_v >= applied_v);
+    assert!(rx_bytes > 0 && tx_bytes > 0);
     let prim_metrics = http_get(prim_metrics_addr, "/metrics");
     assert!(prim_metrics.contains("rustsql_replication_connected_replicas 1"));
 
@@ -694,6 +904,9 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
     wait_until(Duration::from_secs(5), "standby stopped", || {
         !replica.replica_controller().status().running
     });
+    let stopped_st = replica.replica_controller().status();
+    assert_eq!(stopped_st.lag_lsn, 0);
+    assert_eq!(stopped_st.lag_us, 0);
     let gen_before = primary
         .catalog()
         .wal_coordinator()
@@ -730,7 +943,16 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
         let mut ws = FileWalStore::open(&rep_dir).unwrap();
         let rec =
             recover_with_expected_timeline(&mut ps, &mut ws, None).expect("standby wal recover");
-        let _ = rec;
+        assert!(
+            rec.wal_generation >= 1,
+            "unexpected recovery wal_generation: {}",
+            rec.wal_generation
+        );
+        assert!(
+            rec.last_lsn > 0 || rec.checkpoint_lsn > 0,
+            "expected positive LSN after recovery: {rec:?}"
+        );
+        assert_eq!(rec.discarded_uncommitted_txs, 0);
     }
 
     // 10. Reopen standby, verify data survives, test PROMOTE REPLICA rejection inside tx,
@@ -782,6 +1004,8 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
     assert_ne!(old_tid, new_tid, "PROMOTE REPLICA must fork timeline_id!");
     assert!(!replica2.runtime_config().super_read_only());
     assert!(!replica2.runtime_config().read_only());
+    assert_eq!(replica2.replica_controller().status().lag_lsn, 0);
+    assert_eq!(replica2.replica_controller().status().lag_us, 0);
 
     // Promoted replica now accepts writes, isolated from primary!
     rc2.exec_ok("INSERT INTO items VALUES (99, 'promoted-only', 99, 'ok')");
@@ -888,7 +1112,8 @@ fn tls_auth_rejection_timeline_mismatch_and_wal_gap_fail_closed() {
     let tls_prim_cfg = ServerConfig::new(0, "root", "rootpw", "app")
         .with_data_dir(&tls_prim_dir)
         .with_tls_files(&cert_path, &key_path)
-        .with_replication_port(0);
+        .with_replication_port(0)
+        .with_max_replicas(1);
     let mut tls_prim = LoopbackServer::bind(tls_prim_cfg).unwrap();
     let tls_repl_port = tls_prim.replication_port().unwrap();
     let mut tpc = WireClient::connect(tls_prim.port(), "root", "rootpw", "app", false);
@@ -899,17 +1124,34 @@ fn tls_auth_rejection_timeline_mismatch_and_wal_gap_fail_closed() {
     seed_replica_from_backup(&tls_bkp_dir, &tls_rep_dir).unwrap();
     seed_replica_from_backup(&tls_bkp_dir, &tls_bad_rep_dir).unwrap();
 
-    // Untrusted CA must fail to connect!
+    // Untrusted CA must fail to connect with a TLS/certificate error!
     let bad_cfg = ServerConfig::new(0, "root", "rootpw", "app")
         .with_data_dir(&tls_bad_rep_dir)
         .with_replica_of(format!("127.0.0.1:{tls_repl_port}"), "root", "rootpw")
         .with_replica_tls_ca(&bad_ca_path);
     let mut bad_rep = LoopbackServer::bind(bad_cfg).unwrap();
-    thread::sleep(Duration::from_millis(300));
+    wait_until(
+        Duration::from_secs(5),
+        "untrusted CA error recorded",
+        || bad_rep.replica_controller().status().last_error.is_some(),
+    );
+    let bad_err = bad_rep
+        .replica_controller()
+        .status()
+        .last_error
+        .unwrap()
+        .to_ascii_lowercase();
     assert!(!bad_rep.replica_controller().status().connected);
+    assert!(
+        bad_err.contains("certificate")
+            || bad_err.contains("tls")
+            || bad_err.contains("unknown issuer")
+            || bad_err.contains("invalid"),
+        "expected TLS/cert error in last_error, got: {bad_err}"
+    );
     bad_rep.shutdown();
 
-    // Trusted CA succeeds and streams live encrypted updates!
+    // Slot must have been recovered cleanly after failed TLS connection so trusted CA connects!
     let good_cfg = ServerConfig::new(0, "root", "rootpw", "app")
         .with_data_dir(&tls_rep_dir)
         .with_replica_of(format!("127.0.0.1:{tls_repl_port}"), "root", "rootpw")
@@ -919,6 +1161,21 @@ fn tls_auth_rejection_timeline_mismatch_and_wal_gap_fail_closed() {
         good_rep.replica_controller().status().connected
     });
     assert!(good_rep.replica_controller().status().tls);
+
+    // TooManyReplicas on TLS primary must close cleanly WITHOUT emitting plaintext FRAME_ERROR!
+    let mut overflow = TcpStream::connect(("127.0.0.1", tls_repl_port)).unwrap();
+    overflow
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let n = overflow.read(&mut buf).unwrap_or(0);
+    assert_eq!(
+        n,
+        0,
+        "TLS primary must NOT send plaintext bytes on TooManyReplicas, got {:?}",
+        &buf[..n]
+    );
+
     tpc.exec_ok("INSERT INTO sec VALUES (2, 'streamed-tls')");
     let mut trc = WireClient::connect(good_rep.port(), "root", "rootpw", "app", false);
     wait_until(Duration::from_secs(5), "TLS row replicated", || {
@@ -964,6 +1221,22 @@ fn read_only_and_super_read_only_coupling_load_data_before_0xfb_and_mid_tx_commi
     writer.expect_err("LOCK TABLES ro_t WRITE", 1290);
     // Crucial: expect_err panics if 0xFB is sent!
     writer.expect_err("LOAD DATA LOCAL INFILE 'dummy.csv' INTO TABLE ro_t", 1290);
+    // COM_STMT_EXECUTE, MultiUpdate, MultiDelete, and account DDL must also be rejected with 1290!
+    writer.prepare_and_exec_err("INSERT INTO ro_t VALUES (99, 'prep')", 1290);
+    writer.expect_err(
+        "UPDATE ro_t a JOIN ro_t b ON a.id = b.id SET a.v = 'no'",
+        1290,
+    );
+    writer.expect_err("DELETE a FROM ro_t a JOIN ro_t b ON a.id = b.id", 1290);
+    // Grant CREATE USER to a non-SUPER admin user so privilege check passes and 1290 is hit!
+    admin.exec_ok("SET GLOBAL read_only = OFF");
+    admin.exec_ok("CREATE USER 'user_mgr'@'127.0.0.1' IDENTIFIED BY 'umpw'");
+    admin.exec_ok("GRANT ALL PRIVILEGES ON *.* TO 'user_mgr'@'127.0.0.1' WITH GRANT OPTION");
+    admin.exec_ok("REVOKE SUPER ON *.* FROM 'user_mgr'@'127.0.0.1'");
+    admin.exec_ok("SET GLOBAL read_only = ON");
+    let mut user_mgr = WireClient::connect(port, "user_mgr", "umpw", "app", false);
+    user_mgr.expect_err("CREATE USER 'ro_u'@'127.0.0.1' IDENTIFIED BY 'pw'", 1290);
+    user_mgr.quit();
     // SUPER still allowed when only read_only = ON.
     admin.exec_ok("INSERT INTO ro_t VALUES (2, 'super-ok')");
 
@@ -975,6 +1248,8 @@ fn read_only_and_super_read_only_coupling_load_data_before_0xfb_and_mid_tx_commi
     assert_eq!(ro_val[0][1].as_deref(), Some("1"));
     admin.expect_err("INSERT INTO ro_t VALUES (3, 'no-super')", 1290);
     admin.expect_err("LOAD DATA LOCAL INFILE 'dummy.csv' INTO TABLE ro_t", 1290);
+    admin.prepare_and_exec_err("INSERT INTO ro_t VALUES (98, 'prep-super')", 1290);
+    admin.expect_err("CREATE USER 'sro_u'@'127.0.0.1' IDENTIFIED BY 'pw'", 1290);
     // BACKUP DATABASE TO remains allowed for SUPER even under super_read_only!
     let bkp = root.path().join("ro_bkp");
     let (_, bkp_rows) = admin.query_rows(&format!(
@@ -997,6 +1272,15 @@ fn read_only_and_super_read_only_coupling_load_data_before_0xfb_and_mid_tx_commi
     writer.exec_ok("ROLLBACK");
     let (_, cnt) = admin.query_rows("SELECT COUNT(*) FROM ro_t WHERE id = 4");
     assert_eq!(cnt[0][0].as_deref(), Some("0"));
+
+    // Mid-tx COMMIT rejected with 1290 even for SUPER when super_read_only turns ON mid-tx!
+    admin.exec_ok("BEGIN");
+    admin.exec_ok("INSERT INTO ro_t VALUES (5, 'super-buffered')");
+    admin.exec_ok("SET GLOBAL super_read_only = ON");
+    admin.expect_err("COMMIT", 1290);
+    admin.exec_ok("ROLLBACK");
+    let (_, cnt5) = admin.query_rows("SELECT COUNT(*) FROM ro_t WHERE id = 5");
+    assert_eq!(cnt5[0][0].as_deref(), Some("0"));
 
     writer.quit();
     admin.quit();
@@ -1062,6 +1346,91 @@ fn offline_cli_replica_init_and_replica_promote() {
     let stdout = String::from_utf8_lossy(&promo_out.stdout);
     assert!(stdout.contains(&format_timeline_id_hex(pre_tid).unwrap()));
     assert!(stdout.contains(&format_timeline_id_hex(post_tid).unwrap()));
+
+    // replica-init must refuse a non-empty target_dir!
+    let nonempty = root.path().join("nonempty");
+    fs::create_dir_all(&nonempty).unwrap();
+    fs::write(nonempty.join("sentinel.txt"), b"keep").unwrap();
+    let nonempty_out = Command::new(bin)
+        .args([
+            "replica-init",
+            "--backup-dir",
+            bkp_dir.to_str().unwrap(),
+            "--target-dir",
+            nonempty.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run replica-init on nonempty");
+    assert!(
+        !nonempty_out.status.success(),
+        "replica-init must refuse non-empty target_dir"
+    );
+
+    // replica-init must refuse a symlink target_dir (best-effort when OS permits creating symlinks).
+    let link_target = root.path().join("link_target");
+    let link_path = root.path().join("symlink_dir");
+    fs::create_dir_all(&link_target).unwrap();
+    #[cfg(unix)]
+    let made_link = std::os::unix::fs::symlink(&link_target, &link_path).is_ok();
+    #[cfg(windows)]
+    let made_link = std::os::windows::fs::symlink_dir(&link_target, &link_path).is_ok();
+    if made_link {
+        let sym_out = Command::new(bin)
+            .args([
+                "replica-init",
+                "--backup-dir",
+                bkp_dir.to_str().unwrap(),
+                "--target-dir",
+                link_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run replica-init on symlink");
+        assert!(
+            !sym_out.status.success(),
+            "replica-init must refuse symlink target_dir"
+        );
+    }
+
+    // replica-promote must refuse a live locked data_dir!
+    let live_cfg = ServerConfig::new(0, "root", "pw", "app").with_data_dir(&rep_dir);
+    let mut live_srv = LoopbackServer::bind(live_cfg).unwrap();
+    let locked_out = Command::new(bin)
+        .args(["replica-promote", "--data-dir", rep_dir.to_str().unwrap()])
+        .output()
+        .expect("run replica-promote on live dir");
+    assert!(
+        !locked_out.status.success(),
+        "replica-promote must refuse live locked data_dir"
+    );
+    live_srv.shutdown();
+
+    // CLI flag & env validation: reject --replica-password, stray --replica-user/--replica-tls-ca,
+    // and explicitly empty RUSTSQL_REPLICA_PASSWORD even when RUSTSQL_PASSWORD is set.
+    let pw_flag = Command::new(bin)
+        .args(["serve", "--replica-password=secret"])
+        .output()
+        .unwrap();
+    assert!(!pw_flag.status.success());
+    let stray_user = Command::new(bin)
+        .args(["serve", "--replica-user", "repl"])
+        .output()
+        .unwrap();
+    assert!(!stray_user.status.success());
+    let stray_ca = Command::new(bin)
+        .args(["serve", "--replica-tls-ca", "ca.pem"])
+        .output()
+        .unwrap();
+    assert!(!stray_ca.status.success());
+    let empty_env = Command::new(bin)
+        .args(["serve", "--replica-of", "127.0.0.1:3307"])
+        .env("RUSTSQL_REPLICA_PASSWORD", "")
+        .env("RUSTSQL_PASSWORD", "fallback_must_not_be_used")
+        .output()
+        .unwrap();
+    assert!(
+        !empty_env.status.success(),
+        "explicit empty RUSTSQL_REPLICA_PASSWORD must fail closed"
+    );
 }
 
 #[test]
@@ -1149,7 +1518,8 @@ fn retained_segments_catchup_max_replicas_cap_and_double_crash_torn_page_healing
         },
     );
     rc.quit();
-    // Copy raw WAL before graceful shutdown checkpoints/recycles it!
+    // Copy raw DB + WAL before graceful shutdown checkpoints/recycles them!
+    let pre_shutdown_db = fs::read(rep_dir.join(DB_FILE_NAME)).unwrap();
     let active_wal_snapshot = fs::read(rep_dir.join(WAL_FILE_NAME)).unwrap();
     let active_gen = WalHeader::decode_and_verify(&active_wal_snapshot)
         .unwrap()
@@ -1172,7 +1542,8 @@ fn retained_segments_catchup_max_replicas_cap_and_double_crash_torn_page_healing
     rep.shutdown();
     drop(rep);
 
-    // Restore the pre-shutdown active WAL and zero-fill `torn_pid` inside `rustsql.db`!
+    // Restore the pre-shutdown DB + active WAL and zero-fill `torn_pid` inside `rustsql.db`!
+    fs::write(rep_dir.join(DB_FILE_NAME), &pre_shutdown_db).unwrap();
     fs::write(rep_dir.join(WAL_FILE_NAME), &active_wal_snapshot).unwrap();
     {
         let mut ps = FilePageStore::open(&rep_dir).unwrap();
@@ -1188,6 +1559,405 @@ fn retained_segments_catchup_max_replicas_cap_and_double_crash_torn_page_healing
             .expect("double-crash recovery must heal torn page from standby FPI");
         assert!(rec.replayed_pages > 0);
     }
+
+    pc.quit();
+    prim.shutdown();
+}
+
+#[test]
+fn mid_gen_hot_backup_seed_page0_modification_no_crc_mismatch() {
+    let root = TempDir::new("midgen_p0");
+    let prim_dir = root.path().join("primary");
+    let bkp_dir = root.path().join("backup");
+    let rep_dir = root.path().join("replica");
+    fs::create_dir_all(&prim_dir).unwrap();
+
+    let prim_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_replication_port(0);
+    let mut prim = LoopbackServer::bind(prim_cfg).unwrap();
+    let repl_port = prim.replication_port().unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    pc.exec_ok("CREATE TABLE p0_base (id INT PRIMARY KEY, v VARCHAR(64))");
+    pc.exec_ok("INSERT INTO p0_base VALUES (1, 'a'), (2, 'b')");
+
+    // Mid-generation hot backup (no manual checkpoint beforehand!).
+    prim.hot_backup(&bkp_dir).unwrap();
+    seed_replica_from_backup(&bkp_dir, &rep_dir).unwrap();
+
+    // Primary allocates multiple new tables & pages (mutating Page 0 repeatedly in the same gen!).
+    for idx in 1..=5 {
+        pc.exec_ok(&format!(
+            "CREATE TABLE p0_extra_{idx} (id INT PRIMARY KEY, v VARCHAR(64))"
+        ));
+        pc.exec_ok(&format!(
+            "INSERT INTO p0_extra_{idx} VALUES ({idx}, 'page0-mod-{idx}')"
+        ));
+    }
+
+    let rep_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&rep_dir)
+        .with_replica_of(format!("127.0.0.1:{repl_port}"), "root", "pw");
+    let mut rep = LoopbackServer::bind(rep_cfg).unwrap();
+    let mut rc = WireClient::connect(rep.port(), "root", "pw", "app", false);
+    wait_until(
+        Duration::from_secs(10),
+        "standby replicated Page 0 changes with no CRC32 mismatch",
+        || {
+            matches!(
+                rc.query("SELECT v FROM p0_extra_5 WHERE id = 5"),
+                QueryReply::Rows { ref rows, .. }
+                    if rows.first().and_then(|r| r[0].as_deref()) == Some("page0-mod-5")
+            )
+        },
+    );
+    assert!(
+        rep.replica_controller().status().last_error.is_none(),
+        "unexpected replica error: {:?}",
+        rep.replica_controller().status().last_error
+    );
+
+    rc.quit();
+    pc.quit();
+    rep.shutdown();
+    prim.shutdown();
+}
+
+#[test]
+fn primary_checkpoint_restart_empty_gen_does_not_reuse_lsn() {
+    let root = TempDir::new("cp_restart_lsn");
+    let prim_dir = root.path().join("primary");
+    let bkp_dir = root.path().join("backup");
+    let rep_dir = root.path().join("replica");
+    fs::create_dir_all(&prim_dir).unwrap();
+
+    let prim_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_replication_port(0);
+    let mut prim = LoopbackServer::bind(prim_cfg).unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    pc.exec_ok("CREATE TABLE cp_t (id INT PRIMARY KEY, v VARCHAR(32))");
+    pc.exec_ok("INSERT INTO cp_t VALUES (1, 'before-cp')");
+
+    // Trigger checkpoint so cp_frame_lsn must be persisted onto Page 0 before new empty gen!
+    prim.catalog().checkpoint().unwrap();
+    let pre_restart_lsn = prim
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn()
+        .1;
+
+    // Hot backup right after checkpoint while new WAL gen is empty, then seed standby.
+    prim.hot_backup(&bkp_dir).unwrap();
+    seed_replica_from_backup(&bkp_dir, &rep_dir).unwrap();
+
+    // Restart primary while new generation is completely empty (32-byte header).
+    pc.quit();
+    prim.shutdown();
+    drop(prim);
+    let pre_restart_cp_lsn = read_db_checkpoint_lsn(&prim_dir);
+    assert_eq!(
+        pre_restart_cp_lsn, pre_restart_lsn,
+        "Page 0 checkpoint_lsn must persist cp_frame_lsn"
+    );
+    assert_eq!(
+        fs::metadata(prim_dir.join(WAL_FILE_NAME)).unwrap().len(),
+        WAL_HEADER_SIZE as u64
+    );
+
+    let prim_cfg2 = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_replication_port(0);
+    let mut prim2 = LoopbackServer::bind(prim_cfg2).unwrap();
+    let repl_port2 = prim2.replication_port().unwrap();
+    let post_restart_lsn = prim2
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn()
+        .1;
+    assert!(
+        post_restart_lsn >= pre_restart_lsn,
+        "restart reused LSN! pre={pre_restart_lsn}, post={post_restart_lsn}"
+    );
+
+    let mut pc2 = WireClient::connect(prim2.port(), "root", "pw", "app", false);
+    pc2.exec_ok("INSERT INTO cp_t VALUES (2, 'after-restart')");
+
+    let rep_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&rep_dir)
+        .with_replica_of(format!("127.0.0.1:{repl_port2}"), "root", "pw");
+    let mut rep = LoopbackServer::bind(rep_cfg).unwrap();
+    let mut rc = WireClient::connect(rep.port(), "root", "pw", "app", false);
+    wait_until(
+        Duration::from_secs(5),
+        "standby catches up after primary checkpoint+restart with no LSN reuse",
+        || {
+            matches!(
+                rc.query("SELECT v FROM cp_t WHERE id = 2"),
+                QueryReply::Rows { ref rows, .. }
+                    if rows.first().and_then(|r| r[0].as_deref()) == Some("after-restart")
+            )
+        },
+    );
+
+    rc.quit();
+    pc2.quit();
+    rep.shutdown();
+    prim2.shutdown();
+}
+
+#[test]
+fn mid_stream_revoke_super_drop_user_and_password_rotation_terminate_replicas() {
+    let root = TempDir::new("midstream_auth");
+    let prim_dir = root.path().join("primary");
+    fs::create_dir_all(&prim_dir).unwrap();
+
+    let prim_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_replication_port(0);
+    let mut prim = LoopbackServer::bind(prim_cfg).unwrap();
+    let repl_port = prim.replication_port().unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    pc.exec_ok("CREATE USER 'r1'@'127.0.0.1' IDENTIFIED BY 'p1'");
+    pc.exec_ok("GRANT SUPER ON *.* TO 'r1'@'127.0.0.1'");
+    pc.exec_ok("CREATE USER 'r2'@'127.0.0.1' IDENTIFIED BY 'p2'");
+    pc.exec_ok("GRANT SUPER ON *.* TO 'r2'@'127.0.0.1'");
+    pc.exec_ok("CREATE USER 'r3'@'127.0.0.1' IDENTIFIED BY 'p3'");
+    pc.exec_ok("GRANT SUPER ON *.* TO 'r3'@'127.0.0.1'");
+
+    let tid = prim
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn()
+        .2;
+
+    let (mut s1, k1, _) = raw_repl_open_stream(repl_port, "r1", "p1", "rid-1", tid, 1, 0, &[]);
+    assert_eq!(k1, 3, "expected AuthOk for r1");
+    let (mut s2, k2, _) = raw_repl_open_stream(repl_port, "r2", "p2", "rid-2", tid, 1, 0, &[]);
+    assert_eq!(k2, 3, "expected AuthOk for r2");
+    let (mut s3, k3, _) = raw_repl_open_stream(repl_port, "r3", "p3", "rid-3", tid, 1, 0, &[]);
+    assert_eq!(k3, 3, "expected AuthOk for r3");
+
+    pc.exec_ok("REVOKE SUPER ON *.* FROM 'r1'@'127.0.0.1'");
+    pc.exec_ok("ALTER USER 'r2'@'127.0.0.1' IDENTIFIED BY 'p2-rotated'");
+    pc.exec_ok("DROP USER 'r3'@'127.0.0.1'");
+
+    let (c1, _) = read_repl_error_until_forbidden(&mut s1);
+    assert_eq!(c1, ReplErrorCode::Forbidden);
+    let (c2, _) = read_repl_error_until_forbidden(&mut s2);
+    assert_eq!(c2, ReplErrorCode::Forbidden);
+    let (c3, _) = read_repl_error_until_forbidden(&mut s3);
+    assert_eq!(c3, ReplErrorCode::Forbidden);
+
+    pc.quit();
+    prim.shutdown();
+}
+
+#[test]
+fn reset_persist_and_persist_only_standby_lock_and_restart_coupling() {
+    let root = TempDir::new("persist_ro");
+    let data_dir = root.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    // 1. Non-SUPER GRANT_OPTION user denied RESET PERSIST on read_only/super_read_only/bare!
+    {
+        let cfg = ServerConfig::new(0, "root", "pw", "app").with_data_dir(&data_dir);
+        let mut srv = LoopbackServer::bind(cfg).unwrap();
+        let mut root_c = WireClient::connect(srv.port(), "root", "pw", "app", false);
+        root_c.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+        root_c.exec_ok("CREATE USER 'grant_only'@'127.0.0.1' IDENTIFIED BY 'gp'");
+        root_c.exec_ok("GRANT ALL PRIVILEGES ON *.* TO 'grant_only'@'127.0.0.1' WITH GRANT OPTION");
+        root_c.exec_ok("REVOKE SUPER ON *.* FROM 'grant_only'@'127.0.0.1'");
+
+        root_c.exec_ok("SET PERSIST super_read_only = ON");
+        let mut go = WireClient::connect(srv.port(), "grant_only", "gp", "app", false);
+        go.expect_err("RESET PERSIST read_only", 1227);
+        go.expect_err("RESET PERSIST super_read_only", 1227);
+        go.expect_err("RESET PERSIST", 1227);
+        go.quit();
+
+        // Coupling persisted across restart: super_read_only=ON then read_only=OFF -> OFF/OFF!
+        root_c.exec_ok("SET PERSIST read_only = OFF");
+        let (_, vals) = root_c.query_rows("SELECT @@read_only, @@super_read_only");
+        assert_eq!(vals[0][0].as_deref(), Some("0"));
+        assert_eq!(vals[0][1].as_deref(), Some("0"));
+        root_c.quit();
+        srv.shutdown();
+    }
+
+    {
+        let cfg2 = ServerConfig::new(0, "root", "pw", "app").with_data_dir(&data_dir);
+        let mut srv2 = LoopbackServer::bind(cfg2).unwrap();
+        let mut rc = WireClient::connect(srv2.port(), "root", "pw", "app", false);
+        let (_, vals) = rc.query_rows("SELECT @@read_only, @@super_read_only");
+        assert_eq!(vals[0][0].as_deref(), Some("0"));
+        assert_eq!(vals[0][1].as_deref(), Some("0"));
+        rc.quit();
+        srv2.shutdown();
+    }
+
+    // 2. Unpromoted standby rejects SET PERSIST_ONLY read_only/super_read_only=OFF and RESET PERSIST;
+    //    PROMOTE REPLICA clears persisted read_only/super_read_only so restart stays writable!
+    let prim_dir = root.path().join("prim");
+    let bkp_dir = root.path().join("bkp");
+    let rep_dir = root.path().join("rep");
+    fs::create_dir_all(&prim_dir).unwrap();
+    let mut prim =
+        LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "app").with_data_dir(&prim_dir))
+            .unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    pc.exec_ok("CREATE TABLE p_t (id INT PRIMARY KEY)");
+    prim.hot_backup(&bkp_dir).unwrap();
+    pc.quit();
+    prim.shutdown();
+
+    seed_replica_from_backup(&bkp_dir, &rep_dir).unwrap();
+    {
+        let rep_cfg = ServerConfig::new(0, "root", "pw", "app")
+            .with_data_dir(&rep_dir)
+            .with_replica_of("127.0.0.1:1", "root", "pw");
+        let mut rep = LoopbackServer::bind(rep_cfg).unwrap();
+        let mut rc = WireClient::connect(rep.port(), "root", "pw", "app", false);
+        rc.exec_ok("SET PERSIST_ONLY super_read_only = ON");
+        rc.expect_err("SET PERSIST_ONLY read_only = OFF", 1290);
+        rc.expect_err("SET PERSIST_ONLY super_read_only = OFF", 1290);
+        rc.expect_err("RESET PERSIST super_read_only", 1290);
+        rc.expect_err("RESET PERSIST", 1290);
+        rc.exec_ok("PROMOTE REPLICA");
+        rc.quit();
+        rep.shutdown();
+    }
+    // Restart promoted server WITHOUT --replica-of: must come up writable (OFF/OFF)!
+    {
+        let post_cfg = ServerConfig::new(0, "root", "pw", "app").with_data_dir(&rep_dir);
+        let mut post = LoopbackServer::bind(post_cfg).unwrap();
+        let mut pc = WireClient::connect(post.port(), "root", "pw", "app", false);
+        let (_, vals) = pc.query_rows("SELECT @@read_only, @@super_read_only");
+        assert_eq!(vals[0][0].as_deref(), Some("0"));
+        assert_eq!(vals[0][1].as_deref(), Some("0"));
+        pc.exec_ok("INSERT INTO p_t VALUES (1)");
+        pc.quit();
+        post.shutdown();
+    }
+}
+
+#[test]
+fn seed_replica_rejects_disallowed_manifest_files_and_unsafe_names() {
+    let root = TempDir::new("seed_allowlist");
+    let prim_dir = root.path().join("prim");
+    let bkp_dir = root.path().join("bkp");
+    fs::create_dir_all(&prim_dir).unwrap();
+    let mut prim =
+        LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "app").with_data_dir(&prim_dir))
+            .unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("CREATE TABLE s_t (id INT PRIMARY KEY)");
+    pc.quit();
+    prim.hot_backup(&bkp_dir).unwrap();
+    prim.shutdown();
+
+    let orig_manifest = fs::read_to_string(bkp_dir.join("backup-manifest.json")).unwrap();
+    for (bad_name, create_file) in [
+        ("rustsql.archive.json", true),
+        ("rustsql.auto.cnf", true),
+        ("bad:stream", false),
+    ] {
+        let tweaked_bkp = root
+            .path()
+            .join(format!("bkp_{}", bad_name.replace(['.', ':'], "_")));
+        fs::create_dir_all(&tweaked_bkp).unwrap();
+        for entry in fs::read_dir(&bkp_dir).unwrap() {
+            let entry = entry.unwrap();
+            let dst = tweaked_bkp.join(entry.file_name());
+            fs::copy(entry.path(), &dst).unwrap();
+        }
+        if create_file {
+            fs::write(tweaked_bkp.join(bad_name), b"{}").unwrap();
+        }
+        let needle = "\"rustsql.db\":";
+        let injected = orig_manifest.replacen(
+            needle,
+            &format!("\"{bad_name}\": \"0000000000000000000000000000000000000000000000000000000000000000\", {needle}"),
+            1,
+        );
+        fs::write(tweaked_bkp.join("backup-manifest.json"), injected).unwrap();
+        let target = root
+            .path()
+            .join(format!("rep_{}", bad_name.replace(['.', ':'], "_")));
+        assert!(
+            seed_replica_from_backup(&tweaked_bkp, &target).is_err(),
+            "seed_replica_from_backup must reject '{bad_name}'"
+        );
+    }
+}
+
+#[test]
+fn replica_id_validation_duplicate_rejection_trailing_bytes_and_oversized_auth() {
+    let root = TempDir::new("rid_proto");
+    let prim_dir = root.path().join("prim");
+    fs::create_dir_all(&prim_dir).unwrap();
+    let prim_cfg = ServerConfig::new(0, "root", "pw", "app")
+        .with_data_dir(&prim_dir)
+        .with_replication_port(0);
+    let mut prim = LoopbackServer::bind(prim_cfg).unwrap();
+    let repl_port = prim.replication_port().unwrap();
+    let mut pc = WireClient::connect(prim.port(), "root", "pw", "app", false);
+    pc.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    let tid = prim
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn()
+        .2;
+
+    // Empty, control-char, >128-byte replica_id, and trailing byte all rejected with ProtocolError!
+    let long_id = "x".repeat(129);
+    for (rid, trailing) in [
+        ("", &[][..]),
+        ("bad\nid", &[][..]),
+        (long_id.as_str(), &[][..]),
+        ("valid-trailing", &[0xAA][..]),
+    ] {
+        let (_s, k, p) = raw_repl_open_stream(repl_port, "root", "pw", rid, tid, 1, 0, trailing);
+        assert_eq!(k, 4, "expected FRAME_ERROR for rid='{rid}'");
+        assert_eq!(p[0], ReplErrorCode::ProtocolError as u8);
+    }
+
+    // Duplicate active replica_id rejected!
+    let (s_active, k_ok, _) =
+        raw_repl_open_stream(repl_port, "root", "pw", "dup-id", tid, 1, 0, &[]);
+    assert_eq!(k_ok, 3, "expected AuthOk for first dup-id");
+    let (_s_dup, k_dup, p_dup) =
+        raw_repl_open_stream(repl_port, "root", "pw", "dup-id", tid, 1, 0, &[]);
+    assert_eq!(k_dup, 4, "expected FRAME_ERROR for duplicate replica_id");
+    assert_eq!(p_dup[0], ReplErrorCode::ProtocolError as u8);
+    drop(s_active);
+
+    // Oversized pre-auth FRAME_CLIENT_AUTH (> 4 KiB) closes connection cleanly!
+    let mut s_big = TcpStream::connect(("127.0.0.1", repl_port)).unwrap();
+    s_big
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut h = [0u8; 5];
+    s_big.read_exact(&mut h).unwrap();
+    let hlen = u32::from_le_bytes([h[1], h[2], h[3], h[4]]) as usize;
+    let mut hp = vec![0u8; hlen];
+    s_big.read_exact(&mut hp).unwrap();
+    let mut big_hdr = [0u8; 5];
+    big_hdr[0] = 2;
+    big_hdr[1..5].copy_from_slice(&(8192u32).to_le_bytes());
+    let _ = s_big.write_all(&big_hdr);
+    let _ = s_big.write_all(&vec![0u8; 8192]);
+    let mut eof_buf = [0u8; 16];
+    let n = s_big.read(&mut eof_buf).unwrap_or(0);
+    assert_eq!(n, 0, "oversized ClientAuth must close connection");
 
     pc.quit();
     prim.shutdown();

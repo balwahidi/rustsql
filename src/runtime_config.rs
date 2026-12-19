@@ -373,12 +373,24 @@ impl RuntimeConfig {
         self.inner.super_read_only.store(true, Ordering::Release);
     }
 
-    /// Unlocks a promoted standby and clears both `super_read_only` and `read_only`.
-    pub fn clear_for_promotion(&self) {
-        let _guard = self.lock_persisted();
+    /// Unlocks a promoted standby, clears both `super_read_only` and `read_only`, and removes any
+    /// persisted `read_only`/`super_read_only` entries from `rustsql.auto.cnf` so the promoted
+    /// server stays writable across restarts.
+    pub fn clear_for_promotion(&self) -> Result<(), SqlError> {
+        let mut store = self.lock_persisted();
         self.inner.standby_locked.store(false, Ordering::Release);
         self.inner.super_read_only.store(false, Ordering::Release);
         self.inner.read_only.store(false, Ordering::Release);
+        if let Some(dir) = self.inner.auto_cnf_dir.as_deref()
+            && (store.vars.contains_key("read_only") || store.vars.contains_key("super_read_only"))
+        {
+            let mut next = store.vars.clone();
+            next.remove("read_only");
+            next.remove("super_read_only");
+            write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
+            store.vars = next;
+        }
+        Ok(())
     }
 
     fn check_standby_lock(&self, values: &[DynamicGlobalValue]) -> Result<(), SqlError> {
@@ -574,6 +586,7 @@ impl RuntimeConfig {
         };
         let now_us = current_utc_datetime_us_precise();
         let mut store = self.lock_persisted();
+        self.check_standby_lock(values)?;
         self.check_standby_lock(globals)?;
         let mut next = store.vars.clone();
         for &val in values {
@@ -588,6 +601,25 @@ impl RuntimeConfig {
                     set_user: set_user.to_owned(),
                 },
             );
+            // Mirror read_only / super_read_only coupling into rustsql.auto.cnf so restart state
+            // matches runtime semantics (and read_only=OFF cannot be overridden by a stale
+            // super_read_only=ON entry loaded later in ASCII order).
+            match val {
+                DynamicGlobalValue::ReadOnly(false) => {
+                    next.remove("super_read_only");
+                }
+                DynamicGlobalValue::SuperReadOnly(true) => {
+                    next.insert(
+                        "read_only".to_owned(),
+                        PersistedVarEntry {
+                            value: "ON".to_owned(),
+                            set_time_us: now_us,
+                            set_user: set_user.to_owned(),
+                        },
+                    );
+                }
+                _ => {}
+            }
         }
         write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
         store.vars = next;
@@ -613,9 +645,19 @@ impl RuntimeConfig {
             ));
         };
         let mut store = self.lock_persisted();
+        let standby_locked = self.inner.standby_locked.load(Ordering::Acquire);
         match var_name {
             Some(raw_name) => {
                 let lower = raw_name.to_ascii_lowercase();
+                if standby_locked && matches!(lower.as_str(), "read_only" | "super_read_only") {
+                    return Err(SqlError::new(
+                        crate::error::ErrorCategory::Unsupported,
+                        1290,
+                        "HY000",
+                        "Cannot reset persisted read_only or super_read_only on an unpromoted standby; run PROMOTE REPLICA instead",
+                        span,
+                    ));
+                }
                 if !store.vars.contains_key(&lower) {
                     if if_exists {
                         return Ok(());
@@ -629,6 +671,18 @@ impl RuntimeConfig {
                 Ok(())
             }
             None => {
+                if standby_locked
+                    && (store.vars.contains_key("read_only")
+                        || store.vars.contains_key("super_read_only"))
+                {
+                    return Err(SqlError::new(
+                        crate::error::ErrorCategory::Unsupported,
+                        1290,
+                        "HY000",
+                        "Cannot reset persisted read_only or super_read_only on an unpromoted standby; run PROMOTE REPLICA instead",
+                        span,
+                    ));
+                }
                 let next = BTreeMap::new();
                 write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
                 store.vars = next;
@@ -678,6 +732,19 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 }
 
 pub(crate) fn open_regular_readonly_nofollow(path: &Path) -> io::Result<File> {
+    let sym_meta = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&sym_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink or reparse point '{}'", path.display()),
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -687,7 +754,7 @@ pub(crate) fn open_regular_readonly_nofollow(path: &Path) -> io::Result<File> {
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("'{}' is not a regular file", path.display()),

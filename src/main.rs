@@ -351,10 +351,10 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             );
         }
         let r_user = replica_user.unwrap_or_else(|| config.user.clone());
-        let r_pw = env::var("RUSTSQL_REPLICA_PASSWORD")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| env::var("RUSTSQL_PASSWORD").unwrap_or_default());
+        let r_pw = match env::var("RUSTSQL_REPLICA_PASSWORD") {
+            Ok(pw) => pw,
+            Err(_) => env::var("RUSTSQL_PASSWORD").unwrap_or_default(),
+        };
         if r_pw.is_empty() {
             return Err(
                 "RUSTSQL_REPLICA_PASSWORD (or RUSTSQL_PASSWORD) must be non-empty when --replica-of is set"
@@ -365,6 +365,8 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
         if let Some(ca) = replica_tls_ca {
             config = config.with_replica_tls_ca(ca);
         }
+    } else if replica_user.is_some() || replica_tls_ca.is_some() {
+        return Err("--replica-user and --replica-tls-ca require --replica-of".to_owned());
     }
     Ok(CliCommand::Serve(config))
 }

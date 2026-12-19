@@ -5588,6 +5588,21 @@ impl Session {
                 Some(span),
             )
         })?;
+        if !rt.persistence_enabled() {
+            return Err(SqlError::new(
+                ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "RESET PERSIST requires a persistent --data-dir",
+                Some(span),
+            ));
+        }
+        let touches_read_only = var_name.is_none_or(|n| {
+            n.eq_ignore_ascii_case("read_only") || n.eq_ignore_ascii_case("super_read_only")
+        });
+        if touches_read_only && !self.caller_has_super() {
+            return Err(SqlError::super_privilege_required(Some(span)));
+        }
         rt.reset_persist(var_name, if_exists, Some(span))?;
         Ok(QueryOutput::Exec {
             matched_rows: 0,

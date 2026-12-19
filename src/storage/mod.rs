@@ -575,6 +575,8 @@ pub struct PersistentStore {
     wal_archive_dir: Option<PathBuf>,
     /// Data directory path for persistent stores (`None` for pure in-memory/custom `PageStore`s).
     data_dir: Option<PathBuf>,
+    /// True while operating as an unpromoted standby replica (prevents startup DB mutations).
+    standby_mode: bool,
 }
 
 pub(crate) fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
@@ -941,9 +943,10 @@ impl PersistentStore {
             }
             wal_store.reset(&WalHeader::new(wal_generation).encode())?;
         } else if archiving
-            && report
-                .trailing_checkpoint_lsn
-                .is_some_and(|lsn| lsn == pager.superblock().checkpoint_lsn)
+            && report.trailing_checkpoint_lsn.is_some_and(|lsn| {
+                lsn == pager.superblock().checkpoint_lsn
+                    || report.last_lsn == pager.superblock().checkpoint_lsn
+            })
         {
             // A crash can leave a synced checkpoint and a fully or partially published archive.
             // Finish that recycle before a new writer can change the generation's bytes.
@@ -1012,6 +1015,7 @@ impl PersistentStore {
             halted_flag: Arc::new(AtomicBool::new(false)),
             wal_archive_dir,
             data_dir: None,
+            standby_mode: config.standby_mode,
         };
         if !config.standby_mode
             && store.has_pending_drops()
@@ -1080,6 +1084,7 @@ impl PersistentStore {
             halted_flag: Arc::new(AtomicBool::new(false)),
             wal_archive_dir: None,
             data_dir: None,
+            standby_mode: false,
         })
     }
 
@@ -3153,6 +3158,9 @@ impl PersistentStore {
         if db.is_empty() || is_reserved_database_name(db) {
             return Ok(());
         }
+        if self.standby_mode && !persist_if_new {
+            return Ok(());
+        }
         if !self.databases_explicit {
             if db.eq_ignore_ascii_case(DEFAULT_DATABASE) && !persist_if_new {
                 return Ok(());
@@ -3192,6 +3200,9 @@ impl PersistentStore {
         persist_if_new: bool,
     ) -> Result<(bool, Option<StagedCommitTicket>), StorageError> {
         if db.is_empty() || is_reserved_database_name(db) {
+            return Ok((false, None));
+        }
+        if self.standby_mode && !persist_if_new {
             return Ok((false, None));
         }
         if !self.databases_explicit {
@@ -4682,11 +4693,7 @@ impl PersistentStore {
         let staged_pages = &self.staged_pages;
         let pager = &self.pager;
         let fpi_logged = &self.fpi_logged_pages;
-        let prev_page0 = if fpi_logged.contains(&0) {
-            self.last_wal_page0.as_deref()
-        } else {
-            None
-        };
+        let prev_page0: Option<&[u8; PAGE_SIZE]> = None;
         let enq = self
             .wal
             .enqueue_commit(dirty_pages, superblock_to_log, prev_page0, |pid| {
@@ -4946,8 +4953,28 @@ impl PersistentStore {
         self.pager.fork_timeline_and_checkpoint(checkpoint_lsn)
     }
 
-    /// Performs a complete 2-sync checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint` frame +
-    /// recycle) on a single-owner `&mut PersistentStore`.
+    /// Block R3: commits a pre-selected `new_timeline_id` onto Page 0 after WAL reset and clears
+    /// `standby_mode`.
+    pub fn commit_timeline_fork(
+        &mut self,
+        new_timeline_id: [u8; 16],
+        checkpoint_lsn: u64,
+    ) -> Result<(), StorageError> {
+        self.check_halted()?;
+        self.pager
+            .commit_timeline_fork(new_timeline_id, checkpoint_lsn)?;
+        self.standby_mode = false;
+        Ok(())
+    }
+
+    /// Block R3: returns current `Superblock.total_pages`.
+    pub fn total_pages(&self) -> u32 {
+        self.pager.superblock().total_pages
+    }
+
+    /// Performs a complete crash-safe checkpoint (`rustsql.db` flush + sync -> WAL `Checkpoint`
+    /// frame + sync -> Page 0 `checkpoint_lsn = cp_frame_lsn` + sync -> WAL recycle) on a
+    /// single-owner `&mut PersistentStore`.
     pub fn checkpoint(&mut self) -> Result<(), StorageError> {
         self.check_halted()?;
         let synced_lsn = self.wal.synced_lsn();
@@ -4965,7 +4992,20 @@ impl PersistentStore {
         if !did_flush {
             return Ok(());
         }
-        if let Err(err) = self.wal.record_checkpoint_and_recycle(synced_lsn) {
+        let prep = match self.wal.append_checkpoint_frame_and_sync(synced_lsn) {
+            Ok(prep) => prep,
+            Err(err) => {
+                self.mark_halted(err.to_string());
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.checkpoint_flush_replicated(prep.cp_frame_lsn) {
+            let reason = err.to_string();
+            self.mark_halted(reason.clone());
+            self.wal.complete_halt(Vec::new(), reason);
+            return Err(err);
+        }
+        if let Err(err) = self.wal.finish_checkpoint_recycle(prep) {
             self.mark_halted(err.to_string());
             return Err(err);
         }

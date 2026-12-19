@@ -897,6 +897,52 @@ pub struct RetainedWalSegment {
     pub bytes: Vec<u8>,
 }
 
+/// Maximum archived WAL segment size loaded into memory for replica catch-up (512 MiB).
+pub const MAX_ARCHIVED_WAL_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Token returned by [`WalCoordinator::append_checkpoint_frame_and_sync`] so callers can persist
+/// `Superblock.checkpoint_lsn = cp_frame_lsn` onto Page 0 before recycling `rustsql.wal`.
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedCheckpointRecycle {
+    pub wal_gen: u64,
+    pub new_gen: u64,
+    pub cp_frame_lsn: u64,
+    cp_bytes_len: u64,
+    append_io_us: u64,
+}
+
+/// Outcome of reading active WAL bytes or a completed retained/archived segment for replication.
+#[derive(Debug, Clone)]
+pub enum WalReplicaRead {
+    ActiveData {
+        wal_generation: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+        synced_len: u64,
+    },
+    AtEnd {
+        active_wal_gen: u64,
+        synced_wal_len: u64,
+    },
+    CompletedSegment(Arc<RetainedWalSegment>),
+    Gap {
+        requested_gen: u64,
+        earliest_available_gen: u64,
+    },
+}
+
+/// RAII registration keeping a replication sender counted in `WalCoordinator::repl_waiters`
+/// for the lifetime of its streaming loop (eliminates lost-wakeup races).
+pub struct ReplWaiterRegistration<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ReplWaiterRegistration<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Outcome of reading a synced WAL chunk for streaming replication.
 #[derive(Debug, Clone)]
 pub enum WalChunkRead {
@@ -996,13 +1042,27 @@ pub fn read_verified_archived_wal_segment(
     wal_gen: u64,
 ) -> Result<Option<Arc<RetainedWalSegment>>, StorageError> {
     let path = archive_dir.join(format!("wal-{wal_gen:020}.wal"));
-    let mut file = match crate::runtime_config::open_regular_readonly_nofollow(&path) {
+    let file = match crate::runtime_config::open_regular_readonly_nofollow(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(StorageError::Io(e)),
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > MAX_ARCHIVED_WAL_SEGMENT_BYTES {
+        return Err(StorageError::CorruptWal(format!(
+            "archived WAL segment '{}' exceeds max allowed size ({meta_len} > {MAX_ARCHIVED_WAL_SEGMENT_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta_len.min(64 * 1024 * 1024) as usize);
+    file.take(MAX_ARCHIVED_WAL_SEGMENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ARCHIVED_WAL_SEGMENT_BYTES {
+        return Err(StorageError::CorruptWal(format!(
+            "archived WAL segment '{}' grew beyond max allowed size ({MAX_ARCHIVED_WAL_SEGMENT_BYTES} bytes)",
+            path.display()
+        )));
+    }
     if bytes.len() < WAL_HEADER_SIZE {
         return Err(StorageError::CorruptWal(format!(
             "archived WAL segment '{}' is truncated ({} bytes)",
@@ -1025,22 +1085,13 @@ pub fn read_verified_archived_wal_segment(
             path.display()
         )));
     }
+    bytes.truncate(summary.valid_bytes);
     Ok(Some(Arc::new(RetainedWalSegment {
         wal_generation: wal_gen,
         min_lsn: summary.first_lsn,
         max_lsn: summary.last_lsn,
-        bytes: bytes[..summary.valid_bytes].to_vec(),
+        bytes,
     })))
-}
-
-struct ReplWaiterGuard<'a> {
-    counter: &'a AtomicUsize,
-}
-
-impl Drop for ReplWaiterGuard<'_> {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 const WAL_SPOOL_CHUNK_BYTES: usize = 256 * 1024;
@@ -1344,11 +1395,11 @@ impl WalCoordinator {
         self.wal_archive_dir.get().map(PathBuf::as_path)
     }
 
-    /// Zero-overhead wakeup for connected replication sender threads (1 relaxed load when idle).
+    /// Zero-overhead wakeup for connected replication sender threads.
     /// MUST NOT be called while holding `L3` or `L4`.
     #[inline]
     fn notify_repl_waiters(&self) {
-        if self.repl_waiters.load(Ordering::Relaxed) > 0 {
+        if self.repl_waiters.load(Ordering::SeqCst) > 0 {
             let (lock, cvar) = &*self.repl_notify;
             let mut seq = lock.lock().unwrap_or_else(PoisonError::into_inner);
             *seq = seq.wrapping_add(1);
@@ -1356,7 +1407,16 @@ impl WalCoordinator {
         }
     }
 
-    /// Reads the current replication sequence token before checking `L3` state.
+    /// Registers a replication sender thread in `repl_waiters` for its streaming loop lifetime
+    /// (`Ordering::SeqCst` pairs with `notify_repl_waiters` to eliminate lost wakeups).
+    pub fn register_repl_waiter(&self) -> ReplWaiterRegistration<'_> {
+        self.repl_waiters.fetch_add(1, Ordering::SeqCst);
+        ReplWaiterRegistration {
+            counter: &self.repl_waiters,
+        }
+    }
+
+    /// Reads the current replication sequence token before checking `L3`/`L4` state.
     pub fn repl_notify_seq(&self) -> u64 {
         *self
             .repl_notify
@@ -1365,13 +1425,14 @@ impl WalCoordinator {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits up to `timeout` for `synced_lsn`, `wal_generation`, or halt state to advance past
-    /// `observed_seq`. Registers in `repl_waiters` using an RAII guard so idle writers skip locking.
-    pub fn wait_for_wal_advance(&self, observed_seq: u64, timeout: Duration) {
-        let _guard = ReplWaiterGuard {
-            counter: &self.repl_waiters,
-        };
-        let _ = self.repl_waiters.fetch_add(1, Ordering::AcqRel);
+    /// Waits up to `timeout` using a pre-registered [`ReplWaiterRegistration`] for `synced_lsn`,
+    /// `wal_generation`, or halt state to advance past `observed_seq`.
+    pub fn wait_for_wal_advance_registered(
+        &self,
+        _reg: &ReplWaiterRegistration<'_>,
+        observed_seq: u64,
+        timeout: Duration,
+    ) {
         let (lock, cvar) = &*self.repl_notify;
         let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if *guard == observed_seq {
@@ -1379,6 +1440,13 @@ impl WalCoordinator {
                 .wait_timeout(guard, timeout)
                 .unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Waits up to `timeout` for `synced_lsn`, `wal_generation`, or halt state to advance past
+    /// `observed_seq`. Registers in `repl_waiters` using an RAII guard so idle writers skip locking.
+    pub fn wait_for_wal_advance(&self, observed_seq: u64, timeout: Duration) {
+        let reg = self.register_repl_waiter();
+        self.wait_for_wal_advance_registered(&reg, observed_seq, timeout);
     }
 
     /// Returns `(wal_generation, synced_lsn, timeline_id, halted)` under `L3`.
@@ -1396,6 +1464,122 @@ impl WalCoordinator {
     pub fn wal_generation_and_len(&self) -> (u64, u64, u64, [u8; 16]) {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         (st.wal_generation, st.wal_len, st.synced_lsn, st.timeline_id)
+    }
+
+    /// Zero-copy lookup of a completed WAL segment (`wal_gen < active_wal_gen`) in
+    /// `retained_segments` (returning cloned `Arc`), falling back to `wal_archive_dir` unlocked.
+    /// Never swallows archive corruption errors.
+    pub fn load_completed_segment(
+        &self,
+        wal_gen: u64,
+    ) -> Result<Option<Arc<RetainedWalSegment>>, StorageError> {
+        if self.is_halted() {
+            return Err(StorageError::WalHalted(
+                self.halted_reason()
+                    .unwrap_or_else(|| "WAL halted".to_owned()),
+            ));
+        }
+        let retained_opt = {
+            let io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_halted() {
+                return Err(StorageError::WalHalted(
+                    self.halted_reason()
+                        .unwrap_or_else(|| "WAL halted".to_owned()),
+                ));
+            }
+            if wal_gen >= io.active_wal_gen {
+                return Ok(None);
+            }
+            io.retained_segments
+                .iter()
+                .find(|s| s.wal_generation == wal_gen)
+                .cloned()
+        };
+        if retained_opt.is_some() {
+            return Ok(retained_opt);
+        }
+        if let Some(arch_dir) = self.wal_archive_dir() {
+            return read_verified_archived_wal_segment(arch_dir, wal_gen);
+        }
+        Ok(None)
+    }
+
+    /// Reads either active WAL bytes for `wal_gen == active_wal_gen` OR returns a cached/archived
+    /// completed segment `Arc<RetainedWalSegment>` zero-copy so senders never re-read/re-CRC an
+    /// archive file on every 256 KiB chunk.
+    pub fn read_replica_source(
+        &self,
+        wal_gen: u64,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<WalReplicaRead, StorageError> {
+        if self.is_halted() {
+            return Err(StorageError::WalHalted(
+                self.halted_reason()
+                    .unwrap_or_else(|| "WAL halted".to_owned()),
+            ));
+        }
+        let capped = max_bytes.clamp(1, MAX_REPL_CHUNK_BYTES);
+        let (retained_opt, earliest_gen, active_gen) = {
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_halted() {
+                return Err(StorageError::WalHalted(
+                    self.halted_reason()
+                        .unwrap_or_else(|| "WAL halted".to_owned()),
+                ));
+            }
+            if io.active_wal_gen == wal_gen {
+                let synced_len = io.synced_wal_len;
+                if offset > synced_len {
+                    return Err(StorageError::CorruptWal(format!(
+                        "replication read offset {offset} exceeds synced WAL length {synced_len} for gen {wal_gen}"
+                    )));
+                }
+                if offset == synced_len {
+                    return Ok(WalReplicaRead::AtEnd {
+                        active_wal_gen: wal_gen,
+                        synced_wal_len: synced_len,
+                    });
+                }
+                let want = (synced_len - offset).min(capped as u64) as usize;
+                let mut buf = vec![0u8; want];
+                io.store.read_at(offset, &mut buf)?;
+                return Ok(WalReplicaRead::ActiveData {
+                    wal_generation: wal_gen,
+                    offset,
+                    bytes: buf,
+                    synced_len,
+                });
+            }
+            if wal_gen > io.active_wal_gen {
+                return Err(StorageError::CorruptWal(format!(
+                    "requested future WAL generation {wal_gen} (active={})",
+                    io.active_wal_gen
+                )));
+            }
+            let seg = io
+                .retained_segments
+                .iter()
+                .find(|s| s.wal_generation == wal_gen)
+                .cloned();
+            let earliest = io
+                .retained_segments
+                .front()
+                .map_or(io.active_wal_gen, |s| s.wal_generation);
+            (seg, earliest, io.active_wal_gen)
+        };
+        if let Some(seg) = retained_opt {
+            return Ok(WalReplicaRead::CompletedSegment(seg));
+        }
+        if let Some(arch_dir) = self.wal_archive_dir()
+            && let Some(seg) = read_verified_archived_wal_segment(arch_dir, wal_gen)?
+        {
+            return Ok(WalReplicaRead::CompletedSegment(seg));
+        }
+        Ok(WalReplicaRead::Gap {
+            requested_gen: wal_gen,
+            earliest_available_gen: earliest_gen.min(active_gen),
+        })
     }
 
     /// Reads up to `MAX_REPL_CHUNK_BYTES` of already-synced WAL bytes for `wal_gen` starting at
@@ -1513,20 +1697,61 @@ impl WalCoordinator {
 
     /// Standby-only: appends re-encoded WAL frames and `sync_data()` under `L4` ONLY (zero
     /// `L0`/`L2`/`L3` held during fsync!). Updates `synced_wal_len` only after `sync_data()` succeeds.
+    /// Halts the coordinator fail-closed on uncertain `sync_data()` or failed rollback.
     pub fn append_replicated_frames_and_sync(&self, bytes: &[u8]) -> Result<u64, StorageError> {
-        let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-        let pre_len = io.store.len()?;
-        let new_len = match io.store.append(bytes) {
-            Ok(len) => len,
-            Err(err) => {
-                let _ = io.store.truncate(pre_len);
-                let _ = io.store.sync_data();
-                return Err(err);
+        if self.is_halted() {
+            return Err(StorageError::WalHalted(
+                self.halted_reason()
+                    .unwrap_or_else(|| "WAL halted".to_owned()),
+            ));
+        }
+        let halt_reason = {
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_halted() {
+                return Err(StorageError::WalHalted(
+                    self.halted_reason()
+                        .unwrap_or_else(|| "WAL halted".to_owned()),
+                ));
+            }
+            let pre_len = match io.store.len() {
+                Ok(l) => l,
+                Err(err) => {
+                    let reason = format!("replicated WAL len() failed: {err}");
+                    self.halted.store(true, Ordering::Release);
+                    drop(io);
+                    self.complete_halt(Vec::new(), reason.clone());
+                    return Err(StorageError::WalHalted(reason));
+                }
+            };
+            let new_len = match io.store.append(bytes) {
+                Ok(len) => len,
+                Err(err) => {
+                    let trunc_res = io.store.truncate(pre_len);
+                    let sync_res = io.store.sync_data();
+                    if let Err(rb_err) = trunc_res.and(sync_res) {
+                        let reason = format!(
+                            "replicated WAL append failed ({err}) and rollback failed ({rb_err})"
+                        );
+                        self.halted.store(true, Ordering::Release);
+                        drop(io);
+                        self.complete_halt(Vec::new(), reason.clone());
+                        return Err(StorageError::WalHalted(reason));
+                    }
+                    return Err(err);
+                }
+            };
+            if let Err(err) = io.store.sync_data() {
+                let reason = format!("replicated WAL sync_data failed: {err}");
+                self.halted.store(true, Ordering::Release);
+                reason
+            } else {
+                io.synced_wal_len = new_len;
+                return Ok(new_len);
             }
         };
-        io.store.sync_data()?;
-        io.synced_wal_len = new_len;
-        Ok(new_len)
+        // L4 released before L3.
+        self.complete_halt(Vec::new(), halt_reason.clone());
+        Err(StorageError::WalHalted(halt_reason))
     }
 
     /// Standby-only: appends a replicated `Checkpoint(applied_lsn, timeline_id)` frame at
@@ -1558,14 +1783,27 @@ impl WalCoordinator {
         timeline_id: [u8; 16],
     ) -> Result<(), StorageError> {
         let new_header = WalHeader::new(new_gen).encode();
-        {
+        let halt_err = {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-            io.store.reset(&new_header)?;
-            io.active_wal_gen = new_gen;
-            io.synced_wal_len = WAL_HEADER_SIZE as u64;
-            io.retained_segments.clear();
-            io.retained_bytes = 0;
-        } // L4 released BEFORE L3!
+            match io.store.reset(&new_header) {
+                Ok(()) => {
+                    io.active_wal_gen = new_gen;
+                    io.synced_wal_len = WAL_HEADER_SIZE as u64;
+                    io.retained_segments.clear();
+                    io.retained_bytes = 0;
+                    None
+                }
+                Err(err) => {
+                    self.halted.store(true, Ordering::Release);
+                    Some(err)
+                }
+            }
+        }; // L4 released BEFORE L3!
+        if let Some(err) = halt_err {
+            let reason = format!("replicated WAL recycle failed: {err}");
+            self.complete_halt(Vec::new(), reason.clone());
+            return Err(StorageError::WalHalted(reason));
+        }
         {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.wal_generation = new_gen;
@@ -1634,13 +1872,26 @@ impl WalCoordinator {
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?
         };
         let new_header = WalHeader::new(new_gen).encode();
-        {
+        let halt_err = {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-            io.store.reset(&new_header)?;
-            io.active_wal_gen = new_gen;
-            io.synced_wal_len = WAL_HEADER_SIZE as u64;
-            io.retained_segments.clear();
-            io.retained_bytes = 0;
+            match io.store.reset(&new_header) {
+                Ok(()) => {
+                    io.active_wal_gen = new_gen;
+                    io.synced_wal_len = WAL_HEADER_SIZE as u64;
+                    io.retained_segments.clear();
+                    io.retained_bytes = 0;
+                    None
+                }
+                Err(err) => {
+                    self.halted.store(true, Ordering::Release);
+                    Some(err)
+                }
+            }
+        };
+        if let Some(err) = halt_err {
+            let reason = format!("promotion WAL recycle failed: {err}");
+            self.complete_halt(Vec::new(), reason.clone());
+            return Err(StorageError::WalHalted(reason));
         }
         {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1806,21 +2057,14 @@ impl WalCoordinator {
         let mut delta_frames = 0u64;
 
         // Emit Page 0 first if superblock changed (or first commit of fresh WAL generation).
+        // Always emit full 8 KiB `FpiPage` for Page 0 (never `PageDelta(0)`) so mid-generation
+        // hot-backup replica seeds (whose `PitrReplayer::finish` restamps Page 0's checkpoint_lsn
+        // and starts with an empty WAL) never hit a Page 0 delta CRC32 mismatch.
+        let _ = prev_page0;
         let logged_page0 = if let Some(sb) = superblock_to_log {
             let page0 = Box::new(sb.encode_page_with_lsn(commit_lsn));
-            if let Some(prev_p0) = prev_page0 {
-                let delta = encode_page_delta(prev_p0, page0.as_ref());
-                if delta.len() < PAGE_SIZE / 2 {
-                    encode_page_delta_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, &delta);
-                    delta_frames += 1;
-                } else {
-                    encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, page0.as_ref());
-                    fpi_frames += 1;
-                }
-            } else {
-                encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, page0.as_ref());
-                fpi_frames += 1;
-            }
+            encode_fpi_frame(&mut wal_bytes, wal_gen, cur_lsn, tx_id, 0, page0.as_ref());
+            fpi_frames += 1;
             cur_lsn += 1;
             Some(page0)
         } else {
@@ -2214,12 +2458,15 @@ impl WalCoordinator {
         Ok(())
     }
 
-    /// Writes a `Checkpoint(checkpoint_lsn)` frame + `wal.sync_data()` (Sync #2), then recycles
-    /// `rustsql.wal` to a fresh 32-byte header with `wal_generation + 1` + `wal.sync_all()`.
-    ///
-    /// Caller MUST hold `WriteGate` (L1) and have already completed `Pager::checkpoint_flush()`
-    /// (Sync #1) and verified quiescence (`!flushing && pending.is_empty()`).
-    pub fn record_checkpoint_and_recycle(&self, checkpoint_lsn: u64) -> Result<(), StorageError> {
+    /// Appends a `Checkpoint(checkpoint_lsn)` frame at `cp_frame_lsn` and calls `wal.sync_data()`
+    /// (Sync #2) WITHOUT recycling `rustsql.wal` yet. Callers must persist
+    /// `Superblock.checkpoint_lsn = prep.cp_frame_lsn` onto Page 0 + `sync_all()` before calling
+    /// [`Self::finish_checkpoint_recycle`] so restarts while the new WAL generation is empty never
+    /// reuse `cp_frame_lsn`.
+    pub fn append_checkpoint_frame_and_sync(
+        &self,
+        checkpoint_lsn: u64,
+    ) -> Result<PreparedCheckpointRecycle, StorageError> {
         let (wal_gen, new_gen, cp_frame_lsn, timeline_id) = {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(ref halted) = st.halted_error {
@@ -2244,92 +2491,131 @@ impl WalCoordinator {
             checkpoint_lsn,
             timeline_id,
         );
-        let new_header = WalHeader::new(new_gen).encode();
 
+        let io_start = Instant::now();
+        let append_err = {
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            match io
+                .store
+                .append(&cp_bytes)
+                .and_then(|new_len| io.store.sync_data().map(|()| new_len))
+            {
+                Ok(cp_synced_len) => {
+                    io.synced_wal_len = cp_synced_len;
+                    None
+                }
+                Err(err) => {
+                    self.halted.store(true, Ordering::Release);
+                    Some(err)
+                }
+            }
+        };
+        if let Some(err) = append_err {
+            self.complete_halt(Vec::new(), err.to_string());
+            return Err(err);
+        }
+        let append_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        Ok(PreparedCheckpointRecycle {
+            wal_gen,
+            new_gen,
+            cp_frame_lsn,
+            cp_bytes_len: cp_bytes.len() as u64,
+            append_io_us,
+        })
+    }
+
+    /// Retains/spools the completed WAL segment and resets `rustsql.wal` to a fresh 32-byte header
+    /// at `prep.new_gen` + `sync_all()`, then updates `GroupState` under `L3`.
+    pub fn finish_checkpoint_recycle(
+        &self,
+        prep: PreparedCheckpointRecycle,
+    ) -> Result<(), StorageError> {
+        let PreparedCheckpointRecycle {
+            wal_gen,
+            new_gen,
+            cp_frame_lsn,
+            cp_bytes_len,
+            append_io_us,
+        } = prep;
+        let new_header = WalHeader::new(new_gen).encode();
         let keep_bytes = self.wal_keep_bytes.load(Ordering::Acquire);
         let io_start = Instant::now();
         let recycle = {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-            let append_sync = io
-                .store
-                .append(&cp_bytes)
-                .and_then(|new_len| io.store.sync_data().map(|()| new_len));
-            match append_sync {
-                Err(err) => Err(err),
-                Ok(cp_synced_len) => {
-                    io.synced_wal_len = cp_synced_len;
-                    // Block R2 + R3: retain completed segment (bounded by `wal_keep_bytes`) and
-                    // spool to every registered hot backup tap BEFORE recycling, via a single pass
-                    // whether `wal_archive_dir` is enabled or disabled.
-                    // - Isolation invariant: `SpoolTarget` errors are recorded solely on the
-                    //   failing tap and NEVER fail or halt this checkpoint, while `LiveWal` read
-                    //   faults propagate into the checkpoint error/halt path.
-                    let WalIoState {
-                        store,
-                        active_wal_gen,
-                        synced_wal_len,
-                        retained_segments,
-                        retained_bytes,
-                        backup_taps,
-                        ..
-                    } = &mut *io;
-                    let reset_res = if backup_taps.is_empty() && keep_bytes == 0 {
+            // Block R2 + R3: retain completed segment (bounded by `wal_keep_bytes`) and spool to
+            // every registered hot backup tap BEFORE recycling, via a single pass whether
+            // `wal_archive_dir` is enabled or disabled.
+            let WalIoState {
+                store,
+                active_wal_gen,
+                synced_wal_len,
+                retained_segments,
+                retained_bytes,
+                backup_taps,
+                ..
+            } = &mut *io;
+            let reset_res = if backup_taps.is_empty() && keep_bytes == 0 {
+                store.reset(&new_header)
+            } else {
+                let seg_name = format!("wal-{wal_gen:020}.wal");
+                if store.observes_wal_on_reset() {
+                    store.reset_with_wal_observer(&new_header, &mut |wal_bytes| {
+                        if keep_bytes > 0 {
+                            retain_completed_segment(
+                                retained_segments,
+                                retained_bytes,
+                                wal_gen,
+                                wal_bytes,
+                                keep_bytes,
+                            );
+                        }
+                        if !backup_taps.is_empty() {
+                            spool_bytes_to_taps(backup_taps, wal_gen, &seg_name, wal_bytes);
+                        }
+                    })
+                } else if keep_bytes > 0 {
+                    if backup_taps.is_empty() && store.len().is_ok_and(|len| len > keep_bytes) {
+                        // Skip allocating an oversized completed segment only to drop it.
+                        retained_segments.clear();
+                        *retained_bytes = 0;
                         store.reset(&new_header)
                     } else {
-                        let seg_name = format!("wal-{wal_gen:020}.wal");
-                        if store.observes_wal_on_reset() {
-                            store.reset_with_wal_observer(&new_header, &mut |wal_bytes| {
-                                if keep_bytes > 0 {
-                                    retain_completed_segment(
-                                        retained_segments,
-                                        retained_bytes,
-                                        wal_gen,
-                                        wal_bytes,
-                                        keep_bytes,
-                                    );
-                                }
-                                if !backup_taps.is_empty() {
-                                    spool_bytes_to_taps(backup_taps, wal_gen, &seg_name, wal_bytes);
-                                }
-                            })
-                        } else if keep_bytes > 0 {
-                            store.read_all().and_then(|wal_bytes| {
-                                retain_completed_segment(
-                                    retained_segments,
-                                    retained_bytes,
-                                    wal_gen,
-                                    &wal_bytes,
-                                    keep_bytes,
-                                );
-                                if !backup_taps.is_empty() {
-                                    spool_bytes_to_taps(
-                                        backup_taps,
-                                        wal_gen,
-                                        &seg_name,
-                                        &wal_bytes,
-                                    );
-                                }
-                                store.reset(&new_header)
-                            })
-                        } else {
-                            spool_store_to_taps(store.as_mut(), backup_taps, wal_gen, &seg_name)
-                                .and_then(|()| store.reset(&new_header))
-                        }
-                    };
-                    if reset_res.is_ok() {
-                        *active_wal_gen = new_gen;
-                        *synced_wal_len = WAL_HEADER_SIZE as u64;
+                        store.read_all().and_then(|wal_bytes| {
+                            retain_completed_segment(
+                                retained_segments,
+                                retained_bytes,
+                                wal_gen,
+                                &wal_bytes,
+                                keep_bytes,
+                            );
+                            if !backup_taps.is_empty() {
+                                spool_bytes_to_taps(backup_taps, wal_gen, &seg_name, &wal_bytes);
+                            }
+                            store.reset(&new_header)
+                        })
                     }
-                    reset_res
+                } else {
+                    spool_store_to_taps(store.as_mut(), backup_taps, wal_gen, &seg_name)
+                        .and_then(|()| store.reset(&new_header))
                 }
+            };
+            if reset_res.is_ok() {
+                *active_wal_gen = new_gen;
+                *synced_wal_len = WAL_HEADER_SIZE as u64;
+            } else {
+                // Publish halt lock-free BEFORE releasing L4 so concurrent readers never observe a
+                // partially-reset active WAL prior to `complete_halt`.
+                self.halted.store(true, Ordering::Release);
             }
+            reset_res
         };
         if let Err(err) = recycle {
             // Release L4 before halting. The checkpoint may be durable or partially archived.
             self.complete_halt(Vec::new(), err.to_string());
             return Err(err);
         }
-        let raw_io_us = io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let raw_io_us = append_io_us
+            .saturating_add(io_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
 
         {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2342,12 +2628,22 @@ impl WalCoordinator {
             st.metrics.sync_calls += 1;
             st.metrics.last_sync_us = raw_io_us;
             st.metrics.total_sync_us = st.metrics.total_sync_us.saturating_add(raw_io_us);
-            st.metrics.wal_bytes_written += cp_bytes.len() as u64;
+            st.metrics.wal_bytes_written += cp_bytes_len;
             st.metrics.checkpoints += 1;
             self.cvar.notify_all();
         }
         self.notify_repl_waiters();
         Ok(())
+    }
+
+    /// Writes a `Checkpoint(checkpoint_lsn)` frame + `wal.sync_data()` (Sync #2), then recycles
+    /// `rustsql.wal` to a fresh 32-byte header with `wal_generation + 1` + `wal.sync_all()`.
+    ///
+    /// Caller MUST hold `WriteGate` (L1) and have already completed `Pager::checkpoint_flush()`
+    /// (Sync #1) and verified quiescence (`!flushing && pending.is_empty()`).
+    pub fn record_checkpoint_and_recycle(&self, checkpoint_lsn: u64) -> Result<(), StorageError> {
+        let prep = self.append_checkpoint_frame_and_sync(checkpoint_lsn)?;
+        self.finish_checkpoint_recycle(prep)
     }
 
     /// Registers a live hot-backup WAL capture tap under `L4` (never nested with `L3`) and returns

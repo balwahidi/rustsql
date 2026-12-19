@@ -3405,6 +3405,71 @@ fn sync_dir_if_unix(dir: &Path) -> Result<(), SqlError> {
     Ok(())
 }
 
+fn copy_sync_and_sha256_file(src: &Path, dst: &Path) -> Result<String, SqlError> {
+    let mut src_file = crate::runtime_config::open_regular_readonly_nofollow(src).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SqlError::storage(format!(
+                "backup file '{}' listed in manifest is missing",
+                src.display()
+            ))
+        } else {
+            SqlError::storage(format!(
+                "failed to open '{}' for replica seed: {e}",
+                src.display()
+            ))
+        }
+    })?;
+    let src_perms = src_file.metadata().ok().map(|m| m.permissions());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst_file = opts.open(dst).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to create '{}' for copy: {e}",
+            dst.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = src_file
+            .read(&mut buf)
+            .map_err(|e| SqlError::storage(format!("failed to read '{}': {e}", src.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        dst_file.write_all(&buf[..n]).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to copy '{}' to '{}': {e}",
+                src.display(),
+                dst.display()
+            ))
+        })?;
+    }
+    dst_file
+        .sync_all()
+        .map_err(|e| SqlError::storage(format!("failed to sync '{}': {e}", dst.display())))?;
+    if let Some(perms) = src_perms {
+        dst_file.set_permissions(perms).map_err(|e| {
+            SqlError::storage(format!(
+                "failed to preserve permissions on '{}': {e}",
+                dst.display()
+            ))
+        })?;
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), SqlError> {
     let mut src_file = File::open(src).map_err(|e| {
         SqlError::storage(format!("failed to open '{}' for copy: {e}", src.display()))
@@ -3944,6 +4009,8 @@ fn validate_safe_backup_filename(name: &str) -> Result<(), SqlError> {
     if name.is_empty()
         || name.contains('/')
         || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
         || name.contains("..")
         || name == "."
     {
@@ -5289,29 +5356,28 @@ pub fn seed_replica_from_backup(
         ));
     }
 
-    // 1. Verify every backed-up file SHA-256 BEFORE staging.
+    // Explicit allowlist excludes `rustsql.archive.json`, `rustsql.auto.cnf`, or any unexpected files.
+    const ALLOWED_REPLICA_SEED_FILES: &[&str] = &[DB_FILE_NAME, WAL_FILE_NAME, "rustsql.auth"];
+
+    // 1. Validate allowlist & copy + SHA-256 hash every backed-up file in a single pass via
+    //    `open_regular_readonly_nofollow` (eliminates TOCTOU and symlink/reparse races).
+    let staging = RestoreStaging::new(dst)?;
+    let work = staging.path();
     for (filename, expected_sha) in &manifest.file_sha256 {
         validate_safe_backup_filename(filename)?;
-        let file_path = src.join(filename);
-        if !file_path.exists() {
+        if !ALLOWED_REPLICA_SEED_FILES.contains(&filename.as_str()) {
             return Err(SqlError::storage(format!(
-                "backup file '{}' listed in manifest is missing",
-                file_path.display()
+                "backup manifest entry '{filename}' is not allowed when seeding a replica"
             )));
         }
-        let actual_sha = sha256_file_hex(&file_path)?;
+        let src_path = src.join(filename);
+        let dst_path = work.join(filename);
+        let actual_sha = copy_sync_and_sha256_file(&src_path, &dst_path)?;
         if actual_sha != *expected_sha {
             return Err(SqlError::storage(format!(
                 "backup checksum mismatch for '{filename}': expected {expected_sha}, got {actual_sha}"
             )));
         }
-    }
-
-    // 2. Copy into exclusive staging dir without modifying `rustsql.db` or `rustsql.wal`.
-    let staging = RestoreStaging::new(dst)?;
-    let work = staging.path();
-    for filename in manifest.file_sha256.keys() {
-        copy_and_sync_file(&src.join(filename), &work.join(filename))?;
     }
     sync_dir_if_unix(work)?;
 
