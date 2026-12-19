@@ -302,6 +302,71 @@ impl SqlError {
         Self::new(ErrorCategory::Syntax, 3586, "HY000", message, span)
     }
 
+    pub fn window_range_order_type_error(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::TypeError, 3587, "HY000", message, span)
+    }
+
+    pub fn window_range_temporal_type_error(
+        message: impl Into<String>,
+        span: Option<Span>,
+    ) -> Self {
+        Self::new(ErrorCategory::TypeError, 3588, "HY000", message, span)
+    }
+
+    pub fn window_range_numeric_type_error(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::TypeError, 3589, "HY000", message, span)
+    }
+
+    pub fn view_check_option_not_updatable(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1368,
+            "HY000",
+            format!("CHECK OPTION on non-updatable view '{name}'"),
+            span,
+        )
+    }
+
+    pub fn view_check_option_failed(db: &str, name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1369,
+            "HY000",
+            format!("CHECK OPTION failed '{db}.{name}'"),
+            span,
+        )
+    }
+
+    pub fn view_column_not_updatable(col: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1348,
+            "HY000",
+            format!("Column '{col}' is not updatable"),
+            span,
+        )
+    }
+
+    pub fn view_not_insertable(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1471,
+            "HY000",
+            format!("The target table {name} of the INSERT is not insertable-into"),
+            span,
+        )
+    }
+
+    pub fn view_field_no_default(db: &str, name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1423,
+            "HY000",
+            format!("Field of view '{db}.{name}' underlying table doesn't have a default value"),
+            span,
+        )
+    }
+
     pub fn derived_table_must_have_alias(span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::Syntax,

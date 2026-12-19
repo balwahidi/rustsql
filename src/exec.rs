@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use crate::ast::{
     AggFunc, BinaryOp, CastType, CteDef, ExplainFormat, ExplainOptions, Expr, ExprKind, Ident,
     IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody, SelectProjectionItem, SelectStmt,
-    SetOpQuery, SortDirection, SysVarScope, TableRef, TableSource, WindowFrame, WindowFrameBound,
-    WindowFrameUnit, WindowFunc,
+    SetOpKind, SetOpQuery, SortDirection, SubqueryQuantifier, SysVarScope, TableRef, TableSource,
+    WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc,
 };
 use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, Table, TableSchema, ViewDef, encode_storage_table_key,
@@ -1729,6 +1729,54 @@ impl BoundTable {
     }
 }
 
+/// A coalesced column produced by `NATURAL` or `USING` joins.
+#[derive(Debug, Clone)]
+pub struct CoalescedCol {
+    pub name: String,
+    pub phys_globals: Vec<usize>,
+    pub phys_locs: Vec<(usize, usize)>,
+    pub chain_start: usize,
+    pub merged_at_table: usize,
+    superseded_at_table: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+enum StarColEntry {
+    Physical {
+        table_idx: usize,
+        local_idx: usize,
+        global_idx: usize,
+    },
+    Coalesced(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResolvedCol {
+    Physical {
+        table_idx: usize,
+        local_idx: usize,
+        global_idx: usize,
+    },
+    Coalesced(usize),
+}
+
+#[derive(Debug, Clone)]
+struct JoinUsingPair {
+    left_globals: Vec<usize>,
+    left_locs: Vec<(usize, usize)>,
+    right_global: usize,
+    right_loc: (usize, usize),
+    collation: Collation,
+    span: Span,
+}
+
+#[derive(Debug, Clone)]
+struct JoinUsingCond {
+    pairs: Vec<JoinUsingPair>,
+}
+
+type OuterRefSpanLog = std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>>;
+
 /// Combined column scope across `FROM` and all `JOIN` tables.
 #[derive(Debug, Clone)]
 pub struct QueryScope {
@@ -1737,6 +1785,12 @@ pub struct QueryScope {
     /// Optional inclusive range limiting which entries in `tables` are visible to column and
     /// table-alias resolution (used for join `ON` clauses so resolved table indices stay global).
     visible_tables: Option<std::ops::RangeInclusive<usize>>,
+    coalesced_cols: Vec<CoalescedCol>,
+    star_layout: Vec<StarColEntry>,
+    using_conds: Vec<Option<JoinUsingCond>>,
+    /// When validating a user `WHERE` clause against a view's exposed schema, records the byte
+    /// spans of every column reference that resolves to this root scope.
+    outer_ref_spans: Option<OuterRefSpanLog>,
 }
 
 /// Borrowed or scoped-owned handle to a `QueryScope` without cloning derived-table rows.
@@ -1809,6 +1863,17 @@ impl QueryScope {
             }],
             total_cols,
             visible_tables: None,
+            coalesced_cols: Vec::new(),
+            star_layout: Vec::new(),
+            using_conds: Vec::new(),
+            outer_ref_spans: None,
+        }
+    }
+
+    #[inline]
+    fn record_outer_ref_span(&self, span: Span) {
+        if let Some(ref spans) = self.outer_ref_spans {
+            spans.borrow_mut().push((span.start, span.end));
         }
     }
 
@@ -1936,6 +2001,394 @@ impl QueryScope {
             })
         }
     }
+
+    fn resolve_column_or_coalesced(
+        &self,
+        schema: Option<&Ident<'_>>,
+        table: Option<&Ident<'_>>,
+        column: &Ident<'_>,
+        context: &str,
+    ) -> Result<ResolvedCol, SqlError> {
+        if schema.is_some() || table.is_some() || self.coalesced_cols.is_empty() {
+            return self.resolve_column(schema, table, column, context).map(
+                |(table_idx, local_idx, global_idx)| ResolvedCol::Physical {
+                    table_idx,
+                    local_idx,
+                    global_idx,
+                },
+            );
+        }
+        let (start, end) = self.visible_bounds();
+        let col_name = column.name.as_ref();
+        let mut found: Option<ResolvedCol> = None;
+        for (cc_idx, cc) in self.coalesced_cols.iter().enumerate() {
+            if cc.chain_start >= start
+                && cc.merged_at_table < end
+                && cc.superseded_at_table.is_none_or(|t| t >= end)
+                && cc.name.eq_ignore_ascii_case(col_name)
+            {
+                if found.is_some() {
+                    return Err(SqlError::ambiguous_column(
+                        col_name,
+                        context,
+                        Some(column.span),
+                    ));
+                }
+                found = Some(ResolvedCol::Coalesced(cc_idx));
+            }
+        }
+        for (rel, bt) in self.tables[start..end].iter().enumerate() {
+            let t_idx = start + rel;
+            if let Some((local_idx, _)) = bt.schema.find_column(col_name) {
+                let covered = self.coalesced_cols.iter().any(|cc| {
+                    cc.chain_start >= start
+                        && cc.merged_at_table < end
+                        && cc.superseded_at_table.is_none_or(|t| t >= end)
+                        && cc.phys_locs.contains(&(t_idx, local_idx))
+                });
+                if !covered {
+                    if found.is_some() {
+                        return Err(SqlError::ambiguous_column(
+                            col_name,
+                            context,
+                            Some(column.span),
+                        ));
+                    }
+                    found = Some(ResolvedCol::Physical {
+                        table_idx: t_idx,
+                        local_idx,
+                        global_idx: bt.col_offset + local_idx,
+                    });
+                }
+            }
+        }
+        found.ok_or_else(|| SqlError::unknown_column(col_name, context, Some(column.span)))
+    }
+}
+
+#[inline]
+fn eval_coalesced_ref<'r>(row: &'r [Value], globals: &[usize]) -> &'r Value {
+    for &g in globals {
+        let v = &row[g];
+        if !matches!(v, Value::Null) {
+            return v;
+        }
+    }
+    &Value::Null
+}
+
+fn col_def_derived_collation(c: &ColumnDef) -> DerivedCollation {
+    if c.col_type.is_text_like() {
+        DerivedCollation::new(c.collation, Coercibility::Implicit)
+    } else if matches!(
+        c.col_type,
+        ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
+    ) {
+        DerivedCollation::new(Collation::Binary, Coercibility::Implicit)
+    } else {
+        DerivedCollation::numeric()
+    }
+}
+
+fn coalesced_col_derived_collation(scope: &QueryScope, cc: &CoalescedCol) -> DerivedCollation {
+    let (ti0, li0) = cc.phys_locs[0];
+    let mut acc = col_def_derived_collation(&scope.tables[ti0].schema.columns[li0]);
+    for &(ti, li) in &cc.phys_locs[1..] {
+        let rhs = col_def_derived_collation(&scope.tables[ti].schema.columns[li]);
+        if let Ok(res) = resolve_binary_collation(acc, rhs, None) {
+            acc = res;
+        }
+    }
+    acc
+}
+
+fn coalesced_col_meta(scope: &QueryScope, cc: &CoalescedCol, out_name: String) -> ColumnMeta {
+    let (first_ti, first_li) = cc.phys_locs[0];
+    let first_bt = &scope.tables[first_ti];
+    let first_col = &first_bt.schema.columns[first_li];
+    let not_null = cc.phys_locs.iter().any(|&(ti, li)| {
+        let bt = &scope.tables[ti];
+        bt.schema.columns[li].not_null && !bt.nullable_from_join
+    });
+    let primary_key = cc.phys_locs.iter().any(|&(ti, li)| {
+        let bt = &scope.tables[ti];
+        bt.schema.columns[li].primary_key && !bt.nullable_from_join
+    });
+    let col_types: Vec<ColumnType> = cc
+        .phys_locs
+        .iter()
+        .map(|&(ti, li)| scope.tables[ti].schema.columns[li].col_type)
+        .collect();
+    let merged_type = merge_column_types(&col_types);
+    let mut meta = col_def_to_meta(
+        first_col,
+        out_name,
+        first_bt.alias.clone(),
+        not_null,
+        primary_key,
+    )
+    .with_schema(first_bt.db_name.as_deref().unwrap_or(""));
+    if merged_type != first_col.col_type {
+        meta.col_type = merged_type;
+        meta = meta.with_zerofill(false, None).with_auto_increment(false);
+    }
+    let dc = coalesced_col_derived_collation(scope, cc);
+    if meta.col_type.is_text_like() {
+        meta = meta.with_collation(dc.collation);
+    }
+    meta
+}
+
+fn finalize_natural_using_scope(
+    scope: &mut QueryScope,
+    joins: &[JoinClause<'_>],
+) -> Result<(), SqlError> {
+    scope.coalesced_cols.clear();
+    scope.star_layout.clear();
+    scope.using_conds = Vec::with_capacity(joins.len());
+    if scope.tables.is_empty() {
+        return Ok(());
+    }
+    for (local_idx, _) in scope.tables[0].schema.columns.iter().enumerate() {
+        scope.star_layout.push(StarColEntry::Physical {
+            table_idx: 0,
+            local_idx,
+            global_idx: scope.tables[0].col_offset + local_idx,
+        });
+    }
+    let mut chain_t0 = 0usize;
+    let mut chain_star_start = 0usize;
+    for (j_idx, join) in joins.iter().enumerate() {
+        let t_idx = j_idx + 1;
+        let r_bt = &scope.tables[t_idx];
+        let r_col_count = r_bt.schema.columns.len();
+        if join.is_comma {
+            chain_t0 = t_idx;
+            chain_star_start = scope.star_layout.len();
+            for local_idx in 0..r_col_count {
+                scope.star_layout.push(StarColEntry::Physical {
+                    table_idx: t_idx,
+                    local_idx,
+                    global_idx: r_bt.col_offset + local_idx,
+                });
+            }
+            scope.using_conds.push(None);
+            continue;
+        }
+        if !join.natural && join.using_cols.is_empty() {
+            for local_idx in 0..r_col_count {
+                scope.star_layout.push(StarColEntry::Physical {
+                    table_idx: t_idx,
+                    local_idx,
+                    global_idx: r_bt.col_offset + local_idx,
+                });
+            }
+            scope.using_conds.push(None);
+            continue;
+        }
+
+        let entry_name =
+            |e: &StarColEntry, coalesced: &[CoalescedCol], tables: &[BoundTable]| match e {
+                StarColEntry::Physical {
+                    table_idx,
+                    local_idx,
+                    ..
+                } => tables[*table_idx].schema.columns[*local_idx].name.clone(),
+                StarColEntry::Coalesced(cc_idx) => coalesced[*cc_idx].name.clone(),
+            };
+
+        let mut matches: Vec<(usize, usize, Span)> = Vec::new();
+        let chain_len = scope.star_layout.len() - chain_star_start;
+        if join.natural {
+            for rel in 0..chain_len {
+                let lname = entry_name(
+                    &scope.star_layout[chain_star_start + rel],
+                    &scope.coalesced_cols,
+                    &scope.tables,
+                );
+                let mut r_hit: Option<usize> = None;
+                for (r_li, r_col) in scope.tables[t_idx].schema.columns.iter().enumerate() {
+                    if r_col.name.eq_ignore_ascii_case(&lname) {
+                        if r_hit.is_some() {
+                            return Err(SqlError::ambiguous_column(
+                                &lname,
+                                "from clause",
+                                Some(join.table.span),
+                            ));
+                        }
+                        r_hit = Some(r_li);
+                    }
+                }
+                if let Some(r_li) = r_hit {
+                    let dup_left = (0..chain_len).any(|other| {
+                        other != rel
+                            && entry_name(
+                                &scope.star_layout[chain_star_start + other],
+                                &scope.coalesced_cols,
+                                &scope.tables,
+                            )
+                            .eq_ignore_ascii_case(&lname)
+                    });
+                    if dup_left {
+                        return Err(SqlError::ambiguous_column(
+                            &lname,
+                            "from clause",
+                            Some(join.table.span),
+                        ));
+                    }
+                    matches.push((rel, r_li, join.table.span));
+                }
+            }
+        } else {
+            for ucol in &join.using_cols {
+                let cname = ucol.name.as_ref();
+                let mut l_hit: Option<usize> = None;
+                for rel in 0..chain_len {
+                    let lname = entry_name(
+                        &scope.star_layout[chain_star_start + rel],
+                        &scope.coalesced_cols,
+                        &scope.tables,
+                    );
+                    if lname.eq_ignore_ascii_case(cname) {
+                        if l_hit.is_some() {
+                            return Err(SqlError::ambiguous_column(
+                                cname,
+                                "from clause",
+                                Some(ucol.span),
+                            ));
+                        }
+                        l_hit = Some(rel);
+                    }
+                }
+                let Some(rel) = l_hit else {
+                    return Err(SqlError::unknown_column(
+                        cname,
+                        "from clause",
+                        Some(ucol.span),
+                    ));
+                };
+                let mut r_hit: Option<usize> = None;
+                for (r_li, r_col) in scope.tables[t_idx].schema.columns.iter().enumerate() {
+                    if r_col.name.eq_ignore_ascii_case(cname) {
+                        if r_hit.is_some() {
+                            return Err(SqlError::ambiguous_column(
+                                cname,
+                                "from clause",
+                                Some(ucol.span),
+                            ));
+                        }
+                        r_hit = Some(r_li);
+                    }
+                }
+                let Some(r_li) = r_hit else {
+                    return Err(SqlError::unknown_column(
+                        cname,
+                        "from clause",
+                        Some(ucol.span),
+                    ));
+                };
+                matches.push((rel, r_li, ucol.span));
+            }
+        }
+
+        // Common columns follow the left operand's order, including explicit USING.
+        matches.sort_unstable_by_key(|&(left, _, _)| left);
+        let mut left_used = vec![false; chain_len];
+        let mut right_used = vec![false; r_col_count];
+        let mut pairs = Vec::with_capacity(matches.len());
+        let mut new_chain_star: Vec<StarColEntry> = Vec::with_capacity(chain_len + r_col_count);
+
+        for (rel, r_li, span) in matches {
+            left_used[rel] = true;
+            right_used[r_li] = true;
+            let r_global = scope.tables[t_idx].col_offset + r_li;
+            let r_dc = col_def_derived_collation(&scope.tables[t_idx].schema.columns[r_li]);
+            let left_entry = scope.star_layout[chain_star_start + rel].clone();
+            let (left_globals, left_locs, left_dc, cc_idx) = match left_entry {
+                StarColEntry::Physical {
+                    table_idx,
+                    local_idx,
+                    global_idx,
+                } => {
+                    let l_col = &scope.tables[table_idx].schema.columns[local_idx];
+                    let l_dc = col_def_derived_collation(l_col);
+                    let cc_idx = scope.coalesced_cols.len();
+                    scope.coalesced_cols.push(CoalescedCol {
+                        name: l_col.name.clone(),
+                        phys_globals: vec![global_idx, r_global],
+                        phys_locs: vec![(table_idx, local_idx), (t_idx, r_li)],
+                        chain_start: chain_t0,
+                        merged_at_table: t_idx,
+                        superseded_at_table: None,
+                    });
+                    (vec![global_idx], vec![(table_idx, local_idx)], l_dc, cc_idx)
+                }
+                StarColEntry::Coalesced(cc_idx) => {
+                    let l_dc =
+                        coalesced_col_derived_collation(scope, &scope.coalesced_cols[cc_idx]);
+                    // Preserve the earlier binding for ON and LATERAL scopes that
+                    // end before this join.
+                    let mut cc = scope.coalesced_cols[cc_idx].clone();
+                    let lg = cc.phys_globals.clone();
+                    let ll = cc.phys_locs.clone();
+                    scope.coalesced_cols[cc_idx].superseded_at_table = Some(t_idx);
+                    cc.phys_globals.push(r_global);
+                    cc.phys_locs.push((t_idx, r_li));
+                    cc.merged_at_table = t_idx;
+                    let idx = scope.coalesced_cols.len();
+                    scope.coalesced_cols.push(cc);
+                    (lg, ll, l_dc, idx)
+                }
+            };
+            let resolved_coll = resolve_binary_collation(left_dc, r_dc, Some(span))?.collation;
+            pairs.push(JoinUsingPair {
+                left_globals,
+                left_locs,
+                right_global: r_global,
+                right_loc: (t_idx, r_li),
+                collation: resolved_coll,
+                span,
+            });
+            new_chain_star.push(StarColEntry::Coalesced(cc_idx));
+        }
+        for (rel, used) in left_used.into_iter().enumerate() {
+            if !used {
+                new_chain_star.push(scope.star_layout[chain_star_start + rel].clone());
+            }
+        }
+        for (r_li, used) in right_used.into_iter().enumerate() {
+            if !used {
+                new_chain_star.push(StarColEntry::Physical {
+                    table_idx: t_idx,
+                    local_idx: r_li,
+                    global_idx: scope.tables[t_idx].col_offset + r_li,
+                });
+            }
+        }
+        scope.star_layout.truncate(chain_star_start);
+        scope.star_layout.extend(new_chain_star);
+        scope.using_conds.push(Some(JoinUsingCond { pairs }));
+    }
+    Ok(())
+}
+
+fn eval_join_using_cond(cond: &JoinUsingCond, row: &[Value]) -> Result<bool, SqlError> {
+    for pair in &cond.pairs {
+        let lv = eval_coalesced_ref(row, &pair.left_globals);
+        let rv = &row[pair.right_global];
+        let matched = compare_eval_values_collated(
+            &value_to_eval(lv),
+            &value_to_eval(rv),
+            BinaryOp::Eq,
+            pair.collation,
+            pair.span,
+        )?
+        .is_true();
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn format_qualified_col(
@@ -2028,15 +2481,31 @@ impl<'a> OuterCtx<'a> {
         column: &Ident<'_>,
         context: &str,
     ) -> Result<OuterValLookup<'a>, SqlError> {
-        match self.scope.resolve_column(schema, table, column, context) {
-            Ok((_, _, g_idx)) => match self.src.base() {
-                BaseEvalSource::Row(r) => Ok(OuterValLookup::Found(&r[g_idx])),
+        match self
+            .scope
+            .resolve_column_or_coalesced(schema, table, column, context)
+        {
+            Ok(ResolvedCol::Physical { global_idx, .. }) => match self.src.base() {
+                BaseEvalSource::Row(r) => Ok(OuterValLookup::Found(&r[global_idx])),
                 BaseEvalSource::Group(rows) => match rows.first() {
-                    Some(r) => Ok(OuterValLookup::Found(&r[g_idx])),
+                    Some(r) => Ok(OuterValLookup::Found(&r[global_idx])),
                     None => Ok(OuterValLookup::FoundNull),
                 },
                 BaseEvalSource::None => Ok(OuterValLookup::FoundNull),
             },
+            Ok(ResolvedCol::Coalesced(cc_idx)) => {
+                let globals = &self.scope.coalesced_cols[cc_idx].phys_globals;
+                match self.src.base() {
+                    BaseEvalSource::Row(r) => {
+                        Ok(OuterValLookup::Found(eval_coalesced_ref(r, globals)))
+                    }
+                    BaseEvalSource::Group(rows) => match rows.first() {
+                        Some(r) => Ok(OuterValLookup::Found(eval_coalesced_ref(r, globals))),
+                        None => Ok(OuterValLookup::FoundNull),
+                    },
+                    BaseEvalSource::None => Ok(OuterValLookup::FoundNull),
+                }
+            }
             Err(e) if e.errno == 1052 => Err(e),
             Err(_) => match self.parent {
                 Some(p) => p.resolve_value(schema, table, column, context),
@@ -2080,11 +2549,32 @@ impl<'a> OuterScope<'a> {
             Self::Scope { scope, parent } => (scope, parent.copied()),
             Self::Ctx(c) => (c.scope, c.parent.map(Self::Ctx)),
         };
-        match sc.resolve_column(schema, table, column, context) {
-            Ok((t_idx, local_idx, _)) => {
+        match sc.resolve_column_or_coalesced(schema, table, column, context) {
+            Ok(ResolvedCol::Physical {
+                table_idx: t_idx,
+                local_idx,
+                ..
+            }) => {
+                if next.is_none() {
+                    sc.record_outer_ref_span(column.span);
+                }
                 let bt = &sc.tables[t_idx];
                 let col = &bt.schema.columns[local_idx];
                 Ok(Some((bt, col, col.not_null && !bt.nullable_from_join)))
+            }
+            Ok(ResolvedCol::Coalesced(cc_idx)) => {
+                if next.is_none() {
+                    sc.record_outer_ref_span(column.span);
+                }
+                let cc = &sc.coalesced_cols[cc_idx];
+                let (t_idx, local_idx) = cc.phys_locs[0];
+                let bt = &sc.tables[t_idx];
+                let col = &bt.schema.columns[local_idx];
+                let nn = cc.phys_locs.iter().any(|&(ti, li)| {
+                    let b = &sc.tables[ti];
+                    b.schema.columns[li].not_null && !b.nullable_from_join
+                });
+                Ok(Some((bt, col, nn)))
             }
             Err(e) if e.errno == 1052 => Err(e),
             Err(_) => match next {
@@ -2352,8 +2842,10 @@ fn default_derived_for_meta(meta: &ColumnMeta, is_untyped_null: bool) -> Derived
     }
 }
 
+#[derive(Clone, Copy)]
 enum ExpandedSelectKind<'a> {
     ColumnGlobal(usize),
+    Coalesced(usize),
     Expr(&'a Expr<'a>),
 }
 
@@ -4035,6 +4527,49 @@ pub fn validate_single_table_where_with_store_and_alias(
     )
 }
 
+/// Validates a view `UPDATE`/`DELETE` user `WHERE` clause against the view's exposed column
+/// schema so hidden base columns are unreachable from correlated subqueries, returning the byte
+/// spans of all column references (top-level or correlated) that resolved to the outer view scope.
+pub fn validate_single_table_where_collecting_outer_spans(
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    store: &QueryStore<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<HashSet<(usize, usize)>, SqlError> {
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let spans = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut scope = QueryScope::single_table_in_db_with_alias(
+        db_name,
+        schema.clone(),
+        alias,
+        TableLayoutMode::Clustered,
+        false,
+    );
+    scope.outer_ref_spans = Some(std::rc::Rc::clone(&spans));
+    validate_expr_full(
+        expr,
+        Some(&scope),
+        None,
+        Some(store),
+        None,
+        None,
+        ctx,
+        params,
+        "where clause",
+        false,
+        false,
+        None,
+        0,
+    )?;
+    let out = spans.borrow().iter().copied().collect();
+    Ok(out)
+}
+
 pub fn validate_single_table_expr_with_alias(
     expr: &Expr<'_>,
     schema: Option<&TableSchema>,
@@ -4295,11 +4830,16 @@ pub fn validate_multi_table_join_scope(
         tables.push(bt);
     }
 
-    let scope = QueryScope {
+    let mut scope = QueryScope {
         tables,
         total_cols: offset,
         visible_tables: None,
+        coalesced_cols: Vec::new(),
+        star_layout: Vec::new(),
+        using_conds: Vec::new(),
+        outer_ref_spans: None,
     };
+    finalize_natural_using_scope(&mut scope, joins)?;
 
     let mut chain_t0 = 0usize;
     for (j_idx, join) in joins.iter().enumerate() {
@@ -4510,11 +5050,16 @@ pub fn eval_keyed_join_with_store(
         tables.push(bt);
     }
 
-    let scope = QueryScope {
+    let mut scope = QueryScope {
         tables,
         total_cols: offset,
         visible_tables: None,
+        coalesced_cols: Vec::new(),
+        star_layout: Vec::new(),
+        using_conds: Vec::new(),
+        outer_ref_spans: None,
     };
+    finalize_natural_using_scope(&mut scope, joins)?;
 
     // Validate all ON and WHERE expressions upfront (even if 0 rows match).
     let mut uncorrelated: HashSet<(usize, usize)> = HashSet::new();
@@ -4639,41 +5184,45 @@ pub fn eval_keyed_join_with_store(
                         combined.extend_from_slice(&left_item.row);
                         combined.extend_from_slice(r_row);
 
-                        let keep = match join.on {
-                            None => true,
-                            Some(ref on_expr) => {
-                                if on_has_subq {
-                                    let mut sq = SubqueryExecCtx {
-                                        store,
-                                        outer: None,
-                                        ctes: active_ctes,
-                                        depth: 0,
-                                        cache: &mut subq_cache,
-                                        uncorrelated: &uncorrelated,
-                                    };
-                                    eval_bool_with_upsert(
-                                        on_expr,
-                                        Some(on_scope.as_ref()),
-                                        EvalSource::Row(&combined),
-                                        None,
-                                        ctx,
-                                        params,
-                                        "on clause",
-                                        None,
-                                        Some(&mut sq),
-                                    )?
-                                    .is_true()
-                                } else {
-                                    eval_bool_inner(
-                                        on_expr,
-                                        Some(on_scope.as_ref()),
-                                        EvalSource::Row(&combined),
-                                        None,
-                                        ctx,
-                                        params,
-                                        "on clause",
-                                    )?
-                                    .is_true()
+                        let keep = if let Some(ref uc) = scope.using_conds[j_idx] {
+                            eval_join_using_cond(uc, &combined)?
+                        } else {
+                            match join.on {
+                                None => true,
+                                Some(ref on_expr) => {
+                                    if on_has_subq {
+                                        let mut sq = SubqueryExecCtx {
+                                            store,
+                                            outer: None,
+                                            ctes: active_ctes,
+                                            depth: 0,
+                                            cache: &mut subq_cache,
+                                            uncorrelated: &uncorrelated,
+                                        };
+                                        eval_bool_with_upsert(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&combined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                            None,
+                                            Some(&mut sq),
+                                        )?
+                                        .is_true()
+                                    } else {
+                                        eval_bool_inner(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&combined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                        )?
+                                        .is_true()
+                                    }
                                 }
                             }
                         };
@@ -4714,41 +5263,45 @@ pub fn eval_keyed_join_with_store(
                         combined.extend_from_slice(&left_item.row);
                         combined.extend_from_slice(r_row);
 
-                        let keep = match join.on {
-                            None => true,
-                            Some(ref on_expr) => {
-                                if on_has_subq {
-                                    let mut sq = SubqueryExecCtx {
-                                        store,
-                                        outer: None,
-                                        ctes: active_ctes,
-                                        depth: 0,
-                                        cache: &mut subq_cache,
-                                        uncorrelated: &uncorrelated,
-                                    };
-                                    eval_bool_with_upsert(
-                                        on_expr,
-                                        Some(on_scope.as_ref()),
-                                        EvalSource::Row(&combined),
-                                        None,
-                                        ctx,
-                                        params,
-                                        "on clause",
-                                        None,
-                                        Some(&mut sq),
-                                    )?
-                                    .is_true()
-                                } else {
-                                    eval_bool_inner(
-                                        on_expr,
-                                        Some(on_scope.as_ref()),
-                                        EvalSource::Row(&combined),
-                                        None,
-                                        ctx,
-                                        params,
-                                        "on clause",
-                                    )?
-                                    .is_true()
+                        let keep = if let Some(ref uc) = scope.using_conds[j_idx] {
+                            eval_join_using_cond(uc, &combined)?
+                        } else {
+                            match join.on {
+                                None => true,
+                                Some(ref on_expr) => {
+                                    if on_has_subq {
+                                        let mut sq = SubqueryExecCtx {
+                                            store,
+                                            outer: None,
+                                            ctes: active_ctes,
+                                            depth: 0,
+                                            cache: &mut subq_cache,
+                                            uncorrelated: &uncorrelated,
+                                        };
+                                        eval_bool_with_upsert(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&combined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                            None,
+                                            Some(&mut sq),
+                                        )?
+                                        .is_true()
+                                    } else {
+                                        eval_bool_inner(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&combined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                        )?
+                                        .is_true()
+                                    }
                                 }
                             }
                         };
@@ -5024,7 +5577,7 @@ pub fn execute_select_from_locked_rows(
 
     let has_agg_in_select = expanded.iter().any(|it| match it.kind {
         ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
-        ExpandedSelectKind::ColumnGlobal(_) => false,
+        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
     });
     let has_agg_in_having = stmt.having.as_ref().is_some_and(expr_has_aggregate);
     let has_agg_in_order = stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
@@ -5033,7 +5586,7 @@ pub fn execute_select_from_locked_rows(
 
     let has_window_in_select = expanded.iter().any(|it| match it.kind {
         ExpandedSelectKind::Expr(e) => expr_has_window(e),
-        ExpandedSelectKind::ColumnGlobal(_) => false,
+        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
     });
     let has_window_in_order = stmt.order_by.iter().any(|ob| expr_has_window(&ob.expr));
     let has_window = has_window_in_select || has_window_in_order;
@@ -5479,7 +6032,10 @@ fn is_pk_col_expr(expr: &Expr<'_>, schema: &TableSchema, pk_col: usize) -> bool 
 /// Returns `true` if `expr` recursively contains a `ScalarSubquery`, `Exists`, or `InSubquery`.
 pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
     match &expr.kind {
-        ExprKind::ScalarSubquery(_) | ExprKind::Exists { .. } | ExprKind::InSubquery { .. } => true,
+        ExprKind::ScalarSubquery(_)
+        | ExprKind::Exists { .. }
+        | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. } => true,
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
         | ExprKind::IntLit(_)
@@ -5540,6 +6096,12 @@ pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
             args.iter().any(expr_has_subquery)
                 || over.partition_by.iter().any(expr_has_subquery)
                 || over.order_by.iter().any(|ob| expr_has_subquery(&ob.expr))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(expr_has_subquery)
+                })
         }
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -5560,6 +6122,7 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
         | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. }
         | ExprKind::UserVar(_)
         | ExprKind::AssignUserVar { .. } => true,
         ExprKind::NullLit
@@ -5657,6 +6220,7 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. } => expr_has_aggregate(e),
         ExprKind::Binary { left, right, .. } => {
             expr_has_aggregate(left) || expr_has_aggregate(right)
@@ -5699,6 +6263,12 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
             args.iter().any(expr_has_aggregate)
                 || over.partition_by.iter().any(expr_has_aggregate)
                 || over.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(expr_has_aggregate)
+                })
         }
     }
 }
@@ -5731,6 +6301,7 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. } => expr_has_window(e),
         ExprKind::Binary { left, right, .. } => expr_has_window(left) || expr_has_window(right),
         ExprKind::DateAddSub { base, amount, .. } => {
@@ -5816,6 +6387,7 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. } => expr_has_distinct_aggregate(e),
         ExprKind::Binary { left, right, .. } => {
             expr_has_distinct_aggregate(left) || expr_has_distinct_aggregate(right)
@@ -5867,6 +6439,12 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
                     .order_by
                     .iter()
                     .any(|ob| expr_has_distinct_aggregate(&ob.expr))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(expr_has_distinct_aggregate)
+                })
         }
     }
 }
@@ -5913,10 +6491,10 @@ fn query_body_has_user_var_assign(body: &QueryBody<'_>) -> bool {
             u.ctes
                 .iter()
                 .any(|cte| query_body_has_user_var_assign(&cte.query))
-                || select_stmt_has_user_var_assign(&u.first)
+                || query_body_has_user_var_assign(&u.first)
                 || u.branches
                     .iter()
-                    .any(|b| select_stmt_has_user_var_assign(&b.select))
+                    .any(|b| query_body_has_user_var_assign(&b.body))
                 || u.order_by
                     .iter()
                     .any(|ob| expr_has_user_var_assign(&ob.expr))
@@ -5945,6 +6523,9 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
             query_body_has_user_var_assign(q)
         }
         ExprKind::InSubquery {
+            expr: e, query: q, ..
+        }
+        | ExprKind::QuantifiedSubquery {
             expr: e, query: q, ..
         } => expr_has_user_var_assign(e) || query_body_has_user_var_assign(q),
         ExprKind::UnaryPos(e)
@@ -6010,6 +6591,12 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
                     .order_by
                     .iter()
                     .any(|ob| expr_has_user_var_assign(&ob.expr))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(expr_has_user_var_assign)
+                })
         }
     }
 }
@@ -6202,6 +6789,28 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
             let kw = if *negated { "not in" } else { "in" };
             format!("({} {kw} (subquery))", format_expr_brief(e, scope))
         }
+        ExprKind::QuantifiedSubquery {
+            op,
+            quantifier,
+            expr: e,
+            ..
+        } => {
+            let op_s = match op {
+                BinaryOp::Eq => "=",
+                BinaryOp::Neq => "<>",
+                BinaryOp::NullSafeEq => "<=>",
+                BinaryOp::Lt => "<",
+                BinaryOp::LtEq => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::GtEq => ">=",
+                _ => "?",
+            };
+            let q_s = match quantifier {
+                SubqueryQuantifier::Any => "any",
+                SubqueryQuantifier::All => "all",
+            };
+            format!("({} {op_s} {q_s} (subquery))", format_expr_brief(e, scope))
+        }
         ExprKind::CurrentUser => "current_user()".to_owned(),
         ExprKind::ConnectionId => "connection_id()".to_owned(),
         ExprKind::DefaultVal => "DEFAULT".to_owned(),
@@ -6307,9 +6916,9 @@ fn collect_query_body_outer_table_refs(
             for cte in &u.ctes {
                 collect_query_body_outer_table_refs(&cte.query, scope, out_tables, out_cols);
             }
-            collect_select_outer_table_refs(&u.first, scope, out_tables, out_cols);
+            collect_query_body_outer_table_refs(&u.first, scope, out_tables, out_cols);
             for b in &u.branches {
-                collect_select_outer_table_refs(&b.select, scope, out_tables, out_cols);
+                collect_query_body_outer_table_refs(&b.body, scope, out_tables, out_cols);
             }
             for ob in &u.order_by {
                 collect_expr_outer_table_refs_best_effort(
@@ -6345,11 +6954,28 @@ fn collect_expr_outer_table_refs_best_effort(
             {
                 return;
             }
-            if let Ok((t_idx, local_idx, _)) =
-                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
-            {
-                out_tables.insert(t_idx);
-                out_cols.push((t_idx, local_idx));
+            if let Ok(resolved) = scope.resolve_column_or_coalesced(
+                schema.as_deref(),
+                table.as_ref(),
+                column,
+                "where clause",
+            ) {
+                match resolved {
+                    ResolvedCol::Physical {
+                        table_idx,
+                        local_idx,
+                        ..
+                    } => {
+                        out_tables.insert(table_idx);
+                        out_cols.push((table_idx, local_idx));
+                    }
+                    ResolvedCol::Coalesced(cc_idx) => {
+                        for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                            out_tables.insert(ti);
+                            out_cols.push((ti, li));
+                        }
+                    }
+                }
             }
         }
         ExprKind::NullLit
@@ -6577,6 +7203,17 @@ fn collect_expr_outer_table_refs_best_effort(
                     out_cols,
                 );
             }
+            if let Some(ref f) = over.frame {
+                for oe in f.offset_exprs().into_iter().flatten() {
+                    collect_expr_outer_table_refs_best_effort(
+                        oe,
+                        scope,
+                        local_aliases,
+                        out_tables,
+                        out_cols,
+                    );
+                }
+            }
         }
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -6619,7 +7256,8 @@ fn collect_expr_outer_table_refs_best_effort(
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
             collect_query_body_outer_table_refs(q, scope, out_tables, out_cols);
         }
-        ExprKind::InSubquery { expr, query, .. } => {
+        ExprKind::InSubquery { expr, query, .. }
+        | ExprKind::QuantifiedSubquery { expr, query, .. } => {
             collect_expr_outer_table_refs_best_effort(
                 expr,
                 scope,
@@ -6644,10 +7282,27 @@ fn collect_expr_table_refs(
             table,
             column,
         } => {
-            let (t_idx, local_idx, _) =
-                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")?;
-            out_tables.insert(t_idx);
-            out_cols.push((t_idx, local_idx));
+            match scope.resolve_column_or_coalesced(
+                schema.as_deref(),
+                table.as_ref(),
+                column,
+                "where clause",
+            )? {
+                ResolvedCol::Physical {
+                    table_idx,
+                    local_idx,
+                    ..
+                } => {
+                    out_tables.insert(table_idx);
+                    out_cols.push((table_idx, local_idx));
+                }
+                ResolvedCol::Coalesced(cc_idx) => {
+                    for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                        out_tables.insert(ti);
+                        out_cols.push((ti, li));
+                    }
+                }
+            }
             Ok(())
         }
         ExprKind::NullLit
@@ -6748,6 +7403,11 @@ fn collect_expr_table_refs(
             for ob in &over.order_by {
                 collect_expr_table_refs(&ob.expr, scope, out_tables, out_cols)?;
             }
+            if let Some(ref f) = over.frame {
+                for oe in f.offset_exprs().into_iter().flatten() {
+                    collect_expr_table_refs(oe, scope, out_tables, out_cols)?;
+                }
+            }
             Ok(())
         }
         ExprKind::GroupConcat {
@@ -6769,7 +7429,8 @@ fn collect_expr_table_refs(
             collect_query_body_outer_table_refs(q, scope, out_tables, out_cols);
             Ok(())
         }
-        ExprKind::InSubquery { expr, query, .. } => {
+        ExprKind::InSubquery { expr, query, .. }
+        | ExprKind::QuantifiedSubquery { expr, query, .. } => {
             collect_expr_table_refs(expr, scope, out_tables, out_cols)?;
             collect_query_body_outer_table_refs(query, scope, out_tables, out_cols);
             Ok(())
@@ -7250,8 +7911,18 @@ fn validate_expr_full(
                 return Ok(());
             }
             if let Some(sc) = scope {
-                match sc.resolve_column(col_schema.as_deref(), table.as_ref(), column, context) {
-                    Ok(_) => return Ok(()),
+                match sc.resolve_column_or_coalesced(
+                    col_schema.as_deref(),
+                    table.as_ref(),
+                    column,
+                    context,
+                ) {
+                    Ok(_) => {
+                        if outer.is_none() {
+                            sc.record_outer_ref_span(column.span);
+                        }
+                        return Ok(());
+                    }
                     Err(e) if e.errno == 1052 => return Err(e),
                     Err(inner_err) => {
                         if let Some(out) = outer
@@ -7763,6 +8434,129 @@ fn validate_expr_full(
                     depth,
                 )?;
             }
+            if let Some(ref frame) = over.frame {
+                let is_interval_bound = |b: &WindowFrameBound<'_>| {
+                    matches!(
+                        b,
+                        WindowFrameBound::Preceding(WindowFrameOffset::Interval { .. })
+                            | WindowFrameBound::Following(WindowFrameOffset::Interval { .. })
+                    )
+                };
+                let is_finite_bound = |b: &WindowFrameBound<'_>| {
+                    matches!(
+                        b,
+                        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+                    )
+                };
+                for oe in frame.offset_exprs().into_iter().flatten() {
+                    if expr_has_subquery(oe) {
+                        return Err(SqlError::window_frame_error(
+                            "Window frame offset cannot contain a subquery",
+                            Some(oe.span),
+                        ));
+                    }
+                    validate_expr_full(
+                        oe,
+                        None,
+                        None,
+                        store,
+                        None,
+                        ctes,
+                        ctx,
+                        params,
+                        "window frame",
+                        false,
+                        false,
+                        None,
+                        depth,
+                    )?;
+                }
+                if frame.unit == WindowFrameUnit::Range
+                    && (is_finite_bound(&frame.start) || is_finite_bound(&frame.end))
+                {
+                    if over.order_by.len() != 1 {
+                        return Err(SqlError::window_range_order_type_error(
+                            "RANGE frame with offset bounds requires exactly one ORDER BY expression",
+                            Some(expr.span),
+                        ));
+                    }
+                    let ob_expr = &over.order_by[0].expr;
+                    let has_interval =
+                        is_interval_bound(&frame.start) || is_interval_bound(&frame.end);
+                    let has_numeric = (is_finite_bound(&frame.start)
+                        && !is_interval_bound(&frame.start))
+                        || (is_finite_bound(&frame.end) && !is_interval_bound(&frame.end));
+                    if has_interval && has_numeric {
+                        return Err(SqlError::window_frame_error(
+                            "RANGE frame cannot mix numeric and INTERVAL bounds",
+                            Some(expr.span),
+                        ));
+                    }
+                    if matches!(ob_expr.kind, ExprKind::NullLit) {
+                        return Err(SqlError::window_range_order_type_error(
+                            "RANGE frame ORDER BY expression must be numeric or temporal",
+                            Some(ob_expr.span),
+                        ));
+                    }
+                    if let Some(st) = store
+                        && !matches!(ob_expr.kind, ExprKind::Placeholder(_))
+                        && let Ok((ct, _)) = infer_expr_type(
+                            ob_expr,
+                            scope,
+                            Some(st),
+                            outer,
+                            ctes,
+                            ctx,
+                            params,
+                            depth,
+                        )
+                    {
+                        let is_num = matches!(
+                            ct,
+                            ColumnType::TinyInt
+                                | ColumnType::TinyIntUnsigned
+                                | ColumnType::SmallInt
+                                | ColumnType::SmallIntUnsigned
+                                | ColumnType::MediumInt
+                                | ColumnType::MediumIntUnsigned
+                                | ColumnType::Int
+                                | ColumnType::IntUnsigned
+                                | ColumnType::BigInt
+                                | ColumnType::BigIntUnsigned
+                                | ColumnType::Float
+                                | ColumnType::Double
+                                | ColumnType::Decimal { .. }
+                                | ColumnType::Year
+                                | ColumnType::Bit(_)
+                        );
+                        let is_temp = matches!(
+                            ct,
+                            ColumnType::Date
+                                | ColumnType::DateTime
+                                | ColumnType::Timestamp
+                                | ColumnType::Time
+                        );
+                        if !is_num && !is_temp {
+                            return Err(SqlError::window_range_order_type_error(
+                                "RANGE frame ORDER BY expression must be numeric or temporal",
+                                Some(ob_expr.span),
+                            ));
+                        }
+                        if is_num && has_interval {
+                            return Err(SqlError::window_range_numeric_type_error(
+                                "RANGE frame with numeric ORDER BY does not accept INTERVAL bounds",
+                                Some(expr.span),
+                            ));
+                        }
+                        if is_temp && has_numeric {
+                            return Err(SqlError::window_range_temporal_type_error(
+                                "RANGE frame with temporal ORDER BY requires INTERVAL bounds",
+                                Some(expr.span),
+                            ));
+                        }
+                    }
+                }
+            }
             Ok(())
         }
         ExprKind::GroupConcat {
@@ -7897,6 +8691,9 @@ fn validate_expr_full(
             Ok(())
         }
         ExprKind::InSubquery {
+            expr: lhs, query, ..
+        }
+        | ExprKind::QuantifiedSubquery {
             expr: lhs, query, ..
         } => {
             validate_expr_full(
@@ -8371,11 +9168,25 @@ fn infer_expr_type(
             column,
         } => {
             if let Some(sc) = scope {
-                match sc.resolve_column(schema.as_deref(), table.as_ref(), column, "field list") {
-                    Ok((t_idx, local_idx, _)) => {
+                match sc.resolve_column_or_coalesced(
+                    schema.as_deref(),
+                    table.as_ref(),
+                    column,
+                    "field list",
+                ) {
+                    Ok(ResolvedCol::Physical {
+                        table_idx: t_idx,
+                        local_idx,
+                        ..
+                    }) => {
                         let bt = &sc.tables[t_idx];
                         let col = &bt.schema.columns[local_idx];
                         return Ok((col.col_type, col.not_null && !bt.nullable_from_join));
+                    }
+                    Ok(ResolvedCol::Coalesced(cc_idx)) => {
+                        let cc = &sc.coalesced_cols[cc_idx];
+                        let meta = coalesced_col_meta(sc, cc, cc.name.clone());
+                        return Ok((meta.col_type, meta.not_null));
                     }
                     Err(e) if e.errno == 1052 => return Err(e),
                     Err(inner_err) => {
@@ -8480,6 +9291,7 @@ fn infer_expr_type(
         | ExprKind::Between { .. }
         | ExprKind::InList { .. }
         | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. }
         | ExprKind::Like { .. }
         | ExprKind::Regexp { .. } => Ok((ColumnType::BigInt, false)),
         ExprKind::IsNull { .. } => Ok((ColumnType::BigInt, true)),
@@ -9369,28 +10181,38 @@ fn infer_expr_collation(
                             Ok(conn_coercible)
                         }
                     }
+                    ExpandedSelectKind::Coalesced(cc_idx) => {
+                        if let Some(sc) = scope {
+                            Ok(coalesced_col_derived_collation(
+                                sc,
+                                &sc.coalesced_cols[cc_idx],
+                            ))
+                        } else {
+                            Ok(conn_coercible)
+                        }
+                    }
                 };
             }
             if let Some(sc) = scope
-                && let Ok((t_idx, l_idx, _)) =
-                    sc.resolve_column(schema.as_deref(), table.as_ref(), column, "expression")
+                && let Ok(resolved) = sc.resolve_column_or_coalesced(
+                    schema.as_deref(),
+                    table.as_ref(),
+                    column,
+                    "expression",
+                )
             {
-                let col_def = &sc.tables[t_idx].schema.columns[l_idx];
-                if col_def.col_type.is_text_like() {
-                    Ok(DerivedCollation {
-                        collation: col_def.collation,
-                        coercibility: Coercibility::Implicit,
-                    })
-                } else if matches!(
-                    col_def.col_type,
-                    ColumnType::Binary(_) | ColumnType::VarBinary(_) | ColumnType::Blob
-                ) {
-                    Ok(DerivedCollation {
-                        collation: Collation::Binary,
-                        coercibility: Coercibility::Implicit,
-                    })
-                } else {
-                    Ok(numeric)
+                match resolved {
+                    ResolvedCol::Physical {
+                        table_idx: t_idx,
+                        local_idx: l_idx,
+                        ..
+                    } => Ok(col_def_derived_collation(
+                        &sc.tables[t_idx].schema.columns[l_idx],
+                    )),
+                    ResolvedCol::Coalesced(cc_idx) => Ok(coalesced_col_derived_collation(
+                        sc,
+                        &sc.coalesced_cols[cc_idx],
+                    )),
                 }
             } else {
                 Ok(conn_coercible)
@@ -9531,18 +10353,66 @@ fn infer_expr_temporal_fsp(
                             )
                         })
                         .map_or(0, |(_, c)| c.temporal_fsp.min(6)),
+                    ExpandedSelectKind::Coalesced(cc_idx) => scope.map_or(0, |sc| {
+                        sc.coalesced_cols[cc_idx]
+                            .phys_locs
+                            .iter()
+                            .map(|&(ti, li)| {
+                                let c = &sc.tables[ti].schema.columns[li];
+                                if matches!(
+                                    c.col_type,
+                                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                                ) {
+                                    c.temporal_fsp.min(6)
+                                } else {
+                                    0
+                                }
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    }),
                 };
             }
             if let Some(sc) = scope
-                && let Ok((t_idx, l_idx, _)) =
-                    sc.resolve_column(schema.as_deref(), table.as_ref(), column, "field list")
+                && let Ok(resolved) = sc.resolve_column_or_coalesced(
+                    schema.as_deref(),
+                    table.as_ref(),
+                    column,
+                    "field list",
+                )
             {
-                let c = &sc.tables[t_idx].schema.columns[l_idx];
-                if matches!(
-                    c.col_type,
-                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
-                ) {
-                    return c.temporal_fsp.min(6);
+                match resolved {
+                    ResolvedCol::Physical {
+                        table_idx: t_idx,
+                        local_idx: l_idx,
+                        ..
+                    } => {
+                        let c = &sc.tables[t_idx].schema.columns[l_idx];
+                        if matches!(
+                            c.col_type,
+                            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                        ) {
+                            return c.temporal_fsp.min(6);
+                        }
+                    }
+                    ResolvedCol::Coalesced(cc_idx) => {
+                        return sc.coalesced_cols[cc_idx]
+                            .phys_locs
+                            .iter()
+                            .map(|&(ti, li)| {
+                                let c = &sc.tables[ti].schema.columns[li];
+                                if matches!(
+                                    c.col_type,
+                                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                                ) {
+                                    c.temporal_fsp.min(6)
+                                } else {
+                                    0
+                                }
+                            })
+                            .max()
+                            .unwrap_or(0);
+                    }
                 }
             }
             0
@@ -11259,6 +12129,158 @@ fn eval_in_subquery(
     }
 }
 
+fn eval_quantified_set(
+    lhs: &EvalValue<'_>,
+    op: BinaryOp,
+    quantifier: SubqueryQuantifier,
+    cached: &CachedInSet,
+    span: Span,
+    ctx: EvalCtx<'_>,
+) -> Result<TriBool, SqlError> {
+    if op == BinaryOp::Eq && quantifier == SubqueryQuantifier::Any {
+        return eval_in_set(lhs, cached, false, span);
+    }
+    if op == BinaryOp::Neq && quantifier == SubqueryQuantifier::All {
+        return eval_in_set(lhs, cached, true, span);
+    }
+    if cached.is_empty {
+        return Ok(TriBool::from_bool(quantifier == SubqueryQuantifier::All));
+    }
+    if matches!(lhs, EvalValue::Null) {
+        return Ok(TriBool::Unknown);
+    }
+    let mut acc = match quantifier {
+        SubqueryQuantifier::Any => TriBool::False,
+        SubqueryQuantifier::All => TriBool::True,
+    };
+    for (idx, v) in cached.values.iter().enumerate() {
+        if (idx & 0xFF) == 0 {
+            ctx.check_cancelled()?;
+        }
+        let rv = value_to_eval(v);
+        let cmp = compare_eval_values_collated(lhs, &rv, op, cached.collation, span)?;
+        acc = match quantifier {
+            SubqueryQuantifier::Any => {
+                let next = acc.or(cmp);
+                if next == TriBool::True {
+                    return Ok(TriBool::True);
+                }
+                next
+            }
+            SubqueryQuantifier::All => {
+                let next = acc.and(cmp);
+                if next == TriBool::False {
+                    return Ok(TriBool::False);
+                }
+                next
+            }
+        };
+    }
+    if cached.has_null {
+        acc = match quantifier {
+            SubqueryQuantifier::Any => acc.or(TriBool::Unknown),
+            SubqueryQuantifier::All => acc.and(TriBool::Unknown),
+        };
+    }
+    Ok(acc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_quantified_subquery(
+    lhs: &EvalValue<'_>,
+    lhs_coll: DerivedCollation,
+    op: BinaryOp,
+    quantifier: SubqueryQuantifier,
+    query: &QueryBody<'_>,
+    expr_span: Span,
+    scope: Option<&QueryScope>,
+    src: EvalSource<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    subq: Option<&mut SubqueryExecCtx<'_, '_>>,
+) -> Result<TriBool, SqlError> {
+    ctx.check_cancelled()?;
+    let Some(sq) = subq else {
+        return Err(SqlError::unsupported(
+            "Subqueries are not supported in this context",
+            Some(expr_span),
+        ));
+    };
+    if sq.depth + 1 > ctx.config.max_nesting {
+        return Err(SqlError::limit_exceeded(
+            format!(
+                "Expression nesting exceeds maximum depth of {}",
+                ctx.config.max_nesting
+            ),
+            Some(expr_span),
+        ));
+    }
+    let key = (expr_span.start, expr_span.end);
+    let is_uncorrelated = sq.uncorrelated.contains(&key);
+    if is_uncorrelated && let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) {
+        let resolved =
+            resolve_binary_collation(lhs_coll, cached.rhs_collation, Some(expr_span))?.collation;
+        if cached.collation == resolved {
+            return eval_quantified_set(lhs, op, quantifier, cached, expr_span, ctx);
+        }
+        let mut rebuilt = build_cached_in_set(
+            cached.values.iter().cloned().map(|v| vec![v]).collect(),
+            cached.rhs_collation,
+            resolved,
+        );
+        rebuilt.is_empty = cached.is_empty;
+        rebuilt.has_null = cached.has_null;
+        return eval_quantified_set(lhs, op, quantifier, &rebuilt, expr_span, ctx);
+    }
+    let next_outer = if is_uncorrelated {
+        None
+    } else {
+        scope.map(|sc| OuterCtx {
+            scope: sc,
+            src,
+            parent: sq.outer,
+        })
+    };
+    let eff_outer = if is_uncorrelated {
+        None
+    } else {
+        next_outer.as_ref().or(sq.outer)
+    };
+    let QueryRows {
+        columns,
+        derived_collations,
+        rows,
+        ..
+    } = execute_query_body_inner(
+        sq.store,
+        query,
+        ctx,
+        params,
+        eff_outer,
+        sq.ctes,
+        sq.depth + 1,
+        false,
+    )?;
+    if columns.len() != 1 {
+        return Err(SqlError::subquery_operand_columns(1, Some(expr_span)));
+    }
+    let rhs_coll = derived_collations
+        .first()
+        .copied()
+        .unwrap_or_else(DerivedCollation::ignorable);
+    let resolved_coll = resolve_binary_collation(lhs_coll, rhs_coll, Some(expr_span))?.collation;
+    let in_set = build_cached_in_set(rows, rhs_coll, resolved_coll);
+    if is_uncorrelated {
+        sq.cache.insert(key, CachedSubquery::InSet(in_set));
+        let Some(CachedSubquery::InSet(cached)) = sq.cache.get(&key) else {
+            unreachable!();
+        };
+        eval_quantified_set(lhs, op, quantifier, cached, expr_span, ctx)
+    } else {
+        eval_quantified_set(lhs, op, quantifier, &in_set, expr_span, ctx)
+    }
+}
+
 fn collect_uncorrelated_in_expr(
     expr: &Expr<'_>,
     store: &QueryStore<'_>,
@@ -11277,6 +12299,9 @@ fn collect_uncorrelated_in_expr(
             }
         }
         ExprKind::InSubquery {
+            expr: lhs, query, ..
+        }
+        | ExprKind::QuantifiedSubquery {
             expr: lhs, query, ..
         } => {
             collect_uncorrelated_in_expr(lhs, store, ctes, ctx, params, depth, out);
@@ -11380,6 +12405,11 @@ fn collect_uncorrelated_in_expr(
             }
             for ob in &over.order_by {
                 collect_uncorrelated_in_expr(&ob.expr, store, ctes, ctx, params, depth, out);
+            }
+            if let Some(ref f) = over.frame {
+                for oe in f.offset_exprs().into_iter().flatten() {
+                    collect_uncorrelated_in_expr(oe, store, ctes, ctx, params, depth, out);
+                }
             }
         }
         ExprKind::GroupConcat {
@@ -11674,9 +12704,87 @@ fn eval_bool_with_upsert(
                 upsert,
                 subq.as_deref_mut(),
             )?;
-            let lhs_coll = infer_expr_collation(target, scope, aliases, ctx)?;
+            let lhs_coll = if let (ExprKind::ScalarSubquery(lhs_q), Some(sq)) =
+                (&target.kind, subq.as_deref_mut())
+            {
+                let parent_outer = sq.outer.map(OuterScope::Ctx);
+                let child_outer = scope.map(|sc| OuterScope::Scope {
+                    scope: sc,
+                    parent: parent_outer.as_ref(),
+                });
+                let eff_outer = child_outer.as_ref().or(parent_outer.as_ref());
+                match infer_query_body_columns(
+                    sq.store,
+                    lhs_q,
+                    ctx,
+                    params,
+                    eff_outer,
+                    sq.ctes,
+                    sq.depth + 1,
+                ) {
+                    Ok(cols) if cols.len() == 1 => cols[0].derived_collation,
+                    _ => infer_expr_collation(target, scope, aliases, ctx)?,
+                }
+            } else {
+                infer_expr_collation(target, scope, aliases, ctx)?
+            };
             eval_in_subquery(
                 &lhs, lhs_coll, query, *negated, expr.span, scope, src, ctx, params, subq,
+            )
+        }
+        ExprKind::QuantifiedSubquery {
+            op,
+            quantifier,
+            expr: target,
+            query,
+        } => {
+            let lhs = eval_expr_with_upsert(
+                target,
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            let lhs_coll = if let (ExprKind::ScalarSubquery(lhs_q), Some(sq)) =
+                (&target.kind, subq.as_deref_mut())
+            {
+                let parent_outer = sq.outer.map(OuterScope::Ctx);
+                let child_outer = scope.map(|sc| OuterScope::Scope {
+                    scope: sc,
+                    parent: parent_outer.as_ref(),
+                });
+                let eff_outer = child_outer.as_ref().or(parent_outer.as_ref());
+                match infer_query_body_columns(
+                    sq.store,
+                    lhs_q,
+                    ctx,
+                    params,
+                    eff_outer,
+                    sq.ctes,
+                    sq.depth + 1,
+                ) {
+                    Ok(cols) if cols.len() == 1 => cols[0].derived_collation,
+                    _ => infer_expr_collation(target, scope, aliases, ctx)?,
+                }
+            } else {
+                infer_expr_collation(target, scope, aliases, ctx)?
+            };
+            eval_quantified_subquery(
+                &lhs,
+                lhs_coll,
+                *op,
+                *quantifier,
+                query,
+                expr.span,
+                scope,
+                src,
+                ctx,
+                params,
+                subq,
             )
         }
         ExprKind::Like {
@@ -12138,6 +13246,59 @@ fn eval_date_add_sub(
     }) else {
         return Ok(EvalValue::Null);
     };
+
+    if matches!(base_val, EvalValue::Time(_)) {
+        let EvalValue::Time(base_us) = base_val else {
+            unreachable!();
+        };
+        let delta_us: i128 = match unit {
+            IntervalUnit::Microsecond => i128::from(signed_amt),
+            IntervalUnit::Second => {
+                let Some(v) = i128::from(signed_amt).checked_mul(i128::from(MICROS_PER_SEC)) else {
+                    return Ok(EvalValue::Null);
+                };
+                v
+            }
+            IntervalUnit::Minute => {
+                let Some(v) = i128::from(signed_amt).checked_mul(60 * i128::from(MICROS_PER_SEC))
+                else {
+                    return Ok(EvalValue::Null);
+                };
+                v
+            }
+            IntervalUnit::Hour => {
+                let Some(v) = i128::from(signed_amt).checked_mul(3600 * i128::from(MICROS_PER_SEC))
+                else {
+                    return Ok(EvalValue::Null);
+                };
+                v
+            }
+            IntervalUnit::Day => {
+                let Some(v) = i128::from(signed_amt).checked_mul(i128::from(MICROS_PER_DAY)) else {
+                    return Ok(EvalValue::Null);
+                };
+                v
+            }
+            IntervalUnit::Week => {
+                let Some(v) = i128::from(signed_amt).checked_mul(7 * i128::from(MICROS_PER_DAY))
+                else {
+                    return Ok(EvalValue::Null);
+                };
+                v
+            }
+            IntervalUnit::Month | IntervalUnit::Quarter | IntervalUnit::Year => {
+                return Ok(EvalValue::Null);
+            }
+        };
+        let Some(new_us) = i128::from(*base_us).checked_add(delta_us) else {
+            return Ok(EvalValue::Null);
+        };
+        let max_time_us = i128::from((838 * 3600 + 59 * 60 + 59) * MICROS_PER_SEC + 999_999);
+        if new_us < -max_time_us || new_us > max_time_us {
+            return Ok(EvalValue::Null);
+        }
+        return Ok(EvalValue::Time(new_us as i64));
+    }
 
     let (is_pure_date, y, m, d, hh, mm, ss, us) = match base_val {
         EvalValue::Date(days) => {
@@ -14290,18 +15451,56 @@ fn eval_expr_with_upsert<'a>(
                         },
                         BaseEvalSource::None => Ok(EvalValue::Null),
                     },
+                    ExpandedSelectKind::Coalesced(cc_idx) => match (scope, src.base()) {
+                        (Some(sc), BaseEvalSource::Row(r)) => Ok(value_to_eval(
+                            eval_coalesced_ref(r, &sc.coalesced_cols[cc_idx].phys_globals),
+                        )),
+                        (Some(sc), BaseEvalSource::Group(rows)) => {
+                            Ok(rows.first().map_or(EvalValue::Null, |r| {
+                                value_to_eval(eval_coalesced_ref(
+                                    r,
+                                    &sc.coalesced_cols[cc_idx].phys_globals,
+                                ))
+                            }))
+                        }
+                        _ => Ok(EvalValue::Null),
+                    },
                     ExpandedSelectKind::Expr(e) => eval_expr_with_upsert(
                         e, scope, src, None, ctx, params, context, upsert, subq,
                     ),
                 };
             }
             if let Some(sc) = scope {
-                match sc.resolve_column(schema.as_deref(), table.as_ref(), column, context) {
-                    Ok((_, _, g_idx)) => {
+                match sc.resolve_column_or_coalesced(
+                    schema.as_deref(),
+                    table.as_ref(),
+                    column,
+                    context,
+                ) {
+                    Ok(ResolvedCol::Physical {
+                        global_idx: g_idx, ..
+                    }) => {
                         return match src.base() {
                             BaseEvalSource::Row(r) => Ok(value_to_eval(&r[g_idx])),
                             BaseEvalSource::Group(rows) => match rows.first() {
                                 Some(r) => Ok(value_to_eval(&r[g_idx])),
+                                None => Ok(EvalValue::Null),
+                            },
+                            BaseEvalSource::None => Err(SqlError::unknown_column(
+                                column.name.as_ref(),
+                                context,
+                                Some(column.span),
+                            )),
+                        };
+                    }
+                    Ok(ResolvedCol::Coalesced(cc_idx)) => {
+                        let globals = &sc.coalesced_cols[cc_idx].phys_globals;
+                        return match src.base() {
+                            BaseEvalSource::Row(r) => {
+                                Ok(value_to_eval(eval_coalesced_ref(r, globals)))
+                            }
+                            BaseEvalSource::Group(rows) => match rows.first() {
+                                Some(r) => Ok(value_to_eval(eval_coalesced_ref(r, globals))),
                                 None => Ok(EvalValue::Null),
                             },
                             BaseEvalSource::None => Err(SqlError::unknown_column(
@@ -14446,7 +15645,8 @@ fn eval_expr_with_upsert<'a>(
         | ExprKind::Like { .. }
         | ExprKind::Regexp { .. }
         | ExprKind::Exists { .. }
-        | ExprKind::InSubquery { .. } => {
+        | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. } => {
             match eval_bool_with_upsert(
                 expr, scope, src, aliases, ctx, params, context, upsert, subq,
             )? {
@@ -15501,19 +16701,47 @@ fn eval_projected_with_subq<'a>(
                     }
                     BaseEvalSource::None => Ok(Value::Null),
                 },
+                ExpandedSelectKind::Coalesced(cc_idx) => match (scope, src.base()) {
+                    (Some(sc), BaseEvalSource::Row(r)) => {
+                        Ok(eval_coalesced_ref(r, &sc.coalesced_cols[cc_idx].phys_globals).clone())
+                    }
+                    (Some(sc), BaseEvalSource::Group(rows)) => {
+                        Ok(rows.first().map_or(Value::Null, |r| {
+                            eval_coalesced_ref(r, &sc.coalesced_cols[cc_idx].phys_globals).clone()
+                        }))
+                    }
+                    _ => Ok(Value::Null),
+                },
                 ExpandedSelectKind::Expr(e) => {
                     eval_projected_with_subq(e, scope, src, None, ctx, params, context, subq)
                 }
             };
         }
         if let Some(sc) = scope {
-            match sc.resolve_column(schema.as_deref(), table.as_ref(), column, context) {
-                Ok((_, _, g_idx)) => {
+            match sc.resolve_column_or_coalesced(schema.as_deref(), table.as_ref(), column, context)
+            {
+                Ok(ResolvedCol::Physical {
+                    global_idx: g_idx, ..
+                }) => {
                     return match src.base() {
                         BaseEvalSource::Row(r) => Ok(r[g_idx].clone()),
                         BaseEvalSource::Group(rows) => {
                             Ok(rows.first().map_or(Value::Null, |r| r[g_idx].clone()))
                         }
+                        BaseEvalSource::None => Err(SqlError::unknown_column(
+                            column.name.as_ref(),
+                            context,
+                            Some(column.span),
+                        )),
+                    };
+                }
+                Ok(ResolvedCol::Coalesced(cc_idx)) => {
+                    let globals = &sc.coalesced_cols[cc_idx].phys_globals;
+                    return match src.base() {
+                        BaseEvalSource::Row(r) => Ok(eval_coalesced_ref(r, globals).clone()),
+                        BaseEvalSource::Group(rows) => Ok(rows
+                            .first()
+                            .map_or(Value::Null, |r| eval_coalesced_ref(r, globals).clone())),
                         BaseEvalSource::None => Err(SqlError::unknown_column(
                             column.name.as_ref(),
                             context,
@@ -15550,6 +16778,29 @@ fn eval_projected_with_subq<'a>(
     // Preserve exact Value variant returned by a direct scalar subquery.
     if let ExprKind::ScalarSubquery(query) = &expr.kind {
         return eval_scalar_subquery_val(query, expr.span, scope, src, ctx, params, subq);
+    }
+    // Preserve exact Value variant (e.g. Value::Int vs Value::BigInt) for COALESCE projections,
+    // keeping view-expanded `COALESCE(l.id, r.id)` consistent with direct `NATURAL`/`USING`.
+    if let ExprKind::FuncCall { name, args } = &expr.kind
+        && name.eq_ignore_ascii_case("COALESCE")
+        && !args.is_empty()
+    {
+        for a in args {
+            let v = eval_projected_with_subq(
+                a,
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                subq.as_deref_mut(),
+            )?;
+            if !matches!(v, Value::Null) {
+                return Ok(v);
+            }
+        }
+        return Ok(Value::Null);
     }
     // Preserve exact Value variant returned by a direct window function (e.g. FIRST_VALUE/LAG/MIN/MAX).
     if let ExprKind::Window { .. } = &expr.kind {
@@ -15934,7 +17185,10 @@ fn compute_inner_join_exec_order<'a>(
         || !all_inner_joins
         || has_comma_then_right
         || query_has_user_var_assign
-        || stmt.joins.iter().any(|j| j.table.lateral)
+        || stmt
+            .joins
+            .iter()
+            .any(|j| j.table.lateral || j.natural || !j.using_cols.is_empty())
         || stmt.joins.iter().any(|j| {
             j.on.as_ref().is_some_and(|on| {
                 // ON was validated against its lexical join prefix. A later table
@@ -18190,6 +19444,12 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
                     .order_by
                     .iter()
                     .any(|ob| expr_references_cte(&ob.expr, target))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(|oe| expr_references_cte(oe, target))
+                })
         }
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -18205,7 +19465,8 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
             query_body_references_cte(q, target)
         }
-        ExprKind::InSubquery { expr, query, .. } => {
+        ExprKind::InSubquery { expr, query, .. }
+        | ExprKind::QuantifiedSubquery { expr, query, .. } => {
             expr_references_cte(expr, target) || query_body_references_cte(query, target)
         }
     }
@@ -18307,10 +19568,10 @@ fn query_body_references_cte(body: &QueryBody<'_>, target: &str) -> bool {
             if shadowed {
                 return false;
             }
-            select_references_cte(&u.first, target)
+            query_body_references_cte(&u.first, target)
                 || u.branches
                     .iter()
-                    .any(|b| select_references_cte(&b.select, target))
+                    .any(|b| query_body_references_cte(&b.body, target))
                 || u.order_by
                     .iter()
                     .any(|ob| expr_references_cte(&ob.expr, target))
@@ -18459,22 +19720,45 @@ fn validate_recursive_cte_branch(
 /// Partitions a recursive CTE's `SetOpQuery` into `(anchor_branches_slice_end, recursive_branches_slice_start)`
 /// after validating MySQL 8.4 rules: must be a UNION with >= 1 non-recursive anchor first and all
 /// recursive branches following without interleaving.
-fn split_recursive_cte_union<'a>(
-    cte: &'a CteDef<'a>,
-) -> Result<(&'a SetOpQuery<'a>, usize), SqlError> {
+type RecursiveCteSplit<'a, 'b> = (
+    &'a SetOpQuery<'b>,
+    &'a SelectStmt<'b>,
+    Vec<(bool, &'a SelectStmt<'b>, Span)>,
+    usize,
+);
+
+fn split_recursive_cte_union<'a, 'b>(
+    cte: &'a CteDef<'b>,
+) -> Result<RecursiveCteSplit<'a, 'b>, SqlError> {
     let name = cte.name.name.as_ref();
     let QueryBody::Union(u) = cte.query.as_ref() else {
         return Err(SqlError::cte_recursive_requires_union(name, Some(cte.span)));
     };
-    if select_references_cte(&u.first, name) {
+    let QueryBody::Select(first_sel) = u.first.as_ref() else {
+        return Err(SqlError::cte_recursive_requires_union(name, Some(cte.span)));
+    };
+    if select_references_cte(first_sel, name) {
         return Err(SqlError::cte_recursive_requires_nonrecursive_first(
             name,
             Some(cte.span),
         ));
     }
+    let mut flat_branches = Vec::with_capacity(u.branches.len());
     let mut first_rec: Option<usize> = None;
     for (idx, branch) in u.branches.iter().enumerate() {
-        let is_rec = select_references_cte(&branch.select, name);
+        if branch.op != SetOpKind::Union {
+            return Err(SqlError::cte_recursive_requires_union(
+                name,
+                Some(branch.span),
+            ));
+        }
+        let QueryBody::Select(br_sel) = &branch.body else {
+            return Err(SqlError::cte_recursive_requires_union(
+                name,
+                Some(branch.span),
+            ));
+        };
+        let is_rec = select_references_cte(br_sel, name);
         if is_rec {
             if first_rec.is_none() {
                 first_rec = Some(idx);
@@ -18485,10 +19769,11 @@ fn split_recursive_cte_union<'a>(
                 Some(branch.span),
             ));
         }
+        flat_branches.push((branch.all, br_sel.as_ref(), branch.span));
     }
     let rec_start = first_rec
         .ok_or_else(|| SqlError::cte_recursive_requires_nonrecursive_first(name, Some(cte.span)))?;
-    Ok((u, rec_start))
+    Ok((u, first_sel.as_ref(), flat_branches, rec_start))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -18502,7 +19787,7 @@ fn validate_or_infer_recursive_cte(
     depth: usize,
     full_validate: bool,
 ) -> Result<(TableSchema, Vec<ColumnMeta>, Vec<bool>), SqlError> {
-    let (u, rec_start) = split_recursive_cte_union(cte)?;
+    let (u, first_sel, flat_branches, rec_start) = split_recursive_cte_union(cte)?;
     if full_validate {
         u.limit.map(|l| l.check_bound(params.len())).transpose()?;
     }
@@ -18537,7 +19822,7 @@ fn validate_or_infer_recursive_cte(
     let first_cols = if full_validate {
         validate_select_inner(
             store,
-            &u.first,
+            first_sel,
             ctx,
             params,
             outer,
@@ -18547,7 +19832,7 @@ fn validate_or_infer_recursive_cte(
     } else {
         infer_select_columns(
             store,
-            &u.first,
+            first_sel,
             ctx,
             params,
             outer,
@@ -18556,13 +19841,13 @@ fn validate_or_infer_recursive_cte(
         )?
     };
     let ncols = first_cols.len();
-    let mut anchor_branch_cols: Vec<Vec<TypedCol>> = Vec::with_capacity(1 + u.branches.len());
+    let mut anchor_branch_cols: Vec<Vec<TypedCol>> = Vec::with_capacity(1 + flat_branches.len());
     anchor_branch_cols.push(first_cols);
-    for branch in &u.branches[..rec_start] {
+    for &(_, br_sel, br_span) in &flat_branches[..rec_start] {
         let br_cols = if full_validate {
             validate_select_inner(
                 store,
-                &branch.select,
+                br_sel,
                 ctx,
                 params,
                 outer,
@@ -18572,7 +19857,7 @@ fn validate_or_infer_recursive_cte(
         } else {
             infer_select_columns(
                 store,
-                &branch.select,
+                br_sel,
                 ctx,
                 params,
                 outer,
@@ -18581,7 +19866,7 @@ fn validate_or_infer_recursive_cte(
             )?
         };
         if br_cols.len() != ncols {
-            return Err(SqlError::union_column_count_mismatch(Some(branch.span)));
+            return Err(SqlError::union_column_count_mismatch(Some(br_span)));
         }
         anchor_branch_cols.push(br_cols);
     }
@@ -18603,12 +19888,12 @@ fn validate_or_infer_recursive_cte(
         rows: Arc::new(Vec::new()),
     });
 
-    for branch in &u.branches[rec_start..] {
-        validate_recursive_cte_branch(cte_name, &branch.select, branch.span)?;
+    for &(_, br_sel, br_span) in &flat_branches[rec_start..] {
+        validate_recursive_cte_branch(cte_name, br_sel, br_span)?;
         let br_cols = if full_validate {
             validate_select_inner(
                 store,
-                &branch.select,
+                br_sel,
                 ctx,
                 params,
                 outer,
@@ -18618,7 +19903,7 @@ fn validate_or_infer_recursive_cte(
         } else {
             infer_select_columns(
                 store,
-                &branch.select,
+                br_sel,
                 ctx,
                 params,
                 outer,
@@ -18627,7 +19912,7 @@ fn validate_or_infer_recursive_cte(
             )?
         };
         if br_cols.len() != ncols {
-            return Err(SqlError::union_column_count_mismatch(Some(branch.span)));
+            return Err(SqlError::union_column_count_mismatch(Some(br_span)));
         }
         for (meta, br_col) in anchor_metas.iter_mut().zip(br_cols.iter()) {
             if br_col.is_untyped_null || !br_col.meta.not_null {
@@ -18916,7 +20201,7 @@ fn execute_recursive_cte(
     scope: &CteScope,
     depth: usize,
 ) -> Result<(TableSchema, Vec<Vec<Value>>), SqlError> {
-    let (u, rec_start) = split_recursive_cte_union(cte)?;
+    let (u, first_sel, flat_branches, rec_start) = split_recursive_cte_union(cte)?;
     let resolved_limit = u.limit.map(|l| l.resolve(params)).transpose()?;
     let cte_name = cte.name.name.as_ref();
     let outer_scope = outer_ctx.map(OuterScope::Ctx);
@@ -18952,7 +20237,7 @@ fn execute_recursive_cte(
     // 1. Execute anchor branch(es).
     let first_res = execute_select_inner(
         store,
-        &u.first,
+        first_sel,
         ctx,
         params,
         outer_ctx,
@@ -18964,11 +20249,11 @@ fn execute_recursive_cte(
     let mut anchor_rows = first_res.rows;
     coerce_union_rows(&mut anchor_rows, &final_metas);
 
-    for branch in &u.branches[..rec_start] {
+    for &(br_all, br_sel, _) in &flat_branches[..rec_start] {
         ctx.check_cancelled()?;
         let mut br_res = execute_select_inner(
             store,
-            &branch.select,
+            br_sel,
             ctx,
             params,
             outer_ctx,
@@ -18979,7 +20264,7 @@ fn execute_recursive_cte(
         )?;
         coerce_union_rows(&mut br_res.rows, &final_metas);
         anchor_rows.append(&mut br_res.rows);
-        if !branch.all {
+        if !br_all {
             let mut seen_a: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
             let mut uniq = Vec::with_capacity(anchor_rows.len());
             for row in anchor_rows {
@@ -18992,8 +20277,8 @@ fn execute_recursive_cte(
         }
     }
 
-    let rec_branches = &u.branches[rec_start..];
-    let dedup = rec_branches.iter().any(|b| !b.all);
+    let rec_branches = &flat_branches[rec_start..];
+    let dedup = rec_branches.iter().any(|&(all, _, _)| !all);
     let mut seen: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
     let mut total_rows: Vec<Vec<Value>>;
     let mut working_rows: Vec<Vec<Value>>;
@@ -19041,11 +20326,11 @@ fn execute_recursive_cte(
         });
 
         let mut next_working: Vec<Vec<Value>> = Vec::new();
-        for branch in rec_branches {
+        for &(br_all, br_sel, _) in rec_branches {
             ctx.check_cancelled()?;
             let mut br_res = execute_select_inner(
                 store,
-                &branch.select,
+                br_sel,
                 ctx,
                 params,
                 outer_ctx,
@@ -19055,7 +20340,7 @@ fn execute_recursive_cte(
                 None,
             )?;
             coerce_recursive_cte_rows(&mut br_res.rows, &final_schema, &anchor_untyped_nulls)?;
-            if dedup || !branch.all {
+            if dedup || !br_all {
                 for (row_idx, row) in br_res.rows.into_iter().enumerate() {
                     if (row_idx & 0xFF) == 0 {
                         ctx.check_cancelled()?;
@@ -19943,19 +21228,8 @@ fn bind_table_ref_exec(
     }
 }
 
-fn on_clause_scope<'a>(
-    scope: &'a QueryScope,
-    range: std::ops::RangeInclusive<usize>,
-) -> ScopeRef<'a> {
-    if !scope.tables.is_empty()
-        && *range.start() == 0
-        && *range.end() + 1 == scope.tables.len()
-        && scope.visible_tables.is_none()
-    {
-        return ScopeRef::Borrowed(scope);
-    }
-    let tables = scope
-        .tables
+fn strip_derived_rows(tables: &[BoundTable]) -> Vec<BoundTable> {
+    tables
         .iter()
         .map(|bt| BoundTable {
             table_name: bt.table_name.clone(),
@@ -19977,11 +21251,28 @@ fn on_clause_scope<'a>(
             },
             table_stats: bt.table_stats.clone(),
         })
-        .collect();
+        .collect()
+}
+
+fn on_clause_scope<'a>(
+    scope: &'a QueryScope,
+    range: std::ops::RangeInclusive<usize>,
+) -> ScopeRef<'a> {
+    if !scope.tables.is_empty()
+        && *range.start() == 0
+        && *range.end() + 1 == scope.tables.len()
+        && scope.visible_tables.is_none()
+    {
+        return ScopeRef::Borrowed(scope);
+    }
     ScopeRef::Owned(QueryScope {
-        tables,
+        tables: strip_derived_rows(&scope.tables),
         total_cols: scope.total_cols,
         visible_tables: Some(range),
+        coalesced_cols: scope.coalesced_cols.clone(),
+        star_layout: scope.star_layout.clone(),
+        using_conds: Vec::new(),
+        outer_ref_spans: None,
     })
 }
 
@@ -20012,6 +21303,10 @@ fn single_table_eval_scope(bt: &BoundTable) -> QueryScope {
         }],
         total_cols,
         visible_tables: None,
+        coalesced_cols: Vec::new(),
+        star_layout: Vec::new(),
+        using_conds: Vec::new(),
+        outer_ref_spans: None,
     }
 }
 
@@ -20087,45 +21382,127 @@ fn build_query_scope_readonly(
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
-    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
+    let mut chain_t0 = 0usize;
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
+        if join.is_comma {
+            chain_t0 = t_idx;
+        }
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
         let bt = if join.table.lateral {
             if join.join_type == JoinType::Right {
-                return Err(SqlError::syntax(
-                    "RIGHT JOIN LATERAL is not supported",
-                    Some(join.table.span),
-                ));
+                let allowed_tables = strip_derived_rows(&tables[..chain_t0]);
+                let allowed_cols: usize =
+                    allowed_tables.iter().map(|t| t.schema.columns.len()).sum();
+                let mut allowed_scope = QueryScope {
+                    tables: allowed_tables,
+                    total_cols: allowed_cols,
+                    visible_tables: None,
+                    coalesced_cols: Vec::new(),
+                    star_layout: Vec::new(),
+                    using_conds: Vec::new(),
+                    outer_ref_spans: None,
+                };
+                if chain_t0 > 0 {
+                    finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
+                }
+                let allowed_outer = if chain_t0 > 0 {
+                    Some(OuterScope::Scope {
+                        scope: &allowed_scope,
+                        parent: outer,
+                    })
+                } else {
+                    outer.copied()
+                };
+                match bind_table_ref_readonly(
+                    store,
+                    ctes,
+                    &join.table,
+                    offset,
+                    nullable_from_join,
+                    allowed_outer.as_ref(),
+                    ctx,
+                    params,
+                    depth,
+                ) {
+                    Ok(bt) => bt,
+                    Err(err) if err.errno == 1054 => {
+                        let mut full_scope = QueryScope {
+                            tables: strip_derived_rows(&tables),
+                            total_cols: offset,
+                            visible_tables: None,
+                            coalesced_cols: Vec::new(),
+                            star_layout: Vec::new(),
+                            using_conds: Vec::new(),
+                            outer_ref_spans: None,
+                        };
+                        finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
+                        let full_outer = OuterScope::Scope {
+                            scope: &full_scope,
+                            parent: outer,
+                        };
+                        let refs_left = bind_table_ref_readonly(
+                            store,
+                            ctes,
+                            &join.table,
+                            offset,
+                            nullable_from_join,
+                            Some(&full_outer),
+                            ctx,
+                            params,
+                            depth,
+                        )
+                        .is_ok()
+                            || if let TableSource::Derived(ref qb) = join.table.source {
+                                let mut ot = HashSet::new();
+                                let mut oc = Vec::new();
+                                collect_query_body_outer_table_refs(
+                                    qb,
+                                    &full_scope,
+                                    &mut ot,
+                                    &mut oc,
+                                );
+                                ot.iter().any(|&ti| ti >= chain_t0)
+                            } else {
+                                false
+                            };
+                        if refs_left {
+                            return Err(SqlError::syntax(
+                                "LATERAL derived table cannot reference a table from the left side of the same RIGHT JOIN",
+                                Some(join.table.span),
+                            ));
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                let mut prefix_scope = QueryScope {
+                    tables: strip_derived_rows(&tables),
+                    total_cols: offset,
+                    visible_tables: None,
+                    coalesced_cols: Vec::new(),
+                    star_layout: Vec::new(),
+                    using_conds: Vec::new(),
+                    outer_ref_spans: None,
+                };
+                finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
+                let lat_outer = OuterScope::Scope {
+                    scope: &prefix_scope,
+                    parent: outer,
+                };
+                bind_table_ref_readonly(
+                    store,
+                    ctes,
+                    &join.table,
+                    offset,
+                    nullable_from_join,
+                    Some(&lat_outer),
+                    ctx,
+                    params,
+                    depth,
+                )?
             }
-            if has_comma_then_right {
-                return Err(SqlError::unsupported(
-                    "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
-                    Some(join.table.span),
-                ));
-            }
-            let prefix_scope = QueryScope {
-                tables,
-                total_cols: offset,
-                visible_tables: None,
-            };
-            let lat_outer = OuterScope::Scope {
-                scope: &prefix_scope,
-                parent: outer,
-            };
-            let res = bind_table_ref_readonly(
-                store,
-                ctes,
-                &join.table,
-                offset,
-                nullable_from_join,
-                Some(&lat_outer),
-                ctx,
-                params,
-                depth,
-            );
-            tables = prefix_scope.tables;
-            res?
         } else {
             bind_table_ref_readonly(
                 store,
@@ -20151,11 +21528,17 @@ fn build_query_scope_readonly(
         tables.push(bt);
     }
 
-    Ok(QueryScope {
+    let mut scope = QueryScope {
         tables,
         total_cols: offset,
         visible_tables: None,
-    })
+        coalesced_cols: Vec::new(),
+        star_layout: Vec::new(),
+        using_conds: Vec::new(),
+        outer_ref_spans: None,
+    };
+    finalize_natural_using_scope(&mut scope, &stmt.joins)?;
+    Ok(scope)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20189,45 +21572,127 @@ fn build_query_scope_infer(
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
-    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
+    let mut chain_t0 = 0usize;
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
+        if join.is_comma {
+            chain_t0 = t_idx;
+        }
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
         let bt = if join.table.lateral {
             if join.join_type == JoinType::Right {
-                return Err(SqlError::syntax(
-                    "RIGHT JOIN LATERAL is not supported",
-                    Some(join.table.span),
-                ));
+                let allowed_tables = strip_derived_rows(&tables[..chain_t0]);
+                let allowed_cols: usize =
+                    allowed_tables.iter().map(|t| t.schema.columns.len()).sum();
+                let mut allowed_scope = QueryScope {
+                    tables: allowed_tables,
+                    total_cols: allowed_cols,
+                    visible_tables: None,
+                    coalesced_cols: Vec::new(),
+                    star_layout: Vec::new(),
+                    using_conds: Vec::new(),
+                    outer_ref_spans: None,
+                };
+                if chain_t0 > 0 {
+                    finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
+                }
+                let allowed_outer = if chain_t0 > 0 {
+                    Some(OuterScope::Scope {
+                        scope: &allowed_scope,
+                        parent: outer,
+                    })
+                } else {
+                    outer.copied()
+                };
+                match bind_table_ref_infer(
+                    store,
+                    ctes,
+                    &join.table,
+                    offset,
+                    nullable_from_join,
+                    allowed_outer.as_ref(),
+                    ctx,
+                    params,
+                    depth,
+                ) {
+                    Ok(bt) => bt,
+                    Err(err) if err.errno == 1054 => {
+                        let mut full_scope = QueryScope {
+                            tables: strip_derived_rows(&tables),
+                            total_cols: offset,
+                            visible_tables: None,
+                            coalesced_cols: Vec::new(),
+                            star_layout: Vec::new(),
+                            using_conds: Vec::new(),
+                            outer_ref_spans: None,
+                        };
+                        finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
+                        let full_outer = OuterScope::Scope {
+                            scope: &full_scope,
+                            parent: outer,
+                        };
+                        let refs_left = bind_table_ref_infer(
+                            store,
+                            ctes,
+                            &join.table,
+                            offset,
+                            nullable_from_join,
+                            Some(&full_outer),
+                            ctx,
+                            params,
+                            depth,
+                        )
+                        .is_ok()
+                            || if let TableSource::Derived(ref qb) = join.table.source {
+                                let mut ot = HashSet::new();
+                                let mut oc = Vec::new();
+                                collect_query_body_outer_table_refs(
+                                    qb,
+                                    &full_scope,
+                                    &mut ot,
+                                    &mut oc,
+                                );
+                                ot.iter().any(|&ti| ti >= chain_t0)
+                            } else {
+                                false
+                            };
+                        if refs_left {
+                            return Err(SqlError::syntax(
+                                "LATERAL derived table cannot reference a table from the left side of the same RIGHT JOIN",
+                                Some(join.table.span),
+                            ));
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                let mut prefix_scope = QueryScope {
+                    tables: strip_derived_rows(&tables),
+                    total_cols: offset,
+                    visible_tables: None,
+                    coalesced_cols: Vec::new(),
+                    star_layout: Vec::new(),
+                    using_conds: Vec::new(),
+                    outer_ref_spans: None,
+                };
+                finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
+                let lat_outer = OuterScope::Scope {
+                    scope: &prefix_scope,
+                    parent: outer,
+                };
+                bind_table_ref_infer(
+                    store,
+                    ctes,
+                    &join.table,
+                    offset,
+                    nullable_from_join,
+                    Some(&lat_outer),
+                    ctx,
+                    params,
+                    depth,
+                )?
             }
-            if has_comma_then_right {
-                return Err(SqlError::unsupported(
-                    "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
-                    Some(join.table.span),
-                ));
-            }
-            let prefix_scope = QueryScope {
-                tables,
-                total_cols: offset,
-                visible_tables: None,
-            };
-            let lat_outer = OuterScope::Scope {
-                scope: &prefix_scope,
-                parent: outer,
-            };
-            let res = bind_table_ref_infer(
-                store,
-                ctes,
-                &join.table,
-                offset,
-                nullable_from_join,
-                Some(&lat_outer),
-                ctx,
-                params,
-                depth,
-            );
-            tables = prefix_scope.tables;
-            res?
         } else {
             bind_table_ref_infer(
                 store,
@@ -20253,11 +21718,17 @@ fn build_query_scope_infer(
         tables.push(bt);
     }
 
-    Ok(QueryScope {
+    let mut scope = QueryScope {
         tables,
         total_cols: offset,
         visible_tables: None,
-    })
+        coalesced_cols: Vec::new(),
+        star_layout: Vec::new(),
+        using_conds: Vec::new(),
+        outer_ref_spans: None,
+    };
+    finalize_natural_using_scope(&mut scope, &stmt.joins)?;
+    Ok(scope)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20292,47 +21763,129 @@ fn build_query_scope_exec(
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
-    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
+    let mut chain_t0 = 0usize;
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
+        if join.is_comma {
+            chain_t0 = t_idx;
+        }
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
         let bt = if join.table.lateral {
             if join.join_type == JoinType::Right {
-                return Err(SqlError::syntax(
-                    "RIGHT JOIN LATERAL is not supported",
-                    Some(join.table.span),
-                ));
+                let allowed_tables = strip_derived_rows(&tables[..chain_t0]);
+                let allowed_cols: usize =
+                    allowed_tables.iter().map(|t| t.schema.columns.len()).sum();
+                let mut allowed_scope = QueryScope {
+                    tables: allowed_tables,
+                    total_cols: allowed_cols,
+                    visible_tables: None,
+                    coalesced_cols: Vec::new(),
+                    star_layout: Vec::new(),
+                    using_conds: Vec::new(),
+                    outer_ref_spans: None,
+                };
+                if chain_t0 > 0 {
+                    finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
+                }
+                let allowed_outer = if chain_t0 > 0 {
+                    Some(OuterScope::Scope {
+                        scope: &allowed_scope,
+                        parent: outer_scope.as_ref(),
+                    })
+                } else {
+                    outer_scope
+                };
+                match bind_table_ref_readonly(
+                    store,
+                    ctes,
+                    &join.table,
+                    offset,
+                    nullable_from_join,
+                    allowed_outer.as_ref(),
+                    ctx,
+                    params,
+                    depth,
+                ) {
+                    Ok(bt) => bt,
+                    Err(err) if err.errno == 1054 => {
+                        let mut full_scope = QueryScope {
+                            tables: strip_derived_rows(&tables),
+                            total_cols: offset,
+                            visible_tables: None,
+                            coalesced_cols: Vec::new(),
+                            star_layout: Vec::new(),
+                            using_conds: Vec::new(),
+                            outer_ref_spans: None,
+                        };
+                        finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
+                        let full_outer = OuterScope::Scope {
+                            scope: &full_scope,
+                            parent: outer_scope.as_ref(),
+                        };
+                        let refs_left = bind_table_ref_readonly(
+                            store,
+                            ctes,
+                            &join.table,
+                            offset,
+                            nullable_from_join,
+                            Some(&full_outer),
+                            ctx,
+                            params,
+                            depth,
+                        )
+                        .is_ok()
+                            || if let TableSource::Derived(ref qb) = join.table.source {
+                                let mut ot = HashSet::new();
+                                let mut oc = Vec::new();
+                                collect_query_body_outer_table_refs(
+                                    qb,
+                                    &full_scope,
+                                    &mut ot,
+                                    &mut oc,
+                                );
+                                ot.iter().any(|&ti| ti >= chain_t0)
+                            } else {
+                                false
+                            };
+                        if refs_left {
+                            return Err(SqlError::syntax(
+                                "LATERAL derived table cannot reference a table from the left side of the same RIGHT JOIN",
+                                Some(join.table.span),
+                            ));
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                // Do NOT eagerly materialize a LATERAL derived table; validate and bind its schema
+                // against preceding tables so execution can evaluate it per outer row in the join loop.
+                let mut prefix_scope = QueryScope {
+                    tables: strip_derived_rows(&tables),
+                    total_cols: offset,
+                    visible_tables: None,
+                    coalesced_cols: Vec::new(),
+                    star_layout: Vec::new(),
+                    using_conds: Vec::new(),
+                    outer_ref_spans: None,
+                };
+                finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
+                let lat_outer = OuterScope::Scope {
+                    scope: &prefix_scope,
+                    parent: outer_scope.as_ref(),
+                };
+                bind_table_ref_readonly(
+                    store,
+                    ctes,
+                    &join.table,
+                    offset,
+                    nullable_from_join,
+                    Some(&lat_outer),
+                    ctx,
+                    params,
+                    depth,
+                )?
             }
-            if has_comma_then_right {
-                return Err(SqlError::unsupported(
-                    "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
-                    Some(join.table.span),
-                ));
-            }
-            // Do NOT eagerly materialize a LATERAL derived table; validate and bind its schema
-            // against preceding tables so execution can evaluate it per outer row in the join loop.
-            let prefix_scope = QueryScope {
-                tables,
-                total_cols: offset,
-                visible_tables: None,
-            };
-            let lat_outer = OuterScope::Scope {
-                scope: &prefix_scope,
-                parent: outer_scope.as_ref(),
-            };
-            let res = bind_table_ref_readonly(
-                store,
-                ctes,
-                &join.table,
-                offset,
-                nullable_from_join,
-                Some(&lat_outer),
-                ctx,
-                params,
-                depth,
-            );
-            tables = prefix_scope.tables;
-            res?
         } else {
             bind_table_ref_exec(
                 store,
@@ -20358,11 +21911,17 @@ fn build_query_scope_exec(
         tables.push(bt);
     }
 
-    Ok(QueryScope {
+    let mut scope = QueryScope {
         tables,
         total_cols: offset,
         visible_tables: None,
-    })
+        coalesced_cols: Vec::new(),
+        star_layout: Vec::new(),
+        using_conds: Vec::new(),
+        outer_ref_spans: None,
+    };
+    finalize_natural_using_scope(&mut scope, &stmt.joins)?;
+    Ok(scope)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20446,6 +22005,46 @@ fn expand_select_projection<'a>(
                                 kind: ExpandedSelectKind::ColumnGlobal(bt.col_offset + local_idx),
                                 is_untyped_null: false,
                             });
+                        }
+                    }
+                } else if !sc.star_layout.is_empty() {
+                    for entry in &sc.star_layout {
+                        match entry {
+                            StarColEntry::Physical {
+                                table_idx,
+                                local_idx,
+                                global_idx,
+                            } => {
+                                let bt = &sc.tables[*table_idx];
+                                let col = &bt.schema.columns[*local_idx];
+                                let meta = col_def_to_meta(
+                                    col,
+                                    col.name.clone(),
+                                    bt.alias.clone(),
+                                    col.not_null && !bt.nullable_from_join,
+                                    col.primary_key && !bt.nullable_from_join,
+                                )
+                                .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                items.push(ExpandedSelectItem {
+                                    alias_name: col.name.clone(),
+                                    derived_collation: default_derived_for_meta(&meta, false),
+                                    meta,
+                                    kind: ExpandedSelectKind::ColumnGlobal(*global_idx),
+                                    is_untyped_null: false,
+                                });
+                            }
+                            StarColEntry::Coalesced(cc_idx) => {
+                                let cc = &sc.coalesced_cols[*cc_idx];
+                                let meta = coalesced_col_meta(sc, cc, cc.name.clone());
+                                let dc = coalesced_col_derived_collation(sc, cc);
+                                items.push(ExpandedSelectItem {
+                                    alias_name: cc.name.clone(),
+                                    derived_collation: dc,
+                                    meta,
+                                    kind: ExpandedSelectKind::Coalesced(*cc_idx),
+                                    is_untyped_null: false,
+                                });
+                            }
                         }
                     }
                 } else {
@@ -20562,35 +22161,59 @@ fn expand_select_projection<'a>(
                                 column,
                             } => {
                                 if let Some(sc) = scope
-                                    && let Ok((t_idx, local_idx, g_idx)) = sc.resolve_column(
+                                    && let Ok(resolved) = sc.resolve_column_or_coalesced(
                                         schema.as_deref(),
                                         table.as_ref(),
                                         column,
                                         "field list",
                                     )
                                 {
-                                    let bt = &sc.tables[t_idx];
-                                    let col = &bt.schema.columns[local_idx];
-                                    let out_name = alias.as_ref().map_or_else(
-                                        || col.name.clone(),
-                                        |a| a.name.as_ref().to_owned(),
-                                    );
-                                    let meta = col_def_to_meta(
-                                        col,
-                                        out_name.clone(),
-                                        bt.alias.clone(),
-                                        col.not_null && !bt.nullable_from_join,
-                                        col.primary_key && !bt.nullable_from_join,
-                                    )
-                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
-                                    let dc = default_derived_for_meta(&meta, false);
-                                    (
-                                        meta,
-                                        out_name,
-                                        ExpandedSelectKind::ColumnGlobal(g_idx),
-                                        false,
-                                        dc,
-                                    )
+                                    match resolved {
+                                        ResolvedCol::Physical {
+                                            table_idx: t_idx,
+                                            local_idx,
+                                            global_idx: g_idx,
+                                        } => {
+                                            let bt = &sc.tables[t_idx];
+                                            let col = &bt.schema.columns[local_idx];
+                                            let out_name = alias.as_ref().map_or_else(
+                                                || col.name.clone(),
+                                                |a| a.name.as_ref().to_owned(),
+                                            );
+                                            let meta = col_def_to_meta(
+                                                col,
+                                                out_name.clone(),
+                                                bt.alias.clone(),
+                                                col.not_null && !bt.nullable_from_join,
+                                                col.primary_key && !bt.nullable_from_join,
+                                            )
+                                            .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                            let dc = default_derived_for_meta(&meta, false);
+                                            (
+                                                meta,
+                                                out_name,
+                                                ExpandedSelectKind::ColumnGlobal(g_idx),
+                                                false,
+                                                dc,
+                                            )
+                                        }
+                                        ResolvedCol::Coalesced(cc_idx) => {
+                                            let cc = &sc.coalesced_cols[cc_idx];
+                                            let out_name = alias.as_ref().map_or_else(
+                                                || cc.name.clone(),
+                                                |a| a.name.as_ref().to_owned(),
+                                            );
+                                            let meta = coalesced_col_meta(sc, cc, out_name.clone());
+                                            let dc = coalesced_col_derived_collation(sc, cc);
+                                            (
+                                                meta,
+                                                out_name,
+                                                ExpandedSelectKind::Coalesced(cc_idx),
+                                                false,
+                                                dc,
+                                            )
+                                        }
+                                    }
                                 } else if let Some(out_sc) = outer
                                     && let Some((bt, col, not_null)) = out_sc.resolve_column_meta(
                                         schema.as_deref(),
@@ -20748,16 +22371,37 @@ fn record_expr_deps_with_aliases(
                     ExpandedSelectKind::ColumnGlobal(g_idx) => {
                         record_global_col(g_idx, scope, needed);
                     }
+                    ExpandedSelectKind::Coalesced(cc_idx) => {
+                        for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                            needed[ti].insert(li);
+                        }
+                    }
                     ExpandedSelectKind::Expr(e) => {
                         record_expr_deps_with_aliases(e, scope, None, needed);
                     }
                 }
                 return;
             }
-            if let Ok((t_idx, local_idx, _)) =
-                scope.resolve_column(schema.as_deref(), table.as_ref(), column, "where clause")
-            {
-                needed[t_idx].insert(local_idx);
+            if let Ok(resolved) = scope.resolve_column_or_coalesced(
+                schema.as_deref(),
+                table.as_ref(),
+                column,
+                "where clause",
+            ) {
+                match resolved {
+                    ResolvedCol::Physical {
+                        table_idx: t_idx,
+                        local_idx,
+                        ..
+                    } => {
+                        needed[t_idx].insert(local_idx);
+                    }
+                    ResolvedCol::Coalesced(cc_idx) => {
+                        for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                            needed[ti].insert(li);
+                        }
+                    }
+                }
             }
         }
         ExprKind::NullLit
@@ -20853,6 +22497,11 @@ fn record_expr_deps_with_aliases(
             for ob in &over.order_by {
                 record_expr_deps_with_aliases(&ob.expr, scope, aliases, needed);
             }
+            if let Some(ref f) = over.frame {
+                for oe in f.offset_exprs().into_iter().flatten() {
+                    record_expr_deps_with_aliases(oe, scope, None, needed);
+                }
+            }
         }
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -20876,7 +22525,8 @@ fn record_expr_deps_with_aliases(
                 needed[t_idx].insert(local_idx);
             }
         }
-        ExprKind::InSubquery { expr, query, .. } => {
+        ExprKind::InSubquery { expr, query, .. }
+        | ExprKind::QuantifiedSubquery { expr, query, .. } => {
             record_expr_deps_with_aliases(expr, scope, aliases, needed);
             let mut out_tables = HashSet::new();
             let mut out_cols = Vec::new();
@@ -20891,13 +22541,22 @@ fn record_expr_deps_with_aliases(
 fn record_lateral_join_deps(
     j_idx: usize,
     j: &JoinClause<'_>,
+    chain_t0: usize,
     scope: &QueryScope,
     needed: &mut [HashSet<usize>],
 ) {
     if j.table.lateral
         && let TableSource::Derived(ref qb) = j.table.source
     {
-        let prefix_scope = on_clause_scope(scope, 0..=j_idx);
+        let end = if j.join_type == JoinType::Right {
+            if chain_t0 == 0 {
+                return;
+            }
+            chain_t0 - 1
+        } else {
+            j_idx
+        };
+        let prefix_scope = on_clause_scope(scope, 0..=end);
         let mut out_tables = HashSet::new();
         let mut out_cols = Vec::new();
         collect_query_body_outer_table_refs(
@@ -20908,6 +22567,17 @@ fn record_lateral_join_deps(
         );
         for (ot_idx, local_idx) in out_cols {
             needed[ot_idx].insert(local_idx);
+        }
+    }
+}
+
+fn record_using_cond_deps(scope: &QueryScope, needed: &mut [HashSet<usize>]) {
+    for uc in scope.using_conds.iter().flatten() {
+        for pair in &uc.pairs {
+            for &(ti, li) in &pair.left_locs {
+                needed[ti].insert(li);
+            }
+            needed[pair.right_loc.0].insert(pair.right_loc.1);
         }
     }
 }
@@ -20925,15 +22595,24 @@ fn collect_all_needed_cols(
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
                 record_global_col(g_idx, scope, &mut needed);
             }
+            ExpandedSelectKind::Coalesced(cc_idx) => {
+                for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                    needed[ti].insert(li);
+                }
+            }
             ExpandedSelectKind::Expr(e) => {
                 record_expr_deps_with_aliases(e, scope, None, &mut needed);
             }
         }
     }
+    record_using_cond_deps(scope, &mut needed);
     let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
-        record_lateral_join_deps(j_idx, j, scope, &mut needed);
         let t_idx = j_idx + 1;
+        if j.is_comma {
+            chain_t0 = t_idx;
+        }
+        record_lateral_join_deps(j_idx, j, chain_t0, scope, &mut needed);
         if j.is_comma {
             chain_t0 = t_idx;
             continue;
@@ -21133,7 +22812,9 @@ fn build_plan<'a>(
             !has_comma_then_right
                 && !seen_on_user_var_assign
                 && !this_on_assigns
-                && !join.table.lateral,
+                && !join.table.lateral
+                && !join.natural
+                && join.using_cols.is_empty(),
             &where_terms,
             &needed[t_idx],
             ctx,
@@ -21146,7 +22827,7 @@ fn build_plan<'a>(
 
     let has_agg_in_select = expanded.iter().any(|it| match it.kind {
         ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
-        ExpandedSelectKind::ColumnGlobal(_) => false,
+        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
     });
     let has_agg_in_having = stmt.having.as_ref().is_some_and(expr_has_aggregate);
     let has_agg_in_order = stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
@@ -21155,7 +22836,7 @@ fn build_plan<'a>(
 
     let has_window_in_select = expanded.iter().any(|it| match it.kind {
         ExpandedSelectKind::Expr(e) => expr_has_window(e),
-        ExpandedSelectKind::ColumnGlobal(_) => false,
+        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
     });
     let has_window_in_order = stmt.order_by.iter().any(|ob| expr_has_window(&ob.expr));
     let has_window = has_window_in_select || has_window_in_order;
@@ -21163,7 +22844,7 @@ fn build_plan<'a>(
     let query_has_user_var_assign = has_join_or_where_user_var_assign
         || expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_user_var_assign(e),
-            ExpandedSelectKind::ColumnGlobal(_) => false,
+            ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
         })
         || stmt.group_by.iter().any(expr_has_user_var_assign)
         || stmt.having.as_ref().is_some_and(expr_has_user_var_assign)
@@ -21376,6 +23057,42 @@ fn infer_select_columns(
                             });
                         }
                     }
+                } else if !sc.star_layout.is_empty() {
+                    for entry in &sc.star_layout {
+                        match entry {
+                            StarColEntry::Physical {
+                                table_idx,
+                                local_idx,
+                                ..
+                            } => {
+                                let bt = &sc.tables[*table_idx];
+                                let col = &bt.schema.columns[*local_idx];
+                                let meta = col_def_to_meta(
+                                    col,
+                                    col.name.clone(),
+                                    bt.alias.clone(),
+                                    col.not_null && !bt.nullable_from_join,
+                                    col.primary_key && !bt.nullable_from_join,
+                                )
+                                .with_schema(bt.db_name.as_deref().unwrap_or(""));
+                                cols.push(TypedCol {
+                                    derived_collation: default_derived_for_meta(&meta, false),
+                                    meta,
+                                    is_untyped_null: false,
+                                });
+                            }
+                            StarColEntry::Coalesced(cc_idx) => {
+                                let cc = &sc.coalesced_cols[*cc_idx];
+                                let meta = coalesced_col_meta(sc, cc, cc.name.clone());
+                                let dc = coalesced_col_derived_collation(sc, cc);
+                                cols.push(TypedCol {
+                                    derived_collation: dc,
+                                    meta,
+                                    is_untyped_null: false,
+                                });
+                            }
+                        }
+                    }
                 } else {
                     for bt in &sc.tables {
                         for col in &bt.schema.columns {
@@ -21408,13 +23125,17 @@ fn infer_select_columns(
                         column,
                     } => {
                         let resolved = if let Some(sc) = scope_ref {
-                            match sc.resolve_column(
+                            match sc.resolve_column_or_coalesced(
                                 schema.as_deref(),
                                 table.as_ref(),
                                 column,
                                 "field list",
                             ) {
-                                Ok((t_idx, local_idx, _)) => {
+                                Ok(ResolvedCol::Physical {
+                                    table_idx: t_idx,
+                                    local_idx,
+                                    ..
+                                }) => {
                                     let bt = &sc.tables[t_idx];
                                     let col = &bt.schema.columns[local_idx];
                                     let out_name = alias.as_ref().map_or_else(
@@ -21431,6 +23152,14 @@ fn infer_select_columns(
                                         )
                                         .with_schema(bt.db_name.as_deref().unwrap_or("")),
                                     )
+                                }
+                                Ok(ResolvedCol::Coalesced(cc_idx)) => {
+                                    let cc = &sc.coalesced_cols[cc_idx];
+                                    let out_name = alias.as_ref().map_or_else(
+                                        || cc.name.clone(),
+                                        |a| a.name.as_ref().to_owned(),
+                                    );
+                                    Some(coalesced_col_meta(sc, cc, out_name))
                                 }
                                 Err(e) if e.errno == 1052 => return Err(e),
                                 Err(_) => None,
@@ -21616,19 +23345,15 @@ fn infer_union_columns(
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
     let first_cols =
-        infer_select_columns(store, &stmt.first, ctx, params, outer, active_ctes, depth)?;
+        infer_query_body_columns(store, &stmt.first, ctx, params, outer, active_ctes, depth)?;
+    if stmt.branches.is_empty() {
+        return Ok(first_cols);
+    }
     let mut all_cols = Vec::with_capacity(1 + stmt.branches.len());
     all_cols.push(first_cols);
     for branch in &stmt.branches {
-        let cols = infer_select_columns(
-            store,
-            &branch.select,
-            ctx,
-            params,
-            outer,
-            active_ctes,
-            depth,
-        )?;
+        let cols =
+            infer_query_body_columns(store, &branch.body, ctx, params, outer, active_ctes, depth)?;
         if cols.len() != all_cols[0].len() {
             return Err(SqlError::union_column_count_mismatch(Some(branch.span)));
         }
@@ -21996,25 +23721,22 @@ fn validate_union_inner(
     };
     let active_ctes = owned_ctes.as_ref().or(ctes);
     let first_cols =
-        validate_select_inner(store, &stmt.first, ctx, params, outer, active_ctes, depth)?;
+        validate_query_body_inner(store, &stmt.first, ctx, params, outer, active_ctes, depth)?;
     let mut all_cols = Vec::with_capacity(1 + stmt.branches.len());
     all_cols.push(first_cols);
     for branch in &stmt.branches {
-        let cols = validate_select_inner(
-            store,
-            &branch.select,
-            ctx,
-            params,
-            outer,
-            active_ctes,
-            depth,
-        )?;
+        let cols =
+            validate_query_body_inner(store, &branch.body, ctx, params, outer, active_ctes, depth)?;
         if cols.len() != all_cols[0].len() {
             return Err(SqlError::union_column_count_mismatch(Some(branch.span)));
         }
         all_cols.push(cols);
     }
-    let output_cols = merge_union_column_metas(&all_cols)?;
+    let output_cols = if stmt.branches.is_empty() {
+        all_cols.pop().expect("query wrapper has one operand")
+    } else {
+        merge_union_column_metas(&all_cols)?
+    };
     let output_metas: Vec<ColumnMeta> = output_cols.iter().map(|c| c.meta.clone()).collect();
     validate_union_order_by(
         &stmt.order_by,
@@ -22100,6 +23822,7 @@ fn resolve_order_by_base_col(
     {
         return match alias_item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
+            ExpandedSelectKind::Coalesced(_) => None,
             ExpandedSelectKind::Expr(e) => {
                 if let ExprKind::Column {
                     schema: es,
@@ -22227,7 +23950,7 @@ pub fn try_execute_select_wire_text(
     for item in &expanded {
         match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => proj_cols.push(g_idx),
-            ExpandedSelectKind::Expr(_) => return Ok(None),
+            ExpandedSelectKind::Coalesced(_) | ExpandedSelectKind::Expr(_) => return Ok(None),
         }
     }
 
@@ -22752,6 +24475,260 @@ struct UnionExecTelemetry {
     spill_runs: u64,
 }
 
+fn set_op_is_pure_union(stmt: &SetOpQuery<'_>) -> bool {
+    let first_ok = match stmt.first.as_ref() {
+        QueryBody::Select(_) => true,
+        QueryBody::Union(u) => set_op_is_pure_union(u),
+    };
+    first_ok
+        && stmt.branches.iter().all(|b| {
+            b.op == SetOpKind::Union
+                && match &b.body {
+                    QueryBody::Select(_) => true,
+                    QueryBody::Union(u) => set_op_is_pure_union(u),
+                }
+        })
+}
+
+fn apply_set_op_step(
+    op: SetOpKind,
+    all: bool,
+    mut left: Vec<Vec<Value>>,
+    mut right: Vec<Vec<Value>>,
+    output_cols: &[ColumnMeta],
+    ctx: EvalCtx<'_>,
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    if op == SetOpKind::Union && all {
+        left.append(&mut right);
+        return Ok(left);
+    }
+    let total_bytes = estimate_rows_bytes(&left).saturating_add(estimate_rows_bytes(&right));
+    if let Some(arena) = ctx.spill_arena
+        && total_bytes > ctx.config.tmp_table_size
+    {
+        let colls: Vec<Collation> = output_cols
+            .iter()
+            .map(|m| Collation::from_wire_id(m.collation_id).unwrap_or(Collation::Utf8mb4Bin))
+            .collect();
+        let row_cmp = |a: &[Value], b: &[Value]| -> Ordering {
+            for ((va, vb), &coll) in a.iter().zip(b.iter()).zip(colls.iter()) {
+                let ord = sql_cmp_values_with_collation(va, vb, coll);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        };
+        // For INTERSECT/EXCEPT, count the right-hand group before seeing its
+        // left rows. The stable sort preserves each left row's actual value
+        // and input order within an equivalence class.
+        let right_tag = i8::from(op == SetOpKind::Union);
+        let left_tag = 1 - right_tag;
+        let mut sorter = ExternalPairSorter::new(arena, ctx.config.tmp_table_size, |a, b| {
+            row_cmp(&a.0, &b.0)
+                .then_with(|| sql_cmp_values_with_collation(&a.1[0], &b.1[0], Collation::Binary))
+        });
+        for (rows, tag) in [(left.drain(..), left_tag), (right.drain(..), right_tag)] {
+            for (i, row) in rows.enumerate() {
+                if (i & 0xff) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                sorter.push_with_cancel(row, vec![Value::TinyInt(tag)], &mut || {
+                    ctx.check_cancelled()
+                })?;
+            }
+        }
+        if sorter.has_spilled() {
+            arena.budget().record_tmp_disk_table();
+        }
+        let mut out = Vec::new();
+        let mut cur_row: Option<Vec<Value>> = None;
+        let mut right_count = 0usize;
+        let mut emitted = false;
+        let _ = sorter.finish_streaming(
+            |row, tag| {
+                if !cur_row
+                    .as_deref()
+                    .is_some_and(|prev| row_cmp(prev, &row) == Ordering::Equal)
+                {
+                    cur_row = Some(row.clone());
+                    right_count = 0;
+                    emitted = false;
+                }
+                let is_right =
+                    matches!(tag.first(), Some(Value::TinyInt(tag)) if *tag == right_tag);
+                if is_right && op != SetOpKind::Union {
+                    right_count += 1;
+                    return Ok(());
+                }
+                let keep = match op {
+                    SetOpKind::Union => !emitted,
+                    SetOpKind::Intersect => right_count > 0 && (all || !emitted),
+                    SetOpKind::Except => right_count == 0 && (all || !emitted),
+                };
+                if all {
+                    right_count = right_count.saturating_sub(1);
+                }
+                if keep {
+                    out.push(row);
+                    emitted = true;
+                }
+                Ok(())
+            },
+            || ctx.check_cancelled(),
+        )?;
+        return Ok(out);
+    }
+
+    match (op, all) {
+        (SetOpKind::Union, false) => {
+            left.append(&mut right);
+            let mut seen: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
+            let mut unique = Vec::with_capacity(left.len());
+            for (row_idx, row) in left.into_iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let key = row_group_key(&row, output_cols);
+                if seen.insert(key) {
+                    unique.push(row);
+                }
+            }
+            Ok(unique)
+        }
+        (SetOpKind::Union, true) => unreachable!(),
+        (SetOpKind::Intersect, false) => {
+            let mut right_set: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
+            for (row_idx, row) in right.iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                right_set.insert(row_group_key(row, output_cols));
+            }
+            let mut emitted: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
+            let mut out = Vec::new();
+            for (row_idx, row) in left.into_iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let key = row_group_key(&row, output_cols);
+                if right_set.contains(&key) && emitted.insert(key) {
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        }
+        (SetOpKind::Intersect, true) => {
+            let mut right_counts: BTreeMap<Vec<GroupKey>, usize> = BTreeMap::new();
+            for (row_idx, row) in right.iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let key = row_group_key(row, output_cols);
+                *right_counts.entry(key).or_insert(0) += 1;
+            }
+            let mut out = Vec::new();
+            for (row_idx, row) in left.into_iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let key = row_group_key(&row, output_cols);
+                if let Some(cnt) = right_counts.get_mut(&key)
+                    && *cnt > 0
+                {
+                    *cnt -= 1;
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        }
+        (SetOpKind::Except, false) => {
+            let mut right_set: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
+            for (row_idx, row) in right.iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                right_set.insert(row_group_key(row, output_cols));
+            }
+            let mut emitted: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
+            let mut out = Vec::new();
+            for (row_idx, row) in left.into_iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let key = row_group_key(&row, output_cols);
+                if !right_set.contains(&key) && emitted.insert(key) {
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        }
+        (SetOpKind::Except, true) => {
+            let mut right_counts: BTreeMap<Vec<GroupKey>, usize> = BTreeMap::new();
+            for (row_idx, row) in right.iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let key = row_group_key(row, output_cols);
+                *right_counts.entry(key).or_insert(0) += 1;
+            }
+            let mut out = Vec::new();
+            for (row_idx, row) in left.into_iter().enumerate() {
+                if (row_idx & 0xFF) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                let key = row_group_key(&row, output_cols);
+                if let Some(cnt) = right_counts.get_mut(&key)
+                    && *cnt > 0
+                {
+                    *cnt -= 1;
+                } else {
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_set_op_operand(
+    store: &mut QueryStore<'_>,
+    body: &QueryBody<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    outer_ctx: Option<&OuterCtx<'_>>,
+    ctes: Option<&CteScope>,
+    depth: usize,
+    exists_early_stop: bool,
+    telemetry: Option<&mut QueryExecTelemetry>,
+) -> Result<QueryRows, SqlError> {
+    match body {
+        QueryBody::Select(sel) => execute_select_inner(
+            store,
+            sel,
+            ctx,
+            params,
+            outer_ctx,
+            ctes,
+            depth,
+            exists_early_stop,
+            telemetry,
+        ),
+        QueryBody::Union(u) => execute_union_inner(
+            store,
+            u,
+            ctx,
+            params,
+            outer_ctx,
+            ctes,
+            depth,
+            exists_early_stop,
+            None,
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_union_inner(
     store: &mut QueryStore<'_>,
@@ -22779,7 +24756,10 @@ fn execute_union_inner(
     let collect_timing = telemetry.is_some();
     let outer_scope = outer_ctx.map(OuterScope::Ctx);
 
-    if exists_early_stop && resolved_limit.is_none_or(|l| l.count == 0 || l.offset == 0) {
+    if exists_early_stop
+        && set_op_is_pure_union(stmt)
+        && resolved_limit.is_none_or(|l| l.count == 0 || l.offset == 0)
+    {
         let typed_cols =
             validate_union_inner(store, stmt, ctx, params, outer_scope.as_ref(), ctes, depth)?;
         let output_cols: Vec<ColumnMeta> = typed_cols.iter().map(|c| c.meta.clone()).collect();
@@ -22803,7 +24783,7 @@ fn execute_union_inner(
             )?)
         };
         let active_ctes = owned_ctes.as_ref().or(ctes);
-        let first_res = execute_select_inner(
+        let first_res = execute_query_body_inner(
             store,
             &stmt.first,
             ctx,
@@ -22812,7 +24792,6 @@ fn execute_union_inner(
             active_ctes,
             depth,
             true,
-            None,
         )?;
         if !first_res.rows.is_empty() {
             return Ok(QueryRows {
@@ -22824,16 +24803,15 @@ fn execute_union_inner(
         }
         for branch in &stmt.branches {
             ctx.check_cancelled()?;
-            let br_res = execute_select_inner(
+            let br_res = execute_query_body_inner(
                 store,
-                &branch.select,
+                &branch.body,
                 ctx,
                 params,
                 outer_ctx,
                 active_ctes,
                 depth,
                 true,
-                None,
             )?;
             if !br_res.rows.is_empty() {
                 return Ok(QueryRows {
@@ -22862,7 +24840,7 @@ fn execute_union_inner(
     let active_ctes = owned_ctes.as_ref().or(ctes);
 
     let mut first_tel = collect_timing.then(QueryExecTelemetry::default);
-    let first_res = execute_select_inner(
+    let first_res = execute_set_op_operand(
         store,
         &stmt.first,
         ctx,
@@ -22879,7 +24857,8 @@ fn execute_union_inner(
 
     let ncols = first_res.columns.len();
     let mut all_branch_cols: Vec<Vec<TypedCol>> = Vec::with_capacity(1 + stmt.branches.len());
-    let mut branch_results: Vec<(bool, Vec<Vec<Value>>)> = Vec::with_capacity(stmt.branches.len());
+    let mut branch_results: Vec<(SetOpKind, bool, Vec<Vec<Value>>)> =
+        Vec::with_capacity(stmt.branches.len());
     all_branch_cols.push(
         first_res
             .columns
@@ -22897,9 +24876,9 @@ fn execute_union_inner(
     for branch in &stmt.branches {
         ctx.check_cancelled()?;
         let mut br_tel = collect_timing.then(QueryExecTelemetry::default);
-        let br_res = execute_select_inner(
+        let br_res = execute_set_op_operand(
             store,
-            &branch.select,
+            &branch.body,
             ctx,
             params,
             outer_ctx,
@@ -22927,10 +24906,16 @@ fn execute_union_inner(
                 })
                 .collect(),
         );
-        branch_results.push((branch.all, br_res.rows));
+        branch_results.push((branch.op, branch.all, br_res.rows));
     }
 
-    let merged_cols = merge_union_column_metas(&all_branch_cols)?;
+    let merged_cols = if stmt.branches.is_empty() {
+        all_branch_cols
+            .pop()
+            .expect("query wrapper has one operand")
+    } else {
+        merge_union_column_metas(&all_branch_cols)?
+    };
     let output_cols: Vec<ColumnMeta> = merged_cols.iter().map(|c| c.meta.clone()).collect();
     let untyped_nulls: Vec<bool> = merged_cols.iter().map(|c| c.is_untyped_null).collect();
     let derived_collations: Vec<DerivedCollation> =
@@ -22948,26 +24933,14 @@ fn execute_union_inner(
 
     let t_union = collect_timing.then(Instant::now);
     let mut rows = first_res.rows;
-    coerce_union_rows(&mut rows, &output_cols);
+    if !stmt.branches.is_empty() {
+        coerce_union_rows(&mut rows, &output_cols);
+    }
 
-    for (all, mut br_rows) in branch_results {
+    for (op, all, mut br_rows) in branch_results {
         ctx.check_cancelled()?;
         coerce_union_rows(&mut br_rows, &output_cols);
-        rows.append(&mut br_rows);
-        if !all {
-            let mut seen: BTreeSet<Vec<GroupKey>> = BTreeSet::new();
-            let mut unique = Vec::with_capacity(rows.len());
-            for (row_idx, row) in rows.into_iter().enumerate() {
-                if (row_idx & 0xFF) == 0 {
-                    ctx.check_cancelled()?;
-                }
-                let key = row_group_key(&row, &output_cols);
-                if seen.insert(key) {
-                    unique.push(row);
-                }
-            }
-            rows = unique;
-        }
+        rows = apply_set_op_step(op, all, rows, br_rows, &output_cols, ctx)?;
     }
     if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_union) {
         tel.union_op = OpTiming::from_elapsed(start.elapsed(), rows.len() as u64, 1);
@@ -23358,12 +25331,12 @@ fn execute_select_inner(
 
         let has_agg = expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
-            ExpandedSelectKind::ColumnGlobal(_) => false,
+            ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
         }) || stmt.having.as_ref().is_some_and(expr_has_aggregate)
             || stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
         let has_window = expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_window(e),
-            ExpandedSelectKind::ColumnGlobal(_) => false,
+            ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
         }) || stmt.order_by.iter().any(|ob| expr_has_window(&ob.expr));
 
         let t_where = collect_timing.then(Instant::now);
@@ -23541,7 +25514,9 @@ fn execute_select_inner(
                         Some(&mut sq),
                     )?
                 }
-                ExpandedSelectKind::ColumnGlobal(_) => unreachable!(),
+                ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => {
+                    unreachable!()
+                }
             };
             row.push(val);
         }
@@ -23703,6 +25678,10 @@ fn execute_select_inner(
         .iter()
         .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross));
     let has_right_join = stmt.joins.iter().any(|j| j.join_type == JoinType::Right);
+    let has_natural_or_using = stmt
+        .joins
+        .iter()
+        .any(|j| j.natural || !j.using_cols.is_empty());
     let has_lateral_join = stmt.joins.iter().any(|j| j.table.lateral);
     let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
     let on_has_user_var_assign = stmt
@@ -23722,7 +25701,7 @@ fn execute_select_inner(
             if base_order_mode == BaseScanOrderMode::None {
                 flatten_and_terms(w, &mut base_only_terms);
             }
-        } else if has_right_join {
+        } else if has_right_join || has_natural_or_using {
             let mut terms = Vec::new();
             flatten_and_terms(w, &mut terms);
             for (w_idx, term) in terms.into_iter().enumerate() {
@@ -23808,7 +25787,7 @@ fn execute_select_inner(
     let query_has_user_var_assign = has_join_or_where_user_var_assign
         || expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_user_var_assign(e),
-            ExpandedSelectKind::ColumnGlobal(_) => false,
+            ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
         })
         || stmt.group_by.iter().any(expr_has_user_var_assign)
         || stmt.having.as_ref().is_some_and(expr_has_user_var_assign)
@@ -24129,140 +26108,492 @@ fn execute_select_inner(
             for (c_idx, &chain_t0) in chain_starts.iter().enumerate() {
                 let chain_t_end = chain_starts.get(c_idx + 1).copied().unwrap_or(total_tables);
                 let chain_col_offset = plan.scope.tables[chain_t0].col_offset;
+                let chain_has_lateral =
+                    (chain_t0..chain_t_end).any(|ti| ti > 0 && stmt.joins[ti - 1].table.lateral);
 
-                let mut chain_rows: Vec<Vec<Value>> = if c_idx == 0 {
-                    std::mem::take(&mut accum_rows)
-                } else {
-                    if stmt.joins[chain_t0 - 1].table.lateral {
-                        return Err(SqlError::unsupported(
-                            "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
-                            Some(stmt.joins[chain_t0 - 1].table.span),
-                        ));
-                    }
-                    let t0_bt = &plan.scope.tables[chain_t0];
-                    let t0_width = t0_bt.schema.columns.len();
-                    let t0_mask = needed_cols_to_mask(&plan.needed[chain_t0], t0_width);
-                    let raw_t0: Vec<Vec<Value>> = match &t0_bt.source {
-                        BoundTableSource::UserTable => {
-                            store.full_scan_projected(&t0_bt.table_name, t0_mask, None, None)?
-                        }
-                        BoundTableSource::VirtualTable => store
-                            .get_bound_virtual_table(t0_bt)
-                            .map(|t| t.rows.values().cloned().collect())
-                            .unwrap_or_default(),
-                        BoundTableSource::Derived { rows } => rows.clone(),
-                        BoundTableSource::Cte { rows } => (**rows).clone(),
+                let eval_chain_for_prefix = |store: &mut QueryStore<'_>,
+                                             left_prefix: Option<&[Value]>,
+                                             subq_cache: &mut HashMap<
+                    (usize, usize),
+                    CachedSubquery,
+                >|
+                 -> Result<Vec<Vec<Value>>, SqlError> {
+                    let prefix_0_scope =
+                        (chain_t0 > 0).then(|| on_clause_scope(&plan.scope, 0..=(chain_t0 - 1)));
+                    let lat_outer_holder = match (prefix_0_scope.as_ref(), left_prefix) {
+                        (Some(psc), Some(lp)) => Some(OuterCtx {
+                            scope: psc.as_ref(),
+                            src: EvalSource::Row(lp),
+                            parent: outer_ctx,
+                        }),
+                        _ => None,
                     };
-                    raw_t0
-                        .into_iter()
-                        .map(|r| {
-                            let mut padded = Vec::with_capacity(chain_col_offset + t0_width);
-                            padded.resize(chain_col_offset, Value::Null);
-                            padded.extend(r);
-                            padded
-                        })
-                        .collect()
-                };
-
-                for target_idx in (chain_t0 + 1)..chain_t_end {
-                    let join_clause = &stmt.joins[target_idx - 1];
-                    let inner_bt = &plan.scope.tables[target_idx];
-                    let left_width = inner_bt.col_offset;
-                    let inner_width = inner_bt.schema.columns.len();
-                    let on_scope = if join_clause.on.is_some() {
-                        on_clause_scope(&plan.scope, chain_t0..=target_idx)
+                    let eff_chain_outer = lat_outer_holder.as_ref().or(outer_ctx);
+                    let mut chain_rows: Vec<Vec<Value>> = if c_idx == 0 {
+                        Vec::new()
                     } else {
-                        ScopeRef::Borrowed(&plan.scope)
-                    };
-                    if join_clause.table.lateral {
-                        return Err(SqlError::unsupported(
-                            "LATERAL derived table combined with comma join and RIGHT JOIN is not supported",
-                            Some(join_clause.table.span),
-                        ));
-                    }
-                    let inner_needed_mask =
-                        needed_cols_to_mask(&plan.needed[target_idx], inner_width);
-                    let right_rows: Vec<Vec<Value>> = match &inner_bt.source {
-                        BoundTableSource::UserTable => store.full_scan_projected(
-                            &inner_bt.table_name,
-                            inner_needed_mask,
-                            None,
-                            None,
-                        )?,
-                        BoundTableSource::VirtualTable => store
-                            .get_bound_virtual_table(inner_bt)
-                            .map(|t| t.rows.values().cloned().collect())
-                            .unwrap_or_default(),
-                        BoundTableSource::Derived { rows } => rows.clone(),
-                        BoundTableSource::Cte { rows } => (**rows).clone(),
-                    };
-                    let mut matched_right = vec![false; right_rows.len()];
-                    let mut next_rows: Vec<Vec<Value>> = Vec::new();
-                    let mut join_checks: usize = 0;
-
-                    for outer in &chain_rows {
-                        let mut any_match = false;
-                        for (r_idx, cand) in right_rows.iter().enumerate() {
-                            join_checks = join_checks.wrapping_add(1);
-                            if (join_checks & 0xFF) == 0 {
-                                ctx.check_cancelled()?;
-                            }
-                            let mut joined = Vec::with_capacity(left_width + inner_width);
-                            joined.extend_from_slice(outer);
-                            joined.extend_from_slice(cand);
-                            let matched = if let Some(ref on_expr) = join_clause.on {
-                                let mut sq = SubqueryExecCtx {
-                                    store,
-                                    outer: outer_ctx,
-                                    ctes: active_ctes,
-                                    depth,
-                                    cache: &mut subq_cache,
-                                    uncorrelated: &uncorrelated,
-                                };
-                                eval_bool_with_upsert(
-                                    on_expr,
-                                    Some(on_scope.as_ref()),
-                                    EvalSource::Row(&joined),
+                        let t0_bt = &plan.scope.tables[chain_t0];
+                        let t0_width = t0_bt.schema.columns.len();
+                        let raw_t0: Vec<Vec<Value>> = if stmt.joins[chain_t0 - 1].table.lateral {
+                            let TableSource::Derived(ref lateral_qb) =
+                                stmt.joins[chain_t0 - 1].table.source
+                            else {
+                                return Err(SqlError::syntax(
+                                    "LATERAL is only supported for derived tables",
+                                    Some(stmt.joins[chain_t0 - 1].table.span),
+                                ));
+                            };
+                            execute_query_body_inner(
+                                store,
+                                lateral_qb,
+                                ctx,
+                                params,
+                                eff_chain_outer,
+                                active_ctes,
+                                depth + 1,
+                                false,
+                            )?
+                            .rows
+                        } else {
+                            let t0_mask = needed_cols_to_mask(&plan.needed[chain_t0], t0_width);
+                            match &t0_bt.source {
+                                BoundTableSource::UserTable => store.full_scan_projected(
+                                    &t0_bt.table_name,
+                                    t0_mask,
                                     None,
+                                    None,
+                                )?,
+                                BoundTableSource::VirtualTable => store
+                                    .get_bound_virtual_table(t0_bt)
+                                    .map(|t| t.rows.values().cloned().collect())
+                                    .unwrap_or_default(),
+                                BoundTableSource::Derived { rows } => rows.clone(),
+                                BoundTableSource::Cte { rows } => (**rows).clone(),
+                            }
+                        };
+                        raw_t0
+                            .into_iter()
+                            .map(|r| {
+                                let mut padded = Vec::with_capacity(chain_col_offset + t0_width);
+                                if let Some(lp) = left_prefix {
+                                    padded.extend_from_slice(lp);
+                                } else {
+                                    padded.resize(chain_col_offset, Value::Null);
+                                }
+                                padded.extend(r);
+                                padded
+                            })
+                            .collect()
+                    };
+
+                    for target_idx in (chain_t0 + 1)..chain_t_end {
+                        let join_clause = &stmt.joins[target_idx - 1];
+                        let inner_bt = &plan.scope.tables[target_idx];
+                        let left_width = inner_bt.col_offset;
+                        let inner_width = inner_bt.schema.columns.len();
+                        let on_scope = if join_clause.on.is_some() {
+                            on_clause_scope(&plan.scope, chain_t0..=target_idx)
+                        } else {
+                            ScopeRef::Borrowed(&plan.scope)
+                        };
+                        if join_clause.table.lateral && join_clause.join_type != JoinType::Right {
+                            let TableSource::Derived(ref lateral_qb) = join_clause.table.source
+                            else {
+                                return Err(SqlError::syntax(
+                                    "LATERAL is only supported for derived tables",
+                                    Some(join_clause.table.span),
+                                ));
+                            };
+                            let prefix_scope = on_clause_scope(&plan.scope, 0..=(target_idx - 1));
+                            let mut next_rows: Vec<Vec<Value>> = Vec::new();
+                            let mut join_checks: usize = 0;
+                            for outer in &chain_rows {
+                                let row_outer = OuterCtx {
+                                    scope: prefix_scope.as_ref(),
+                                    src: EvalSource::Row(outer),
+                                    parent: outer_ctx,
+                                };
+                                let inner_qr = execute_query_body_inner(
+                                    store,
+                                    lateral_qb,
                                     ctx,
                                     params,
-                                    "on clause",
-                                    None,
-                                    Some(&mut sq),
-                                )?
-                                .is_true()
-                            } else {
-                                true
-                            };
-                            if matched {
-                                any_match = true;
-                                matched_right[r_idx] = true;
-                                next_rows.push(joined);
+                                    Some(&row_outer),
+                                    active_ctes,
+                                    depth + 1,
+                                    false,
+                                )?;
+                                let mut any_match = false;
+                                for cand in inner_qr.rows {
+                                    join_checks = join_checks.wrapping_add(1);
+                                    if (join_checks & 0xFF) == 0 {
+                                        ctx.check_cancelled()?;
+                                    }
+                                    let mut joined = Vec::with_capacity(left_width + inner_width);
+                                    joined.extend_from_slice(outer);
+                                    joined.extend(cand);
+                                    let matched = if let Some(ref uc) =
+                                        plan.scope.using_conds[target_idx - 1]
+                                    {
+                                        eval_join_using_cond(uc, &joined)?
+                                    } else if let Some(ref on_expr) = join_clause.on {
+                                        let mut sq = SubqueryExecCtx {
+                                            store,
+                                            outer: outer_ctx,
+                                            ctes: active_ctes,
+                                            depth,
+                                            cache: subq_cache,
+                                            uncorrelated: &uncorrelated,
+                                        };
+                                        eval_bool_with_upsert(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&joined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                            None,
+                                            Some(&mut sq),
+                                        )?
+                                        .is_true()
+                                    } else {
+                                        true
+                                    };
+                                    if matched {
+                                        any_match = true;
+                                        next_rows.push(joined);
+                                    }
+                                }
+                                if join_clause.join_type == JoinType::Left && !any_match {
+                                    let mut padded = Vec::with_capacity(left_width + inner_width);
+                                    padded.extend_from_slice(outer);
+                                    padded.resize(left_width + inner_width, Value::Null);
+                                    next_rows.push(padded);
+                                }
                             }
+                            chain_rows = next_rows;
+                            continue;
                         }
-                        if join_clause.join_type == JoinType::Left && !any_match {
-                            let mut padded = Vec::with_capacity(left_width + inner_width);
-                            padded.extend_from_slice(outer);
-                            padded.resize(left_width + inner_width, Value::Null);
-                            next_rows.push(padded);
-                        }
-                    }
-                    if join_clause.join_type == JoinType::Right {
-                        for (r_idx, cand) in right_rows.into_iter().enumerate() {
-                            if !matched_right[r_idx] {
+                        let right_rows: Vec<Vec<Value>> = if join_clause.table.lateral {
+                            let TableSource::Derived(ref lateral_qb) = join_clause.table.source
+                            else {
+                                return Err(SqlError::syntax(
+                                    "LATERAL is only supported for derived tables",
+                                    Some(join_clause.table.span),
+                                ));
+                            };
+                            execute_query_body_inner(
+                                store,
+                                lateral_qb,
+                                ctx,
+                                params,
+                                eff_chain_outer,
+                                active_ctes,
+                                depth + 1,
+                                false,
+                            )?
+                            .rows
+                        } else {
+                            let inner_needed_mask =
+                                needed_cols_to_mask(&plan.needed[target_idx], inner_width);
+                            match &inner_bt.source {
+                                BoundTableSource::UserTable => store.full_scan_projected(
+                                    &inner_bt.table_name,
+                                    inner_needed_mask,
+                                    None,
+                                    None,
+                                )?,
+                                BoundTableSource::VirtualTable => store
+                                    .get_bound_virtual_table(inner_bt)
+                                    .map(|t| t.rows.values().cloned().collect())
+                                    .unwrap_or_default(),
+                                BoundTableSource::Derived { rows } => rows.clone(),
+                                BoundTableSource::Cte { rows } => (**rows).clone(),
+                            }
+                        };
+                        let mut matched_right = vec![false; right_rows.len()];
+                        let mut next_rows: Vec<Vec<Value>> = Vec::new();
+                        let mut join_checks: usize = 0;
+
+                        for outer in &chain_rows {
+                            let mut any_match = false;
+                            for (r_idx, cand) in right_rows.iter().enumerate() {
+                                join_checks = join_checks.wrapping_add(1);
+                                if (join_checks & 0xFF) == 0 {
+                                    ctx.check_cancelled()?;
+                                }
+                                let mut joined = Vec::with_capacity(left_width + inner_width);
+                                joined.extend_from_slice(outer);
+                                joined.extend_from_slice(cand);
+                                let matched =
+                                    if let Some(ref uc) = plan.scope.using_conds[target_idx - 1] {
+                                        eval_join_using_cond(uc, &joined)?
+                                    } else if let Some(ref on_expr) = join_clause.on {
+                                        let mut sq = SubqueryExecCtx {
+                                            store,
+                                            outer: outer_ctx,
+                                            ctes: active_ctes,
+                                            depth,
+                                            cache: subq_cache,
+                                            uncorrelated: &uncorrelated,
+                                        };
+                                        eval_bool_with_upsert(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&joined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                            None,
+                                            Some(&mut sq),
+                                        )?
+                                        .is_true()
+                                    } else {
+                                        true
+                                    };
+                                if matched {
+                                    any_match = true;
+                                    matched_right[r_idx] = true;
+                                    next_rows.push(joined);
+                                }
+                            }
+                            if join_clause.join_type == JoinType::Left && !any_match {
                                 let mut padded = Vec::with_capacity(left_width + inner_width);
-                                padded.resize(left_width, Value::Null);
-                                padded.extend(cand);
+                                padded.extend_from_slice(outer);
+                                padded.resize(left_width + inner_width, Value::Null);
                                 next_rows.push(padded);
                             }
                         }
+                        if join_clause.join_type == JoinType::Right {
+                            for (r_idx, cand) in right_rows.into_iter().enumerate() {
+                                if !matched_right[r_idx] {
+                                    let mut padded = Vec::with_capacity(left_width + inner_width);
+                                    if let Some(lp) = left_prefix {
+                                        padded.extend_from_slice(lp);
+                                        padded.resize(left_width, Value::Null);
+                                    } else {
+                                        padded.resize(left_width, Value::Null);
+                                    }
+                                    padded.extend(cand);
+                                    next_rows.push(padded);
+                                }
+                            }
+                        }
+                        chain_rows = next_rows;
                     }
-                    chain_rows = next_rows;
-                }
+                    Ok(chain_rows)
+                };
 
                 if c_idx == 0 {
+                    let mut chain_rows = std::mem::take(&mut accum_rows);
+                    for target_idx in (chain_t0 + 1)..chain_t_end {
+                        let join_clause = &stmt.joins[target_idx - 1];
+                        let inner_bt = &plan.scope.tables[target_idx];
+                        let left_width = inner_bt.col_offset;
+                        let inner_width = inner_bt.schema.columns.len();
+                        let on_scope = if join_clause.on.is_some() {
+                            on_clause_scope(&plan.scope, chain_t0..=target_idx)
+                        } else {
+                            ScopeRef::Borrowed(&plan.scope)
+                        };
+                        if join_clause.table.lateral && join_clause.join_type != JoinType::Right {
+                            let TableSource::Derived(ref lateral_qb) = join_clause.table.source
+                            else {
+                                return Err(SqlError::syntax(
+                                    "LATERAL is only supported for derived tables",
+                                    Some(join_clause.table.span),
+                                ));
+                            };
+                            let prefix_scope = on_clause_scope(&plan.scope, 0..=(target_idx - 1));
+                            let mut next_rows: Vec<Vec<Value>> = Vec::new();
+                            let mut join_checks: usize = 0;
+                            for outer in &chain_rows {
+                                let row_outer = OuterCtx {
+                                    scope: prefix_scope.as_ref(),
+                                    src: EvalSource::Row(outer),
+                                    parent: outer_ctx,
+                                };
+                                let inner_qr = execute_query_body_inner(
+                                    store,
+                                    lateral_qb,
+                                    ctx,
+                                    params,
+                                    Some(&row_outer),
+                                    active_ctes,
+                                    depth + 1,
+                                    false,
+                                )?;
+                                let mut any_match = false;
+                                for cand in inner_qr.rows {
+                                    join_checks = join_checks.wrapping_add(1);
+                                    if (join_checks & 0xFF) == 0 {
+                                        ctx.check_cancelled()?;
+                                    }
+                                    let mut joined = Vec::with_capacity(left_width + inner_width);
+                                    joined.extend_from_slice(outer);
+                                    joined.extend(cand);
+                                    let matched = if let Some(ref uc) =
+                                        plan.scope.using_conds[target_idx - 1]
+                                    {
+                                        eval_join_using_cond(uc, &joined)?
+                                    } else if let Some(ref on_expr) = join_clause.on {
+                                        let mut sq = SubqueryExecCtx {
+                                            store,
+                                            outer: outer_ctx,
+                                            ctes: active_ctes,
+                                            depth,
+                                            cache: &mut subq_cache,
+                                            uncorrelated: &uncorrelated,
+                                        };
+                                        eval_bool_with_upsert(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&joined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                            None,
+                                            Some(&mut sq),
+                                        )?
+                                        .is_true()
+                                    } else {
+                                        true
+                                    };
+                                    if matched {
+                                        any_match = true;
+                                        next_rows.push(joined);
+                                    }
+                                }
+                                if join_clause.join_type == JoinType::Left && !any_match {
+                                    let mut padded = Vec::with_capacity(left_width + inner_width);
+                                    padded.extend_from_slice(outer);
+                                    padded.resize(left_width + inner_width, Value::Null);
+                                    next_rows.push(padded);
+                                }
+                            }
+                            chain_rows = next_rows;
+                            continue;
+                        }
+                        let right_rows: Vec<Vec<Value>> = if join_clause.table.lateral {
+                            let TableSource::Derived(ref lateral_qb) = join_clause.table.source
+                            else {
+                                return Err(SqlError::syntax(
+                                    "LATERAL is only supported for derived tables",
+                                    Some(join_clause.table.span),
+                                ));
+                            };
+                            execute_query_body_inner(
+                                store,
+                                lateral_qb,
+                                ctx,
+                                params,
+                                outer_ctx,
+                                active_ctes,
+                                depth + 1,
+                                false,
+                            )?
+                            .rows
+                        } else {
+                            let inner_needed_mask =
+                                needed_cols_to_mask(&plan.needed[target_idx], inner_width);
+                            match &inner_bt.source {
+                                BoundTableSource::UserTable => store.full_scan_projected(
+                                    &inner_bt.table_name,
+                                    inner_needed_mask,
+                                    None,
+                                    None,
+                                )?,
+                                BoundTableSource::VirtualTable => store
+                                    .get_bound_virtual_table(inner_bt)
+                                    .map(|t| t.rows.values().cloned().collect())
+                                    .unwrap_or_default(),
+                                BoundTableSource::Derived { rows } => rows.clone(),
+                                BoundTableSource::Cte { rows } => (**rows).clone(),
+                            }
+                        };
+                        let mut matched_right = vec![false; right_rows.len()];
+                        let mut next_rows: Vec<Vec<Value>> = Vec::new();
+                        let mut join_checks: usize = 0;
+
+                        for outer in &chain_rows {
+                            let mut any_match = false;
+                            for (r_idx, cand) in right_rows.iter().enumerate() {
+                                join_checks = join_checks.wrapping_add(1);
+                                if (join_checks & 0xFF) == 0 {
+                                    ctx.check_cancelled()?;
+                                }
+                                let mut joined = Vec::with_capacity(left_width + inner_width);
+                                joined.extend_from_slice(outer);
+                                joined.extend_from_slice(cand);
+                                let matched =
+                                    if let Some(ref uc) = plan.scope.using_conds[target_idx - 1] {
+                                        eval_join_using_cond(uc, &joined)?
+                                    } else if let Some(ref on_expr) = join_clause.on {
+                                        let mut sq = SubqueryExecCtx {
+                                            store,
+                                            outer: outer_ctx,
+                                            ctes: active_ctes,
+                                            depth,
+                                            cache: &mut subq_cache,
+                                            uncorrelated: &uncorrelated,
+                                        };
+                                        eval_bool_with_upsert(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&joined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                            None,
+                                            Some(&mut sq),
+                                        )?
+                                        .is_true()
+                                    } else {
+                                        true
+                                    };
+                                if matched {
+                                    any_match = true;
+                                    matched_right[r_idx] = true;
+                                    next_rows.push(joined);
+                                }
+                            }
+                            if join_clause.join_type == JoinType::Left && !any_match {
+                                let mut padded = Vec::with_capacity(left_width + inner_width);
+                                padded.extend_from_slice(outer);
+                                padded.resize(left_width + inner_width, Value::Null);
+                                next_rows.push(padded);
+                            }
+                        }
+                        if join_clause.join_type == JoinType::Right {
+                            for (r_idx, cand) in right_rows.into_iter().enumerate() {
+                                if !matched_right[r_idx] {
+                                    let mut padded = Vec::with_capacity(left_width + inner_width);
+                                    padded.resize(left_width, Value::Null);
+                                    padded.extend(cand);
+                                    next_rows.push(padded);
+                                }
+                            }
+                        }
+                        chain_rows = next_rows;
+                    }
                     accum_rows = chain_rows;
+                } else if chain_has_lateral {
+                    let mut next_accum = Vec::new();
+                    for (left_idx, left_row) in accum_rows.iter().enumerate() {
+                        if (left_idx & 0xFF) == 0 {
+                            ctx.check_cancelled()?;
+                        }
+                        let mut rows =
+                            eval_chain_for_prefix(store, Some(left_row), &mut subq_cache)?;
+                        next_accum.append(&mut rows);
+                    }
+                    accum_rows = next_accum;
                 } else {
+                    let chain_rows = eval_chain_for_prefix(store, None, &mut subq_cache)?;
                     let mut crossed = Vec::with_capacity(accum_rows.len() * chain_rows.len());
                     let mut checks: usize = 0;
                     for left_row in &accum_rows {
@@ -24324,10 +26655,91 @@ fn execute_select_inner(
                         ));
                     };
                     if join_clause.join_type == JoinType::Right {
-                        return Err(SqlError::syntax(
-                            "RIGHT JOIN LATERAL is not supported",
-                            Some(join_clause.table.span),
-                        ));
+                        let left_width = inner_bt.col_offset;
+                        let t_probe = collect_timing.then(Instant::now);
+                        let inner_qr = execute_query_body_inner(
+                            store,
+                            lateral_qb,
+                            ctx,
+                            params,
+                            outer_ctx,
+                            active_ctes,
+                            depth + 1,
+                            false,
+                        )?;
+                        let right_rows = inner_qr.rows;
+                        let inner_hits = right_rows.len() as u64;
+                        let mut matched_right = vec![false; right_rows.len()];
+                        let mut next_rows: Vec<Vec<Value>> = Vec::with_capacity(right_rows.len());
+                        let mut join_checks: usize = 0;
+                        for outer in &combined_rows {
+                            for (r_idx, cand) in right_rows.iter().enumerate() {
+                                join_checks = join_checks.wrapping_add(1);
+                                if (join_checks & 0xFF) == 0 {
+                                    ctx.check_cancelled()?;
+                                }
+                                let mut joined = Vec::with_capacity(left_width + inner_width);
+                                joined.extend_from_slice(outer);
+                                joined.extend_from_slice(cand);
+                                let matched =
+                                    if let Some(ref uc) = plan.scope.using_conds[step.join_idx] {
+                                        eval_join_using_cond(uc, &joined)?
+                                    } else if let Some(ref on_expr) = join_clause.on {
+                                        let mut sq = SubqueryExecCtx {
+                                            store,
+                                            outer: outer_ctx,
+                                            ctes: active_ctes,
+                                            depth,
+                                            cache: &mut subq_cache,
+                                            uncorrelated: &uncorrelated,
+                                        };
+                                        eval_bool_with_upsert(
+                                            on_expr,
+                                            Some(on_scope.as_ref()),
+                                            EvalSource::Row(&joined),
+                                            None,
+                                            ctx,
+                                            params,
+                                            "on clause",
+                                            None,
+                                            Some(&mut sq),
+                                        )?
+                                        .is_true()
+                                    } else {
+                                        true
+                                    };
+                                if matched {
+                                    matched_right[r_idx] = true;
+                                    next_rows.push(joined);
+                                }
+                            }
+                        }
+                        for (r_idx, cand) in right_rows.into_iter().enumerate() {
+                            if !matched_right[r_idx] {
+                                let mut padded = Vec::with_capacity(left_width + inner_width);
+                                padded.resize(left_width, Value::Null);
+                                padded.extend(cand);
+                                next_rows.push(padded);
+                            }
+                        }
+                        if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_probe) {
+                            let elapsed = start.elapsed();
+                            tel.joins.push(JoinExecTelemetry {
+                                join_idx: step.join_idx,
+                                build_timing: None,
+                                probe_timing: OpTiming::from_elapsed(
+                                    elapsed,
+                                    next_rows.len() as u64,
+                                    1,
+                                ),
+                                inner_scan_timing: OpTiming::from_elapsed(elapsed, inner_hits, 1),
+                                built_on_left: false,
+                                hash_distinct_keys: 0,
+                                fell_back_to_nested_loop: false,
+                            });
+                        }
+                        combined_rows = next_rows;
+                        continue;
                     }
                     let t_probe = collect_timing.then(Instant::now);
                     let outer_count = combined_rows.len() as u64;
@@ -24365,30 +26777,33 @@ fn execute_select_inner(
                             let mut joined = Vec::with_capacity(outer.len() + inner_width);
                             joined.extend_from_slice(outer);
                             joined.extend(cand);
-                            let matched = if let Some(ref on_expr) = join_clause.on {
-                                let mut sq = SubqueryExecCtx {
-                                    store,
-                                    outer: outer_ctx,
-                                    ctes: active_ctes,
-                                    depth,
-                                    cache: &mut subq_cache,
-                                    uncorrelated: &uncorrelated,
+                            let matched =
+                                if let Some(ref uc) = plan.scope.using_conds[step.join_idx] {
+                                    eval_join_using_cond(uc, &joined)?
+                                } else if let Some(ref on_expr) = join_clause.on {
+                                    let mut sq = SubqueryExecCtx {
+                                        store,
+                                        outer: outer_ctx,
+                                        ctes: active_ctes,
+                                        depth,
+                                        cache: &mut subq_cache,
+                                        uncorrelated: &uncorrelated,
+                                    };
+                                    eval_bool_with_upsert(
+                                        on_expr,
+                                        Some(on_scope.as_ref()),
+                                        EvalSource::Row(&joined),
+                                        None,
+                                        ctx,
+                                        params,
+                                        "on clause",
+                                        None,
+                                        Some(&mut sq),
+                                    )?
+                                    .is_true()
+                                } else {
+                                    true
                                 };
-                                eval_bool_with_upsert(
-                                    on_expr,
-                                    Some(on_scope.as_ref()),
-                                    EvalSource::Row(&joined),
-                                    None,
-                                    ctx,
-                                    params,
-                                    "on clause",
-                                    None,
-                                    Some(&mut sq),
-                                )?
-                                .is_true()
-                            } else {
-                                true
-                            };
                             if matched {
                                 matched_any = true;
                                 next_rows.push(joined);
@@ -24507,30 +26922,33 @@ fn execute_select_inner(
                             let mut joined = Vec::with_capacity(left_width + inner_width);
                             joined.extend_from_slice(outer);
                             joined.extend_from_slice(cand);
-                            let matched = if let Some(ref on_expr) = join_clause.on {
-                                let mut sq = SubqueryExecCtx {
-                                    store,
-                                    outer: outer_ctx,
-                                    ctes: active_ctes,
-                                    depth,
-                                    cache: &mut subq_cache,
-                                    uncorrelated: &uncorrelated,
+                            let matched =
+                                if let Some(ref uc) = plan.scope.using_conds[step.join_idx] {
+                                    eval_join_using_cond(uc, &joined)?
+                                } else if let Some(ref on_expr) = join_clause.on {
+                                    let mut sq = SubqueryExecCtx {
+                                        store,
+                                        outer: outer_ctx,
+                                        ctes: active_ctes,
+                                        depth,
+                                        cache: &mut subq_cache,
+                                        uncorrelated: &uncorrelated,
+                                    };
+                                    eval_bool_with_upsert(
+                                        on_expr,
+                                        Some(on_scope.as_ref()),
+                                        EvalSource::Row(&joined),
+                                        None,
+                                        ctx,
+                                        params,
+                                        "on clause",
+                                        None,
+                                        Some(&mut sq),
+                                    )?
+                                    .is_true()
+                                } else {
+                                    true
                                 };
-                                eval_bool_with_upsert(
-                                    on_expr,
-                                    Some(on_scope.as_ref()),
-                                    EvalSource::Row(&joined),
-                                    None,
-                                    ctx,
-                                    params,
-                                    "on clause",
-                                    None,
-                                    Some(&mut sq),
-                                )?
-                                .is_true()
-                            } else {
-                                true
-                            };
                             if matched {
                                 matched_right[r_idx] = true;
                                 next_rows.push(joined);
@@ -25021,7 +27439,9 @@ fn execute_select_inner(
                         let mut joined = Vec::with_capacity(outer.len() + inner_width);
                         joined.extend_from_slice(outer);
                         joined.extend_from_slice(cand);
-                        let matched = if let Some(ref on_expr) = join_clause.on {
+                        let matched = if let Some(ref uc) = plan.scope.using_conds[step.join_idx] {
+                            eval_join_using_cond(uc, &joined)?
+                        } else if let Some(ref on_expr) = join_clause.on {
                             let mut sq = SubqueryExecCtx {
                                 store,
                                 outer: outer_ctx,
@@ -25302,7 +27722,7 @@ fn execute_select_inner(
         )
     };
     let select_projection_safe_to_defer = expanded.iter().all(|it| match it.kind {
-        ExpandedSelectKind::ColumnGlobal(_) => true,
+        ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => true,
         ExpandedSelectKind::Expr(e) => expr_is_infallible_simple(e),
     });
     let order_by_safe_to_skip = stmt
@@ -26521,6 +28941,7 @@ fn collect_window_exprs<'a>(
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. } => {
             collect_window_exprs(e, use_aliases, seen, out);
         }
@@ -26651,62 +29072,1104 @@ pub(crate) fn sort_dml_rows(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ResolvedRangeOffset {
+    NumInt(i128),
+    NumDec(DecimalVal),
+    NumFloat(f64),
+    Interval { amount: i128, unit: IntervalUnit },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResolvedWindowBound {
+    UnboundedPreceding,
+    RowsPreceding(usize),
+    RowsFollowing(usize),
+    RangePreceding(ResolvedRangeOffset),
+    RangeFollowing(ResolvedRangeOffset),
+    CurrentRow,
+    UnboundedFollowing,
+}
+
+impl ResolvedWindowBound {
+    fn is_unbounded_preceding(self) -> bool {
+        matches!(self, Self::UnboundedPreceding)
+    }
+
+    fn is_unbounded_following(self) -> bool {
+        matches!(self, Self::UnboundedFollowing)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedWindowFrame {
+    unit: WindowFrameUnit,
+    start: ResolvedWindowBound,
+    end: ResolvedWindowBound,
+    span: Span,
+}
+
+const TWO_POW_127: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+
+#[inline]
+fn norm_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+#[inline]
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    norm_f64(a).total_cmp(&norm_f64(b))
+}
+
+fn cmp_i128_f64(x: i128, b: f64) -> Ordering {
+    if b.is_nan() {
+        return Ordering::Less;
+    }
+    if b >= TWO_POW_127 {
+        return Ordering::Less;
+    }
+    if b < -TWO_POW_127 {
+        return Ordering::Greater;
+    }
+    let trunc = b.trunc() as i128;
+    let frac = b - b.trunc();
+    match x.cmp(&trunc) {
+        Ordering::Equal => {
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
+}
+
+const MAX_FRAC_LT_1: f64 = f64::from_bits(1.0f64.to_bits() - 1);
+
+fn split_decimal_floor(d: DecimalVal) -> (i128, f64) {
+    let scale = d.scale();
+    if scale == 0 {
+        return (d.unscaled(), 0.0);
+    }
+    if let Some(p) = 10i128.checked_pow(u32::from(scale)) {
+        let int_part = d.unscaled().div_euclid(p);
+        let rem = d.unscaled().rem_euclid(p);
+        let frac = (rem as f64 / p as f64).min(MAX_FRAC_LT_1);
+        (int_part, frac)
+    } else {
+        let v = d.to_f64();
+        let f = v.floor();
+        if f.abs() < TWO_POW_127 {
+            (f as i128, (v - f).clamp(0.0, MAX_FRAC_LT_1))
+        } else {
+            (0, 0.0)
+        }
+    }
+}
+
+fn cmp_decimal_to_int_plus_frac(d: DecimalVal, bi: i128, bf: f64) -> Ordering {
+    let (di, df) = split_decimal_floor(d);
+    match di.cmp(&bi) {
+        Ordering::Equal => cmp_f64(df, bf),
+        ord => ord,
+    }
+}
+
+fn cmp_decimal_to_f64(d: DecimalVal, b: f64) -> Ordering {
+    if b.is_nan() {
+        return Ordering::Less;
+    }
+    if b >= TWO_POW_127 {
+        return Ordering::Less;
+    }
+    if b < -TWO_POW_127 {
+        return Ordering::Greater;
+    }
+    let bf_floor = b.floor();
+    let bi = bf_floor as i128;
+    let bf = b - bf_floor;
+    cmp_decimal_to_int_plus_frac(d, bi, bf)
+}
+
+fn cmp_f64_to_int_plus_frac(f: f64, bi: i128, bf: f64) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Greater;
+    }
+    match cmp_i128_f64(bi, f) {
+        Ordering::Greater => return Ordering::Less, // f < bi <= bi + bf
+        Ordering::Equal => {
+            return if bf > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            };
+        }
+        Ordering::Less => {} // f > bi
+    }
+    if let Some(bi_plus_1) = bi.checked_add(1) {
+        match cmp_i128_f64(bi_plus_1, f) {
+            Ordering::Less | Ordering::Equal => return Ordering::Greater, // f >= bi + 1 > bi + bf
+            Ordering::Greater => {}
+        }
+    } else {
+        // bi == i128::MAX; f > bi implies f >= bi + 1 (since next f64 above 2^127-1 is 2^127)
+        return Ordering::Greater;
+    }
+    // Now bi < f < bi + 1, so |bi| < 2^52 and `bi as f64` is exact.
+    cmp_f64(f - bi as f64, bf)
+}
+
+fn add_sub_int_plus_frac(
+    ki: i128,
+    kfrac: f64,
+    of_int: i128,
+    of_frac: f64,
+    add: bool,
+    clamped_inf: RangeBoundVal,
+) -> RangeBoundVal {
+    let (mut int_part, mut frac) = if add {
+        let Some(s) = ki.checked_add(of_int) else {
+            return clamped_inf;
+        };
+        (s, kfrac + of_frac)
+    } else {
+        let Some(s) = ki.checked_sub(of_int) else {
+            return clamped_inf;
+        };
+        (s, kfrac - of_frac)
+    };
+    if frac < 0.0 {
+        let Some(s) = int_part.checked_sub(1) else {
+            return RangeBoundVal::NegInf;
+        };
+        int_part = s;
+        frac += 1.0;
+    }
+    if frac >= 1.0 {
+        let Some(s) = int_part.checked_add(1) else {
+            return RangeBoundVal::PosInf;
+        };
+        int_part = s;
+        frac -= 1.0;
+    }
+    let frac = norm_f64(frac);
+    if frac == 0.0 {
+        RangeBoundVal::NumInt(int_part)
+    } else {
+        RangeBoundVal::IntPlusFrac(int_part, frac)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RangeBoundVal {
+    NegInf,
+    PosInf,
+    NumInt(i128),
+    NumDec(DecimalVal),
+    IntPlusFrac(i128, f64),
+    NumFloat(f64),
+    DateDays(i32),
+    DateTimeUs(i128),
+    TimeUs(i128),
+}
+
+fn eval_rows_offset(
+    off: &WindowFrameOffset<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    span: Span,
+) -> Result<usize, SqlError> {
+    let WindowFrameOffset::Expr(expr) = off else {
+        return Err(SqlError::window_frame_error(
+            "ROWS window frame does not accept INTERVAL bounds",
+            Some(span),
+        ));
+    };
+    let ev = eval_expr_inner(
+        expr,
+        None,
+        EvalSource::None,
+        None,
+        ctx,
+        params,
+        "window frame",
+    )?;
+    let n = match ev {
+        EvalValue::Null => {
+            return Err(SqlError::window_frame_error(
+                "Window frame offset cannot be NULL",
+                Some(expr.span),
+            ));
+        }
+        EvalValue::Int(v) => v,
+        EvalValue::UInt(u) => i128::from(u),
+        EvalValue::Bool(b) => i128::from(b),
+        _ => {
+            return Err(SqlError::window_frame_error(
+                "ROWS window frame offset must be a non-negative integer",
+                Some(expr.span),
+            ));
+        }
+    };
+    if n < 0 {
+        return Err(SqlError::window_frame_error(
+            "Window frame offset must be non-negative",
+            Some(expr.span),
+        ));
+    }
+    Ok(usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+fn eval_range_offset(
+    off: &WindowFrameOffset<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<ResolvedRangeOffset, SqlError> {
+    match off {
+        WindowFrameOffset::Interval { amount, unit } => {
+            let ev = eval_expr_inner(
+                amount,
+                None,
+                EvalSource::None,
+                None,
+                ctx,
+                params,
+                "window frame",
+            )?;
+            if matches!(ev, EvalValue::Null) {
+                return Err(SqlError::window_frame_error(
+                    "Window frame INTERVAL offset cannot be NULL",
+                    Some(amount.span),
+                ));
+            }
+            if *unit == IntervalUnit::Second {
+                let micros = i128::from(MICROS_PER_SEC);
+                let amount_us = match &ev {
+                    EvalValue::Decimal(d) if d.unscaled() >= 0 => {
+                        let scale = u32::from(d.scale());
+                        let value = d.unscaled();
+                        if scale > 6 {
+                            value / 10_i128.pow(scale - 6)
+                        } else {
+                            value.saturating_mul(10_i128.pow(6 - scale))
+                        }
+                    }
+                    EvalValue::Float(f) if f.is_finite() && *f >= 0.0 => {
+                        (*f * micros as f64).round() as i128
+                    }
+                    EvalValue::Float32(f) if f.is_finite() && *f >= 0.0 => {
+                        (f64::from(*f) * micros as f64).round() as i128
+                    }
+                    EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
+                        return Err(SqlError::window_frame_error(
+                            "Window frame INTERVAL offset must be finite and non-negative",
+                            Some(amount.span),
+                        ));
+                    }
+                    _ => eval_to_int_arg(&ev, amount.span)?.saturating_mul(micros),
+                };
+                if amount_us < 0 {
+                    return Err(SqlError::window_frame_error(
+                        "Window frame INTERVAL offset must be non-negative",
+                        Some(amount.span),
+                    ));
+                }
+                return Ok(ResolvedRangeOffset::Interval {
+                    amount: amount_us,
+                    unit: IntervalUnit::Microsecond,
+                });
+            }
+            let n = eval_to_int_arg(&ev, amount.span).map_err(|_| {
+                SqlError::window_frame_error(
+                    "Window frame INTERVAL offset must be a non-negative integer",
+                    Some(amount.span),
+                )
+            })?;
+            if n < 0 {
+                return Err(SqlError::window_frame_error(
+                    "Window frame INTERVAL offset must be non-negative",
+                    Some(amount.span),
+                ));
+            }
+            Ok(ResolvedRangeOffset::Interval {
+                amount: n,
+                unit: *unit,
+            })
+        }
+        WindowFrameOffset::Expr(expr) => {
+            let ev = eval_expr_inner(
+                expr,
+                None,
+                EvalSource::None,
+                None,
+                ctx,
+                params,
+                "window frame",
+            )?;
+            match ev {
+                EvalValue::Null => Err(SqlError::window_frame_error(
+                    "Window frame offset cannot be NULL",
+                    Some(expr.span),
+                )),
+                EvalValue::Int(v) => {
+                    if v < 0 {
+                        return Err(SqlError::window_frame_error(
+                            "Window frame offset must be non-negative",
+                            Some(expr.span),
+                        ));
+                    }
+                    Ok(ResolvedRangeOffset::NumInt(v))
+                }
+                EvalValue::UInt(u) => Ok(ResolvedRangeOffset::NumInt(i128::from(u))),
+                EvalValue::Bool(b) => Ok(ResolvedRangeOffset::NumInt(i128::from(b))),
+                EvalValue::Decimal(d) => {
+                    if d.unscaled() < 0 {
+                        return Err(SqlError::window_frame_error(
+                            "Window frame offset must be non-negative",
+                            Some(expr.span),
+                        ));
+                    }
+                    Ok(ResolvedRangeOffset::NumDec(d))
+                }
+                EvalValue::Float32(f) => {
+                    let f64_v = f64::from(f);
+                    if !f64_v.is_finite() || f64_v < 0.0 {
+                        return Err(SqlError::window_frame_error(
+                            "Window frame offset must be finite and non-negative",
+                            Some(expr.span),
+                        ));
+                    }
+                    Ok(ResolvedRangeOffset::NumFloat(f64_v))
+                }
+                EvalValue::Float(f) => {
+                    if !f.is_finite() || f < 0.0 {
+                        return Err(SqlError::window_frame_error(
+                            "Window frame offset must be finite and non-negative",
+                            Some(expr.span),
+                        ));
+                    }
+                    Ok(ResolvedRangeOffset::NumFloat(f))
+                }
+                _ => Err(SqlError::window_frame_error(
+                    "RANGE window frame offset must be numeric",
+                    Some(expr.span),
+                )),
+            }
+        }
+    }
+}
+
+fn resolve_window_frame(
+    frame: &WindowFrame<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    span: Span,
+) -> Result<ResolvedWindowFrame, SqlError> {
+    let resolve_bound = |b: &WindowFrameBound<'_>| -> Result<ResolvedWindowBound, SqlError> {
+        Ok(match b {
+            WindowFrameBound::UnboundedPreceding => ResolvedWindowBound::UnboundedPreceding,
+            WindowFrameBound::CurrentRow => ResolvedWindowBound::CurrentRow,
+            WindowFrameBound::UnboundedFollowing => ResolvedWindowBound::UnboundedFollowing,
+            WindowFrameBound::Preceding(off) => match frame.unit {
+                WindowFrameUnit::Rows => {
+                    ResolvedWindowBound::RowsPreceding(eval_rows_offset(off, ctx, params, span)?)
+                }
+                WindowFrameUnit::Range => {
+                    ResolvedWindowBound::RangePreceding(eval_range_offset(off, ctx, params)?)
+                }
+            },
+            WindowFrameBound::Following(off) => match frame.unit {
+                WindowFrameUnit::Rows => {
+                    ResolvedWindowBound::RowsFollowing(eval_rows_offset(off, ctx, params, span)?)
+                }
+                WindowFrameUnit::Range => {
+                    ResolvedWindowBound::RangeFollowing(eval_range_offset(off, ctx, params)?)
+                }
+            },
+        })
+    };
+    Ok(ResolvedWindowFrame {
+        unit: frame.unit,
+        start: resolve_bound(&frame.start)?,
+        end: resolve_bound(&frame.end)?,
+        span,
+    })
+}
+
+fn range_key_add_sub(
+    key: &Value,
+    off: ResolvedRangeOffset,
+    dir: SortDirection,
+    is_following: bool,
+    span: Span,
+) -> Result<RangeBoundVal, SqlError> {
+    let add = matches!(
+        (dir, is_following),
+        (SortDirection::Asc, true) | (SortDirection::Desc, false)
+    );
+    let clamped_inf = if add {
+        RangeBoundVal::PosInf
+    } else {
+        RangeBoundVal::NegInf
+    };
+    match off {
+        ResolvedRangeOffset::Interval { amount, unit } => {
+            let signed_amt = if add {
+                amount
+            } else {
+                match amount.checked_neg() {
+                    Some(v) => v,
+                    None => return Ok(clamped_inf),
+                }
+            };
+            match key {
+                Value::Date(days) => {
+                    let (y, m, d) = days_to_ymd(*days);
+                    match unit {
+                        IntervalUnit::Year | IntervalUnit::Quarter | IntervalUnit::Month => {
+                            let mult: i128 = match unit {
+                                IntervalUnit::Year => 12,
+                                IntervalUnit::Quarter => 3,
+                                IntervalUnit::Month => 1,
+                                _ => unreachable!(),
+                            };
+                            let Some(delta_m) = signed_amt.checked_mul(mult) else {
+                                return Ok(clamped_inf);
+                            };
+                            let Some(total_m) =
+                                (i128::from(y) * 12 + i128::from(m - 1)).checked_add(delta_m)
+                            else {
+                                return Ok(clamped_inf);
+                            };
+                            let new_y_128 = total_m.div_euclid(12);
+                            if new_y_128 > 9999 {
+                                return Ok(RangeBoundVal::PosInf);
+                            }
+                            if new_y_128 < 1 {
+                                return Ok(RangeBoundVal::NegInf);
+                            }
+                            let new_y = new_y_128 as i32;
+                            let new_m = (total_m.rem_euclid(12) + 1) as u8;
+                            let new_d = d.min(days_in_month(new_y, new_m));
+                            Ok(ymd_to_days(new_y, new_m, new_d)
+                                .map_or(clamped_inf, RangeBoundVal::DateDays))
+                        }
+                        IntervalUnit::Day | IntervalUnit::Week => {
+                            let mult: i128 = if matches!(unit, IntervalUnit::Week) {
+                                7
+                            } else {
+                                1
+                            };
+                            let Some(delta_d) = signed_amt.checked_mul(mult) else {
+                                return Ok(clamped_inf);
+                            };
+                            let Some(new_d) = i128::from(*days).checked_add(delta_d) else {
+                                return Ok(clamped_inf);
+                            };
+                            let min_d = i128::from(ymd_to_days(1, 1, 1).expect("valid"));
+                            let max_d = i128::from(ymd_to_days(9999, 12, 31).expect("valid"));
+                            if new_d < min_d {
+                                return Ok(RangeBoundVal::NegInf);
+                            }
+                            if new_d > max_d {
+                                return Ok(RangeBoundVal::PosInf);
+                            }
+                            Ok(RangeBoundVal::DateDays(new_d as i32))
+                        }
+                        IntervalUnit::Hour
+                        | IntervalUnit::Minute
+                        | IntervalUnit::Second
+                        | IntervalUnit::Microsecond => {
+                            let mult: i128 = match unit {
+                                IntervalUnit::Microsecond => 1,
+                                IntervalUnit::Second => i128::from(MICROS_PER_SEC),
+                                IntervalUnit::Minute => 60 * i128::from(MICROS_PER_SEC),
+                                IntervalUnit::Hour => 3600 * i128::from(MICROS_PER_SEC),
+                                _ => unreachable!(),
+                            };
+                            let Some(delta_us) = signed_amt.checked_mul(mult) else {
+                                return Ok(clamped_inf);
+                            };
+                            let base_us = i128::from(*days) * i128::from(MICROS_PER_DAY);
+                            Ok(base_us
+                                .checked_add(delta_us)
+                                .map_or(clamped_inf, RangeBoundVal::DateTimeUs))
+                        }
+                    }
+                }
+                Value::DateTime(us) => {
+                    let (y, m, d, hh, mm, ss, micro) = datetime_to_ymdhms_us(*us);
+                    match unit {
+                        IntervalUnit::Year | IntervalUnit::Quarter | IntervalUnit::Month => {
+                            let mult: i128 = match unit {
+                                IntervalUnit::Year => 12,
+                                IntervalUnit::Quarter => 3,
+                                IntervalUnit::Month => 1,
+                                _ => unreachable!(),
+                            };
+                            let Some(delta_m) = signed_amt.checked_mul(mult) else {
+                                return Ok(clamped_inf);
+                            };
+                            let Some(total_m) =
+                                (i128::from(y) * 12 + i128::from(m - 1)).checked_add(delta_m)
+                            else {
+                                return Ok(clamped_inf);
+                            };
+                            let new_y_128 = total_m.div_euclid(12);
+                            if new_y_128 > 9999 {
+                                return Ok(RangeBoundVal::PosInf);
+                            }
+                            if new_y_128 < 1 {
+                                return Ok(RangeBoundVal::NegInf);
+                            }
+                            let new_y = new_y_128 as i32;
+                            let new_m = (total_m.rem_euclid(12) + 1) as u8;
+                            let new_d = d.min(days_in_month(new_y, new_m));
+                            Ok(
+                                ymdhms_us_to_datetime(new_y, new_m, new_d, hh, mm, ss, micro)
+                                    .map_or(clamped_inf, |v| {
+                                        RangeBoundVal::DateTimeUs(i128::from(v))
+                                    }),
+                            )
+                        }
+                        IntervalUnit::Day
+                        | IntervalUnit::Week
+                        | IntervalUnit::Hour
+                        | IntervalUnit::Minute
+                        | IntervalUnit::Second
+                        | IntervalUnit::Microsecond => {
+                            let mult: i128 = match unit {
+                                IntervalUnit::Microsecond => 1,
+                                IntervalUnit::Second => i128::from(MICROS_PER_SEC),
+                                IntervalUnit::Minute => 60 * i128::from(MICROS_PER_SEC),
+                                IntervalUnit::Hour => 3600 * i128::from(MICROS_PER_SEC),
+                                IntervalUnit::Day => i128::from(MICROS_PER_DAY),
+                                IntervalUnit::Week => 7 * i128::from(MICROS_PER_DAY),
+                                _ => unreachable!(),
+                            };
+                            let Some(delta_us) = signed_amt.checked_mul(mult) else {
+                                return Ok(clamped_inf);
+                            };
+                            Ok(i128::from(*us)
+                                .checked_add(delta_us)
+                                .map_or(clamped_inf, RangeBoundVal::DateTimeUs))
+                        }
+                    }
+                }
+                Value::Time(us) => {
+                    let mult: i128 = match unit {
+                        IntervalUnit::Microsecond => 1,
+                        IntervalUnit::Second => i128::from(MICROS_PER_SEC),
+                        IntervalUnit::Minute => 60 * i128::from(MICROS_PER_SEC),
+                        IntervalUnit::Hour => 3600 * i128::from(MICROS_PER_SEC),
+                        IntervalUnit::Day => i128::from(MICROS_PER_DAY),
+                        IntervalUnit::Week => 7 * i128::from(MICROS_PER_DAY),
+                        IntervalUnit::Month | IntervalUnit::Quarter | IntervalUnit::Year => {
+                            return Err(SqlError::window_frame_error(
+                                "RANGE frame on TIME does not support YEAR, QUARTER, or MONTH intervals",
+                                Some(span),
+                            ));
+                        }
+                    };
+                    let Some(delta_us) = signed_amt.checked_mul(mult) else {
+                        return Ok(clamped_inf);
+                    };
+                    Ok(i128::from(*us)
+                        .checked_add(delta_us)
+                        .map_or(clamped_inf, RangeBoundVal::TimeUs))
+                }
+                Value::TinyInt(_)
+                | Value::SmallInt(_)
+                | Value::Int(_)
+                | Value::BigInt(_)
+                | Value::UInt(_)
+                | Value::Float32(_)
+                | Value::Float(_)
+                | Value::Decimal(_)
+                | Value::Year(_)
+                | Value::Bit { .. } => Err(SqlError::window_range_numeric_type_error(
+                    "RANGE frame with numeric ORDER BY does not accept INTERVAL bounds",
+                    Some(span),
+                )),
+                _ => Err(SqlError::window_range_order_type_error(
+                    "RANGE frame ORDER BY expression must be numeric or temporal",
+                    Some(span),
+                )),
+            }
+        }
+        ResolvedRangeOffset::NumInt(_)
+        | ResolvedRangeOffset::NumDec(_)
+        | ResolvedRangeOffset::NumFloat(_) => {
+            if matches!(key, Value::Date(_) | Value::DateTime(_) | Value::Time(_)) {
+                return Err(SqlError::window_range_temporal_type_error(
+                    "RANGE frame with temporal ORDER BY requires INTERVAL bounds",
+                    Some(span),
+                ));
+            }
+            let key_int: Option<i128> = match key {
+                Value::TinyInt(v) => Some(i128::from(*v)),
+                Value::SmallInt(v) => Some(i128::from(*v)),
+                Value::Int(v) => Some(i128::from(*v)),
+                Value::BigInt(v) => Some(i128::from(*v)),
+                Value::UInt(u) => Some(i128::from(*u)),
+                Value::Year(y) => Some(i128::from(*y)),
+                Value::Bit { value, .. } => Some(i128::from(*value)),
+                _ => None,
+            };
+            if let Some(ki) = key_int {
+                return Ok(match off {
+                    ResolvedRangeOffset::NumInt(oi) => {
+                        let res = if add {
+                            ki.checked_add(oi)
+                        } else {
+                            ki.checked_sub(oi)
+                        };
+                        res.map_or(clamped_inf, RangeBoundVal::NumInt)
+                    }
+                    ResolvedRangeOffset::NumDec(od) => {
+                        let kd = DecimalVal::from_i128(ki);
+                        let res = if add {
+                            kd.checked_add(od)
+                        } else {
+                            kd.checked_sub(od)
+                        };
+                        res.map_or(clamped_inf, RangeBoundVal::NumDec)
+                    }
+                    ResolvedRangeOffset::NumFloat(of) => {
+                        if !of.is_finite() || of >= TWO_POW_127 {
+                            clamped_inf
+                        } else {
+                            let of_floor = of.floor();
+                            let of_int = of_floor as i128;
+                            let of_frac = of - of_floor;
+                            add_sub_int_plus_frac(ki, 0.0, of_int, of_frac, add, clamped_inf)
+                        }
+                    }
+                    ResolvedRangeOffset::Interval { .. } => unreachable!(),
+                });
+            }
+            match key {
+                Value::Decimal(kd) => Ok(match off {
+                    ResolvedRangeOffset::NumInt(oi) => {
+                        let od = DecimalVal::from_i128(oi);
+                        let res = if add {
+                            kd.checked_add(od)
+                        } else {
+                            kd.checked_sub(od)
+                        };
+                        res.map_or(clamped_inf, RangeBoundVal::NumDec)
+                    }
+                    ResolvedRangeOffset::NumDec(od) => {
+                        let res = if add {
+                            kd.checked_add(od)
+                        } else {
+                            kd.checked_sub(od)
+                        };
+                        res.map_or(clamped_inf, RangeBoundVal::NumDec)
+                    }
+                    ResolvedRangeOffset::NumFloat(of) => {
+                        if of == 0.0 {
+                            RangeBoundVal::NumDec(*kd)
+                        } else if !of.is_finite() || of >= TWO_POW_127 {
+                            clamped_inf
+                        } else if kd.scale() == 0 || kd.unscaled().unsigned_abs() > (1u128 << 52) {
+                            let (ki, kfrac) = split_decimal_floor(*kd);
+                            let of_floor = of.floor();
+                            add_sub_int_plus_frac(
+                                ki,
+                                kfrac,
+                                of_floor as i128,
+                                of - of_floor,
+                                add,
+                                clamped_inf,
+                            )
+                        } else {
+                            let r = if add {
+                                kd.to_f64() + of
+                            } else {
+                                kd.to_f64() - of
+                            };
+                            if !r.is_finite() {
+                                clamped_inf
+                            } else {
+                                RangeBoundVal::NumFloat(norm_f64(r))
+                            }
+                        }
+                    }
+                    ResolvedRangeOffset::Interval { .. } => unreachable!(),
+                }),
+                Value::Float32(kf) => {
+                    let kf64 = f64::from(*kf);
+                    if kf64.is_nan() {
+                        return Err(SqlError::window_frame_error(
+                            "RANGE frame offset cannot be applied to NaN",
+                            Some(span),
+                        ));
+                    }
+                    if let ResolvedRangeOffset::NumInt(oi) = off
+                        && kf64.is_finite()
+                        && kf64.abs() < TWO_POW_127
+                        && oi.unsigned_abs() > (1u128 << 52)
+                    {
+                        let kf_floor = kf64.floor();
+                        return Ok(add_sub_int_plus_frac(
+                            kf_floor as i128,
+                            kf64 - kf_floor,
+                            oi,
+                            0.0,
+                            add,
+                            clamped_inf,
+                        ));
+                    }
+                    let of64 = match off {
+                        ResolvedRangeOffset::NumInt(oi) => oi as f64,
+                        ResolvedRangeOffset::NumDec(od) => od.to_f64(),
+                        ResolvedRangeOffset::NumFloat(of) => of,
+                        ResolvedRangeOffset::Interval { .. } => unreachable!(),
+                    };
+                    let r = if add { kf64 + of64 } else { kf64 - of64 };
+                    Ok(if !r.is_finite() {
+                        clamped_inf
+                    } else {
+                        RangeBoundVal::NumFloat(norm_f64(r))
+                    })
+                }
+                Value::Float(kf) => {
+                    if kf.is_nan() {
+                        return Err(SqlError::window_frame_error(
+                            "RANGE frame offset cannot be applied to NaN",
+                            Some(span),
+                        ));
+                    }
+                    if let ResolvedRangeOffset::NumInt(oi) = off
+                        && kf.is_finite()
+                        && kf.abs() < TWO_POW_127
+                        && oi.unsigned_abs() > (1u128 << 52)
+                    {
+                        let kf_floor = kf.floor();
+                        return Ok(add_sub_int_plus_frac(
+                            kf_floor as i128,
+                            *kf - kf_floor,
+                            oi,
+                            0.0,
+                            add,
+                            clamped_inf,
+                        ));
+                    }
+                    let of64 = match off {
+                        ResolvedRangeOffset::NumInt(oi) => oi as f64,
+                        ResolvedRangeOffset::NumDec(od) => od.to_f64(),
+                        ResolvedRangeOffset::NumFloat(of) => of,
+                        ResolvedRangeOffset::Interval { .. } => unreachable!(),
+                    };
+                    let r = if add { *kf + of64 } else { *kf - of64 };
+                    Ok(if !r.is_finite() {
+                        clamped_inf
+                    } else {
+                        RangeBoundVal::NumFloat(norm_f64(r))
+                    })
+                }
+                _ => Err(SqlError::window_range_order_type_error(
+                    "RANGE frame ORDER BY expression must be numeric or temporal",
+                    Some(span),
+                )),
+            }
+        }
+    }
+}
+
+fn cmp_value_to_range_bound(val: &Value, bound: RangeBoundVal) -> Ordering {
+    match bound {
+        RangeBoundVal::NegInf => Ordering::Greater,
+        RangeBoundVal::PosInf => Ordering::Less,
+        RangeBoundVal::NumInt(b) => match val {
+            Value::TinyInt(v) => i128::from(*v).cmp(&b),
+            Value::SmallInt(v) => i128::from(*v).cmp(&b),
+            Value::Int(v) => i128::from(*v).cmp(&b),
+            Value::BigInt(v) => i128::from(*v).cmp(&b),
+            Value::UInt(u) => i128::from(*u).cmp(&b),
+            Value::Year(y) => i128::from(*y).cmp(&b),
+            Value::Bit { value, .. } => i128::from(*value).cmp(&b),
+            Value::Decimal(d) => d.cmp_numeric(DecimalVal::from_i128(b)),
+            Value::Float32(f) => cmp_i128_f64(b, f64::from(*f)).reverse(),
+            Value::Float(f) => cmp_i128_f64(b, *f).reverse(),
+            _ => Ordering::Equal,
+        },
+        RangeBoundVal::NumDec(b) => match val {
+            Value::TinyInt(v) => DecimalVal::from_i128(i128::from(*v)).cmp_numeric(b),
+            Value::SmallInt(v) => DecimalVal::from_i128(i128::from(*v)).cmp_numeric(b),
+            Value::Int(v) => DecimalVal::from_i128(i128::from(*v)).cmp_numeric(b),
+            Value::BigInt(v) => DecimalVal::from_i128(i128::from(*v)).cmp_numeric(b),
+            Value::UInt(u) => DecimalVal::from_i128(i128::from(*u)).cmp_numeric(b),
+            Value::Year(y) => DecimalVal::from_i128(i128::from(*y)).cmp_numeric(b),
+            Value::Bit { value, .. } => DecimalVal::from_i128(i128::from(*value)).cmp_numeric(b),
+            Value::Decimal(d) => d.cmp_numeric(b),
+            Value::Float32(f) => cmp_decimal_to_f64(b, f64::from(*f)).reverse(),
+            Value::Float(f) => cmp_decimal_to_f64(b, *f).reverse(),
+            _ => Ordering::Equal,
+        },
+        RangeBoundVal::IntPlusFrac(bi, bf) => {
+            let cmp_int = |v: i128| match v.cmp(&bi) {
+                Ordering::Equal => {
+                    if bf > 0.0 {
+                        Ordering::Less
+                    } else {
+                        Ordering::Equal
+                    }
+                }
+                ord => ord,
+            };
+            match val {
+                Value::TinyInt(v) => cmp_int(i128::from(*v)),
+                Value::SmallInt(v) => cmp_int(i128::from(*v)),
+                Value::Int(v) => cmp_int(i128::from(*v)),
+                Value::BigInt(v) => cmp_int(i128::from(*v)),
+                Value::UInt(u) => cmp_int(i128::from(*u)),
+                Value::Year(y) => cmp_int(i128::from(*y)),
+                Value::Bit { value, .. } => cmp_int(i128::from(*value)),
+                Value::Decimal(d) => cmp_decimal_to_int_plus_frac(*d, bi, bf),
+                Value::Float32(f) => cmp_f64_to_int_plus_frac(f64::from(*f), bi, bf),
+                Value::Float(f) => cmp_f64_to_int_plus_frac(*f, bi, bf),
+                _ => Ordering::Equal,
+            }
+        }
+        RangeBoundVal::NumFloat(b) => match val {
+            Value::TinyInt(v) => cmp_i128_f64(i128::from(*v), b),
+            Value::SmallInt(v) => cmp_i128_f64(i128::from(*v), b),
+            Value::Int(v) => cmp_i128_f64(i128::from(*v), b),
+            Value::BigInt(v) => cmp_i128_f64(i128::from(*v), b),
+            Value::UInt(u) => cmp_i128_f64(i128::from(*u), b),
+            Value::Year(y) => cmp_i128_f64(i128::from(*y), b),
+            Value::Bit { value, .. } => cmp_i128_f64(i128::from(*value), b),
+            Value::Decimal(d) => cmp_decimal_to_f64(*d, b),
+            Value::Float32(f) => cmp_f64(f64::from(*f), b),
+            Value::Float(f) => cmp_f64(*f, b),
+            _ => Ordering::Equal,
+        },
+        RangeBoundVal::DateDays(b) => match val {
+            Value::Date(d) => d.cmp(&b),
+            Value::DateTime(us) => {
+                i128::from(*us).cmp(&(i128::from(b) * i128::from(MICROS_PER_DAY)))
+            }
+            _ => Ordering::Equal,
+        },
+        RangeBoundVal::DateTimeUs(b) => match val {
+            Value::Date(d) => (i128::from(*d) * i128::from(MICROS_PER_DAY)).cmp(&b),
+            Value::DateTime(us) => i128::from(*us).cmp(&b),
+            _ => Ordering::Equal,
+        },
+        RangeBoundVal::TimeUs(b) => match val {
+            Value::Time(us) => i128::from(*us).cmp(&b),
+            _ => Ordering::Equal,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn window_frame_bounds(
-    frame: WindowFrame,
+    frame: ResolvedWindowFrame,
     i: usize,
-    len: usize,
+    items: &[(usize, Vec<Value>)],
+    dir: SortDirection,
+    nn_start: usize,
+    nn_end: usize,
     peer_lo: &[usize],
     peer_hi: &[usize],
-) -> Option<(usize, usize)> {
+) -> Result<Option<(usize, usize)>, SqlError> {
+    let len = items.len();
     if len == 0 {
-        return None;
+        return Ok(None);
     }
     match frame.unit {
         WindowFrameUnit::Rows => {
             let lo = match frame.start {
-                WindowFrameBound::UnboundedPreceding => 0,
-                WindowFrameBound::Preceding(n) => i.saturating_sub(n),
-                WindowFrameBound::CurrentRow => i,
-                WindowFrameBound::Following(n) => i.saturating_add(n),
-                WindowFrameBound::UnboundedFollowing => len,
+                ResolvedWindowBound::UnboundedPreceding => 0,
+                ResolvedWindowBound::RowsPreceding(n) => i.saturating_sub(n),
+                ResolvedWindowBound::CurrentRow => i,
+                ResolvedWindowBound::RowsFollowing(n) => i.saturating_add(n),
+                ResolvedWindowBound::UnboundedFollowing => len,
+                ResolvedWindowBound::RangePreceding(_) | ResolvedWindowBound::RangeFollowing(_) => {
+                    unreachable!()
+                }
             };
             let hi = match frame.end {
-                WindowFrameBound::UnboundedPreceding => return None,
-                WindowFrameBound::Preceding(n) => {
+                ResolvedWindowBound::UnboundedPreceding => return Ok(None),
+                ResolvedWindowBound::RowsPreceding(n) => {
                     if i >= n {
                         i - n
                     } else {
-                        return None;
+                        return Ok(None);
                     }
                 }
-                WindowFrameBound::CurrentRow => i,
-                WindowFrameBound::Following(n) => i.saturating_add(n).min(len - 1),
-                WindowFrameBound::UnboundedFollowing => len - 1,
+                ResolvedWindowBound::CurrentRow => i,
+                ResolvedWindowBound::RowsFollowing(n) => i.saturating_add(n).min(len - 1),
+                ResolvedWindowBound::UnboundedFollowing => len - 1,
+                ResolvedWindowBound::RangePreceding(_) | ResolvedWindowBound::RangeFollowing(_) => {
+                    unreachable!()
+                }
             };
-            if lo >= len || lo > hi {
+            Ok(if lo >= len || lo > hi {
                 None
             } else {
                 Some((lo, hi))
-            }
+            })
         }
         WindowFrameUnit::Range => {
+            let has_finite = matches!(
+                frame.start,
+                ResolvedWindowBound::RangePreceding(_) | ResolvedWindowBound::RangeFollowing(_)
+            ) || matches!(
+                frame.end,
+                ResolvedWindowBound::RangePreceding(_) | ResolvedWindowBound::RangeFollowing(_)
+            );
+            if !has_finite {
+                let lo = match frame.start {
+                    ResolvedWindowBound::UnboundedPreceding => 0,
+                    ResolvedWindowBound::CurrentRow => peer_lo[i],
+                    ResolvedWindowBound::UnboundedFollowing => len,
+                    _ => unreachable!(),
+                };
+                let hi = match frame.end {
+                    ResolvedWindowBound::UnboundedPreceding => return Ok(None),
+                    ResolvedWindowBound::CurrentRow => peer_hi[i],
+                    ResolvedWindowBound::UnboundedFollowing => len - 1,
+                    _ => unreachable!(),
+                };
+                return Ok(if lo >= len || lo > hi {
+                    None
+                } else {
+                    Some((lo, hi))
+                });
+            }
+            let key = &items[i].1[0];
+            let is_nan = matches!(key, Value::Float(f) if f.is_nan())
+                || matches!(key, Value::Float32(f) if f.is_nan());
+            if matches!(key, Value::Null) || is_nan {
+                let lo = match frame.start {
+                    ResolvedWindowBound::UnboundedPreceding => 0,
+                    ResolvedWindowBound::UnboundedFollowing => len,
+                    _ => peer_lo[i],
+                };
+                let hi = match frame.end {
+                    ResolvedWindowBound::UnboundedPreceding => return Ok(None),
+                    ResolvedWindowBound::UnboundedFollowing => len - 1,
+                    _ => peer_hi[i],
+                };
+                return Ok(if lo >= len || lo > hi {
+                    None
+                } else {
+                    Some((lo, hi))
+                });
+            }
+            let nn = &items[nn_start..nn_end];
             let lo = match frame.start {
-                WindowFrameBound::UnboundedPreceding => 0,
-                WindowFrameBound::CurrentRow => peer_lo[i],
-                WindowFrameBound::UnboundedFollowing => len,
-                WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_) => peer_lo[i],
+                ResolvedWindowBound::UnboundedPreceding => 0,
+                ResolvedWindowBound::UnboundedFollowing => len,
+                ResolvedWindowBound::CurrentRow => peer_lo[i],
+                ResolvedWindowBound::RangePreceding(off) => {
+                    let sb = range_key_add_sub(key, off, dir, false, frame.span)?;
+                    let rel = match dir {
+                        SortDirection::Asc => nn.partition_point(|it| {
+                            cmp_value_to_range_bound(&it.1[0], sb) == Ordering::Less
+                        }),
+                        SortDirection::Desc => nn.partition_point(|it| {
+                            cmp_value_to_range_bound(&it.1[0], sb) == Ordering::Greater
+                        }),
+                    };
+                    if rel < nn.len() {
+                        nn_start + rel
+                    } else if dir == SortDirection::Desc
+                        && frame.end.is_unbounded_following()
+                        && nn_end < len
+                    {
+                        nn_end
+                    } else {
+                        len
+                    }
+                }
+                ResolvedWindowBound::RangeFollowing(off) => {
+                    let sb = range_key_add_sub(key, off, dir, true, frame.span)?;
+                    let rel = match dir {
+                        SortDirection::Asc => nn.partition_point(|it| {
+                            cmp_value_to_range_bound(&it.1[0], sb) == Ordering::Less
+                        }),
+                        SortDirection::Desc => nn.partition_point(|it| {
+                            cmp_value_to_range_bound(&it.1[0], sb) == Ordering::Greater
+                        }),
+                    };
+                    if rel < nn.len() {
+                        nn_start + rel
+                    } else if dir == SortDirection::Desc
+                        && frame.end.is_unbounded_following()
+                        && nn_end < len
+                    {
+                        nn_end
+                    } else {
+                        len
+                    }
+                }
+                ResolvedWindowBound::RowsPreceding(_) | ResolvedWindowBound::RowsFollowing(_) => {
+                    unreachable!()
+                }
             };
             let hi = match frame.end {
-                WindowFrameBound::UnboundedPreceding => return None,
-                WindowFrameBound::CurrentRow => peer_hi[i],
-                WindowFrameBound::UnboundedFollowing => len - 1,
-                WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_) => peer_hi[i],
+                ResolvedWindowBound::UnboundedPreceding => return Ok(None),
+                ResolvedWindowBound::UnboundedFollowing => len - 1,
+                ResolvedWindowBound::CurrentRow => peer_hi[i],
+                ResolvedWindowBound::RangePreceding(off) => {
+                    let eb = range_key_add_sub(key, off, dir, false, frame.span)?;
+                    let rel = match dir {
+                        SortDirection::Asc => nn.partition_point(|it| {
+                            cmp_value_to_range_bound(&it.1[0], eb) != Ordering::Greater
+                        }),
+                        SortDirection::Desc => nn.partition_point(|it| {
+                            cmp_value_to_range_bound(&it.1[0], eb) != Ordering::Less
+                        }),
+                    };
+                    if rel > 0 {
+                        nn_start + rel - 1
+                    } else if dir == SortDirection::Asc
+                        && frame.start.is_unbounded_preceding()
+                        && nn_start > 0
+                    {
+                        nn_start - 1
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                ResolvedWindowBound::RangeFollowing(off) => {
+                    let eb = range_key_add_sub(key, off, dir, true, frame.span)?;
+                    let rel = match dir {
+                        SortDirection::Asc => nn.partition_point(|it| {
+                            cmp_value_to_range_bound(&it.1[0], eb) != Ordering::Greater
+                        }),
+                        SortDirection::Desc => nn.partition_point(|it| {
+                            cmp_value_to_range_bound(&it.1[0], eb) != Ordering::Less
+                        }),
+                    };
+                    if rel > 0 {
+                        nn_start + rel - 1
+                    } else if dir == SortDirection::Asc
+                        && frame.start.is_unbounded_preceding()
+                        && nn_start > 0
+                    {
+                        nn_start - 1
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                ResolvedWindowBound::RowsPreceding(_) | ResolvedWindowBound::RowsFollowing(_) => {
+                    unreachable!()
+                }
             };
-            if lo >= len || lo > hi {
+            Ok(if lo >= len || lo > hi {
                 None
             } else {
                 Some((lo, hi))
-            }
+            })
         }
     }
 }
@@ -26945,6 +30408,29 @@ fn evaluate_windows<'a>(
         let ExprKind::Window { func, args, over } = &win_expr.kind else {
             unreachable!();
         };
+        // Validate and evaluate frame offsets once per window expression even when `n == 0`
+        // or on ranking/offset functions, so invalid offsets always fail and side-effecting
+        // expressions (e.g. `@n := @n + 1`) are not re-evaluated once per partition.
+        let effective_frame = match &over.frame {
+            Some(f) => resolve_window_frame(f, ctx, params, win_expr.span)?,
+            None => {
+                if over.order_by.is_empty() {
+                    ResolvedWindowFrame {
+                        unit: WindowFrameUnit::Range,
+                        start: ResolvedWindowBound::UnboundedPreceding,
+                        end: ResolvedWindowBound::UnboundedFollowing,
+                        span: win_expr.span,
+                    }
+                } else {
+                    ResolvedWindowFrame {
+                        unit: WindowFrameUnit::Range,
+                        start: ResolvedWindowBound::UnboundedPreceding,
+                        end: ResolvedWindowBound::CurrentRow,
+                        span: win_expr.span,
+                    }
+                }
+            }
+        };
         let mut out_vals = vec![Value::Null; n];
         if n == 0 {
             values.insert(expr_ptr_key(win_expr), out_vals);
@@ -27181,19 +30667,19 @@ fn evaluate_windows<'a>(
                 | WindowFunc::Avg
                 | WindowFunc::Min
                 | WindowFunc::Max => {
-                    let effective_frame = over.frame.unwrap_or(if over.order_by.is_empty() {
-                        WindowFrame {
-                            unit: WindowFrameUnit::Range,
-                            start: WindowFrameBound::UnboundedPreceding,
-                            end: WindowFrameBound::UnboundedFollowing,
-                        }
+                    let order_dir = over
+                        .order_by
+                        .first()
+                        .map_or(SortDirection::Asc, |o| o.direction);
+                    let (nn_start, nn_end) = if over.order_by.is_empty() {
+                        (0, len)
+                    } else if order_dir == SortDirection::Asc {
+                        let s = items.partition_point(|it| matches!(it.1[0], Value::Null));
+                        (s, len)
                     } else {
-                        WindowFrame {
-                            unit: WindowFrameUnit::Range,
-                            start: WindowFrameBound::UnboundedPreceding,
-                            end: WindowFrameBound::CurrentRow,
-                        }
-                    });
+                        let e = items.partition_point(|it| !matches!(it.1[0], Value::Null));
+                        (0, e)
+                    };
 
                     let mut peer_lo = vec![0usize; len];
                     let mut peer_hi = vec![len.saturating_sub(1); len];
@@ -27218,11 +30704,9 @@ fn evaluate_windows<'a>(
                         }
                     }
 
-                    let is_full_partition = effective_frame.start
-                        == WindowFrameBound::UnboundedPreceding
-                        && effective_frame.end == WindowFrameBound::UnboundedFollowing;
-                    let is_prefix_frame =
-                        effective_frame.start == WindowFrameBound::UnboundedPreceding;
+                    let is_full_partition = effective_frame.start.is_unbounded_preceding()
+                        && effective_frame.end.is_unbounded_following();
+                    let is_prefix_frame = effective_frame.start.is_unbounded_preceding();
 
                     match func {
                         WindowFunc::CountStar => {
@@ -27233,10 +30717,13 @@ fn evaluate_windows<'a>(
                                 let cnt = window_frame_bounds(
                                     effective_frame,
                                     i,
-                                    len,
+                                    &items,
+                                    order_dir,
+                                    nn_start,
+                                    nn_end,
                                     &peer_lo,
                                     &peer_hi,
-                                )
+                                )?
                                 .map_or(0i64, |(lo, hi)| (hi - lo + 1) as i64);
                                 out_vals[items[i].0] = Value::BigInt(cnt);
                             }
@@ -27279,10 +30766,13 @@ fn evaluate_windows<'a>(
                                         out_vals[items[i].0] = window_frame_bounds(
                                             effective_frame,
                                             i,
-                                            len,
+                                            &items,
+                                            order_dir,
+                                            nn_start,
+                                            nn_end,
                                             &peer_lo,
                                             &peer_hi,
-                                        )
+                                        )?
                                         .map_or(Value::Null, |(lo, _)| part_vals[lo].clone());
                                     }
                                 }
@@ -27294,10 +30784,13 @@ fn evaluate_windows<'a>(
                                         out_vals[items[i].0] = window_frame_bounds(
                                             effective_frame,
                                             i,
-                                            len,
+                                            &items,
+                                            order_dir,
+                                            nn_start,
+                                            nn_end,
                                             &peer_lo,
                                             &peer_hi,
-                                        )
+                                        )?
                                         .map_or(Value::Null, |(_, hi)| part_vals[hi].clone());
                                     }
                                 }
@@ -27318,16 +30811,16 @@ fn evaluate_windows<'a>(
                                         let cnt = window_frame_bounds(
                                             effective_frame,
                                             i,
-                                            len,
+                                            &items,
+                                            order_dir,
+                                            nn_start,
+                                            nn_end,
                                             &peer_lo,
                                             &peer_hi,
-                                        )
-                                        .map_or(
-                                            0i64,
-                                            |(lo, hi)| {
-                                                prefix_non_null[hi + 1] - prefix_non_null[lo]
-                                            },
-                                        );
+                                        )?
+                                        .map_or(0i64, |(lo, hi)| {
+                                            prefix_non_null[hi + 1] - prefix_non_null[lo]
+                                        });
                                         out_vals[items[i].0] = Value::BigInt(cnt);
                                     }
                                 }
@@ -27367,10 +30860,13 @@ fn evaluate_windows<'a>(
                                             if let Some((lo, hi)) = window_frame_bounds(
                                                 effective_frame,
                                                 i,
-                                                len,
+                                                &items,
+                                                order_dir,
+                                                nn_start,
+                                                nn_end,
                                                 &peer_lo,
                                                 &peer_hi,
-                                            ) {
+                                            )? {
                                                 debug_assert_eq!(lo, 0);
                                                 while next_idx <= hi {
                                                     if (next_idx & 0xFF) == 0 {
@@ -27410,15 +30906,21 @@ fn evaluate_windows<'a>(
                                             if let Some((lo, hi)) = window_frame_bounds(
                                                 effective_frame,
                                                 i,
-                                                len,
+                                                &items,
+                                                order_dir,
+                                                nn_start,
+                                                nn_end,
                                                 &peer_lo,
                                                 &peer_hi,
-                                            ) {
+                                            )? {
                                                 let best = if prev_bounds == Some((lo, hi)) {
                                                     prev_best
                                                 } else {
                                                     let target_hi = hi + 1;
-                                                    if lo >= swag.win_hi {
+                                                    if lo < swag.win_lo
+                                                        || lo >= swag.win_hi
+                                                        || target_hi < swag.win_hi
+                                                    {
                                                         swag.clear_at(lo);
                                                     } else {
                                                         while swag.win_lo < lo {
@@ -27452,13 +30954,12 @@ fn evaluate_windows<'a>(
                                                         part_vals[idx].clone()
                                                     });
                                             } else {
+                                                prev_bounds = None;
+                                                prev_best = None;
                                                 out_vals[items[i].0] = Value::Null;
                                             }
                                         }
                                     } else {
-                                        // Mixed Decimal + Float partition: sql_cmp_values is not
-                                        // transitive across Decimal::to_f64 ties, so evaluate each
-                                        // sliding frame strictly left-to-right.
                                         let mut prev_bounds: Option<(usize, usize)> = None;
                                         let mut prev_best: Option<usize> = None;
                                         for i in 0..len {
@@ -27468,10 +30969,13 @@ fn evaluate_windows<'a>(
                                             if let Some((lo, hi)) = window_frame_bounds(
                                                 effective_frame,
                                                 i,
-                                                len,
+                                                &items,
+                                                order_dir,
+                                                nn_start,
+                                                nn_end,
                                                 &peer_lo,
                                                 &peer_hi,
-                                            ) {
+                                            )? {
                                                 let best = if prev_bounds == Some((lo, hi)) {
                                                     prev_best
                                                 } else {
@@ -27499,6 +31003,8 @@ fn evaluate_windows<'a>(
                                                         part_vals[idx].clone()
                                                     });
                                             } else {
+                                                prev_bounds = None;
+                                                prev_best = None;
                                                 out_vals[items[i].0] = Value::Null;
                                             }
                                         }
@@ -27579,10 +31085,13 @@ fn evaluate_windows<'a>(
                                     let val = if let Some((lo, hi)) = window_frame_bounds(
                                         effective_frame,
                                         i,
-                                        len,
+                                        &items,
+                                        order_dir,
+                                        nn_start,
+                                        nn_end,
                                         &peer_lo,
                                         &peer_hi,
-                                    ) {
+                                    )? {
                                         debug_assert_eq!(lo, 0);
                                         if prev_bounds == Some((lo, hi)) {
                                             prev_val.clone()
@@ -27606,6 +31115,7 @@ fn evaluate_windows<'a>(
                                             v
                                         }
                                     } else {
+                                        prev_bounds = None;
                                         Value::Null
                                     };
                                     out_vals[items[i].0] = val;
@@ -27622,15 +31132,21 @@ fn evaluate_windows<'a>(
                                     let val = if let Some((lo, hi)) = window_frame_bounds(
                                         effective_frame,
                                         i,
-                                        len,
+                                        &items,
+                                        order_dir,
+                                        nn_start,
+                                        nn_end,
                                         &peer_lo,
                                         &peer_hi,
-                                    ) {
+                                    )? {
                                         if prev_bounds == Some((lo, hi)) {
                                             prev_val.clone()
                                         } else {
                                             let target_hi = hi + 1;
-                                            if lo >= swag.win_hi {
+                                            if lo < swag.win_lo
+                                                || lo >= swag.win_hi
+                                                || target_hi < swag.win_hi
+                                            {
                                                 swag.clear_at(lo);
                                             } else {
                                                 while swag.win_lo < lo {
@@ -27663,14 +31179,12 @@ fn evaluate_windows<'a>(
                                             v
                                         }
                                     } else {
+                                        prev_bounds = None;
                                         Value::Null
                                     };
                                     out_vals[items[i].0] = val;
                                 }
                             } else {
-                                // Non-associative IEEE-754 floats or huge decimals near overflow:
-                                // evaluate each sliding frame strictly left-to-right so rounding
-                                // and overflow semantics match ordered evaluation exactly.
                                 let mut prev_bounds: Option<(usize, usize)> = None;
                                 let mut prev_val = Value::Null;
                                 for i in 0..len {
@@ -27680,10 +31194,13 @@ fn evaluate_windows<'a>(
                                     let val = if let Some((lo, hi)) = window_frame_bounds(
                                         effective_frame,
                                         i,
-                                        len,
+                                        &items,
+                                        order_dir,
+                                        nn_start,
+                                        nn_end,
                                         &peer_lo,
                                         &peer_hi,
-                                    ) {
+                                    )? {
                                         if prev_bounds == Some((lo, hi)) {
                                             prev_val.clone()
                                         } else {
@@ -27703,6 +31220,7 @@ fn evaluate_windows<'a>(
                                             v
                                         }
                                     } else {
+                                        prev_bounds = None;
                                         Value::Null
                                     };
                                     out_vals[items[i].0] = val;
@@ -27742,6 +31260,16 @@ fn eval_expanded_row(
                 }
                 BaseEvalSource::None => Value::Null,
             },
+            ExpandedSelectKind::Coalesced(cc_idx) => {
+                let globals = &scope.coalesced_cols[cc_idx].phys_globals;
+                match src.base() {
+                    BaseEvalSource::Row(r) => eval_coalesced_ref(r, globals).clone(),
+                    BaseEvalSource::Group(rows) => rows
+                        .first()
+                        .map_or(Value::Null, |r| eval_coalesced_ref(r, globals).clone()),
+                    BaseEvalSource::None => Value::Null,
+                }
+            }
             ExpandedSelectKind::Expr(e) => eval_projected_with_subq(
                 e,
                 Some(scope),
@@ -27988,6 +31516,7 @@ fn order_by_item_is_base_col(
     {
         return match alias_item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => g_idx == expected_col,
+            ExpandedSelectKind::Coalesced(_) => false,
             ExpandedSelectKind::Expr(e) => {
                 if let ExprKind::Column {
                     schema: es,
@@ -28752,15 +32281,24 @@ fn collect_table_needed_without_where_filter(
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
                 record_global_col(g_idx, scope, &mut all_needed);
             }
+            ExpandedSelectKind::Coalesced(cc_idx) => {
+                for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                    all_needed[ti].insert(li);
+                }
+            }
             ExpandedSelectKind::Expr(e) => {
                 record_expr_deps_with_aliases(e, scope, None, &mut all_needed);
             }
         }
     }
+    record_using_cond_deps(scope, &mut all_needed);
     let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
-        record_lateral_join_deps(j_idx, j, scope, &mut all_needed);
         let t_idx = j_idx + 1;
+        if j.is_comma {
+            chain_t0 = t_idx;
+        }
+        record_lateral_join_deps(j_idx, j, chain_t0, scope, &mut all_needed);
         if j.is_comma {
             chain_t0 = t_idx;
             continue;
@@ -28802,15 +32340,24 @@ fn collect_inner_needed_without_this_on(
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
                 record_global_col(g_idx, scope, &mut all_needed);
             }
+            ExpandedSelectKind::Coalesced(cc_idx) => {
+                for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                    all_needed[ti].insert(li);
+                }
+            }
             ExpandedSelectKind::Expr(e) => {
                 record_expr_deps_with_aliases(e, scope, None, &mut all_needed);
             }
         }
     }
+    record_using_cond_deps(scope, &mut all_needed);
     let mut chain_t0 = 0usize;
     for (j_idx, j) in stmt.joins.iter().enumerate() {
-        record_lateral_join_deps(j_idx, j, scope, &mut all_needed);
         let t_idx = j_idx + 1;
+        if j.is_comma {
+            chain_t0 = t_idx;
+        }
+        record_lateral_join_deps(j_idx, j, chain_t0, scope, &mut all_needed);
         if j.is_comma {
             chain_t0 = t_idx;
             continue;
@@ -28971,6 +32518,7 @@ fn resolve_col_or_alias_global(
     {
         return match item.kind {
             ExpandedSelectKind::ColumnGlobal(g_idx) => Some(g_idx),
+            ExpandedSelectKind::Coalesced(_) => None,
             ExpandedSelectKind::Expr(e) => {
                 if let ExprKind::Column {
                     schema: es,
@@ -29034,6 +32582,7 @@ fn try_execute_streaming_group_by(
             ExpandedSelectKind::ColumnGlobal(g_idx) => {
                 specs.push(StreamProjSpec::FirstCol(g_idx));
             }
+            ExpandedSelectKind::Coalesced(_) => return Ok(None),
             ExpandedSelectKind::Expr(e) => match &e.kind {
                 ExprKind::Aggregate {
                     func: AggFunc::CountStar,
@@ -32608,22 +36157,48 @@ fn explain_select_rows(
                     && let TableSource::Derived(ref qb) = stmt.joins[step.join_idx].table.source
                 {
                     let derived_id = *next_id;
-                    let prefix_scope = on_clause_scope(&plan.scope, 0..=step.join_idx);
-                    let lat_outer = OuterScope::Scope {
-                        scope: prefix_scope.as_ref(),
-                        parent: outer,
+                    let join_ref = &stmt.joins[step.join_idx];
+                    let lat_chain_t0 = stmt.joins[..=step.join_idx]
+                        .iter()
+                        .enumerate()
+                        .rfind(|(_, jc)| jc.is_comma)
+                        .map_or(0, |(idx, _)| idx + 1);
+                    let mut sub_rows = if join_ref.join_type == JoinType::Right && lat_chain_t0 == 0
+                    {
+                        explain_query_body_rows(
+                            store,
+                            qb,
+                            next_id,
+                            "DEPENDENT DERIVED",
+                            outer,
+                            active_ctes,
+                            ctx,
+                            params,
+                            depth + 1,
+                        )?
+                    } else {
+                        let end = if join_ref.join_type == JoinType::Right {
+                            lat_chain_t0 - 1
+                        } else {
+                            step.join_idx
+                        };
+                        let prefix_scope = on_clause_scope(&plan.scope, 0..=end);
+                        let lat_outer = OuterScope::Scope {
+                            scope: prefix_scope.as_ref(),
+                            parent: outer,
+                        };
+                        explain_query_body_rows(
+                            store,
+                            qb,
+                            next_id,
+                            "DEPENDENT DERIVED",
+                            Some(&lat_outer),
+                            active_ctes,
+                            ctx,
+                            params,
+                            depth + 1,
+                        )?
                     };
-                    let mut sub_rows = explain_query_body_rows(
-                        store,
-                        qb,
-                        next_id,
-                        "DEPENDENT DERIVED",
-                        Some(&lat_outer),
-                        active_ctes,
-                        ctx,
-                        params,
-                        depth + 1,
-                    )?;
                     lateral_derived_rows.append(&mut sub_rows);
                     format!("<derived{derived_id}>")
                 } else {
@@ -32778,7 +36353,7 @@ fn explain_query_body_rows(
             };
             let mut branch_ids = Vec::with_capacity(1 + u.branches.len());
             branch_ids.push(*next_id);
-            let mut out = explain_select_rows(
+            let mut out = explain_query_body_rows(
                 store,
                 &u.first,
                 next_id,
@@ -32791,11 +36366,16 @@ fn explain_query_body_rows(
             )?;
             for branch in &u.branches {
                 branch_ids.push(*next_id);
-                let mut part = explain_select_rows(
+                let label = match branch.op {
+                    SetOpKind::Union => "UNION",
+                    SetOpKind::Intersect => "INTERSECT",
+                    SetOpKind::Except => "EXCEPT",
+                };
+                let mut part = explain_query_body_rows(
                     store,
-                    &branch.select,
+                    &branch.body,
                     next_id,
-                    "UNION",
+                    label,
                     outer,
                     active_ctes,
                     ctx,
@@ -32809,7 +36389,10 @@ fn explain_query_body_rows(
                     explain_cte_list(store, &u.ctes, next_id, outer, ctes, ctx, params, depth)?;
                 out.append(&mut cte_rows);
             }
-            if u.branches.iter().any(|b| !b.all) {
+            if u.branches
+                .iter()
+                .any(|b| b.op != SetOpKind::Union || !b.all)
+            {
                 let mut union_table = String::from("<union");
                 for (i, bid) in branch_ids.iter().enumerate() {
                     if i > 0 {
@@ -33002,12 +36585,12 @@ fn build_select_plan_tree(
         }
         let has_agg = expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_aggregate(e),
-            ExpandedSelectKind::ColumnGlobal(_) => false,
+            ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
         }) || stmt.having.as_ref().is_some_and(expr_has_aggregate)
             || stmt.order_by.iter().any(|ob| expr_has_aggregate(&ob.expr));
         let has_window = expanded.iter().any(|it| match it.kind {
             ExpandedSelectKind::Expr(e) => expr_has_window(e),
-            ExpandedSelectKind::ColumnGlobal(_) => false,
+            ExpandedSelectKind::ColumnGlobal(_) | ExpandedSelectKind::Coalesced(_) => false,
         }) || stmt.order_by.iter().any(|ob| expr_has_window(&ob.expr));
 
         let mut node = PlanNode::new("Rows fetched before execution", 0.0, 1.0)
@@ -34177,40 +37760,94 @@ fn build_union_plan_tree(
     let root_id = *next_id;
 
     let mut branch_nodes = Vec::with_capacity(1 + u.branches.len());
-    branch_nodes.push(build_select_plan_tree(
-        store,
-        &u.first,
-        next_id,
-        first_select_type,
-        None,
-        active_ctes,
-        ctx,
-        params,
-        depth,
-        telemetry.and_then(|t| t.branches.first()),
-    )?);
-    for (b_idx, branch) in u.branches.iter().enumerate() {
-        branch_nodes.push(build_select_plan_tree(
+    branch_nodes.push(match u.first.as_ref() {
+        QueryBody::Select(sel) => build_select_plan_tree(
             store,
-            &branch.select,
+            sel,
             next_id,
-            "UNION",
+            first_select_type,
             None,
             active_ctes,
             ctx,
             params,
             depth,
-            telemetry.and_then(|t| t.branches.get(b_idx + 1)),
-        )?);
+            telemetry.and_then(|t| t.branches.first()),
+        )?,
+        QueryBody::Union(sub) => build_union_plan_tree(
+            store,
+            sub,
+            next_id,
+            first_select_type,
+            active_ctes,
+            ctx,
+            params,
+            depth,
+            None,
+        )?,
+    });
+    for (b_idx, branch) in u.branches.iter().enumerate() {
+        let label = match branch.op {
+            SetOpKind::Union => "UNION",
+            SetOpKind::Intersect => "INTERSECT",
+            SetOpKind::Except => "EXCEPT",
+        };
+        branch_nodes.push(match &branch.body {
+            QueryBody::Select(sel) => build_select_plan_tree(
+                store,
+                sel,
+                next_id,
+                label,
+                None,
+                active_ctes,
+                ctx,
+                params,
+                depth,
+                telemetry.and_then(|t| t.branches.get(b_idx + 1)),
+            )?,
+            QueryBody::Union(sub) => build_union_plan_tree(
+                store,
+                sub,
+                next_id,
+                label,
+                active_ctes,
+                ctx,
+                params,
+                depth,
+                None,
+            )?,
+        });
     }
 
-    let is_distinct = u.branches.iter().any(|b| !b.all);
+    let is_distinct = u
+        .branches
+        .iter()
+        .any(|b| b.op != SetOpKind::Union || !b.all);
     let total_cost: f64 = branch_nodes.iter().map(|n| n.cost).sum();
     let total_rows: f64 = branch_nodes.iter().map(|n| n.est_rows).sum();
-    let union_op = if is_distinct {
-        "Union distinct"
+    let all_union = u.branches.iter().all(|b| b.op == SetOpKind::Union);
+    let all_intersect = u.branches.iter().all(|b| b.op == SetOpKind::Intersect);
+    let all_except = u.branches.iter().all(|b| b.op == SetOpKind::Except);
+    let any_distinct = u.branches.iter().any(|b| !b.all);
+    let union_op = if all_union {
+        if any_distinct {
+            "Union distinct"
+        } else {
+            "Union all"
+        }
+    } else if all_intersect {
+        if any_distinct {
+            "Intersect distinct"
+        } else {
+            "Intersect all"
+        }
+    } else if all_except {
+        if any_distinct {
+            "Except distinct"
+        } else {
+            "Except all"
+        }
     } else {
-        "Union all"
+        "Set operation"
     };
     let mut node = PlanNode::new(union_op, total_cost + total_rows * 0.1, total_rows)
         .with_actual_opt(telemetry.map(|t| t.union_op.to_actual_stats()))
@@ -34475,6 +38112,7 @@ fn check_expr_disallowed_constructs(
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
         | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. }
         | ExprKind::Aggregate { .. }
         | ExprKind::GroupConcat { .. }
         | ExprKind::Window { .. }
@@ -34780,7 +38418,7 @@ fn collect_query_body_wildcard_rewrites(
                 )?)
             };
             let active_ctes = owned_ctes.as_ref().or(outer_ctes);
-            collect_select_wildcard_rewrites(
+            collect_query_body_wildcard_rewrites(
                 store,
                 &u.first,
                 ctx,
@@ -34792,9 +38430,9 @@ fn collect_query_body_wildcard_rewrites(
                 replacements,
             )?;
             for branch in &u.branches {
-                collect_select_wildcard_rewrites(
+                collect_query_body_wildcard_rewrites(
                     store,
-                    &branch.select,
+                    &branch.body,
                     ctx,
                     outer,
                     active_ctes,
@@ -34882,7 +38520,8 @@ fn collect_expr_subquery_wildcard_rewrites(
             false,
             replacements,
         ),
-        ExprKind::InSubquery { expr, query, .. } => {
+        ExprKind::InSubquery { expr, query, .. }
+        | ExprKind::QuantifiedSubquery { expr, query, .. } => {
             collect_expr_subquery_wildcard_rewrites(
                 store,
                 expr,
@@ -35204,6 +38843,20 @@ fn collect_expr_subquery_wildcard_rewrites(
                     replacements,
                 )?;
             }
+            if let Some(ref f) = over.frame {
+                for oe in f.offset_exprs().into_iter().flatten() {
+                    collect_expr_subquery_wildcard_rewrites(
+                        store,
+                        oe,
+                        ctx,
+                        outer,
+                        active_ctes,
+                        depth,
+                        qualify_db,
+                        replacements,
+                    )?;
+                }
+            }
             Ok(())
         }
         ExprKind::GroupConcat {
@@ -35370,22 +39023,46 @@ fn collect_select_wildcard_rewrites(
                 if j.table.lateral
                     && let Some(ref sc) = scope_opt
                 {
-                    let prefix_scope = on_clause_scope(sc, 0..=j_idx);
-                    let lat_outer = OuterScope::Scope {
-                        scope: prefix_scope.as_ref(),
-                        parent: outer,
-                    };
-                    collect_query_body_wildcard_rewrites(
-                        store,
-                        sub,
-                        ctx,
-                        Some(&lat_outer),
-                        active_ctes,
-                        depth + 1,
-                        qualify_db,
-                        false,
-                        replacements,
-                    )?;
+                    let lat_chain_t0 = sel.joins[..=j_idx]
+                        .iter()
+                        .enumerate()
+                        .rfind(|(_, jc)| jc.is_comma)
+                        .map_or(0, |(idx, _)| idx + 1);
+                    if j.join_type == JoinType::Right && lat_chain_t0 == 0 {
+                        collect_query_body_wildcard_rewrites(
+                            store,
+                            sub,
+                            ctx,
+                            outer,
+                            active_ctes,
+                            depth + 1,
+                            qualify_db,
+                            false,
+                            replacements,
+                        )?;
+                    } else {
+                        let end = if j.join_type == JoinType::Right {
+                            lat_chain_t0 - 1
+                        } else {
+                            j_idx
+                        };
+                        let prefix_scope = on_clause_scope(sc, 0..=end);
+                        let lat_outer = OuterScope::Scope {
+                            scope: prefix_scope.as_ref(),
+                            parent: outer,
+                        };
+                        collect_query_body_wildcard_rewrites(
+                            store,
+                            sub,
+                            ctx,
+                            Some(&lat_outer),
+                            active_ctes,
+                            depth + 1,
+                            qualify_db,
+                            false,
+                            replacements,
+                        )?;
+                    }
                 } else {
                     collect_query_body_wildcard_rewrites(
                         store,
@@ -35450,10 +39127,49 @@ fn collect_select_wildcard_rewrites(
                 };
                 match table {
                     None => {
-                        for bt in &scope.tables {
-                            let qtbl = format_table_qual(bt);
-                            for col in &bt.schema.columns {
-                                cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
+                        if !scope.star_layout.is_empty() {
+                            for entry in &scope.star_layout {
+                                match entry {
+                                    StarColEntry::Physical {
+                                        table_idx,
+                                        local_idx,
+                                        ..
+                                    } => {
+                                        let bt = &scope.tables[*table_idx];
+                                        let col = &bt.schema.columns[*local_idx];
+                                        let qtbl = format_table_qual(bt);
+                                        cols_sql
+                                            .push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
+                                    }
+                                    StarColEntry::Coalesced(cc_idx) => {
+                                        let cc = &scope.coalesced_cols[*cc_idx];
+                                        let args: Vec<String> = cc
+                                            .phys_locs
+                                            .iter()
+                                            .map(|&(ti, li)| {
+                                                let bt = &scope.tables[ti];
+                                                let col = &bt.schema.columns[li];
+                                                format!(
+                                                    "{}.{}",
+                                                    format_table_qual(bt),
+                                                    quote_sql_ident(&col.name)
+                                                )
+                                            })
+                                            .collect();
+                                        cols_sql.push(format!(
+                                            "COALESCE({}) AS {}",
+                                            args.join(", "),
+                                            quote_sql_ident(&cc.name)
+                                        ));
+                                    }
+                                }
+                            }
+                        } else {
+                            for bt in &scope.tables {
+                                let qtbl = format_table_qual(bt);
+                                for col in &bt.schema.columns {
+                                    cols_sql.push(format!("{qtbl}.{}", quote_sql_ident(&col.name)));
+                                }
                             }
                         }
                     }
@@ -35652,6 +39368,91 @@ pub fn eval_check_constraints(
     Ok(())
 }
 
+/// Evaluates `WITH [LOCAL | CASCADED] CHECK OPTION` predicates for an updatable view chain.
+/// Per SQL standard / MySQL 8.4: unlike table `CHECK` constraints, BOTH `FALSE` and `UNKNOWN`
+/// (`NULL`) fail with error 1369 (`ER_VIEW_CHECK_FAILED`).
+pub fn eval_view_check_options(
+    checks: &[(String, String, Expr<'_>)],
+    schema: &TableSchema,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+) -> Result<(), SqlError> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let scope = QueryScope::single_table_in_db_with_alias(
+        ctx.dml_target_db.map(str::to_owned),
+        schema.clone(),
+        None,
+        TableLayoutMode::Clustered,
+        false,
+    );
+    for (view_db, view_name, expr) in checks {
+        let canonical_cfg = SessionConfig {
+            no_backslash_escapes: false,
+            database: Some(view_db.clone()),
+            ..ctx.config.clone()
+        };
+        let canonical_ctx = EvalCtx {
+            config: &canonical_cfg,
+            ..ctx
+        };
+        let res = eval_bool_inner(
+            expr,
+            Some(&scope),
+            EvalSource::Row(row),
+            None,
+            canonical_ctx,
+            &[],
+            "view check option",
+        )?;
+        if res != TriBool::True {
+            return Err(SqlError::view_check_option_failed(view_db, view_name, None));
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates `WITH [LOCAL | CASCADED] CHECK OPTION` predicates when at least one predicate
+/// contains a subquery referencing another table.
+pub fn eval_view_check_options_with_store(
+    store: &mut QueryStore<'_>,
+    checks: &[(String, String, Expr<'_>)],
+    schema: &TableSchema,
+    row: &[Value],
+    ctx: EvalCtx<'_>,
+) -> Result<(), SqlError> {
+    if checks.is_empty() {
+        return Ok(());
+    }
+    for (view_db, view_name, expr) in checks {
+        let canonical_cfg = SessionConfig {
+            no_backslash_escapes: false,
+            database: Some(view_db.clone()),
+            ..ctx.config.clone()
+        };
+        let canonical_ctx = EvalCtx {
+            config: &canonical_cfg,
+            ..ctx
+        };
+        let mut cache = DmlSubqueryCache::default();
+        let ok = eval_single_table_where_with_cache_and_alias(
+            store,
+            expr,
+            schema,
+            None,
+            row,
+            canonical_ctx,
+            &[],
+            &mut cache,
+        )?;
+        if !ok {
+            return Err(SqlError::view_check_option_failed(view_db, view_name, None));
+        }
+    }
+    Ok(())
+}
+
 fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
     match &expr.kind {
         ExprKind::Column { column, .. } => column.name.eq_ignore_ascii_case(col_name),
@@ -35679,7 +39480,8 @@ fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::AssignUserVar { value: e, .. }
-        | ExprKind::InSubquery { expr: e, .. } => expr_references_column(e, col_name),
+        | ExprKind::InSubquery { expr: e, .. }
+        | ExprKind::QuantifiedSubquery { expr: e, .. } => expr_references_column(e, col_name),
         ExprKind::Binary { left, right, .. } => {
             expr_references_column(left, col_name) || expr_references_column(right, col_name)
         }
@@ -35741,6 +39543,12 @@ fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
                     .order_by
                     .iter()
                     .any(|ob| expr_references_column(&ob.expr, col_name))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(|oe| expr_references_column(oe, col_name))
+                })
         }
         ExprKind::GroupConcat {
             exprs, order_by, ..
@@ -36545,6 +40353,10 @@ fn build_reordered_join_plan<'a>(
             tables: compact_tables.clone(),
             total_cols: cur_offset,
             visible_tables: None,
+            coalesced_cols: Vec::new(),
+            star_layout: Vec::new(),
+            using_conds: Vec::new(),
+            outer_ref_spans: None,
         };
         let mut compact_needed = Vec::with_capacity(step_pos + 1);
         for &prev_t in &order[..=step_pos] {
@@ -36724,6 +40536,8 @@ fn execute_reordered_inner_joins<'a>(
                 table: stmt.joins[0].table.clone(),
                 on: step.synth_on.clone(),
                 is_comma: false,
+                natural: false,
+                using_cols: Vec::new(),
             };
             let dummy_plan = QueryPlan {
                 scope: step.compact_scope.clone(),

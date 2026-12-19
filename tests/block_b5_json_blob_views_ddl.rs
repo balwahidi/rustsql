@@ -1088,10 +1088,10 @@ fn views_ddl_expansion_info_schema_privileges_and_persistence_all_backends() {
         assert_eq!(
             is_views,
             vec![
-                vec![Value::Text("v_eng".into()), Value::Text("NO".into())],
+                vec![Value::Text("v_eng".into()), Value::Text("YES".into())],
                 vec![
                     Value::Text("v_eng_renamed".into()),
-                    Value::Text("NO".into())
+                    Value::Text("YES".into())
                 ],
             ],
             "backend={backend}"
@@ -1109,26 +1109,31 @@ fn views_ddl_expansion_info_schema_privileges_and_persistence_all_backends() {
             "backend={backend}"
         );
 
-        // DML on view rejected with 1288; table-DDL on view rejected with 1347
+        // DML on non-updatable view (GROUP BY) rejected with 1288; table-DDL on view rejected with 1347
+        s.execute_one(
+            "CREATE VIEW v_dept_agg AS SELECT dept, COUNT(*) AS cnt FROM emp GROUP BY dept;",
+        )
+        .unwrap();
         assert_eq!(
-            s.execute_one("INSERT INTO v_eng VALUES (9, 999);")
+            s.execute_one("INSERT INTO v_dept_agg VALUES ('ops', 1);")
                 .unwrap_err()
                 .errno,
             1288,
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("UPDATE v_eng SET salary = 0;")
+            s.execute_one("UPDATE v_dept_agg SET cnt = 0;")
                 .unwrap_err()
                 .errno,
             1288,
             "backend={backend}"
         );
         assert_eq!(
-            s.execute_one("DELETE FROM v_eng;").unwrap_err().errno,
+            s.execute_one("DELETE FROM v_dept_agg;").unwrap_err().errno,
             1288,
             "backend={backend}"
         );
+        s.execute_one("DROP VIEW v_dept_agg;").unwrap();
         assert_eq!(
             s.execute_one("DROP TABLE v_eng;").unwrap_err().errno,
             1347,
@@ -2967,6 +2972,11 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len);
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 10);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // view_check_options = 0
+        payload[0..4].copy_from_slice(&9u32.to_le_bytes());
+        let old_len = old_len - 4;
+        let payload = &mut payload[..old_len];
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 9);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // table_stats = 0
         payload[0..4].copy_from_slice(&8u32.to_le_bytes());

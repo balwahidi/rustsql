@@ -1439,7 +1439,12 @@ fn block_b4_admin_backup_dump_and_v5_legacy_compat() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len, "single-page catalog expected");
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        // Verify it is currently V9 (version=9) and downgrade V9 -> V8 -> V7 -> V5 cleanly!
+        // Verify it is currently V10 (version=10) and downgrade V10 -> V9 -> V8 -> V7 -> V5 cleanly!
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 10);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // view_check_options = 0
+        payload[0..4].copy_from_slice(&9u32.to_le_bytes());
+        let old_len = old_len - 4;
+        let payload = &mut payload[..old_len];
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 9);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // table_stats = 0
         payload[0..4].copy_from_slice(&8u32.to_le_bytes());
@@ -1975,6 +1980,12 @@ fn block_b4_pr9_v5_pending_drops_recovery_and_script_runner_db_adoption() {
         let mut chdr = PageHeader::decode(&cat_page, cat_pid).expect("decode cat hdr");
         let old_len = chdr.aux0 as usize;
         let orig = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(orig[0..4].try_into().unwrap()), 10);
+        assert_eq!(&orig[old_len - 4..old_len], &0u32.to_le_bytes()); // view_check_options = 0
+        let mut v9_buf = orig[..old_len - 4].to_vec();
+        v9_buf[0..4].copy_from_slice(&9u32.to_le_bytes());
+        let old_len = v9_buf.len();
+        let orig = &v9_buf[..];
         assert_eq!(u32::from_le_bytes(orig[0..4].try_into().unwrap()), 9);
         assert_eq!(&orig[old_len - 4..old_len], &0u32.to_le_bytes()); // table_stats = 0
         let mut v8_buf = orig[..old_len - 4].to_vec();

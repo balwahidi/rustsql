@@ -71,7 +71,8 @@ const CATALOG_FORMAT_VERSION_V5: u32 = 5;
 const CATALOG_FORMAT_VERSION_V6: u32 = 6;
 const CATALOG_FORMAT_VERSION_V7: u32 = 7;
 const CATALOG_FORMAT_VERSION_V8: u32 = 8;
-const CATALOG_FORMAT_VERSION: u32 = 9;
+const CATALOG_FORMAT_VERSION_V9: u32 = 9;
+const CATALOG_FORMAT_VERSION: u32 = 10;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -6084,6 +6085,32 @@ fn encode_catalog(
     // Catalog v9+: persisted per-table optimizer statistics (outside `TableSchema`).
     encode_table_stats_section(&mut out, table_stats)?;
 
+    // Catalog v10+: view check options and explicit TEMPTABLE algorithms.
+    let check_views: Vec<(&String, &ViewDef)> = views
+        .iter()
+        .filter(|(_, v)| v.temptable || v.check_option != crate::ast::ViewCheckOption::None)
+        .collect();
+    out.extend_from_slice(&(check_views.len() as u32).to_le_bytes());
+    for (view_key, view) in check_views {
+        let vk_b = view_key.as_bytes();
+        let vk_len = u16::try_from(vk_b.len()).map_err(|_| StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!(
+                "view key '{view_key}' length {} exceeds u16::MAX",
+                vk_b.len()
+            ),
+        })?;
+        out.extend_from_slice(&vk_len.to_le_bytes());
+        out.extend_from_slice(vk_b);
+        let tag = match view.check_option {
+            crate::ast::ViewCheckOption::Local => 1u8,
+            crate::ast::ViewCheckOption::Cascaded => 2u8,
+            crate::ast::ViewCheckOption::None if view.temptable => 4u8,
+            crate::ast::ViewCheckOption::None => unreachable!(),
+        };
+        out.push(tag);
+    }
+
     Ok(out)
 }
 
@@ -7016,6 +7043,8 @@ fn decode_catalog(
                         name: vname,
                         definition_sql,
                         columns: vcols,
+                        check_option: crate::ast::ViewCheckOption::None,
+                        temptable: false,
                     },
                 )
                 .is_some()
@@ -7083,10 +7112,57 @@ fn decode_catalog(
     }
 
     let mut table_stats = BTreeMap::new();
-    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+    if ver >= CATALOG_FORMAT_VERSION_V9 && pos < bytes.len() {
         let mut decoded_stats = decode_table_stats_section(bytes, &mut pos, catalog_root)?;
         decoded_stats.retain(|k, _| entries.contains_key(k));
         table_stats = decoded_stats;
+    }
+
+    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+        let cv_count_b = read_exact_slice(&mut pos, 4)?;
+        let cv_count =
+            u32::from_le_bytes([cv_count_b[0], cv_count_b[1], cv_count_b[2], cv_count_b[3]])
+                as usize;
+        let remaining = bytes.len() - pos;
+        if cv_count > remaining / 3 {
+            return Err(corrupt(format!(
+                "catalog view check_option count {cv_count} exceeds remaining {remaining} bytes"
+            )));
+        }
+        let mut seen_view_keys = std::collections::HashSet::with_capacity(cv_count);
+        for _ in 0..cv_count {
+            let vk_len_b = read_exact_slice(&mut pos, 2)?;
+            let vk_len = u16::from_le_bytes([vk_len_b[0], vk_len_b[1]]) as usize;
+            let vk_bytes = read_exact_slice(&mut pos, vk_len)?;
+            let view_key = std::str::from_utf8(vk_bytes).map_err(|err| {
+                corrupt(format!(
+                    "invalid UTF-8 view key in check_option section: {err}"
+                ))
+            })?;
+            if !seen_view_keys.insert(view_key) {
+                return Err(corrupt(format!(
+                    "duplicate view check_option entry for view '{view_key}'"
+                )));
+            }
+            let tag = read_exact_slice(&mut pos, 1)?[0];
+            let opt = match tag {
+                1 => crate::ast::ViewCheckOption::Local,
+                2 => crate::ast::ViewCheckOption::Cascaded,
+                4 => crate::ast::ViewCheckOption::None,
+                other => {
+                    return Err(corrupt(format!(
+                        "unknown view check_option tag {other} for view '{view_key}'"
+                    )));
+                }
+            };
+            let Some(v) = views.get_mut(view_key) else {
+                return Err(corrupt(format!(
+                    "view check_option entry references unknown view '{view_key}'"
+                )));
+            };
+            v.check_option = opt;
+            v.temptable = tag == 4;
+        }
     }
 
     if pos != bytes.len() {
@@ -7575,6 +7651,8 @@ mod tests {
                 name: "active_orders".to_owned(),
                 definition_sql: "SELECT id, amount FROM orders WHERE active = 1".to_owned(),
                 columns: vec!["order_id".to_owned(), "total".to_owned()],
+                check_option: crate::ast::ViewCheckOption::None,
+                temptable: false,
             },
         );
         v7_views.insert(
@@ -7583,6 +7661,8 @@ mod tests {
                 name: "active_orders".to_owned(),
                 definition_sql: "SELECT id FROM default.orders".to_owned(),
                 columns: Vec::new(),
+                check_option: crate::ast::ViewCheckOption::None,
+                temptable: false,
             },
         );
         let mut default_dbs = BTreeSet::new();
@@ -7599,9 +7679,21 @@ mod tests {
             &BTreeMap::new(),
         )
         .expect("encode v7");
-        // V8 has the same column and table metadata as V9, without the trailing
-        // four-byte count for an empty statistics section.
-        let mut v8 = encoded_v7[..encoded_v7.len() - 4].to_vec();
+        // Verify V9 -> V10 upgrade cleanly preserves empty check_option defaults.
+        let mut v9 = encoded_v7[..encoded_v7.len() - 4].to_vec();
+        v9[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V9.to_le_bytes());
+        let decoded_v9 = decode_catalog(&v9, 8, 1).expect("upgrade V9 catalog");
+        assert_eq!(decoded_v9.entries, v5_entries);
+        assert!(
+            decoded_v9
+                .views
+                .values()
+                .all(|v| v.check_option == crate::ast::ViewCheckOption::None)
+        );
+
+        // V8 has the same column and table metadata as V10, without the trailing
+        // four-byte counts for empty statistics and view check_option sections.
+        let mut v8 = encoded_v7[..encoded_v7.len() - 8].to_vec();
         v8[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V8.to_le_bytes());
         let decoded_v8 = decode_catalog(&v8, 8, 1).expect("upgrade V8 catalog");
         assert_eq!(decoded_v8.entries, v5_entries);
@@ -7609,6 +7701,79 @@ mod tests {
 
         let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
         assert_eq!(decoded_v7.entries, v5_entries);
+
+        // Verify V10 check_option round-trip for Local & Cascaded, and corrupt tag / unknown /
+        // duplicate view key rejection.
+        {
+            let mut v10_views = v7_views.clone();
+            v10_views
+                .get_mut("active_orders")
+                .expect("exists")
+                .check_option = crate::ast::ViewCheckOption::Local;
+            v10_views
+                .get_mut("analytics\0active_orders")
+                .expect("exists")
+                .check_option = crate::ast::ViewCheckOption::Cascaded;
+            let enc = encode_catalog(
+                &v5_entries,
+                &[],
+                &v10_views,
+                None,
+                &default_dbs,
+                &BTreeMap::new(),
+                true,
+                &BTreeMap::new(),
+            )
+            .expect("encode v10");
+            let dec = decode_catalog(&enc, 8, 1).expect("decode v10");
+            assert_eq!(
+                dec.views["active_orders"].check_option,
+                crate::ast::ViewCheckOption::Local
+            );
+            assert_eq!(
+                dec.views["analytics\0active_orders"].check_option,
+                crate::ast::ViewCheckOption::Cascaded
+            );
+
+            // Helper to append a raw check_option section onto the empty-section V9 prefix.
+            let make_with_cv = |items: &[(&str, u8)]| {
+                let mut buf = v9.clone();
+                buf[..4].copy_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
+                buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for (k, tag) in items {
+                    buf.extend_from_slice(&(k.len() as u16).to_le_bytes());
+                    buf.extend_from_slice(k.as_bytes());
+                    buf.push(*tag);
+                }
+                buf
+            };
+            for bad_tag in [0u8, 3u8] {
+                let bad = make_with_cv(&[("active_orders", bad_tag)]);
+                let err = decode_catalog(&bad, 8, 1)
+                    .err()
+                    .expect("invalid tag must fail");
+                assert!(
+                    err.to_string().contains("unknown view check_option tag"),
+                    "unexpected err for tag {bad_tag}: {err}"
+                );
+            }
+            let unknown_key = make_with_cv(&[("missing_view", 1)]);
+            let err = decode_catalog(&unknown_key, 8, 1)
+                .err()
+                .expect("unknown key must fail");
+            assert!(
+                err.to_string().contains("unknown view"),
+                "unexpected err for unknown key: {err}"
+            );
+            let dup_key = make_with_cv(&[("active_orders", 1), ("active_orders", 2)]);
+            let err = decode_catalog(&dup_key, 8, 1)
+                .err()
+                .expect("duplicate key must fail");
+            assert!(
+                err.to_string().contains("duplicate view check_option"),
+                "unexpected err for duplicate key: {err}"
+            );
+        }
         let orders_dec = &decoded_v7.entries["orders"].schema;
         assert_eq!(orders_dec.columns[4].temporal_fsp, 6);
         assert_eq!(orders_dec.columns[5].temporal_fsp, 3);
