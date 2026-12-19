@@ -653,6 +653,7 @@ pub struct CreateViewStmt<'a> {
     pub query: QueryBody<'a>,
     pub definition_sql: Cow<'a, str>,
     pub check_option: ViewCheckOption,
+    pub temptable: bool,
     pub span: Span,
 }
 
@@ -1361,6 +1362,7 @@ impl CreateViewStmt<'_> {
             query: self.query.into_owned(),
             definition_sql: cow_into_owned(self.definition_sql),
             check_option: self.check_option,
+            temptable: self.temptable,
             span: self.span,
         }
     }

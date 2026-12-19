@@ -1126,7 +1126,7 @@ fn s1_updatable_view_cross_db_definer_and_v10_persistence() {
             "reopen",
         );
     }
-    // SQL SECURITY DEFINER: user has privileges ONLY on app2.v_pub, NOT app1.secret_t
+    // View grants do not authorize writes to an otherwise read-only base table.
     {
         let accts = AccountStore::new_in_memory("root", "rootpw").unwrap();
         let sc = SharedCatalog::open(&dir).unwrap();
@@ -1160,6 +1160,16 @@ fn s1_updatable_view_cross_db_definer_and_v10_persistence() {
             1142,
             "direct base denied",
         );
+        for sql in [
+            "INSERT INTO app2.v_pub VALUES (3, 30)",
+            "UPDATE app2.v_pub SET v = 35 WHERE id = 3",
+            "DELETE FROM app2.v_pub WHERE id = 3",
+        ] {
+            assert_err_code(&mut s_u, sql, 1142, "base write denied");
+        }
+        s_root
+            .execute_one("GRANT INSERT, UPDATE, DELETE ON app1.secret_t TO 'u'@'localhost'")
+            .unwrap();
         s_u.execute_one("INSERT INTO app2.v_pub VALUES (3, 30);")
             .unwrap();
         s_u.execute_one("UPDATE app2.v_pub SET v = 35 WHERE id = 3;")
@@ -1954,5 +1964,129 @@ fn s1_round2_decimal_range_in_subquery_perf_insert_and_comment_parity() {
         );
         s.execute_one("DROP VIEW v_ctrl_cmt;").unwrap();
         s.execute_one(&format!("{ddl};")).unwrap();
+    });
+}
+
+#[test]
+fn nested_limits_using_scope_and_fractional_range() {
+    let mut s = Session::new();
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "(SELECT 1 AS x UNION ALL SELECT 2 ORDER BY x LIMIT 1) LIMIT 3"
+        ),
+        vec![vec![Value::BigInt(1)]]
+    );
+    for name in ["a", "b", "d"] {
+        s.execute_one(&format!("CREATE TABLE {name} (id INT, n INT)"))
+            .unwrap();
+        s.execute_one(&format!("INSERT INTO {name} VALUES (1, 3)"))
+            .unwrap();
+    }
+    s.execute_one("CREATE TABLE c (k INT)").unwrap();
+    s.execute_one("INSERT INTO c VALUES (1)").unwrap();
+    assert_eq!(
+        query_cols_and_rows(&mut s, "SELECT * FROM a JOIN b USING (n, id)").0,
+        ["id", "n"]
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id FROM a JOIN b USING (id) JOIN c ON id=c.k JOIN d USING (id)"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+    s.execute_one("CREATE TABLE tm (id INT, ts DATETIME(6))")
+        .unwrap();
+    s.execute_one("INSERT INTO tm VALUES (1,'2026-01-01 00:00:00.000000'),(2,'2026-01-01 00:00:00.300000'),(3,'2026-01-01 00:00:00.600000')").unwrap();
+    let rows = query_rows(
+        &mut s,
+        "SELECT COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 0.4 SECOND PRECEDING AND CURRENT ROW) FROM tm ORDER BY ts",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::BigInt(1)],
+            vec![Value::BigInt(2)],
+            vec![Value::BigInt(2)]
+        ]
+    );
+}
+
+#[test]
+fn spilled_multisets_preserve_left_rows_under_load() {
+    let mut s = Session::new();
+    s.execute_one(
+        "CREATE TABLE vals (id INT PRIMARY KEY, v VARCHAR(80) COLLATE utf8mb4_0900_ai_ci)",
+    )
+    .unwrap();
+    let upper = "A".repeat(64);
+    let lower = "a".repeat(64);
+    for start in (0..8192).step_by(48) {
+        let batch = (start..(start + 48).min(8192))
+            .map(|i| format!("({i},'{}')", if i % 2 == 0 { &upper } else { &lower }))
+            .collect::<Vec<_>>()
+            .join(",");
+        s.execute_one(&format!("INSERT INTO vals VALUES {batch}"))
+            .unwrap();
+    }
+    let sqls = [
+        "SELECT v FROM vals EXCEPT ALL SELECT v FROM vals WHERE id < 0",
+        "SELECT v FROM vals EXCEPT ALL SELECT v FROM vals WHERE id < 1001",
+        "SELECT v FROM vals INTERSECT ALL SELECT v FROM vals WHERE id < 1001",
+    ];
+    let count_exact = |rows: Vec<Vec<Value>>| {
+        let count = rows
+            .iter()
+            .filter(|r| r[0] == Value::Text(upper.clone()))
+            .count();
+        (count, rows.len() - count)
+    };
+    let expected = sqls.map(|sql| count_exact(query_rows(&mut s, sql)));
+    assert_eq!(expected, [(4096, 4096), (3595, 3596), (501, 500)]);
+    s.execute_one("SET SESSION tmp_table_size=8192").unwrap();
+    for (sql, expected) in sqls.into_iter().zip(expected) {
+        assert_eq!(count_exact(query_rows(&mut s, sql)), expected);
+    }
+}
+
+#[test]
+fn temptable_view_stays_read_only_after_reopen() {
+    let dir = temp_dir("v10_temptable");
+    {
+        let mut s = Session::open(&dir).unwrap();
+        s.execute_one("CREATE TABLE items (id INT PRIMARY KEY)")
+            .unwrap();
+        s.execute_one("CREATE ALGORITHM=TEMPTABLE VIEW v AS SELECT id FROM items")
+            .unwrap();
+        s.flush().unwrap();
+    }
+    {
+        let mut s = Session::open(&dir).unwrap();
+        assert_err_code(&mut s, "INSERT INTO v VALUES (1)", 1288, "TEMPTABLE");
+        let ddl = query_rows(&mut s, "SHOW CREATE VIEW v");
+        assert!(matches!(&ddl[0][1],Value::Text(text) if text.contains("ALGORITHM=TEMPTABLE")));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn nested_view_filters_bind_renamed_outer_columns() {
+    run_on_all_backends("nested_filter", |s, _| {
+        s.execute_one("CREATE TABLE base (id INT PRIMARY KEY, n INT)")
+            .unwrap();
+        s.execute_one("INSERT INTO base VALUES (1,10),(2,20)")
+            .unwrap();
+        s.execute_one("CREATE TABLE permits (allowed INT PRIMARY KEY)")
+            .unwrap();
+        s.execute_one("INSERT INTO permits VALUES (2)").unwrap();
+        s.execute_one("CREATE VIEW renamed (view_id, n) AS SELECT id, n FROM base")
+            .unwrap();
+        s.execute_one("CREATE VIEW filtered AS SELECT view_id, n FROM renamed WHERE EXISTS (SELECT 1 FROM permits WHERE allowed = view_id)").unwrap();
+        s.execute_one("UPDATE filtered SET n = n + 1").unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT n FROM base ORDER BY id"),
+            vec![vec![Value::Int(10)], vec![Value::Int(21)]]
+        );
     });
 }

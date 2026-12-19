@@ -6085,10 +6085,10 @@ fn encode_catalog(
     // Catalog v9+: persisted per-table optimizer statistics (outside `TableSchema`).
     encode_table_stats_section(&mut out, table_stats)?;
 
-    // Catalog v10+: non-default per-view WITH [LOCAL | CASCADED] CHECK OPTION.
+    // Catalog v10+: view check options and explicit TEMPTABLE algorithms.
     let check_views: Vec<(&String, &ViewDef)> = views
         .iter()
-        .filter(|(_, v)| v.check_option != crate::ast::ViewCheckOption::None)
+        .filter(|(_, v)| v.temptable || v.check_option != crate::ast::ViewCheckOption::None)
         .collect();
     out.extend_from_slice(&(check_views.len() as u32).to_le_bytes());
     for (view_key, view) in check_views {
@@ -6105,6 +6105,7 @@ fn encode_catalog(
         let tag = match view.check_option {
             crate::ast::ViewCheckOption::Local => 1u8,
             crate::ast::ViewCheckOption::Cascaded => 2u8,
+            crate::ast::ViewCheckOption::None if view.temptable => 4u8,
             crate::ast::ViewCheckOption::None => unreachable!(),
         };
         out.push(tag);
@@ -7043,6 +7044,7 @@ fn decode_catalog(
                         definition_sql,
                         columns: vcols,
                         check_option: crate::ast::ViewCheckOption::None,
+                        temptable: false,
                     },
                 )
                 .is_some()
@@ -7146,6 +7148,7 @@ fn decode_catalog(
             let opt = match tag {
                 1 => crate::ast::ViewCheckOption::Local,
                 2 => crate::ast::ViewCheckOption::Cascaded,
+                4 => crate::ast::ViewCheckOption::None,
                 other => {
                     return Err(corrupt(format!(
                         "unknown view check_option tag {other} for view '{view_key}'"
@@ -7158,6 +7161,7 @@ fn decode_catalog(
                 )));
             };
             v.check_option = opt;
+            v.temptable = tag == 4;
         }
     }
 
@@ -7648,6 +7652,7 @@ mod tests {
                 definition_sql: "SELECT id, amount FROM orders WHERE active = 1".to_owned(),
                 columns: vec!["order_id".to_owned(), "total".to_owned()],
                 check_option: crate::ast::ViewCheckOption::None,
+                temptable: false,
             },
         );
         v7_views.insert(
@@ -7657,6 +7662,7 @@ mod tests {
                 definition_sql: "SELECT id FROM default.orders".to_owned(),
                 columns: Vec::new(),
                 check_option: crate::ast::ViewCheckOption::None,
+                temptable: false,
             },
         );
         let mut default_dbs = BTreeSet::new();

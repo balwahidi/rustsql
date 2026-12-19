@@ -9212,6 +9212,7 @@ impl Session {
                 columns: col_names.clone(),
                 definition_sql: frozen_sql,
                 check_option: stmt.check_option,
+                temptable: stmt.temptable,
             };
             if stmt.check_option != ViewCheckOption::None
                 && resolve_view_chain_from_catalog(cat, &target.db, &view_def, &self.config)
@@ -13489,6 +13490,65 @@ struct ResolvedViewChain {
     outer_view_name: String,
 }
 
+/// The view catalog has no authenticated definer principal, so validate writes
+/// using the invoker's permissions on the resolved target and view predicates.
+fn check_view_base_write(
+    filter: Option<UserTableFilter<'_>>,
+    chain: &ResolvedViewChain,
+    actions: &[(Privilege, &str)],
+) -> Result<(), SqlError> {
+    if let Some(UserTableFilter {
+        account_store: Some(store),
+        user: Some(user),
+        host,
+        ..
+    }) = filter
+    {
+        for &(privilege, command) in actions {
+            store.check_privilege(
+                user,
+                host,
+                Some(&chain.base_db),
+                Some(&chain.base_table_name),
+                privilege,
+                command,
+            )?;
+        }
+        let mut refs = Vec::new();
+        if let Some(where_clause) = &chain.visibility_where {
+            collect_expr_table_refs(where_clause, &mut refs);
+        }
+        for (db, table) in refs {
+            if !is_info_schema_name(db) {
+                store.check_privilege(
+                    user,
+                    host,
+                    db.or(Some(&chain.outer_view_db)),
+                    Some(table),
+                    Privilege::SELECT,
+                    "SELECT",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_view_insert(
+    filter: Option<UserTableFilter<'_>>,
+    chain: &ResolvedViewChain,
+    stmt: &InsertStmt<'_>,
+) -> Result<(), SqlError> {
+    let actions: &[_] = if stmt.mode == InsertMode::Replace {
+        &[(Privilege::INSERT, "INSERT"), (Privilege::DELETE, "DELETE")]
+    } else if !stmt.on_duplicate.is_empty() {
+        &[(Privilege::INSERT, "INSERT"), (Privilege::UPDATE, "UPDATE")]
+    } else {
+        &[(Privilege::INSERT, "INSERT")]
+    };
+    check_view_base_write(filter, chain, actions)
+}
+
 fn view_checks_has_subquery(checks: &[(String, String, Expr<'_>)]) -> bool {
     checks.iter().any(|(_, _, e)| expr_has_subquery(e))
 }
@@ -15644,6 +15704,60 @@ fn strip_top_level_col_qual(expr: Expr<'static>, base_qual: &str) -> Expr<'stati
     Expr { kind, span }
 }
 
+/// Resolve references in the original view's scope before translating a
+/// correlated filter into base-table column names.
+#[allow(clippy::too_many_arguments)]
+fn bind_view_filter_correlations(
+    expr: &Expr<'_>,
+    from_name: &str,
+    from_alias: Option<&str>,
+    from_db: &str,
+    base_schema: &TableSchema,
+    mapped_cols: &[(String, Option<usize>)],
+    config: &SessionConfig,
+    load_reference: impl Fn(&str, &str) -> Option<(String, TableSchema)>,
+) -> Option<HashSet<(usize, usize)>> {
+    let mut refs = Vec::new();
+    collect_expr_table_refs(expr, &mut refs);
+    let default_db = config.database.as_deref()?;
+    let mut databases = BTreeSet::from([default_db.to_owned(), from_db.to_owned()]);
+    let mut tables = BTreeMap::new();
+    for (db, name) in refs {
+        let (canonical, schema) = load_reference(db.unwrap_or(default_db), name)?;
+        let key = encode_storage_table_key(&canonical, &schema.name, default_db);
+        databases.insert(canonical);
+        tables.insert(key, Table::new(schema));
+    }
+    let schema = build_view_scope_schema(from_name, mapped_cols, base_schema);
+    let store = QueryStore::InMemory {
+        tables: &tables,
+        views: None,
+        databases: &databases,
+        default_db: Some(default_db),
+        snapshot: None,
+        virtual_schemas: VirtualSchemas::default(),
+        table_stats: None,
+    };
+    let ctx = EvalCtx {
+        config,
+        autocommit: true,
+        cancel_flag: None,
+        deadline: None,
+        last_insert_id: 0,
+        now_utc_us: 0,
+        active_views: &[],
+        string_wire_params: &[],
+        user_vars: None,
+        file_byte_vars: None,
+        dml_target_db: Some(from_db),
+        live_database: None,
+        database_collation: base_schema.default_collation,
+        spill_arena: None,
+    };
+    validate_single_table_where_collecting_outer_spans(expr, &schema, from_alias, &store, ctx, &[])
+        .ok()
+}
+
 fn resolve_updatable_view_chain<FDb, FTbl, FView>(
     view_db: &str,
     view_def: &ViewDef,
@@ -15674,6 +15788,9 @@ where
         FTbl: Fn(&str, &str) -> Option<(String, TableSchema)>,
         FView: Fn(&str, &str) -> Option<(String, ViewDef)>,
     {
+        if view_def.temptable {
+            return None;
+        }
         let visit_key = (
             view_db.to_ascii_lowercase(),
             view_def.name.to_ascii_lowercase(),
@@ -15923,6 +16040,27 @@ where
             });
 
         if let Some(w) = sel.where_clause {
+            let remaps_names = inner_col_map.iter().any(|(name, idx)| {
+                idx.is_none_or(|i| !name.eq_ignore_ascii_case(&base_schema.columns[i].name))
+            });
+            let spans = if remaps_names && expr_has_subquery(&w) {
+                Some(bind_view_filter_correlations(
+                    &w,
+                    from_tbl_name,
+                    from_ref.alias.as_ref().map(|a| a.name.as_ref()),
+                    &from_canon_db,
+                    &base_schema,
+                    &inner_col_map,
+                    &view_cfg,
+                    |db, name| {
+                        let canonical = resolve_db(db)?;
+                        let (_, schema) = lookup_table(&canonical, name)?;
+                        Some((canonical, schema))
+                    },
+                )?)
+            } else {
+                None
+            };
             let rewritten_w = rewrite_expr_for_view(
                 w,
                 from_qual,
@@ -15930,7 +16068,7 @@ where
                 &inner_col_expr_map,
                 true,
                 false,
-                None,
+                spans.as_ref(),
             )
             .ok()?;
             let rewritten_w = qualify_expr_tables_with_db(rewritten_w, view_db, &HashSet::new());
@@ -16093,12 +16231,19 @@ fn resolve_view_chain_from_overlay(
 }
 
 fn build_view_exposed_schema(view_name: &str, chain: &ResolvedViewChain) -> TableSchema {
-    let columns = chain
-        .col_map
+    build_view_scope_schema(view_name, &chain.col_map, &chain.base_schema)
+}
+
+fn build_view_scope_schema(
+    view_name: &str,
+    col_map: &[(String, Option<usize>)],
+    base_schema: &TableSchema,
+) -> TableSchema {
+    let columns = col_map
         .iter()
         .map(|(col_name, bidx)| match bidx {
             Some(idx) => {
-                let mut col = chain.base_schema.columns[*idx].clone();
+                let mut col = base_schema.columns[*idx].clone();
                 col.name = col_name.clone();
                 col.primary_key = false;
                 col.auto_increment = false;
@@ -16113,7 +16258,7 @@ fn build_view_exposed_schema(view_name: &str, chain: &ResolvedViewChain) -> Tabl
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
-                collation: chain.base_schema.default_collation,
+                collation: base_schema.default_collation,
                 zerofill: false,
                 display_width: None,
                 enum_values: Vec::new(),
@@ -16130,7 +16275,7 @@ fn build_view_exposed_schema(view_name: &str, chain: &ResolvedViewChain) -> Tabl
         column_defaults: vec![None; col_count],
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
-        default_collation: chain.base_schema.default_collation,
+        default_collation: base_schema.default_collation,
     }
 }
 
@@ -24228,6 +24373,7 @@ fn exec_insert_in_memory(
         .ok_or_else(|| {
             SqlError::non_updatable_view(stmt.table.table_name(), "DML", Some(stmt.table.span()))
         })?;
+        check_view_insert(user_filter, &chain, stmt)?;
         let rewritten = rewrite_insert_for_view(stmt, &chain)?;
         target.db = chain.base_db;
         target.storage_key = chain.base_storage_key;
@@ -25236,6 +25382,7 @@ fn exec_insert_persistent(
                         Some(stmt.table.span()),
                     )
                 })?;
+                check_view_insert(user_filter, &chain, stmt)?;
                 let rewritten = rewrite_insert_for_view(stmt, &chain)?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
@@ -27147,6 +27294,7 @@ fn exec_update_in_memory(
             params,
             user_filter,
         )?;
+        check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")])?;
         let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
         target.db = chain.base_db;
         target.storage_key = chain.base_storage_key;
@@ -27389,6 +27537,7 @@ fn exec_update_persistent(
                     params,
                     user_filter,
                 )?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")])?;
                 let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
@@ -27632,6 +27781,7 @@ fn exec_delete_in_memory(
                     params,
                     user_filter,
                 )?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")])?;
                 let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
@@ -27800,6 +27950,7 @@ fn exec_delete_persistent(
                     params,
                     user_filter,
                 )?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")])?;
                 let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
@@ -29033,6 +29184,7 @@ fn exec_insert_concurrent(
         Ok(m) => m,
         Err(e) if e.errno == 1288 => {
             let chain = resolve_view_chain_from_shared(sc, &stmt.table, ctx.config)?.ok_or(e)?;
+            check_view_insert(user_filter, &chain, stmt)?;
             let rewritten = rewrite_insert_for_view(stmt, &chain)?;
             let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
             view_checks = chain.view_checks;
@@ -30705,6 +30857,7 @@ fn exec_update_concurrent(
                 params,
                 user_filter,
             )?;
+            check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")])?;
             let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
             let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
             view_checks = chain.view_checks;
@@ -31055,6 +31208,7 @@ fn exec_delete_concurrent(
                 params,
                 user_filter,
             )?;
+            check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")])?;
             let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
             let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
             owned_stmt = Some(rewritten);

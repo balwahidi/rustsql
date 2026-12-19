@@ -582,15 +582,18 @@ impl<'a> Parser<'a> {
         or_replace: bool,
         start_span: Span,
     ) -> Result<CreateViewStmt<'a>, SqlError> {
-        if self.consume_kw("ALGORITHM")? {
+        let temptable = if self.consume_kw("ALGORITHM")? {
             self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
-            if !(self.consume_kw("UNDEFINED")?
-                || self.consume_kw("MERGE")?
-                || self.consume_kw("TEMPTABLE")?)
-            {
+            if self.consume_kw("TEMPTABLE")? {
+                true
+            } else if self.consume_kw("UNDEFINED")? || self.consume_kw("MERGE")? {
+                false
+            } else {
                 return Err(self.unexpected_token("UNDEFINED, MERGE, or TEMPTABLE"));
             }
-        }
+        } else {
+            false
+        };
         if self.consume_kw("DEFINER")? {
             self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
             if self.consume_kw("CURRENT_USER")? {
@@ -655,6 +658,7 @@ impl<'a> Parser<'a> {
             query,
             definition_sql: Cow::Borrowed(definition_sql),
             check_option,
+            temptable,
             span: start_span,
         })
     }
@@ -1625,6 +1629,32 @@ impl<'a> Parser<'a> {
         if !self.is_set_op_kw() {
             let tail_order = self.parse_order_by_clause()?;
             let tail_limit = self.parse_limit_clause()?;
+            if first_parenthesized {
+                let (has_order, has_limit, has_ctes) = match &first_body {
+                    QueryBody::Select(s) => (
+                        !s.order_by.is_empty(),
+                        s.limit.is_some(),
+                        !s.ctes.is_empty(),
+                    ),
+                    QueryBody::Union(s) => (
+                        !s.order_by.is_empty(),
+                        s.limit.is_some(),
+                        !s.ctes.is_empty(),
+                    ),
+                };
+                if (!tail_order.is_empty() && (has_order || has_limit))
+                    || (tail_limit.is_some() && has_limit)
+                    || (!ctes.is_empty() && has_ctes)
+                {
+                    return Ok(QueryBody::Union(Box::new(SetOpQuery {
+                        ctes,
+                        first: Box::new(first_body),
+                        branches: Vec::new(),
+                        order_by: tail_order,
+                        limit: tail_limit,
+                    })));
+                }
+            }
             return match first_body {
                 QueryBody::Select(mut first) => {
                     let tail_lock = self.parse_select_lock_clause()?;

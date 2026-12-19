@@ -49,6 +49,6 @@ Block S1 delivers the five remaining core MySQL 8.4 SQL language items while pre
 - **Execution (`src/exec.rs`, `src/session.rs`)**:
   - Updatability analyzer computes real `INFORMATION_SCHEMA.VIEWS.{CHECK_OPTION, IS_UPDATABLE}` and rejects non-updatable `WITH CHECK OPTION` DDL with `1368`.
   - Shared `resolve_updatable_view_chain` + AST rewriters intercept `INSERT` (including `IGNORE`, `REPLACE`, `ON DUPLICATE KEY UPDATE`), `UPDATE` (skipping the fused point-update fast path on `1288`), `DELETE`, and prepared statements across all three backends (`in_memory`, `persistent`, and `SharedCatalog` concurrent MVCC under schema read lock).
-  - Preserves `SQL SECURITY DEFINER` privilege checking against the view before rewriting to the base table.
+  - Authenticated writes require the corresponding privileges on the view and its resolved base table. Definer-based privilege delegation for writes requires persistent definer metadata.
   - Enforces `1348` (derived/expression column in `UPDATE`/`ON DUPLICATE KEY UPDATE`), `1471` (non-insertable view), `1423` (hidden `NOT NULL` base column without default), and `1369` (`CHECK OPTION` failure on `FALSE` or `NULL`, with `INSERT IGNORE` converting `1369` into a warning and skipping the row).
   - Chains nested view `WHERE` visibility predicates with `AND` and evaluates nested `LOCAL` vs `CASCADED` checks atomically across all backends.

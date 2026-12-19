@@ -1737,6 +1737,7 @@ pub struct CoalescedCol {
     pub phys_locs: Vec<(usize, usize)>,
     pub chain_start: usize,
     pub merged_at_table: usize,
+    superseded_at_table: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -2023,6 +2024,7 @@ impl QueryScope {
         for (cc_idx, cc) in self.coalesced_cols.iter().enumerate() {
             if cc.chain_start >= start
                 && cc.merged_at_table < end
+                && cc.superseded_at_table.is_none_or(|t| t >= end)
                 && cc.name.eq_ignore_ascii_case(col_name)
             {
                 if found.is_some() {
@@ -2041,6 +2043,7 @@ impl QueryScope {
                 let covered = self.coalesced_cols.iter().any(|cc| {
                     cc.chain_start >= start
                         && cc.merged_at_table < end
+                        && cc.superseded_at_table.is_none_or(|t| t >= end)
                         && cc.phys_locs.contains(&(t_idx, local_idx))
                 });
                 if !covered {
@@ -2288,6 +2291,8 @@ fn finalize_natural_using_scope(
             }
         }
 
+        // Common columns follow the left operand's order, including explicit USING.
+        matches.sort_unstable_by_key(|&(left, _, _)| left);
         let mut left_used = vec![false; chain_len];
         let mut right_used = vec![false; r_col_count];
         let mut pairs = Vec::with_capacity(matches.len());
@@ -2314,19 +2319,25 @@ fn finalize_natural_using_scope(
                         phys_locs: vec![(table_idx, local_idx), (t_idx, r_li)],
                         chain_start: chain_t0,
                         merged_at_table: t_idx,
+                        superseded_at_table: None,
                     });
                     (vec![global_idx], vec![(table_idx, local_idx)], l_dc, cc_idx)
                 }
                 StarColEntry::Coalesced(cc_idx) => {
                     let l_dc =
                         coalesced_col_derived_collation(scope, &scope.coalesced_cols[cc_idx]);
-                    let cc = &mut scope.coalesced_cols[cc_idx];
+                    // Preserve the earlier binding for ON and LATERAL scopes that
+                    // end before this join.
+                    let mut cc = scope.coalesced_cols[cc_idx].clone();
                     let lg = cc.phys_globals.clone();
                     let ll = cc.phys_locs.clone();
+                    scope.coalesced_cols[cc_idx].superseded_at_table = Some(t_idx);
                     cc.phys_globals.push(r_global);
                     cc.phys_locs.push((t_idx, r_li));
                     cc.merged_at_table = t_idx;
-                    (lg, ll, l_dc, cc_idx)
+                    let idx = scope.coalesced_cols.len();
+                    scope.coalesced_cols.push(cc);
+                    (lg, ll, l_dc, idx)
                 }
             };
             let resolved_coll = resolve_binary_collation(left_dc, r_dc, Some(span))?.collation;
@@ -24501,100 +24512,64 @@ fn apply_set_op_step(
             }
             Ordering::Equal
         };
+        // For INTERSECT/EXCEPT, count the right-hand group before seeing its
+        // left rows. The stable sort preserves each left row's actual value
+        // and input order within an equivalence class.
+        let right_tag = i8::from(op == SetOpKind::Union);
+        let left_tag = 1 - right_tag;
         let mut sorter = ExternalPairSorter::new(arena, ctx.config.tmp_table_size, |a, b| {
             row_cmp(&a.0, &b.0)
                 .then_with(|| sql_cmp_values_with_collation(&a.1[0], &b.1[0], Collation::Binary))
         });
-        for (i, row) in left.drain(..).enumerate() {
-            if (i & 0xFF) == 0 {
-                ctx.check_cancelled()?;
+        for (rows, tag) in [(left.drain(..), left_tag), (right.drain(..), right_tag)] {
+            for (i, row) in rows.enumerate() {
+                if (i & 0xff) == 0 {
+                    ctx.check_cancelled()?;
+                }
+                sorter.push_with_cancel(row, vec![Value::TinyInt(tag)], &mut || {
+                    ctx.check_cancelled()
+                })?;
             }
-            sorter.push_with_cancel(row, vec![Value::TinyInt(0)], &mut || ctx.check_cancelled())?;
-        }
-        for (i, row) in right.drain(..).enumerate() {
-            if (i & 0xFF) == 0 {
-                ctx.check_cancelled()?;
-            }
-            sorter.push_with_cancel(row, vec![Value::TinyInt(1)], &mut || ctx.check_cancelled())?;
         }
         if sorter.has_spilled() {
             arena.budget().record_tmp_disk_table();
         }
         let mut out = Vec::new();
         let mut cur_row: Option<Vec<Value>> = None;
-        let mut left_cnt = 0usize;
-        let mut right_cnt = 0usize;
-        let flush = |out: &mut Vec<Vec<Value>>,
-                     row: Vec<Value>,
-                     l: usize,
-                     r: usize|
-         -> Result<(), SqlError> {
-            match (op, all) {
-                (SetOpKind::Union, false) => out.push(row),
-                (SetOpKind::Union, true) => {
-                    for i in 0..l.saturating_add(r) {
-                        if (i & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        out.push(row.clone());
-                    }
-                }
-                (SetOpKind::Intersect, false) => {
-                    if l > 0 && r > 0 {
-                        out.push(row);
-                    }
-                }
-                (SetOpKind::Intersect, true) => {
-                    for i in 0..l.min(r) {
-                        if (i & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        out.push(row.clone());
-                    }
-                }
-                (SetOpKind::Except, false) => {
-                    if l > 0 && r == 0 {
-                        out.push(row);
-                    }
-                }
-                (SetOpKind::Except, true) => {
-                    for i in 0..l.saturating_sub(r) {
-                        if (i & 0xFF) == 0 {
-                            ctx.check_cancelled()?;
-                        }
-                        out.push(row.clone());
-                    }
-                }
-            }
-            Ok(())
-        };
+        let mut right_count = 0usize;
+        let mut emitted = false;
         let _ = sorter.finish_streaming(
             |row, tag| {
-                let is_right = matches!(tag.first(), Some(Value::TinyInt(1)));
-                let same = cur_row
+                if !cur_row
                     .as_deref()
-                    .is_some_and(|prev| row_cmp(prev, &row) == Ordering::Equal);
-                if same {
-                    if is_right {
-                        right_cnt = right_cnt.saturating_add(1);
-                    } else {
-                        left_cnt = left_cnt.saturating_add(1);
-                    }
-                } else {
-                    if let Some(prev) = cur_row.take() {
-                        flush(&mut out, prev, left_cnt, right_cnt)?;
-                    }
-                    cur_row = Some(row);
-                    left_cnt = usize::from(!is_right);
-                    right_cnt = usize::from(is_right);
+                    .is_some_and(|prev| row_cmp(prev, &row) == Ordering::Equal)
+                {
+                    cur_row = Some(row.clone());
+                    right_count = 0;
+                    emitted = false;
+                }
+                let is_right =
+                    matches!(tag.first(), Some(Value::TinyInt(tag)) if *tag == right_tag);
+                if is_right && op != SetOpKind::Union {
+                    right_count += 1;
+                    return Ok(());
+                }
+                let keep = match op {
+                    SetOpKind::Union => !emitted,
+                    SetOpKind::Intersect => right_count > 0 && (all || !emitted),
+                    SetOpKind::Except => right_count == 0 && (all || !emitted),
+                };
+                if all {
+                    right_count = right_count.saturating_sub(1);
+                }
+                if keep {
+                    out.push(row);
+                    emitted = true;
                 }
                 Ok(())
             },
             || ctx.check_cancelled(),
         )?;
-        if let Some(prev) = cur_row {
-            flush(&mut out, prev, left_cnt, right_cnt)?;
-        }
         return Ok(out);
     }
 
@@ -29349,6 +29324,43 @@ fn eval_range_offset(
                 params,
                 "window frame",
             )?;
+            if *unit == IntervalUnit::Second {
+                let micros = i128::from(MICROS_PER_SEC);
+                let amount_us = match &ev {
+                    EvalValue::Decimal(d) if d.unscaled() >= 0 => {
+                        let scale = u32::from(d.scale());
+                        let value = d.unscaled();
+                        if scale > 6 {
+                            value / 10_i128.pow(scale - 6)
+                        } else {
+                            value.saturating_mul(10_i128.pow(6 - scale))
+                        }
+                    }
+                    EvalValue::Float(f) if f.is_finite() && *f >= 0.0 => {
+                        (*f * micros as f64).round() as i128
+                    }
+                    EvalValue::Float32(f) if f.is_finite() && *f >= 0.0 => {
+                        (f64::from(*f) * micros as f64).round() as i128
+                    }
+                    EvalValue::Decimal(_) | EvalValue::Float(_) | EvalValue::Float32(_) => {
+                        return Err(SqlError::window_frame_error(
+                            "Window frame INTERVAL offset must be finite and non-negative",
+                            Some(amount.span),
+                        ));
+                    }
+                    _ => eval_to_int_arg(&ev, amount.span)?.saturating_mul(micros),
+                };
+                if amount_us < 0 {
+                    return Err(SqlError::window_frame_error(
+                        "Window frame INTERVAL offset must be non-negative",
+                        Some(amount.span),
+                    ));
+                }
+                return Ok(ResolvedRangeOffset::Interval {
+                    amount: amount_us,
+                    unit: IntervalUnit::Microsecond,
+                });
+            }
             let n = match ev {
                 EvalValue::Null => {
                     return Err(SqlError::window_frame_error(

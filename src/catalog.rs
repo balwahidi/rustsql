@@ -452,6 +452,8 @@ pub struct ViewDef {
     pub columns: Vec<String>,
     /// Optional `WITH [LOCAL | CASCADED] CHECK OPTION` clause (Catalog V10+).
     pub check_option: crate::ast::ViewCheckOption,
+    /// An explicitly materialized view is read-only.
+    pub temptable: bool,
 }
 
 impl ViewDef {
@@ -459,6 +461,11 @@ impl ViewDef {
         fn quote_ident(name: &str) -> String {
             format!("`{}`", name.replace('`', "``"))
         }
+        let algorithm = if self.temptable {
+            "ALGORITHM=TEMPTABLE "
+        } else {
+            ""
+        };
         let check_suffix = match self.check_option {
             crate::ast::ViewCheckOption::None => "",
             crate::ast::ViewCheckOption::Local => "WITH LOCAL CHECK OPTION",
@@ -473,7 +480,7 @@ impl ViewDef {
         };
         if self.columns.is_empty() {
             format!(
-                "CREATE VIEW {} AS {}{check_sep}{check_suffix}",
+                "CREATE {algorithm}VIEW {} AS {}{check_sep}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
@@ -485,7 +492,7 @@ impl ViewDef {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "CREATE VIEW {} ({cols}) AS {}{check_sep}{check_suffix}",
+                "CREATE {algorithm}VIEW {} ({cols}) AS {}{check_sep}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
