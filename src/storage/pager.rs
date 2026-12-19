@@ -95,12 +95,61 @@ pub const RESTORE_MARKER_COMPLETE: &[u8] = b"complete\n";
 /// Validates [`RESTORE_IN_PROGRESS_MARKER`] under a directory lock.
 ///
 /// - Absent marker -> `Ok(())`.
-/// - Marker equal to [`RESTORE_MARKER_COMPLETE`] -> `Ok(())` (and unlinked when `clean_complete`
-///   is `true`, i.e., under an exclusive lock).
+/// - Marker equal to [`RESTORE_MARKER_COMPLETE`] -> when `clean_complete` is `true` (writable
+///   open under exclusive lock), durably syncs the marker via `File::sync_all()`, removes it, and
+///   calls `sync_dir_best_effort(dir)` before returning `Ok(())`, propagating any I/O error so no
+///   writer is admitted before completion is durable. When `clean_complete` is `false`, returns
+///   `Ok(())` without mutating the directory.
 /// - Any other contents (including [`RESTORE_MARKER_IN_PROGRESS`], empty, or unreadable) -> fails
 ///   closed with `StorageError::CorruptWal`.
 pub(crate) fn check_restore_marker(dir: &Path, clean_complete: bool) -> Result<(), StorageError> {
+    check_restore_marker_with_sync(dir, clean_complete, File::sync_all)
+}
+
+fn check_restore_marker_with_sync(
+    dir: &Path,
+    clean_complete: bool,
+    sync_marker: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<(), StorageError> {
     let marker_path = dir.join(RESTORE_IN_PROGRESS_MARKER);
+    if clean_complete {
+        let mut marker_file = match OpenOptions::new().read(true).write(true).open(&marker_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(StorageError::CorruptWal(format!(
+                    "data directory '{}' has an unreadable restore marker ({RESTORE_IN_PROGRESS_MARKER}): {e}",
+                    dir.display()
+                )));
+            }
+        };
+        let mut bytes = Vec::new();
+        marker_file.read_to_end(&mut bytes).map_err(|e| {
+            StorageError::CorruptWal(format!(
+                "data directory '{}' has an unreadable restore marker ({RESTORE_IN_PROGRESS_MARKER}): {e}",
+                dir.display()
+            ))
+        })?;
+        if bytes != RESTORE_MARKER_COMPLETE {
+            return Err(StorageError::CorruptWal(format!(
+                "data directory '{}' has an incomplete restore ({RESTORE_IN_PROGRESS_MARKER}); discard it and restore into a fresh directory",
+                dir.display()
+            )));
+        }
+        // Durably commit `RESTORE_MARKER_COMPLETE` on disk (`FlushFileBuffers` / `fsync`)
+        // BEFORE unlinking the marker or admitting any writes, so a subsequent power loss
+        // cannot revert the marker back to `in-progress`.
+        sync_marker(&marker_file)?;
+        drop(marker_file);
+        match fs::remove_file(&marker_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+        crate::storage::wal::sync_dir_best_effort(dir)?;
+        return Ok(());
+    }
+
     let bytes = match fs::read(&marker_path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -112,9 +161,6 @@ pub(crate) fn check_restore_marker(dir: &Path, clean_complete: bool) -> Result<(
         }
     };
     if bytes == RESTORE_MARKER_COMPLETE {
-        if clean_complete {
-            let _ = fs::remove_file(&marker_path);
-        }
         return Ok(());
     }
     Err(StorageError::CorruptWal(format!(
@@ -1132,5 +1178,57 @@ mod tests {
         assert!(pager.flush_dirty_pages().is_err());
         assert_eq!(pager.dirty_page_count(), 1);
         assert_eq!(pager.metrics().dirty_pages, 1);
+    }
+
+    #[test]
+    fn check_restore_marker_syncs_complete_marker_before_unlink_and_propagates_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql_pager_restore_marker_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker_path = dir.join(RESTORE_IN_PROGRESS_MARKER);
+
+        // 1. Injected sync failure on `RESTORE_MARKER_COMPLETE` propagates `Err(Io)` and does
+        //    NOT unlink the marker.
+        fs::write(&marker_path, RESTORE_MARKER_COMPLETE).unwrap();
+        let err = check_restore_marker_with_sync(&dir, true, |_| {
+            Err(std::io::Error::other("injected sync failure"))
+        })
+        .expect_err("marker sync failure must propagate");
+        assert!(matches!(err, StorageError::Io(_)), "unexpected err: {err}");
+        assert!(
+            marker_path.exists(),
+            "marker must remain on disk when sync fails"
+        );
+
+        // 2. Successful sync runs while the marker still exists, then unlinks it cleanly.
+        let synced = std::cell::Cell::new(false);
+        check_restore_marker_with_sync(&dir, true, |f| {
+            assert!(
+                marker_path.exists(),
+                "sync must run before marker is unlinked"
+            );
+            synced.set(true);
+            f.sync_all()
+        })
+        .expect("complete marker check succeeds after durable sync");
+        assert!(synced.get());
+        assert!(!marker_path.exists());
+
+        // 3. `RESTORE_MARKER_IN_PROGRESS` fails closed for both writable and read-only checks.
+        fs::write(&marker_path, RESTORE_MARKER_IN_PROGRESS).unwrap();
+        for clean in [true, false] {
+            let err = check_restore_marker_with_sync(&dir, clean, File::sync_all)
+                .expect_err("in-progress marker must fail closed");
+            assert!(
+                matches!(err, StorageError::CorruptWal(_)),
+                "unexpected err: {err}"
+            );
+            assert!(marker_path.exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
