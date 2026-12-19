@@ -2377,6 +2377,24 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             new_name,
                         );
                     }
+                    for col in &mut sim_schema.columns {
+                        if let Some(ref mut g) = col.generated {
+                            g.expr_sql = crate::exec::rewrite_check_constraint_table(
+                                &g.expr_sql,
+                                &old_name,
+                                new_name,
+                            );
+                        }
+                    }
+                    for idx in &mut sim_schema.indexes {
+                        for part in &mut idx.key_parts {
+                            if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                                *expr_sql = crate::exec::rewrite_check_constraint_table(
+                                    expr_sql, &old_name, new_name,
+                                );
+                            }
+                        }
+                    }
                     sync_sim_all_tables(&mut sim_all_tables, &old_key, &sim_table_key, &sim_schema);
                     for (other_key, other) in &mut sim_all_tables {
                         if other_key == &sim_table_key {
@@ -2509,7 +2527,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         est_bytes = est_bytes.saturating_add(sk.len() as u64);
                         if *unique && !has_null && !seen_unique.insert(prefix) && !dup_found {
                             dup_found = true;
-                            let disp = if col_indices.is_empty() {
+                            let disp = if !new_idx.is_plain_col_index() {
                                 new_idx.render_key_parts_sql(&sim_schema)
                             } else {
                                 col_indices
@@ -2894,6 +2912,28 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             &old_c,
                             &new_c,
                         );
+                    }
+                    for col in &mut sim_schema.columns {
+                        if let Some(ref mut g) = col.generated {
+                            g.expr_sql = crate::exec::rewrite_check_constraint_column(
+                                &g.expr_sql,
+                                &sim_schema.name,
+                                &old_c,
+                                &new_c,
+                            );
+                        }
+                    }
+                    for idx in &mut sim_schema.indexes {
+                        for part in &mut idx.key_parts {
+                            if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                                *expr_sql = crate::exec::rewrite_check_constraint_column(
+                                    expr_sql,
+                                    &sim_schema.name,
+                                    &old_c,
+                                    &new_c,
+                                );
+                            }
+                        }
                     }
                     sync_sim_all_tables(
                         &mut sim_all_tables,

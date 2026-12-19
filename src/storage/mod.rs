@@ -7103,11 +7103,6 @@ fn decode_catalog_ext_tlvs(
                                             "TLV 0x0002 FULLTEXT index '{skey}'[{ipos}] references non-string column {col_idx}"
                                         )));
                                     }
-                                    if col.is_virtual() {
-                                        return Err(corrupt(format!(
-                                            "TLV 0x0002 FULLTEXT index '{skey}'[{ipos}] cannot reference VIRTUAL column {col_idx}"
-                                        )));
-                                    }
                                 } else if let Some(n) = *prefix_len {
                                     if n == 0 {
                                         return Err(corrupt(format!(
@@ -7209,6 +7204,39 @@ fn decode_catalog_ext_tlvs(
                 "trailing {} bytes in catalog TLV section 0x{tag:04x}",
                 payload.len() - tp
             )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_catalog_post_tlvs(
+    entries: &BTreeMap<String, CatalogEntry>,
+    catalog_root: u32,
+) -> Result<(), StorageError> {
+    let corrupt = |reason: String| StorageError::CorruptPage {
+        page_id: catalog_root,
+        reason,
+    };
+    for (skey, entry) in entries {
+        for idx in &entry.schema.indexes {
+            if idx.key_parts.is_empty() {
+                return Err(corrupt(format!(
+                    "catalog index '{skey}.{}' has 0 key parts",
+                    idx.name
+                )));
+            }
+            if idx.is_fulltext() {
+                for part in &idx.key_parts {
+                    if let IndexKeyPart::Column { col_idx, .. } = part
+                        && entry.schema.columns[*col_idx].is_virtual()
+                    {
+                        return Err(corrupt(format!(
+                            "catalog FULLTEXT index '{skey}.{}' cannot reference VIRTUAL column {col_idx}",
+                            idx.name
+                        )));
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -8491,16 +8519,7 @@ fn decode_catalog(
         decode_catalog_ext_tlvs(bytes, &mut pos, &mut entries, catalog_root)?;
     }
 
-    for (skey, entry) in &entries {
-        for idx in &entry.schema.indexes {
-            if idx.key_parts.is_empty() {
-                return Err(corrupt(format!(
-                    "catalog index '{skey}.{}' has 0 key parts",
-                    idx.name
-                )));
-            }
-        }
-    }
+    validate_catalog_post_tlvs(&entries, catalog_root)?;
 
     if pos != bytes.len() {
         return Err(corrupt(format!(
@@ -10685,16 +10704,25 @@ mod tests {
             &col_part(0, 0),
             "fulltext non-string",
         );
-        // FULLTEXT virtual col
-        check_idx(
-            make_entry(
-                base_cols(),
-                vec![IndexDef::plain("ft".to_owned(), vec![2], false, 3)],
-            ),
-            IndexKind::Fulltext,
-            &col_part(2, 0),
-            "fulltext virtual",
-        );
+        // FULLTEXT virtual col (enforced post-TLV so tag ordering cannot bypass it)
+        {
+            let mut map = BTreeMap::new();
+            map.insert(
+                "t".to_owned(),
+                make_entry(
+                    base_cols(),
+                    vec![IndexDef::plain("ft".to_owned(), vec![2], false, 3)],
+                ),
+            );
+            let buf = encode_idx_tlv("t", 0, IndexKind::Fulltext as u8, 1, &col_part(2, 0));
+            let mut pos = 0;
+            decode_catalog_ext_tlvs(&buf, &mut pos, &mut map, 1).unwrap();
+            let err = validate_catalog_post_tlvs(&map, 1).unwrap_err();
+            assert!(
+                matches!(err, StorageError::CorruptPage { .. }),
+                "fulltext virtual: {err:?}"
+            );
+        }
         // BTree prefix on INT
         check_idx(
             make_entry(
@@ -10733,5 +10761,47 @@ mod tests {
             &expr_part("  ", ColumnType::Varchar(32)),
             "btree expr empty",
         );
+
+        // 4. Full decode_catalog rejects reordered V11 TLV (0x0002 FULLTEXT before 0x0001 VIRTUAL).
+        {
+            let mut entries = BTreeMap::new();
+            entries.insert(
+                "t".to_owned(),
+                make_entry(
+                    vec![
+                        mk_col("id", ColumnType::Int, true),
+                        mk_col("s", ColumnType::Varchar(32), false),
+                        mk_col("v", ColumnType::Varchar(32), false),
+                    ],
+                    vec![IndexDef::plain("ft".to_owned(), vec![2], false, 3)],
+                ),
+            );
+            let mut payload = encode_catalog(
+                &entries,
+                &[],
+                &BTreeMap::new(),
+                None,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                false,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(payload.ends_with(&0u32.to_le_bytes()));
+            payload.truncate(payload.len() - 4);
+            let idx_tlv = encode_idx_tlv("t", 0, IndexKind::Fulltext as u8, 1, &col_part(2, 0));
+            let gen_tlv = encode_gen_tlv("t", 2, GeneratedStorage::Virtual as u8, "'x'");
+            payload.extend_from_slice(&2u32.to_le_bytes()); // 2 sections: 0x0002 then 0x0001
+            payload.extend_from_slice(&idx_tlv[4..]);
+            payload.extend_from_slice(&gen_tlv[4..]);
+            let err = match decode_catalog(&payload, 10, 1) {
+                Ok(_) => panic!("expected CorruptPage for reordered FULLTEXT-on-VIRTUAL TLV"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, StorageError::CorruptPage { ref reason, .. } if reason.contains("VIRTUAL")),
+                "expected CorruptPage for reordered FULLTEXT-on-VIRTUAL TLV, got {err:?}"
+            );
+        }
     }
 }

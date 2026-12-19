@@ -2269,3 +2269,351 @@ fn audit_r1_functional_prefix_inmem_collation_inference_and_fulltext() {
         );
     }
 }
+
+#[test]
+fn round2_audit_regressions() {
+    // #1: Reject FK ON DELETE SET NULL / ON UPDATE CASCADE|SET NULL when a STORED generated PK
+    // column depends directly or transitively on the FK column (3106) across CREATE TABLE,
+    // ALTER TABLE ADD FOREIGN KEY, and ALTER TABLE MODIFY/CHANGE COLUMN.
+    {
+        let mut s = Session::new();
+        exec_ok(&mut s, "CREATE TABLE p (id INT PRIMARY KEY)");
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE c_dir (
+                fk INT NULL,
+                pk INT AS (COALESCE(fk, 0)) STORED PRIMARY KEY,
+                FOREIGN KEY (fk) REFERENCES p(id) ON DELETE SET NULL
+            )",
+            3106,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE c_trans_del (
+                fk INT NULL,
+                v INT AS (COALESCE(fk, 0)) VIRTUAL,
+                pk INT AS (v + 1) STORED PRIMARY KEY,
+                FOREIGN KEY (fk) REFERENCES p(id) ON DELETE SET NULL
+            )",
+            3106,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE c_upd_cas (
+                fk INT NULL,
+                v INT AS (COALESCE(fk, 0)) VIRTUAL,
+                pk INT AS (v + 1) STORED PRIMARY KEY,
+                FOREIGN KEY (fk) REFERENCES p(id) ON UPDATE CASCADE
+            )",
+            3106,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE c_upd_null (
+                fk INT NULL,
+                v INT AS (COALESCE(fk, 0)) VIRTUAL,
+                pk INT AS (v + 1) STORED PRIMARY KEY,
+                FOREIGN KEY (fk) REFERENCES p(id) ON UPDATE SET NULL
+            )",
+            3106,
+        );
+        // ON DELETE CASCADE is allowed because the child row is removed, not rekeyed.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE c_ok_del_cas (
+                fk INT NOT NULL,
+                pk INT AS (fk + 1) STORED PRIMARY KEY,
+                FOREIGN KEY (fk) REFERENCES p(id) ON DELETE CASCADE
+            )",
+        );
+        // ALTER TABLE ADD FOREIGN KEY must reject direct and transitive cases.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE c_add_fk (
+                fk INT NULL,
+                v INT AS (COALESCE(fk, 0)) VIRTUAL,
+                pk INT AS (v + 1) STORED PRIMARY KEY
+            )",
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE c_add_fk ADD FOREIGN KEY (fk) REFERENCES p(id) ON DELETE SET NULL",
+            3106,
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE c_add_fk ADD FOREIGN KEY (fk) REFERENCES p(id) ON UPDATE CASCADE",
+            3106,
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE c_add_fk ADD FOREIGN KEY (fk) REFERENCES p(id) ON UPDATE SET NULL",
+            3106,
+        );
+        // ALTER TABLE MODIFY/CHANGE COLUMN introducing dependency must reject with 3106.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE c_mod (
+                id INT PRIMARY KEY,
+                fk INT NULL,
+                other INT NOT NULL,
+                v INT AS (other) VIRTUAL,
+                FOREIGN KEY (fk) REFERENCES p(id) ON DELETE SET NULL
+            )",
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE c_mod MODIFY COLUMN id INT AS (COALESCE(fk, 0)) STORED",
+            3106,
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE c_mod2 (
+                fk INT NULL,
+                other INT NOT NULL,
+                v INT AS (other) VIRTUAL,
+                pk INT AS (v + 1) STORED PRIMARY KEY,
+                FOREIGN KEY (fk) REFERENCES p(id) ON DELETE SET NULL
+            )",
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE c_mod2 CHANGE COLUMN v v INT AS (COALESCE(fk, 0)) VIRTUAL",
+            3106,
+        );
+    }
+
+    // #2: infer_functional_index_expr_type & strict eval fixes:
+    // NULLIF numeric sort, ROUND(dec, 2), FLOOR(1e30), MOD(a, b), u64_col + 0 (u64::MAX),
+    // DATE_ADD(date_col, INTERVAL 2 HOUR), ENUM label > 64 chars, LEFT(text_col, 10).
+    {
+        let mut s = Session::new();
+        let long_enum = "e".repeat(80);
+        exec_ok(
+            &mut s,
+            &format!(
+                "CREATE TABLE r2_fn (
+                    id INT PRIMARY KEY,
+                    n INT,
+                    d DECIMAL(10, 4),
+                    f DOUBLE,
+                    u BIGINT UNSIGNED,
+                    dt DATE,
+                    en ENUM('short', '{long_enum}'),
+                    txt TEXT,
+                    KEY idx_nullif ((NULLIF(n, '10'))),
+                    KEY idx_round ((ROUND(d, 2))),
+                    KEY idx_floor_big ((FLOOR(f))),
+                    KEY idx_floor_lit ((FLOOR(CAST('1e30' AS DOUBLE)))),
+                    KEY idx_mod ((MOD(n, 5))),
+                    KEY idx_u64 ((u + 0)),
+                    KEY idx_date_hr ((DATE_ADD(dt, INTERVAL 2 HOUR))),
+                    KEY idx_enum_concat ((CONCAT(en, ''))),
+                    KEY idx_enum_nullif ((NULLIF(en, 'short'))),
+                    KEY idx_left ((LEFT(txt, 10)))
+                )"
+            ),
+        );
+        exec_ok(
+            &mut s,
+            &format!(
+                "INSERT INTO r2_fn VALUES
+                    (1, 2, 1.2345, CAST('1e30' AS DOUBLE), 18446744073709551615, '2026-01-01', '{long_enum}', 'abcdefghijklmno'),
+                    (2, 10, 9.9999, 2.9, 42, '2026-02-02', 'short', 'xyz'),
+                    (3, 100, -3.4567, -2.1, 0, '2026-03-03', '{long_enum}', '1234567890')"
+            ),
+        );
+        // Verify NULLIF(n, '10') sorts numerically (2 < 100, NOT '100' < '2').
+        let nullif_rows = query_rows(
+            &mut s,
+            "SELECT n FROM r2_fn WHERE NULLIF(n, '10') IS NOT NULL ORDER BY NULLIF(n, '10') ASC",
+        );
+        assert_eq!(
+            nullif_rows,
+            vec![vec![Value::Int(2)], vec![Value::Int(100)]]
+        );
+        // Verify u64::MAX + 0 preserved without i64 overflow.
+        assert_eq!(
+            query_scalar(
+                &mut s,
+                "SELECT id FROM r2_fn WHERE u + 0 = 18446744073709551615"
+            ),
+            Value::Int(1)
+        );
+        // Verify FLOOR(1e30) works in SELECT and functional index.
+        assert_eq!(
+            query_scalar(&mut s, "SELECT FLOOR(f) FROM r2_fn WHERE id = 1"),
+            Value::Float(1e30)
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT FLOOR(CAST('1e30' AS DOUBLE))"),
+            Value::Float(1e30)
+        );
+        // Verify DATE_ADD(dt, INTERVAL 2 HOUR) preserves the 02:00:00 time component.
+        let dt_val = val_to_string(&query_scalar(
+            &mut s,
+            "SELECT DATE_ADD(dt, INTERVAL 2 HOUR) FROM r2_fn WHERE id = 1",
+        ));
+        assert!(dt_val.contains("02:00:00"), "got {dt_val}");
+        // Verify ENUM > 64 chars index lookup succeeds.
+        assert_eq!(
+            query_rows(
+                &mut s,
+                &format!("SELECT id FROM r2_fn WHERE CONCAT(en, '') = '{long_enum}' ORDER BY id")
+            ),
+            vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                &format!(
+                    "SELECT id FROM r2_fn WHERE NULLIF(en, 'short') = '{long_enum}' ORDER BY id"
+                )
+            ),
+            vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+        );
+        // Verify MOD(n, 5) index & value.
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM r2_fn WHERE MOD(n, 5) = 2"),
+            Value::Int(1)
+        );
+        // Verify ROUND(d, 2).
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM r2_fn WHERE ROUND(d, 2) = 1.23"),
+            Value::Int(1)
+        );
+        // Verify LEFT(txt, 10) is bounded (Varchar(10)) and queryable.
+        assert_eq!(
+            query_scalar(
+                &mut s,
+                "SELECT id FROM r2_fn WHERE LEFT(txt, 10) = 'abcdefghij'"
+            ),
+            Value::Int(1)
+        );
+    }
+
+    // #3: VARCHAR(200) PRIMARY KEY uses RowId (8-byte locator), allowing prefix index with no false 1071.
+    {
+        let mut s = Session::new();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE v200_pk (id VARCHAR(200) COLLATE utf8mb4_bin PRIMARY KEY, b VARCHAR(100))",
+        );
+        exec_ok(&mut s, "CREATE INDEX i ON v200_pk (b(2))");
+        exec_ok(&mut s, "INSERT INTO v200_pk VALUES ('k1', 'alpha')");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM v200_pk WHERE b = 'alpha'"),
+            Value::Text("k1".to_owned())
+        );
+    }
+
+    // #4: Functional index ORDER BY LOWER(email) with WHERE LOWER(email) >= 'a' AND active = 1,
+    // and non-deterministic bound (RAND()) must not be double-evaluated or claim exact index cover.
+    {
+        let mut s = Session::new();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE r2_ord (
+                id INT PRIMARY KEY,
+                email VARCHAR(64),
+                active INT,
+                KEY idx_le ((LOWER(email)))
+            )",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO r2_ord VALUES (1, 'Bravo@x', 1), (2, 'Alpha@x', 1), (3, 'Charlie@x', 0)",
+        );
+        let rows = query_rows(
+            &mut s,
+            "SELECT id FROM r2_ord WHERE LOWER(email) >= 'a' AND active = 1 ORDER BY LOWER(email)",
+        );
+        assert_eq!(rows, vec![vec![Value::Int(2)], vec![Value::Int(1)]]);
+        let nondet_rows = query_rows(
+            &mut s,
+            "SELECT id FROM r2_ord WHERE LOWER(email) >= CONCAT('', NOW()) ORDER BY LOWER(email)",
+        );
+        assert_eq!(nondet_rows.len(), 3);
+        let exp_det = explain_text(
+            &mut s,
+            "EXPLAIN FORMAT=TREE SELECT id FROM r2_ord WHERE LOWER(email) >= 'a' ORDER BY LOWER(email)",
+        );
+        assert!(
+            !exp_det.contains("-> Sort"),
+            "deterministic covered expr range should elide sort: {exp_det}"
+        );
+        let exp_nondet = explain_text(
+            &mut s,
+            "EXPLAIN FORMAT=TREE SELECT id FROM r2_ord WHERE LOWER(email) >= CONCAT('', NOW()) ORDER BY LOWER(email)",
+        );
+        assert!(
+            exp_nondet.contains("-> Sort"),
+            "non-deterministic expr bound must not be treated as covered/re-evaluated: {exp_nondet}"
+        );
+    }
+
+    // #6: Composite UNIQUE (a, (LOWER(b))) duplicate-key 1062 message includes expression key part.
+    {
+        let mut s = Session::new();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE r2_comp (
+                id INT PRIMARY KEY,
+                a INT NOT NULL,
+                b VARCHAR(32) NOT NULL,
+                UNIQUE KEY uq_ab (a, (LOWER(b)))
+            )",
+        );
+        exec_ok(&mut s, "INSERT INTO r2_comp VALUES (1, 10, 'Hello')");
+        let err = s
+            .execute_one("INSERT INTO r2_comp VALUES (2, 10, 'HELLO')")
+            .unwrap_err();
+        assert_eq!(err.errno, 1062, "unexpected err: {err:?}");
+        assert!(
+            err.message.to_ascii_lowercase().contains("lower"),
+            "1062 message should include expression part, got: {}",
+            err.message
+        );
+        exec_ok(&mut s, "INSERT INTO r2_comp VALUES (2, 10, 'World')");
+        let err_upd = s
+            .execute_one("UPDATE r2_comp SET b = 'hello' WHERE id = 2")
+            .unwrap_err();
+        assert_eq!(err_upd.errno, 1062, "unexpected err: {err_upd:?}");
+        assert!(
+            err_upd.message.to_ascii_lowercase().contains("lower"),
+            "UPDATE 1062 message should include expression part, got: {}",
+            err_upd.message
+        );
+    }
+
+    // #7: admin::preview_alter rewrites generated column and functional index expr_sql on RENAME.
+    {
+        let dir = TempDirGuard::new("r2_preview_alter");
+        let mut s = Session::open(dir.path()).unwrap();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE r2_prev (
+                id INT PRIMARY KEY,
+                first_name VARCHAR(32),
+                full_name VARCHAR(64) AS (UPPER(r2_prev.first_name)) STORED,
+                KEY idx_fn ((LOWER(r2_prev.first_name)))
+            )",
+        );
+        s.flush().unwrap();
+        let p_col = s
+            .with_catalog_mut(|c| {
+                rustsql::admin::preview_alter(
+                    c,
+                    "ALTER TABLE r2_prev RENAME COLUMN first_name TO given_name",
+                )
+            })
+            .unwrap();
+        assert!(p_col.safe_to_execute, "{p_col:?}");
+        let p_tbl = s
+            .with_catalog_mut(|c| {
+                rustsql::admin::preview_alter(c, "ALTER TABLE r2_prev RENAME TO r2_prev_new")
+            })
+            .unwrap();
+        assert!(p_tbl.safe_to_execute, "{p_tbl:?}");
+    }
+}

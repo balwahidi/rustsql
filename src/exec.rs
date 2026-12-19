@@ -13789,10 +13789,7 @@ fn floor_or_ceil_f64(f: f64, is_floor: bool, span: Span) -> Result<EvalValue<'st
     if (-TWO_POW_63..TWO_POW_63).contains(&v) {
         Ok(EvalValue::Int(v as i128))
     } else {
-        Err(SqlError::scalar_out_of_range(
-            "Numeric value out of range",
-            Some(span),
-        ))
+        Ok(EvalValue::Float(normalize_f64(v)))
     }
 }
 
@@ -32749,6 +32746,88 @@ fn order_by_matches_index_prefix(
         .all(|(ob, &col)| order_by_item_is_base_col(ob, col, scope, aliases))
 }
 
+fn expr_is_deterministic_const(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
+        | ExprKind::Placeholder(_) => true,
+        ExprKind::Column { .. }
+        | ExprKind::SysVar { .. }
+        | ExprKind::UserVar(_)
+        | ExprKind::AssignUserVar { .. }
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId
+        | ExprKind::ScalarSubquery(_)
+        | ExprKind::Exists { .. }
+        | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. }
+        | ExprKind::Aggregate { .. }
+        | ExprKind::GroupConcat { .. }
+        | ExprKind::Window { .. }
+        | ExprKind::DefaultVal
+        | ExprKind::MatchAgainst { .. } => false,
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
+        | ExprKind::Not(e)
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. } => expr_is_deterministic_const(e),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Regexp {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | ExprKind::DateAddSub {
+            base: left,
+            amount: right,
+            ..
+        } => expr_is_deterministic_const(left) && expr_is_deterministic_const(right),
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            expr_is_deterministic_const(expr)
+                && expr_is_deterministic_const(low)
+                && expr_is_deterministic_const(high)
+        }
+        ExprKind::InList { expr, list, .. } => {
+            expr_is_deterministic_const(expr) && list.iter().all(expr_is_deterministic_const)
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_is_deterministic_const(expr)
+                && expr_is_deterministic_const(pattern)
+                && escape.as_deref().is_none_or(expr_is_deterministic_const)
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            operand.as_deref().is_none_or(expr_is_deterministic_const)
+                && when_clauses
+                    .iter()
+                    .all(|(c, r)| expr_is_deterministic_const(c) && expr_is_deterministic_const(r))
+                && else_expr.as_deref().is_none_or(expr_is_deterministic_const)
+        }
+        ExprKind::FuncCall { name, args } => {
+            !is_nondeterministic_func_name(name, args.len())
+                && args.iter().all(expr_is_deterministic_const)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn where_fully_covered_by_expr_key(
     where_expr: Option<&Expr<'_>>,
@@ -32790,7 +32869,9 @@ fn where_fully_covered_by_expr_key(
                 let Some(val_expr) = pair else {
                     return Ok(false);
                 };
-                if !expr_rhs_matches_index_coll(val_expr, idx_type, idx_coll, ctx) {
+                if !expr_is_deterministic_const(val_expr)
+                    || !expr_rhs_matches_index_coll(val_expr, idx_type, idx_coll, ctx)
+                {
                     return Ok(false);
                 }
                 let ev = eval_expr_inner(
@@ -32823,7 +32904,9 @@ fn where_fully_covered_by_expr_key(
                 && !expr_has_any_column(high)
                 && canonical_expr_key(expr, table_name).as_deref() == Some(target_key.as_str()) =>
             {
-                if !expr_rhs_matches_index_coll(low, idx_type, idx_coll, ctx)
+                if !expr_is_deterministic_const(low)
+                    || !expr_is_deterministic_const(high)
+                    || !expr_rhs_matches_index_coll(low, idx_type, idx_coll, ctx)
                     || !expr_rhs_matches_index_coll(high, idx_type, idx_coll, ctx)
                 {
                     return Ok(false);
@@ -32865,7 +32948,9 @@ fn where_fully_covered_by_expr_key(
                 && canonical_expr_key(expr, table_name).as_deref() == Some(target_key.as_str()) =>
             {
                 for item in list {
-                    if !expr_rhs_matches_index_coll(item, idx_type, idx_coll, ctx) {
+                    if !expr_is_deterministic_const(item)
+                        || !expr_rhs_matches_index_coll(item, idx_type, idx_coll, ctx)
+                    {
                         return Ok(false);
                     }
                     let iv = eval_expr_inner(
@@ -39948,6 +40033,27 @@ pub fn expr_sql_referenced_columns(expr_sql: &str, schema: &TableSchema) -> Vec<
     out
 }
 
+/// Returns direct column dependency lists for every generated column in `columns`.
+pub(crate) fn gen_col_deps_from_defs(columns: &[ColumnDef]) -> Vec<Vec<usize>> {
+    let cfg = SessionConfig::default();
+    columns
+        .iter()
+        .map(|col| {
+            let Some(ref g) = col.generated else {
+                return Vec::new();
+            };
+            let Ok(expr) = parse_expr_standalone(&g.expr_sql, &cfg) else {
+                return Vec::new();
+            };
+            columns
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, c)| expr_references_column(&expr, &c.name).then_some(idx))
+                .collect()
+        })
+        .collect()
+}
+
 /// Builds a canonical whitespace-, quote-, and identifier-case-insensitive key for matching
 /// single-table expressions against functional index key parts (preserving string-literal case).
 pub(crate) fn canonical_expr_key(expr: &Expr<'_>, table_name: &str) -> Option<String> {
@@ -40231,6 +40337,38 @@ pub(crate) fn infer_functional_index_expr_type(
         Concrete(ColumnType),
     }
 
+    #[derive(Clone, Copy)]
+    struct Inferred {
+        ty: InferType,
+        coll: DerivedCollation,
+        enum_width: Option<u32>,
+    }
+
+    fn enum_set_char_width(col: &ColumnDef) -> Option<u32> {
+        match col.col_type {
+            ColumnType::Enum => col
+                .enum_values
+                .iter()
+                .map(|s| s.chars().count() as u32)
+                .max()
+                .filter(|&w| w <= 65_535),
+            ColumnType::Set => {
+                let total = col
+                    .enum_values
+                    .iter()
+                    .fold(0u64, |acc, s| acc.saturating_add(s.chars().count() as u64))
+                    .saturating_add(col.enum_values.len().saturating_sub(1) as u64);
+                (total <= 65_535).then_some(total as u32)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_nonneg_int_lit(expr: &Expr<'_>) -> bool {
+        matches!(&expr.kind, ExprKind::IntLit(n) if *n >= 0)
+            || matches!(&expr.kind, ExprKind::BoolLit(_))
+    }
+
     fn is_unsigned_int(t: ColumnType) -> bool {
         matches!(
             t,
@@ -40253,7 +40391,7 @@ pub(crate) fn infer_functional_index_expr_type(
         )
     }
 
-    fn bounded_char_width(t: InferType) -> Option<u32> {
+    fn bounded_char_width(t: InferType, enum_width: Option<u32>) -> Option<u32> {
         match t {
             InferType::Null => Some(0),
             InferType::Concrete(ct) => match ct {
@@ -40271,7 +40409,7 @@ pub(crate) fn infer_functional_index_expr_type(
                 ColumnType::Time => Some(16),
                 ColumnType::Year => Some(4),
                 ColumnType::Bit(w) => Some(u32::from(w.div_ceil(8)).max(1)),
-                ColumnType::Enum | ColumnType::Set => Some(64),
+                ColumnType::Enum | ColumnType::Set => enum_width,
                 ColumnType::Text | ColumnType::Json => None,
                 ColumnType::Blob | ColumnType::Binary(_) | ColumnType::VarBinary(_) => None,
             },
@@ -40279,41 +40417,43 @@ pub(crate) fn infer_functional_index_expr_type(
     }
 
     fn unify_branches(
-        branches: Vec<(InferType, DerivedCollation)>,
+        branches: Vec<Inferred>,
         default_coll: Collation,
         span: Span,
-    ) -> Result<(InferType, DerivedCollation), SqlError> {
+    ) -> Result<Inferred, SqlError> {
         let mut coll = DerivedCollation {
             collation: Collation::Binary,
             coercibility: Coercibility::Ignorable,
         };
-        let mut concrete = Vec::with_capacity(branches.len());
-        for (bt, bc) in branches {
-            coll = resolve_binary_collation(coll, bc, Some(span))?;
-            if let InferType::Concrete(ct) = bt {
-                concrete.push(ct);
+        let mut concrete: Vec<(ColumnType, Option<u32>)> = Vec::with_capacity(branches.len());
+        for b in branches {
+            coll = resolve_binary_collation(coll, b.coll, Some(span))?;
+            if let InferType::Concrete(ct) = b.ty {
+                concrete.push((ct, b.enum_width));
             }
         }
         if concrete.is_empty() {
-            return Ok((
-                InferType::Null,
-                DerivedCollation {
+            return Ok(Inferred {
+                ty: InferType::Null,
+                coll: DerivedCollation {
                     collation: default_coll,
                     coercibility: Coercibility::Ignorable,
                 },
-            ));
+                enum_width: None,
+            });
         }
-        let unified = if concrete.contains(&ColumnType::Json) {
+        let mut out_enum_width = None;
+        let unified = if concrete.iter().any(|&(t, _)| t == ColumnType::Json) {
             ColumnType::Json
-        } else if concrete.contains(&ColumnType::Blob) {
+        } else if concrete.iter().any(|&(t, _)| t == ColumnType::Blob) {
             ColumnType::Blob
         } else if concrete
             .iter()
-            .all(|&t| matches!(t, ColumnType::Binary(_) | ColumnType::VarBinary(_)))
+            .all(|&(t, _)| matches!(t, ColumnType::Binary(_) | ColumnType::VarBinary(_)))
         {
             let max_n = concrete
                 .iter()
-                .map(|&t| match t {
+                .map(|&(t, _)| match t {
                     ColumnType::Binary(n) | ColumnType::VarBinary(n) => n,
                     _ => 0,
                 })
@@ -40321,20 +40461,20 @@ pub(crate) fn infer_functional_index_expr_type(
                 .unwrap_or(1)
                 .max(1);
             ColumnType::VarBinary(max_n)
-        } else if concrete.iter().any(|&t| is_binary_type(t)) {
+        } else if concrete.iter().any(|&(t, _)| is_binary_type(t)) {
             ColumnType::Blob
-        } else if concrete.iter().all(|&t| t == ColumnType::Date) {
+        } else if concrete.iter().all(|&(t, _)| t == ColumnType::Date) {
             ColumnType::Date
         } else if concrete
             .iter()
-            .all(|&t| matches!(t, ColumnType::DateTime | ColumnType::Timestamp))
+            .all(|&(t, _)| matches!(t, ColumnType::DateTime | ColumnType::Timestamp))
         {
             ColumnType::DateTime
-        } else if concrete.iter().all(|&t| t == ColumnType::Time) {
+        } else if concrete.iter().all(|&(t, _)| t == ColumnType::Time) {
             ColumnType::Time
-        } else if concrete.iter().all(|&t| t == ColumnType::Year) {
+        } else if concrete.iter().all(|&(t, _)| t == ColumnType::Year) {
             ColumnType::Year
-        } else if concrete.iter().all(|&t| {
+        } else if concrete.iter().all(|&(t, _)| {
             is_any_int(t)
                 || matches!(
                     t,
@@ -40343,16 +40483,16 @@ pub(crate) fn infer_functional_index_expr_type(
         }) {
             if concrete
                 .iter()
-                .any(|&t| matches!(t, ColumnType::Float | ColumnType::Double))
+                .any(|&(t, _)| matches!(t, ColumnType::Float | ColumnType::Double))
             {
                 ColumnType::Double
             } else if concrete
                 .iter()
-                .any(|&t| matches!(t, ColumnType::Decimal { .. }))
+                .any(|&(t, _)| matches!(t, ColumnType::Decimal { .. }))
             {
                 let max_scale = concrete
                     .iter()
-                    .map(|&t| match t {
+                    .map(|&(t, _)| match t {
                         ColumnType::Decimal { scale, .. } => scale,
                         _ => 0,
                     })
@@ -40362,17 +40502,17 @@ pub(crate) fn infer_functional_index_expr_type(
                     precision: MAX_DECIMAL_PRECISION,
                     scale: max_scale,
                 }
-            } else if concrete.iter().all(|&t| is_unsigned_int(t)) {
+            } else if concrete.iter().all(|&(t, _)| is_unsigned_int(t)) {
                 ColumnType::BigIntUnsigned
             } else {
                 ColumnType::BigInt
             }
-        } else if concrete.contains(&ColumnType::Text) {
+        } else if concrete.iter().any(|&(t, _)| t == ColumnType::Text) {
             ColumnType::Text
         } else {
             let mut max_w: Option<u32> = Some(1);
-            for &t in &concrete {
-                match bounded_char_width(InferType::Concrete(t)) {
+            for &(t, ew) in &concrete {
+                match bounded_char_width(InferType::Concrete(t), ew) {
                     Some(w) => max_w = max_w.map(|cur| cur.max(w)),
                     None => {
                         max_w = None;
@@ -40380,6 +40520,7 @@ pub(crate) fn infer_functional_index_expr_type(
                     }
                 }
             }
+            out_enum_width = max_w;
             match max_w {
                 Some(w) => ColumnType::Varchar(w.clamp(1, 65_535)),
                 None => ColumnType::Text,
@@ -40395,13 +40536,59 @@ pub(crate) fn infer_functional_index_expr_type(
         } else {
             coll
         };
-        Ok((InferType::Concrete(unified), out_coll))
+        Ok(Inferred {
+            ty: InferType::Concrete(unified),
+            coll: out_coll,
+            enum_width: out_enum_width,
+        })
     }
 
-    fn infer(
-        expr: &Expr<'_>,
+    fn infer_arith_type(
+        left: &Expr<'_>,
+        right: &Expr<'_>,
         schema: &TableSchema,
-    ) -> Result<(InferType, DerivedCollation), SqlError> {
+    ) -> Result<Inferred, SqlError> {
+        let numeric = DerivedCollation {
+            collation: Collation::Binary,
+            coercibility: Coercibility::Numeric,
+        };
+        let li = infer(left, schema)?;
+        let ri = infer(right, schema)?;
+        let ty = match (li.ty, ri.ty) {
+            (InferType::Concrete(l), InferType::Concrete(r))
+                if matches!(l, ColumnType::Float | ColumnType::Double)
+                    || matches!(r, ColumnType::Float | ColumnType::Double) =>
+            {
+                ColumnType::Double
+            }
+            (
+                InferType::Concrete(ColumnType::Decimal { scale: ls, .. }),
+                InferType::Concrete(ColumnType::Decimal { scale: rs, .. }),
+            ) => ColumnType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale: ls.max(rs),
+            },
+            (InferType::Concrete(ColumnType::Decimal { scale, .. }), _)
+            | (_, InferType::Concrete(ColumnType::Decimal { scale, .. })) => ColumnType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale,
+            },
+            (InferType::Concrete(l), InferType::Concrete(r))
+                if (is_unsigned_int(l) && (is_unsigned_int(r) || is_nonneg_int_lit(right)))
+                    || (is_unsigned_int(r) && is_nonneg_int_lit(left)) =>
+            {
+                ColumnType::BigIntUnsigned
+            }
+            _ => ColumnType::BigInt,
+        };
+        Ok(Inferred {
+            ty: InferType::Concrete(ty),
+            coll: numeric,
+            enum_width: None,
+        })
+    }
+
+    fn infer(expr: &Expr<'_>, schema: &TableSchema) -> Result<Inferred, SqlError> {
         let numeric = DerivedCollation {
             collation: Collation::Binary,
             coercibility: Coercibility::Numeric,
@@ -40414,40 +40601,47 @@ pub(crate) fn infer_functional_index_expr_type(
             collation: schema.default_collation,
             coercibility: Coercibility::Coercible,
         };
-        match &expr.kind {
-            ExprKind::NullLit => Ok((InferType::Null, ignorable)),
-            ExprKind::BoolLit(_) | ExprKind::IntLit(_) => {
-                Ok((InferType::Concrete(ColumnType::BigInt), numeric))
+        let mk = |ct: ColumnType, coll: DerivedCollation| -> Inferred {
+            Inferred {
+                ty: InferType::Concrete(ct),
+                coll,
+                enum_width: None,
             }
+        };
+        match &expr.kind {
+            ExprKind::NullLit => Ok(Inferred {
+                ty: InferType::Null,
+                coll: ignorable,
+                enum_width: None,
+            }),
+            ExprKind::BoolLit(_) | ExprKind::IntLit(_) => Ok(mk(ColumnType::BigInt, numeric)),
             ExprKind::DecLit(d) => {
+                if d.contains(['e', 'E']) {
+                    return Ok(mk(ColumnType::Double, numeric));
+                }
                 let scale = d.split_once('.').map_or(0u8, |(_, frac)| {
                     frac.len().min(MAX_DECIMAL_SCALE as usize) as u8
                 });
-                Ok((
-                    InferType::Concrete(ColumnType::Decimal {
+                Ok(mk(
+                    ColumnType::Decimal {
                         precision: MAX_DECIMAL_PRECISION,
                         scale,
-                    }),
+                    },
                     numeric,
                 ))
             }
-            ExprKind::StrLit(s) => Ok((
-                InferType::Concrete(ColumnType::Varchar(
-                    s.chars().count().clamp(1, 65_535) as u32
-                )),
+            ExprKind::StrLit(s) => Ok(mk(
+                ColumnType::Varchar(s.chars().count().clamp(1, 65_535) as u32),
                 default_coercible,
             )),
-            ExprKind::HexLit(b) => Ok((
-                InferType::Concrete(ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32)),
+            ExprKind::HexLit(b) => Ok(mk(
+                ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32),
                 DerivedCollation {
                     collation: Collation::Binary,
                     coercibility: Coercibility::Coercible,
                 },
             )),
-            ExprKind::BitLit(_, w) => Ok((
-                InferType::Concrete(ColumnType::Bit((*w).clamp(1, 64))),
-                numeric,
-            )),
+            ExprKind::BitLit(_, w) => Ok(mk(ColumnType::Bit((*w).clamp(1, 64)), numeric)),
             ExprKind::Column { column, .. } => {
                 let (_, col) = schema.find_column(&column.name).ok_or_else(|| {
                     SqlError::unknown_column(&column.name, "functional index", Some(column.span))
@@ -40460,11 +40654,15 @@ pub(crate) fn infer_functional_index_expr_type(
                 } else {
                     numeric
                 };
-                Ok((InferType::Concrete(col.col_type), dc))
+                Ok(Inferred {
+                    ty: InferType::Concrete(col.col_type),
+                    coll: dc,
+                    enum_width: enum_set_char_width(col),
+                })
             }
             ExprKind::UnaryPos(e) | ExprKind::UnaryNeg(e) => {
-                let (t, _) = infer(e, schema)?;
-                let ct = match t {
+                let t = infer(e, schema)?;
+                let ct = match t.ty {
                     InferType::Concrete(ColumnType::Float | ColumnType::Double) => {
                         ColumnType::Double
                     }
@@ -40473,12 +40671,12 @@ pub(crate) fn infer_functional_index_expr_type(
                     }
                     _ => ColumnType::BigInt,
                 };
-                Ok((InferType::Concrete(ct), numeric))
+                Ok(mk(ct, numeric))
             }
             ExprKind::UnaryBinary(e) => {
                 let _ = infer(e, schema)?;
-                Ok((
-                    InferType::Concrete(ColumnType::Blob),
+                Ok(mk(
+                    ColumnType::Blob,
                     DerivedCollation {
                         collation: Collation::Binary,
                         coercibility: Coercibility::Explicit,
@@ -40490,16 +40688,17 @@ pub(crate) fn infer_functional_index_expr_type(
             | ExprKind::Between { .. }
             | ExprKind::InList { .. }
             | ExprKind::Like { .. }
-            | ExprKind::Regexp { .. } => Ok((InferType::Concrete(ColumnType::BigInt), numeric)),
+            | ExprKind::Regexp { .. } => Ok(mk(ColumnType::BigInt, numeric)),
             ExprKind::Collate { expr: e, collation } => {
-                let (t, _) = infer(e, schema)?;
-                Ok((
-                    t,
-                    DerivedCollation {
+                let t = infer(e, schema)?;
+                Ok(Inferred {
+                    ty: t.ty,
+                    coll: DerivedCollation {
                         collation: *collation,
                         coercibility: Coercibility::Explicit,
                     },
-                ))
+                    enum_width: t.enum_width,
+                })
             }
             ExprKind::ConvertUsing {
                 expr: e,
@@ -40507,56 +40706,49 @@ pub(crate) fn infer_functional_index_expr_type(
             } => {
                 let _ = infer(e, schema)?;
                 if *charset_binary {
-                    Ok((
-                        InferType::Concrete(ColumnType::Blob),
+                    Ok(mk(
+                        ColumnType::Blob,
                         DerivedCollation {
                             collation: Collation::Binary,
                             coercibility: Coercibility::Coercible,
                         },
                     ))
                 } else {
-                    Ok((InferType::Concrete(ColumnType::Text), default_coercible))
+                    Ok(mk(ColumnType::Text, default_coercible))
                 }
             }
             ExprKind::Cast { expr: _, target } => match target {
-                CastType::Signed => Ok((InferType::Concrete(ColumnType::BigInt), numeric)),
-                CastType::Unsigned => {
-                    Ok((InferType::Concrete(ColumnType::BigIntUnsigned), numeric))
-                }
-                CastType::Decimal { precision, scale } => Ok((
-                    InferType::Concrete(ColumnType::Decimal {
+                CastType::Signed => Ok(mk(ColumnType::BigInt, numeric)),
+                CastType::Unsigned => Ok(mk(ColumnType::BigIntUnsigned, numeric)),
+                CastType::Decimal { precision, scale } => Ok(mk(
+                    ColumnType::Decimal {
                         precision: *precision,
                         scale: *scale,
-                    }),
+                    },
                     numeric,
                 )),
-                CastType::Char(Some(n)) => Ok((
-                    InferType::Concrete(ColumnType::Varchar(*n)),
-                    default_coercible,
-                )),
-                CastType::Char(None) => {
-                    Ok((InferType::Concrete(ColumnType::Text), default_coercible))
-                }
-                CastType::Binary(Some(n)) => Ok((
-                    InferType::Concrete(ColumnType::VarBinary(*n)),
+                CastType::Char(Some(n)) => Ok(mk(ColumnType::Varchar(*n), default_coercible)),
+                CastType::Char(None) => Ok(mk(ColumnType::Text, default_coercible)),
+                CastType::Binary(Some(n)) => Ok(mk(
+                    ColumnType::VarBinary(*n),
                     DerivedCollation {
                         collation: Collation::Binary,
                         coercibility: Coercibility::Coercible,
                     },
                 )),
-                CastType::Binary(None) => Ok((
-                    InferType::Concrete(ColumnType::Blob),
+                CastType::Binary(None) => Ok(mk(
+                    ColumnType::Blob,
                     DerivedCollation {
                         collation: Collation::Binary,
                         coercibility: Coercibility::Coercible,
                     },
                 )),
-                CastType::Double => Ok((InferType::Concrete(ColumnType::Double), numeric)),
-                CastType::Date => Ok((InferType::Concrete(ColumnType::Date), numeric)),
-                CastType::DateTime => Ok((InferType::Concrete(ColumnType::DateTime), numeric)),
-                CastType::Time(_) => Ok((InferType::Concrete(ColumnType::Time), numeric)),
-                CastType::Json => Ok((
-                    InferType::Concrete(ColumnType::Json),
+                CastType::Double => Ok(mk(ColumnType::Double, numeric)),
+                CastType::Date => Ok(mk(ColumnType::Date, numeric)),
+                CastType::DateTime => Ok(mk(ColumnType::DateTime, numeric)),
+                CastType::Time(_) => Ok(mk(ColumnType::Time, numeric)),
+                CastType::Json => Ok(mk(
+                    ColumnType::Json,
                     DerivedCollation {
                         collation: Collation::Utf8mb4Bin,
                         coercibility: Coercibility::Implicit,
@@ -40572,50 +40764,31 @@ pub(crate) fn infer_functional_index_expr_type(
                 | BinaryOp::Gt
                 | BinaryOp::GtEq
                 | BinaryOp::And
-                | BinaryOp::Or => Ok((InferType::Concrete(ColumnType::BigInt), numeric)),
+                | BinaryOp::Or => Ok(mk(ColumnType::BigInt, numeric)),
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod => {
-                    let (lt, _) = infer(left, schema)?;
-                    let (rt, _) = infer(right, schema)?;
-                    let ty = match (lt, rt) {
-                        (InferType::Concrete(l), InferType::Concrete(r))
-                            if matches!(l, ColumnType::Float | ColumnType::Double)
-                                || matches!(r, ColumnType::Float | ColumnType::Double) =>
-                        {
-                            ColumnType::Double
-                        }
-                        (
-                            InferType::Concrete(ColumnType::Decimal { scale: ls, .. }),
-                            InferType::Concrete(ColumnType::Decimal { scale: rs, .. }),
-                        ) => ColumnType::Decimal {
-                            precision: MAX_DECIMAL_PRECISION,
-                            scale: ls.max(rs),
-                        },
-                        (InferType::Concrete(ColumnType::Decimal { scale, .. }), _)
-                        | (_, InferType::Concrete(ColumnType::Decimal { scale, .. })) => {
-                            ColumnType::Decimal {
-                                precision: MAX_DECIMAL_PRECISION,
-                                scale,
-                            }
-                        }
-                        (InferType::Concrete(l), InferType::Concrete(r))
-                            if is_unsigned_int(l) && is_unsigned_int(r) =>
-                        {
-                            ColumnType::BigIntUnsigned
-                        }
-                        _ => ColumnType::BigInt,
-                    };
-                    Ok((InferType::Concrete(ty), numeric))
+                    infer_arith_type(left, right, schema)
                 }
-                BinaryOp::Div => Ok((InferType::Concrete(ColumnType::Double), numeric)),
+                BinaryOp::Div => Ok(mk(ColumnType::Double, numeric)),
             },
-            ExprKind::DateAddSub { base, .. } => {
-                let (bt, _) = infer(base, schema)?;
-                let ty = if matches!(bt, InferType::Concrete(ColumnType::Date)) {
+            ExprKind::DateAddSub {
+                base, amount, unit, ..
+            } => {
+                let bt = infer(base, schema)?;
+                let _ = infer(amount, schema)?;
+                let is_date_unit = matches!(
+                    unit,
+                    IntervalUnit::Day
+                        | IntervalUnit::Week
+                        | IntervalUnit::Month
+                        | IntervalUnit::Quarter
+                        | IntervalUnit::Year
+                );
+                let ty = if matches!(bt.ty, InferType::Concrete(ColumnType::Date)) && is_date_unit {
                     ColumnType::Date
                 } else {
                     ColumnType::DateTime
                 };
-                Ok((InferType::Concrete(ty), numeric))
+                Ok(mk(ty, numeric))
             }
             ExprKind::Case {
                 when_clauses,
@@ -40647,68 +40820,100 @@ pub(crate) fn infer_functional_index_expr_type(
                     | "JSON_MERGE_PRESERVE"
                     | "JSON_KEYS"
                     | "JSON_SEARCH"
-                    | "JSON_QUOTE" => Ok((
-                        InferType::Concrete(ColumnType::Json),
+                    | "JSON_QUOTE" => Ok(mk(
+                        ColumnType::Json,
                         DerivedCollation {
                             collation: Collation::Utf8mb4Bin,
                             coercibility: Coercibility::Implicit,
                         },
                     )),
                     "LOWER" | "LCASE" | "UPPER" | "UCASE" => {
-                        let (t, c) = args
+                        let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or((InferType::Concrete(ColumnType::Text), default_coercible));
+                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
                         // Unicode case folding can expand chars up to 3x (e.g., 'ß' -> 'SS', 'ﬃ' -> 'FFI').
-                        let out_t = match t {
+                        let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
                                 ColumnType::Varchar(n.saturating_mul(3).clamp(1, 65_535))
                             }
                             InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
                         };
-                        Ok((InferType::Concrete(out_t), c))
+                        Ok(mk(out_t, inf.coll))
                     }
                     "REPLACE" | "REPEAT" | "LPAD" | "RPAD" => {
-                        let (t, c) = args
+                        let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or((InferType::Concrete(ColumnType::Text), default_coercible));
-                        let out_t = match t {
+                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                        let out_t = match inf.ty {
                             InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
                         };
-                        Ok((InferType::Concrete(out_t), c))
+                        Ok(mk(out_t, inf.coll))
                     }
-                    "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "SUBSTR" | "MID" | "LEFT"
-                    | "RIGHT" | "REVERSE" | "SUBSTRING_INDEX" => {
-                        let (t, c) = args
+                    "LEFT" | "RIGHT" | "SUBSTRING" | "SUBSTR" | "MID" => {
+                        let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or((InferType::Concrete(ColumnType::Text), default_coercible));
-                        let out_t = match t {
+                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                        let len_idx = if matches!(upper.as_str(), "LEFT" | "RIGHT") {
+                            1
+                        } else {
+                            2
+                        };
+                        let const_bound = match args.get(len_idx) {
+                            Some(Expr {
+                                kind: ExprKind::IntLit(k),
+                                ..
+                            }) if *k >= 0 => Some((*k).clamp(1, 65_535) as u32),
+                            _ => None,
+                        };
+                        let out_t = match (inf.ty, const_bound) {
+                            (InferType::Concrete(bt), _) if is_binary_type(bt) => ColumnType::Blob,
+                            (
+                                InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)),
+                                Some(b),
+                            ) => ColumnType::Varchar(n.min(b)),
+                            (
+                                InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)),
+                                None,
+                            ) => ColumnType::Varchar(n),
+                            (_, Some(b)) => ColumnType::Varchar(b),
+                            (_, None) => ColumnType::Text,
+                        };
+                        Ok(mk(out_t, inf.coll))
+                    }
+                    "TRIM" | "LTRIM" | "RTRIM" | "REVERSE" | "SUBSTRING_INDEX" => {
+                        let inf = args
+                            .first()
+                            .map(|a| infer(a, schema))
+                            .transpose()?
+                            .unwrap_or_else(|| mk(ColumnType::Text, default_coercible));
+                        let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
                                 ColumnType::Varchar(n)
                             }
                             InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
                         };
-                        Ok((InferType::Concrete(out_t), c))
+                        Ok(mk(out_t, inf.coll))
                     }
                     "CONCAT" | "CONCAT_WS" => {
                         let mut has_binary = false;
                         let mut acc_coll = ignorable;
                         let mut total_w: Option<u32> = Some(0);
                         for (idx, a) in args.iter().enumerate() {
-                            let (at, ac) = infer(a, schema)?;
-                            if matches!(at, InferType::Concrete(bt) if is_binary_type(bt)) {
+                            let ai = infer(a, schema)?;
+                            if matches!(ai.ty, InferType::Concrete(bt) if is_binary_type(bt)) {
                                 has_binary = true;
                             }
-                            acc_coll = resolve_binary_collation(acc_coll, ac, Some(a.span))?;
-                            match bounded_char_width(at) {
+                            acc_coll = resolve_binary_collation(acc_coll, ai.coll, Some(a.span))?;
+                            match bounded_char_width(ai.ty, ai.enum_width) {
                                 Some(w) => {
                                     let factor = if upper == "CONCAT_WS" && idx == 0 {
                                         args.len().saturating_sub(2) as u32
@@ -40722,8 +40927,8 @@ pub(crate) fn infer_functional_index_expr_type(
                             }
                         }
                         if has_binary {
-                            Ok((
-                                InferType::Concrete(ColumnType::Blob),
+                            Ok(mk(
+                                ColumnType::Blob,
                                 DerivedCollation {
                                     collation: Collation::Binary,
                                     coercibility: Coercibility::Coercible,
@@ -40741,33 +40946,118 @@ pub(crate) fn infer_functional_index_expr_type(
                             } else {
                                 acc_coll
                             };
-                            Ok((InferType::Concrete(out_t), out_coll))
+                            Ok(mk(out_t, out_coll))
                         }
                     }
-                    "JSON_UNQUOTE" | "JSON_TYPE" | "HEX" | "MD5" | "SHA1" | "SHA2"
-                    | "TO_BASE64" => Ok((InferType::Concrete(ColumnType::Text), default_coercible)),
-                    "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
-                    | "BIT_LENGTH" | "LOCATE" | "INSTR" | "POSITION" | "ASCII" | "ORD" | "SIGN"
-                    | "FLOOR" | "CEIL" | "CEILING" | "ROUND" | "YEAR" | "MONTH" | "DAY"
-                    | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR" | "WEEK" | "HOUR" | "MINUTE"
-                    | "SECOND" | "MICROSECOND" | "QUARTER" | "DATEDIFF" | "TO_DAYS"
-                    | "UNIX_TIMESTAMP" | "JSON_LENGTH" | "JSON_DEPTH" | "JSON_VALID"
-                    | "JSON_CONTAINS" | "JSON_CONTAINS_PATH" | "STRCMP" => {
-                        Ok((InferType::Concrete(ColumnType::BigInt), numeric))
+                    "MOD" => {
+                        if let (Some(a0), Some(a1)) = (args.first(), args.get(1)) {
+                            infer_arith_type(a0, a1, schema)
+                        } else {
+                            Ok(mk(ColumnType::BigInt, numeric))
+                        }
                     }
-                    "SQRT" | "POW" | "POWER" | "SIN" | "COS" | "TAN" | "LOG" | "LOG10" | "LN"
-                    | "EXP" | "PI" => Ok((InferType::Concrete(ColumnType::Double), numeric)),
-                    "DATE" => Ok((InferType::Concrete(ColumnType::Date), numeric)),
-                    "STR_TO_DATE" | "FROM_UNIXTIME" => {
-                        Ok((InferType::Concrete(ColumnType::DateTime), numeric))
-                    }
-                    "ABS" => {
-                        let (t, _) = args
+                    "ROUND" => {
+                        let inf = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or((InferType::Concrete(ColumnType::BigInt), numeric));
-                        let out_t = match t {
+                            .unwrap_or_else(|| mk(ColumnType::BigInt, numeric));
+                        if let Some(a1) = args.get(1) {
+                            let _ = infer(a1, schema)?;
+                        }
+                        let out_t = match inf.ty {
+                            InferType::Concrete(
+                                ColumnType::Float
+                                | ColumnType::Double
+                                | ColumnType::Char(_)
+                                | ColumnType::Varchar(_)
+                                | ColumnType::Text,
+                            ) => ColumnType::Double,
+                            InferType::Concrete(ColumnType::Decimal { precision, scale }) => {
+                                let out_scale = match args.get(1) {
+                                    None
+                                    | Some(Expr {
+                                        kind: ExprKind::UnaryNeg(_),
+                                        ..
+                                    }) => 0,
+                                    Some(Expr {
+                                        kind: ExprKind::IntLit(d),
+                                        ..
+                                    }) => {
+                                        if *d <= 0 {
+                                            0
+                                        } else {
+                                            (*d).min(i128::from(scale)) as u8
+                                        }
+                                    }
+                                    Some(_) => scale,
+                                };
+                                ColumnType::Decimal {
+                                    precision: precision
+                                        .saturating_add(1)
+                                        .min(MAX_DECIMAL_PRECISION),
+                                    scale: out_scale,
+                                }
+                            }
+                            InferType::Concrete(ColumnType::Time) => ColumnType::Decimal {
+                                precision: MAX_DECIMAL_PRECISION,
+                                scale: 6,
+                            },
+                            InferType::Concrete(bt) if is_unsigned_int(bt) => {
+                                ColumnType::BigIntUnsigned
+                            }
+                            _ => ColumnType::BigInt,
+                        };
+                        Ok(mk(out_t, numeric))
+                    }
+                    "FLOOR" | "CEIL" | "CEILING" => {
+                        let inf = args
+                            .first()
+                            .map(|a| infer(a, schema))
+                            .transpose()?
+                            .unwrap_or_else(|| mk(ColumnType::BigInt, numeric));
+                        let out_t = match inf.ty {
+                            InferType::Concrete(
+                                ColumnType::Float
+                                | ColumnType::Double
+                                | ColumnType::Char(_)
+                                | ColumnType::Varchar(_)
+                                | ColumnType::Text,
+                            ) => ColumnType::Double,
+                            InferType::Concrete(ColumnType::Decimal { precision, .. }) => {
+                                ColumnType::Decimal {
+                                    precision: precision.max(1),
+                                    scale: 0,
+                                }
+                            }
+                            InferType::Concrete(bt) if is_unsigned_int(bt) => {
+                                ColumnType::BigIntUnsigned
+                            }
+                            _ => ColumnType::BigInt,
+                        };
+                        Ok(mk(out_t, numeric))
+                    }
+                    "JSON_UNQUOTE" | "JSON_TYPE" | "HEX" | "MD5" | "SHA1" | "SHA2"
+                    | "TO_BASE64" => Ok(mk(ColumnType::Text, default_coercible)),
+                    "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
+                    | "BIT_LENGTH" | "LOCATE" | "INSTR" | "POSITION" | "ASCII" | "ORD" | "SIGN"
+                    | "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "DAYOFWEEK" | "DAYOFYEAR"
+                    | "WEEK" | "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" | "QUARTER"
+                    | "DATEDIFF" | "TO_DAYS" | "UNIX_TIMESTAMP" | "JSON_LENGTH" | "JSON_DEPTH"
+                    | "JSON_VALID" | "JSON_CONTAINS" | "JSON_CONTAINS_PATH" | "STRCMP" => {
+                        Ok(mk(ColumnType::BigInt, numeric))
+                    }
+                    "SQRT" | "POW" | "POWER" | "SIN" | "COS" | "TAN" | "LOG" | "LOG10" | "LN"
+                    | "EXP" | "PI" => Ok(mk(ColumnType::Double, numeric)),
+                    "DATE" => Ok(mk(ColumnType::Date, numeric)),
+                    "STR_TO_DATE" | "FROM_UNIXTIME" => Ok(mk(ColumnType::DateTime, numeric)),
+                    "ABS" => {
+                        let inf = args
+                            .first()
+                            .map(|a| infer(a, schema))
+                            .transpose()?
+                            .unwrap_or_else(|| mk(ColumnType::BigInt, numeric));
+                        let out_t = match inf.ty {
                             InferType::Concrete(ColumnType::Float | ColumnType::Double) => {
                                 ColumnType::Double
                             }
@@ -40779,9 +41069,22 @@ pub(crate) fn infer_functional_index_expr_type(
                             }
                             _ => ColumnType::BigInt,
                         };
-                        Ok((InferType::Concrete(out_t), numeric))
+                        Ok(mk(out_t, numeric))
                     }
-                    "COALESCE" | "IFNULL" | "NULLIF" => {
+                    "NULLIF" => {
+                        if let Some(a1) = args.get(1) {
+                            let _ = infer(a1, schema)?;
+                        }
+                        match args.first() {
+                            Some(a0) => infer(a0, schema),
+                            None => Ok(Inferred {
+                                ty: InferType::Null,
+                                coll: ignorable,
+                                enum_width: None,
+                            }),
+                        }
+                    }
+                    "COALESCE" | "IFNULL" => {
                         let mut branches = Vec::with_capacity(args.len());
                         for a in args {
                             branches.push(infer(a, schema)?);
@@ -40811,13 +41114,13 @@ pub(crate) fn infer_functional_index_expr_type(
         }
     }
 
-    let (infer_ty, dc) = infer(expr, schema)?;
-    let ty = match infer_ty {
+    let inferred = infer(expr, schema)?;
+    let ty = match inferred.ty {
         InferType::Null => ColumnType::Text,
         InferType::Concrete(ct) => ct,
     };
     let coll = if ty.is_text_like() {
-        dc.collation
+        inferred.coll.collation
     } else {
         Collation::Binary
     };
@@ -40888,6 +41191,22 @@ pub(crate) fn eval_index_expr_value(
     let raw = eval_single_row_expr(schema, row, &expr, "functional index")?;
     if matches!(raw, EvalValue::Null) {
         return Ok(Value::Null);
+    }
+    if inferred_type == ColumnType::Enum
+        && let EvalValue::Enum { idx, label } = raw
+    {
+        return Ok(Value::Enum {
+            idx,
+            label: label.into_owned().into_boxed_str(),
+        });
+    }
+    if inferred_type == ColumnType::Set
+        && let EvalValue::Set { bits, label } = raw
+    {
+        return Ok(Value::Set {
+            bits,
+            label: label.into_owned().into_boxed_str(),
+        });
     }
     let synth = ColumnDef {
         name: expr_sql.to_owned(),

@@ -75,7 +75,7 @@ use crate::storage::tx::{OverlaySavepoint, TxOverlay, WalCoordinator};
 use crate::storage::{
     KeyedRow, PersistentStore, RowUpdateOp, TableLayoutMode, WireTextRowBatch,
     build_secondary_index_key_for_def, encode_index_prefix_for_def, encode_raw_pk,
-    encode_raw_pk_val,
+    encode_raw_pk_val, select_layout_mode,
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
@@ -18591,13 +18591,10 @@ fn estimate_index_col_bytes(col_type: ColumnType, prefix_len: Option<u32>) -> us
 }
 
 fn estimate_table_locator_bytes(schema: &TableSchema) -> usize {
-    if schema.pk_cols().len() != 1 {
+    if select_layout_mode(schema) != TableLayoutMode::Clustered {
         return 8;
     }
     let col = &schema.columns[schema.pk_cols()[0]];
-    if col.col_type.is_text_like() && !col.collation.is_binary() {
-        return 8;
-    }
     let est = match col.col_type {
         ColumnType::Char(n) | ColumnType::Varchar(n) => {
             (n as usize).saturating_mul(4).saturating_add(2)
@@ -18606,12 +18603,7 @@ fn estimate_table_locator_bytes(schema: &TableSchema) -> usize {
         ColumnType::Decimal { .. } => 16,
         _ => 8,
     };
-    if est > MAX_KEY_BYTES {
-        // Wide PK tables use RowId layout (8-byte locator).
-        8
-    } else {
-        est.max(8)
-    }
+    est.max(8)
 }
 
 pub(crate) fn validate_index_key_parts(
@@ -18769,6 +18761,40 @@ fn validate_generated_col_ast(col: &ColumnDefAst<'_>) -> Result<(), SqlError> {
     Ok(())
 }
 
+fn stored_gen_pk_depending_on_cols(
+    columns: &[ColumnDef],
+    pk_cols: &[usize],
+    deps: &[Vec<usize>],
+    fk_cols: &[usize],
+) -> Option<usize> {
+    if fk_cols.is_empty() {
+        return None;
+    }
+    let mut visited = vec![false; columns.len()];
+    let mut stack = Vec::new();
+    for (pk_idx, col) in columns.iter().enumerate() {
+        if !(col.primary_key || pk_cols.contains(&pk_idx)) || !col.is_stored() {
+            continue;
+        }
+        visited.fill(false);
+        stack.clear();
+        stack.push(pk_idx);
+        visited[pk_idx] = true;
+        while let Some(u) = stack.pop() {
+            for &v in &deps[u] {
+                if fk_cols.contains(&v) {
+                    return Some(pk_idx);
+                }
+                if !visited[v] && columns[v].is_generated() {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn validate_all_generated_columns(
     schema: &TableSchema,
     span: Option<Span>,
@@ -18843,6 +18869,20 @@ fn validate_all_generated_columns(
     for i in 0..schema.columns.len() {
         if state[i] == 0 && schema.columns[i].is_generated() {
             dfs(i, &deps, &mut state, schema, span)?;
+        }
+    }
+    let pk_cols = schema.pk_cols();
+    for fk in &schema.foreign_keys {
+        if (fk.on_delete == OnDeleteAction::SetNull
+            || fk.on_update == OnDeleteAction::Cascade
+            || fk.on_update == OnDeleteAction::SetNull)
+            && stored_gen_pk_depending_on_cols(&schema.columns, pk_cols, &deps, &fk.columns)
+                .is_some()
+        {
+            return Err(SqlError::generated_col_unsupported(
+                "FOREIGN KEY referential action modifying STORED generated PRIMARY KEY",
+                span,
+            ));
         }
     }
     Ok(())
@@ -19049,6 +19089,20 @@ fn validate_fk_against_schemas(
             ));
         }
         col_indices.push(col_idx);
+    }
+
+    if (fk_ast.on_delete == OnDeleteAction::SetNull
+        || fk_ast.on_update == OnDeleteAction::Cascade
+        || fk_ast.on_update == OnDeleteAction::SetNull)
+        && columns.iter().any(|c| c.primary_key && c.is_stored())
+    {
+        let deps = crate::exec::gen_col_deps_from_defs(columns);
+        if stored_gen_pk_depending_on_cols(columns, &[], &deps, &col_indices).is_some() {
+            return Err(SqlError::generated_col_unsupported(
+                "FOREIGN KEY referential action modifying STORED generated PRIMARY KEY",
+                Some(fk_ast.span),
+            ));
+        }
     }
 
     let raw_parent_db = fk_ast.ref_table.schema_name().unwrap_or(child_db);
@@ -19649,6 +19703,14 @@ fn format_index_tuple_display(row: &[Value], cols: &[usize]) -> String {
         .join("-")
 }
 
+fn format_index_key_display(schema: &TableSchema, idx: &IndexDef, row: &[Value]) -> String {
+    if !idx.is_plain_col_index() {
+        idx.render_key_parts_sql(schema)
+    } else {
+        format_index_tuple_display(row, &idx.columns)
+    }
+}
+
 fn validate_unique_backfill_rows(
     schema: &TableSchema,
     index: &IndexDef,
@@ -19664,11 +19726,7 @@ fn validate_unique_backfill_rows(
                 .map_err(SqlError::from)?;
         // MySQL 8.4: multiple NULLs in any unique-index key part are allowed!
         if !has_null && !seen.insert(prefix) {
-            let disp = if index.columns.is_empty() {
-                index.render_key_parts_sql(schema)
-            } else {
-                format_index_tuple_display(row, &index.columns)
-            };
+            let disp = format_index_key_display(schema, index, row);
             return Err(SqlError::duplicate_key(&schema.name, &index.name, &disp));
         }
     }
@@ -24029,11 +24087,7 @@ fn validate_set_null_unique_and_keys(
                 && !has_null
                 && !seen.insert(prefix)
             {
-                let disp = if idx.columns.is_empty() {
-                    idx.render_key_parts_sql(schema)
-                } else {
-                    format_index_tuple_display(new_row, &idx.columns)
-                };
+                let disp = format_index_key_display(schema, idx, new_row);
                 return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
             }
         }
@@ -24456,6 +24510,12 @@ fn plan_multi_delete_with_fks_in_memory(
             eval_check_constraints(&tbl.schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(&tbl.schema, &old_row).map_err(SqlError::from)?;
             let new_raw_pk = encode_raw_pk(&tbl.schema, &new_row).map_err(SqlError::from)?;
+            if old_raw_pk != new_raw_pk {
+                return Err(SqlError::generated_col_unsupported(
+                    "FOREIGN KEY ON DELETE SET NULL modifying PRIMARY KEY",
+                    None,
+                ));
+            }
             updated_keys.insert(old_pk.clone());
             updated_new_rows.push(new_row.clone());
             preps.push(PreparedUpdate {
@@ -24948,6 +25008,12 @@ fn plan_multi_delete_with_fks_persistent(
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
             let old_raw_pk = encode_raw_pk(tbl_schema, &old_row).map_err(SqlError::from)?;
             let new_raw_pk = encode_raw_pk(tbl_schema, &new_row).map_err(SqlError::from)?;
+            if old_raw_pk != new_raw_pk {
+                return Err(SqlError::generated_col_unsupported(
+                    "FOREIGN KEY ON DELETE SET NULL modifying PRIMARY KEY",
+                    None,
+                ));
+            }
             updated_keys.insert(old_pk.clone());
             updated_new_rows.push(new_row.clone());
             preps.push(PreparedUpdate {
@@ -25557,11 +25623,7 @@ fn stage_one_insert_row<'a>(
             build_secondary_index_key_for_def(layout_mode, schema, idx, &row, dummy_rid)
                 .map_err(SqlError::from)?;
         if idx.unique && !has_null && check_intra_batch_dups && !batch_uniques[i].insert(prefix) {
-            let disp = if idx.columns.is_empty() {
-                idx.render_key_parts_sql(schema)
-            } else {
-                format_index_tuple_display(&row, &idx.columns)
-            };
+            let disp = format_index_key_display(schema, idx, &row);
             return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
         }
     }
@@ -26302,7 +26364,7 @@ fn exec_insert_in_memory(
                     return Err(SqlError::duplicate_key(
                         &schema.name,
                         &idx.name,
-                        &format_index_tuple_display(row, &idx.columns),
+                        &format_index_key_display(&schema, idx, row),
                     ));
                 }
             }
@@ -26390,7 +26452,7 @@ fn exec_insert_ignore_in_memory(
                             pre_dup = Some(SqlError::duplicate_key(
                                 &schema.name,
                                 &idx.name,
-                                &format_index_tuple_display(&proposed_row, &idx.columns),
+                                &format_index_key_display(schema, idx, &proposed_row),
                             ));
                             break;
                         }
@@ -26464,7 +26526,7 @@ fn exec_insert_ignore_in_memory(
                         dup_err = Some(SqlError::duplicate_key(
                             &schema.name,
                             &idx.name,
-                            &format_index_tuple_display(&proposed_row, &idx.columns),
+                            &format_index_key_display(schema, idx, &proposed_row),
                         ));
                         break;
                     }
@@ -27295,7 +27357,7 @@ fn exec_insert_persistent(
                 return Err(SqlError::duplicate_key(
                     &schema.name,
                     &idx.name,
-                    &format_index_tuple_display(row, &idx.columns),
+                    &format_index_key_display(&schema, idx, row),
                 ));
             }
         }
@@ -27386,7 +27448,7 @@ fn exec_insert_ignore_persistent(
                         pre_dup = Some(SqlError::duplicate_key(
                             &schema.name,
                             &idx.name,
-                            &format_index_tuple_display(&proposed_row, &idx.columns),
+                            &format_index_key_display(schema, idx, &proposed_row),
                         ));
                         break;
                     }
@@ -27463,7 +27525,7 @@ fn exec_insert_ignore_persistent(
                     dup_err = Some(SqlError::duplicate_key(
                         &schema.name,
                         &idx.name,
-                        &format_index_tuple_display(&proposed_row, &idx.columns),
+                        &format_index_key_display(schema, idx, &proposed_row),
                     ));
                     break;
                 }
@@ -28185,7 +28247,7 @@ where
                         return Err(SqlError::duplicate_key(
                             &schema.name,
                             &idx.name,
-                            &format_index_tuple_display(item.new_row, &idx.columns),
+                            &format_index_key_display(schema, idx, item.new_row),
                         ));
                     }
                 }
@@ -28286,7 +28348,7 @@ where
                     return Err(SqlError::duplicate_key(
                         &schema.name,
                         &idx.name,
-                        &format_index_tuple_display(new_row, &idx.columns),
+                        &format_index_key_display(schema, idx, new_row),
                     ));
                 }
             }
@@ -30275,7 +30337,7 @@ fn exec_insert_ignore_concurrent(
                                 pre_dup = Some(SqlError::duplicate_key(
                                     &schema.name,
                                     &idx.name,
-                                    &format_index_tuple_display(&proposed_row, &idx.columns),
+                                    &format_index_key_display(schema, idx, &proposed_row),
                                 ));
                                 break;
                             }
@@ -30392,7 +30454,7 @@ fn exec_insert_ignore_concurrent(
                                 dup_err = Some(SqlError::duplicate_key(
                                     &schema.name,
                                     &idx.name,
-                                    &format_index_tuple_display(&proposed_row, &idx.columns),
+                                    &format_index_key_display(schema, idx, &proposed_row),
                                 ));
                                 break;
                             }
@@ -31201,7 +31263,7 @@ fn exec_insert_concurrent(
                             return Err(SqlError::duplicate_key(
                                 &schema.name,
                                 &idx.name,
-                                &format_index_tuple_display(&entry.row, &idx.columns),
+                                &format_index_key_display(&schema, idx, &entry.row),
                             ));
                         }
                     }
@@ -31872,11 +31934,8 @@ fn exec_insert_concurrent(
                                             &excluded,
                                         )?
                                     {
-                                        let disp = if idx.columns.is_empty() {
-                                            idx.render_key_parts_sql(&schema)
-                                        } else {
-                                            format_index_tuple_display(&updated_row, &idx.columns)
-                                        };
+                                        let disp =
+                                            format_index_key_display(&schema, idx, &updated_row);
                                         return Err(SqlError::duplicate_key(
                                             &schema.name,
                                             &idx.name,
@@ -34396,6 +34455,16 @@ fn plan_multi_delete_with_fks_concurrent(
                 compute_generated_columns(tbl_schema, &mut new_row, ctx.config.strict_mode)?;
             }
             eval_check_constraints(tbl_schema, &new_row, ctx, None)?;
+            if tbl_schema.has_pk() {
+                let old_raw_pk = encode_raw_pk(tbl_schema, &old_row).map_err(SqlError::from)?;
+                let new_raw_pk = encode_raw_pk(tbl_schema, &new_row).map_err(SqlError::from)?;
+                if old_raw_pk != new_raw_pk {
+                    return Err(SqlError::generated_col_unsupported(
+                        "FOREIGN KEY ON DELETE SET NULL modifying PRIMARY KEY",
+                        None,
+                    ));
+                }
+            }
             updated_keys.insert(ck.clone());
             updated_new_rows.push(new_row.clone());
             pending.push((ck, new_row));
