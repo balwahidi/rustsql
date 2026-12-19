@@ -3934,7 +3934,7 @@ fn validate_path_component_portable(name: &str, full_display: &Path) -> Result<(
             full_display.display()
         )));
     }
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     if matches!(
         upper.as_str(),
@@ -4047,7 +4047,14 @@ fn check_containment_and_no_symlinks(
                         cur.display()
                     )));
                 }
-                Ok(_) | Err(_) => {}
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(SqlError::storage(format!(
+                        "failed to inspect backup path '{}': {e}",
+                        cur.display()
+                    )));
+                }
             }
             cur_opt = cur.parent();
         }
@@ -5089,6 +5096,13 @@ fn normalize_path_for_compare(path: &Path) -> PathBuf {
                 Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
                     let drive = (d as char).to_ascii_lowercase();
                     out.push(format!("{drive}:"));
+                }
+                Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                    out.push(format!(
+                        r"\\{}\{}",
+                        server.to_string_lossy().to_ascii_lowercase(),
+                        share.to_string_lossy().to_ascii_lowercase()
+                    ));
                 }
                 _ => out.push(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
             },

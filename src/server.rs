@@ -281,6 +281,21 @@ impl LoopbackServer {
             ));
         }
 
+        let effective_wal_archive_dir = catalog
+            .wal_archive_dir()
+            .or_else(|| config.wal_archive_dir.clone());
+        let backup_base_dir = match config.backup_base_dir.as_deref() {
+            Some(dir) => Some(
+                crate::admin::validate_backup_base_dir(
+                    dir,
+                    config.data_dir.as_deref(),
+                    effective_wal_archive_dir.as_deref(),
+                )
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?,
+            ),
+            None => None,
+        };
+
         let accounts = match &config.data_dir {
             Some(dir) => {
                 let auth_path = dir.join("rustsql.auth");
@@ -347,21 +362,6 @@ impl LoopbackServer {
                 observability.clone(),
                 Arc::clone(&shutdown),
             )?),
-            None => None,
-        };
-
-        let effective_wal_archive_dir = catalog
-            .wal_archive_dir()
-            .or_else(|| config.wal_archive_dir.clone());
-        let backup_base_dir = match config.backup_base_dir.as_deref() {
-            Some(dir) => Some(
-                crate::admin::validate_backup_base_dir(
-                    dir,
-                    config.data_dir.as_deref(),
-                    effective_wal_archive_dir.as_deref(),
-                )
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?,
-            ),
             None => None,
         };
 
