@@ -2470,9 +2470,9 @@ impl ReplicaController {
                         // Primary advanced past a checkpoint we had already synced before crashing
                         // prior to local WAL reset. Checkpoint-flush `rustsql.db` + Page 0 BEFORE
                         // resetting local `rustsql.wal` (strict `L1.5 write -> WriteGate -> L2`).
+                        let _checkpoint_guard = self.catalog.checkpoint_gate().write();
+                        let _write_guard = self.catalog.write_gate().acquire();
                         let flush_res: Result<(), StorageError> = {
-                            let _l15 = self.catalog.checkpoint_gate().write();
-                            let _l1 = self.catalog.write_gate().acquire();
                             let mut cat = self.catalog.lock();
                             match cat.persistent_store_mut() {
                                 Some(store) => store.checkpoint_flush_replicated(applied_lsn),
@@ -3090,7 +3090,10 @@ impl ReplicaController {
         let new_gen = wal_gen
             .checked_add(1)
             .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?;
-        // 1. Persist the replicated Checkpoint frame under `L4` ONLY at `cp_frame_lsn` so every
+        // Keep hot backup fences outside the entire checkpoint/recycle operation.
+        let _checkpoint_guard = self.catalog.checkpoint_gate().write();
+        let _write_guard = self.catalog.write_gate().acquire();
+        // 1. Persist the replicated Checkpoint frame with L4 as the leaf at cp_frame_lsn so every
         //    crash point recovers `synced_lsn == cp_frame_lsn` (exact `prev_lsn + 1` resume).
         if let Err(err) = wal.append_replicated_checkpoint_and_sync(
             wal_gen,
@@ -3105,8 +3108,6 @@ impl ReplicaController {
         // 2. Checkpoint flush `rustsql.db` + Page 0 (`checkpoint_lsn = cp_frame_lsn`) + sync_all()
         //    under `L1.5 write -> WriteGate -> L2`.
         {
-            let _l15 = self.catalog.checkpoint_gate().write();
-            let _l1 = self.catalog.write_gate().acquire();
             let mut cat = self.catalog.lock();
             let store = match cat.persistent_store_mut() {
                 Some(s) => s,

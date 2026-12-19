@@ -2458,6 +2458,21 @@ fn replica_empty_generation_restart_and_large_catchup() {
         .hot_backup(&backup)
         .expect("standby backup after replicated DDL");
     assert_eq!(report.manifest.total_rows, 2051);
+    let spool = root.path().join("standby-spool");
+    fs::create_dir(&spool).unwrap();
+    let wal = standby.catalog().wal_coordinator().unwrap();
+    let generation = wal.wal_generation_and_synced_lsn().0;
+    let (tap, _) = wal.register_backup_tap(spool.clone()).unwrap();
+    primary.catalog().checkpoint().unwrap();
+    wait_until(
+        Duration::from_secs(10),
+        "checkpoint reached standby tap",
+        || {
+            wal.wal_generation_and_synced_lsn().0 > generation
+                && spool.join(format!("wal-{generation:020}.wal")).exists()
+        },
+    );
+    drop(tap);
     reader.quit();
     standby.shutdown();
     writer.quit();
