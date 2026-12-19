@@ -23346,6 +23346,9 @@ fn infer_union_columns(
     let active_ctes = owned_ctes.as_ref().or(ctes);
     let first_cols =
         infer_query_body_columns(store, &stmt.first, ctx, params, outer, active_ctes, depth)?;
+    if stmt.branches.is_empty() {
+        return Ok(first_cols);
+    }
     let mut all_cols = Vec::with_capacity(1 + stmt.branches.len());
     all_cols.push(first_cols);
     for branch in &stmt.branches {
@@ -23729,7 +23732,11 @@ fn validate_union_inner(
         }
         all_cols.push(cols);
     }
-    let output_cols = merge_union_column_metas(&all_cols)?;
+    let output_cols = if stmt.branches.is_empty() {
+        all_cols.pop().expect("query wrapper has one operand")
+    } else {
+        merge_union_column_metas(&all_cols)?
+    };
     let output_metas: Vec<ColumnMeta> = output_cols.iter().map(|c| c.meta.clone()).collect();
     validate_union_order_by(
         &stmt.order_by,
@@ -24902,7 +24909,13 @@ fn execute_union_inner(
         branch_results.push((branch.op, branch.all, br_res.rows));
     }
 
-    let merged_cols = merge_union_column_metas(&all_branch_cols)?;
+    let merged_cols = if stmt.branches.is_empty() {
+        all_branch_cols
+            .pop()
+            .expect("query wrapper has one operand")
+    } else {
+        merge_union_column_metas(&all_branch_cols)?
+    };
     let output_cols: Vec<ColumnMeta> = merged_cols.iter().map(|c| c.meta.clone()).collect();
     let untyped_nulls: Vec<bool> = merged_cols.iter().map(|c| c.is_untyped_null).collect();
     let derived_collations: Vec<DerivedCollation> =
@@ -24920,7 +24933,9 @@ fn execute_union_inner(
 
     let t_union = collect_timing.then(Instant::now);
     let mut rows = first_res.rows;
-    coerce_union_rows(&mut rows, &output_cols);
+    if !stmt.branches.is_empty() {
+        coerce_union_rows(&mut rows, &output_cols);
+    }
 
     for (op, all, mut br_rows) in branch_results {
         ctx.check_cancelled()?;
@@ -29324,6 +29339,12 @@ fn eval_range_offset(
                 params,
                 "window frame",
             )?;
+            if matches!(ev, EvalValue::Null) {
+                return Err(SqlError::window_frame_error(
+                    "Window frame INTERVAL offset cannot be NULL",
+                    Some(amount.span),
+                ));
+            }
             if *unit == IntervalUnit::Second {
                 let micros = i128::from(MICROS_PER_SEC);
                 let amount_us = match &ev {
@@ -29361,20 +29382,12 @@ fn eval_range_offset(
                     unit: IntervalUnit::Microsecond,
                 });
             }
-            let n = match ev {
-                EvalValue::Null => {
-                    return Err(SqlError::window_frame_error(
-                        "Window frame INTERVAL offset cannot be NULL",
-                        Some(amount.span),
-                    ));
-                }
-                _ => eval_to_int_arg(&ev, amount.span).map_err(|_| {
-                    SqlError::window_frame_error(
-                        "Window frame INTERVAL offset must be a non-negative integer",
-                        Some(amount.span),
-                    )
-                })?,
-            };
+            let n = eval_to_int_arg(&ev, amount.span).map_err(|_| {
+                SqlError::window_frame_error(
+                    "Window frame INTERVAL offset must be a non-negative integer",
+                    Some(amount.span),
+                )
+            })?;
             if n < 0 {
                 return Err(SqlError::window_frame_error(
                     "Window frame INTERVAL offset must be non-negative",

@@ -1176,6 +1176,15 @@ fn s1_updatable_view_cross_db_definer_and_v10_persistence() {
             .unwrap();
         s_u.execute_one("DELETE FROM app2.v_pub WHERE id = 3;")
             .unwrap();
+        s_root
+            .execute_one("CREATE TABLE app1.permits (id INT PRIMARY KEY)")
+            .unwrap();
+        s_root.execute_one("CREATE VIEW app2.v_free AS SELECT id,v FROM app1.secret_t WHERE EXISTS (SELECT 1 FROM app1.permits)").unwrap();
+        s_root
+            .execute_one("GRANT INSERT ON app2.v_free TO 'u'@'localhost'")
+            .unwrap();
+        s_u.execute_one("INSERT INTO app2.v_free VALUES (4,20)")
+            .unwrap();
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1977,6 +1986,18 @@ fn nested_limits_using_scope_and_fractional_range() {
         ),
         vec![vec![Value::BigInt(1)]]
     );
+    s.execute_one("CREATE TABLE events (ts TIMESTAMP(6))")
+        .unwrap();
+    s.execute_one("INSERT INTO events VALUES ('2026-01-01 00:00:00.000001')")
+        .unwrap();
+    let wrapped = "(SELECT ts FROM events LIMIT 1) LIMIT 1";
+    let (_, prepared) = s.prepare_statement(wrapped).unwrap();
+    let QueryOutput::Rows { columns, rows } = s.execute_one(wrapped).unwrap() else {
+        panic!("expected rows")
+    };
+    assert_eq!(prepared, columns);
+    assert_eq!(columns[0].col_type, rustsql::ColumnType::Timestamp);
+    assert_eq!(rows, query_rows(&mut s, "SELECT ts FROM events"));
     for name in ["a", "b", "d"] {
         s.execute_one(&format!("CREATE TABLE {name} (id INT, n INT)"))
             .unwrap();
@@ -1999,6 +2020,12 @@ fn nested_limits_using_scope_and_fractional_range() {
     s.execute_one("CREATE TABLE tm (id INT, ts DATETIME(6))")
         .unwrap();
     s.execute_one("INSERT INTO tm VALUES (1,'2026-01-01 00:00:00.000000'),(2,'2026-01-01 00:00:00.300000'),(3,'2026-01-01 00:00:00.600000')").unwrap();
+    assert_err_code(
+        &mut s,
+        "SELECT COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL NULL SECOND PRECEDING AND CURRENT ROW) FROM tm",
+        3586,
+        "NULL SECOND",
+    );
     let rows = query_rows(
         &mut s,
         "SELECT COUNT(*) OVER (ORDER BY ts RANGE BETWEEN INTERVAL 0.4 SECOND PRECEDING AND CURRENT ROW) FROM tm ORDER BY ts",
@@ -2080,9 +2107,11 @@ fn nested_view_filters_bind_renamed_outer_columns() {
         s.execute_one("CREATE TABLE permits (allowed INT PRIMARY KEY)")
             .unwrap();
         s.execute_one("INSERT INTO permits VALUES (2)").unwrap();
+        s.execute_one("CREATE VIEW allowed_values AS SELECT allowed FROM permits")
+            .unwrap();
         s.execute_one("CREATE VIEW renamed (view_id, n) AS SELECT id, n FROM base")
             .unwrap();
-        s.execute_one("CREATE VIEW filtered AS SELECT view_id, n FROM renamed WHERE EXISTS (SELECT 1 FROM permits WHERE allowed = view_id)").unwrap();
+        s.execute_one("CREATE VIEW filtered AS SELECT view_id, n FROM renamed WHERE EXISTS (SELECT 1 FROM allowed_values WHERE allowed = view_id)").unwrap();
         s.execute_one("UPDATE filtered SET n = n + 1").unwrap();
         assert_eq!(
             query_rows(s, "SELECT n FROM base ORDER BY id"),

@@ -13496,6 +13496,7 @@ fn check_view_base_write(
     filter: Option<UserTableFilter<'_>>,
     chain: &ResolvedViewChain,
     actions: &[(Privilege, &str)],
+    use_visibility: bool,
 ) -> Result<(), SqlError> {
     if let Some(UserTableFilter {
         account_store: Some(store),
@@ -13515,7 +13516,10 @@ fn check_view_base_write(
             )?;
         }
         let mut refs = Vec::new();
-        if let Some(where_clause) = &chain.visibility_where {
+        if use_visibility && let Some(where_clause) = &chain.visibility_where {
+            collect_expr_table_refs(where_clause, &mut refs);
+        }
+        for (_, _, where_clause) in &chain.view_checks {
             collect_expr_table_refs(where_clause, &mut refs);
         }
         for (db, table) in refs {
@@ -13546,7 +13550,7 @@ fn check_view_insert(
     } else {
         &[(Privilege::INSERT, "INSERT")]
     };
-    check_view_base_write(filter, chain, actions)
+    check_view_base_write(filter, chain, actions, false)
 }
 
 fn view_checks_has_subquery(checks: &[(String, String, Expr<'_>)]) -> bool {
@@ -15715,27 +15719,78 @@ fn bind_view_filter_correlations(
     base_schema: &TableSchema,
     mapped_cols: &[(String, Option<usize>)],
     config: &SessionConfig,
-    load_reference: impl Fn(&str, &str) -> Option<(String, TableSchema)>,
+    resolve_db: &impl Fn(&str) -> Option<String>,
+    lookup_table: &impl Fn(&str, &str) -> Option<(String, TableSchema)>,
+    lookup_view: &impl Fn(&str, &str) -> Option<(String, ViewDef)>,
 ) -> Option<HashSet<(usize, usize)>> {
     let mut refs = Vec::new();
     collect_expr_table_refs(expr, &mut refs);
     let default_db = config.database.as_deref()?;
     let mut databases = BTreeSet::from([default_db.to_owned(), from_db.to_owned()]);
     let mut tables = BTreeMap::new();
-    for (db, name) in refs {
-        let (canonical, schema) = load_reference(db.unwrap_or(default_db), name)?;
-        let key = encode_storage_table_key(&canonical, &schema.name, default_db);
-        databases.insert(canonical);
-        tables.insert(key, Table::new(schema));
+    let mut views = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut pending: Vec<_> = refs
+        .into_iter()
+        .map(|(db, name)| (db.unwrap_or(default_db).to_owned(), name.to_owned()))
+        .collect();
+    let mut needs_info = false;
+    let mut needs_perf = false;
+    while let Some((db, name)) = pending.pop() {
+        if is_info_schema_name(Some(&db)) {
+            needs_info = true;
+            continue;
+        }
+        if is_performance_schema_name(Some(&db)) {
+            needs_perf = true;
+            continue;
+        }
+        let canonical = resolve_db(&db)?;
+        if !seen.insert((canonical.to_ascii_lowercase(), name.to_ascii_lowercase())) {
+            continue;
+        }
+        databases.insert(canonical.clone());
+        if let Some((_, schema)) = lookup_table(&canonical, &name) {
+            let key = encode_storage_table_key(&canonical, &schema.name, default_db);
+            tables.insert(key, Table::new(schema));
+        } else {
+            let (view_db, view) = lookup_view(&canonical, &name)?;
+            let query = parse_query_body_standalone(&view.definition_sql, config).ok()?;
+            let mut nested = Vec::new();
+            collect_query_table_refs(&query, &mut nested);
+            pending.extend(
+                nested
+                    .into_iter()
+                    .map(|(db, name)| (db.unwrap_or(&view_db).to_owned(), name.to_owned())),
+            );
+            let key = encode_storage_table_key(&view_db, &view.name, default_db);
+            views.insert(key, view);
+        }
     }
     let schema = build_view_scope_schema(from_name, mapped_cols, base_schema);
+    let info_tables = build_in_memory_info_schema_opt(
+        needs_info,
+        &tables,
+        Some(&views),
+        &databases,
+        None,
+        Some(default_db),
+        None,
+        None,
+        true,
+    );
+    let perf_tables = needs_perf.then(crate::perf_schema::build_performance_schema_empty_tables);
     let store = QueryStore::InMemory {
         tables: &tables,
-        views: None,
+        views: Some(&views),
         databases: &databases,
         default_db: Some(default_db),
         snapshot: None,
-        virtual_schemas: VirtualSchemas::default(),
+        virtual_schemas: VirtualSchemas {
+            info_schema: info_tables.as_ref(),
+            perf_schema: perf_tables.as_ref(),
+            perf_schema_denied: false,
+        },
         table_stats: None,
     };
     let ctx = EvalCtx {
@@ -16052,11 +16107,9 @@ where
                     &base_schema,
                     &inner_col_map,
                     &view_cfg,
-                    |db, name| {
-                        let canonical = resolve_db(db)?;
-                        let (_, schema) = lookup_table(&canonical, name)?;
-                        Some((canonical, schema))
-                    },
+                    resolve_db,
+                    lookup_table,
+                    lookup_view,
                 )?)
             } else {
                 None
@@ -27294,7 +27347,7 @@ fn exec_update_in_memory(
             params,
             user_filter,
         )?;
-        check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")])?;
+        check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")], true)?;
         let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
         target.db = chain.base_db;
         target.storage_key = chain.base_storage_key;
@@ -27537,7 +27590,7 @@ fn exec_update_persistent(
                     params,
                     user_filter,
                 )?;
-                check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")])?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")], true)?;
                 let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
@@ -27781,7 +27834,7 @@ fn exec_delete_in_memory(
                     params,
                     user_filter,
                 )?;
-                check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")])?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")], true)?;
                 let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
@@ -27950,7 +28003,7 @@ fn exec_delete_persistent(
                     params,
                     user_filter,
                 )?;
-                check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")])?;
+                check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")], true)?;
                 let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
@@ -30857,7 +30910,7 @@ fn exec_update_concurrent(
                 params,
                 user_filter,
             )?;
-            check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")])?;
+            check_view_base_write(user_filter, &chain, &[(Privilege::UPDATE, "UPDATE")], true)?;
             let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
             let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
             view_checks = chain.view_checks;
@@ -31208,7 +31261,7 @@ fn exec_delete_concurrent(
                 params,
                 user_filter,
             )?;
-            check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")])?;
+            check_view_base_write(user_filter, &chain, &[(Privilege::DELETE, "DELETE")], true)?;
             let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
             let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
             owned_stmt = Some(rewritten);
