@@ -1483,6 +1483,13 @@ impl Session {
             Some(ActiveTxState::Persistent { overlay }) => overlay
                 .staged_database_collations
                 .get(db)
+                .or_else(|| {
+                    overlay
+                        .staged_database_collations
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(db))
+                        .map(|(_, v)| v)
+                })
                 .copied()
                 .unwrap_or(Collation::Utf8mb4Bin),
             _ => self.with_catalog(|cat| cat.database_collation(db)),
@@ -5627,7 +5634,14 @@ impl Session {
                     .map(|m| ColumnDef {
                         name: m.name,
                         col_type: m.col_type,
-                        temporal_fsp: 0,
+                        temporal_fsp: if matches!(
+                            m.col_type,
+                            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                        ) {
+                            m.decimals.min(6)
+                        } else {
+                            0
+                        },
                         not_null: m.not_null,
                         primary_key: false,
                         auto_increment: false,
@@ -5636,7 +5650,7 @@ impl Session {
                         collation: Collation::from_wire_id(m.collation_id)
                             .unwrap_or(Collation::Utf8mb4Bin),
                         zerofill: m.zerofill,
-                        display_width: None,
+                        display_width: m.display_width,
                         enum_values: Vec::new(),
                     })
                     .collect();
@@ -8571,6 +8585,11 @@ impl Session {
             perf_schema_denied,
         };
 
+        let in_mem_db_colls = if needs.info && matches!(self.catalog, CatalogBackend::Owned(_)) {
+            self.with_catalog(|cat| cat.in_memory_database_collations().cloned())
+        } else {
+            None
+        };
         let outcome = if matches!(self.catalog, CatalogBackend::Shared(_)) {
             self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
                 exec_insert_concurrent(
@@ -8591,6 +8610,7 @@ impl Session {
                         tables,
                         views,
                         databases,
+                        in_mem_db_colls.as_ref(),
                         default_db,
                         ctx,
                         strict_mode,
@@ -8610,6 +8630,7 @@ impl Session {
                         tables,
                         views,
                         databases,
+                        in_mem_db_colls.as_ref(),
                         default_db,
                         ctx,
                         strict_mode,
@@ -8673,6 +8694,11 @@ impl Session {
         }
 
         let uf = make_filter();
+        let in_mem_db_colls = if uf.needs_info && matches!(self.catalog, CatalogBackend::Owned(_)) {
+            self.with_catalog(|cat| cat.in_memory_database_collations().cloned())
+        } else {
+            None
+        };
         if self.active_tx.is_none() && self.autocommit {
             return self.exec_autocommit_dml_owned(
                 |tables, views, databases, default_db, ctx| {
@@ -8680,6 +8706,7 @@ impl Session {
                         tables,
                         views,
                         databases,
+                        in_mem_db_colls.as_ref(),
                         default_db,
                         ctx,
                         stmt,
@@ -8699,6 +8726,7 @@ impl Session {
                     tables,
                     views,
                     databases,
+                    in_mem_db_colls.as_ref(),
                     default_db,
                     ctx,
                     stmt,
@@ -8743,6 +8771,11 @@ impl Session {
             });
         }
 
+        let in_mem_db_colls = if needs.info && matches!(self.catalog, CatalogBackend::Owned(_)) {
+            self.with_catalog(|cat| cat.in_memory_database_collations().cloned())
+        } else {
+            None
+        };
         if self.active_tx.is_none() && self.autocommit {
             return self.exec_autocommit_dml_owned(
                 |tables, views, databases, default_db, ctx| {
@@ -8750,6 +8783,7 @@ impl Session {
                         tables,
                         views,
                         databases,
+                        in_mem_db_colls.as_ref(),
                         default_db,
                         ctx,
                         stmt,
@@ -8769,6 +8803,7 @@ impl Session {
                     tables,
                     views,
                     databases,
+                    in_mem_db_colls.as_ref(),
                     default_db,
                     ctx,
                     stmt,
@@ -9202,6 +9237,11 @@ impl Session {
                 exec_multi_update_concurrent(tx, sc, schema_cache, ctx, stmt, params, Some(uf))
             });
         }
+        let in_mem_db_colls = if needs.info && matches!(self.catalog, CatalogBackend::Owned(_)) {
+            self.with_catalog(|cat| cat.in_memory_database_collations().cloned())
+        } else {
+            None
+        };
         if self.active_tx.is_none() && self.autocommit {
             return self.exec_autocommit_dml_owned(
                 |tables, views, databases, default_db, ctx| {
@@ -9209,6 +9249,7 @@ impl Session {
                         tables,
                         views,
                         databases,
+                        in_mem_db_colls.as_ref(),
                         default_db,
                         ctx,
                         stmt,
@@ -9227,6 +9268,7 @@ impl Session {
                     tables,
                     views,
                     databases,
+                    in_mem_db_colls.as_ref(),
                     default_db,
                     ctx,
                     stmt,
@@ -9270,6 +9312,11 @@ impl Session {
                 exec_multi_delete_concurrent(tx, sc, schema_cache, ctx, stmt, params, Some(uf))
             });
         }
+        let in_mem_db_colls = if needs.info && matches!(self.catalog, CatalogBackend::Owned(_)) {
+            self.with_catalog(|cat| cat.in_memory_database_collations().cloned())
+        } else {
+            None
+        };
         if self.active_tx.is_none() && self.autocommit {
             return self.exec_autocommit_dml_owned(
                 |tables, views, databases, default_db, ctx| {
@@ -9277,6 +9324,7 @@ impl Session {
                         tables,
                         views,
                         databases,
+                        in_mem_db_colls.as_ref(),
                         default_db,
                         ctx,
                         stmt,
@@ -9295,6 +9343,7 @@ impl Session {
                     tables,
                     views,
                     databases,
+                    in_mem_db_colls.as_ref(),
                     default_db,
                     ctx,
                     stmt,
@@ -11212,7 +11261,7 @@ fn build_information_schema_tables(
                 };
                 let dt_prec = match col.col_type {
                     ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time => {
-                        Value::BigInt(0)
+                        Value::BigInt(i64::from(col.decimals.min(6)))
                     }
                     _ => Value::Null,
                 };
@@ -16012,7 +16061,12 @@ fn plan_update_with_fks_in_memory(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals {
+                    if !fk_tuple_eq_collated(
+                        &old_tuple,
+                        &new_vals,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -16371,7 +16425,12 @@ fn plan_update_with_fks_persistent(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals {
+                    if !fk_tuple_eq_collated(
+                        &old_tuple,
+                        &new_vals,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -16926,7 +16985,12 @@ fn plan_multi_delete_with_fks_in_memory(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals {
+                    if !fk_tuple_eq_collated(
+                        &old_tuple,
+                        &new_vals,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -17360,7 +17424,12 @@ fn plan_multi_delete_with_fks_persistent(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals {
+                    if !fk_tuple_eq_collated(
+                        &old_tuple,
+                        &new_vals,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -17663,8 +17732,16 @@ struct StagedInsertEntry {
 
 const fn max_auto_inc_for_col(col: &ColumnDef) -> u64 {
     match col.col_type {
+        ColumnType::TinyInt => i8::MAX as u64,
+        ColumnType::TinyIntUnsigned => u8::MAX as u64,
+        ColumnType::SmallInt => i16::MAX as u64,
+        ColumnType::SmallIntUnsigned => u16::MAX as u64,
+        ColumnType::MediumInt => 8_388_607,
+        ColumnType::MediumIntUnsigned => 16_777_215,
         ColumnType::Int => i32::MAX as u64,
+        ColumnType::IntUnsigned => u32::MAX as u64,
         ColumnType::BigInt => i64::MAX as u64,
+        ColumnType::BigIntUnsigned => u64::MAX,
         _ => i64::MAX as u64,
     }
 }
@@ -18011,10 +18088,10 @@ fn stage_one_insert_row<'a>(
                     }
                 } else {
                     if !defer_auto_inc
-                        && let Some(v) = val.as_i64()
+                        && let Some(v) = val.as_u64()
                         && v > 0
                     {
-                        observe_explicit(v as u64);
+                        observe_explicit(v);
                     }
                     row[col_idx] = val;
                 }
@@ -18222,13 +18299,7 @@ fn compute_insert_ids(schema: &TableSchema, staged: &[StagedInsertEntry]) -> Ins
         staged
             .iter()
             .rev()
-            .find_map(|s| {
-                s.row
-                    .get(ai_col)
-                    .and_then(Value::as_i64)
-                    .filter(|&v| v > 0)
-                    .map(|v| v as u64)
-            })
+            .find_map(|s| s.row.get(ai_col).and_then(Value::as_u64).filter(|&v| v > 0))
             .unwrap_or(0)
     } else {
         0
@@ -18244,6 +18315,7 @@ fn exec_insert_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     strict_mode: bool,
@@ -18313,7 +18385,7 @@ fn exec_insert_in_memory(
                 tables,
                 views,
                 databases,
-                None,
+                db_collations,
                 default_db,
                 Some(ctx),
                 user_filter,
@@ -18340,6 +18412,7 @@ fn exec_insert_in_memory(
     };
 
     let next_ai_cell = std::cell::Cell::new(next_ai);
+    let u64_max_used = std::cell::Cell::new(false);
     let staged = stage_and_validate_insert_rows(
         &schema,
         layout_mode,
@@ -18351,10 +18424,19 @@ fn exec_insert_in_memory(
         params,
         |_row_num| {
             let id = next_ai_cell.get().max(1);
+            if id == u64::MAX && u64_max_used.get() {
+                return Err(SqlError::auto_inc_read_failed(None));
+            }
+            if id == u64::MAX {
+                u64_max_used.set(true);
+            }
             next_ai_cell.set(id.saturating_add(1));
             Ok(id)
         },
         |val| {
+            if val == u64::MAX {
+                u64_max_used.set(true);
+            }
             next_ai_cell.set(next_ai_cell.get().max(val.saturating_add(1)));
         },
     )?;
@@ -18431,6 +18513,10 @@ fn exec_insert_in_memory(
     }
 
     let insert_ids = compute_insert_ids(&schema, &staged);
+    let auto_gen_u64_max: Vec<bool> = staged
+        .iter()
+        .map(|s| s.auto_generated_id == Some(u64::MAX))
+        .collect();
     let staged_pairs: Vec<StagedInsertRow> =
         staged.into_iter().map(|s| (s.raw_pk, s.row)).collect();
 
@@ -18443,11 +18529,14 @@ fn exec_insert_in_memory(
     // Check existing PK and UNIQUE indexes before mutating!
     {
         let table = tables.get(&storage_key).expect("validated table");
-        for (maybe_pk, row) in &staged_pairs {
+        for (row_idx, (maybe_pk, row)) in staged_pairs.iter().enumerate() {
             if schema.has_pk()
                 && let Some(pk_bytes) = maybe_pk.as_ref()
                 && table.contains_pk(pk_bytes)
             {
+                if auto_gen_u64_max[row_idx] {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
                 return Err(SqlError::duplicate_primary_key(
                     &schema.name,
                     &format_index_tuple_display(row, schema.pk_cols()),
@@ -18460,6 +18549,9 @@ fn exec_insert_in_memory(
                 let (prefix, has_null) = encode_index_prefix(row, &schema.columns, &idx.columns)
                     .map_err(SqlError::from)?;
                 if !has_null && table.unique_prefix_locator(i, &prefix).is_some() {
+                    if auto_gen_u64_max[row_idx] {
+                        return Err(SqlError::auto_inc_read_failed(None));
+                    }
                     return Err(SqlError::duplicate_key(
                         &schema.name,
                         &idx.name,
@@ -18639,9 +18731,8 @@ fn exec_insert_ignore_in_memory(
         let explicit_ai = ai_col.and_then(|c| {
             proposed_row
                 .get(c)
-                .and_then(Value::as_i64)
+                .and_then(Value::as_u64)
                 .filter(|&v| v > 0)
-                .map(|v| v as u64)
         });
         tables
             .get_mut(storage_key)
@@ -18773,9 +18864,8 @@ fn exec_insert_replace_in_memory(
         let explicit_ai = ai_col.and_then(|c| {
             proposed_row
                 .get(c)
-                .and_then(Value::as_i64)
+                .and_then(Value::as_u64)
                 .filter(|&v| v > 0)
-                .map(|v| v as u64)
         });
         tables
             .get_mut(storage_key)
@@ -18955,9 +19045,8 @@ fn exec_insert_upsert_in_memory(
                 let explicit_ai = ai_col.and_then(|c| {
                     proposed_row
                         .get(c)
-                        .and_then(Value::as_i64)
+                        .and_then(Value::as_u64)
                         .filter(|&v| v > 0)
-                        .map(|v| v as u64)
                 });
                 tables
                     .get_mut(storage_key)
@@ -19046,10 +19135,10 @@ fn exec_insert_upsert_in_memory(
                 };
                 let [prep] = prepared_slice;
                 if let Some(ai_idx) = ai_col
-                    && let Some(v) = prep.new_row.get(ai_idx).and_then(Value::as_i64)
+                    && let Some(v) = prep.new_row.get(ai_idx).and_then(Value::as_u64)
                     && v > 0
                 {
-                    next_ai = next_ai.max((v as u64).saturating_add(1));
+                    next_ai = next_ai.max(v.saturating_add(1));
                 }
                 if let Some(self_casc) = fk_plan.cascaded_updates.remove(storage_key) {
                     let ops: Vec<crate::catalog::TableUpdateOp> = self_casc
@@ -19210,6 +19299,7 @@ fn exec_insert_persistent(
     };
 
     let next_ai_cell = std::cell::Cell::new(next_ai);
+    let u64_max_used = std::cell::Cell::new(false);
     let staged = stage_and_validate_insert_rows(
         &schema,
         layout_mode,
@@ -19221,10 +19311,19 @@ fn exec_insert_persistent(
         params,
         |_row_num| {
             let id = next_ai_cell.get().max(1);
+            if id == u64::MAX && u64_max_used.get() {
+                return Err(SqlError::auto_inc_read_failed(None));
+            }
+            if id == u64::MAX {
+                u64_max_used.set(true);
+            }
             next_ai_cell.set(id.saturating_add(1));
             Ok(id)
         },
         |val| {
+            if val == u64::MAX {
+                u64_max_used.set(true);
+            }
             next_ai_cell.set(next_ai_cell.get().max(val.saturating_add(1)));
         },
     )?;
@@ -19287,6 +19386,10 @@ fn exec_insert_persistent(
     }
 
     let insert_ids = compute_insert_ids(&schema, &staged);
+    let auto_gen_u64_max: Vec<bool> = staged
+        .iter()
+        .map(|s| s.auto_generated_id == Some(u64::MAX))
+        .collect();
     let staged_pairs: Vec<StagedInsertRow> =
         staged.into_iter().map(|s| (s.raw_pk, s.row)).collect();
 
@@ -19297,13 +19400,16 @@ fn exec_insert_persistent(
     }
 
     // Check existing PK and UNIQUE secondary indexes BEFORE mutating any B+ tree!
-    for (maybe_pk, row) in &staged_pairs {
+    for (row_idx, (maybe_pk, row)) in staged_pairs.iter().enumerate() {
         if schema.has_pk()
             && let Some(pk_bytes) = maybe_pk.as_ref()
             && store
                 .contains_key_in_tx(Some(&*overlay), &storage_key, pk_bytes)
                 .map_err(SqlError::from)?
         {
+            if auto_gen_u64_max[row_idx] {
+                return Err(SqlError::auto_inc_read_failed(None));
+            }
             return Err(SqlError::duplicate_primary_key(
                 &schema.name,
                 &format_index_tuple_display(row, schema.pk_cols()),
@@ -19321,6 +19427,9 @@ fn exec_insert_persistent(
                     .map_err(SqlError::from)?
                     .is_some()
             {
+                if auto_gen_u64_max[row_idx] {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
                 return Err(SqlError::duplicate_key(
                     &schema.name,
                     &idx.name,
@@ -19506,9 +19615,8 @@ fn exec_insert_ignore_persistent(
         let explicit_ai = ai_col.and_then(|c| {
             proposed_row
                 .get(c)
-                .and_then(Value::as_i64)
+                .and_then(Value::as_u64)
                 .filter(|&v| v > 0)
-                .map(|v| v as u64)
         });
         store
             .insert_rows_in_tx(overlay, storage_key, vec![(maybe_pk, proposed_row)])
@@ -19655,9 +19763,8 @@ fn exec_insert_replace_persistent(
         let explicit_ai = ai_col.and_then(|c| {
             proposed_row
                 .get(c)
-                .and_then(Value::as_i64)
+                .and_then(Value::as_u64)
                 .filter(|&v| v > 0)
-                .map(|v| v as u64)
         });
         store
             .insert_rows_in_tx(overlay, storage_key, vec![(maybe_pk, proposed_row)])
@@ -19865,9 +19972,8 @@ fn exec_insert_upsert_persistent(
                 let explicit_ai = ai_col.and_then(|c| {
                     proposed_row
                         .get(c)
-                        .and_then(Value::as_i64)
+                        .and_then(Value::as_u64)
                         .filter(|&v| v > 0)
-                        .map(|v| v as u64)
                 });
                 store
                     .insert_rows_in_tx(overlay, storage_key, vec![(maybe_pk, proposed_row)])
@@ -19953,10 +20059,10 @@ fn exec_insert_upsert_persistent(
                 };
                 let [prep] = prepared_slice;
                 if let Some(ai_idx) = ai_col
-                    && let Some(v) = prep.new_row.get(ai_idx).and_then(Value::as_i64)
+                    && let Some(v) = prep.new_row.get(ai_idx).and_then(Value::as_u64)
                     && v > 0
                 {
-                    next_ai = next_ai.max((v as u64).saturating_add(1));
+                    next_ai = next_ai.max(v.saturating_add(1));
                 }
                 if let Some(self_casc) = fk_plan.cascaded_updates.remove(storage_key) {
                     let ops: Vec<RowUpdateOp> = self_casc
@@ -20444,6 +20550,7 @@ fn validate_dml_where_in_memory(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
     default_db: Option<&str>,
     schema: &TableSchema,
     alias: Option<&str>,
@@ -20461,7 +20568,7 @@ fn validate_dml_where_in_memory(
             tables,
             views,
             databases,
-            None,
+            db_collations,
             default_db,
             Some(ctx),
             user_filter,
@@ -20521,6 +20628,7 @@ fn collect_dml_matches_in_memory(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
     default_db: Option<&str>,
     storage_key: &str,
     display_name: &str,
@@ -20541,7 +20649,7 @@ fn collect_dml_matches_in_memory(
                 tables,
                 views,
                 databases,
-                None,
+                db_collations,
                 default_db,
                 Some(ctx),
                 user_filter,
@@ -20801,6 +20909,7 @@ fn exec_update_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     stmt: &UpdateStmt<'_>,
@@ -20876,6 +20985,7 @@ fn exec_update_in_memory(
             tables,
             views,
             databases,
+            db_collations,
             default_db,
             &schema,
             alias,
@@ -20895,6 +21005,7 @@ fn exec_update_in_memory(
         tables,
         views,
         databases,
+        db_collations,
         default_db,
         &storage_key,
         stmt.table.table_name(),
@@ -21185,6 +21296,7 @@ fn exec_delete_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     stmt: &DeleteStmt<'_>,
@@ -21238,6 +21350,7 @@ fn exec_delete_in_memory(
             tables,
             views,
             databases,
+            db_collations,
             default_db,
             &schema,
             None,
@@ -21257,6 +21370,7 @@ fn exec_delete_in_memory(
         tables,
         views,
         databases,
+        db_collations,
         default_db,
         &storage_key,
         stmt.table.table_name(),
@@ -22133,9 +22247,8 @@ fn exec_insert_ignore_concurrent(
                     let explicit_ai = ai_col.and_then(|c| {
                         proposed_row
                             .get(c)
-                            .and_then(Value::as_i64)
+                            .and_then(Value::as_u64)
                             .filter(|&v| v > 0)
-                            .map(|v| v as u64)
                     });
                     match maybe_pk {
                         Some(raw_pk) => {
@@ -22445,9 +22558,8 @@ fn exec_insert_replace_concurrent(
                     let explicit_ai = ai_col.and_then(|c| {
                         proposed_row
                             .get(c)
-                            .and_then(Value::as_i64)
+                            .and_then(Value::as_u64)
                             .filter(|&v| v > 0)
-                            .map(|v| v as u64)
                     });
                     match maybe_pk {
                         Some(raw_pk) => {
@@ -23224,9 +23336,8 @@ fn exec_insert_concurrent(
                     let explicit_ai = ai_col.and_then(|c| {
                         proposed_row
                             .get(c)
-                            .and_then(Value::as_i64)
+                            .and_then(Value::as_u64)
                             .filter(|&v| v > 0)
-                            .map(|v| v as u64)
                     });
                     match maybe_pk {
                         Some(raw_pk) => {
@@ -23437,10 +23548,10 @@ fn exec_insert_concurrent(
                     }
 
                     if let Some(ai_col) = schema.auto_increment_index()
-                        && let Some(val) = updated_row.get(ai_col).and_then(Value::as_i64)
+                        && let Some(val) = updated_row.get(ai_col).and_then(Value::as_u64)
                         && val > 0
                     {
-                        let v = val as u64;
+                        let v = val;
                         upsert_max_explicit_ai = upsert_max_explicit_ai.max(v);
                         local_ai_floor = local_ai_floor.max(v.saturating_add(1));
                     }
@@ -24350,10 +24461,10 @@ fn exec_update_concurrent(
         if let Some(ai_col) = schema.auto_increment_index() {
             for u in &prepared {
                 if u.changed
-                    && let Some(val) = u.new_row.get(ai_col).and_then(Value::as_i64)
+                    && let Some(val) = u.new_row.get(ai_col).and_then(Value::as_u64)
                     && val > 0
                 {
-                    sc.observe_auto_inc(table_id, val as u64);
+                    sc.observe_auto_inc(table_id, val);
                 }
             }
         }
@@ -24868,7 +24979,12 @@ fn plan_and_lock_update_fks_concurrent(
                             };
                             let new_vals: Vec<Value> =
                                 pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                            if old_tuple != new_vals {
+                            if !fk_tuple_eq_collated(
+                                &old_tuple,
+                                &new_vals,
+                                &pcol_indices,
+                                &parent_schema.columns,
+                            ) {
                                 transitions.push((old_tuple, new_vals));
                             }
                         }
@@ -25592,7 +25708,12 @@ fn plan_multi_delete_with_fks_concurrent(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals {
+                    if !fk_tuple_eq_collated(
+                        &old_tuple,
+                        &new_vals,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -27575,16 +27696,19 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals
-                        && !parent_has_tuple_in_memory(
-                            tables,
-                            &parent_db,
-                            &parent_schema.name,
-                            &fk.ref_columns,
-                            &old_tuple,
-                            eff_default,
-                        )?
-                    {
+                    if !fk_tuple_eq_collated(
+                        &old_tuple,
+                        &new_vals,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) && !parent_has_tuple_in_memory(
+                        tables,
+                        &parent_db,
+                        &parent_schema.name,
+                        &fk.ref_columns,
+                        &old_tuple,
+                        eff_default,
+                    )? {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -27765,22 +27889,24 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                 };
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
-                if old_tuple != new_vals
-                    && !fk_tuple_in_collated(
-                        &removed_tuples,
-                        &old_tuple,
-                        &pcol_indices,
-                        &parent_tbl.schema.columns,
-                    )
-                    && !parent_has_tuple_in_memory(
-                        tables,
-                        parent_db,
-                        &parent_tbl.schema.name,
-                        &fk.ref_columns,
-                        &old_tuple,
-                        eff_default,
-                    )?
-                {
+                if !fk_tuple_eq_collated(
+                    &old_tuple,
+                    &new_vals,
+                    &pcol_indices,
+                    &parent_tbl.schema.columns,
+                ) && !fk_tuple_in_collated(
+                    &removed_tuples,
+                    &old_tuple,
+                    &pcol_indices,
+                    &parent_tbl.schema.columns,
+                ) && !parent_has_tuple_in_memory(
+                    tables,
+                    parent_db,
+                    &parent_tbl.schema.name,
+                    &fk.ref_columns,
+                    &old_tuple,
+                    eff_default,
+                )? {
                     removed_tuples.push(old_tuple);
                 }
             }
@@ -27891,16 +28017,19 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     };
                     let new_vals: Vec<Value> =
                         pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                    if old_tuple != new_vals
-                        && !parent_has_tuple_persistent(
-                            store,
-                            Some(&*overlay),
-                            parent_db,
-                            &parent_schema.name,
-                            &fk.ref_columns,
-                            &old_tuple,
-                        )?
-                    {
+                    if !fk_tuple_eq_collated(
+                        &old_tuple,
+                        &new_vals,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) && !parent_has_tuple_persistent(
+                        store,
+                        Some(&*overlay),
+                        parent_db,
+                        &parent_schema.name,
+                        &fk.ref_columns,
+                        &old_tuple,
+                    )? {
                         transitions.push((old_tuple, new_vals));
                     }
                 }
@@ -28089,22 +28218,24 @@ fn verify_and_cascade_multi_update_fks_persistent(
                 };
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
-                if old_tuple != new_vals
-                    && !fk_tuple_in_collated(
-                        &removed_tuples,
-                        &old_tuple,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    )
-                    && !parent_has_tuple_persistent(
-                        store,
-                        Some(&*overlay),
-                        parent_db,
-                        &parent_schema.name,
-                        &fk.ref_columns,
-                        &old_tuple,
-                    )?
-                {
+                if !fk_tuple_eq_collated(
+                    &old_tuple,
+                    &new_vals,
+                    &pcol_indices,
+                    &parent_schema.columns,
+                ) && !fk_tuple_in_collated(
+                    &removed_tuples,
+                    &old_tuple,
+                    &pcol_indices,
+                    &parent_schema.columns,
+                ) && !parent_has_tuple_persistent(
+                    store,
+                    Some(&*overlay),
+                    parent_db,
+                    &parent_schema.name,
+                    &fk.ref_columns,
+                    &old_tuple,
+                )? {
                     removed_tuples.push(old_tuple);
                 }
             }
@@ -28247,16 +28378,19 @@ fn apply_and_verify_multi_update_fks_concurrent(
                             };
                             let new_vals: Vec<Value> =
                                 pcol_indices.iter().map(|&i| new_row[i].clone()).collect();
-                            if old_tuple != new_vals
-                                && !parent_has_tuple_concurrent(
-                                    &mut cat,
-                                    tx,
-                                    &parent_db,
-                                    &parent_schema.name,
-                                    &fk.ref_columns,
-                                    &old_tuple,
-                                )?
-                            {
+                            if !fk_tuple_eq_collated(
+                                &old_tuple,
+                                &new_vals,
+                                &pcol_indices,
+                                &parent_schema.columns,
+                            ) && !parent_has_tuple_concurrent(
+                                &mut cat,
+                                tx,
+                                &parent_db,
+                                &parent_schema.name,
+                                &fk.ref_columns,
+                                &old_tuple,
+                            )? {
                                 transitions.push((old_tuple, new_vals));
                             }
                         }
@@ -28555,22 +28689,24 @@ fn apply_and_verify_multi_update_fks_concurrent(
                 };
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
-                if old_tuple != new_vals
-                    && !fk_tuple_in_collated(
-                        &removed_tuples,
-                        &old_tuple,
-                        &pcol_indices,
-                        &parent_schema.columns,
-                    )
-                    && !parent_has_tuple_concurrent(
-                        &mut cat,
-                        tx,
-                        parent_db,
-                        &parent_schema.name,
-                        &fk.ref_columns,
-                        &old_tuple,
-                    )?
-                {
+                if !fk_tuple_eq_collated(
+                    &old_tuple,
+                    &new_vals,
+                    &pcol_indices,
+                    &parent_schema.columns,
+                ) && !fk_tuple_in_collated(
+                    &removed_tuples,
+                    &old_tuple,
+                    &pcol_indices,
+                    &parent_schema.columns,
+                ) && !parent_has_tuple_concurrent(
+                    &mut cat,
+                    tx,
+                    parent_db,
+                    &parent_schema.name,
+                    &fk.ref_columns,
+                    &old_tuple,
+                )? {
                     removed_tuples.push(old_tuple);
                 }
             }
@@ -28608,6 +28744,7 @@ fn exec_multi_update_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     stmt: &MultiUpdateStmt<'_>,
@@ -28629,7 +28766,7 @@ fn exec_multi_update_in_memory(
             tables,
             views,
             databases,
-            None,
+            db_collations,
             default_db,
             Some(ctx),
             user_filter,
@@ -29342,10 +29479,10 @@ fn exec_multi_update_concurrent(
             if let Some(ai_col) = schema.auto_increment_index() {
                 for u in preps {
                     if u.changed
-                        && let Some(val) = u.new_row.get(ai_col).and_then(Value::as_i64)
+                        && let Some(val) = u.new_row.get(ai_col).and_then(Value::as_u64)
                         && val > 0
                     {
-                        sc.observe_auto_inc(*table_id, val as u64);
+                        sc.observe_auto_inc(*table_id, val);
                     }
                 }
             }
@@ -29426,6 +29563,7 @@ fn exec_multi_delete_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
     default_db: Option<&str>,
     ctx: EvalCtx<'_>,
     stmt: &MultiDeleteStmt<'_>,
@@ -29447,7 +29585,7 @@ fn exec_multi_delete_in_memory(
             tables,
             views,
             databases,
-            None,
+            db_collations,
             default_db,
             Some(ctx),
             user_filter,

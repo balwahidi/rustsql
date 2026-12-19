@@ -1177,12 +1177,24 @@ impl ColumnMeta {
 
 #[inline]
 pub fn normalize_f32(v: f32) -> f32 {
-    if v == 0.0 { 0.0 } else { v }
+    if v == 0.0 {
+        0.0
+    } else if v.is_nan() {
+        f32::NAN
+    } else {
+        v
+    }
 }
 
 #[inline]
 pub fn normalize_f64(v: f64) -> f64 {
-    if v == 0.0 { 0.0 } else { v }
+    if v == 0.0 {
+        0.0
+    } else if v.is_nan() {
+        f64::NAN
+    } else {
+        v
+    }
 }
 
 /// Strongly typed runtime cell value (`32` bytes, `8`-byte aligned on 64-bit targets).
@@ -1308,7 +1320,16 @@ impl Ord for Value {
             (Self::DateTime(a), Self::DateTime(b)) => a.cmp(b),
             (Self::Time(a), Self::Time(b)) => a.cmp(b),
             (Self::Year(a), Self::Year(b)) => a.cmp(b),
-            (Self::Bit { value: a, .. }, Self::Bit { value: b, .. }) => a.cmp(b),
+            (
+                Self::Bit {
+                    value: a,
+                    width: aw,
+                },
+                Self::Bit {
+                    value: b,
+                    width: bw,
+                },
+            ) => a.cmp(b).then_with(|| aw.cmp(bw)),
             (Self::Enum { idx: a, .. }, Self::Enum { idx: b, .. }) => a.cmp(b),
             (Self::Set { bits: a, .. }, Self::Set { bits: b, .. }) => a.cmp(b),
             (Self::Text(a), Self::Text(b)) => a.cmp(b),

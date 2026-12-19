@@ -182,6 +182,20 @@ impl SqlError {
         Self::new(ErrorCategory::RangeOverflow, 1264, "22003", message, span)
     }
 
+    pub fn unsigned_out_of_range(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::RangeOverflow, 1690, "22003", message, span)
+    }
+
+    pub fn auto_inc_read_failed(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1467,
+            "HY000",
+            "Failed to read auto-increment value from storage engine",
+            span,
+        )
+    }
+
     pub fn data_too_long(column: &str, row_num: usize) -> Self {
         Self::new(
             ErrorCategory::RangeOverflow,

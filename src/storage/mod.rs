@@ -4105,10 +4105,10 @@ impl PersistentStore {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             for (maybe_pk, row) in rows {
                 if let Some(ai_idx) = ai_col
-                    && let Some(v) = row[ai_idx].as_i64()
+                    && let Some(v) = row[ai_idx].as_u64()
                     && v >= 1
                 {
-                    next_auto_inc = next_auto_inc.max((v as u64).saturating_add(1));
+                    next_auto_inc = next_auto_inc.max(v.saturating_add(1));
                 }
                 let (primary_key, allocated_row_id) = match entry.layout_mode {
                     TableLayoutMode::Clustered => {
@@ -4236,10 +4236,10 @@ impl PersistentStore {
                 continue;
             }
             if let Some(ai_idx) = ai_col
-                && let Some(v) = u.new_row[ai_idx].as_i64()
+                && let Some(v) = u.new_row[ai_idx].as_u64()
                 && v >= 1
             {
-                next_auto_inc = next_auto_inc.max((v as u64).saturating_add(1));
+                next_auto_inc = next_auto_inc.max(v.saturating_add(1));
             }
             let row_id = if entry.layout_mode == TableLayoutMode::RowId {
                 Some(decode_u64_key(&u.old_primary_key)?)
@@ -4435,6 +4435,7 @@ impl PersistentStore {
             overlay.staged_pending_drops.is_empty(),
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
+            overlay.staged_database_collations.is_empty(),
         );
         if is_default_clean {
             return Ok(());
@@ -4447,6 +4448,7 @@ impl PersistentStore {
         let dbs = Arc::make_mut(&mut overlay.staged_databases);
         dbs.clear();
         dbs.insert(DEFAULT_DATABASE.to_owned());
+        Arc::make_mut(&mut overlay.staged_database_collations).clear();
         overlay.staged_default_db = None;
         overlay.staged_databases_explicit = false;
         overlay.catalog_dirty = true;
@@ -4470,6 +4472,7 @@ impl PersistentStore {
             overlay.staged_pending_drops.is_empty(),
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
+            overlay.staged_database_collations.is_empty(),
         ) {
             INVALID_PAGE_ID
         } else {
@@ -4481,7 +4484,7 @@ impl PersistentStore {
                 &overlay.staged_databases,
                 &overlay.staged_database_collations,
                 overlay.staged_databases_explicit,
-            );
+            )?;
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             write_catalog_pages(&mut op, &payload)?
         };
@@ -5643,7 +5646,7 @@ fn encode_catalog(
     databases: &BTreeSet<String>,
     database_collations: &BTreeMap<String, Collation>,
     databases_explicit: bool,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, StorageError> {
     let mut out = Vec::with_capacity(
         256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
     );
@@ -5742,10 +5745,28 @@ fn encode_catalog(
                 out.push(w);
             }
             if matches!(col.col_type, ColumnType::Enum | ColumnType::Set) {
-                out.extend_from_slice(&(col.enum_values.len() as u16).to_le_bytes());
+                let mc = u16::try_from(col.enum_values.len()).map_err(|_| {
+                    StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: format!(
+                            "ENUM/SET column '{}' has {} members (exceeds u16::MAX)",
+                            col.name,
+                            col.enum_values.len()
+                        ),
+                    }
+                })?;
+                out.extend_from_slice(&mc.to_le_bytes());
                 for member in &col.enum_values {
                     let mb = member.as_bytes();
-                    out.extend_from_slice(&(mb.len() as u16).to_le_bytes());
+                    let ml = u16::try_from(mb.len()).map_err(|_| StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: format!(
+                            "ENUM/SET member in column '{}' has {} bytes (exceeds u16::MAX)",
+                            col.name,
+                            mb.len()
+                        ),
+                    })?;
+                    out.extend_from_slice(&ml.to_le_bytes());
                     out.extend_from_slice(mb);
                 }
             }
@@ -5935,12 +5956,19 @@ fn encode_catalog(
     out.extend_from_slice(&(non_default_db_colls.len() as u32).to_le_bytes());
     for (db_name, coll) in non_default_db_colls {
         let db_b = db_name.as_bytes();
-        out.extend_from_slice(&(db_b.len() as u16).to_le_bytes());
+        let db_len = u16::try_from(db_b.len()).map_err(|_| StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!(
+                "database name '{db_name}' length {} exceeds u16::MAX",
+                db_b.len()
+            ),
+        })?;
+        out.extend_from_slice(&db_len.to_le_bytes());
         out.extend_from_slice(db_b);
         out.extend_from_slice(&coll.wire_id().to_le_bytes());
     }
 
-    out
+    Ok(out)
 }
 
 fn decode_catalog(
@@ -6242,6 +6270,12 @@ fn decode_catalog(
                 if matches!(col_type, ColumnType::Enum | ColumnType::Set) {
                     let mc_b = read_exact_slice(&mut pos, 2)?;
                     let mc = u16::from_le_bytes([mc_b[0], mc_b[1]]) as usize;
+                    let remaining = bytes.len() - pos;
+                    if mc > remaining / 2 {
+                        return Err(corrupt(format!(
+                            "ENUM/SET member count {mc} for column '{cname}' exceeds remaining {remaining} bytes"
+                        )));
+                    }
                     members.reserve(mc);
                     for _ in 0..mc {
                         let ml_b = read_exact_slice(&mut pos, 2)?;
@@ -6882,9 +6916,21 @@ fn decode_catalog(
         let dc_count =
             u32::from_le_bytes([dc_count_b[0], dc_count_b[1], dc_count_b[2], dc_count_b[3]])
                 as usize;
+        let remaining = bytes.len() - pos;
+        if dc_count > remaining / 4 {
+            return Err(corrupt(format!(
+                "catalog database collation count {dc_count} exceeds remaining {remaining} bytes"
+            )));
+        }
+        let mut seen_lower = HashSet::with_capacity(dc_count);
         for _ in 0..dc_count {
             let db_len_b = read_exact_slice(&mut pos, 2)?;
             let db_len = u16::from_le_bytes([db_len_b[0], db_len_b[1]]) as usize;
+            if db_len == 0 {
+                return Err(corrupt(
+                    "empty database name in collation map of catalog payload".to_owned(),
+                ));
+            }
             let db_bytes = read_exact_slice(&mut pos, db_len)?;
             let db_name = std::str::from_utf8(db_bytes)
                 .map_err(|err| {
@@ -6893,6 +6939,16 @@ fn decode_catalog(
                     ))
                 })?
                 .to_owned();
+            if db_name.contains(TABLE_KEY_SEP) || is_information_schema_name(&db_name) {
+                return Err(corrupt(format!(
+                    "invalid database name '{db_name}' in collation map"
+                )));
+            }
+            if !seen_lower.insert(db_name.to_ascii_lowercase()) {
+                return Err(corrupt(format!(
+                    "duplicate database '{db_name}' in collation map"
+                )));
+            }
             let cid_b = read_exact_slice(&mut pos, 2)?;
             let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
             let coll = Collation::from_wire_id(cid).ok_or_else(|| {
@@ -7412,7 +7468,8 @@ mod tests {
             &default_dbs,
             &BTreeMap::new(),
             true,
-        );
+        )
+        .expect("encode v7");
         let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
         assert_eq!(decoded_v7.entries, v5_entries);
         let orders_dec = &decoded_v7.entries["orders"].schema;
@@ -7583,7 +7640,8 @@ mod tests {
             &default_dbs,
             &BTreeMap::new(),
             true,
-        );
+        )
+        .expect("encode v7 pending");
         let decoded_v7_p =
             decode_catalog(&encoded_v7_pending, 8, 1).expect("v7 with pending drops");
         assert_eq!(decoded_v7_p.entries, v5_entries);
@@ -7601,7 +7659,8 @@ mod tests {
             &default_dbs,
             &BTreeMap::new(),
             true,
-        );
+        )
+        .expect("encode v7 only pending");
         let decoded_empty =
             decode_catalog(&encoded_v7_only_pending, 8, 1).expect("v7 with 0 tables + pending");
         assert!(decoded_empty.entries.is_empty());
@@ -8192,6 +8251,7 @@ mod tests {
                     store.database_collations.as_ref(),
                     store.databases_explicit,
                 )
+                .expect("encode catalog")
                 .len();
                 if payload_len + 200 >= CATALOG_PAGE_CAPACITY {
                     break;
@@ -8363,7 +8423,8 @@ mod tests {
             &dbs,
             &BTreeMap::new(),
             true,
-        );
+        )
+        .expect("encode legacy ts");
         let decoded =
             decode_catalog(&encoded, 16, 1).expect("decode legacy fractional default catalog");
         let col = &decoded.entries["legacy_ts"].schema.columns[1];
@@ -8390,7 +8451,8 @@ mod tests {
             &dbs,
             &BTreeMap::new(),
             true,
-        );
+        )
+        .expect("encode legacy ps");
         let decoded = decode_catalog(&encoded, 16, 1)
             .expect("upgraded decoder must open legacy dir containing performance_schema");
         assert!(decoded.databases.contains("app"));
@@ -8407,7 +8469,8 @@ mod tests {
             &bad_dbs,
             &BTreeMap::new(),
             true,
-        );
+        )
+        .expect("encode bad db");
         assert!(decode_catalog(&bad_encoded, 16, 1).is_err());
     }
 

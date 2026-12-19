@@ -406,14 +406,27 @@ fn decode_binary_param(
     is_unsigned: bool,
 ) -> Result<Value, SqlError> {
     let take_bytes = |p: &mut usize, n: usize| -> Result<&[u8], SqlError> {
-        if *p + n > data.len() {
+        let end = p.checked_add(n).ok_or_else(|| {
+            SqlError::invalid_stmt_args(format!(
+                "Binary parameter length overflow ({n} bytes for type 0x{field_type:02X})"
+            ))
+        })?;
+        if end > data.len() {
             return Err(SqlError::invalid_stmt_args(format!(
                 "Truncated binary parameter value (needed {n} bytes for type 0x{field_type:02X})"
             )));
         }
-        let slice = &data[*p..*p + n];
-        *p += n;
+        let slice = &data[*p..end];
+        *p = end;
         Ok(slice)
+    };
+    let take_lenenc_len = |p: &mut usize| -> Result<usize, SqlError> {
+        let raw = read_lenenc_int(data, p).map_err(SqlError::invalid_stmt_args)?;
+        usize::try_from(raw).map_err(|_| {
+            SqlError::invalid_stmt_args(format!(
+                "Binary parameter length {raw} exceeds addressable size for type 0x{field_type:02X}"
+            ))
+        })
     };
 
     match field_type {
@@ -436,7 +449,14 @@ fn decode_binary_param(
         }
         MYSQL_TYPE_YEAR => {
             let b = take_bytes(pos, 2)?;
-            Ok(Value::Year(u16::from_le_bytes([b[0], b[1]])))
+            let yr = u16::from_le_bytes([b[0], b[1]]);
+            if yr != 0 && !(1901..=2155).contains(&yr) {
+                return Err(SqlError::scalar_out_of_range(
+                    format!("YEAR parameter value {yr} out of range (0 or 1901..=2155)"),
+                    None,
+                ));
+            }
+            Ok(Value::Year(yr))
         }
         MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 => {
             let b = take_bytes(pos, 4)?;
@@ -479,7 +499,7 @@ fn decode_binary_param(
             Ok(Value::float(f))
         }
         MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => {
-            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let len = take_lenenc_len(pos)?;
             let raw = take_bytes(pos, len)?;
             let s = std::str::from_utf8(raw)
                 .map_err(|_| SqlError::invalid_stmt_args("Invalid UTF-8 in DECIMAL parameter"))?
@@ -637,7 +657,7 @@ fn decode_binary_param(
             Ok(Value::DateTime(us))
         }
         MYSQL_TYPE_JSON => {
-            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let len = take_lenenc_len(pos)?;
             let raw = take_bytes(pos, len)?;
             let s = std::str::from_utf8(raw).map_err(|_| {
                 SqlError::invalid_json_text("Invalid UTF-8 in JSON parameter", None)
@@ -650,7 +670,7 @@ fn decode_binary_param(
         | MYSQL_TYPE_LONG_BLOB
         | MYSQL_TYPE_BLOB
         | MYSQL_TYPE_BIT => {
-            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let len = take_lenenc_len(pos)?;
             let raw = take_bytes(pos, len)?;
             Ok(Value::Bytes(raw.to_vec().into_boxed_slice()))
         }
@@ -659,7 +679,7 @@ fn decode_binary_param(
         | MYSQL_TYPE_VARCHAR
         | MYSQL_TYPE_ENUM
         | MYSQL_TYPE_SET => {
-            let len = read_lenenc_int(data, pos).map_err(SqlError::invalid_stmt_args)? as usize;
+            let len = take_lenenc_len(pos)?;
             let raw = take_bytes(pos, len)?;
             match std::str::from_utf8(raw) {
                 Ok(s) => Ok(Value::Text(s.to_owned())),
@@ -700,6 +720,7 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     .as_i128()
                     .map(|n| n as i8)
                     .or_else(|| val.as_f64().map(|f| f as i8))
+                    .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as i8))
                     .or_else(|| val.as_str().and_then(|s| s.parse::<i8>().ok()))
                     .unwrap_or(0);
                 buf.push(v as u8);
@@ -709,6 +730,7 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     .as_u64()
                     .map(|n| n as u8)
                     .or_else(|| val.as_f64().map(|f| f as u8))
+                    .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as u8))
                     .or_else(|| val.as_str().and_then(|s| s.parse::<u8>().ok()))
                     .unwrap_or(0);
                 buf.push(v);
@@ -718,6 +740,7 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     .as_i128()
                     .map(|n| n as i16)
                     .or_else(|| val.as_f64().map(|f| f as i16))
+                    .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as i16))
                     .or_else(|| val.as_str().and_then(|s| s.parse::<i16>().ok()))
                     .unwrap_or(0);
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -727,6 +750,7 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     .as_u64()
                     .map(|n| n as u16)
                     .or_else(|| val.as_f64().map(|f| f as u16))
+                    .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as u16))
                     .or_else(|| val.as_str().and_then(|s| s.parse::<u16>().ok()))
                     .unwrap_or(0);
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -735,6 +759,7 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                 let v: u16 = val
                     .as_u64()
                     .map(|n| n as u16)
+                    .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as u16))
                     .or_else(|| val.as_str().and_then(|s| s.parse::<u16>().ok()))
                     .unwrap_or(0);
                 buf.extend_from_slice(&v.to_le_bytes());

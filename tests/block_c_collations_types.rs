@@ -700,6 +700,10 @@ fn remaining_mysql84_types_end_to_end() {
         assert_eq!(rows[0][8], Value::Float32(0.0));
         assert!(!matches!(rows[0][8], Value::Float32(f) if f.is_sign_negative()));
         assert_eq!(rows[0][9], Value::Text("hi".into()));
+        assert_eq!(
+            rows[0][10],
+            Value::Time(-((838 * 3600 + 59 * 60 + 59) * 1_000_000))
+        );
         assert_eq!(rows[0][11], Value::Year(2069));
         assert_eq!(
             rows[0][12],
@@ -831,7 +835,7 @@ fn remaining_mysql84_types_end_to_end() {
         assert_err_code(
             &mut s,
             "INSERT INTO all_types (tm) VALUES ('839:00:00')",
-            1292,
+            1264,
         );
         assert_err_code(
             &mut s,
@@ -1445,4 +1449,767 @@ fn legacy_v7_catalog_upgrade_preserves_utf8mb4_bin_and_digests() {
     );
     let post_digests = s.with_catalog_mut(compute_table_digests).unwrap();
     assert_eq!(pre_digests, post_digests);
+}
+
+#[test]
+fn round1_c1_decode_binary_param_overflow_and_truncation() {
+    use rustsql::binary_proto::{PreparedStmtStore, decode_stmt_execute};
+    let mut store = PreparedStmtStore::new(16);
+    let stmt_id = store.insert("SELECT ?".to_owned(), 1, 0).unwrap();
+
+    // 0xFE FA FF FF FF FF FF FF FF = u64::MAX - 5 (overflows checked_add on 64-bit, panics on unchecked!)
+    for &ftype in &[
+        MYSQL_TYPE_VAR_STRING,
+        MYSQL_TYPE_STRING,
+        MYSQL_TYPE_BIT,
+        rustsql::MYSQL_TYPE_BLOB,
+        rustsql::MYSQL_TYPE_JSON,
+        rustsql::MYSQL_TYPE_NEWDECIMAL,
+    ] {
+        let mut body = Vec::new();
+        body.extend_from_slice(&stmt_id.to_le_bytes());
+        body.push(0); // flags
+        body.extend_from_slice(&1u32.to_le_bytes()); // iteration count
+        body.push(0); // null bitmap
+        body.push(1); // new_params_bind_flag
+        body.push(ftype);
+        body.push(0); // unsigned flag
+        body.extend_from_slice(&[0xFE, 0xFA, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let err = decode_stmt_execute(&body, &mut store)
+            .expect_err(&format!("expected error for overflow len on 0x{ftype:02X}"));
+        assert_eq!(err.errno, 1210);
+    }
+
+    // Truncated lenenc string payload
+    let mut trunc = Vec::new();
+    trunc.extend_from_slice(&stmt_id.to_le_bytes());
+    trunc.push(0);
+    trunc.extend_from_slice(&1u32.to_le_bytes());
+    trunc.push(0);
+    trunc.push(1);
+    trunc.push(MYSQL_TYPE_VAR_STRING);
+    trunc.push(0);
+    trunc.push(10); // claims 10 bytes
+    trunc.extend_from_slice(b"abc"); // only 3 bytes
+    assert_eq!(
+        decode_stmt_execute(&trunc, &mut store).unwrap_err().errno,
+        1210
+    );
+
+    // Invalid MYSQL_TYPE_YEAR value (outside 0 and 1901..=2155)
+    let mut bad_yr = Vec::new();
+    bad_yr.extend_from_slice(&stmt_id.to_le_bytes());
+    bad_yr.push(0);
+    bad_yr.extend_from_slice(&1u32.to_le_bytes());
+    bad_yr.push(0);
+    bad_yr.push(1);
+    bad_yr.push(MYSQL_TYPE_YEAR);
+    bad_yr.push(0);
+    bad_yr.extend_from_slice(&1800u16.to_le_bytes());
+    assert_eq!(
+        decode_stmt_execute(&bad_yr, &mut store).unwrap_err().errno,
+        1264
+    );
+}
+
+#[test]
+fn round1_c2_cast_binary_limit() {
+    let mut s = Session::new();
+    assert_err_code(&mut s, "SELECT CAST('a' AS BINARY(4294967295))", 1064);
+    assert_err_code(&mut s, "SELECT CAST('a' AS BINARY(16777217))", 1064);
+    let v = query_scalar(&mut s, "SELECT CAST('a' AS BINARY(4))");
+    assert_eq!(v, Value::Bytes(Box::from(&b"a\0\0\0"[..])));
+}
+
+#[test]
+fn round1_a1_non_binary_collated_varchar_pk_joins_and_anti_join() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE p_ai (k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY, v INT)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE o_ai (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci)",
+    );
+    exec_ok(
+        &mut s,
+        "INSERT INTO p_ai VALUES ('Alice', 10), ('café', 20)",
+    );
+    exec_ok(
+        &mut s,
+        "INSERT INTO o_ai VALUES (1, 'ALICE'), (2, 'CAFE'), (3, 'bob')",
+    );
+
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT o.id, p.v FROM o_ai o JOIN p_ai p ON p.k = o.k ORDER BY o.id",
+        ),
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20)],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT o.id, p.v FROM o_ai o LEFT JOIN p_ai p ON p.k = o.k ORDER BY o.id",
+        ),
+        vec![
+            vec![Value::Int(1), Value::Int(10)],
+            vec![Value::Int(2), Value::Int(20)],
+            vec![Value::Int(3), Value::Null],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT o.id FROM o_ai o LEFT JOIN p_ai p ON p.k = o.k WHERE p.k IS NULL ORDER BY o.id",
+        ),
+        vec![vec![Value::Int(3)]]
+    );
+
+    // utf8mb4_0900_as_cs (accent-sensitive, case-sensitive, decomposed == composed!)
+    exec_ok(
+        &mut s,
+        "CREATE TABLE p_ascs (k VARCHAR(32) COLLATE utf8mb4_0900_as_cs PRIMARY KEY, v INT)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE o_ascs (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_0900_as_cs)",
+    );
+    exec_ok(&mut s, "INSERT INTO p_ascs VALUES ('caf\u{00E9}', 99)");
+    exec_ok(
+        &mut s,
+        "INSERT INTO o_ascs VALUES (1, 'cafe\u{0301}'), (2, 'cafe')",
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT o.id, p.v FROM o_ascs o LEFT JOIN p_ascs p ON p.k = o.k ORDER BY o.id",
+        ),
+        vec![
+            vec![Value::Int(1), Value::Int(99)],
+            vec![Value::Int(2), Value::Null],
+        ]
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT o.id FROM o_ascs o LEFT JOIN p_ascs p ON p.k = o.k WHERE p.k IS NULL ORDER BY o.id",
+        ),
+        vec![vec![Value::Int(2)]]
+    );
+}
+
+#[test]
+fn round1_b1_where_fully_covered_by_single_col_collation() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE b1 (id INT PRIMARY KEY, s VARCHAR(32) COLLATE utf8mb4_0900_ai_ci, KEY idx_s (s))",
+    );
+    exec_ok(&mut s, "INSERT INTO b1 VALUES (1, 'Bob'), (2, 'bob')");
+    assert_eq!(
+        query_scalar(
+            &mut s,
+            "SELECT COUNT(*) FROM b1 WHERE s >= 'a' AND s = 'bob' COLLATE utf8mb4_bin",
+        ),
+        Value::BigInt(1)
+    );
+    assert_eq!(
+        query_scalar(
+            &mut s,
+            "SELECT COUNT(*) FROM b1 WHERE s >= 'a' AND s = 'bob'",
+        ),
+        Value::BigInt(2)
+    );
+}
+
+#[test]
+fn round1_b2_in_subquery_collation_and_1267() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE b2_a (s VARCHAR(32) COLLATE utf8mb4_0900_ai_ci)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE b2_b (s VARCHAR(32) COLLATE utf8mb4_0900_ai_ci)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE b2_bin (s VARCHAR(32) COLLATE utf8mb4_bin)",
+    );
+    exec_ok(&mut s, "INSERT INTO b2_a VALUES ('Alice'), ('Charlie')");
+    exec_ok(&mut s, "INSERT INTO b2_b VALUES ('ALICE'), ('bob')");
+    exec_ok(&mut s, "INSERT INTO b2_bin VALUES ('ALICE')");
+
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT s FROM b2_a WHERE s IN (SELECT s FROM b2_b) ORDER BY s",
+        ),
+        vec![vec![Value::Text("Alice".into())]]
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT s FROM b2_a WHERE s NOT IN (SELECT s FROM b2_b) ORDER BY s",
+        ),
+        vec![vec![Value::Text("Charlie".into())]]
+    );
+    // Conflicting implicit collations -> 1267
+    assert_err_code(
+        &mut s,
+        "SELECT s FROM b2_a WHERE s IN (SELECT s FROM b2_bin)",
+        1267,
+    );
+    assert_err_code(
+        &mut s,
+        "SELECT 'a' COLLATE utf8mb4_0900_ai_ci IN (SELECT 'a' COLLATE utf8mb4_bin)",
+        1267,
+    );
+}
+
+#[test]
+fn round1_b3_coerce_set_value_reorders_and_rejects_removed() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE b3 (id INT PRIMARY KEY, s SET('a', 'b', 'c'))",
+    );
+    exec_ok(&mut s, "INSERT INTO b3 VALUES (1, 'a,c')");
+
+    // Reorder members: 'a,c' must remain 'a,c' (bits shifted from 0b101 to 0b110), NOT raw bits!
+    exec_ok(&mut s, "ALTER TABLE b3 MODIFY COLUMN s SET('b', 'a', 'c')");
+    assert_eq!(
+        query_scalar(&mut s, "SELECT s FROM b3 WHERE id = 1"),
+        Value::Set {
+            bits: 0b110,
+            label: "a,c".into(),
+        }
+    );
+
+    // Removing an existing member ('a') must fail with 1265!
+    assert_err_code(&mut s, "ALTER TABLE b3 MODIFY COLUMN s SET('x', 'y')", 1265);
+
+    // Cross-table INSERT ... SELECT must resolve labels, NOT copy raw bits!
+    exec_ok(&mut s, "CREATE TABLE b3_dst (s SET('c', 'b', 'a'))");
+    exec_ok(&mut s, "INSERT INTO b3_dst SELECT s FROM b3");
+    assert_eq!(
+        query_scalar(&mut s, "SELECT s FROM b3_dst"),
+        Value::Set {
+            bits: 0b101,
+            label: "c,a".into(),
+        }
+    );
+}
+
+#[test]
+fn round1_b4_b5_union_collation_and_type_preservation() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE u_ai (s VARCHAR(16) COLLATE utf8mb4_0900_ai_ci)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE u_bin (s VARCHAR(16) COLLATE utf8mb4_bin)",
+    );
+    exec_ok(&mut s, "INSERT INTO u_ai VALUES ('a'), ('A')");
+    exec_ok(&mut s, "INSERT INTO u_bin VALUES ('a')");
+
+    // UNION with explicit COLLATE deduplicates under utf8mb4_0900_ai_ci!
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT 'a' COLLATE utf8mb4_0900_ai_ci UNION SELECT 'A'",
+        ),
+        vec![vec![Value::Text("a".into())]]
+    );
+    // Conflicting implicit/explicit collations in UNION -> 1267!
+    assert_err_code(&mut s, "SELECT s FROM u_ai UNION SELECT s FROM u_bin", 1267);
+    assert_err_code(
+        &mut s,
+        "SELECT 'a' COLLATE utf8mb4_0900_ai_ci UNION SELECT 'a' COLLATE utf8mb4_bin",
+        1267,
+    );
+
+    // Preserve UInt, Enum, Time across UNION!
+    exec_ok(
+        &mut s,
+        "CREATE TABLE u_types (u BIGINT UNSIGNED, e ENUM('x', 'y'), t TIME(3), ch CHAR(4))",
+    );
+    exec_ok(
+        &mut s,
+        "INSERT INTO u_types VALUES (18446744073709551615, 'y', '01:02:03.456', 'hi')",
+    );
+    let q = s
+        .execute_one("SELECT u, e, t, ch FROM u_types UNION ALL SELECT u, e, t, ch FROM u_types")
+        .unwrap();
+    let QueryOutput::Rows { columns, rows } = q else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        columns[0].col_type,
+        rustsql::types::ColumnType::BigIntUnsigned
+    );
+    assert_eq!(columns[1].col_type, rustsql::types::ColumnType::Enum);
+    assert_eq!(columns[2].col_type, rustsql::types::ColumnType::Time);
+    assert_eq!(columns[2].decimals, 3);
+    assert_eq!(columns[3].col_type, rustsql::types::ColumnType::Char(4));
+    assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn round1_b6_b7_b8_null_1267_fk_collated_update_and_in_mem_info_schema() {
+    let mut s = Session::new();
+    assert_err_code(
+        &mut s,
+        "SELECT NULL = ('a' COLLATE utf8mb4_0900_ai_ci = 'b' COLLATE utf8mb4_bin)",
+        1267,
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE b6_t (a VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, b VARCHAR(16) COLLATE utf8mb4_bin)",
+    );
+    exec_ok(&mut s, "INSERT INTO b6_t VALUES (NULL, NULL)");
+    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a = b", 1267);
+    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a LIKE b", 1267);
+    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a REGEXP b", 1267);
+    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a BETWEEN b AND 'z'", 1267);
+    assert_err_code(&mut s, "SELECT * FROM b6_t WHERE a IN (b)", 1267);
+
+    // [B-7]: ON UPDATE SET NULL / CASCADE must NOT fire on collation-equal PK update 'Alice' -> 'ALICE'
+    exec_ok(
+        &mut s,
+        "CREATE TABLE fk_p (k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci PRIMARY KEY)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE fk_c_null (id INT PRIMARY KEY, pk VARCHAR(32) COLLATE utf8mb4_0900_ai_ci, FOREIGN KEY (pk) REFERENCES fk_p(k) ON UPDATE SET NULL)",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE fk_c_casc (id INT PRIMARY KEY, pk VARCHAR(32) COLLATE utf8mb4_0900_ai_ci, FOREIGN KEY (pk) REFERENCES fk_p(k) ON UPDATE CASCADE)",
+    );
+    exec_ok(&mut s, "INSERT INTO fk_p VALUES ('Alice')");
+    exec_ok(&mut s, "INSERT INTO fk_c_null VALUES (1, 'Alice')");
+    exec_ok(&mut s, "INSERT INTO fk_c_casc VALUES (1, 'Alice')");
+    exec_ok(&mut s, "UPDATE fk_p SET k = 'ALICE' WHERE k = 'Alice'");
+    assert_eq!(
+        query_scalar(&mut s, "SELECT pk FROM fk_c_null WHERE id = 1"),
+        Value::Text("Alice".into())
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT pk FROM fk_c_casc WHERE id = 1"),
+        Value::Text("Alice".into())
+    );
+
+    // [B-8]: In-memory DML reading INFORMATION_SCHEMA.SCHEMATA reflects non-default collation!
+    exec_ok(
+        &mut s,
+        "CREATE DATABASE iso_ci DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+    );
+    exec_ok(&mut s, "CREATE TABLE iso_log (c VARCHAR(64))");
+    exec_ok(
+        &mut s,
+        "INSERT INTO iso_log SELECT DEFAULT_COLLATION_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'iso_ci'",
+    );
+    assert_eq!(
+        query_scalar(&mut s, "SELECT c FROM iso_log"),
+        Value::Text("utf8mb4_0900_ai_ci".into())
+    );
+}
+
+#[test]
+fn round1_a2_empty_db_collation_persists_and_clear_all_tables() {
+    let dir = TempDirGuard::new("empty_db_coll");
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        exec_ok(
+            &mut s,
+            "ALTER DATABASE `default` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        );
+    }
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        assert_eq!(
+            query_scalar(&mut s, "SELECT @@collation_database"),
+            Value::Text("utf8mb4_0900_ai_ci".into())
+        );
+        // [B-11]: Case-insensitive @@collation_database inside persistent tx
+        exec_ok(&mut s, "BEGIN");
+        exec_ok(&mut s, "USE `DEFAULT`");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT @@collation_database"),
+            Value::Text("utf8mb4_0900_ai_ci".into())
+        );
+        exec_ok(&mut s, "ROLLBACK");
+
+        // clear_all_tables resets database collations cleanly
+        s.with_catalog_mut(|c| {
+            c.persistent_store_mut()
+                .expect("persistent store")
+                .clear_all_tables()
+        })
+        .unwrap();
+        assert_eq!(
+            query_scalar(&mut s, "SELECT @@collation_database"),
+            Value::Text("utf8mb4_bin".into())
+        );
+    }
+}
+
+#[test]
+fn round1_a3_b13_bigint_unsigned_auto_inc_high_and_exhaustion() {
+    for persistent in [false, true] {
+        let dir = TempDirGuard::new(if persistent { "ai_u64_p" } else { "ai_u64_m" });
+        let mut s = if persistent {
+            Session::open(dir.path()).unwrap()
+        } else {
+            Session::new()
+        };
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ai_u (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT)",
+        );
+        exec_ok(&mut s, "INSERT INTO ai_u VALUES (9223372036854775808, 1)");
+        exec_ok(&mut s, "INSERT INTO ai_u (id, v) VALUES (NULL, 2)");
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, v FROM ai_u ORDER BY id"),
+            vec![
+                vec![Value::UInt(9_223_372_036_854_775_808), Value::Int(1)],
+                vec![Value::UInt(9_223_372_036_854_775_809), Value::Int(2)],
+            ]
+        );
+        exec_ok(&mut s, "INSERT INTO ai_u VALUES (18446744073709551615, 3)");
+        assert_err_code(&mut s, "INSERT INTO ai_u (id, v) VALUES (NULL, 4)", 1467);
+    }
+}
+
+#[test]
+fn round1_c3_c5_c6_c7_c8_c10_c11_c12_c13_parser_ddl_and_dump() {
+    let mut s = Session::new();
+
+    // [C-3]: ENUM > 65535 rejected
+    let many_members = (0..65_536)
+        .map(|i| format!("'m{i}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let big_enum_sql = format!("CREATE TABLE big_en (e ENUM({many_members}))");
+    let cfg = rustsql::SessionConfig {
+        max_sql_bytes: big_enum_sql.len() + 64,
+        ..Default::default()
+    };
+    let mut s_big = Session::with_config(cfg);
+    assert_err_code(&mut s_big, &big_enum_sql, 1064);
+
+    // [C-5]: FLOAT/DOUBLE/REAL UNSIGNED/ZEROFILL rejected
+    assert_err_code(&mut s, "CREATE TABLE f1 (a FLOAT UNSIGNED)", 1235);
+    assert_err_code(&mut s, "CREATE TABLE f2 (a FLOAT ZEROFILL)", 1235);
+    assert_err_code(&mut s, "CREATE TABLE f3 (a DOUBLE UNSIGNED)", 1235);
+    assert_err_code(&mut s, "CREATE TABLE f4 (a REAL ZEROFILL)", 1235);
+
+    // [C-6]: COLLATE ... CHARACTER SET binary mismatch caught regardless of option order
+    assert_err_code(
+        &mut s,
+        "CREATE DATABASE bad_cs COLLATE utf8mb4_0900_ai_ci CHARACTER SET binary",
+        1253,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad_cs_t (s VARCHAR(8) COLLATE utf8mb4_0900_ai_ci CHARACTER SET binary)",
+        1253,
+    );
+
+    // [C-7]: ALTER TABLE t DEFAULT errors; DEFAULT CHARSET=binary succeeds
+    exec_ok(&mut s, "CREATE TABLE alt_def (s VARCHAR(8))");
+    assert_err_code(&mut s, "ALTER TABLE alt_def DEFAULT", 1064);
+    exec_ok(&mut s, "ALTER TABLE alt_def DEFAULT CHARSET=binary");
+
+    // [C-8]: INT COLLATE ... / INT BINARY rejected; VARCHAR CHARACTER SET binary -> VARBINARY
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad_int (a INT COLLATE utf8mb4_bin)",
+        1064,
+    );
+    assert_err_code(&mut s, "CREATE TABLE bad_int2 (a INT BINARY)", 1064);
+    exec_ok(
+        &mut s,
+        "CREATE TABLE bin_vc (b VARCHAR(8) CHARACTER SET binary)",
+    );
+    assert_eq!(
+        query_scalar(
+            &mut s,
+            "SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'bin_vc' AND COLUMN_NAME = 'b'",
+        ),
+        Value::Text("varbinary".into())
+    );
+
+    // [C-12]: Conflicting ZEROFILL/SIGNED & out-of-range display width
+    assert_err_code(&mut s, "CREATE TABLE bad_zf (a INT ZEROFILL SIGNED)", 1064);
+    assert_err_code(&mut s, "CREATE TABLE bad_zf2 (a INT UNSIGNED SIGNED)", 1064);
+    assert_err_code(&mut s, "CREATE TABLE bad_dw (a INT(999))", 1064);
+    assert_err_code(&mut s, "CREATE TABLE bad_dw0 (a INT(0))", 1064);
+
+    // [C-13]: FLOAT(5, 99) rejected
+    assert_err_code(&mut s, "CREATE TABLE bad_fl (a FLOAT(5, 99))", 1064);
+
+    // [C-10]: Single-DB dump/import preserves collation
+    let dir_src = TempDirGuard::new("dump_single_src");
+    let dir_dst = TempDirGuard::new("dump_single_dst");
+    let sql_dump = {
+        let mut s1 = Session::open(dir_src.path()).unwrap();
+        exec_ok(
+            &mut s1,
+            "ALTER DATABASE `default` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        );
+        exec_ok(&mut s1, "CREATE TABLE t (s VARCHAR(16))");
+        exec_ok(&mut s1, "INSERT INTO t VALUES ('Alice')");
+        s1.with_catalog_mut(export_logical_sql).unwrap()
+    };
+    assert!(
+        sql_dump
+            .contains("ALTER DATABASE DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"),
+        "dump missing single-DB collation DDL:\n{sql_dump}"
+    );
+    let mut s_dst = Session::open(dir_dst.path()).unwrap();
+    import_logical_sql(&mut s_dst, &sql_dump).unwrap();
+    assert_eq!(
+        s_dst.with_catalog(|c| c.database_collation("default")),
+        Collation::Utf8mb40900AiCi
+    );
+}
+
+#[test]
+fn round1_b9_b10_b12_a6_a7_a8_a9_misc_semantics() {
+    let mut s = Session::new();
+
+    // [B-9]: TIMEDIFF on datetime strings
+    assert_eq!(
+        query_scalar(
+            &mut s,
+            "SELECT TIMEDIFF('2026-01-02 01:00:00', '2026-01-01 00:00:00')",
+        ),
+        Value::Time(25 * 3600 * 1_000_000)
+    );
+
+    // [B-10]: Unsigned arithmetic overflow/underflow -> 1690
+    assert_err_code(&mut s, "SELECT CAST(0 AS UNSIGNED) - 1", 1690);
+    assert_err_code(
+        &mut s,
+        "SELECT CAST(18446744073709551615 AS UNSIGNED) + 1",
+        1690,
+    );
+
+    // [B-12]: DATE '0001-01-01' -> YEAR out of range; '900:00:00' -> TIME 1264
+    exec_ok(&mut s, "CREATE TABLE yr_tm (y YEAR, t TIME)");
+    assert_err_code(
+        &mut s,
+        "INSERT INTO yr_tm (y) VALUES (CAST('0001-01-01' AS DATE))",
+        1264,
+    );
+    assert_err_code(&mut s, "INSERT INTO yr_tm (t) VALUES ('900:00:00')", 1264);
+    assert_err_code(&mut s, "INSERT INTO yr_tm (t) VALUES ('12:60:00')", 1292);
+
+    // [A-6]: Greek tonos+dialytika ('ΐ' U+0390, 'ΰ' U+03B0) distinct from dialytika-only under as_cs
+    assert_ne!(
+        Collation::Utf8mb40900AsCs.cmp_str("ΐ", "ϊ"),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AsCs.cmp_str("ΐ", "ι\u{0301}\u{0308}"),
+        std::cmp::Ordering::Equal
+    );
+    assert_ne!(
+        Collation::Utf8mb40900AsCs.cmp_str("ΰ", "ϋ"),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AsCs.cmp_str("ΰ", "υ\u{0308}\u{0301}"),
+        std::cmp::Ordering::Equal
+    );
+
+    // [A-7]: locate_char_pos large input + combining-mark needle
+    let big = "a".repeat(20_000) + "é" + &"b".repeat(100);
+    assert_eq!(
+        Collation::Utf8mb40900AiCi.locate_char_pos(&big, "e\u{0301}", 1),
+        20_001
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AiCi.locate_char_pos("abc", "\u{0301}", 1),
+        1
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AsCs.locate_char_pos(&big, "e\u{0301}", 1),
+        20_001
+    );
+    assert_eq!(
+        Collation::Utf8mb40900AsCs.locate_char_pos("abc", "\u{0301}", 1),
+        0
+    );
+
+    // [A-8]: Value::Bit Ord vs Eq consistency & -NaN canonicalization
+    let b4 = Value::Bit { value: 5, width: 4 };
+    let b8 = Value::Bit { value: 5, width: 8 };
+    assert_ne!(b4, b8);
+    assert_ne!(b4.cmp(&b8), std::cmp::Ordering::Equal);
+    assert_eq!(
+        rustsql::types::normalize_f64(-f64::NAN).to_bits(),
+        rustsql::types::normalize_f64(f64::NAN).to_bits()
+    );
+
+    // [A-9]: verify_foreign_keys across differing numeric widths/decimal
+    let dir_fk = TempDirGuard::new("verify_fk_widths");
+    let mut s_fk = Session::open(dir_fk.path()).unwrap();
+    exec_ok(&mut s_fk, "SET foreign_key_checks = 0");
+    exec_ok(
+        &mut s_fk,
+        "CREATE TABLE fk_wp (id INT PRIMARY KEY, d DECIMAL(10, 0) UNIQUE)",
+    );
+    exec_ok(
+        &mut s_fk,
+        "CREATE TABLE fk_wc (id INT PRIMARY KEY, pid BIGINT, pd DECIMAL(12, 2))",
+    );
+    exec_ok(&mut s_fk, "INSERT INTO fk_wp VALUES (42, 10)");
+    exec_ok(&mut s_fk, "INSERT INTO fk_wc VALUES (1, 42, 10.00)");
+    // Attach cross-width / cross-scale FKs directly in catalog (simulating legacy/imported schema)
+    s_fk.with_catalog_mut(|c| {
+        let store = c.persistent_store_mut().unwrap();
+        let mut ov = store.begin_overlay().unwrap();
+        let mut entry = store.get_entry("fk_wc").unwrap().clone();
+        entry
+            .schema
+            .foreign_keys
+            .push(rustsql::catalog::ForeignKeyDef {
+                name: "fk_cross_int".to_owned(),
+                columns: vec![1],
+                ref_db: None,
+                ref_table: "fk_wp".to_owned(),
+                ref_columns: vec!["id".to_owned()],
+                on_delete: rustsql::catalog::OnDeleteAction::Restrict,
+                on_update: rustsql::catalog::OnDeleteAction::Restrict,
+            });
+        entry
+            .schema
+            .foreign_keys
+            .push(rustsql::catalog::ForeignKeyDef {
+                name: "fk_cross_dec".to_owned(),
+                columns: vec![2],
+                ref_db: None,
+                ref_table: "fk_wp".to_owned(),
+                ref_columns: vec!["d".to_owned()],
+                on_delete: rustsql::catalog::OnDeleteAction::Restrict,
+                on_update: rustsql::catalog::OnDeleteAction::Restrict,
+            });
+        let rows: Vec<Vec<Value>> = store
+            .scan_rows_in_tx(Some(&ov), "fk_wc")
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        let next_ai = entry.next_auto_inc;
+        store
+            .alter_table_rebuild_in_tx(&mut ov, "fk_wc", entry.schema, rows, next_ai, None)
+            .unwrap();
+        store.commit_overlay_owned(ov).unwrap();
+    });
+    let viols = s_fk.with_catalog_mut(verify_foreign_keys).unwrap();
+    assert!(viols.is_empty(), "unexpected FK violations: {viols:?}");
+}
+
+#[test]
+fn round1_c4_c11_and_all_new_types_wire_roundtrip() {
+    let srv = LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "appdb")).unwrap();
+    let mut c = Client::connect(srv.port(), "root", "pw", "appdb");
+
+    // [C-4]: TIME(3) expression decimals propagated to wire text output
+    let (tcols, trows) = c.query_text(
+        "SELECT CAST('12:34:56.789' AS TIME(3)), COALESCE(CAST('01:02:03.456' AS TIME(3)), NULL), CURTIME(3)",
+    );
+    assert_eq!(tcols[0].decimals, 3);
+    assert_eq!(trows[0][0].as_deref(), Some("12:34:56.789"));
+    assert_eq!(tcols[1].decimals, 3);
+    assert_eq!(trows[0][1].as_deref(), Some("01:02:03.456"));
+    assert_eq!(tcols[2].decimals, 3);
+    assert!(
+        trows[0][2].as_deref().unwrap().contains('.'),
+        "CURTIME(3) should include fractional digits: {:?}",
+        trows[0][2]
+    );
+
+    // [C-11]: ZEROFILL column_length respects display width
+    c.query_text("CREATE TABLE zfw (a INT(15) ZEROFILL, yr YEAR)");
+    let (zcols, _) = c.query_text("SELECT a, yr FROM zfw");
+    assert_eq!(zcols[0].column_length, 15);
+    assert_ne!(zcols[1].flags & FIELD_FLAG_NUM, 0);
+
+    // Binary wire round-trips for ALL new types
+    c.query_text(
+        "CREATE TABLE brt (
+            tu TINYINT UNSIGNED,
+            si SMALLINT,
+            su SMALLINT UNSIGNED,
+            mi MEDIUMINT,
+            mu MEDIUMINT UNSIGNED,
+            iu INT UNSIGNED,
+            yr YEAR,
+            bt BIT(12),
+            en ENUM('low', 'med', 'high'),
+            st SET('r', 'w', 'x'),
+            ch CHAR(6)
+        )",
+    );
+    let (ins_id, _, _) = c.prepare("INSERT INTO brt VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    let mut pb = Vec::new();
+    pb.push(250u8); // tu
+    pb.extend_from_slice(&(-1234i16).to_le_bytes()); // si
+    pb.extend_from_slice(&50000u16.to_le_bytes()); // su
+    pb.extend_from_slice(&(-100_000i32).to_le_bytes()); // mi
+    pb.extend_from_slice(&12_345_678u32.to_le_bytes()); // mu
+    pb.extend_from_slice(&3_000_000_000u32.to_le_bytes()); // iu
+    pb.extend_from_slice(&2026u16.to_le_bytes()); // yr
+    let bit_bytes = [0x0Au8, 0xBCu8];
+    write_lenenc_int(&mut pb, bit_bytes.len() as u64);
+    pb.extend_from_slice(&bit_bytes);
+    write_lenenc_int(&mut pb, 3);
+    pb.extend_from_slice(b"med");
+    write_lenenc_int(&mut pb, 3);
+    pb.extend_from_slice(b"x,r");
+    write_lenenc_int(&mut pb, 4);
+    pb.extend_from_slice(b"hi  ");
+
+    c.execute_raw(
+        ins_id,
+        &[
+            (MYSQL_TYPE_TINY, 0x80),
+            (MYSQL_TYPE_SHORT, 0),
+            (MYSQL_TYPE_SHORT, 0x80),
+            (MYSQL_TYPE_INT24, 0),
+            (MYSQL_TYPE_INT24, 0x80),
+            (MYSQL_TYPE_LONG, 0x80),
+            (MYSQL_TYPE_YEAR, 0),
+            (MYSQL_TYPE_BIT, 0),
+            (MYSQL_TYPE_ENUM, 0),
+            (MYSQL_TYPE_SET, 0),
+            (MYSQL_TYPE_STRING, 0),
+        ],
+        &pb,
+    );
+    let (_, brows) =
+        c.query_text("SELECT tu, si, su, mi, mu, iu, yr, HEX(bt), en, st, ch FROM brt");
+    assert_eq!(brows[0][0].as_deref(), Some("250"));
+    assert_eq!(brows[0][1].as_deref(), Some("-1234"));
+    assert_eq!(brows[0][2].as_deref(), Some("50000"));
+    assert_eq!(brows[0][3].as_deref(), Some("-100000"));
+    assert_eq!(brows[0][4].as_deref(), Some("12345678"));
+    assert_eq!(brows[0][5].as_deref(), Some("3000000000"));
+    assert_eq!(brows[0][6].as_deref(), Some("2026"));
+    assert_eq!(brows[0][7].as_deref(), Some("ABC"));
+    assert_eq!(brows[0][8].as_deref(), Some("med"));
+    assert_eq!(brows[0][9].as_deref(), Some("r,x"));
+    assert_eq!(brows[0][10].as_deref(), Some("hi"));
 }

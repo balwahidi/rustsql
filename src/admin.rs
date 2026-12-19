@@ -1440,22 +1440,122 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
     }
 
     let mut violations = Vec::new();
-    type FkTupleKey = Vec<Vec<u8>>;
-    let mut parent_tuple_cache: HashMap<(String, Vec<String>), BTreeSet<FkTupleKey>> =
-        HashMap::new();
-    let fk_tuple_key = |vals: &[Value], cols: &[crate::catalog::ColumnDef]| -> Vec<Vec<u8>> {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum FkColKeyMode {
+        Int,
+        Decimal,
+        Float,
+        Text(crate::collation::Collation),
+        Other,
+    }
+    let fk_col_key_mode = |pcol: &crate::catalog::ColumnDef,
+                           ccol: &crate::catalog::ColumnDef|
+     -> FkColKeyMode {
+        let is_int_like =
+            |t: ColumnType| t.is_integer() || matches!(t, ColumnType::Year | ColumnType::Bit(_));
+        if is_int_like(pcol.col_type) && is_int_like(ccol.col_type) {
+            FkColKeyMode::Int
+        } else if (is_int_like(pcol.col_type)
+            || matches!(pcol.col_type, ColumnType::Decimal { .. }))
+            && (is_int_like(ccol.col_type) || matches!(ccol.col_type, ColumnType::Decimal { .. }))
+        {
+            FkColKeyMode::Decimal
+        } else if matches!(pcol.col_type, ColumnType::Float | ColumnType::Double)
+            && matches!(ccol.col_type, ColumnType::Float | ColumnType::Double)
+        {
+            FkColKeyMode::Float
+        } else if pcol.col_type.is_text_like() && ccol.col_type.is_text_like() {
+            if pcol.collation == ccol.collation {
+                FkColKeyMode::Text(pcol.collation)
+            } else {
+                let pa = crate::collation::DerivedCollation::new(
+                    pcol.collation,
+                    crate::collation::Coercibility::Implicit,
+                );
+                let cb = crate::collation::DerivedCollation::new(
+                    ccol.collation,
+                    crate::collation::Coercibility::Implicit,
+                );
+                match crate::collation::resolve_binary_collation(pa, cb, None) {
+                    Ok(d) => FkColKeyMode::Text(d.collation),
+                    Err(_) => FkColKeyMode::Other,
+                }
+            }
+        } else {
+            FkColKeyMode::Other
+        }
+    };
+    let fk_tuple_key = |vals: &[Value], modes: &[FkColKeyMode]| -> Vec<Vec<u8>> {
         vals.iter()
-            .zip(cols.iter())
-            .map(|(v, c)| match v {
-                Value::Text(s) => c.collation.sort_key(s).into_owned(),
-                other => {
+            .zip(modes.iter())
+            .map(|(v, mode)| match mode {
+                FkColKeyMode::Int => {
+                    if let Some(i) = v.as_i128() {
+                        let mut b = Vec::with_capacity(17);
+                        b.push(1u8);
+                        b.extend_from_slice(&i.to_le_bytes());
+                        b
+                    } else {
+                        let mut h = Sha256::new();
+                        hash_value(&mut h, v);
+                        h.finalize().to_vec()
+                    }
+                }
+                FkColKeyMode::Decimal => {
+                    if let Some(d) = v.as_decimal() {
+                        let (m, s) = crate::hash_join::canonicalize_decimal(d);
+                        let mut b = Vec::with_capacity(18);
+                        b.push(2u8);
+                        b.extend_from_slice(&m.to_le_bytes());
+                        b.push(s);
+                        b
+                    } else {
+                        let mut h = Sha256::new();
+                        hash_value(&mut h, v);
+                        h.finalize().to_vec()
+                    }
+                }
+                FkColKeyMode::Float => {
+                    if let Some(f) = v.as_f64() {
+                        let mut b = Vec::with_capacity(9);
+                        b.push(3u8);
+                        b.extend_from_slice(
+                            &crate::types::normalize_f64(f).to_bits().to_le_bytes(),
+                        );
+                        b
+                    } else {
+                        let mut h = Sha256::new();
+                        hash_value(&mut h, v);
+                        h.finalize().to_vec()
+                    }
+                }
+                FkColKeyMode::Text(coll) => match v {
+                    Value::Text(s) => {
+                        let sk = coll.sort_key(s);
+                        let mut b = Vec::with_capacity(1 + sk.len());
+                        b.push(4u8);
+                        b.extend_from_slice(&sk);
+                        b
+                    }
+                    other => {
+                        let mut h = Sha256::new();
+                        hash_value(&mut h, other);
+                        h.finalize().to_vec()
+                    }
+                },
+                FkColKeyMode::Other => {
                     let mut h = Sha256::new();
-                    hash_value(&mut h, other);
+                    hash_value(&mut h, v);
                     h.finalize().to_vec()
                 }
             })
             .collect()
     };
+    type FkTupleKey = Vec<Vec<u8>>;
+    let mut parent_tuple_cache: HashMap<
+        (String, Vec<String>, Vec<FkColKeyMode>),
+        BTreeSet<FkTupleKey>,
+    > = HashMap::new();
 
     for (child_key, child_schema) in &schemas {
         if child_schema.foreign_keys.is_empty() {
@@ -1526,23 +1626,28 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
                 continue;
             }
 
-            let cache_key = (parent_key.clone(), pcol_names.clone());
-            let parent_col_defs: Vec<crate::catalog::ColumnDef> = pcol_indices
+            let parent_col_defs: Vec<&crate::catalog::ColumnDef> = pcol_indices
                 .iter()
-                .map(|&i| parent_schema.columns[i].clone())
+                .map(|&i| &parent_schema.columns[i])
                 .collect();
-            let child_col_defs: Vec<crate::catalog::ColumnDef> = fk
+            let child_col_defs: Vec<&crate::catalog::ColumnDef> = fk
                 .columns
                 .iter()
-                .map(|&i| child_schema.columns[i].clone())
+                .map(|&i| &child_schema.columns[i])
                 .collect();
+            let modes: Vec<FkColKeyMode> = parent_col_defs
+                .iter()
+                .zip(child_col_defs.iter())
+                .map(|(pc, cc)| fk_col_key_mode(pc, cc))
+                .collect();
+            let cache_key = (parent_key.clone(), pcol_names.clone(), modes.clone());
             if !parent_tuple_cache.contains_key(&cache_key) {
                 let parent_rows = scan_catalog_table_rows(catalog, parent_key)?;
                 let mut tuples = BTreeSet::new();
                 for r in parent_rows {
                     let tuple: Vec<Value> = pcol_indices.iter().map(|&i| r[i].clone()).collect();
                     if !tuple.iter().any(|v| matches!(v, Value::Null)) {
-                        tuples.insert(fk_tuple_key(&tuple, &parent_col_defs));
+                        tuples.insert(fk_tuple_key(&tuple, &modes));
                     }
                 }
                 parent_tuple_cache.insert(cache_key.clone(), tuples);
@@ -1556,7 +1661,7 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
                 if tuple.iter().any(|v| matches!(v, Value::Null)) {
                     continue;
                 }
-                if !parent_tuples.contains(&fk_tuple_key(&tuple, &child_col_defs)) {
+                if !parent_tuples.contains(&fk_tuple_key(&tuple, &modes)) {
                     let orphan_val = tuple
                         .iter()
                         .map(ToString::to_string)
@@ -1641,7 +1746,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             user_vars: None,
             dml_target_db: Some(sim_db.as_str()),
             live_database: None,
-            database_collation: crate::collation::Collation::Utf8mb4Bin,
+            database_collation: catalog.database_collation(&sim_db),
         };
 
         let step: Result<MigrationPreview, SqlError> = match action {
@@ -1668,7 +1773,13 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     auto_increment: col_ast.auto_increment,
                     default_current_timestamp: col_ast.default_current_timestamp,
                     default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
-                    collation: col_ast.collation.unwrap_or(sim_schema.default_collation),
+                    collation: col_ast
+                        .collation
+                        .unwrap_or(if col_ast.col_type.is_text_like() {
+                            sim_schema.default_collation
+                        } else {
+                            crate::collation::Collation::Binary
+                        }),
                     zerofill: col_ast.zerofill,
                     display_width: col_ast.display_width,
                     enum_values: col_ast.enum_values.clone(),
@@ -5267,9 +5378,26 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                     db_coll.charset_name(),
                     db_coll.name()
                 );
+                let _ = writeln!(
+                    out,
+                    "ALTER DATABASE {} DEFAULT CHARACTER SET {} COLLATE {};",
+                    quote_ident(db),
+                    db_coll.charset_name(),
+                    db_coll.name()
+                );
             } else {
                 let _ = writeln!(out, "CREATE DATABASE IF NOT EXISTS {};", quote_ident(db));
             }
+        }
+    } else {
+        let db_coll = catalog.database_collation(&eff_default);
+        if db_coll != crate::collation::Collation::Utf8mb4Bin {
+            let _ = writeln!(
+                out,
+                "ALTER DATABASE DEFAULT CHARACTER SET {} COLLATE {};",
+                db_coll.charset_name(),
+                db_coll.name()
+            );
         }
     }
 

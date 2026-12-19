@@ -141,7 +141,7 @@ impl ColumnDef {
                 let members = self
                     .enum_values
                     .iter()
-                    .map(|m| format!("'{}'", m.replace('\'', "''").replace('\\', "\\\\")))
+                    .map(|m| format!("'{}'", escape_enum_set_member(m)))
                     .collect::<Vec<_>>()
                     .join(",");
                 format!("enum({members})")
@@ -150,7 +150,7 @@ impl ColumnDef {
                 let members = self
                     .enum_values
                     .iter()
-                    .map(|m| format!("'{}'", m.replace('\'', "''").replace('\\', "\\\\")))
+                    .map(|m| format!("'{}'", escape_enum_set_member(m)))
                     .collect::<Vec<_>>()
                     .join(",");
                 format!("set({members})")
@@ -187,6 +187,22 @@ impl ColumnDef {
             _ => val.to_string(),
         }
     }
+}
+
+fn escape_enum_set_member(m: &str) -> String {
+    let mut out = String::with_capacity(m.len());
+    for ch in m.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Definition of a secondary or unique index on a table.
@@ -329,6 +345,7 @@ pub fn is_empty_default_catalog_state(
     pending_drops_empty: bool,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
+    database_collations_empty: bool,
 ) -> bool {
     entries_empty
         && views_empty
@@ -336,6 +353,7 @@ pub fn is_empty_default_catalog_state(
         && default_db.is_none()
         && databases.len() == 1
         && databases.contains(DEFAULT_DATABASE)
+        && database_collations_empty
 }
 
 /// Looks up `req_db` in `databases`, preferring an exact match and falling back to ASCII
@@ -613,12 +631,6 @@ impl TableSchema {
         meta.zerofill = col.zerofill;
         meta.display_width = col.display_width;
         meta.auto_increment = col.auto_increment;
-        if matches!(
-            col.col_type,
-            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
-        ) {
-            meta.decimals = col.temporal_fsp;
-        }
         if matches!(
             col.col_type,
             ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
@@ -1167,9 +1179,8 @@ impl Table {
         let observed_auto_inc = self
             .schema
             .auto_increment_index()
-            .and_then(|ai_col| row.get(ai_col).and_then(Value::as_i64))
-            .filter(|&v| v > 0)
-            .map(|v| v as u64);
+            .and_then(|ai_col| row.get(ai_col).and_then(Value::as_u64))
+            .filter(|&v| v > 0);
         let row_id = if self.layout_mode == TableLayoutMode::RowId {
             let slot = self.next_row_id;
             self.next_row_id += 1;
@@ -1227,11 +1238,11 @@ impl Table {
                 continue;
             }
             if let Some(col_idx) = ai_col
-                && let Some(val) = new_row.get(col_idx).and_then(Value::as_i64)
+                && let Some(val) = new_row.get(col_idx).and_then(Value::as_u64)
                 && val > 0
             {
-                let v = val as u64;
-                max_observed_auto_inc = Some(max_observed_auto_inc.map_or(v, |prev| prev.max(v)));
+                max_observed_auto_inc =
+                    Some(max_observed_auto_inc.map_or(val, |prev| prev.max(val)));
             }
             let row_id = if self.layout_mode == TableLayoutMode::RowId {
                 Some(crate::storage::format::decode_u64_key(&old_primary_key)?)

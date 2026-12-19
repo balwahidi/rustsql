@@ -140,6 +140,12 @@ impl Collation {
 
     /// Returns the sort key byte sequence such that for ALL `a, b: &str`,
     /// `self.cmp_str(a, b) == self.sort_key(a).cmp(&self.sort_key(b))`.
+    ///
+    /// Note on `PAD SPACE` collations (`utf8mb4_unicode_ci`, `utf8mb4_general_ci`): trailing ASCII
+    /// spaces (`0x20`) are stripped so `'a' == 'a '` holds consistently in comparisons and variable-
+    /// length B+ tree index keys; control characters `< 0x20` following a shorter string therefore
+    /// sort after the shorter string rather than before a conceptual trailing `0x20` pad, while
+    /// keeping `cmp_str(a, b) == sort_key(a).cmp(&sort_key(b))` exact for all inputs.
     pub fn sort_key<'a>(&self, s: &'a str) -> Cow<'a, [u8]> {
         match self {
             Self::Utf8mb4Bin | Self::Utf8mb40900Bin | Self::Binary => Cow::Borrowed(s.as_bytes()),
@@ -243,49 +249,155 @@ impl Collation {
             return 0;
         }
 
-        // Compare folded keys starting at each character boundary so ligatures (`ß` vs `ss`) and
-        // combining marks (`é` vs `e\u{0301}`) match accurately while preserving 1-based char index.
-        let n_key = self.like_folded_no_pad(needle);
+        if matches!(self, Self::Utf8mb40900AsCs) {
+            return locate_char_pos_as_cs(haystack, needle, start_1based);
+        }
+
+        // Pre-fold haystack once into contiguous cluster-aligned folded bytes so matching runs in
+        // O(N + M) typical / O(N*M) worst case with zero per-position re-folding allocations.
+        let general_ci = matches!(self, Self::Utf8mb4GeneralCi);
+        let n_key = fold_ci_ai_bytes(needle, general_ci);
         if n_key.is_empty() {
+            // Combining-mark-only needle carries zero weight under accent-insensitive collations.
             return start_1based;
         }
-        let byte_offsets: Vec<usize> = haystack.char_indices().map(|(b, _)| b).collect();
-        let total_chars = h_chars.len();
-        for i in start_idx..total_chars {
-            // Check exact folded prefix against a slice ending on a character boundary.
-            for j in (i + 1)..=total_chars {
-                let end_byte = if j == total_chars {
-                    haystack.len()
-                } else {
-                    byte_offsets[j]
-                };
-                // Wait to include trailing combining marks attached to char `j-1`.
-                if j < total_chars && is_combining_mark(h_chars[j]) {
-                    continue;
-                }
-                let cand = &haystack[byte_offsets[i]..end_byte];
-                let c_key = self.like_folded_no_pad(cand);
-                if c_key == n_key {
-                    return i + 1;
-                }
-                if c_key.len() > n_key.len() {
-                    break;
-                }
+        let mut h_folded: Vec<u8> = Vec::with_capacity(haystack.len());
+        let mut cluster_starts: Vec<(usize, usize)> = Vec::with_capacity(h_chars.len() + 1);
+        for (idx, &ch) in h_chars.iter().enumerate() {
+            if is_combining_mark(ch) {
+                continue;
+            }
+            cluster_starts.push((idx + 1, h_folded.len()));
+            let (base, _, _) = decompose_char(ch, general_ci);
+            h_folded.extend_from_slice(base.as_bytes());
+        }
+        let total_folded = h_folded.len();
+        if n_key.len() > total_folded || cluster_starts.is_empty() {
+            return 0;
+        }
+        let mut is_boundary = vec![false; total_folded + 1];
+        for &(_, off) in &cluster_starts {
+            is_boundary[off] = true;
+        }
+        is_boundary[total_folded] = true;
+
+        let n_bytes = n_key.as_ref();
+        for &(char_pos_1based, b_start) in &cluster_starts {
+            if char_pos_1based < start_1based {
+                continue;
+            }
+            let Some(b_end) = b_start.checked_add(n_bytes.len()) else {
+                break;
+            };
+            if b_end > total_folded {
+                break;
+            }
+            if is_boundary[b_end] && &h_folded[b_start..b_end] == n_bytes {
+                return char_pos_1based;
             }
         }
         0
     }
+}
 
-    fn like_folded_no_pad(&self, s: &str) -> Vec<u8> {
-        match self {
-            Self::Utf8mb4Bin | Self::Utf8mb40900Bin | Self::Binary => s.as_bytes().to_vec(),
-            Self::Utf8mb40900AiCi | Self::Utf8mb4UnicodeCi => {
-                fold_ci_ai_bytes(s, false).into_owned()
+struct AsCsClusters {
+    char_pos_1based: Vec<usize>,
+    l1_starts: Vec<usize>,
+    l2_starts: Vec<usize>,
+    l1: Vec<u8>,
+    l2: Vec<u8>,
+    l3: Vec<u8>,
+}
+
+fn build_as_cs_clusters(s: &str) -> AsCsClusters {
+    let mut char_pos_1based = Vec::new();
+    let mut l1_starts = Vec::new();
+    let mut l2_starts = Vec::new();
+    let mut l1 = Vec::with_capacity(s.len());
+    let mut l2 = Vec::with_capacity(s.len());
+    let mut l3 = Vec::new();
+    let mut accents: Vec<u16> = Vec::new();
+    let mut chars = s.chars().enumerate().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        char_pos_1based.push(idx + 1);
+        l1_starts.push(l1.len());
+        l2_starts.push(l2.len());
+        if is_combining_mark(ch) {
+            accents.clear();
+            accents.push(ch as u16);
+            while let Some(&(_, next)) = chars.peek() {
+                if is_combining_mark(next) {
+                    accents.push(next as u16);
+                    chars.next();
+                } else {
+                    break;
+                }
             }
-            Self::Utf8mb4GeneralCi => fold_ci_ai_bytes(s, true).into_owned(),
-            Self::Utf8mb40900AsCs => encode_as_cs_sort_key(s),
+            accents.sort_unstable();
+            push_accents_l2(&mut l2, &accents);
+            l3.push(0x01);
+            continue;
+        }
+        let (base, acc, is_upper) = decompose_char(ch, false);
+        for &b in base.as_bytes() {
+            push_escaped_byte(&mut l1, b);
+        }
+        accents.clear();
+        if acc != 0 {
+            accents.push(acc);
+        }
+        if let Some(extra) = extra_combining_accent(ch) {
+            accents.push(extra);
+        }
+        while let Some(&(_, next)) = chars.peek() {
+            if is_combining_mark(next) {
+                accents.push(next as u16);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        accents.sort_unstable();
+        push_accents_l2(&mut l2, &accents);
+        l3.push(if is_upper { 0x02 } else { 0x01 });
+    }
+    l1_starts.push(l1.len());
+    l2_starts.push(l2.len());
+    AsCsClusters {
+        char_pos_1based,
+        l1_starts,
+        l2_starts,
+        l1,
+        l2,
+        l3,
+    }
+}
+
+fn locate_char_pos_as_cs(haystack: &str, needle: &str, start_1based: usize) -> usize {
+    let n = build_as_cs_clusters(needle);
+    let n_count = n.l3.len();
+    if n_count == 0 {
+        return start_1based;
+    }
+    let h = build_as_cs_clusters(haystack);
+    let h_count = h.l3.len();
+    if n_count > h_count {
+        return 0;
+    }
+    for i in 0..=(h_count - n_count) {
+        let pos_1based = h.char_pos_1based[i];
+        if pos_1based < start_1based {
+            continue;
+        }
+        let j = i + n_count;
+        if h.l1[h.l1_starts[i]..h.l1_starts[j]] == n.l1[..]
+            && h.l2[h.l2_starts[i]..h.l2_starts[j]] == n.l2[..]
+            && h.l3[i..j] == n.l3[..]
+        {
+            return pos_1based;
         }
     }
+    0
 }
 
 /// MySQL expression collation coercibility levels (lower value wins).
@@ -748,6 +860,15 @@ fn latin_ext_b_decompose(ch: char) -> Option<(&'static str, u16, bool)> {
     })
 }
 
+#[inline]
+const fn extra_combining_accent(ch: char) -> Option<u16> {
+    // Greek vowels with both dialytika (U+0308) and tonos (U+0301).
+    match ch {
+        'ΐ' | 'ΰ' => Some(0x0301),
+        _ => None,
+    }
+}
+
 fn greek_decompose(ch: char) -> Option<(&'static str, u16, bool)> {
     Some(match ch {
         'Ά' => ("α", 0x0301, true),
@@ -862,6 +983,9 @@ fn encode_as_cs_sort_key(s: &str) -> Vec<u8> {
         accents.clear();
         if acc != 0 {
             accents.push(acc);
+        }
+        if let Some(extra) = extra_combining_accent(ch) {
+            accents.push(extra);
         }
         while let Some(&next) = chars.peek() {
             if is_combining_mark(next) {

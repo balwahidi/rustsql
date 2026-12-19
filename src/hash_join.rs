@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
-use crate::collation::Collation;
+use crate::collation::{Coercibility, Collation};
 use crate::types::{ColumnType, DecimalVal, MICROS_PER_DAY, Value, normalize_f64};
 
 /// Lossless, error-free SQL equality domain shared by both sides of an equi-join key.
@@ -35,19 +35,29 @@ pub enum HashJoinDomain {
 /// Returns the shared lossless [`HashJoinDomain`] for an equi-join predicate
 /// `left = right` assuming `Collation::Utf8mb4Bin` for text columns.
 pub const fn hash_join_domain(left: ColumnType, right: ColumnType) -> Option<HashJoinDomain> {
-    hash_join_domain_with_collations(left, right, Collation::Utf8mb4Bin, Collation::Utf8mb4Bin)
+    hash_join_domain_with_collations(
+        left,
+        right,
+        Collation::Utf8mb4Bin,
+        Coercibility::Implicit,
+        Collation::Utf8mb4Bin,
+        Coercibility::Implicit,
+    )
 }
 
 /// Returns the shared lossless [`HashJoinDomain`] for an equi-join predicate
-/// `left = right` using each operand's column collation.
+/// `left = right` using each operand's column collation and coercibility.
 ///
-/// Returns `None` when comparing text columns with differing collations so execution falls back
-/// to nested loop and surfaces `1267 / HY000` (illegal mix of collations) where appropriate.
+/// Returns `None` when comparing text columns with differing collations or when an explicit
+/// text collation mixes with a binary column so execution falls back to nested loop and surfaces
+/// `1267 / HY000` (illegal mix of collations) where appropriate.
 pub const fn hash_join_domain_with_collations(
     left: ColumnType,
     right: ColumnType,
     left_coll: Collation,
+    left_coerc: Coercibility,
     right_coll: Collation,
+    right_coerc: Coercibility,
 ) -> Option<HashJoinDomain> {
     use ColumnType::{
         BigInt, BigIntUnsigned, Binary, Bit, Blob, Char, Date, DateTime, Decimal, Double, Float,
@@ -91,10 +101,22 @@ pub const fn hash_join_domain_with_collations(
                 None
             }
         }
-        (VarBinary(_) | Binary(_) | Blob, VarBinary(_) | Binary(_) | Blob)
-        | (Char(_) | Varchar(_) | Text, VarBinary(_) | Binary(_) | Blob)
-        | (VarBinary(_) | Binary(_) | Blob, Char(_) | Varchar(_) | Text) => {
+        (VarBinary(_) | Binary(_) | Blob, VarBinary(_) | Binary(_) | Blob) => {
             Some(HashJoinDomain::Bytes)
+        }
+        (Char(_) | Varchar(_) | Text, VarBinary(_) | Binary(_) | Blob) => {
+            if matches!(left_coerc, Coercibility::Explicit) && !left_coll.is_binary() {
+                None
+            } else {
+                Some(HashJoinDomain::Bytes)
+            }
+        }
+        (VarBinary(_) | Binary(_) | Blob, Char(_) | Varchar(_) | Text) => {
+            if matches!(right_coerc, Coercibility::Explicit) && !right_coll.is_binary() {
+                None
+            } else {
+                Some(HashJoinDomain::Bytes)
+            }
         }
         (Date | DateTime | Timestamp, Date | DateTime | Timestamp) => {
             Some(HashJoinDomain::Temporal)

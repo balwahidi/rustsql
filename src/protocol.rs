@@ -1097,7 +1097,7 @@ fn encode_column_definition_into_with_charset(
         0
     };
 
-    let (charset, column_length, mut flags): (u16, u32, u16) = match col.col_type {
+    let (charset, mut column_length, mut flags): (u16, u32, u16) = match col.col_type {
         ColumnType::TinyInt => (CHARSET_BINARY, 4, FIELD_FLAG_NUM),
         ColumnType::TinyIntUnsigned => (CHARSET_BINARY, 3, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
         ColumnType::SmallInt => (CHARSET_BINARY, 6, FIELD_FLAG_NUM),
@@ -1130,7 +1130,11 @@ fn encode_column_definition_into_with_charset(
             };
             (CHARSET_BINARY, 10 + extra, FIELD_FLAG_BINARY)
         }
-        ColumnType::Year => (CHARSET_BINARY, 4, FIELD_FLAG_UNSIGNED | FIELD_FLAG_ZEROFILL),
+        ColumnType::Year => (
+            CHARSET_BINARY,
+            4,
+            FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED | FIELD_FLAG_ZEROFILL,
+        ),
         ColumnType::Bit(w) => (CHARSET_BINARY, u32::from(w), FIELD_FLAG_UNSIGNED),
         ColumnType::Char(len) => (text_charset, len.saturating_mul(4), text_bin_flag),
         ColumnType::Varchar(len) => (text_charset, len.saturating_mul(4), text_bin_flag),
@@ -1148,6 +1152,9 @@ fn encode_column_definition_into_with_charset(
     }
     if col.zerofill {
         flags |= FIELD_FLAG_ZEROFILL;
+        if let Some(w) = col.display_width {
+            column_length = column_length.max(u32::from(w));
+        }
     }
     if col.is_enum {
         flags |= FIELD_FLAG_ENUM;

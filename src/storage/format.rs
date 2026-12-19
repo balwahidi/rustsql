@@ -2029,6 +2029,11 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                     .ok_or_else(|| corrupt(format!("truncated BIT value at column {idx}")))?;
                 pos = end;
                 let width = slice[0];
+                if width == 0 || width > 64 {
+                    return Err(corrupt(format!(
+                        "invalid BIT width {width} at column {idx} (expected 1..=64)"
+                    )));
+                }
                 let value = u64::from_le_bytes([
                     slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7], slice[8],
                 ]);
@@ -2586,6 +2591,11 @@ pub fn decode_row_projected(
                 pos = end;
                 if want {
                     let width = slice[0];
+                    if width == 0 || width > 64 {
+                        return Err(corrupt(format!(
+                            "invalid BIT width {width} at column {idx} (expected 1..=64)"
+                        )));
+                    }
                     let value = u64::from_le_bytes([
                         slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
                         slice[8],
