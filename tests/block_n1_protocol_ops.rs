@@ -1692,6 +1692,30 @@ fn load_data_typed_fields_defaults_nulls_and_atomic_errors() {
         c.query_rows("SELECT SUM(k), @ignored FROM d"),
         vec![vec![Some("14".into()), Some("bar".into())]]
     );
+    fs::write(root.path().join("short.tsv"), b"43\n").unwrap();
+    assert_eq!(
+        c.query_err("LOAD DATA INFILE 'short.tsv' REPLACE INTO TABLE t (id,v)")
+            .0,
+        1261
+    );
+    assert_eq!(
+        c.query_err("LOAD DATA INFILE 'bad.tsv' REPLACE INTO TABLE t (id,v)")
+            .0,
+        1262
+    );
+    assert_eq!(
+        c.query_rows("SELECT id,x FROM t ORDER BY id"),
+        vec![
+            vec![Some("42".into()), Some("43".into())],
+            vec![Some("43".into()), Some("44".into())],
+        ]
+    );
+    c.query_ok("CREATE TABLE stamped (id INT PRIMARY KEY, n INT, created DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), copied DATETIME(6))");
+    c.query_ok("LOAD DATA INFILE 'short.tsv' INTO TABLE stamped CHARACTER SET binary (@id) SET id=@id, n=X'31', copied=created");
+    assert_eq!(
+        c.query_rows("SELECT id,n,created=copied FROM stamped"),
+        vec![vec![Some("43".into()), Some("49".into()), Some("1".into())],]
+    );
     c.query_ok("SET SESSION max_execution_time=30");
     c.send_query("LOAD DATA LOCAL INFILE 'slow' INTO TABLE t (id,v)");
     let mut seq = 1;

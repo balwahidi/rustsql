@@ -9359,6 +9359,14 @@ impl Session {
         // must therefore materialize the default row explicitly.
         if insert_col_indices.is_empty() {
             insert_col_indices.extend(0..schema.columns.len());
+        } else if !set_slots.is_empty() {
+            // Carry omitted dynamic defaults through INSERT so SET observes
+            // exactly the timestamp that will be stored.
+            for (idx, col) in schema.columns.iter().enumerate() {
+                if col.default_current_timestamp && !insert_col_indices.contains(&idx) {
+                    insert_col_indices.push(idx);
+                }
+            }
         }
         Ok(ValidatedLoadDataPlan {
             target_db,
@@ -9393,6 +9401,12 @@ impl Session {
                     .iter()
                     .all(|s| matches!(s, LoadDataSlot::UserVar(_)));
             let cancel_flag = self.cancel_flag.clone();
+            // File columns precede SET-only and implicit columns in the plan.
+            let file_columns = plan
+                .target_slots
+                .iter()
+                .filter(|slot| matches!(slot, LoadDataSlot::ColSlot(_)))
+                .count();
             let total_records = crate::load_data::for_each_load_data_row(
                 bytes,
                 &plan.parse_opts,
@@ -9418,7 +9432,10 @@ impl Session {
                                 ),
                             )
                         };
-                        if plan.insert_mode == InsertMode::Normal && self.config.strict_mode {
+                        if !stmt.local
+                            && plan.insert_mode != InsertMode::Ignore
+                            && self.config.strict_mode
+                        {
                             return Err(SqlError::new(
                                 ErrorCategory::TypeError,
                                 code,
@@ -9480,6 +9497,21 @@ impl Session {
                                     .unwrap_or(Value::Null)
                             })
                             .collect();
+                        for (pos, &idx) in plan
+                            .insert_col_indices
+                            .iter()
+                            .enumerate()
+                            .skip(file_columns)
+                        {
+                            if plan.schema.columns[idx].default_current_timestamp {
+                                row[idx] = resolve_load_insert_default_value(
+                                    &plan.schema,
+                                    idx,
+                                    now_utc_us,
+                                )?;
+                                row_vals[pos] = row[idx].clone();
+                            }
+                        }
                         for slot in &plan.target_slots {
                             if let LoadDataSlot::ColSlot(pos) = slot {
                                 let idx = plan.insert_col_indices[*pos];
@@ -9511,7 +9543,16 @@ impl Session {
                                     "field list",
                                 )?
                                 .to_sql_value(assign.value.span)?;
-                                load_field_for_column(result, col)?
+                                // A direct file variable still contains raw bytes. SQL
+                                // expressions (including hex literals) keep SQL coercion.
+                                if matches!(&assign.value.kind, ExprKind::UserVar(name)
+                                    if plan.target_slots.iter().any(|slot| matches!(slot,
+                                    LoadDataSlot::UserVar(key) if key.eq_ignore_ascii_case(name))))
+                                {
+                                    load_field_for_column(result, col)?
+                                } else {
+                                    result
+                                }
                             };
                             row[col_idx] = load_expression_value(
                                 &value,
