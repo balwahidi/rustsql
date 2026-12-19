@@ -2632,7 +2632,8 @@ fn logical_dump_preserves_binary_table_in_case_insensitive_database() {
 
 #[test]
 fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
-    let mut s = Session::new();
+    let dir = TempDirGuard::new("fk_status");
+    let mut s = Session::open(dir.path()).unwrap();
     exec_ok(&mut s, "SET foreign_key_checks=0");
     exec_ok(
         &mut s,
@@ -2649,4 +2650,16 @@ fn verify_rejects_forward_foreign_keys_with_mismatched_collations() {
         s.with_catalog_mut(verify_foreign_keys).unwrap_err().errno,
         3780
     );
+    drop(s);
+    let report = rustsql::admin::status_report(dir.path()).unwrap();
+    assert!(!report.healthy);
+    assert!(report.error.as_deref().unwrap().contains("incompatible"));
+    for command in ["status", "doctor", "check"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustsql"))
+            .args([command, "--data-dir"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
+    }
 }

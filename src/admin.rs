@@ -6103,7 +6103,6 @@ pub fn status_report(data_dir: impl AsRef<Path>) -> Result<StatusReport, SqlErro
                 .unwrap_or(0);
             match catalog.verify_integrity() {
                 Ok(Some(stats)) => {
-                    let fk_violations = verify_foreign_keys(&mut catalog).unwrap_or_default();
                     let table_names: Vec<String> =
                         catalog.table_names().map(str::to_owned).collect();
                     let mut tables = Vec::with_capacity(table_names.len());
@@ -6136,13 +6135,13 @@ pub fn status_report(data_dir: impl AsRef<Path>) -> Result<StatusReport, SqlErro
                         }
                     }
 
-                    let error = if fk_violations.is_empty() {
-                        None
-                    } else {
-                        Some(format!(
+                    let error = match verify_foreign_keys(&mut catalog) {
+                        Ok(violations) if violations.is_empty() => None,
+                        Ok(violations) => Some(format!(
                             "{} foreign key referential integrity violation(s) detected",
-                            fk_violations.len()
-                        ))
+                            violations.len()
+                        )),
+                        Err(err) => Some(redact_secrets(&err.to_string())),
                     };
                     let healthy = error.is_none();
 
