@@ -13,6 +13,7 @@ use crate::ast::{
     WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::OnDeleteAction;
+use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::lexer::{Lexer, Token, TokenKind, is_reserved_keyword};
 use crate::session::SessionConfig;
@@ -191,11 +192,13 @@ impl<'a> Parser<'a> {
             TokenKind::DecLit(s) => format!("'{s}'"),
             TokenKind::StrLit(_) => "string literal".to_string(),
             TokenKind::HexLit(_) => "hex literal".to_string(),
+            TokenKind::BitLit(_, _) => "bit literal".to_string(),
             TokenKind::LParen => "'('".to_string(),
             TokenKind::RParen => "')'".to_string(),
             TokenKind::Comma => "','".to_string(),
             TokenKind::Semicolon => "';'".to_string(),
             TokenKind::Eq => "'='".to_string(),
+            TokenKind::NullSafeEq => "'<=>'".to_string(),
             TokenKind::Neq => "'!='".to_string(),
             TokenKind::Lt => "'<'".to_string(),
             TokenKind::LtEq => "'<='".to_string(),
@@ -467,7 +470,9 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.parse_ident()?;
-            // Accept optional `[DEFAULT] CHARACTER SET / CHARSET [=] utf8mb4` and `[DEFAULT] COLLATE [=] ...`
+            let mut db_collation: Option<Collation> = None;
+            let mut db_charset: Option<String> = None;
+            // Accept optional `[DEFAULT] CHARACTER SET / CHARSET [=] utf8mb4|binary` and `[DEFAULT] COLLATE [=] ...`
             loop {
                 let had_default = self.consume_kw("DEFAULT")?;
                 if self.consume_kw("CHARACTER")? {
@@ -476,7 +481,10 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                     }
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !cs.eq_ignore_ascii_case("utf8mb4") && !cs.eq_ignore_ascii_case("utf8") {
+                    if !cs.eq_ignore_ascii_case("utf8mb4")
+                        && !cs.eq_ignore_ascii_case("utf8")
+                        && !cs.eq_ignore_ascii_case("binary")
+                    {
                         return Err(SqlError::unsupported(
                             format!(
                                 "Character set '{cs}' is not supported; only utf8mb4 is supported"
@@ -484,12 +492,16 @@ impl<'a> Parser<'a> {
                             Some(cs_span),
                         ));
                     }
+                    db_charset = Some(cs.to_ascii_lowercase());
                 } else if self.consume_kw("CHARSET")? {
                     if matches!(self.current.kind, TokenKind::Eq) {
                         self.advance()?;
                     }
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !cs.eq_ignore_ascii_case("utf8mb4") && !cs.eq_ignore_ascii_case("utf8") {
+                    if !cs.eq_ignore_ascii_case("utf8mb4")
+                        && !cs.eq_ignore_ascii_case("utf8")
+                        && !cs.eq_ignore_ascii_case("binary")
+                    {
                         return Err(SqlError::unsupported(
                             format!(
                                 "Character set '{cs}' is not supported; only utf8mb4 is supported"
@@ -497,30 +509,42 @@ impl<'a> Parser<'a> {
                             Some(cs_span),
                         ));
                     }
+                    db_charset = Some(cs.to_ascii_lowercase());
                 } else if self.consume_kw("COLLATE")? {
                     if matches!(self.current.kind, TokenKind::Eq) {
                         self.advance()?;
                     }
-                    let (coll, coll_span) = self.parse_word_or_str("collation name")?;
-                    if !coll.eq_ignore_ascii_case("utf8mb4_bin")
-                        && !coll.eq_ignore_ascii_case("utf8mb4_0900_ai_ci")
-                        && !coll.eq_ignore_ascii_case("utf8mb4_unicode_ci")
-                        && !coll.eq_ignore_ascii_case("utf8mb4_general_ci")
-                    {
+                    let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
+                    let Some(coll) = Collation::from_name(&coll_name) else {
                         return Err(SqlError::unsupported(
-                            format!("Collation '{coll}' is not supported"),
+                            format!("Collation '{coll_name}' is not supported"),
                             Some(coll_span),
                         ));
+                    };
+                    if let Some(ref cs) = db_charset {
+                        let norm = if cs == "utf8" { "utf8mb4" } else { cs.as_str() };
+                        if coll.charset_name() != norm {
+                            return Err(SqlError::collation_charset_mismatch(
+                                &coll_name,
+                                cs,
+                                Some(coll_span),
+                            ));
+                        }
                     }
+                    db_collation = Some(coll);
                 } else if had_default {
                     return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
                 } else {
                     break;
                 }
             }
+            if db_collation.is_none() && db_charset.as_deref() == Some("binary") {
+                db_collation = Some(Collation::Binary);
+            }
             Ok(Statement::CreateDatabase {
                 if_not_exists,
                 name,
+                collation: db_collation,
             })
         } else if self.is_kw("TABLE") {
             self.parse_create_table_body()
@@ -703,8 +727,100 @@ impl<'a> Parser<'a> {
         } else if self.is_kw("TABLE") {
             self.parse_alter_table_body()
                 .map(|a| Statement::AlterTable(Box::new(a)))
+        } else if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
+            let name = if self.is_kw("DEFAULT")
+                || self.is_kw("CHARACTER")
+                || self.is_kw("CHARSET")
+                || self.is_kw("COLLATE")
+            {
+                None
+            } else {
+                Some(self.parse_ident()?)
+            };
+            let mut collation: Option<Collation> = None;
+            let mut charset: Option<String> = None;
+            let mut parsed_any = false;
+            loop {
+                let had_default = self.consume_kw("DEFAULT")?;
+                if self.consume_kw("CHARACTER")? {
+                    self.expect_kw("SET")?;
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                    if !cs.eq_ignore_ascii_case("utf8mb4")
+                        && !cs.eq_ignore_ascii_case("utf8")
+                        && !cs.eq_ignore_ascii_case("binary")
+                    {
+                        return Err(SqlError::unsupported(
+                            format!(
+                                "Character set '{cs}' is not supported; only utf8mb4 is supported"
+                            ),
+                            Some(cs_span),
+                        ));
+                    }
+                    charset = Some(cs.to_ascii_lowercase());
+                    parsed_any = true;
+                } else if self.consume_kw("CHARSET")? {
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                    if !cs.eq_ignore_ascii_case("utf8mb4")
+                        && !cs.eq_ignore_ascii_case("utf8")
+                        && !cs.eq_ignore_ascii_case("binary")
+                    {
+                        return Err(SqlError::unsupported(
+                            format!(
+                                "Character set '{cs}' is not supported; only utf8mb4 is supported"
+                            ),
+                            Some(cs_span),
+                        ));
+                    }
+                    charset = Some(cs.to_ascii_lowercase());
+                    parsed_any = true;
+                } else if self.consume_kw("COLLATE")? {
+                    if matches!(self.current.kind, TokenKind::Eq) {
+                        self.advance()?;
+                    }
+                    let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
+                    let Some(coll) = Collation::from_name(&coll_name) else {
+                        return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
+                    };
+                    if let Some(ref cs) = charset {
+                        let norm = if cs == "utf8" { "utf8mb4" } else { cs.as_str() };
+                        if coll.charset_name() != norm {
+                            return Err(SqlError::collation_charset_mismatch(
+                                &coll_name,
+                                cs,
+                                Some(coll_span),
+                            ));
+                        }
+                    }
+                    collation = Some(coll);
+                    parsed_any = true;
+                } else if had_default {
+                    return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
+                } else {
+                    break;
+                }
+            }
+            if !parsed_any {
+                return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
+            }
+            let effective = collation.unwrap_or_else(|| {
+                if charset.as_deref() == Some("binary") {
+                    Collation::Binary
+                } else {
+                    Collation::Utf8mb4Bin
+                }
+            });
+            Ok(Statement::AlterDatabase {
+                name,
+                collation: effective,
+            })
         } else {
-            Err(self.unexpected_token("TABLE or USER"))
+            Err(self.unexpected_token("DATABASE, TABLE, or USER"))
         }
     }
 
@@ -836,9 +952,104 @@ impl<'a> Parser<'a> {
         } else if self.consume_kw("ENABLE")? {
             self.expect_kw("KEYS")?;
             AlterTableAction::EnableKeys
+        } else if self.consume_kw("CONVERT")? {
+            self.expect_kw("TO")?;
+            if self.consume_kw("CHARACTER")? {
+                self.expect_kw("SET")?;
+            } else {
+                self.expect_kw("CHARSET")?;
+            }
+            let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+            let norm = if cs.eq_ignore_ascii_case("utf8mb4") || cs.eq_ignore_ascii_case("utf8") {
+                "utf8mb4"
+            } else if cs.eq_ignore_ascii_case("binary") {
+                "binary"
+            } else {
+                return Err(SqlError::unsupported(
+                    format!("Character set '{cs}' is not supported; only utf8mb4 is supported"),
+                    Some(cs_span),
+                ));
+            };
+            let collation = if self.consume_kw("COLLATE")? {
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
+                let Some(coll) = Collation::from_name(&coll_name) else {
+                    return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
+                };
+                if coll.charset_name() != norm {
+                    return Err(SqlError::collation_charset_mismatch(
+                        &coll_name,
+                        &cs,
+                        Some(coll_span),
+                    ));
+                }
+                coll
+            } else if norm == "binary" {
+                Collation::Binary
+            } else {
+                Collation::Utf8mb4Bin
+            };
+            AlterTableAction::ConvertToCharset { collation }
+        } else if self.is_kw("DEFAULT")
+            || self.is_kw("CHARACTER")
+            || self.is_kw("CHARSET")
+            || self.is_kw("COLLATE")
+        {
+            let _ = self.consume_kw("DEFAULT")?;
+            let mut cs_opt: Option<String> = None;
+            if self.consume_kw("CHARACTER")? {
+                self.expect_kw("SET")?;
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                if !cs.eq_ignore_ascii_case("utf8mb4") && !cs.eq_ignore_ascii_case("utf8") {
+                    return Err(SqlError::unsupported(
+                        format!("Character set '{cs}' is not supported; only utf8mb4 is supported"),
+                        Some(cs_span),
+                    ));
+                }
+                cs_opt = Some("utf8mb4".to_owned());
+            } else if self.consume_kw("CHARSET")? {
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                if !cs.eq_ignore_ascii_case("utf8mb4") && !cs.eq_ignore_ascii_case("utf8") {
+                    return Err(SqlError::unsupported(
+                        format!("Character set '{cs}' is not supported; only utf8mb4 is supported"),
+                        Some(cs_span),
+                    ));
+                }
+                cs_opt = Some("utf8mb4".to_owned());
+            }
+            let coll = if self.consume_kw("COLLATE")? {
+                if matches!(self.current.kind, TokenKind::Eq) {
+                    self.advance()?;
+                }
+                let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
+                let Some(coll) = Collation::from_name(&coll_name) else {
+                    return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
+                };
+                if let Some(ref cs) = cs_opt
+                    && coll.charset_name() != cs.as_str()
+                {
+                    return Err(SqlError::collation_charset_mismatch(
+                        &coll_name,
+                        cs,
+                        Some(coll_span),
+                    ));
+                }
+                coll
+            } else {
+                Collation::Utf8mb4Bin
+            };
+            AlterTableAction::SetDefaultCollation(coll)
         } else {
             return Err(self.unexpected_token(
-                "ADD, DROP, MODIFY, CHANGE, RENAME, DISABLE KEYS, or ENABLE KEYS",
+                "ADD, DROP, MODIFY, CHANGE, RENAME, DISABLE KEYS, ENABLE KEYS, CONVERT TO, or COLLATE",
             ));
         };
 
@@ -1122,6 +1333,16 @@ impl<'a> Parser<'a> {
                 };
                 Ok(Expr {
                     kind: ExprKind::HexLit(bytes),
+                    span: tok.span,
+                })
+            }
+            TokenKind::BitLit(_, _) => {
+                let tok = self.advance()?;
+                let TokenKind::BitLit(value, width) = tok.kind else {
+                    unreachable!();
+                };
+                Ok(Expr {
+                    kind: ExprKind::BitLit(value, width),
                     span: tok.span,
                 })
             }
@@ -1966,6 +2187,8 @@ impl<'a> Parser<'a> {
 
         self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
         let mut auto_increment_start: Option<u64> = None;
+        let mut default_collation: Option<Collation> = None;
+        let mut table_charset: Option<String> = None;
         loop {
             let mut parsed_any = false;
             if self.consume_kw("AUTO_INCREMENT")? {
@@ -2028,7 +2251,10 @@ impl<'a> Parser<'a> {
                         self.advance()?;
                     }
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !cs.eq_ignore_ascii_case("utf8mb4") {
+                    if !cs.eq_ignore_ascii_case("utf8mb4")
+                        && !cs.eq_ignore_ascii_case("utf8")
+                        && !cs.eq_ignore_ascii_case("binary")
+                    {
                         return Err(SqlError::unsupported(
                             format!(
                                 "Character set '{cs}' is not supported; only utf8mb4 is supported"
@@ -2036,13 +2262,17 @@ impl<'a> Parser<'a> {
                             Some(cs_span),
                         ));
                     }
+                    table_charset = Some(cs.to_ascii_lowercase());
                     parsed_any = true;
                 } else if self.consume_kw("CHARSET")? {
                     if matches!(self.current.kind, TokenKind::Eq) {
                         self.advance()?;
                     }
                     let (cs, cs_span) = self.parse_word_or_str("character set name")?;
-                    if !cs.eq_ignore_ascii_case("utf8mb4") {
+                    if !cs.eq_ignore_ascii_case("utf8mb4")
+                        && !cs.eq_ignore_ascii_case("utf8")
+                        && !cs.eq_ignore_ascii_case("binary")
+                    {
                         return Err(SqlError::unsupported(
                             format!(
                                 "Character set '{cs}' is not supported; only utf8mb4 is supported"
@@ -2050,21 +2280,30 @@ impl<'a> Parser<'a> {
                             Some(cs_span),
                         ));
                     }
+                    table_charset = Some(cs.to_ascii_lowercase());
                     parsed_any = true;
                 } else if self.consume_kw("COLLATE")? {
                     if matches!(self.current.kind, TokenKind::Eq) {
                         self.advance()?;
                     }
-                    let (coll, coll_span) = self.parse_word_or_str("collation name")?;
-                    if !coll.eq_ignore_ascii_case("utf8mb4_bin")
-                        && !coll.eq_ignore_ascii_case("utf8mb4_0900_ai_ci")
-                        && !coll.eq_ignore_ascii_case("utf8mb4_unicode_ci")
-                    {
+                    let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
+                    let Some(coll) = Collation::from_name(&coll_name) else {
                         return Err(SqlError::unsupported(
-                            format!("Collation '{coll}' is not supported"),
+                            format!("Collation '{coll_name}' is not supported"),
                             Some(coll_span),
                         ));
+                    };
+                    if let Some(ref cs) = table_charset {
+                        let norm = if cs == "utf8" { "utf8mb4" } else { cs.as_str() };
+                        if coll.charset_name() != norm {
+                            return Err(SqlError::collation_charset_mismatch(
+                                &coll_name,
+                                cs,
+                                Some(coll_span),
+                            ));
+                        }
                     }
+                    default_collation = Some(coll);
                     parsed_any = true;
                 } else if had_default {
                     return Err(self.unexpected_token("CHARACTER SET, CHARSET, or COLLATE"));
@@ -2086,6 +2325,9 @@ impl<'a> Parser<'a> {
                 Some(table.span()),
             ));
         }
+        if default_collation.is_none() && table_charset.as_deref() == Some("binary") {
+            default_collation = Some(Collation::Binary);
+        }
         Ok(CreateTableStmt {
             if_not_exists,
             table,
@@ -2095,12 +2337,14 @@ impl<'a> Parser<'a> {
             foreign_keys,
             check_constraints,
             auto_increment_start,
+            default_collation,
         })
     }
 
     fn parse_column_def(&mut self) -> Result<ColumnDefAst<'a>, SqlError> {
         let name = self.parse_ident()?;
-        let (col_type, temporal_fsp) = self.parse_column_type()?;
+        let (col_type, temporal_fsp, display_width, zerofill, enum_values) =
+            self.parse_column_type()?;
         let mut explicit_not_null = false;
         let mut explicit_null = false;
         let mut primary_key = false;
@@ -2111,9 +2355,54 @@ impl<'a> Parser<'a> {
         let mut default_value: Option<Expr<'a>> = None;
         let mut references: Option<InlineForeignKeyAst<'a>> = None;
         let mut checks: Vec<CheckConstraintAst<'a>> = Vec::new();
+        let mut col_charset: Option<String> = None;
+        let mut col_collation: Option<Collation> = None;
 
         loop {
-            if self.consume_kw("PRIMARY")? {
+            if self.consume_kw("CHARACTER")? {
+                self.expect_kw("SET")?;
+                let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                if !cs.eq_ignore_ascii_case("utf8mb4")
+                    && !cs.eq_ignore_ascii_case("utf8")
+                    && !cs.eq_ignore_ascii_case("binary")
+                {
+                    return Err(SqlError::unsupported(
+                        format!("Character set '{cs}' is not supported; only utf8mb4 is supported"),
+                        Some(cs_span),
+                    ));
+                }
+                col_charset = Some(cs.to_ascii_lowercase());
+            } else if self.consume_kw("CHARSET")? {
+                let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                if !cs.eq_ignore_ascii_case("utf8mb4")
+                    && !cs.eq_ignore_ascii_case("utf8")
+                    && !cs.eq_ignore_ascii_case("binary")
+                {
+                    return Err(SqlError::unsupported(
+                        format!("Character set '{cs}' is not supported; only utf8mb4 is supported"),
+                        Some(cs_span),
+                    ));
+                }
+                col_charset = Some(cs.to_ascii_lowercase());
+            } else if self.consume_kw("COLLATE")? {
+                let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
+                let Some(coll) = Collation::from_name(&coll_name) else {
+                    return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
+                };
+                if let Some(ref cs) = col_charset {
+                    let norm = if cs == "utf8" { "utf8mb4" } else { cs.as_str() };
+                    if coll.charset_name() != norm {
+                        return Err(SqlError::collation_charset_mismatch(
+                            &coll_name,
+                            cs,
+                            Some(coll_span),
+                        ));
+                    }
+                }
+                col_collation = Some(coll);
+            } else if self.consume_kw("BINARY")? {
+                col_collation = Some(Collation::Utf8mb4Bin);
+            } else if self.consume_kw("PRIMARY")? {
                 let key_span = self.expect_kw("KEY")?;
                 if primary_key {
                     return Err(SqlError::syntax(
@@ -2227,6 +2516,9 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if col_collation.is_none() && col_charset.as_deref() == Some("binary") {
+            col_collation = Some(Collation::Binary);
+        }
         Ok(ColumnDefAst {
             name,
             col_type,
@@ -2241,35 +2533,188 @@ impl<'a> Parser<'a> {
             default_value,
             references,
             checks,
+            collation: col_collation,
+            zerofill,
+            display_width,
+            enum_values,
         })
     }
 
-    fn consume_optional_display_width(&mut self) -> Result<(), SqlError> {
+    fn consume_optional_display_width(&mut self) -> Result<Option<u8>, SqlError> {
         if matches!(self.current.kind, TokenKind::LParen) {
             self.advance()?;
-            let _ = self.expect_kind("positive integer width", |k| {
+            let tok = self.expect_kind("positive integer width", |k| {
                 matches!(k, TokenKind::IntLit(_))
             })?;
+            let TokenKind::IntLit(w) = tok.kind else {
+                unreachable!();
+            };
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            Ok(Some(w.min(255) as u8))
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
 
-    fn parse_column_type(&mut self) -> Result<(ColumnType, u8), SqlError> {
+    fn parse_int_modifiers(&mut self) -> Result<(bool, bool), SqlError> {
+        let mut unsigned = false;
+        let mut zerofill = false;
+        loop {
+            if self.consume_kw("UNSIGNED")? {
+                unsigned = true;
+            } else if self.consume_kw("ZEROFILL")? {
+                zerofill = true;
+                unsigned = true;
+            } else if self.consume_kw("SIGNED")? {
+                unsigned = false;
+            } else {
+                break;
+            }
+        }
+        Ok((unsigned, zerofill))
+    }
+
+    fn parse_enum_or_set_members(&mut self, type_name: &str) -> Result<Vec<String>, SqlError> {
+        self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+        let mut members = Vec::new();
+        loop {
+            let tok = self.expect_kind("string literal member", |k| {
+                matches!(k, TokenKind::StrLit(_))
+            })?;
+            let TokenKind::StrLit(s) = tok.kind else {
+                unreachable!();
+            };
+            members.push(s.into_owned());
+            if matches!(self.current.kind, TokenKind::Comma) {
+                self.advance()?;
+            } else {
+                break;
+            }
+        }
+        let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        if members.is_empty() {
+            return Err(SqlError::syntax(
+                format!("{type_name} must declare at least one member"),
+                Some(close.span),
+            ));
+        }
+        if type_name == "SET" && members.len() > 64 {
+            return Err(SqlError::syntax(
+                format!(
+                    "SET column exceeds maximum of 64 members (got {})",
+                    members.len()
+                ),
+                Some(close.span),
+            ));
+        }
+        Ok(members)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_column_type(
+        &mut self,
+    ) -> Result<(ColumnType, u8, Option<u8>, bool, Vec<String>), SqlError> {
         if self.consume_kw("INT")? || self.consume_kw("INTEGER")? {
-            self.consume_optional_display_width()?;
-            Ok((ColumnType::Int, 0))
+            let w = self.consume_optional_display_width()?;
+            let (unsigned, zerofill) = self.parse_int_modifiers()?;
+            let ty = if unsigned {
+                ColumnType::IntUnsigned
+            } else {
+                ColumnType::Int
+            };
+            let dw = w.or(if zerofill {
+                Some(if unsigned { 10 } else { 11 })
+            } else {
+                None
+            });
+            Ok((ty, 0, dw, zerofill, Vec::new()))
         } else if self.consume_kw("BIGINT")? {
-            self.consume_optional_display_width()?;
-            Ok((ColumnType::BigInt, 0))
+            let w = self.consume_optional_display_width()?;
+            let (unsigned, zerofill) = self.parse_int_modifiers()?;
+            let ty = if unsigned {
+                ColumnType::BigIntUnsigned
+            } else {
+                ColumnType::BigInt
+            };
+            let dw = w.or(if zerofill { Some(20) } else { None });
+            Ok((ty, 0, dw, zerofill, Vec::new()))
+        } else if self.consume_kw("MEDIUMINT")? {
+            let w = self.consume_optional_display_width()?;
+            let (unsigned, zerofill) = self.parse_int_modifiers()?;
+            let ty = if unsigned {
+                ColumnType::MediumIntUnsigned
+            } else {
+                ColumnType::MediumInt
+            };
+            let dw = w.or(if zerofill {
+                Some(if unsigned { 8 } else { 9 })
+            } else {
+                None
+            });
+            Ok((ty, 0, dw, zerofill, Vec::new()))
+        } else if self.consume_kw("SMALLINT")? {
+            let w = self.consume_optional_display_width()?;
+            let (unsigned, zerofill) = self.parse_int_modifiers()?;
+            let ty = if unsigned {
+                ColumnType::SmallIntUnsigned
+            } else {
+                ColumnType::SmallInt
+            };
+            let dw = w.or(if zerofill {
+                Some(if unsigned { 5 } else { 6 })
+            } else {
+                None
+            });
+            Ok((ty, 0, dw, zerofill, Vec::new()))
         } else if self.consume_kw("TINYINT")? {
-            self.consume_optional_display_width()?;
-            Ok((ColumnType::TinyInt, 0))
+            let w = self.consume_optional_display_width()?;
+            let (unsigned, zerofill) = self.parse_int_modifiers()?;
+            let ty = if unsigned {
+                ColumnType::TinyIntUnsigned
+            } else {
+                ColumnType::TinyInt
+            };
+            let dw = w.or(if zerofill {
+                Some(if unsigned { 3 } else { 4 })
+            } else {
+                None
+            });
+            Ok((ty, 0, dw, zerofill, Vec::new()))
         } else if self.consume_kw("BOOLEAN")? || self.consume_kw("BOOL")? {
-            Ok((ColumnType::TinyInt, 0))
-        } else if self.consume_kw("DOUBLE")? {
+            Ok((ColumnType::TinyInt, 0, None, false, Vec::new()))
+        } else if self.consume_kw("FLOAT")? {
+            let mut ty = ColumnType::Float;
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let p_tok =
+                    self.expect_kind("FLOAT precision", |k| matches!(k, TokenKind::IntLit(_)))?;
+                let TokenKind::IntLit(p) = p_tok.kind else {
+                    unreachable!();
+                };
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                    let _ =
+                        self.expect_kind("FLOAT scale", |k| matches!(k, TokenKind::IntLit(_)))?;
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                if p > 53 {
+                    return Err(SqlError::syntax(
+                        format!("Invalid FLOAT precision {p}; expected 0..=53"),
+                        Some(p_tok.span),
+                    ));
+                }
+                ty = if p <= 24 {
+                    ColumnType::Float
+                } else {
+                    ColumnType::Double
+                };
+            }
+            let (_, zerofill) = self.parse_int_modifiers()?;
+            Ok((ty, 0, None, zerofill, Vec::new()))
+        } else if self.consume_kw("DOUBLE")? || self.consume_kw("REAL")? {
             let _ = self.consume_kw("PRECISION")?;
-            Ok((ColumnType::Double, 0))
+            let (_, zerofill) = self.parse_int_modifiers()?;
+            Ok((ColumnType::Double, 0, None, zerofill, Vec::new()))
         } else if self.consume_kw("DECIMAL")? || self.consume_kw("NUMERIC")? {
             let (precision, scale) = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -2314,9 +2759,15 @@ impl<'a> Parser<'a> {
             } else {
                 (10, 0)
             };
-            Ok((ColumnType::Decimal { precision, scale }, 0))
+            Ok((
+                ColumnType::Decimal { precision, scale },
+                0,
+                None,
+                false,
+                Vec::new(),
+            ))
         } else if self.consume_kw("DATE")? {
-            Ok((ColumnType::Date, 0))
+            Ok((ColumnType::Date, 0, None, false, Vec::new()))
         } else if self.consume_kw("DATETIME")? {
             let mut fsp_val = 0u8;
             if matches!(self.current.kind, TokenKind::LParen) {
@@ -2336,7 +2787,7 @@ impl<'a> Parser<'a> {
                 fsp_val = fsp as u8;
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok((ColumnType::DateTime, fsp_val))
+            Ok((ColumnType::DateTime, fsp_val, None, false, Vec::new()))
         } else if self.consume_kw("TIMESTAMP")? {
             let mut fsp_val = 0u8;
             if matches!(self.current.kind, TokenKind::LParen) {
@@ -2356,7 +2807,94 @@ impl<'a> Parser<'a> {
                 fsp_val = fsp as u8;
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok((ColumnType::Timestamp, fsp_val))
+            Ok((ColumnType::Timestamp, fsp_val, None, false, Vec::new()))
+        } else if self.consume_kw("TIME")? {
+            let mut fsp_val = 0u8;
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok = self.expect_kind("TIME fractional precision", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+                let TokenKind::IntLit(fsp) = tok.kind else {
+                    unreachable!();
+                };
+                if fsp > 6 {
+                    return Err(SqlError::syntax(
+                        format!("Invalid TIME precision {fsp}; expected 0..=6"),
+                        Some(tok.span),
+                    ));
+                }
+                fsp_val = fsp as u8;
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            }
+            Ok((ColumnType::Time, fsp_val, None, false, Vec::new()))
+        } else if self.consume_kw("YEAR")? {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok = self.expect_kind("YEAR display width (4)", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+                let TokenKind::IntLit(w) = tok.kind else {
+                    unreachable!();
+                };
+                if w != 4 {
+                    return Err(SqlError::syntax(
+                        format!(
+                            "Invalid YEAR({w}); only YEAR or YEAR(4) is supported in MySQL 8.4"
+                        ),
+                        Some(tok.span),
+                    ));
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            }
+            Ok((ColumnType::Year, 0, None, false, Vec::new()))
+        } else if self.consume_kw("BIT")? {
+            let width = if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok =
+                    self.expect_kind("BIT width (1..=64)", |k| matches!(k, TokenKind::IntLit(_)))?;
+                let TokenKind::IntLit(w) = tok.kind else {
+                    unreachable!();
+                };
+                if w == 0 || w > 64 {
+                    return Err(SqlError::syntax(
+                        format!("Invalid BIT width {w}; expected 1..=64"),
+                        Some(tok.span),
+                    ));
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                w as u8
+            } else {
+                1u8
+            };
+            Ok((ColumnType::Bit(width), 0, None, false, Vec::new()))
+        } else if self.consume_kw("CHAR")? {
+            let len = if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok = self.expect_kind("non-negative integer length", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+                let TokenKind::IntLit(raw_len) = tok.kind else {
+                    unreachable!();
+                };
+                if raw_len > 255 {
+                    return Err(SqlError::syntax(
+                        format!("Invalid CHAR length {raw_len}; expected 0..=255"),
+                        Some(tok.span),
+                    ));
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                raw_len as u32
+            } else {
+                1u32
+            };
+            Ok((ColumnType::Char(len), 0, None, false, Vec::new()))
+        } else if self.consume_kw("ENUM")? {
+            let members = self.parse_enum_or_set_members("ENUM")?;
+            Ok((ColumnType::Enum, 0, None, false, members))
+        } else if self.consume_kw("SET")? {
+            let members = self.parse_enum_or_set_members("SET")?;
+            Ok((ColumnType::Set, 0, None, false, members))
         } else if self.consume_kw("VARCHAR")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -2372,15 +2910,21 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            Ok((ColumnType::Varchar(raw_len as u32), 0))
+            Ok((
+                ColumnType::Varchar(raw_len as u32),
+                0,
+                None,
+                false,
+                Vec::new(),
+            ))
         } else if self.consume_kw("TEXT")?
             || self.consume_kw("TINYTEXT")?
             || self.consume_kw("MEDIUMTEXT")?
             || self.consume_kw("LONGTEXT")?
         {
-            Ok((ColumnType::Text, 0))
+            Ok((ColumnType::Text, 0, None, false, Vec::new()))
         } else if self.consume_kw("JSON")? {
-            Ok((ColumnType::Json, 0))
+            Ok((ColumnType::Json, 0, None, false, Vec::new()))
         } else if self.consume_kw("BLOB")? {
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -2398,12 +2942,12 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
             }
-            Ok((ColumnType::Blob, 0))
+            Ok((ColumnType::Blob, 0, None, false, Vec::new()))
         } else if self.consume_kw("TINYBLOB")?
             || self.consume_kw("MEDIUMBLOB")?
             || self.consume_kw("LONGBLOB")?
         {
-            Ok((ColumnType::Blob, 0))
+            Ok((ColumnType::Blob, 0, None, false, Vec::new()))
         } else if self.consume_kw("VARBINARY")? {
             self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
             let tok = self.expect_kind("positive integer length", |k| {
@@ -2419,7 +2963,13 @@ impl<'a> Parser<'a> {
                 ));
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            Ok((ColumnType::VarBinary(raw_len as u32), 0))
+            Ok((
+                ColumnType::VarBinary(raw_len as u32),
+                0,
+                None,
+                false,
+                Vec::new(),
+            ))
         } else if self.consume_kw("BINARY")? {
             let len = if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
@@ -2440,11 +2990,11 @@ impl<'a> Parser<'a> {
             } else {
                 1
             };
-            Ok((ColumnType::Binary(len), 0))
+            Ok((ColumnType::Binary(len), 0, None, false, Vec::new()))
         } else {
             Err(SqlError::syntax(
                 format!(
-                    "Unsupported or unknown column type near line {} column {}; expected TINYINT/BOOLEAN, INT, BIGINT, DOUBLE, DECIMAL, DATE, DATETIME, TIMESTAMP, VARCHAR(N), TEXT, JSON, BLOB, VARBINARY(N), or BINARY(N)",
+                    "Unsupported or unknown column type near line {} column {}",
                     self.current.span.line, self.current.span.column
                 ),
                 Some(self.current.span),
@@ -3095,11 +3645,24 @@ impl<'a> Parser<'a> {
             if self.consume_kw("VIEW")? {
                 let view = self.parse_qualified_table()?;
                 Ok(Statement::ShowCreateView(view))
+            } else if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
+                let db = self.parse_ident()?;
+                Ok(Statement::ShowCreateDatabase(db))
             } else {
                 self.expect_kw("TABLE")?;
                 let table = self.parse_qualified_table()?;
                 Ok(Statement::ShowCreateTable(table))
             }
+        } else if self.consume_kw("COLLATION")? {
+            let like = self.parse_optional_like_pattern()?;
+            Ok(Statement::ShowCollation { like })
+        } else if self.consume_kw("CHARSET")? {
+            let like = self.parse_optional_like_pattern()?;
+            Ok(Statement::ShowCharset { like })
+        } else if self.consume_kw("CHARACTER")? {
+            self.expect_kw("SET")?;
+            let like = self.parse_optional_like_pattern()?;
+            Ok(Statement::ShowCharset { like })
         } else if self.consume_kw("TABLES")? {
             let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
                 Some(self.parse_ident()?)
@@ -4017,6 +4580,7 @@ impl<'a> Parser<'a> {
 
         let op = match self.current.kind {
             TokenKind::Eq => BinaryOp::Eq,
+            TokenKind::NullSafeEq => BinaryOp::NullSafeEq,
             TokenKind::Neq => BinaryOp::Neq,
             TokenKind::Lt => BinaryOp::Lt,
             TokenKind::LtEq => BinaryOp::LtEq,
@@ -4343,6 +4907,25 @@ impl<'a> Parser<'a> {
                 extracted
             };
         }
+        while self.consume_kw("COLLATE")? {
+            let (coll_name, coll_span) = self.parse_word_or_str("collation name")?;
+            let Some(collation) = Collation::from_name(&coll_name) else {
+                return Err(SqlError::unknown_collation(&coll_name, Some(coll_span)));
+            };
+            let span = Span::new(
+                lhs.span.start,
+                coll_span.end,
+                lhs.span.line,
+                lhs.span.column,
+            );
+            lhs = Expr {
+                kind: ExprKind::Collate {
+                    expr: Box::new(lhs),
+                    collation,
+                },
+                span,
+            };
+        }
         Ok(lhs)
     }
 
@@ -4447,8 +5030,11 @@ impl<'a> Parser<'a> {
             });
         }
         // Zero-arg temporal niladic functions: CURRENT_TIMESTAMP[(0..=6)] and CURRENT_DATE[()].
-        if self.is_kw("CURRENT_TIMESTAMP") || self.is_kw("CURRENT_DATE") {
-            let is_ts = self.is_kw("CURRENT_TIMESTAMP");
+        if self.is_kw("CURRENT_TIMESTAMP")
+            || self.is_kw("CURRENT_DATE")
+            || self.is_kw("CURRENT_TIME")
+        {
+            let has_fsp = self.is_kw("CURRENT_TIMESTAMP") || self.is_kw("CURRENT_TIME");
             let tok = self.advance()?;
             let TokenKind::Word(name) = tok.kind else {
                 unreachable!();
@@ -4457,17 +5043,16 @@ impl<'a> Parser<'a> {
             let mut args = Vec::new();
             if matches!(self.current.kind, TokenKind::LParen) {
                 self.advance()?;
-                if is_ts && !matches!(self.current.kind, TokenKind::RParen) {
-                    let fsp_tok = self
-                        .expect_kind("CURRENT_TIMESTAMP fractional precision (0..=6)", |k| {
-                            matches!(k, TokenKind::IntLit(_))
-                        })?;
+                if has_fsp && !matches!(self.current.kind, TokenKind::RParen) {
+                    let fsp_tok = self.expect_kind("fractional precision (0..=6)", |k| {
+                        matches!(k, TokenKind::IntLit(_))
+                    })?;
                     let TokenKind::IntLit(fsp) = fsp_tok.kind else {
                         unreachable!();
                     };
                     if fsp > 6 {
                         return Err(SqlError::syntax(
-                            format!("Invalid CURRENT_TIMESTAMP precision {fsp}; expected 0..=6"),
+                            format!("Invalid {name} precision {fsp}; expected 0..=6"),
                             Some(fsp_tok.span),
                         ));
                     }
@@ -4538,7 +5123,7 @@ impl<'a> Parser<'a> {
                 ),
             });
         }
-        // CAST(expr AS type) and CONVERT(expr, type)
+        // CAST(expr AS type), CONVERT(expr, type), and CONVERT(expr USING charset)
         if let TokenKind::Word(w) = self.current.kind
             && (w.eq_ignore_ascii_case("CAST") || w.eq_ignore_ascii_case("CONVERT"))
             && matches!(self.peek()?.kind, TokenKind::LParen)
@@ -4547,24 +5132,39 @@ impl<'a> Parser<'a> {
             let fn_tok = self.advance()?;
             let open = self.advance()?; // '('
             self.enter_nesting(open.span)?;
-            let inner_res: Result<(Expr<'a>, CastType), SqlError> = (|| {
+            let inner_res: Result<ExprKind<'a>, SqlError> = (|| {
                 let expr = self.parse_expr()?;
+                if !is_cast && self.consume_kw("USING")? {
+                    let (cs, cs_span) = self.parse_word_or_str("character set name")?;
+                    let charset_binary = if cs.eq_ignore_ascii_case("binary") {
+                        true
+                    } else if cs.eq_ignore_ascii_case("utf8mb4") || cs.eq_ignore_ascii_case("utf8")
+                    {
+                        false
+                    } else {
+                        return Err(SqlError::unknown_charset(&cs, Some(cs_span)));
+                    };
+                    return Ok(ExprKind::ConvertUsing {
+                        expr: Box::new(expr),
+                        charset_binary,
+                    });
+                }
                 if is_cast {
                     self.expect_kw("AS")?;
                 } else {
                     self.expect_kind("','", |k| matches!(k, TokenKind::Comma))?;
                 }
                 let target = self.parse_cast_type()?;
-                Ok((expr, target))
-            })();
-            self.leave_nesting();
-            let (expr, target) = inner_res?;
-            let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
-            return Ok(Expr {
-                kind: ExprKind::Cast {
+                Ok(ExprKind::Cast {
                     expr: Box::new(expr),
                     target,
-                },
+                })
+            })();
+            self.leave_nesting();
+            let kind = inner_res?;
+            let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            return Ok(Expr {
+                kind,
                 span: Span::new(
                     fn_tok.span.start,
                     close.span.end,
@@ -5027,6 +5627,16 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
+            TokenKind::BitLit(_, _) => {
+                let tok = self.advance()?;
+                let TokenKind::BitLit(value, width) = tok.kind else {
+                    unreachable!();
+                };
+                Ok(Expr {
+                    kind: ExprKind::BitLit(value, width),
+                    span: tok.span,
+                })
+            }
             TokenKind::Question => {
                 let tok = self.advance()?;
                 let idx = self.next_placeholder;
@@ -5367,6 +5977,43 @@ impl<'a> Parser<'a> {
                 None
             };
             Ok(CastType::Char(max_len))
+        } else if self.consume_kw("BINARY")? {
+            let max_len = if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok =
+                    self.expect_kind("BINARY length", |k| matches!(k, TokenKind::IntLit(_)))?;
+                let TokenKind::IntLit(n) = tok.kind else {
+                    unreachable!();
+                };
+                let len = u32::try_from(n).map_err(|_| {
+                    SqlError::syntax(format!("BINARY length out of range: {n}"), Some(tok.span))
+                })?;
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                Some(len)
+            } else {
+                None
+            };
+            Ok(CastType::Binary(max_len))
+        } else if self.consume_kw("TIME")? {
+            let mut fsp_val = 0u8;
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                let tok = self.expect_kind("TIME fractional precision", |k| {
+                    matches!(k, TokenKind::IntLit(_))
+                })?;
+                let TokenKind::IntLit(fsp) = tok.kind else {
+                    unreachable!();
+                };
+                if fsp > 6 {
+                    return Err(SqlError::syntax(
+                        format!("Invalid TIME precision {fsp}; expected 0..=6"),
+                        Some(tok.span),
+                    ));
+                }
+                fsp_val = fsp as u8;
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            }
+            Ok(CastType::Time(fsp_val))
         } else if self.consume_kw("DOUBLE")? {
             let _ = self.consume_kw("PRECISION")?;
             Ok(CastType::Double)
@@ -5517,7 +6164,7 @@ mod stack_and_ast_tests {
             1235
         );
         assert_eq!(
-            parse_statement("CREATE TABLE t (id INT) COLLATE=utf8mb4_general_ci;", &cfg)
+            parse_statement("CREATE TABLE t (id INT) COLLATE=utf8mb4_bogus_ci;", &cfg)
                 .unwrap_err()
                 .errno,
             1235

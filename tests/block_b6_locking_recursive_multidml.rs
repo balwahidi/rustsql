@@ -1036,7 +1036,7 @@ fn block_b6_executable_comments_regex_and_user_vars() {
     // Multi-statement mysqldump snippet executes cleanly
     let dump_stmts = split_statements(
         "/*!40101 SET NAMES utf8mb4 */;\n\
-         CREATE TABLE dump_t (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL);\n\
+         CREATE TABLE dump_t (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL) COLLATE=utf8mb4_0900_ai_ci;\n\
          /*!80000 INSERT INTO dump_t VALUES (1, 'Alice'), (2, 'bob'), (3, 'Charlie123') */;\n\
          /*!99999 INSERT INTO dump_t VALUES (99, 'skipped') */;",
         false,

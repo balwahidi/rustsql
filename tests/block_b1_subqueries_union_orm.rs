@@ -458,7 +458,7 @@ fn block_b1_union_and_cast_convert_semantics() {
             Value::BigInt(-7),
             Value::BigInt(13),
             Value::BigInt(-13),
-            Value::BigInt(99),
+            Value::UInt(99),
             Value::Decimal(DecimalVal::new(2000, 2)),
             Value::Decimal(DecimalVal::new(2000, 2)),
         ]]

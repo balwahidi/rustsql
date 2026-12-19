@@ -1523,7 +1523,7 @@ fn block_t_prisma_introspection_binary_op_and_ddl() {
         );
         assert_err_code(
             s,
-            "CREATE TABLE bad_collate (id INT PRIMARY KEY) DEFAULT CHARACTER SET utf8mb4 COLLATE=utf8mb4_general_ci",
+            "CREATE TABLE bad_collate (id INT PRIMARY KEY) DEFAULT CHARACTER SET utf8mb4 COLLATE=utf8mb4_bogus_ci",
             1235,
         );
         assert_err_code(s, "SELECT * FROM bad_engine", 1146);

@@ -816,13 +816,16 @@ fn lex_and_normalize_sql(sql: &str, no_backslash_escapes: bool) -> String {
                         prefix = LitPrefix::Num(tok.span.end);
                         Cow::Borrowed("?")
                     }
-                    TokenKind::HexLit(_) | TokenKind::StrLit(_) => Cow::Borrowed("?"),
+                    TokenKind::HexLit(_) | TokenKind::BitLit(_, _) | TokenKind::StrLit(_) => {
+                        Cow::Borrowed("?")
+                    }
                     TokenKind::LParen => Cow::Borrowed("("),
                     TokenKind::RParen => Cow::Borrowed(")"),
                     TokenKind::Comma => Cow::Borrowed(","),
                     TokenKind::Semicolon => Cow::Borrowed(";"),
                     TokenKind::Eq => Cow::Borrowed("="),
                     TokenKind::Neq => Cow::Borrowed("<>"),
+                    TokenKind::NullSafeEq => Cow::Borrowed("<=>"),
                     TokenKind::Lt => Cow::Borrowed("<"),
                     TokenKind::LtEq => Cow::Borrowed("<="),
                     TokenKind::Gt => Cow::Borrowed(">"),

@@ -21,11 +21,12 @@ use crate::protocol::{
     write_packet,
 };
 use crate::types::{
-    ColumnMeta, ColumnType, DecimalVal, MICROS_PER_DAY, Value, datetime_to_ymdhms_us, days_to_ymd,
-    parse_date_str, parse_datetime_str, ymd_to_days, ymdhms_us_to_datetime,
+    ColumnMeta, ColumnType, DecimalVal, MICROS_PER_DAY, MICROS_PER_SEC, Value, bit_to_be_bytes,
+    datetime_to_ymdhms_us, days_to_ymd, format_time_fsp, parse_date_str, parse_datetime_str,
+    parse_time_str, time_to_parts, ymd_to_days, ymdhms_us_to_datetime,
 };
 pub use crate::types::{
-    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_JSON, MYSQL_TYPE_TIMESTAMP,
+    MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_JSON, MYSQL_TYPE_TIME, MYSQL_TYPE_TIMESTAMP,
     MYSQL_TYPE_VAR_STRING,
 };
 
@@ -420,24 +421,28 @@ fn decode_binary_param(
         MYSQL_TYPE_TINY => {
             let b = take_bytes(pos, 1)?[0];
             if is_unsigned {
-                Ok(Value::Int(i32::from(b)))
+                Ok(Value::UInt(u64::from(b)))
             } else {
-                Ok(Value::Int(i32::from(b as i8)))
+                Ok(Value::TinyInt(b as i8))
             }
         }
-        MYSQL_TYPE_SHORT | MYSQL_TYPE_YEAR => {
+        MYSQL_TYPE_SHORT => {
             let b = take_bytes(pos, 2)?;
             if is_unsigned {
-                Ok(Value::Int(i32::from(u16::from_le_bytes([b[0], b[1]]))))
+                Ok(Value::UInt(u64::from(u16::from_le_bytes([b[0], b[1]]))))
             } else {
-                Ok(Value::Int(i32::from(i16::from_le_bytes([b[0], b[1]]))))
+                Ok(Value::SmallInt(i16::from_le_bytes([b[0], b[1]])))
             }
+        }
+        MYSQL_TYPE_YEAR => {
+            let b = take_bytes(pos, 2)?;
+            Ok(Value::Year(u16::from_le_bytes([b[0], b[1]])))
         }
         MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 => {
             let b = take_bytes(pos, 4)?;
             let arr: [u8; 4] = b.try_into().expect("4 bytes");
             if is_unsigned {
-                Ok(Value::BigInt(i64::from(u32::from_le_bytes(arr))))
+                Ok(Value::UInt(u64::from(u32::from_le_bytes(arr))))
             } else {
                 Ok(Value::Int(i32::from_le_bytes(arr)))
             }
@@ -446,14 +451,7 @@ fn decode_binary_param(
             let b = take_bytes(pos, 8)?;
             let arr: [u8; 8] = b.try_into().expect("8 bytes");
             if is_unsigned {
-                let u = u64::from_le_bytes(arr);
-                let signed = i64::try_from(u).map_err(|_| {
-                    SqlError::scalar_out_of_range(
-                        format!("Unsigned BIGINT parameter out of signed range: {u}"),
-                        None,
-                    )
-                })?;
-                Ok(Value::BigInt(signed))
+                Ok(Value::UInt(u64::from_le_bytes(arr)))
             } else {
                 Ok(Value::BigInt(i64::from_le_bytes(arr)))
             }
@@ -467,7 +465,7 @@ fn decode_binary_param(
                     None,
                 ));
             }
-            Ok(Value::float(f64::from(f)))
+            Ok(Value::float32(f))
         }
         MYSQL_TYPE_DOUBLE => {
             let b = take_bytes(pos, 8)?;
@@ -518,6 +516,63 @@ fn decode_binary_param(
                 )
             })?;
             Ok(Value::Date(days))
+        }
+        MYSQL_TYPE_TIME => {
+            let len = usize::from(take_bytes(pos, 1)?[0]);
+            if len == 0 {
+                return Ok(Value::Time(0));
+            }
+            let (is_neg, days, hour, minute, second, micros) = match len {
+                8 => {
+                    let b = take_bytes(pos, 8)?;
+                    (
+                        b[0] != 0,
+                        u32::from_le_bytes([b[1], b[2], b[3], b[4]]),
+                        b[5],
+                        b[6],
+                        b[7],
+                        0u32,
+                    )
+                }
+                12 => {
+                    let b = take_bytes(pos, 12)?;
+                    (
+                        b[0] != 0,
+                        u32::from_le_bytes([b[1], b[2], b[3], b[4]]),
+                        b[5],
+                        b[6],
+                        b[7],
+                        u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                    )
+                }
+                other => {
+                    return Err(SqlError::invalid_stmt_args(format!(
+                        "Invalid binary TIME parameter length {other} (expected 0, 8, or 12)"
+                    )));
+                }
+            };
+            if days > 34 || hour > 23 || minute > 59 || second > 59 || micros >= 1_000_000 {
+                return Err(SqlError::type_error(
+                    "Invalid binary TIME parameter value",
+                    None,
+                ));
+            }
+            let total_secs = i64::from(days) * 86_400
+                + i64::from(hour) * 3600
+                + i64::from(minute) * 60
+                + i64::from(second);
+            let total_us = total_secs * MICROS_PER_SEC + i64::from(micros);
+            if total_us > crate::types::MAX_TIME_MICROS {
+                return Err(SqlError::scalar_out_of_range(
+                    "TIME parameter value out of range",
+                    None,
+                ));
+            }
+            Ok(Value::Time(if is_neg && total_us != 0 {
+                -total_us
+            } else {
+                total_us
+            }))
         }
         MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP => {
             let len = usize::from(take_bytes(pos, 1)?[0]);
@@ -641,66 +696,112 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
         }
         match col.col_type {
             ColumnType::TinyInt => {
-                let v: i8 = match *val {
-                    Value::TinyInt(n) => n,
-                    Value::Int(n) => n as i8,
-                    Value::BigInt(n) => n as i8,
-                    Value::Float(f) => f as i8,
-                    Value::Decimal(d) => d.to_i128_rounded() as i8,
-                    Value::Date(d) => d as i8,
-                    Value::DateTime(us) => us as i8,
-                    Value::Text(ref s) => s.parse::<i8>().unwrap_or(0),
-                    Value::Json(ref s) => s.parse::<i8>().unwrap_or(0),
-                    Value::Bytes(_) => 0,
-                    Value::Null => unreachable!(),
-                };
+                let v: i8 = val
+                    .as_i128()
+                    .map(|n| n as i8)
+                    .or_else(|| val.as_f64().map(|f| f as i8))
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<i8>().ok()))
+                    .unwrap_or(0);
                 buf.push(v as u8);
             }
-            ColumnType::Int => {
-                let v = match *val {
-                    Value::TinyInt(n) => i32::from(n),
-                    Value::Int(n) => n,
-                    Value::BigInt(n) => n as i32,
-                    Value::Float(f) => f as i32,
-                    Value::Decimal(d) => d.to_i128_rounded() as i32,
+            ColumnType::TinyIntUnsigned => {
+                let v: u8 = val
+                    .as_u64()
+                    .map(|n| n as u8)
+                    .or_else(|| val.as_f64().map(|f| f as u8))
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<u8>().ok()))
+                    .unwrap_or(0);
+                buf.push(v);
+            }
+            ColumnType::SmallInt => {
+                let v: i16 = val
+                    .as_i128()
+                    .map(|n| n as i16)
+                    .or_else(|| val.as_f64().map(|f| f as i16))
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<i16>().ok()))
+                    .unwrap_or(0);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ColumnType::SmallIntUnsigned => {
+                let v: u16 = val
+                    .as_u64()
+                    .map(|n| n as u16)
+                    .or_else(|| val.as_f64().map(|f| f as u16))
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<u16>().ok()))
+                    .unwrap_or(0);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ColumnType::Year => {
+                let v: u16 = val
+                    .as_u64()
+                    .map(|n| n as u16)
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<u16>().ok()))
+                    .unwrap_or(0);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ColumnType::MediumInt | ColumnType::Int => {
+                let v: i32 = match *val {
                     Value::Date(d) => d,
-                    Value::DateTime(us) => us as i32,
-                    Value::Text(ref s) => s.parse::<i32>().unwrap_or(0),
-                    Value::Json(ref s) => s.parse::<i32>().unwrap_or(0),
-                    Value::Bytes(_) => 0,
-                    Value::Null => unreachable!(),
+                    Value::DateTime(us) | Value::Time(us) => us as i32,
+                    _ => val
+                        .as_i128()
+                        .map(|n| n as i32)
+                        .or_else(|| val.as_f64().map(|f| f as i32))
+                        .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as i32))
+                        .or_else(|| val.as_str().and_then(|s| s.parse::<i32>().ok()))
+                        .unwrap_or(0),
                 };
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ColumnType::MediumIntUnsigned | ColumnType::IntUnsigned => {
+                let v: u32 = val
+                    .as_u64()
+                    .map(|n| n as u32)
+                    .or_else(|| val.as_f64().map(|f| f as u32))
+                    .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as u32))
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<u32>().ok()))
+                    .unwrap_or(0);
                 buf.extend_from_slice(&v.to_le_bytes());
             }
             ColumnType::BigInt => {
-                let v = match *val {
-                    Value::TinyInt(n) => i64::from(n),
-                    Value::BigInt(n) => n,
-                    Value::Int(n) => i64::from(n),
-                    Value::Float(f) => f as i64,
-                    Value::Decimal(d) => d.to_i128_rounded() as i64,
+                let v: i64 = match *val {
                     Value::Date(d) => i64::from(d),
-                    Value::DateTime(us) => us,
-                    Value::Text(ref s) => s.parse::<i64>().unwrap_or(0),
-                    Value::Json(ref s) => s.parse::<i64>().unwrap_or(0),
-                    Value::Bytes(_) => 0,
-                    Value::Null => unreachable!(),
+                    Value::DateTime(us) | Value::Time(us) => us,
+                    _ => val
+                        .as_i128()
+                        .map(|n| n as i64)
+                        .or_else(|| val.as_f64().map(|f| f as i64))
+                        .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as i64))
+                        .or_else(|| val.as_str().and_then(|s| s.parse::<i64>().ok()))
+                        .unwrap_or(0),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
             }
+            ColumnType::BigIntUnsigned => {
+                let v: u64 = val
+                    .as_u64()
+                    .or_else(|| val.as_f64().map(|f| f as u64))
+                    .or_else(|| val.as_decimal().map(|d| d.to_i128_rounded() as u64))
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    .unwrap_or(0);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            ColumnType::Float => {
+                let v: f32 = val
+                    .as_f64()
+                    .map(|f| f as f32)
+                    .or_else(|| val.as_str().and_then(|s| s.parse::<f32>().ok()))
+                    .unwrap_or(0.0);
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
             ColumnType::Double => {
-                let v = match *val {
-                    Value::TinyInt(n) => f64::from(n),
-                    Value::Float(f) => f,
-                    Value::Int(n) => f64::from(n),
-                    Value::BigInt(n) => n as f64,
-                    Value::Decimal(d) => d.to_f64(),
+                let v: f64 = match *val {
                     Value::Date(d) => f64::from(d),
-                    Value::DateTime(us) => us as f64,
-                    Value::Text(ref s) => s.parse::<f64>().unwrap_or(0.0),
-                    Value::Json(ref s) => s.parse::<f64>().unwrap_or(0.0),
-                    Value::Bytes(_) => 0.0,
-                    Value::Null => unreachable!(),
+                    Value::DateTime(us) | Value::Time(us) => us as f64,
+                    _ => val
+                        .as_f64()
+                        .or_else(|| val.as_str().and_then(|s| s.parse::<f64>().ok()))
+                        .unwrap_or(0.0),
                 };
                 buf.extend_from_slice(&v.to_le_bytes());
             }
@@ -717,6 +818,52 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                 let (year, month, day) = days_to_ymd(days);
                 let y_bytes = u16::try_from(year).unwrap_or(0).to_le_bytes();
                 buf.extend_from_slice(&[4, y_bytes[0], y_bytes[1], month, day]);
+            }
+            ColumnType::Time => {
+                let us = match *val {
+                    Value::Time(u) => u,
+                    Value::DateTime(u) => u.rem_euclid(MICROS_PER_DAY),
+                    Value::Text(ref s) => parse_time_str(s).unwrap_or(0),
+                    _ => 0,
+                };
+                if us == 0 {
+                    buf.push(0);
+                } else {
+                    let (neg, hours, minute, second, micros) = time_to_parts(us);
+                    let days = hours / 24;
+                    let rem_h = (hours % 24) as u8;
+                    let db = days.to_le_bytes();
+                    if micros == 0 {
+                        buf.extend_from_slice(&[
+                            8,
+                            u8::from(neg),
+                            db[0],
+                            db[1],
+                            db[2],
+                            db[3],
+                            rem_h,
+                            minute,
+                            second,
+                        ]);
+                    } else {
+                        let mb = micros.to_le_bytes();
+                        buf.extend_from_slice(&[
+                            12,
+                            u8::from(neg),
+                            db[0],
+                            db[1],
+                            db[2],
+                            db[3],
+                            rem_h,
+                            minute,
+                            second,
+                            mb[0],
+                            mb[1],
+                            mb[2],
+                            mb[3],
+                        ]);
+                    }
+                }
             }
             ColumnType::DateTime | ColumnType::Timestamp => {
                 let us = match *val {
@@ -739,10 +886,36 @@ pub fn encode_binary_row(columns: &[ColumnMeta], row: &[Value]) -> Vec<u8> {
                     ]);
                 }
             }
-            ColumnType::Varchar(_) | ColumnType::Text => match val {
+            ColumnType::Bit(w) => match *val {
+                Value::Bit { value, width } => {
+                    let be = bit_to_be_bytes(value, width);
+                    write_lenenc_str(&mut buf, &be);
+                }
+                Value::UInt(v) => {
+                    let be = bit_to_be_bytes(v, w);
+                    write_lenenc_str(&mut buf, &be);
+                }
+                Value::Bytes(ref b) => write_lenenc_str(&mut buf, b),
+                _ => {
+                    let be = bit_to_be_bytes(val.as_u64().unwrap_or(0), w);
+                    write_lenenc_str(&mut buf, &be);
+                }
+            },
+            ColumnType::Char(_)
+            | ColumnType::Varchar(_)
+            | ColumnType::Text
+            | ColumnType::Enum
+            | ColumnType::Set => match val {
                 Value::Text(s) => write_lenenc_str(&mut buf, s.as_bytes()),
+                Value::Enum { label, .. } | Value::Set { label, .. } => {
+                    write_lenenc_str(&mut buf, label.as_bytes())
+                }
                 Value::Json(s) => write_lenenc_str(&mut buf, s.as_bytes()),
                 Value::Bytes(b) => write_lenenc_str(&mut buf, b),
+                Value::Time(us) => {
+                    let s = format_time_fsp(*us, col.decimals.min(6));
+                    write_lenenc_str(&mut buf, s.as_bytes());
+                }
                 other => write_lenenc_str(&mut buf, other.to_string().as_bytes()),
             },
             ColumnType::Json => match val {

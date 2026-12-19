@@ -1147,6 +1147,80 @@ impl SqlError {
             span,
         )
     }
+
+    // Block C: collations & remaining MySQL 8.4 column types.
+    pub fn unknown_collation(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1273,
+            "HY000",
+            format!("Unknown collation: '{name}'"),
+            span,
+        )
+    }
+
+    pub fn unknown_charset(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1115,
+            "42000",
+            format!("Unknown character set: '{name}'"),
+            span,
+        )
+    }
+
+    pub fn collation_charset_mismatch(collation: &str, charset: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            1253,
+            "42000",
+            format!("COLLATION '{collation}' is not valid for CHARACTER SET '{charset}'"),
+            span,
+        )
+    }
+
+    pub fn illegal_mix_of_collations(
+        left_coll: &str,
+        left_coerc: &str,
+        right_coll: &str,
+        right_coerc: &str,
+        span: Option<Span>,
+    ) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1267,
+            "HY000",
+            format!(
+                "Illegal mix of collations ({left_coll},{left_coerc}) and ({right_coll},{right_coerc}) for operation"
+            ),
+            span,
+        )
+    }
+
+    pub fn data_truncated(column: &str, row_num: usize) -> Self {
+        Self::new(
+            ErrorCategory::TypeError,
+            1265,
+            "01000",
+            format!("Data truncated for column '{column}' at row {row_num}"),
+            None,
+        )
+    }
+
+    pub fn duplicate_value_in_enum_or_set(
+        column: &str,
+        value: &str,
+        type_name: &str,
+        span: Option<Span>,
+    ) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1291,
+            "HY000",
+            format!("Column '{column}' has duplicated value '{value}' in {type_name}"),
+            span,
+        )
+    }
 }
 
 impl fmt::Display for SqlError {

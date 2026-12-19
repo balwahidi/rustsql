@@ -27,6 +27,7 @@ use crate::catalog::{
     resolve_table_key_in_map, split_storage_table_key, validate_database_name,
     validate_drop_database_fk_safety, validate_table_name,
 };
+use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
     BoundTableSource, DmlSubqueryCache, EvalCtx, EvalValue, QueryScope, QueryStore,
@@ -284,6 +285,7 @@ fn collect_expr_table_refs_scoped<'a>(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -294,6 +296,8 @@ fn collect_expr_table_refs_scoped<'a>(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -436,6 +440,7 @@ fn expr_has_window_or_distinct_agg(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::Column { .. }
         | ExprKind::SysVar { .. }
@@ -455,6 +460,8 @@ fn expr_has_window_or_distinct_agg(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -1470,7 +1477,35 @@ impl Session {
             .map(|ms| Instant::now() + Duration::from_millis(ms))
     }
 
+    fn active_database_collation(&self) -> Collation {
+        let db = self.config.database.as_deref().unwrap_or(DEFAULT_DATABASE);
+        match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::Persistent { overlay }) => overlay
+                .staged_database_collations
+                .get(db)
+                .copied()
+                .unwrap_or(Collation::Utf8mb4Bin),
+            _ => self.with_catalog(|cat| cat.database_collation(db)),
+        }
+    }
+
+    #[inline]
+    fn check_cancelled_no_lock(&self) -> Result<(), SqlError> {
+        if let Some(flag) = self.cancel_flag.as_deref()
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(SqlError::query_interrupted());
+        }
+        if let Some(deadline) = self.compute_deadline()
+            && Instant::now() >= deadline
+        {
+            return Err(SqlError::query_interrupted());
+        }
+        Ok(())
+    }
+
     fn make_eval_ctx(&self) -> EvalCtx<'_> {
+        let db_coll = self.active_database_collation();
         EvalCtx {
             config: &self.config,
             autocommit: self.autocommit,
@@ -1483,6 +1518,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: db_coll,
         }
     }
 
@@ -2278,6 +2314,31 @@ impl Session {
                     Some(name.span),
                 )
             }
+            Statement::AlterDatabase { name, .. } => {
+                let db = match name {
+                    Some(n) => n.name.as_ref(),
+                    None => self
+                        .config
+                        .database
+                        .as_deref()
+                        .ok_or_else(|| SqlError::no_database_selected(None))?,
+                };
+                if is_reserved_database_name(db) {
+                    return Err(SqlError::db_access_denied(
+                        user,
+                        host,
+                        db,
+                        name.as_ref().map(|n| n.span),
+                    ));
+                }
+                store.check_database_privilege(
+                    user,
+                    host,
+                    db,
+                    Privilege::ALTER,
+                    name.as_ref().map(|n| n.span),
+                )
+            }
             Statement::DropDatabase { name, .. } => {
                 if is_reserved_database_name(name.name.as_ref()) {
                     return Err(SqlError::db_access_denied(
@@ -2988,6 +3049,9 @@ impl Session {
             | Statement::ShowDatabases { .. }
             | Statement::ShowVariables { .. }
             | Statement::ShowStatus { .. }
+            | Statement::ShowCollation { .. }
+            | Statement::ShowCharset { .. }
+            | Statement::ShowCreateDatabase(_)
             | Statement::ShowProcesslist { .. }
             | Statement::Use(_)
             | Statement::Begin
@@ -3039,7 +3103,7 @@ impl Session {
                     Some(target.span()),
                 ));
             }
-            let vtables = build_information_schema_tables(&[], &[], &[]);
+            let vtables = build_information_schema_tables(&[], &BTreeMap::new(), &[], &[]);
             if let Some(tbl) = vtables
                 .values()
                 .find(|t| t.schema.name.eq_ignore_ascii_case(target.table_name()))
@@ -3707,6 +3771,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
@@ -3810,6 +3875,7 @@ impl Session {
                         tables,
                         Some(views),
                         dbs_set,
+                        cat.in_memory_database_collations(),
                         default_db,
                         Some(ctx),
                         Some(user_filter),
@@ -3882,6 +3948,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let needs = self.expr_virtual_schema_needs(w);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -3930,6 +3997,7 @@ impl Session {
                         tables,
                         Some(views),
                         dbs_set,
+                        cat.in_memory_database_collations(),
                         default_db,
                         Some(ctx),
                         Some(user_filter),
@@ -4010,9 +4078,10 @@ impl Session {
         self.last_warnings.clear();
 
         // Stage 7: check cancellation, unsupported nested locks, & privileges BEFORE executing.
+        // MUST NOT acquire the shared catalog lock (`L2`) here, or `KILL QUERY` / `SHOW PROCESSLIST`
+        // would block behind a long-running query holding `L2`!
         if let Err(err) = self
-            .make_eval_ctx()
-            .check_cancelled()
+            .check_cancelled_no_lock()
             .and_then(|()| reject_unsupported_nested_locks(stmt))
             .and_then(|()| self.check_stmt_privileges(stmt))
         {
@@ -4029,7 +4098,11 @@ impl Session {
             Statement::CreateDatabase {
                 if_not_exists,
                 name,
-            } => self.exec_create_database_stmt(*if_not_exists, name),
+                collation,
+            } => self.exec_create_database_stmt(*if_not_exists, name, *collation),
+            Statement::AlterDatabase { name, collation } => {
+                self.exec_alter_database_stmt(name.as_ref(), *collation)
+            }
             Statement::DropDatabase { if_exists, name } => {
                 self.exec_drop_database_stmt(*if_exists, name)
             }
@@ -4043,6 +4116,9 @@ impl Session {
             Statement::CreateView(cv) => self.exec_create_view_stmt(cv),
             Statement::DropView { if_exists, views } => self.exec_drop_view_stmt(*if_exists, views),
             Statement::ShowCreateView(ident) => self.exec_show_create_view(ident),
+            Statement::ShowCreateDatabase(ident) => self.exec_show_create_database(ident),
+            Statement::ShowCollation { like } => Ok(self.exec_show_collation(like.as_deref())),
+            Statement::ShowCharset { like } => Ok(self.exec_show_charset(like.as_deref())),
             Statement::CreateIndex(ci) => self.exec_create_index_stmt(ci),
             Statement::DropIndex(di) => self.exec_drop_index_stmt(di),
             Statement::Insert(i) => self.exec_insert_stmt(i, params),
@@ -4354,23 +4430,19 @@ impl Session {
                     None => {
                         self.config.collation_connection = "utf8mb4_0900_ai_ci".to_owned();
                     }
-                    Some(c) if c.eq_ignore_ascii_case("utf8mb4_bin") => {
-                        self.config.collation_connection = "utf8mb4_bin".to_owned();
-                    }
-                    Some(c) if c.eq_ignore_ascii_case("utf8mb4_0900_ai_ci") => {
-                        self.config.collation_connection = "utf8mb4_0900_ai_ci".to_owned();
-                    }
-                    Some(c) if c.eq_ignore_ascii_case("utf8mb4_unicode_ci") => {
-                        self.config.collation_connection = "utf8mb4_unicode_ci".to_owned();
-                    }
-                    Some(other) => {
-                        return Err(SqlError::invalid_setting(
-                            "collation_connection",
-                            other,
-                            "supported collations: utf8mb4_bin, utf8mb4_0900_ai_ci, utf8mb4_unicode_ci",
-                            Some(*span),
-                        ));
-                    }
+                    Some(c) => match Collation::from_name(c) {
+                        Some(coll) if coll.charset_name() == "utf8mb4" => {
+                            self.config.collation_connection = coll.name().to_owned();
+                        }
+                        _ => {
+                            return Err(SqlError::invalid_setting(
+                                "collation_connection",
+                                c,
+                                "supported collations: utf8mb4_bin, utf8mb4_0900_ai_ci, utf8mb4_unicode_ci, utf8mb4_general_ci, utf8mb4_0900_as_cs, utf8mb4_0900_bin",
+                                Some(*span),
+                            ));
+                        }
+                    },
                 }
                 self.config.character_set_results = "utf8mb4".to_owned();
             }
@@ -4618,6 +4690,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         if !expr_has_subquery(expr) {
             return eval_scalar_expr_with_store(expr, None, ctx, params, context);
@@ -4695,6 +4768,7 @@ impl Session {
                         tables,
                         Some(views),
                         dbs_set,
+                        cat.in_memory_database_collations(),
                         default_db,
                         Some(ctx),
                         Some(user_filter),
@@ -5206,9 +5280,30 @@ impl Session {
         params: &[Value],
         kill_connection: bool,
     ) -> Result<QueryOutput, SqlError> {
-        let val = self.eval_tableless_expr(conn_id_expr, params, "field list")?;
+        // Never acquire the shared catalog lock (`L2`) when evaluating `KILL <id>` expressions
+        // without subqueries; otherwise `KILL QUERY` blocks behind the victim query holding `L2`.
+        let val = if !expr_has_subquery(conn_id_expr) {
+            let ctx = EvalCtx {
+                config: &self.config,
+                autocommit: self.autocommit,
+                cancel_flag: self.cancel_flag.as_deref(),
+                deadline: self.compute_deadline(),
+                last_insert_id: self.last_insert_id,
+                now_utc_us: current_utc_datetime_us_precise(),
+                active_views: &[],
+                string_wire_params: &self.active_string_wire_params,
+                user_vars: Some(&self.user_vars),
+                dml_target_db: None,
+                live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+                database_collation: Collation::Utf8mb4Bin,
+            };
+            eval_scalar_expr_with_store(conn_id_expr, None, ctx, params, "field list")?
+        } else {
+            self.eval_tableless_expr(conn_id_expr, params, "field list")?
+        };
         let target_id: u32 = match val {
             Value::Int(n) if n >= 0 => n as u32,
+            Value::UInt(u) if u <= u64::from(u32::MAX) => u as u32,
             Value::BigInt(n) if n >= 0 && n <= i64::from(u32::MAX) => n as u32,
             Value::Decimal(d)
                 if d.scale() == 0 && d.unscaled() >= 0 && d.unscaled() <= i128::from(u32::MAX) =>
@@ -5293,6 +5388,134 @@ impl Session {
             ));
         }
         Err(self.lookup_table_schema(target, false).unwrap_err())
+    }
+
+    fn exec_show_create_database(&self, name: &Ident<'_>) -> Result<QueryOutput, SqlError> {
+        let req_db = name.name.as_ref();
+        if is_reserved_database_name(req_db) {
+            let db_name = if crate::catalog::is_information_schema_name(req_db) {
+                "information_schema"
+            } else {
+                "performance_schema"
+            };
+            return Ok(QueryOutput::Rows {
+                columns: vec![
+                    ColumnMeta::new("Database", "", ColumnType::Varchar(64), true, false),
+                    ColumnMeta::new(
+                        "Create Database",
+                        "",
+                        ColumnType::Varchar(1024),
+                        true,
+                        false,
+                    ),
+                ],
+                rows: vec![vec![
+                    Value::Text(db_name.to_owned()),
+                    Value::Text(format!(
+                        "CREATE DATABASE `{db_name}` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin */"
+                    )),
+                ]],
+            });
+        }
+        let (canonical, coll) = self
+            .with_catalog(|cat| {
+                let c = cat.resolve_database(req_db)?;
+                let col = cat.database_collation(&c);
+                Some((c, col))
+            })
+            .ok_or_else(|| SqlError::unknown_database(req_db, Some(name.span)))?;
+        let quoted = format!("`{}`", canonical.replace('`', "``"));
+        let ddl = format!(
+            "CREATE DATABASE {quoted} /*!40100 DEFAULT CHARACTER SET {} COLLATE {} */",
+            coll.charset_name(),
+            coll.name()
+        );
+        Ok(QueryOutput::Rows {
+            columns: vec![
+                ColumnMeta::new("Database", "", ColumnType::Varchar(64), true, false),
+                ColumnMeta::new(
+                    "Create Database",
+                    "",
+                    ColumnType::Varchar(1024),
+                    true,
+                    false,
+                ),
+            ],
+            rows: vec![vec![Value::Text(canonical), Value::Text(ddl)]],
+        })
+    }
+
+    fn exec_show_collation(&self, like: Option<&str>) -> QueryOutput {
+        let mut rows = Vec::new();
+        for &c in &ALL_COLLATIONS {
+            if let Some(pat) = like
+                && !Collation::Utf8mb40900AiCi.like_match(c.name(), pat, Some('\\'))
+            {
+                continue;
+            }
+            let is_default = if c.is_default_for_charset() {
+                "Yes"
+            } else {
+                ""
+            };
+            rows.push(vec![
+                Value::Text(c.name().to_owned()),
+                Value::Text(c.charset_name().to_owned()),
+                Value::BigInt(i64::from(c.wire_id())),
+                Value::Text(is_default.to_owned()),
+                Value::Text("Yes".to_owned()),
+                Value::BigInt(1),
+                Value::Text(c.pad_attribute().to_owned()),
+            ]);
+        }
+        QueryOutput::Rows {
+            columns: vec![
+                ColumnMeta::new("Collation", "", ColumnType::Varchar(64), true, false),
+                ColumnMeta::new("Charset", "", ColumnType::Varchar(64), true, false),
+                ColumnMeta::new("Id", "", ColumnType::BigInt, true, false),
+                ColumnMeta::new("Default", "", ColumnType::Varchar(3), true, false),
+                ColumnMeta::new("Compiled", "", ColumnType::Varchar(3), true, false),
+                ColumnMeta::new("Sortlen", "", ColumnType::BigInt, true, false),
+                ColumnMeta::new("Pad_attribute", "", ColumnType::Varchar(16), true, false),
+            ],
+            rows,
+        }
+    }
+
+    fn exec_show_charset(&self, like: Option<&str>) -> QueryOutput {
+        let entries = [
+            ("utf8mb4", "UTF-8 Unicode", "utf8mb4_bin", 4i64),
+            ("binary", "Binary pseudo charset", "binary", 1i64),
+        ];
+        let mut rows = Vec::new();
+        for (cs, desc, def_coll, maxlen) in entries {
+            if let Some(pat) = like
+                && !Collation::Utf8mb40900AiCi.like_match(cs, pat, Some('\\'))
+            {
+                continue;
+            }
+            rows.push(vec![
+                Value::Text(cs.to_owned()),
+                Value::Text(desc.to_owned()),
+                Value::Text(def_coll.to_owned()),
+                Value::BigInt(maxlen),
+            ]);
+        }
+        QueryOutput::Rows {
+            columns: vec![
+                ColumnMeta::new("Charset", "", ColumnType::Varchar(64), true, false),
+                ColumnMeta::new("Description", "", ColumnType::Varchar(128), true, false),
+                ColumnMeta::new(
+                    "Default collation",
+                    "",
+                    ColumnType::Varchar(64),
+                    true,
+                    false,
+                ),
+                ColumnMeta::new("Maxlen", "", ColumnType::BigInt, true, false),
+            ],
+            rows,
+        }
     }
 
     fn exec_show_create_table(&self, target: &QualifiedTable<'_>) -> Result<QueryOutput, SqlError> {
@@ -5410,6 +5633,11 @@ impl Session {
                         auto_increment: false,
                         default_current_timestamp: false,
                         default_current_timestamp_fsp: 0,
+                        collation: Collation::from_wire_id(m.collation_id)
+                            .unwrap_or(Collation::Utf8mb4Bin),
+                        zerofill: m.zerofill,
+                        display_width: None,
+                        enum_values: Vec::new(),
                     })
                     .collect();
                 let defaults = vec![None; col_defs.len()];
@@ -5422,6 +5650,7 @@ impl Session {
                     column_defaults: defaults,
                     foreign_keys: Vec::new(),
                     check_constraints: Vec::new(),
+                    default_collation: Collation::Utf8mb4Bin,
                 }
             }
         };
@@ -5439,9 +5668,8 @@ impl Session {
             let default_val = format_column_default(&schema, col_idx);
             let extra = Value::Text(format_column_extra(col).to_owned());
             if full {
-                let collation = if matches!(col.col_type, ColumnType::Varchar(_) | ColumnType::Text)
-                {
-                    Value::Text("utf8mb4_bin".to_owned())
+                let collation = if col.col_type.is_text_like() {
+                    Value::Text(col.collation.name().to_owned())
                 } else {
                     Value::Null
                 };
@@ -5706,6 +5934,7 @@ impl Session {
                 name: String,
                 row_count: u64,
                 auto_inc: Option<u64>,
+                collation: Collation,
             },
             View {
                 name: String,
@@ -5758,6 +5987,7 @@ impl Session {
                                 .schema
                                 .auto_increment_index()
                                 .map(|_| t.next_auto_inc.max(1)),
+                            collation: t.schema.default_collation,
                         });
                     }
                 }
@@ -5799,6 +6029,7 @@ impl Session {
                                 .schema
                                 .auto_increment_index()
                                 .map(|_| e.next_auto_inc.max(1)),
+                            collation: e.schema.default_collation,
                         });
                     }
                 }
@@ -5844,6 +6075,7 @@ impl Session {
                                     name: e.schema.name,
                                     row_count,
                                     auto_inc,
+                                    collation: e.schema.default_collation,
                                 });
                             }
                         }
@@ -5861,6 +6093,7 @@ impl Session {
                                         .schema
                                         .auto_increment_index()
                                         .map(|_| t.next_auto_inc.max(1)),
+                                    collation: t.schema.default_collation,
                                 });
                             }
                         }
@@ -5915,6 +6148,7 @@ impl Session {
                                     name: e.schema.name,
                                     row_count,
                                     auto_inc,
+                                    collation: e.schema.default_collation,
                                 });
                             }
                         }
@@ -5932,6 +6166,7 @@ impl Session {
                                     name: t.schema.name.clone(),
                                     row_count: t.row_count() as u64,
                                     auto_inc,
+                                    collation: t.schema.default_collation,
                                 });
                             }
                         }
@@ -5959,6 +6194,7 @@ impl Session {
                     name,
                     row_count,
                     auto_inc,
+                    collation,
                 } => vec![
                     Value::Text(name),
                     Value::Text("InnoDB".to_owned()),
@@ -5970,11 +6206,11 @@ impl Session {
                     Value::BigInt(0),
                     Value::BigInt(0),
                     Value::BigInt(0),
-                    auto_inc.map_or(Value::Null, |n| Value::BigInt(n as i64)),
+                    auto_inc.map_or(Value::Null, Value::UInt),
                     Value::Null,
                     Value::Null,
                     Value::Null,
-                    Value::Text("utf8mb4_bin".to_owned()),
+                    Value::Text(collation.name().to_owned()),
                     Value::Null,
                     Value::Text(String::new()),
                     Value::Text(String::new()),
@@ -6061,6 +6297,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let needs = self.view_def_virtual_schema_needs(view_db, view);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -6096,6 +6333,7 @@ impl Session {
                         tables,
                         Some(views),
                         dbs_set,
+                        cat.in_memory_database_collations(),
                         default_db,
                         Some(ctx),
                         Some(user_filter),
@@ -6151,7 +6389,9 @@ impl Session {
         &mut self,
         if_not_exists: bool,
         name: &Ident<'_>,
+        collation: Option<Collation>,
     ) -> Result<QueryOutput, SqlError> {
+        let coll = collation.unwrap_or(Collation::Utf8mb4Bin);
         let db = name.name.as_ref();
         validate_database_name(db, Some(name.span))?;
         if is_reserved_database_name(db) {
@@ -6169,7 +6409,7 @@ impl Session {
 
         let created = match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
-                cat.create_database(db, if_not_exists, Some(name.span))?
+                cat.create_database_with_collation(db, if_not_exists, coll, Some(name.span))?
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -6187,12 +6427,17 @@ impl Session {
                             }
                         } else {
                             store
-                                .create_database_in_tx(&mut overlay, db)
+                                .create_database_with_collation_in_tx(&mut overlay, db, coll)
                                 .map_err(SqlError::from)?;
                             (true, store.stage_commit(overlay).map_err(SqlError::from)?)
                         }
                     } else {
-                        let created = cat.create_database(db, if_not_exists, Some(name.span))?;
+                        let created = cat.create_database_with_collation(
+                            db,
+                            if_not_exists,
+                            coll,
+                            Some(name.span),
+                        )?;
                         (created, None)
                     }
                 };
@@ -6222,6 +6467,78 @@ impl Session {
                 message: format!("Can't create database '{db}'; database exists"),
             });
         }
+        Ok(QueryOutput::Exec {
+            matched_rows: 1,
+            changed_rows: 1,
+            affected_rows: 1,
+        })
+    }
+
+    fn exec_alter_database_stmt(
+        &mut self,
+        name: Option<&Ident<'_>>,
+        collation: Collation,
+    ) -> Result<QueryOutput, SqlError> {
+        let span = name.map(|n| n.span);
+        let db_owned: String = match name {
+            Some(ident) => ident.name.as_ref().to_owned(),
+            None => self
+                .config
+                .database
+                .clone()
+                .ok_or_else(|| SqlError::no_database_selected(None))?,
+        };
+        let db = db_owned.as_str();
+        validate_database_name(db, span)?;
+        if is_reserved_database_name(db) {
+            return Err(SqlError::db_access_denied(
+                self.config.current_user.as_deref().unwrap_or("root"),
+                &self.config.current_host,
+                db,
+                span,
+            ));
+        }
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                cat.set_database_collation(db, collation, span)?;
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let schema_write = sc.schema_lock().write();
+                let maybe_ticket = {
+                    let _cp_read = sc.checkpoint_gate().read();
+                    let mut cat = sc.lock();
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        let canonical = resolve_database_in_set(&overlay.staged_databases, db)
+                            .map(str::to_owned)
+                            .ok_or_else(|| SqlError::unknown_database(db, span))?;
+                        store
+                            .set_database_collation_in_tx(&mut overlay, &canonical, collation)
+                            .map_err(SqlError::from)?;
+                        store.stage_commit(overlay).map_err(SqlError::from)?
+                    } else {
+                        cat.set_database_collation(db, collation, span)?;
+                        None
+                    }
+                };
+                let needs_cp = if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket_no_checkpoint(ticket)
+                        .map_err(SqlError::from)?
+                } else {
+                    false
+                };
+                sc.bump_schema_version();
+                drop(schema_write);
+                if needs_cp {
+                    sc.try_checkpoint().map_err(SqlError::from)?;
+                }
+            }
+        }
+        self.schema_cache.invalidate();
         Ok(QueryOutput::Exec {
             matched_rows: 1,
             changed_rows: 1,
@@ -6448,6 +6765,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
@@ -6561,6 +6879,7 @@ impl Session {
                     tables,
                     Some(views),
                     dbs_set,
+                    cat.in_memory_database_collations(),
                     default_db,
                     Some(ctx),
                     Some(user_filter),
@@ -6610,7 +6929,13 @@ impl Session {
         &mut self,
         stmt: &CreateTableStmt<'_>,
     ) -> Result<QueryOutput, SqlError> {
-        let (base_schema, all_fks) = {
+        let target_db_for_coll = stmt
+            .table
+            .schema_name()
+            .or(self.config.database.as_deref())
+            .unwrap_or(DEFAULT_DATABASE);
+        let db_coll = self.with_catalog(|cat| cat.database_collation(target_db_for_coll));
+        let (mut base_schema, all_fks) = {
             let deadline = self.compute_deadline();
             let ctx = EvalCtx {
                 config: &self.config,
@@ -6624,9 +6949,11 @@ impl Session {
                 user_vars: Some(&self.user_vars),
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+                database_collation: db_coll,
             };
-            validate_create_table_local(stmt, ctx)?
+            validate_create_table_local(stmt, db_coll, ctx)?
         };
+        apply_table_collation_inheritance(&mut base_schema, stmt, db_coll)?;
 
         let initial_auto_inc = stmt.auto_increment_start.unwrap_or(1).max(1);
         let session_db = self.config.database.clone();
@@ -7296,6 +7623,7 @@ impl Session {
                 user_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+                database_collation: cat.database_collation(&target.db),
             };
             let (cols, frozen_sql) = with_catalog_query_store(
                 cat,
@@ -7795,6 +8123,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
 
         let session_db = self.config.database.clone();
@@ -8480,6 +8809,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
@@ -8583,6 +8913,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let needs = self.multi_dml_virtual_schema_needs(
             &stmt.from,
@@ -8651,6 +8982,7 @@ impl Session {
                         tables,
                         Some(views),
                         dbs_set,
+                        cat.in_memory_database_collations(),
                         default_db,
                         Some(ctx),
                         Some(user_filter),
@@ -8720,6 +9052,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let needs = self.multi_dml_virtual_schema_needs(
             &stmt.from,
@@ -8787,6 +9120,7 @@ impl Session {
                         tables,
                         Some(views),
                         dbs_set,
+                        cat.in_memory_database_collations(),
                         default_db,
                         Some(ctx),
                         Some(user_filter),
@@ -9034,6 +9368,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: Some(meta.db_name.as_str()),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
 
         let mut target_cols = Vec::with_capacity(stmt.assignments.len());
@@ -9250,6 +9585,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
 
         // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
@@ -9349,6 +9685,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let CatalogBackend::Owned(cat) = &mut self.catalog else {
             unreachable!();
@@ -9401,6 +9738,7 @@ impl Session {
             user_vars: Some(&self.user_vars),
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
         };
         let res = match &mut self.active_tx.as_mut().expect("active tx").state {
             ActiveTxState::Persistent { overlay } => {
@@ -9504,6 +9842,7 @@ fn build_in_memory_info_schema_opt(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
     databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
     default_db: Option<&str>,
     eval_ctx: Option<EvalCtx<'_>>,
     user_filter: Option<UserTableFilter<'_>>,
@@ -9540,7 +9879,11 @@ fn build_in_memory_info_schema_opt(
     } else {
         Vec::new()
     };
-    Some(build_information_schema_tables(&dbs, &infos, &v_infos))
+    let empty_colls = BTreeMap::new();
+    let eff_colls = db_collations.unwrap_or(&empty_colls);
+    Some(build_information_schema_tables(
+        &dbs, eff_colls, &infos, &v_infos,
+    ))
 }
 
 fn build_persistent_info_schema_opt(
@@ -9593,8 +9936,12 @@ fn build_persistent_info_schema_opt(
         }
         vs.into_iter().map(|(vdb, v)| (vdb, v, None)).collect()
     };
+    let db_colls = match overlay {
+        Some(ov) => ov.staged_database_collations.as_ref(),
+        None => store.database_collations_map(),
+    };
     Ok(Some(build_information_schema_tables(
-        &dbs, &infos, &v_infos,
+        &dbs, db_colls, &infos, &v_infos,
     )))
 }
 
@@ -9863,6 +10210,7 @@ fn with_catalog_query_store<R>(
             tables,
             Some(views),
             dbs_set,
+            cat.in_memory_database_collations(),
             default_db,
             eval_ctx,
             user_filter,
@@ -9883,15 +10231,29 @@ fn with_catalog_query_store<R>(
 fn format_mysql_column_type(col_type: ColumnType) -> String {
     match col_type {
         ColumnType::TinyInt => "tinyint(1)".to_owned(),
+        ColumnType::TinyIntUnsigned => "tinyint unsigned".to_owned(),
+        ColumnType::SmallInt => "smallint".to_owned(),
+        ColumnType::SmallIntUnsigned => "smallint unsigned".to_owned(),
+        ColumnType::MediumInt => "mediumint".to_owned(),
+        ColumnType::MediumIntUnsigned => "mediumint unsigned".to_owned(),
         ColumnType::Int => "int".to_owned(),
+        ColumnType::IntUnsigned => "int unsigned".to_owned(),
         ColumnType::BigInt => "bigint".to_owned(),
+        ColumnType::BigIntUnsigned => "bigint unsigned".to_owned(),
+        ColumnType::Float => "float".to_owned(),
         ColumnType::Double => "double".to_owned(),
         ColumnType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
         ColumnType::Date => "date".to_owned(),
         ColumnType::DateTime => "datetime".to_owned(),
         ColumnType::Timestamp => "timestamp".to_owned(),
+        ColumnType::Time => "time".to_owned(),
+        ColumnType::Year => "year".to_owned(),
+        ColumnType::Bit(w) => format!("bit({w})"),
+        ColumnType::Char(n) => format!("char({n})"),
         ColumnType::Varchar(n) => format!("varchar({n})"),
         ColumnType::Text => "text".to_owned(),
+        ColumnType::Enum => "enum".to_owned(),
+        ColumnType::Set => "set".to_owned(),
         ColumnType::Json => "json".to_owned(),
         ColumnType::Blob => "blob".to_owned(),
         ColumnType::VarBinary(n) => format!("varbinary({n})"),
@@ -9900,27 +10262,34 @@ fn format_mysql_column_type(col_type: ColumnType) -> String {
 }
 
 fn format_mysql_column_def_type(col: &ColumnDef) -> String {
-    match col.col_type {
-        ColumnType::DateTime if col.temporal_fsp > 0 => format!("datetime({})", col.temporal_fsp),
-        ColumnType::Timestamp if col.temporal_fsp > 0 => {
-            format!("timestamp({})", col.temporal_fsp)
-        }
-        other => format_mysql_column_type(other),
+    if col.col_type == ColumnType::TinyInt {
+        "tinyint(1)".to_owned()
+    } else {
+        col.render_type_sql()
     }
 }
 
 const fn format_mysql_data_type(col_type: ColumnType) -> &'static str {
     match col_type {
-        ColumnType::TinyInt => "tinyint",
-        ColumnType::Int => "int",
-        ColumnType::BigInt => "bigint",
+        ColumnType::TinyInt | ColumnType::TinyIntUnsigned => "tinyint",
+        ColumnType::SmallInt | ColumnType::SmallIntUnsigned => "smallint",
+        ColumnType::MediumInt | ColumnType::MediumIntUnsigned => "mediumint",
+        ColumnType::Int | ColumnType::IntUnsigned => "int",
+        ColumnType::BigInt | ColumnType::BigIntUnsigned => "bigint",
+        ColumnType::Float => "float",
         ColumnType::Double => "double",
         ColumnType::Decimal { .. } => "decimal",
         ColumnType::Date => "date",
         ColumnType::DateTime => "datetime",
         ColumnType::Timestamp => "timestamp",
+        ColumnType::Time => "time",
+        ColumnType::Year => "year",
+        ColumnType::Bit(_) => "bit",
+        ColumnType::Char(_) => "char",
         ColumnType::Varchar(_) => "varchar",
         ColumnType::Text => "text",
+        ColumnType::Enum => "enum",
+        ColumnType::Set => "set",
         ColumnType::Json => "json",
         ColumnType::Blob => "blob",
         ColumnType::VarBinary(_) => "varbinary",
@@ -10401,28 +10770,24 @@ fn apply_sysvar_assignment(
                 cfg.collation_connection = "utf8mb4_bin".to_owned();
                 Ok(())
             }
-            ResolvedSetVal::Val(Value::Text(c)) | ResolvedSetVal::Ident(c)
-                if c.eq_ignore_ascii_case("utf8mb4_bin") =>
-            {
-                cfg.collation_connection = "utf8mb4_bin".to_owned();
-                Ok(())
-            }
-            ResolvedSetVal::Val(Value::Text(c)) | ResolvedSetVal::Ident(c)
-                if c.eq_ignore_ascii_case("utf8mb4_0900_ai_ci") =>
-            {
-                cfg.collation_connection = "utf8mb4_0900_ai_ci".to_owned();
-                Ok(())
-            }
-            ResolvedSetVal::Val(Value::Text(c)) | ResolvedSetVal::Ident(c)
-                if c.eq_ignore_ascii_case("utf8mb4_unicode_ci") =>
-            {
-                cfg.collation_connection = "utf8mb4_unicode_ci".to_owned();
-                Ok(())
+            ResolvedSetVal::Val(Value::Text(c)) | ResolvedSetVal::Ident(c) => {
+                match Collation::from_name(c) {
+                    Some(coll) => {
+                        cfg.collation_connection = coll.name().to_owned();
+                        Ok(())
+                    }
+                    None => Err(SqlError::invalid_setting(
+                        "collation_connection",
+                        c,
+                        "supported collations: utf8mb4_bin, utf8mb4_0900_ai_ci, utf8mb4_unicode_ci, utf8mb4_general_ci, utf8mb4_0900_as_cs, utf8mb4_0900_bin, binary",
+                        Some(span),
+                    )),
+                }
             }
             _ => Err(SqlError::invalid_setting(
                 "collation_connection",
                 &val.display_for_error(),
-                "supported collations: utf8mb4_bin, utf8mb4_0900_ai_ci, utf8mb4_unicode_ci",
+                "supported collations: utf8mb4_bin, utf8mb4_0900_ai_ci, utf8mb4_unicode_ci, utf8mb4_general_ci, utf8mb4_0900_as_cs, utf8mb4_0900_bin, binary",
                 Some(span),
             )),
         },
@@ -10526,8 +10891,14 @@ fn resolve_update_default_value(
     if col.auto_increment {
         Ok(match col.col_type {
             ColumnType::TinyInt => Value::TinyInt(0),
-            ColumnType::Int => Value::Int(0),
+            ColumnType::SmallInt => Value::SmallInt(0),
+            ColumnType::MediumInt | ColumnType::Int => Value::Int(0),
             ColumnType::BigInt => Value::BigInt(0),
+            ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned => Value::UInt(0),
             _ => Value::Int(0),
         })
     } else if col.default_current_timestamp {
@@ -10560,6 +10931,14 @@ fn make_virtual_table(
             auto_increment: false,
             default_current_timestamp: false,
             default_current_timestamp_fsp: 0,
+            collation: if col_type.is_text_like() {
+                Collation::Utf8mb4Bin
+            } else {
+                Collation::Binary
+            },
+            zerofill: false,
+            display_width: None,
+            enum_values: Vec::new(),
         })
         .collect();
     let column_defaults = vec![None; columns.len()];
@@ -10572,6 +10951,7 @@ fn make_virtual_table(
         column_defaults,
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
+        default_collation: Collation::Utf8mb4Bin,
     };
     let mut tbl = Table::new(schema);
     for row in rows {
@@ -10583,6 +10963,7 @@ fn make_virtual_table(
 
 fn build_information_schema_tables(
     databases: &[String],
+    db_collations: &BTreeMap<String, Collation>,
     table_infos: &[(String, TableSchema, u64, u64)],
     view_infos: &[(String, ViewDef, Option<Vec<ColumnMeta>>)],
 ) -> BTreeMap<String, Table> {
@@ -10599,11 +10980,21 @@ fn build_information_schema_tables(
     ]];
     for db in databases {
         if !is_reserved_database_name(db) {
+            let coll = db_collations
+                .get(db)
+                .copied()
+                .or_else(|| {
+                    db_collations
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(db))
+                        .map(|(_, &c)| c)
+                })
+                .unwrap_or(Collation::Utf8mb4Bin);
             schemata_rows.push(vec![
                 Value::Text("def".to_owned()),
                 Value::Text(db.clone()),
-                Value::Text("utf8mb4".to_owned()),
-                Value::Text("utf8mb4_bin".to_owned()),
+                Value::Text(coll.charset_name().to_owned()),
+                Value::Text(coll.name().to_owned()),
                 Value::Null,
                 Value::Text("NO".to_owned()),
             ]);
@@ -10629,7 +11020,7 @@ fn build_information_schema_tables(
     let mut tables_rows = Vec::with_capacity(table_infos.len());
     for (db_name, schema, row_count, next_auto_inc) in table_infos {
         let auto_inc_val = if schema.auto_increment_index().is_some() {
-            Value::BigInt((*next_auto_inc).max(1) as i64)
+            Value::UInt((*next_auto_inc).max(1))
         } else {
             Value::Null
         };
@@ -10643,7 +11034,7 @@ fn build_information_schema_tables(
             Value::Text("Dynamic".to_owned()),
             Value::BigInt(*row_count as i64),
             auto_inc_val,
-            Value::Text("utf8mb4_bin".to_owned()),
+            Value::Text(schema.default_collation.name().to_owned()),
             Value::Text(String::new()),
             Value::Text(String::new()),
         ]);
@@ -10691,8 +11082,27 @@ fn build_information_schema_tables(
     for (db_name, schema, _, _) in table_infos {
         for (col_idx, col) in schema.columns.iter().enumerate() {
             let (char_max, char_octet) = match col.col_type {
-                ColumnType::Varchar(n) => {
+                ColumnType::Varchar(n) | ColumnType::Char(n) => {
                     (Value::BigInt(i64::from(n)), Value::BigInt(i64::from(n) * 4))
+                }
+                ColumnType::Enum => {
+                    let max_len = col
+                        .enum_values
+                        .iter()
+                        .map(|s| s.chars().count())
+                        .max()
+                        .unwrap_or(0) as i64;
+                    (Value::BigInt(max_len), Value::BigInt(max_len * 4))
+                }
+                ColumnType::Set => {
+                    let total_len = col
+                        .enum_values
+                        .iter()
+                        .map(|s| s.chars().count())
+                        .sum::<usize>()
+                        + col.enum_values.len().saturating_sub(1);
+                    let total_len = total_len as i64;
+                    (Value::BigInt(total_len), Value::BigInt(total_len * 4))
                 }
                 ColumnType::Text => (Value::BigInt(65_535), Value::BigInt(65_535)),
                 ColumnType::Blob => (Value::BigInt(65_535), Value::BigInt(65_535)),
@@ -10702,9 +11112,20 @@ fn build_information_schema_tables(
                 _ => (Value::Null, Value::Null),
             };
             let (num_prec, num_scale) = match col.col_type {
-                ColumnType::TinyInt => (Value::BigInt(3), Value::BigInt(0)),
-                ColumnType::Int => (Value::BigInt(10), Value::BigInt(0)),
+                ColumnType::TinyInt | ColumnType::TinyIntUnsigned => {
+                    (Value::BigInt(3), Value::BigInt(0))
+                }
+                ColumnType::SmallInt | ColumnType::SmallIntUnsigned => {
+                    (Value::BigInt(5), Value::BigInt(0))
+                }
+                ColumnType::MediumInt | ColumnType::MediumIntUnsigned => {
+                    (Value::BigInt(7), Value::BigInt(0))
+                }
+                ColumnType::Int | ColumnType::IntUnsigned => (Value::BigInt(10), Value::BigInt(0)),
                 ColumnType::BigInt => (Value::BigInt(19), Value::BigInt(0)),
+                ColumnType::BigIntUnsigned => (Value::BigInt(20), Value::BigInt(0)),
+                ColumnType::Bit(m) => (Value::BigInt(i64::from(m)), Value::Null),
+                ColumnType::Float => (Value::BigInt(12), Value::Null),
                 ColumnType::Double => (Value::BigInt(22), Value::Null),
                 ColumnType::Decimal { precision, scale } => (
                     Value::BigInt(i64::from(precision)),
@@ -10713,17 +11134,18 @@ fn build_information_schema_tables(
                 _ => (Value::Null, Value::Null),
             };
             let dt_prec = match col.col_type {
-                ColumnType::DateTime | ColumnType::Timestamp => {
+                ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time => {
                     Value::BigInt(i64::from(col.temporal_fsp))
                 }
                 _ => Value::Null,
             };
-            let (charset, collation) = match col.col_type {
-                ColumnType::Varchar(_) | ColumnType::Text => (
-                    Value::Text("utf8mb4".to_owned()),
-                    Value::Text("utf8mb4_bin".to_owned()),
-                ),
-                _ => (Value::Null, Value::Null),
+            let (charset, collation) = if col.col_type.is_text_like() {
+                (
+                    Value::Text(col.collation.charset_name().to_owned()),
+                    Value::Text(col.collation.name().to_owned()),
+                )
+            } else {
+                (Value::Null, Value::Null)
             };
             columns_rows.push(vec![
                 Value::Text("def".to_owned()),
@@ -10753,7 +11175,7 @@ fn build_information_schema_tables(
         if let Some(cols) = cols_opt {
             for (col_idx, col) in cols.iter().enumerate() {
                 let (char_max, char_octet) = match col.col_type {
-                    ColumnType::Varchar(n) => {
+                    ColumnType::Varchar(n) | ColumnType::Char(n) => {
                         (Value::BigInt(i64::from(n)), Value::BigInt(i64::from(n) * 4))
                     }
                     ColumnType::Text | ColumnType::Blob => {
@@ -10765,9 +11187,22 @@ fn build_information_schema_tables(
                     _ => (Value::Null, Value::Null),
                 };
                 let (num_prec, num_scale) = match col.col_type {
-                    ColumnType::TinyInt => (Value::BigInt(3), Value::BigInt(0)),
-                    ColumnType::Int => (Value::BigInt(10), Value::BigInt(0)),
+                    ColumnType::TinyInt | ColumnType::TinyIntUnsigned => {
+                        (Value::BigInt(3), Value::BigInt(0))
+                    }
+                    ColumnType::SmallInt | ColumnType::SmallIntUnsigned => {
+                        (Value::BigInt(5), Value::BigInt(0))
+                    }
+                    ColumnType::MediumInt | ColumnType::MediumIntUnsigned => {
+                        (Value::BigInt(7), Value::BigInt(0))
+                    }
+                    ColumnType::Int | ColumnType::IntUnsigned => {
+                        (Value::BigInt(10), Value::BigInt(0))
+                    }
                     ColumnType::BigInt => (Value::BigInt(19), Value::BigInt(0)),
+                    ColumnType::BigIntUnsigned => (Value::BigInt(20), Value::BigInt(0)),
+                    ColumnType::Bit(m) => (Value::BigInt(i64::from(m)), Value::Null),
+                    ColumnType::Float => (Value::BigInt(12), Value::Null),
                     ColumnType::Double => (Value::BigInt(22), Value::Null),
                     ColumnType::Decimal { precision, scale } => (
                         Value::BigInt(i64::from(precision)),
@@ -10776,15 +11211,20 @@ fn build_information_schema_tables(
                     _ => (Value::Null, Value::Null),
                 };
                 let dt_prec = match col.col_type {
-                    ColumnType::DateTime | ColumnType::Timestamp => Value::BigInt(0),
+                    ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time => {
+                        Value::BigInt(0)
+                    }
                     _ => Value::Null,
                 };
-                let (charset, collation) = match col.col_type {
-                    ColumnType::Varchar(_) | ColumnType::Text => (
-                        Value::Text("utf8mb4".to_owned()),
-                        Value::Text("utf8mb4_bin".to_owned()),
-                    ),
-                    _ => (Value::Null, Value::Null),
+                let (charset, collation) = if col.col_type.is_text_like() {
+                    let c =
+                        Collation::from_wire_id(col.collation_id).unwrap_or(Collation::Utf8mb4Bin);
+                    (
+                        Value::Text(c.charset_name().to_owned()),
+                        Value::Text(c.name().to_owned()),
+                    )
+                } else {
+                    (Value::Null, Value::Null)
                 };
                 columns_rows.push(vec![
                     Value::Text("def".to_owned()),
@@ -10838,6 +11278,71 @@ fn build_information_schema_tables(
                 ("COLUMN_COMMENT", ColumnType::Varchar(1024), true),
             ],
             columns_rows,
+        ),
+    );
+
+    let collations_rows: Vec<Vec<Value>> = ALL_COLLATIONS
+        .iter()
+        .map(|c| {
+            vec![
+                Value::Text(c.name().to_owned()),
+                Value::Text(c.charset_name().to_owned()),
+                Value::BigInt(i64::from(c.wire_id())),
+                Value::Text(
+                    if c.is_default_for_charset() {
+                        "Yes"
+                    } else {
+                        ""
+                    }
+                    .to_owned(),
+                ),
+                Value::Text("Yes".to_owned()),
+                Value::BigInt(1),
+                Value::Text(c.pad_attribute().to_owned()),
+            ]
+        })
+        .collect();
+    out.insert(
+        "COLLATIONS".to_owned(),
+        make_virtual_table(
+            "COLLATIONS",
+            &[
+                ("COLLATION_NAME", ColumnType::Varchar(64), true),
+                ("CHARACTER_SET_NAME", ColumnType::Varchar(64), true),
+                ("ID", ColumnType::BigInt, true),
+                ("IS_DEFAULT", ColumnType::Varchar(3), true),
+                ("IS_COMPILED", ColumnType::Varchar(3), true),
+                ("SORTLEN", ColumnType::BigInt, true),
+                ("PAD_ATTRIBUTE", ColumnType::Varchar(16), true),
+            ],
+            collations_rows,
+        ),
+    );
+    let charsets_rows = vec![
+        vec![
+            Value::Text("utf8mb4".to_owned()),
+            Value::Text("utf8mb4_bin".to_owned()),
+            Value::Text("UTF-8 Unicode".to_owned()),
+            Value::BigInt(4),
+        ],
+        vec![
+            Value::Text("binary".to_owned()),
+            Value::Text("binary".to_owned()),
+            Value::Text("Binary pseudo charset".to_owned()),
+            Value::BigInt(1),
+        ],
+    ];
+    out.insert(
+        "CHARACTER_SETS".to_owned(),
+        make_virtual_table(
+            "CHARACTER_SETS",
+            &[
+                ("CHARACTER_SET_NAME", ColumnType::Varchar(64), true),
+                ("DEFAULT_COLLATE_NAME", ColumnType::Varchar(64), true),
+                ("DESCRIPTION", ColumnType::Varchar(2048), true),
+                ("MAXLEN", ColumnType::BigInt, true),
+            ],
+            charsets_rows,
         ),
     );
 
@@ -11568,17 +12073,33 @@ pub(crate) fn fk_column_types_compatible(child: ColumnType, parent: ColumnType) 
     matches!(
         (child, parent),
         (ColumnType::TinyInt, ColumnType::TinyInt)
+            | (ColumnType::TinyIntUnsigned, ColumnType::TinyIntUnsigned)
+            | (ColumnType::SmallInt, ColumnType::SmallInt)
+            | (ColumnType::SmallIntUnsigned, ColumnType::SmallIntUnsigned)
+            | (ColumnType::MediumInt, ColumnType::MediumInt)
+            | (ColumnType::MediumIntUnsigned, ColumnType::MediumIntUnsigned)
             | (ColumnType::Int, ColumnType::Int)
+            | (ColumnType::IntUnsigned, ColumnType::IntUnsigned)
             | (ColumnType::BigInt, ColumnType::BigInt)
+            | (ColumnType::BigIntUnsigned, ColumnType::BigIntUnsigned)
+            | (ColumnType::Float, ColumnType::Float)
             | (ColumnType::Double, ColumnType::Double)
             | (ColumnType::Date, ColumnType::Date)
             | (ColumnType::DateTime, ColumnType::DateTime)
             | (ColumnType::Timestamp, ColumnType::Timestamp)
-            | (ColumnType::Varchar(_), ColumnType::Varchar(_))
+            | (ColumnType::Time, ColumnType::Time)
+            | (ColumnType::Year, ColumnType::Year)
+            | (
+                ColumnType::Char(_) | ColumnType::Varchar(_),
+                ColumnType::Char(_) | ColumnType::Varchar(_)
+            )
             | (ColumnType::Text, ColumnType::Text)
             | (ColumnType::VarBinary(_), ColumnType::VarBinary(_))
             | (ColumnType::VarBinary(_), ColumnType::Binary(_))
             | (ColumnType::Binary(_), ColumnType::VarBinary(_))
+    ) || matches!(
+        (child, parent),
+        (ColumnType::Bit(w1), ColumnType::Bit(w2)) if w1 == w2
     ) || matches!(
         (child, parent),
         (ColumnType::Binary(n1), ColumnType::Binary(n2)) if n1 == n2
@@ -11595,6 +12116,16 @@ pub(crate) fn fk_column_types_compatible(child: ColumnType, parent: ColumnType) 
             }
         ) if p1 == p2 && s1 == s2
     )
+}
+
+pub(crate) fn fk_column_defs_compatible(child: &ColumnDef, parent: &ColumnDef) -> bool {
+    if !fk_column_types_compatible(child.col_type, parent.col_type) {
+        return false;
+    }
+    if child.col_type.is_text_like() || parent.col_type.is_text_like() {
+        return child.collation == parent.collation;
+    }
+    true
 }
 
 pub(crate) fn evaluate_column_default(
@@ -11830,7 +12361,7 @@ fn validate_fk_against_schemas(
 
     let mut ref_col_names = Vec::with_capacity(fk_ast.ref_columns.len());
     for (&col_idx, rc_ident) in col_indices.iter().zip(fk_ast.ref_columns.iter()) {
-        let (pcol_name, pcol_type) = match &parent_schema_opt {
+        let (pcol_name, pcol_def) = match &parent_schema_opt {
             None => {
                 let pcol = columns
                     .iter()
@@ -11842,7 +12373,7 @@ fn validate_fk_against_schemas(
                             Some(rc_ident.span),
                         )
                     })?;
-                (pcol.name.clone(), pcol.col_type)
+                (pcol.name.clone(), pcol.clone())
             }
             Some(ps) => {
                 let (_, pcol) = ps.find_column(rc_ident.name.as_ref()).ok_or_else(|| {
@@ -11852,10 +12383,10 @@ fn validate_fk_against_schemas(
                         Some(rc_ident.span),
                     )
                 })?;
-                (pcol.name.clone(), pcol.col_type)
+                (pcol.name.clone(), pcol.clone())
             }
         };
-        if !fk_column_types_compatible(columns[col_idx].col_type, pcol_type) {
+        if !fk_column_defs_compatible(&columns[col_idx], &pcol_def) {
             return Err(SqlError::foreign_key_incompatible_types(
                 &columns[col_idx].name,
                 &parent_table_name,
@@ -11883,8 +12414,103 @@ fn validate_fk_against_schemas(
     })
 }
 
+fn validate_enum_set_duplicates(
+    col_name: &str,
+    col_type: ColumnType,
+    enum_values: &[String],
+    collation: Collation,
+    span: Option<Span>,
+) -> Result<(), SqlError> {
+    if !matches!(col_type, ColumnType::Enum | ColumnType::Set) {
+        return Ok(());
+    }
+    let type_name = if col_type == ColumnType::Enum {
+        "ENUM"
+    } else {
+        "SET"
+    };
+    let mut seen: Vec<&str> = Vec::with_capacity(enum_values.len());
+    for m in enum_values {
+        if seen.iter().any(|&prev| collation.eq_str(prev, m)) {
+            return Err(SqlError::duplicate_value_in_enum_or_set(
+                col_name, m, type_name, span,
+            ));
+        }
+        seen.push(m.as_str());
+    }
+    Ok(())
+}
+
+fn apply_table_collation_inheritance(
+    schema: &mut TableSchema,
+    stmt: &CreateTableStmt<'_>,
+    db_coll: Collation,
+) -> Result<(), SqlError> {
+    let table_coll = stmt.default_collation.unwrap_or(db_coll);
+    schema.default_collation = table_coll;
+    for (col_def, col_ast) in schema.columns.iter_mut().zip(stmt.columns.iter()) {
+        if col_def.col_type.is_text_like() {
+            col_def.collation = col_ast.collation.unwrap_or(table_coll);
+            validate_enum_set_duplicates(
+                &col_def.name,
+                col_def.col_type,
+                &col_def.enum_values,
+                col_def.collation,
+                Some(col_ast.name.span),
+            )?;
+        } else {
+            col_def.collation = Collation::Binary;
+        }
+    }
+    Ok(())
+}
+
+fn validate_schema_key_uniqueness(
+    schema: &TableSchema,
+    rows: &[Vec<Value>],
+) -> Result<(), SqlError> {
+    let pk_cols = schema.pk_cols();
+    if !pk_cols.is_empty() {
+        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
+        for row in rows {
+            if let Some(pk) = crate::storage::encode_raw_pk(schema, row).map_err(SqlError::from)?
+                && !seen.insert(pk)
+            {
+                let disp = pk_cols
+                    .iter()
+                    .map(|&c| row[c].to_string())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                return Err(SqlError::duplicate_primary_key(&schema.name, &disp));
+            }
+        }
+    }
+    for idx in &schema.indexes {
+        if !idx.unique {
+            continue;
+        }
+        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(rows.len());
+        for row in rows {
+            let (prefix, has_null) =
+                crate::storage::format::encode_index_prefix(row, &schema.columns, &idx.columns)
+                    .map_err(SqlError::from)?;
+            if !has_null && !seen.insert(prefix) {
+                let disp = idx
+                    .columns
+                    .iter()
+                    .map(|&c| row[c].to_string())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_create_table_local<'a>(
     stmt: &CreateTableStmt<'a>,
+    db_coll: Collation,
     ctx: EvalCtx<'_>,
 ) -> Result<(TableSchema, Vec<ForeignKeyAst<'a>>), SqlError> {
     validate_table_name(stmt.table.table_name(), Some(stmt.table.span()))?;
@@ -11918,13 +12544,13 @@ fn validate_create_table_local<'a>(
                     Some(col.name.span),
                 ));
             }
-            if !matches!(col.col_type, ColumnType::Int | ColumnType::BigInt) {
+            if !col.col_type.is_integer() {
                 return Err(SqlError::new(
                     ErrorCategory::Constraint,
                     1063,
                     "42000",
                     format!(
-                        "Incorrect column specifier for column '{name}': AUTO_INCREMENT requires INT or BIGINT"
+                        "Incorrect column specifier for column '{name}': AUTO_INCREMENT requires an integer type"
                     ),
                     Some(col.name.span),
                 ));
@@ -11956,6 +12582,14 @@ fn validate_create_table_local<'a>(
             auto_increment: col.auto_increment,
             default_current_timestamp: col.default_current_timestamp,
             default_current_timestamp_fsp: col.default_current_timestamp_fsp,
+            collation: col.collation.unwrap_or(if col.col_type.is_text_like() {
+                stmt.default_collation.unwrap_or(db_coll)
+            } else {
+                Collation::Binary
+            }),
+            zerofill: col.zerofill,
+            display_width: col.display_width,
+            enum_values: col.enum_values.clone(),
         };
         if col.primary_key || col.unique {
             validate_key_column_type(&col_def, Some(col.name.span))?;
@@ -12100,6 +12734,7 @@ fn validate_create_table_local<'a>(
         column_defaults,
         foreign_keys: Vec::new(),
         check_constraints: Vec::new(),
+        default_collation: stmt.default_collation.unwrap_or(db_coll),
     };
 
     // Validate column-level and table-level CHECK constraints against the finalized schema.
@@ -12437,23 +13072,105 @@ fn extract_fk_tuple(row: &[Value], cols: &[usize]) -> Option<Vec<Value>> {
     Some(out)
 }
 
-fn row_matches_fk_tuple(row: &[Value], cols: &[usize], tuple: &[Value]) -> bool {
+fn fk_tuple_eq_collated(a: &[Value], b: &[Value], cols: &[usize], col_defs: &[ColumnDef]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .zip(cols.iter())
+            .all(|((va, vb), &c)| {
+                let coll = col_defs
+                    .get(c)
+                    .map_or(Collation::Utf8mb4Bin, |cd| cd.collation);
+                crate::types::sql_cmp_values_with_collation(va, vb, coll)
+                    == std::cmp::Ordering::Equal
+            })
+}
+
+fn fk_tuple_in_collated(
+    list: &[Vec<Value>],
+    tuple: &[Value],
+    cols: &[usize],
+    col_defs: &[ColumnDef],
+) -> bool {
+    list.iter()
+        .any(|item| fk_tuple_eq_collated(item, tuple, cols, col_defs))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FkTupleKey {
+    Text(Vec<u8>),
+    Val(Value),
+}
+
+fn extract_fk_tuple_key(
+    row: &[Value],
+    cols: &[usize],
+    col_defs: &[ColumnDef],
+) -> Option<Vec<FkTupleKey>> {
+    let mut out = Vec::with_capacity(cols.len());
+    for &c in cols {
+        let v = row.get(c)?;
+        if matches!(v, Value::Null) {
+            return None;
+        }
+        let part = match v {
+            Value::Text(s) => {
+                let coll = col_defs
+                    .get(c)
+                    .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                FkTupleKey::Text(coll.sort_key(s).into_owned())
+            }
+            other => FkTupleKey::Val(other.clone()),
+        };
+        out.push(part);
+    }
+    Some(out)
+}
+
+fn row_matches_fk_tuple_collated(
+    row: &[Value],
+    cols: &[usize],
+    col_defs: &[ColumnDef],
+    tuple: &[Value],
+) -> bool {
     cols.len() == tuple.len()
-        && cols
-            .iter()
-            .zip(tuple.iter())
-            .all(|(&c, tv)| row.get(c).is_some_and(|rv| *rv == *tv))
+        && cols.iter().zip(tuple.iter()).all(|(&c, tv)| {
+            row.get(c).is_some_and(|rv| {
+                let coll = col_defs
+                    .get(c)
+                    .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                match (rv, tv) {
+                    (Value::Text(a), Value::Text(b)) => coll.eq_str(a, b),
+                    _ => *rv == *tv,
+                }
+            })
+        })
 }
 
 fn value_matches_col_type(val: &Value, col_type: ColumnType) -> bool {
     match (col_type, val) {
         (ColumnType::TinyInt, Value::TinyInt(_))
-        | (ColumnType::Int, Value::Int(_))
+        | (ColumnType::SmallInt, Value::SmallInt(_))
+        | (ColumnType::MediumInt | ColumnType::Int, Value::Int(_))
         | (ColumnType::BigInt, Value::BigInt(_))
+        | (
+            ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned,
+            Value::UInt(_),
+        )
+        | (ColumnType::Float, Value::Float32(_))
         | (ColumnType::Double, Value::Float(_))
         | (ColumnType::Date, Value::Date(_))
         | (ColumnType::DateTime | ColumnType::Timestamp, Value::DateTime(_))
-        | (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(_))
+        | (ColumnType::Time, Value::Time(_))
+        | (ColumnType::Year, Value::Year(_))
+        | (ColumnType::Bit(_), Value::Bit { .. })
+        | (ColumnType::Enum, Value::Enum { .. })
+        | (ColumnType::Set, Value::Set { .. })
+        | (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, Value::Text(_))
         | (ColumnType::VarBinary(_) | ColumnType::Binary(_), Value::Bytes(_)) => true,
         (ColumnType::Decimal { precision, scale }, Value::Decimal(d)) => {
             d.scale() == scale || d.rescale(precision, scale).is_ok()
@@ -12505,8 +13222,7 @@ fn parent_has_tuple_in_memory(
     if pcol_indices.len() == 1
         && parent.schema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&parent.schema, &pcol_indices, tuple)
-        && let Ok(raw_pk) =
-            encode_raw_pk_val(parent.schema.columns[pcol_indices[0]].col_type, &tuple[0])
+        && let Ok(raw_pk) = encode_raw_pk_val(&parent.schema.columns[pcol_indices[0]], &tuple[0])
     {
         return Ok(parent.contains_pk(&raw_pk));
     }
@@ -12525,7 +13241,7 @@ fn parent_has_tuple_in_memory(
     Ok(parent
         .rows
         .values()
-        .any(|r| row_matches_fk_tuple(r, &pcol_indices, tuple)))
+        .any(|r| row_matches_fk_tuple_collated(r, &pcol_indices, &parent.schema.columns, tuple)))
 }
 
 fn parent_has_tuple_persistent(
@@ -12576,7 +13292,7 @@ fn parent_has_tuple_persistent(
     if pcol_indices.len() == 1
         && pschema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
-        && let Ok(raw_pk) = encode_raw_pk_val(pschema.columns[pcol_indices[0]].col_type, &tuple[0])
+        && let Ok(raw_pk) = encode_raw_pk_val(&pschema.columns[pcol_indices[0]], &tuple[0])
     {
         return store
             .contains_key_in_tx(overlay, &parent_key, &raw_pk)
@@ -12601,7 +13317,7 @@ fn parent_has_tuple_persistent(
         .map_err(SqlError::from)?;
     Ok(rows
         .iter()
-        .any(|(_, r)| row_matches_fk_tuple(r, &pcol_indices, tuple)))
+        .any(|(_, r)| row_matches_fk_tuple_collated(r, &pcol_indices, &pschema.columns, tuple)))
 }
 
 fn coerce_for_alter_column(
@@ -12646,19 +13362,7 @@ fn coerce_for_alter_column(
             Ok(Value::Text(s.chars().take(max_chars as usize).collect()))
         };
     }
-    let ev = match val {
-        Value::Null => EvalValue::Null,
-        Value::TinyInt(v) => EvalValue::Int(i128::from(*v)),
-        Value::Int(v) => EvalValue::Int(i128::from(*v)),
-        Value::BigInt(v) => EvalValue::Int(i128::from(*v)),
-        Value::Float(v) => EvalValue::Float(*v),
-        Value::Decimal(d) => EvalValue::Decimal(*d),
-        Value::Date(d) => EvalValue::Date(*d),
-        Value::DateTime(us) => EvalValue::DateTime(*us),
-        Value::Text(s) => EvalValue::Text(Cow::Borrowed(s.as_str())),
-        Value::Json(s) => EvalValue::Json(Cow::Borrowed(s.as_ref())),
-        Value::Bytes(b) => EvalValue::Bytes(Cow::Borrowed(b.as_ref())),
-    };
+    let ev = sql_value_to_eval_value(val.clone());
     coerce_for_column(ev, col, row_num, strict_mode)
 }
 
@@ -12751,13 +13455,13 @@ pub(crate) fn plan_modify_or_change_column(
     }
 
     if new_col_ast.auto_increment {
-        if !matches!(new_col_ast.col_type, ColumnType::Int | ColumnType::BigInt) {
+        if !new_col_ast.col_type.is_integer() {
             return Err(SqlError::new(
                 ErrorCategory::Constraint,
                 1063,
                 "42000",
                 format!(
-                    "Incorrect column specifier for column '{new_name}': AUTO_INCREMENT requires INT or BIGINT"
+                    "Incorrect column specifier for column '{new_name}': AUTO_INCREMENT requires an integer type"
                 ),
                 Some(new_col_ast.name.span),
             ));
@@ -12808,7 +13512,24 @@ pub(crate) fn plan_modify_or_change_column(
         auto_increment: new_col_ast.auto_increment,
         default_current_timestamp: new_col_ast.default_current_timestamp,
         default_current_timestamp_fsp: new_col_ast.default_current_timestamp_fsp,
+        collation: new_col_ast
+            .collation
+            .unwrap_or(if new_col_ast.col_type.is_text_like() {
+                new_schema.default_collation
+            } else {
+                Collation::Binary
+            }),
+        zerofill: new_col_ast.zerofill,
+        display_width: new_col_ast.display_width,
+        enum_values: new_col_ast.enum_values.clone(),
     };
+    validate_enum_set_duplicates(
+        &new_col_def.name,
+        new_col_def.col_type,
+        &new_col_def.enum_values,
+        new_col_def.collation,
+        Some(new_col_ast.name.span),
+    )?;
 
     let used_in_key = col_is_pk
         || new_col_ast.unique
@@ -12848,20 +13569,15 @@ pub(crate) fn plan_modify_or_change_column(
                     parent_db.eq_ignore_ascii_case(target_db)
                         && fk.ref_table.eq_ignore_ascii_case(&schema.name)
                 });
-            let parent_col_type = if is_self {
-                schema.find_column(ref_col_name).map(|(pi, pc)| {
-                    if pi == col_idx {
-                        new_col_def.col_type
-                    } else {
-                        pc.col_type
-                    }
-                })
+            let parent_col_def = if is_self {
+                schema
+                    .find_column(ref_col_name)
+                    .map(|(pi, pc)| if pi == col_idx { &new_col_def } else { pc })
             } else {
-                parent_match
-                    .and_then(|(_, ps)| ps.find_column(ref_col_name).map(|(_, pc)| pc.col_type))
+                parent_match.and_then(|(_, ps)| ps.find_column(ref_col_name).map(|(_, pc)| pc))
             };
-            if let Some(pt) = parent_col_type
-                && !fk_column_types_compatible(new_col_def.col_type, pt)
+            if let Some(pd) = parent_col_def
+                && !fk_column_defs_compatible(&new_col_def, pd)
             {
                 return Err(SqlError::foreign_key_incompatible_types(
                     &new_col_def.name,
@@ -12889,12 +13605,12 @@ pub(crate) fn plan_modify_or_change_column(
             }
             for (&child_cidx, ref_cname) in fk.columns.iter().zip(fk.ref_columns.iter()) {
                 if ref_cname.eq_ignore_ascii_case(&old_col.name) {
-                    let child_ct = if other_key == &target_storage_key && child_cidx == col_idx {
-                        new_col_def.col_type
+                    let child_def = if other_key == &target_storage_key && child_cidx == col_idx {
+                        &new_col_def
                     } else {
-                        other.columns[child_cidx].col_type
+                        &other.columns[child_cidx]
                     };
-                    if !fk_column_types_compatible(child_ct, new_col_def.col_type) {
+                    if !fk_column_defs_compatible(child_def, &new_col_def) {
                         return Err(SqlError::foreign_key_incompatible_types(
                             &other.columns[child_cidx].name,
                             &schema.name,
@@ -13048,10 +13764,10 @@ pub(crate) fn plan_modify_or_change_column(
             coerce_for_alter_column(&row[col_idx], &new_col_def, row_num, ctx.config.strict_mode)?;
         eval_check_constraints(&new_schema, &row, ctx, None)?;
         if new_col_def.auto_increment
-            && let Some(v) = row[col_idx].as_i64()
+            && let Some(v) = row[col_idx].as_u64()
             && v > 0
         {
-            max_ai_val = max_ai_val.max(v as u64);
+            max_ai_val = max_ai_val.max(v);
         }
         new_rows.push(row);
     }
@@ -13122,7 +13838,9 @@ where
     let Some((col_idx, old_col)) = old_schema.find_column(old_col_name) else {
         return Ok(());
     };
-    let type_changed = old_col.col_type != new_schema.columns[col_idx].col_type;
+    let type_changed = old_col.col_type != new_schema.columns[col_idx].col_type
+        || old_col.collation != new_schema.columns[col_idx].collation
+        || old_col.enum_values != new_schema.columns[col_idx].enum_values;
     let old_fk_count = old_schema.foreign_keys.len();
     let target_storage_key = encode_storage_table_key(target_db, &old_schema.name, eff_default);
 
@@ -13175,27 +13893,18 @@ where
             row_cache[parent_key].as_slice()
         };
         // Build parent key tuple set ONCE (`O(M log M)`), then probe each child row (`O(N log M)`).
-        let mut parent_tuples: BTreeSet<Vec<&Value>> = BTreeSet::new();
+        let mut parent_tuples: BTreeSet<Vec<FkTupleKey>> = BTreeSet::new();
         for pr in parent_rows {
-            if pcol_indices.iter().all(|&i| !matches!(pr[i], Value::Null)) {
-                parent_tuples.insert(pcol_indices.iter().map(|&i| &pr[i]).collect());
+            if let Some(key) = extract_fk_tuple_key(pr, &pcol_indices, &parent_schema.columns) {
+                parent_tuples.insert(key);
             }
         }
-        let mut probe_tuple: Vec<&Value> = Vec::with_capacity(fk.columns.len());
         for row in new_rows {
-            probe_tuple.clear();
-            let mut has_null = false;
-            for &c in &fk.columns {
-                if matches!(row[c], Value::Null) {
-                    has_null = true;
-                    break;
-                }
-                probe_tuple.push(&row[c]);
-            }
-            if has_null {
+            let Some(probe_key) = extract_fk_tuple_key(row, &fk.columns, &new_schema.columns)
+            else {
                 continue;
-            }
-            if !parent_tuples.contains(&probe_tuple) {
+            };
+            if !parent_tuples.contains(&probe_key) {
                 return Err(SqlError::cannot_add_or_update_child_row(
                     &new_schema.name,
                     &fk.name,
@@ -13260,27 +13969,18 @@ where
                 row_cache.insert(other_key.clone(), rows);
             }
             let child_rows = row_cache[other_key.as_str()].as_slice();
-            let mut migrated_parent_tuples: BTreeSet<Vec<&Value>> = BTreeSet::new();
+            let mut migrated_parent_tuples: BTreeSet<Vec<FkTupleKey>> = BTreeSet::new();
             for pr in new_rows {
-                if pcol_indices.iter().all(|&i| !matches!(pr[i], Value::Null)) {
-                    migrated_parent_tuples.insert(pcol_indices.iter().map(|&i| &pr[i]).collect());
+                if let Some(key) = extract_fk_tuple_key(pr, &pcol_indices, &new_schema.columns) {
+                    migrated_parent_tuples.insert(key);
                 }
             }
-            let mut probe_tuple: Vec<&Value> = Vec::with_capacity(fk.columns.len());
             for crow in child_rows {
-                probe_tuple.clear();
-                let mut has_null = false;
-                for &c in &fk.columns {
-                    if matches!(crow[c], Value::Null) {
-                        has_null = true;
-                        break;
-                    }
-                    probe_tuple.push(&crow[c]);
-                }
-                if has_null {
+                let Some(probe_key) = extract_fk_tuple_key(crow, &fk.columns, &other.columns)
+                else {
                     continue;
-                }
-                if !migrated_parent_tuples.contains(&probe_tuple) {
+                };
+                if !migrated_parent_tuples.contains(&probe_key) {
                     return Err(SqlError::cannot_delete_or_update_parent_row(
                         &other.name,
                         &fk.name,
@@ -13487,7 +14187,24 @@ fn exec_alter_table_action_persistent(
                     auto_increment: false,
                     default_current_timestamp: col_ast.default_current_timestamp,
                     default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
+                    collation: col_ast
+                        .collation
+                        .unwrap_or(if col_ast.col_type.is_text_like() {
+                            schema.default_collation
+                        } else {
+                            Collation::Binary
+                        }),
+                    zerofill: col_ast.zerofill,
+                    display_width: col_ast.display_width,
+                    enum_values: col_ast.enum_values.clone(),
                 };
+                validate_enum_set_duplicates(
+                    &col_def.name,
+                    col_def.col_type,
+                    &col_def.enum_values,
+                    col_def.collation,
+                    Some(col_ast.name.span),
+                )?;
                 if col_ast.unique {
                     validate_key_column_type(&col_def, Some(col_ast.name.span))?;
                 }
@@ -14069,6 +14786,75 @@ fn exec_alter_table_action_persistent(
                 }
             }
             AlterTableAction::DisableKeys | AlterTableAction::EnableKeys => Ok(0),
+            AlterTableAction::SetDefaultCollation(coll) => {
+                let mut new_schema = schema.clone();
+                new_schema.default_collation = *coll;
+                let existing_rows: Vec<Vec<Value>> = store
+                    .scan_rows_in_tx(Some(&*overlay), &storage_key)
+                    .map_err(SqlError::from)?
+                    .into_iter()
+                    .map(|(_, r)| r)
+                    .collect();
+                store
+                    .alter_table_rebuild_in_tx(
+                        overlay,
+                        &storage_key,
+                        new_schema,
+                        existing_rows,
+                        existing_next_auto_inc,
+                        None,
+                    )
+                    .map_err(SqlError::from)?;
+                Ok(0)
+            }
+            AlterTableAction::ConvertToCharset { collation } => {
+                let all_tables: Vec<(String, TableSchema)> = overlay
+                    .staged_entries
+                    .iter()
+                    .map(|(k, e)| (k.clone(), e.schema.clone()))
+                    .collect();
+                let mut new_schema = schema.clone();
+                new_schema.default_collation = *collation;
+                for col in &mut new_schema.columns {
+                    if col.col_type.is_text_like() {
+                        col.collation = *collation;
+                        validate_enum_set_duplicates(
+                            &col.name,
+                            col.col_type,
+                            &col.enum_values,
+                            col.collation,
+                            Some(table_span),
+                        )?;
+                    }
+                }
+                if ctx.config.foreign_key_checks {
+                    validate_convert_charset_fk_compat(
+                        &target_db,
+                        &storage_key,
+                        &eff_default,
+                        &new_schema,
+                        &all_tables,
+                        table_span,
+                    )?;
+                }
+                let existing_rows: Vec<Vec<Value>> = store
+                    .scan_rows_in_tx(Some(&*overlay), &storage_key)
+                    .map_err(SqlError::from)?
+                    .into_iter()
+                    .map(|(_, r)| r)
+                    .collect();
+                validate_schema_key_uniqueness(&new_schema, &existing_rows)?;
+                store
+                    .alter_table_rebuild_in_tx(
+                        overlay,
+                        &storage_key,
+                        new_schema,
+                        existing_rows,
+                        existing_next_auto_inc,
+                        None,
+                    )
+                    .map_err(SqlError::from)
+            }
         }?
     };
     if let Some((new_db, new_key)) = renamed {
@@ -14216,7 +15002,24 @@ fn exec_alter_table_action_in_memory(
                     auto_increment: false,
                     default_current_timestamp: col_ast.default_current_timestamp,
                     default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
+                    collation: col_ast
+                        .collation
+                        .unwrap_or(if col_ast.col_type.is_text_like() {
+                            schema.default_collation
+                        } else {
+                            Collation::Binary
+                        }),
+                    zerofill: col_ast.zerofill,
+                    display_width: col_ast.display_width,
+                    enum_values: col_ast.enum_values.clone(),
                 };
+                validate_enum_set_duplicates(
+                    &col_def.name,
+                    col_def.col_type,
+                    &col_def.enum_values,
+                    col_def.collation,
+                    Some(col_ast.name.span),
+                )?;
                 if col_ast.unique {
                     validate_key_column_type(&col_def, Some(col_ast.name.span))?;
                 }
@@ -14860,6 +15663,59 @@ fn exec_alter_table_action_in_memory(
                 }
             }
             AlterTableAction::DisableKeys | AlterTableAction::EnableKeys => Ok(0),
+            AlterTableAction::SetDefaultCollation(coll) => {
+                tables
+                    .get_mut(&storage_key)
+                    .expect("table exists")
+                    .schema
+                    .default_collation = *coll;
+                Ok(0)
+            }
+            AlterTableAction::ConvertToCharset { collation } => {
+                let all_tables: Vec<(String, TableSchema)> = tables
+                    .iter()
+                    .map(|(k, t)| (k.clone(), t.schema.clone()))
+                    .collect();
+                let mut new_schema = schema.clone();
+                new_schema.default_collation = *collation;
+                for col in &mut new_schema.columns {
+                    if col.col_type.is_text_like() {
+                        col.collation = *collation;
+                        validate_enum_set_duplicates(
+                            &col.name,
+                            col.col_type,
+                            &col.enum_values,
+                            col.collation,
+                            Some(table_span),
+                        )?;
+                    }
+                }
+                if ctx.config.foreign_key_checks {
+                    validate_convert_charset_fk_compat(
+                        &target_db,
+                        &storage_key,
+                        eff_default,
+                        &new_schema,
+                        &all_tables,
+                        table_span,
+                    )?;
+                }
+                let existing_rows: Vec<Vec<Value>> = tables
+                    .get(&storage_key)
+                    .expect("table exists")
+                    .rows
+                    .values()
+                    .cloned()
+                    .collect();
+                validate_schema_key_uniqueness(&new_schema, &existing_rows)?;
+                let row_count = existing_rows.len() as u64;
+                tables
+                    .get_mut(&storage_key)
+                    .expect("table exists")
+                    .rebuild_with_schema(new_schema, existing_rows, existing_next_auto_inc)
+                    .map_err(SqlError::from)?;
+                Ok(row_count)
+            }
         }?
     };
     if let Some((new_db, new_key)) = renamed {
@@ -14867,6 +15723,69 @@ fn exec_alter_table_action_in_memory(
     } else {
         Ok((affected, target_db, storage_key))
     }
+}
+
+fn validate_convert_charset_fk_compat(
+    target_db: &str,
+    target_storage_key: &str,
+    eff_default: &str,
+    new_schema: &TableSchema,
+    all_tables: &[(String, TableSchema)],
+    table_span: Span,
+) -> Result<(), SqlError> {
+    for fk in &new_schema.foreign_keys {
+        let parent_db = fk.ref_db.as_deref().unwrap_or(target_db);
+        let parent_match = find_table_in_all(all_tables, parent_db, &fk.ref_table, eff_default);
+        let is_self = parent_match.is_some_and(|(pk, _)| pk == target_storage_key);
+        if is_self {
+            continue;
+        }
+        if let Some((_, ps)) = parent_match {
+            for (&cidx, rname) in fk.columns.iter().zip(fk.ref_columns.iter()) {
+                if let Some((_, pcol)) = ps.find_column(rname)
+                    && !fk_column_defs_compatible(&new_schema.columns[cidx], pcol)
+                {
+                    return Err(SqlError::foreign_key_incompatible_types(
+                        &new_schema.columns[cidx].name,
+                        &ps.name,
+                        &pcol.name,
+                        Some(table_span),
+                    ));
+                }
+            }
+        }
+    }
+    for (other_key, other) in all_tables {
+        if other_key == target_storage_key {
+            continue;
+        }
+        let (other_db, _) = split_storage_table_key(other_key, eff_default);
+        for fk in &other.foreign_keys {
+            if !fk_targets_table_in_schemas(
+                all_tables,
+                other_db,
+                fk,
+                target_db,
+                &new_schema.name,
+                eff_default,
+            ) {
+                continue;
+            }
+            for (&cidx, rname) in fk.columns.iter().zip(fk.ref_columns.iter()) {
+                if let Some((_, pcol)) = new_schema.find_column(rname)
+                    && !fk_column_defs_compatible(&other.columns[cidx], pcol)
+                {
+                    return Err(SqlError::foreign_key_incompatible_types(
+                        &other.columns[cidx].name,
+                        &new_schema.name,
+                        &pcol.name,
+                        Some(table_span),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 const MAX_FK_CASCADE_DEPTH: usize = 64;
@@ -14930,9 +15849,9 @@ fn check_insert_fks_in_memory(
                 continue;
             };
             if let Some(ref pcols) = self_ref_cols
-                && staged
-                    .iter()
-                    .any(|(_, sr)| row_matches_fk_tuple(sr, pcols, &tuple))
+                && staged.iter().any(|(_, sr)| {
+                    row_matches_fk_tuple_collated(sr, pcols, &schema.columns, &tuple)
+                })
             {
                 continue;
             }
@@ -14992,9 +15911,9 @@ fn check_insert_fks_persistent(
                 continue;
             };
             if let Some(ref pcols) = self_ref_cols
-                && staged
-                    .iter()
-                    .any(|(_, sr)| row_matches_fk_tuple(sr, pcols, &tuple))
+                && staged.iter().any(|(_, sr)| {
+                    row_matches_fk_tuple_collated(sr, pcols, &schema.columns, &tuple)
+                })
             {
                 continue;
             }
@@ -15106,19 +16025,34 @@ fn plan_update_with_fks_in_memory(
                         let parent_upd = all_updates.get(&parent_key);
                         let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
                         for (old_tuple, _) in &transitions {
-                            if removed_tuples.contains(old_tuple) {
+                            if fk_tuple_in_collated(
+                                &removed_tuples,
+                                old_tuple,
+                                &pcol_indices,
+                                &parent_schema.columns,
+                            ) {
                                 continue;
                             }
                             let still_in_new = parent_upd.is_some_and(|m| {
                                 m.values().any(|(_, nr)| {
-                                    row_matches_fk_tuple(nr, &pcol_indices, old_tuple)
+                                    row_matches_fk_tuple_collated(
+                                        nr,
+                                        &pcol_indices,
+                                        &parent_schema.columns,
+                                        old_tuple,
+                                    )
                                 })
                             });
                             let still_in_unchanged = !still_in_new
                                 && parent_schema.pk_cols() != pcol_indices.as_slice()
                                 && parent_table.rows.iter().any(|(pk, r)| {
                                     !parent_upd.is_some_and(|m| m.contains_key(pk))
-                                        && row_matches_fk_tuple(r, &pcol_indices, old_tuple)
+                                        && row_matches_fk_tuple_collated(
+                                            r,
+                                            &pcol_indices,
+                                            &parent_schema.columns,
+                                            old_tuple,
+                                        )
                                 });
                             if !still_in_new && !still_in_unchanged {
                                 removed_tuples.push(old_tuple.clone());
@@ -15130,15 +16064,27 @@ fn plan_update_with_fks_in_memory(
                         let child_upd = all_updates.get(child_key);
                         let in_new = child_upd.is_some_and(|m| {
                             m.values().any(|(_, nr)| {
-                                extract_fk_tuple(nr, &fk.columns)
-                                    .is_some_and(|t| removed_tuples.contains(&t))
+                                extract_fk_tuple(nr, &fk.columns).is_some_and(|t| {
+                                    fk_tuple_in_collated(
+                                        &removed_tuples,
+                                        &t,
+                                        &fk.columns,
+                                        &child_schema.columns,
+                                    )
+                                })
                             })
                         });
                         let in_unchanged = !in_new
                             && child_table.rows.iter().any(|(ck, r)| {
                                 !child_upd.is_some_and(|m| m.contains_key(ck))
-                                    && extract_fk_tuple(r, &fk.columns)
-                                        .is_some_and(|t| removed_tuples.contains(&t))
+                                    && extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
+                                        fk_tuple_in_collated(
+                                            &removed_tuples,
+                                            &t,
+                                            &fk.columns,
+                                            &child_schema.columns,
+                                        )
+                                    })
                             });
                         if in_new || in_unchanged {
                             return Err(SqlError::cannot_delete_or_update_parent_row(
@@ -15162,9 +16108,14 @@ fn plan_update_with_fks_in_memory(
                             let Some(cur_tuple) = extract_fk_tuple(&cur_row, &fk.columns) else {
                                 continue;
                             };
-                            let Some((_, new_parent_vals)) =
-                                transitions.iter().find(|(ot, _)| *ot == cur_tuple)
-                            else {
+                            let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
+                                fk_tuple_eq_collated(
+                                    ot,
+                                    &cur_tuple,
+                                    &fk.columns,
+                                    &child_schema.columns,
+                                )
+                            }) else {
                                 continue;
                             };
                             let mut next_row = cur_row.clone();
@@ -15293,12 +16244,23 @@ fn plan_update_with_fks_in_memory(
                     continue;
                 };
                 let exists = if let Some(ru) = ref_upd {
-                    let in_new = ru
-                        .values()
-                        .any(|(_, r)| row_matches_fk_tuple(r, &pcol_indices, &tuple));
+                    let in_new = ru.values().any(|(_, r)| {
+                        row_matches_fk_tuple_collated(
+                            r,
+                            &pcol_indices,
+                            &ref_tbl.schema.columns,
+                            &tuple,
+                        )
+                    });
                     let in_unchanged = !in_new
                         && ref_tbl.rows.iter().any(|(k, r)| {
-                            !ru.contains_key(k) && row_matches_fk_tuple(r, &pcol_indices, &tuple)
+                            !ru.contains_key(k)
+                                && row_matches_fk_tuple_collated(
+                                    r,
+                                    &pcol_indices,
+                                    &ref_tbl.schema.columns,
+                                    &tuple,
+                                )
                         });
                     in_new || in_unchanged
                 } else {
@@ -15422,12 +16384,22 @@ fn plan_update_with_fks_persistent(
                         let parent_upd = all_updates.get(&parent_key);
                         let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
                         for (old_tuple, _) in &transitions {
-                            if removed_tuples.contains(old_tuple) {
+                            if fk_tuple_in_collated(
+                                &removed_tuples,
+                                old_tuple,
+                                &pcol_indices,
+                                &parent_schema.columns,
+                            ) {
                                 continue;
                             }
                             let still_in_new = parent_upd.is_some_and(|m| {
                                 m.values().any(|(_, nr)| {
-                                    row_matches_fk_tuple(nr, &pcol_indices, old_tuple)
+                                    row_matches_fk_tuple_collated(
+                                        nr,
+                                        &pcol_indices,
+                                        &parent_schema.columns,
+                                        old_tuple,
+                                    )
                                 })
                             });
                             let still_in_unchanged = if still_in_new
@@ -15445,7 +16417,12 @@ fn plan_update_with_fks_persistent(
                                 cached_parent_rows.as_ref().expect("loaded").iter().any(
                                     |(pk, r)| {
                                         !parent_upd.is_some_and(|m| m.contains_key(pk))
-                                            && row_matches_fk_tuple(r, &pcol_indices, old_tuple)
+                                            && row_matches_fk_tuple_collated(
+                                                r,
+                                                &pcol_indices,
+                                                &parent_schema.columns,
+                                                old_tuple,
+                                            )
                                     },
                                 )
                             };
@@ -15459,8 +16436,14 @@ fn plan_update_with_fks_persistent(
                         let child_upd = all_updates.get(child_key);
                         let in_new = child_upd.is_some_and(|m| {
                             m.values().any(|(_, nr)| {
-                                extract_fk_tuple(nr, &fk.columns)
-                                    .is_some_and(|t| removed_tuples.contains(&t))
+                                extract_fk_tuple(nr, &fk.columns).is_some_and(|t| {
+                                    fk_tuple_in_collated(
+                                        &removed_tuples,
+                                        &t,
+                                        &fk.columns,
+                                        &child_schema.columns,
+                                    )
+                                })
                             })
                         });
                         let in_unchanged = if in_new {
@@ -15471,8 +16454,14 @@ fn plan_update_with_fks_persistent(
                                 .map_err(SqlError::from)?;
                             child_rows.iter().any(|(ck, r)| {
                                 !child_upd.is_some_and(|m| m.contains_key(ck))
-                                    && extract_fk_tuple(r, &fk.columns)
-                                        .is_some_and(|t| removed_tuples.contains(&t))
+                                    && extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
+                                        fk_tuple_in_collated(
+                                            &removed_tuples,
+                                            &t,
+                                            &fk.columns,
+                                            &child_schema.columns,
+                                        )
+                                    })
                             })
                         };
                         if in_new || in_unchanged {
@@ -15500,9 +16489,14 @@ fn plan_update_with_fks_persistent(
                             let Some(cur_tuple) = extract_fk_tuple(&cur_row, &fk.columns) else {
                                 continue;
                             };
-                            let Some((_, new_parent_vals)) =
-                                transitions.iter().find(|(ot, _)| *ot == cur_tuple)
-                            else {
+                            let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
+                                fk_tuple_eq_collated(
+                                    ot,
+                                    &cur_tuple,
+                                    &fk.columns,
+                                    &child_schema.columns,
+                                )
+                            }) else {
                                 continue;
                             };
                             let mut next_row = cur_row.clone();
@@ -15644,9 +16638,9 @@ fn plan_update_with_fks_persistent(
                     continue;
                 };
                 let exists = if let Some(ru) = ref_upd {
-                    let in_new = ru
-                        .values()
-                        .any(|(_, r)| row_matches_fk_tuple(r, &pcol_indices, &tuple));
+                    let in_new = ru.values().any(|(_, r)| {
+                        row_matches_fk_tuple_collated(r, &pcol_indices, &ref_schema.columns, &tuple)
+                    });
                     let in_unchanged = if in_new {
                         false
                     } else {
@@ -15663,7 +16657,12 @@ fn plan_update_with_fks_persistent(
                             .iter()
                             .any(|(k, r)| {
                                 !ru.contains_key(k)
-                                    && row_matches_fk_tuple(r, &pcol_indices, &tuple)
+                                    && row_matches_fk_tuple_collated(
+                                        r,
+                                        &pcol_indices,
+                                        &ref_schema.columns,
+                                        &tuple,
+                                    )
                             })
                     };
                     in_new || in_unchanged
@@ -15775,13 +16774,23 @@ fn plan_multi_delete_with_fks_in_memory(
                     let Some(tuple) = extract_fk_tuple(prow, &pcol_indices) else {
                         continue;
                     };
-                    if removed_tuples.contains(&tuple) {
+                    if fk_tuple_in_collated(
+                        &removed_tuples,
+                        &tuple,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) {
                         continue;
                     }
                     let still_in_parent = parent_schema.pk_cols() != pcol_indices.as_slice()
                         && parent_table.rows.iter().any(|(pk, r)| {
                             !parent_sched.is_some_and(|s| s.contains(pk))
-                                && row_matches_fk_tuple(r, &pcol_indices, &tuple)
+                                && row_matches_fk_tuple_collated(
+                                    r,
+                                    &pcol_indices,
+                                    &parent_schema.columns,
+                                    &tuple,
+                                )
                         });
                     if !still_in_parent {
                         removed_tuples.push(tuple);
@@ -15802,7 +16811,12 @@ fn plan_multi_delete_with_fks_in_memory(
                         .map(|(_, nr)| nr)
                         .unwrap_or(&orig_crow);
                     if let Some(ct) = extract_fk_tuple(cur_row, &fk.columns)
-                        && removed_tuples.contains(&ct)
+                        && fk_tuple_in_collated(
+                            &removed_tuples,
+                            &ct,
+                            &fk.columns,
+                            &child_table.schema.columns,
+                        )
                     {
                         child_matches.push((ck, orig_crow));
                     }
@@ -15926,7 +16940,12 @@ fn plan_multi_delete_with_fks_in_memory(
                         let pupd = set_null_map.get(&upd_parent_key);
                         let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
                         for (old_tuple, _) in &transitions {
-                            if removed_tuples.contains(old_tuple) {
+                            if fk_tuple_in_collated(
+                                &removed_tuples,
+                                old_tuple,
+                                &pcol_indices,
+                                &parent_schema.columns,
+                            ) {
                                 continue;
                             }
                             let still_in_parent = parent_table.rows.iter().any(|(pk, orig_r)| {
@@ -15937,7 +16956,12 @@ fn plan_multi_delete_with_fks_in_memory(
                                     .and_then(|m| m.get(pk))
                                     .map(|(_, nr)| nr)
                                     .unwrap_or(orig_r);
-                                row_matches_fk_tuple(cur_r, &pcol_indices, old_tuple)
+                                row_matches_fk_tuple_collated(
+                                    cur_r,
+                                    &pcol_indices,
+                                    &parent_schema.columns,
+                                    old_tuple,
+                                )
                             });
                             if !still_in_parent {
                                 removed_tuples.push(old_tuple.clone());
@@ -15956,8 +16980,14 @@ fn plan_multi_delete_with_fks_in_memory(
                                 .and_then(|m| m.get(ck))
                                 .map(|(_, nr)| nr)
                                 .unwrap_or(orig_r);
-                            extract_fk_tuple(cur_r, &fk.columns)
-                                .is_some_and(|t| removed_tuples.contains(&t))
+                            extract_fk_tuple(cur_r, &fk.columns).is_some_and(|t| {
+                                fk_tuple_in_collated(
+                                    &removed_tuples,
+                                    &t,
+                                    &fk.columns,
+                                    &gc_schema.columns,
+                                )
+                            })
                         });
                         if has_ref {
                             return Err(SqlError::cannot_delete_or_update_parent_row(
@@ -15984,9 +17014,14 @@ fn plan_multi_delete_with_fks_in_memory(
                             let Some(cur_tuple) = extract_fk_tuple(&cur_row, &fk.columns) else {
                                 continue;
                             };
-                            let Some((_, new_parent_vals)) =
-                                transitions.iter().find(|(ot, _)| *ot == cur_tuple)
-                            else {
+                            let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
+                                fk_tuple_eq_collated(
+                                    ot,
+                                    &cur_tuple,
+                                    &fk.columns,
+                                    &gc_schema.columns,
+                                )
+                            }) else {
                                 continue;
                             };
                             let mut next_row = cur_row.clone();
@@ -16156,7 +17191,12 @@ fn plan_multi_delete_with_fks_persistent(
                     let Some(tuple) = extract_fk_tuple(prow, &pcol_indices) else {
                         continue;
                     };
-                    if removed_tuples.contains(&tuple) {
+                    if fk_tuple_in_collated(
+                        &removed_tuples,
+                        &tuple,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) {
                         continue;
                     }
                     let still_in_parent = if parent_schema.pk_cols() == pcol_indices.as_slice() {
@@ -16176,7 +17216,12 @@ fn plan_multi_delete_with_fks_persistent(
                             .iter()
                             .any(|(pk, r)| {
                                 !parent_sched.is_some_and(|s| s.contains(pk))
-                                    && row_matches_fk_tuple(r, &pcol_indices, &tuple)
+                                    && row_matches_fk_tuple_collated(
+                                        r,
+                                        &pcol_indices,
+                                        &parent_schema.columns,
+                                        &tuple,
+                                    )
                             })
                     };
                     if !still_in_parent {
@@ -16201,7 +17246,12 @@ fn plan_multi_delete_with_fks_persistent(
                         .map(|(_, nr)| nr)
                         .unwrap_or(&orig_crow);
                     if let Some(ct) = extract_fk_tuple(cur_row, &fk.columns)
-                        && removed_tuples.contains(&ct)
+                        && fk_tuple_in_collated(
+                            &removed_tuples,
+                            &ct,
+                            &fk.columns,
+                            &child_schema.columns,
+                        )
                     {
                         child_matches.push((ck, orig_crow));
                     }
@@ -16331,7 +17381,12 @@ fn plan_multi_delete_with_fks_persistent(
                         let pupd = set_null_map.get(&upd_parent_key);
                         let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
                         for (old_tuple, _) in &transitions {
-                            if removed_tuples.contains(old_tuple) {
+                            if fk_tuple_in_collated(
+                                &removed_tuples,
+                                old_tuple,
+                                &pcol_indices,
+                                &parent_schema.columns,
+                            ) {
                                 continue;
                             }
                             let still_in_parent =
@@ -16344,7 +17399,12 @@ fn plan_multi_delete_with_fks_persistent(
                                             .and_then(|m| m.get(pk))
                                             .map(|(_, nr)| nr)
                                             .unwrap_or(orig_r);
-                                        row_matches_fk_tuple(cur_r, &pcol_indices, old_tuple)
+                                        row_matches_fk_tuple_collated(
+                                            cur_r,
+                                            &pcol_indices,
+                                            &parent_schema.columns,
+                                            old_tuple,
+                                        )
                                     },
                                 );
                             if !still_in_parent {
@@ -16367,8 +17427,14 @@ fn plan_multi_delete_with_fks_persistent(
                                 .and_then(|m| m.get(ck))
                                 .map(|(_, nr)| nr)
                                 .unwrap_or(orig_r);
-                            extract_fk_tuple(cur_r, &fk.columns)
-                                .is_some_and(|t| removed_tuples.contains(&t))
+                            extract_fk_tuple(cur_r, &fk.columns).is_some_and(|t| {
+                                fk_tuple_in_collated(
+                                    &removed_tuples,
+                                    &t,
+                                    &fk.columns,
+                                    &gc_schema.columns,
+                                )
+                            })
                         });
                         if has_ref {
                             return Err(SqlError::cannot_delete_or_update_parent_row(
@@ -16398,9 +17464,14 @@ fn plan_multi_delete_with_fks_persistent(
                             let Some(cur_tuple) = extract_fk_tuple(&cur_row, &fk.columns) else {
                                 continue;
                             };
-                            let Some((_, new_parent_vals)) =
-                                transitions.iter().find(|(ot, _)| *ot == cur_tuple)
-                            else {
+                            let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
+                                fk_tuple_eq_collated(
+                                    ot,
+                                    &cur_tuple,
+                                    &fk.columns,
+                                    &gc_schema.columns,
+                                )
+                            }) else {
                                 continue;
                             };
                             let mut next_row = cur_row.clone();
@@ -16538,12 +17609,26 @@ fn sql_value_to_eval_value(val: Value) -> EvalValue<'static> {
     match val {
         Value::Null => EvalValue::Null,
         Value::TinyInt(n) => EvalValue::Int(i128::from(n)),
+        Value::SmallInt(n) => EvalValue::Int(i128::from(n)),
         Value::Int(n) => EvalValue::Int(i128::from(n)),
         Value::BigInt(n) => EvalValue::Int(i128::from(n)),
+        Value::UInt(u) => EvalValue::UInt(u),
+        Value::Float32(f) => EvalValue::Float32(f),
         Value::Float(f) => EvalValue::Float(f),
         Value::Decimal(d) => EvalValue::Decimal(d),
         Value::Date(d) => EvalValue::Date(d),
         Value::DateTime(us) => EvalValue::DateTime(us),
+        Value::Time(us) => EvalValue::Time(us),
+        Value::Year(y) => EvalValue::Year(y),
+        Value::Bit { value, width } => EvalValue::Bit { value, width },
+        Value::Enum { idx, label } => EvalValue::Enum {
+            idx,
+            label: Cow::Owned(label.into_string()),
+        },
+        Value::Set { bits, label } => EvalValue::Set {
+            bits,
+            label: Cow::Owned(label.into_string()),
+        },
         Value::Text(s) => EvalValue::Text(Cow::Owned(s)),
         Value::Json(s) => EvalValue::Json(Cow::Owned(s.into_string())),
         Value::Bytes(b) => EvalValue::Bytes(Cow::Owned(b.into_vec())),
@@ -16618,12 +17703,24 @@ fn materialize_pending_auto_inc_local(
 
 fn auto_inc_id_to_value(id: u64, col: &ColumnDef, row_num: usize) -> Result<Value, SqlError> {
     match col.col_type {
+        ColumnType::TinyInt => i8::try_from(id)
+            .map(Value::TinyInt)
+            .map_err(|_| SqlError::out_of_range(&col.name, row_num)),
+        ColumnType::TinyIntUnsigned if id <= u64::from(u8::MAX) => Ok(Value::UInt(id)),
+        ColumnType::SmallInt => i16::try_from(id)
+            .map(Value::SmallInt)
+            .map_err(|_| SqlError::out_of_range(&col.name, row_num)),
+        ColumnType::SmallIntUnsigned if id <= u64::from(u16::MAX) => Ok(Value::UInt(id)),
+        ColumnType::MediumInt if id <= 8_388_607 => Ok(Value::Int(id as i32)),
+        ColumnType::MediumIntUnsigned if id <= 16_777_215 => Ok(Value::UInt(id)),
         ColumnType::Int => i32::try_from(id)
             .map(Value::Int)
             .map_err(|_| SqlError::out_of_range(&col.name, row_num)),
+        ColumnType::IntUnsigned if id <= u64::from(u32::MAX) => Ok(Value::UInt(id)),
         ColumnType::BigInt => i64::try_from(id)
             .map(Value::BigInt)
             .map_err(|_| SqlError::out_of_range(&col.name, row_num)),
+        ColumnType::BigIntUnsigned => Ok(Value::UInt(id)),
         _ => Err(SqlError::out_of_range(&col.name, row_num)),
     }
 }
@@ -16667,6 +17764,7 @@ fn expr_references_proposed_col(
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::DefaultVal
         | ExprKind::SysVar { .. }
@@ -16693,6 +17791,8 @@ fn expr_references_proposed_col(
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -17213,6 +18313,7 @@ fn exec_insert_in_memory(
                 tables,
                 views,
                 databases,
+                None,
                 default_db,
                 Some(ctx),
                 user_filter,
@@ -18930,10 +20031,23 @@ fn eval_value_to_sort_value(v: EvalValue<'_>) -> Value {
                 Value::Decimal(DecimalVal::from_i128(n))
             }
         }
+        EvalValue::UInt(u) => Value::UInt(u),
+        EvalValue::Float32(f) => Value::Float32(f),
         EvalValue::Float(f) => Value::float(f),
         EvalValue::Decimal(d) => Value::Decimal(d),
         EvalValue::Date(d) => Value::Date(d),
         EvalValue::DateTime(us) => Value::DateTime(us),
+        EvalValue::Time(us) => Value::Time(us),
+        EvalValue::Year(y) => Value::Year(y),
+        EvalValue::Bit { value, width } => Value::Bit { value, width },
+        EvalValue::Enum { idx, label } => Value::Enum {
+            idx,
+            label: label.into_owned().into_boxed_str(),
+        },
+        EvalValue::Set { bits, label } => Value::Set {
+            bits,
+            label: label.into_owned().into_boxed_str(),
+        },
         EvalValue::Text(s) => Value::Text(s.into_owned()),
         EvalValue::Json(s) => Value::Json(s.into_owned().into_boxed_str()),
         EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
@@ -19347,6 +20461,7 @@ fn validate_dml_where_in_memory(
             tables,
             views,
             databases,
+            None,
             default_db,
             Some(ctx),
             user_filter,
@@ -19426,6 +20541,7 @@ fn collect_dml_matches_in_memory(
                 tables,
                 views,
                 databases,
+                None,
                 default_db,
                 Some(ctx),
                 user_filter,
@@ -23556,7 +24672,7 @@ fn parent_has_tuple_concurrent(
     if pcol_indices.len() == 1
         && pschema.pk_index == Some(pcol_indices[0])
         && tuple_matches_column_types(&pschema, &pcol_indices, tuple)
-        && let Ok(raw_pk) = encode_raw_pk_val(pschema.columns[pcol_indices[0]].col_type, &tuple[0])
+        && let Ok(raw_pk) = encode_raw_pk_val(&pschema.columns[pcol_indices[0]], &tuple[0])
     {
         let empty_excl = HashSet::new();
         return pk_exists_in_concurrent_tx(cat, tx, ptid, &pkey, &raw_pk, &empty_excl);
@@ -23577,7 +24693,7 @@ fn parent_has_tuple_concurrent(
     let rows = scan_latest_canonical_rows(cat, &pkey, &pschema, playout, ptid, &tx.write_buf)?;
     Ok(rows
         .iter()
-        .any(|(_, r)| row_matches_fk_tuple(r, &pcol_indices, tuple)))
+        .any(|(_, r)| row_matches_fk_tuple_collated(r, &pcol_indices, &pschema.columns, tuple)))
 }
 
 fn check_insert_fks_concurrent(
@@ -23604,9 +24720,9 @@ fn check_insert_fks_concurrent(
                 continue;
             };
             if let Some(ref pcols) = self_ref_cols
-                && staged
-                    .iter()
-                    .any(|(_, sr)| row_matches_fk_tuple(sr, pcols, &tuple))
+                && staged.iter().any(|(_, sr)| {
+                    row_matches_fk_tuple_collated(sr, pcols, &schema.columns, &tuple)
+                })
             {
                 continue;
             }
@@ -23765,12 +24881,22 @@ fn plan_and_lock_update_fks_concurrent(
                                 let parent_upd = all_updates.get(&parent_key);
                                 let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
                                 for (old_tuple, _) in &transitions {
-                                    if removed_tuples.contains(old_tuple) {
+                                    if fk_tuple_in_collated(
+                                        &removed_tuples,
+                                        old_tuple,
+                                        &pcol_indices,
+                                        &parent_schema.columns,
+                                    ) {
                                         continue;
                                     }
                                     let still_in_new = parent_upd.is_some_and(|m| {
                                         m.values().any(|(_, nr)| {
-                                            row_matches_fk_tuple(nr, &pcol_indices, old_tuple)
+                                            row_matches_fk_tuple_collated(
+                                                nr,
+                                                &pcol_indices,
+                                                &parent_schema.columns,
+                                                old_tuple,
+                                            )
                                         })
                                     });
                                     let still_in_unchanged = if still_in_new
@@ -23791,9 +24917,10 @@ fn plan_and_lock_update_fks_concurrent(
                                         cached_parent_rows.as_ref().expect("loaded").iter().any(
                                             |(pk, r)| {
                                                 !parent_upd.is_some_and(|m| m.contains_key(pk))
-                                                    && row_matches_fk_tuple(
+                                                    && row_matches_fk_tuple_collated(
                                                         r,
                                                         &pcol_indices,
+                                                        &parent_schema.columns,
                                                         old_tuple,
                                                     )
                                             },
@@ -23809,8 +24936,14 @@ fn plan_and_lock_update_fks_concurrent(
                                 let child_upd = all_updates.get(child_key);
                                 let in_new = child_upd.is_some_and(|m| {
                                     m.values().any(|(_, nr)| {
-                                        extract_fk_tuple(nr, &fk.columns)
-                                            .is_some_and(|t| removed_tuples.contains(&t))
+                                        extract_fk_tuple(nr, &fk.columns).is_some_and(|t| {
+                                            fk_tuple_in_collated(
+                                                &removed_tuples,
+                                                &t,
+                                                &fk.columns,
+                                                &child_schema.columns,
+                                            )
+                                        })
                                     })
                                 });
                                 let in_unchanged = if in_new {
@@ -23826,8 +24959,14 @@ fn plan_and_lock_update_fks_concurrent(
                                     )?;
                                     child_rows.iter().any(|(ck, r)| {
                                         !child_upd.is_some_and(|m| m.contains_key(ck))
-                                            && extract_fk_tuple(r, &fk.columns)
-                                                .is_some_and(|t| removed_tuples.contains(&t))
+                                            && extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
+                                                fk_tuple_in_collated(
+                                                    &removed_tuples,
+                                                    &t,
+                                                    &fk.columns,
+                                                    &child_schema.columns,
+                                                )
+                                            })
                                     })
                                 };
                                 if in_new || in_unchanged {
@@ -23862,7 +25001,14 @@ fn plan_and_lock_update_fks_concurrent(
                                         continue;
                                     };
                                     let Some((_, new_parent_vals)) =
-                                        transitions.iter().find(|(ot, _)| *ot == cur_tuple)
+                                        transitions.iter().find(|(ot, _)| {
+                                            fk_tuple_eq_collated(
+                                                ot,
+                                                &cur_tuple,
+                                                &fk.columns,
+                                                &child_schema.columns,
+                                            )
+                                        })
                                     else {
                                         continue;
                                     };
@@ -24108,9 +25254,14 @@ fn plan_and_lock_update_fks_concurrent(
                                 continue;
                             };
                             let exists = if let Some(ru) = ref_upd {
-                                let in_new = ru
-                                    .values()
-                                    .any(|(_, r)| row_matches_fk_tuple(r, &pcol_indices, &tuple));
+                                let in_new = ru.values().any(|(_, r)| {
+                                    row_matches_fk_tuple_collated(
+                                        r,
+                                        &pcol_indices,
+                                        &ref_schema.columns,
+                                        &tuple,
+                                    )
+                                });
                                 let in_unchanged = if in_new {
                                     false
                                 } else {
@@ -24127,7 +25278,12 @@ fn plan_and_lock_update_fks_concurrent(
                                     cached_ref_rows.as_ref().expect("loaded").iter().any(
                                         |(k, r)| {
                                             !ru.contains_key(k)
-                                                && row_matches_fk_tuple(r, &pcol_indices, &tuple)
+                                                && row_matches_fk_tuple_collated(
+                                                    r,
+                                                    &pcol_indices,
+                                                    &ref_schema.columns,
+                                                    &tuple,
+                                                )
                                         },
                                     )
                                 };
@@ -24257,7 +25413,12 @@ fn plan_multi_delete_with_fks_concurrent(
                     let Some(tuple) = extract_fk_tuple(prow, &pcol_indices) else {
                         continue;
                     };
-                    if removed_tuples.contains(&tuple) {
+                    if fk_tuple_in_collated(
+                        &removed_tuples,
+                        &tuple,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    ) {
                         continue;
                     }
                     let still_in_parent = if parent_schema.pk_cols() == pcol_indices.as_slice() {
@@ -24280,7 +25441,12 @@ fn plan_multi_delete_with_fks_concurrent(
                             .iter()
                             .any(|(k, r)| {
                                 !psched.is_some_and(|s| s.contains(k))
-                                    && row_matches_fk_tuple(r, &pcol_indices, &tuple)
+                                    && row_matches_fk_tuple_collated(
+                                        r,
+                                        &pcol_indices,
+                                        &parent_schema.columns,
+                                        &tuple,
+                                    )
                             })
                     };
                     if !still_in_parent {
@@ -24310,7 +25476,12 @@ fn plan_multi_delete_with_fks_concurrent(
                         .map(|(_, nr)| nr)
                         .unwrap_or(&orig_crow);
                     if let Some(ct) = extract_fk_tuple(cur_row, &fk.columns)
-                        && removed_tuples.contains(&ct)
+                        && fk_tuple_in_collated(
+                            &removed_tuples,
+                            &ct,
+                            &fk.columns,
+                            &child_schema.columns,
+                        )
                     {
                         child_matches.push((ck, orig_crow));
                     }
@@ -24445,7 +25616,12 @@ fn plan_multi_delete_with_fks_concurrent(
                         let pupd = set_null_map.get(&upd_parent_key).map(|(_, m)| m);
                         let mut removed_tuples: Vec<Vec<Value>> = Vec::new();
                         for (old_tuple, _) in &transitions {
-                            if removed_tuples.contains(old_tuple) {
+                            if fk_tuple_in_collated(
+                                &removed_tuples,
+                                old_tuple,
+                                &pcol_indices,
+                                &parent_schema.columns,
+                            ) {
                                 continue;
                             }
                             let still_in_parent =
@@ -24458,7 +25634,12 @@ fn plan_multi_delete_with_fks_concurrent(
                                             .and_then(|m| m.get(pk))
                                             .map(|(_, nr)| nr)
                                             .unwrap_or(orig_r);
-                                        row_matches_fk_tuple(cur_r, &pcol_indices, old_tuple)
+                                        row_matches_fk_tuple_collated(
+                                            cur_r,
+                                            &pcol_indices,
+                                            &parent_schema.columns,
+                                            old_tuple,
+                                        )
                                     },
                                 );
                             if !still_in_parent {
@@ -24486,8 +25667,14 @@ fn plan_multi_delete_with_fks_concurrent(
                                 .and_then(|m| m.get(ck))
                                 .map(|(_, nr)| nr)
                                 .unwrap_or(orig_r);
-                            extract_fk_tuple(cur_r, &fk.columns)
-                                .is_some_and(|t| removed_tuples.contains(&t))
+                            extract_fk_tuple(cur_r, &fk.columns).is_some_and(|t| {
+                                fk_tuple_in_collated(
+                                    &removed_tuples,
+                                    &t,
+                                    &fk.columns,
+                                    &gc_schema.columns,
+                                )
+                            })
                         });
                         if has_ref {
                             return Err(SqlError::cannot_delete_or_update_parent_row(
@@ -24522,9 +25709,14 @@ fn plan_multi_delete_with_fks_concurrent(
                             let Some(cur_tuple) = extract_fk_tuple(&cur_row, &fk.columns) else {
                                 continue;
                             };
-                            let Some((_, new_parent_vals)) =
-                                transitions.iter().find(|(ot, _)| *ot == cur_tuple)
-                            else {
+                            let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
+                                fk_tuple_eq_collated(
+                                    ot,
+                                    &cur_tuple,
+                                    &fk.columns,
+                                    &gc_schema.columns,
+                                )
+                            }) else {
                                 continue;
                             };
                             let mut next_row = cur_row.clone();
@@ -24605,6 +25797,7 @@ fn expr_contains_agg_or_window(expr: &Expr<'_>) -> bool {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::DefaultVal
         | ExprKind::Column { .. }
@@ -24617,6 +25810,8 @@ fn expr_contains_agg_or_window(expr: &Expr<'_>) -> bool {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -25739,6 +26934,7 @@ fn find_any_lock_in_expr(expr: &Expr<'_>) -> Option<SelectLockClause> {
         | ExprKind::DecLit(_)
         | ExprKind::StrLit(_)
         | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
         | ExprKind::Placeholder(_)
         | ExprKind::DefaultVal
         | ExprKind::Column { .. }
@@ -25749,6 +26945,8 @@ fn find_any_lock_in_expr(expr: &Expr<'_>) -> Option<SelectLockClause> {
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -26404,9 +27602,9 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                     let Some(cur_tuple) = extract_fk_tuple(&old_row, &fk.columns) else {
                         continue;
                     };
-                    let Some((_, new_parent_vals)) =
-                        transitions.iter().find(|(ot, _)| *ot == cur_tuple)
-                    else {
+                    let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
+                        fk_tuple_eq_collated(ot, &cur_tuple, &fk.columns, &child_schema.columns)
+                    }) else {
                         continue;
                     };
                     let mut new_row = old_row.clone();
@@ -26514,7 +27712,9 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                 let Some(new_tuple) = extract_fk_tuple(&u.new_row, &fk.columns) else {
                     continue;
                 };
-                if extract_fk_tuple(&u.old_row, &fk.columns).as_ref() == Some(&new_tuple) {
+                if extract_fk_tuple(&u.old_row, &fk.columns).is_some_and(|ot| {
+                    fk_tuple_eq_collated(&ot, &new_tuple, &fk.columns, &tbl.schema.columns)
+                }) {
                     continue;
                 }
                 if !parent_has_tuple_in_memory(
@@ -26566,7 +27766,12 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
                 if old_tuple != new_vals
-                    && !removed_tuples.contains(&old_tuple)
+                    && !fk_tuple_in_collated(
+                        &removed_tuples,
+                        &old_tuple,
+                        &pcol_indices,
+                        &parent_tbl.schema.columns,
+                    )
                     && !parent_has_tuple_in_memory(
                         tables,
                         parent_db,
@@ -26583,7 +27788,14 @@ fn verify_and_cascade_multi_update_fks_in_memory(
                 continue;
             }
             if child_tbl.rows.values().any(|r| {
-                extract_fk_tuple(r, &fk.columns).is_some_and(|t| removed_tuples.contains(&t))
+                extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
+                    fk_tuple_in_collated(
+                        &removed_tuples,
+                        &t,
+                        &fk.columns,
+                        &child_tbl.schema.columns,
+                    )
+                })
             }) {
                 return Err(SqlError::cannot_delete_or_update_parent_row(
                     &child_tbl.schema.name,
@@ -26705,9 +27917,9 @@ fn verify_and_cascade_multi_update_fks_persistent(
                     let Some(cur_tuple) = extract_fk_tuple(&old_row, &fk.columns) else {
                         continue;
                     };
-                    let Some((_, new_parent_vals)) =
-                        transitions.iter().find(|(ot, _)| *ot == cur_tuple)
-                    else {
+                    let Some((_, new_parent_vals)) = transitions.iter().find(|(ot, _)| {
+                        fk_tuple_eq_collated(ot, &cur_tuple, &fk.columns, &child_schema.columns)
+                    }) else {
                         continue;
                     };
                     let mut new_row = old_row.clone();
@@ -26814,7 +28026,9 @@ fn verify_and_cascade_multi_update_fks_persistent(
                 let Some(new_tuple) = extract_fk_tuple(&u.new_row, &fk.columns) else {
                     continue;
                 };
-                if extract_fk_tuple(&u.old_row, &fk.columns).as_ref() == Some(&new_tuple) {
+                if extract_fk_tuple(&u.old_row, &fk.columns).is_some_and(|ot| {
+                    fk_tuple_eq_collated(&ot, &new_tuple, &fk.columns, &schema.columns)
+                }) {
                     continue;
                 }
                 if !parent_has_tuple_persistent(
@@ -26876,7 +28090,12 @@ fn verify_and_cascade_multi_update_fks_persistent(
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
                 if old_tuple != new_vals
-                    && !removed_tuples.contains(&old_tuple)
+                    && !fk_tuple_in_collated(
+                        &removed_tuples,
+                        &old_tuple,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    )
                     && !parent_has_tuple_persistent(
                         store,
                         Some(&*overlay),
@@ -26896,7 +28115,9 @@ fn verify_and_cascade_multi_update_fks_persistent(
                 .scan_rows_in_tx(Some(&*overlay), child_key)
                 .map_err(SqlError::from)?;
             if child_rows.iter().any(|(_, r)| {
-                extract_fk_tuple(r, &fk.columns).is_some_and(|t| removed_tuples.contains(&t))
+                extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
+                    fk_tuple_in_collated(&removed_tuples, &t, &fk.columns, &child_schema.columns)
+                })
             }) {
                 return Err(SqlError::cannot_delete_or_update_parent_row(
                     &child_schema.name,
@@ -27286,7 +28507,9 @@ fn apply_and_verify_multi_update_fks_concurrent(
                 let Some(new_tuple) = extract_fk_tuple(&u.new_row, &fk.columns) else {
                     continue;
                 };
-                if extract_fk_tuple(&u.old_row, &fk.columns).as_ref() == Some(&new_tuple) {
+                if extract_fk_tuple(&u.old_row, &fk.columns).is_some_and(|ot| {
+                    fk_tuple_eq_collated(&ot, &new_tuple, &fk.columns, &schema.columns)
+                }) {
                     continue;
                 }
                 if !parent_has_tuple_concurrent(
@@ -27333,7 +28556,12 @@ fn apply_and_verify_multi_update_fks_concurrent(
                 let new_vals: Vec<Value> =
                     pcol_indices.iter().map(|&i| u.new_row[i].clone()).collect();
                 if old_tuple != new_vals
-                    && !removed_tuples.contains(&old_tuple)
+                    && !fk_tuple_in_collated(
+                        &removed_tuples,
+                        &old_tuple,
+                        &pcol_indices,
+                        &parent_schema.columns,
+                    )
                     && !parent_has_tuple_concurrent(
                         &mut cat,
                         tx,
@@ -27358,7 +28586,9 @@ fn apply_and_verify_multi_update_fks_concurrent(
                 &tx.write_buf,
             )?;
             if child_rows.iter().any(|(_, r)| {
-                extract_fk_tuple(r, &fk.columns).is_some_and(|t| removed_tuples.contains(&t))
+                extract_fk_tuple(r, &fk.columns).is_some_and(|t| {
+                    fk_tuple_in_collated(&removed_tuples, &t, &fk.columns, &child_schema.columns)
+                })
             }) {
                 return Err(SqlError::cannot_delete_or_update_parent_row(
                     &child_schema.name,
@@ -27399,6 +28629,7 @@ fn exec_multi_update_in_memory(
             tables,
             views,
             databases,
+            None,
             default_db,
             Some(ctx),
             user_filter,
@@ -28216,6 +29447,7 @@ fn exec_multi_delete_in_memory(
             tables,
             views,
             databases,
+            None,
             default_db,
             Some(ctx),
             user_filter,
@@ -29545,7 +30777,7 @@ mod tests {
                 "SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'",
                 "SET SESSION time_zone = '+02:00'",
                 "SET NAMES latin1",
-                "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci",
+                "SET NAMES utf8mb4 COLLATE utf8mb4_bogus_ci",
                 "SET SESSION autocommit = 2",
                 "SET SESSION autocommit = 'bogus'",
             ] {

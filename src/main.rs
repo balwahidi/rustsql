@@ -893,6 +893,9 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowWarnings
         | Statement::ShowCreateTable(_)
         | Statement::ShowCreateView(_)
+        | Statement::ShowCreateDatabase(_)
+        | Statement::ShowCollation { .. }
+        | Statement::ShowCharset { .. }
         | Statement::DescribeTable { .. }
         | Statement::ShowIndexes { .. }
         | Statement::ShowDatabases { .. }
@@ -905,6 +908,7 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowTables { .. }
         | Statement::ShowProcesslist { .. } => true,
         Statement::CreateDatabase { .. }
+        | Statement::AlterDatabase { .. }
         | Statement::DropDatabase { .. }
         | Statement::CreateTable(_)
         | Statement::DropTable { .. }

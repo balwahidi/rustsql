@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::collation::Collation;
 use crate::error::{Span, SqlError};
 use crate::storage::format::{
     DecodedLocator, StorageError, decode_secondary_index_key, encode_u64_key, next_prefix_key,
@@ -23,7 +24,10 @@ use crate::storage::{
     CatalogEntry, KeyedRow, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
     build_secondary_index_key, encode_raw_pk, select_layout_mode,
 };
-use crate::types::{ColumnMeta, ColumnType, Value, format_date, format_datetime};
+use crate::types::{
+    ColumnMeta, ColumnType, Value, bit_to_be_bytes, format_date, format_datetime, format_time,
+    format_time_fsp,
+};
 
 /// Mutable borrows of an in-memory catalog's table and view maps.
 pub type InMemoryTablesAndViewsMut<'a> = (
@@ -42,6 +46,147 @@ pub struct ColumnDef {
     pub auto_increment: bool,
     pub default_current_timestamp: bool,
     pub default_current_timestamp_fsp: u8,
+    pub collation: Collation,
+    pub zerofill: bool,
+    pub display_width: Option<u8>,
+    pub enum_values: Vec<String>,
+}
+
+impl ColumnDef {
+    /// Renders the SQL data type specification for this column (used by `SHOW CREATE TABLE`,
+    /// `DESCRIBE`, and `INFORMATION_SCHEMA.COLUMNS`).
+    pub fn render_type_sql(&self) -> String {
+        let width_suffix = |w: Option<u8>| match w {
+            Some(n) if self.zerofill => format!("({n})"),
+            _ => String::new(),
+        };
+        let unsigned_zf = |base: &str, is_unsigned: bool| -> String {
+            let mut s = base.to_owned();
+            if self.zerofill {
+                s.push_str(&width_suffix(self.display_width));
+            }
+            if is_unsigned {
+                s.push_str(" unsigned");
+            }
+            if self.zerofill {
+                s.push_str(" zerofill");
+            }
+            s
+        };
+        match self.col_type {
+            ColumnType::TinyInt => "tinyint".to_owned(),
+            ColumnType::TinyIntUnsigned => unsigned_zf("tinyint", true),
+            ColumnType::SmallInt => "smallint".to_owned(),
+            ColumnType::SmallIntUnsigned => unsigned_zf("smallint", true),
+            ColumnType::MediumInt => "mediumint".to_owned(),
+            ColumnType::MediumIntUnsigned => unsigned_zf("mediumint", true),
+            ColumnType::Int => "int".to_owned(),
+            ColumnType::IntUnsigned => unsigned_zf("int", true),
+            ColumnType::BigInt => "bigint".to_owned(),
+            ColumnType::BigIntUnsigned => unsigned_zf("bigint", true),
+            ColumnType::Float => {
+                if self.zerofill {
+                    "float unsigned zerofill".to_owned()
+                } else {
+                    "float".to_owned()
+                }
+            }
+            ColumnType::Double => {
+                if self.zerofill {
+                    "double unsigned zerofill".to_owned()
+                } else {
+                    "double".to_owned()
+                }
+            }
+            ColumnType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
+            ColumnType::Date => "date".to_owned(),
+            ColumnType::DateTime => {
+                let fsp = if self.default_current_timestamp {
+                    self.temporal_fsp.max(self.default_current_timestamp_fsp)
+                } else {
+                    self.temporal_fsp
+                };
+                if fsp > 0 {
+                    format!("datetime({fsp})")
+                } else {
+                    "datetime".to_owned()
+                }
+            }
+            ColumnType::Timestamp => {
+                let fsp = if self.default_current_timestamp {
+                    self.temporal_fsp.max(self.default_current_timestamp_fsp)
+                } else {
+                    self.temporal_fsp
+                };
+                if fsp > 0 {
+                    format!("timestamp({fsp})")
+                } else {
+                    "timestamp".to_owned()
+                }
+            }
+            ColumnType::Time => {
+                let fsp = self.temporal_fsp.min(6);
+                if fsp > 0 {
+                    format!("time({fsp})")
+                } else {
+                    "time".to_owned()
+                }
+            }
+            ColumnType::Year => "year".to_owned(),
+            ColumnType::Bit(w) => format!("bit({w})"),
+            ColumnType::Char(n) => format!("char({n})"),
+            ColumnType::Varchar(n) => format!("varchar({n})"),
+            ColumnType::Text => "text".to_owned(),
+            ColumnType::Enum => {
+                let members = self
+                    .enum_values
+                    .iter()
+                    .map(|m| format!("'{}'", m.replace('\'', "''").replace('\\', "\\\\")))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("enum({members})")
+            }
+            ColumnType::Set => {
+                let members = self
+                    .enum_values
+                    .iter()
+                    .map(|m| format!("'{}'", m.replace('\'', "''").replace('\\', "\\\\")))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("set({members})")
+            }
+            ColumnType::Json => "json".to_owned(),
+            ColumnType::Blob => "blob".to_owned(),
+            ColumnType::VarBinary(n) => format!("varbinary({n})"),
+            ColumnType::Binary(n) => format!("binary({n})"),
+        }
+    }
+
+    /// Formats a `Value` for display in the text wire protocol, applying `TIME(fsp)` and
+    /// `ZEROFILL` formatting where declared on this column.
+    pub fn format_value_text(&self, val: &Value) -> String {
+        match val {
+            Value::Time(us) => format_time_fsp(*us, self.temporal_fsp.min(6)),
+            Value::UInt(u) if self.zerofill => {
+                if let Some(w) = self.display_width {
+                    format!("{u:0width$}", width = w as usize)
+                } else {
+                    u.to_string()
+                }
+            }
+            Value::Bit { value, width } => {
+                let bytes = bit_to_be_bytes(*value, *width);
+                let mut out = String::with_capacity(2 + bytes.len() * 2);
+                out.push_str("0x");
+                for b in bytes {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{b:02X}");
+                }
+                out
+            }
+            _ => val.to_string(),
+        }
+    }
 }
 
 /// Definition of a secondary or unique index on a table.
@@ -335,12 +480,23 @@ pub fn format_sql_literal(val: &Value) -> String {
     match val {
         Value::Null => "NULL".to_owned(),
         Value::TinyInt(v) => v.to_string(),
+        Value::SmallInt(v) => v.to_string(),
         Value::Int(v) => v.to_string(),
         Value::BigInt(v) => v.to_string(),
+        Value::UInt(v) => v.to_string(),
+        Value::Float32(v) => format!("{}", crate::types::normalize_f32(*v)),
         Value::Float(v) => format!("{}", crate::types::normalize_f64(*v)),
         Value::Decimal(d) => d.to_string(),
         Value::Date(d) => format!("'{}'", format_date(*d)),
         Value::DateTime(us) => format!("'{}'", format_datetime(*us)),
+        Value::Time(us) => format!("'{}'", format_time(*us)),
+        Value::Year(y) => format!("{y:04}"),
+        Value::Bit { value, width } => {
+            let w = (*width).clamp(1, 64) as usize;
+            format!("b'{value:0w$b}'")
+        }
+        Value::Enum { label, .. } => escape_sql_str(label),
+        Value::Set { label, .. } => escape_sql_str(label),
         Value::Text(s) => escape_sql_str(s),
         Value::Json(s) => escape_sql_str(s),
         Value::Bytes(b) => {
@@ -374,6 +530,8 @@ pub struct TableSchema {
     pub foreign_keys: Vec<ForeignKeyDef>,
     /// Enforced `CHECK (expr)` constraints on this table.
     pub check_constraints: Vec<CheckConstraintDef>,
+    /// Table-level default collation (`Collation::Utf8mb4Bin` for V1–V7 compat).
+    pub default_collation: Collation,
 }
 
 impl TableSchema {
@@ -439,13 +597,40 @@ impl TableSchema {
     /// Builds MySQL-compatible column metadata for column `idx`.
     pub fn column_meta(&self, idx: usize) -> ColumnMeta {
         let col = &self.columns[idx];
-        ColumnMeta::new(
+        let mut meta = ColumnMeta::new(
             col.name.clone(),
             self.name.clone(),
             col.col_type,
             col.not_null,
             col.primary_key,
-        )
+        );
+        if col.col_type.is_text_like() {
+            meta.collation_id = col.collation.wire_id();
+        } else if col.col_type == ColumnType::Json {
+            meta.collation_id = Collation::Utf8mb4Bin.wire_id();
+        }
+        meta.unsigned = col.col_type.is_unsigned() || col.zerofill;
+        meta.zerofill = col.zerofill;
+        meta.display_width = col.display_width;
+        meta.auto_increment = col.auto_increment;
+        if matches!(
+            col.col_type,
+            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+        ) {
+            meta.decimals = col.temporal_fsp;
+        }
+        if matches!(
+            col.col_type,
+            ColumnType::DateTime | ColumnType::Timestamp | ColumnType::Time
+        ) {
+            let fsp = if col.default_current_timestamp {
+                col.temporal_fsp.max(col.default_current_timestamp_fsp)
+            } else {
+                col.temporal_fsp
+            };
+            meta.decimals = fsp.min(6);
+        }
+        meta
     }
 
     /// Renders a valid MySQL `CREATE TABLE` DDL statement for `SHOW CREATE TABLE`.
@@ -478,44 +663,17 @@ impl TableSchema {
                 + 1,
         );
         for (idx, col) in self.columns.iter().enumerate() {
-            let type_sql = match col.col_type {
-                ColumnType::TinyInt => "tinyint".to_owned(),
-                ColumnType::Int => "int".to_owned(),
-                ColumnType::BigInt => "bigint".to_owned(),
-                ColumnType::Double => "double".to_owned(),
-                ColumnType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
-                ColumnType::Date => "date".to_owned(),
-                ColumnType::DateTime => {
-                    let fsp = if col.default_current_timestamp {
-                        col.temporal_fsp.max(col.default_current_timestamp_fsp)
-                    } else {
-                        col.temporal_fsp
-                    };
-                    if fsp > 0 {
-                        format!("datetime({fsp})")
-                    } else {
-                        "datetime".to_owned()
-                    }
-                }
-                ColumnType::Timestamp => {
-                    let fsp = if col.default_current_timestamp {
-                        col.temporal_fsp.max(col.default_current_timestamp_fsp)
-                    } else {
-                        col.temporal_fsp
-                    };
-                    if fsp > 0 {
-                        format!("timestamp({fsp})")
-                    } else {
-                        "timestamp".to_owned()
-                    }
-                }
-                ColumnType::Varchar(n) => format!("varchar({n})"),
-                ColumnType::Text => "text".to_owned(),
-                ColumnType::Json => "json".to_owned(),
-                ColumnType::Blob => "blob".to_owned(),
-                ColumnType::VarBinary(n) => format!("varbinary({n})"),
-                ColumnType::Binary(n) => format!("binary({n})"),
-            };
+            let type_sql = col.render_type_sql();
+            let collate_sql =
+                if col.col_type.is_text_like() && (col.collation != self.default_collation) {
+                    format!(
+                        " CHARACTER SET {} COLLATE {}",
+                        col.collation.charset_name(),
+                        col.collation.name()
+                    )
+                } else {
+                    String::new()
+                };
             let null_sql = if col.not_null { " NOT NULL" } else { "" };
             let default_sql = if col.default_current_timestamp {
                 let eff_fsp = col.temporal_fsp.max(col.default_current_timestamp_fsp);
@@ -536,7 +694,7 @@ impl TableSchema {
                 ""
             };
             lines.push(format!(
-                "  {} {type_sql}{null_sql}{default_sql}{auto_inc_sql}",
+                "  {} {type_sql}{collate_sql}{null_sql}{default_sql}{auto_inc_sql}",
                 quote_ident(&col.name)
             ));
         }
@@ -610,8 +768,17 @@ impl TableSchema {
         } else {
             String::new()
         };
+        let charset_tail = if self.default_collation != Collation::Utf8mb4Bin {
+            format!(
+                " DEFAULT CHARSET={} COLLATE={}",
+                self.default_collation.charset_name(),
+                self.default_collation.name()
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "CREATE TABLE {} (\n{}\n){auto_inc_tail}",
+            "CREATE TABLE {} (\n{}\n){auto_inc_tail}{charset_tail}",
             quote_ident(&self.name),
             lines.join(",\n")
         )
@@ -754,10 +921,8 @@ impl Table {
             for (raw_pk, rid) in map.range::<[u8], _>((lo, hi)) {
                 if covering_only && let Some(pk_col) = self.schema.pk_index {
                     let mut row = vec![Value::Null; self.schema.columns.len()];
-                    row[pk_col] = crate::storage::decode_raw_pk(
-                        self.schema.columns[pk_col].col_type,
-                        raw_pk,
-                    )?;
+                    row[pk_col] =
+                        crate::storage::decode_raw_pk(&self.schema.columns[pk_col], raw_pk)?;
                     out.push(row);
                 } else if let Some(row) = self.rows.get(rid.as_slice()) {
                     out.push(row.clone());
@@ -799,10 +964,8 @@ impl Table {
         }
         let idx_def = &self.schema.indexes[idx_pos];
         let tree = &self.secondary_indexes[idx_pos];
-        let clustered_pk_type = if self.layout_mode == TableLayoutMode::Clustered {
-            self.schema
-                .pk_index
-                .map(|c| self.schema.columns[c].col_type)
+        let clustered_pk_col = if self.layout_mode == TableLayoutMode::Clustered {
+            self.schema.pk_index.map(|c| &self.schema.columns[c])
         } else {
             None
         };
@@ -812,7 +975,7 @@ impl Table {
                 key,
                 &self.schema.columns,
                 &idx_def.columns,
-                clustered_pk_type,
+                clustered_pk_col,
             )?;
             if covering_only {
                 let mut row = vec![Value::Null; self.schema.columns.len()];
@@ -873,10 +1036,8 @@ impl Table {
             return Ok(None);
         };
         let idx_def = &self.schema.indexes[idx_pos];
-        let clustered_pk_type = if self.layout_mode == TableLayoutMode::Clustered {
-            self.schema
-                .pk_index
-                .map(|c| self.schema.columns[c].col_type)
+        let clustered_pk_col = if self.layout_mode == TableLayoutMode::Clustered {
+            self.schema.pk_index.map(|c| &self.schema.columns[c])
         } else {
             None
         };
@@ -884,7 +1045,7 @@ impl Table {
             sec_key,
             &self.schema.columns,
             &idx_def.columns,
-            clustered_pk_type,
+            clustered_pk_col,
         )?;
         match loc {
             DecodedLocator::Clustered { raw_pk, .. } => Ok(Some(raw_pk)),
@@ -966,10 +1127,8 @@ impl Table {
         }
         let idx_def = &self.schema.indexes[idx_pos];
         let tree = &self.secondary_indexes[idx_pos];
-        let clustered_pk_type = if self.layout_mode == TableLayoutMode::Clustered {
-            self.schema
-                .pk_index
-                .map(|c| self.schema.columns[c].col_type)
+        let clustered_pk_col = if self.layout_mode == TableLayoutMode::Clustered {
+            self.schema.pk_index.map(|c| &self.schema.columns[c])
         } else {
             None
         };
@@ -979,7 +1138,7 @@ impl Table {
                 key,
                 &self.schema.columns,
                 &idx_def.columns,
-                clustered_pk_type,
+                clustered_pk_col,
             )?;
             let primary_key: &[u8] = match &loc {
                 DecodedLocator::Clustered { raw_pk, .. } => raw_pk.as_slice(),
@@ -1457,6 +1616,7 @@ enum CatalogInner {
         tables: BTreeMap<String, Table>,
         views: BTreeMap<String, ViewDef>,
         databases: BTreeSet<String>,
+        database_collations: BTreeMap<String, Collation>,
         default_db: Option<String>,
         databases_explicit: bool,
         next_table_id: u32,
@@ -1509,6 +1669,7 @@ impl Catalog {
                 tables: BTreeMap::new(),
                 views: BTreeMap::new(),
                 databases,
+                database_collations: BTreeMap::new(),
                 default_db: None,
                 databases_explicit: false,
                 next_table_id: 1,
@@ -1968,18 +2129,95 @@ impl Catalog {
         }
     }
 
-    /// Creates a new database in an in-memory or persistent owned catalog.
-    /// Returns `Ok(true)` if created, `Ok(false)` if it already existed and `if_not_exists` is true.
+    pub fn in_memory_database_collations(&self) -> Option<&BTreeMap<String, Collation>> {
+        match &self.inner {
+            CatalogInner::InMemory {
+                database_collations,
+                ..
+            } => Some(database_collations),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    /// Returns the default collation for `db` (`Collation::Utf8mb4Bin` if unspecified).
+    pub fn database_collation(&self, db: &str) -> Collation {
+        match &self.inner {
+            CatalogInner::InMemory {
+                databases,
+                database_collations,
+                ..
+            } => {
+                let key = resolve_database_in_set(databases, db).unwrap_or(db);
+                database_collations
+                    .get(key)
+                    .copied()
+                    .or_else(|| {
+                        database_collations
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(db))
+                            .map(|(_, &c)| c)
+                    })
+                    .unwrap_or(Collation::Utf8mb4Bin)
+            }
+            CatalogInner::Persistent(store) => store.database_collation(db),
+        }
+    }
+
+    /// Updates the default collation for an existing database.
+    pub fn set_database_collation(
+        &mut self,
+        db: &str,
+        collation: Collation,
+        span: Option<Span>,
+    ) -> Result<(), SqlError> {
+        match &mut self.inner {
+            CatalogInner::InMemory {
+                databases,
+                database_collations,
+                databases_explicit,
+                ..
+            } => {
+                let canonical = resolve_database_in_set(databases, db)
+                    .map(str::to_owned)
+                    .ok_or_else(|| SqlError::unknown_database(db, span))?;
+                if collation == Collation::Utf8mb4Bin {
+                    database_collations.remove(&canonical);
+                } else {
+                    database_collations.insert(canonical, collation);
+                }
+                *databases_explicit = true;
+                Ok(())
+            }
+            CatalogInner::Persistent(store) => store
+                .set_database_collation(db, collation)
+                .map_err(SqlError::from),
+        }
+    }
+
+    /// Creates a new database in an in-memory or persistent owned catalog with default collation.
     pub fn create_database(
         &mut self,
         db: &str,
         if_not_exists: bool,
         span: Option<Span>,
     ) -> Result<bool, SqlError> {
+        self.create_database_with_collation(db, if_not_exists, Collation::Utf8mb4Bin, span)
+    }
+
+    /// Creates a new database with an explicit default collation.
+    /// Returns `Ok(true)` if created, `Ok(false)` if it already existed and `if_not_exists` is true.
+    pub fn create_database_with_collation(
+        &mut self,
+        db: &str,
+        if_not_exists: bool,
+        collation: Collation,
+        span: Option<Span>,
+    ) -> Result<bool, SqlError> {
         validate_database_name(db, span)?;
         match &mut self.inner {
             CatalogInner::InMemory {
                 databases,
+                database_collations,
                 databases_explicit,
                 ..
             } => {
@@ -1990,6 +2228,9 @@ impl Catalog {
                     return Err(SqlError::database_exists(db, span));
                 }
                 databases.insert(db.to_owned());
+                if collation != Collation::Utf8mb4Bin {
+                    database_collations.insert(db.to_owned(), collation);
+                }
                 *databases_explicit = true;
                 Ok(true)
             }
@@ -2000,7 +2241,9 @@ impl Catalog {
                     }
                     return Err(SqlError::database_exists(db, span));
                 }
-                store.create_database(db).map_err(SqlError::from)?;
+                store
+                    .create_database_with_collation(db, collation)
+                    .map_err(SqlError::from)?;
                 Ok(true)
             }
         }
@@ -2020,6 +2263,7 @@ impl Catalog {
             tables,
             views,
             databases,
+            database_collations,
             default_db,
             databases_explicit,
             ..
@@ -2071,6 +2315,7 @@ impl Catalog {
             views.remove(&vk);
         }
         databases.remove(&canonical_db);
+        database_collations.remove(&canonical_db);
         *databases_explicit = true;
         Ok((Some(canonical_db), dropped_tids))
     }
@@ -2903,6 +3148,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "ts0".to_owned(),
@@ -2913,6 +3162,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: true,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "ts3".to_owned(),
@@ -2923,6 +3176,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: true,
                     default_current_timestamp_fsp: 3,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "ts6".to_owned(),
@@ -2933,6 +3190,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: true,
                     default_current_timestamp_fsp: 6,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "plain_dt3".to_owned(),
@@ -2943,6 +3204,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
             ],
             pk_index: Some(0),
@@ -2951,6 +3216,7 @@ mod tests {
             column_defaults: vec![None, None, None, None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: Collation::Utf8mb4Bin,
         };
         let ddl = schema.render_create_table_ddl_with_auto_inc(true, None);
         assert!(

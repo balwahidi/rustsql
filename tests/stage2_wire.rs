@@ -449,7 +449,7 @@ fn wire_handshake_first_script_failures_and_reconnect() {
     assert_eq!(columns[0].table, "");
     assert_eq!(columns[0].name, "1");
     assert_eq!(columns[0].charset, CHARSET_BINARY);
-    assert_eq!(columns[0].column_length, 2);
+    assert_eq!(columns[0].column_length, 20);
     assert_eq!(columns[0].col_type, MYSQL_TYPE_LONGLONG);
     assert_eq!(columns[0].flags, FIELD_FLAG_NOT_NULL | FIELD_FLAG_NUM);
     assert_eq!(rows, vec![vec![Some("1".to_owned())]]);
@@ -1082,7 +1082,7 @@ fn wire_startup_session_queries_and_strict_mode_rejections() {
         "SET SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION'",
         "SET SESSION time_zone = '+02:00'",
         "SET NAMES latin1",
-        "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci",
+        "SET NAMES utf8mb4 COLLATE utf8mb4_bogus_ci",
         "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
         "SET SESSION autocommit = 2",
         "SET SESSION autocommit = 'bogus'",

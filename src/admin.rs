@@ -1066,6 +1066,38 @@ fn hash_value(hasher: &mut Sha256, val: &Value) {
             hasher.update((b.len() as u32).to_le_bytes());
             hasher.update(b);
         }
+        Value::SmallInt(v) => {
+            hasher.update([11u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        Value::UInt(v) => {
+            hasher.update([12u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        Value::Float32(v) => {
+            hasher.update([13u8]);
+            hasher.update(crate::types::normalize_f32(*v).to_bits().to_le_bytes());
+        }
+        Value::Time(us) => {
+            hasher.update([14u8]);
+            hasher.update(us.to_le_bytes());
+        }
+        Value::Year(y) => {
+            hasher.update([15u8]);
+            hasher.update(y.to_le_bytes());
+        }
+        Value::Bit { value, width } => {
+            hasher.update([16u8, *width]);
+            hasher.update(value.to_le_bytes());
+        }
+        Value::Enum { idx, .. } => {
+            hasher.update([17u8]);
+            hasher.update(idx.to_le_bytes());
+        }
+        Value::Set { bits, .. } => {
+            hasher.update([18u8]);
+            hasher.update(bits.to_le_bytes());
+        }
     }
 }
 
@@ -1105,6 +1137,23 @@ fn hash_logical_schema_v1(schema: &TableSchema) -> String {
                 h.update([14u8]);
                 h.update(n.to_le_bytes());
             }
+            ColumnType::TinyIntUnsigned => h.update([15u8, 0, 0, 0, 0]),
+            ColumnType::SmallInt => h.update([16u8, 0, 0, 0, 0]),
+            ColumnType::SmallIntUnsigned => h.update([17u8, 0, 0, 0, 0]),
+            ColumnType::MediumInt => h.update([18u8, 0, 0, 0, 0]),
+            ColumnType::MediumIntUnsigned => h.update([19u8, 0, 0, 0, 0]),
+            ColumnType::IntUnsigned => h.update([20u8, 0, 0, 0, 0]),
+            ColumnType::BigIntUnsigned => h.update([21u8, 0, 0, 0, 0]),
+            ColumnType::Float => h.update([22u8, 0, 0, 0, 0]),
+            ColumnType::Char(n) => {
+                h.update([23u8]);
+                h.update(n.to_le_bytes());
+            }
+            ColumnType::Time => h.update([24u8, 0, 0, 0, 0]),
+            ColumnType::Year => h.update([25u8, 0, 0, 0, 0]),
+            ColumnType::Bit(w) => h.update([26u8, w, 0, 0, 0]),
+            ColumnType::Enum => h.update([27u8, 0, 0, 0, 0]),
+            ColumnType::Set => h.update([28u8, 0, 0, 0, 0]),
         }
         h.update([u8::from(col.not_null), u8::from(col.primary_key)]);
         match schema.column_default(idx) {
@@ -1164,6 +1213,39 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
                 h.update([14u8]);
                 h.update(n.to_le_bytes());
             }
+            ColumnType::TinyIntUnsigned => h.update([15u8, 0, 0, 0, 0]),
+            ColumnType::SmallInt => h.update([16u8, 0, 0, 0, 0]),
+            ColumnType::SmallIntUnsigned => h.update([17u8, 0, 0, 0, 0]),
+            ColumnType::MediumInt => h.update([18u8, 0, 0, 0, 0]),
+            ColumnType::MediumIntUnsigned => h.update([19u8, 0, 0, 0, 0]),
+            ColumnType::IntUnsigned => h.update([20u8, 0, 0, 0, 0]),
+            ColumnType::BigIntUnsigned => h.update([21u8, 0, 0, 0, 0]),
+            ColumnType::Float => h.update([22u8, 0, 0, 0, 0]),
+            ColumnType::Char(n) => {
+                h.update([23u8]);
+                h.update(n.to_le_bytes());
+            }
+            ColumnType::Time => h.update([24u8, col.temporal_fsp.min(6), 0, 0, 0]),
+            ColumnType::Year => h.update([25u8, 0, 0, 0, 0]),
+            ColumnType::Bit(w) => h.update([26u8, w, 0, 0, 0]),
+            ColumnType::Enum => h.update([27u8, 0, 0, 0, 0]),
+            ColumnType::Set => h.update([28u8, 0, 0, 0, 0]),
+        }
+        if col.col_type.is_text_like() && col.collation != crate::collation::Collation::Utf8mb4Bin {
+            h.update(b"COLL");
+            h.update(col.collation.wire_id().to_le_bytes());
+        }
+        if col.zerofill {
+            h.update(b"ZF");
+            h.update([col.display_width.unwrap_or(0)]);
+        }
+        if !col.enum_values.is_empty() {
+            h.update(b"ENUM");
+            h.update((col.enum_values.len() as u32).to_le_bytes());
+            for m in &col.enum_values {
+                h.update((m.len() as u32).to_le_bytes());
+                h.update(m.as_bytes());
+            }
         }
         h.update([
             u8::from(col.not_null),
@@ -1197,6 +1279,10 @@ fn hash_logical_schema(schema: &TableSchema) -> String {
         }
     }
 
+    if schema.default_collation != crate::collation::Collation::Utf8mb4Bin {
+        h.update(b"TCOLL");
+        h.update(schema.default_collation.wire_id().to_le_bytes());
+    }
     hash_schema_indexes_and_fks(&mut h, schema);
     hex_lower(&h.finalize())
 }
@@ -1354,8 +1440,22 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
     }
 
     let mut violations = Vec::new();
-    let mut parent_tuple_cache: HashMap<(String, Vec<String>), BTreeSet<Vec<Value>>> =
+    type FkTupleKey = Vec<Vec<u8>>;
+    let mut parent_tuple_cache: HashMap<(String, Vec<String>), BTreeSet<FkTupleKey>> =
         HashMap::new();
+    let fk_tuple_key = |vals: &[Value], cols: &[crate::catalog::ColumnDef]| -> Vec<Vec<u8>> {
+        vals.iter()
+            .zip(cols.iter())
+            .map(|(v, c)| match v {
+                Value::Text(s) => c.collation.sort_key(s).into_owned(),
+                other => {
+                    let mut h = Sha256::new();
+                    hash_value(&mut h, other);
+                    h.finalize().to_vec()
+                }
+            })
+            .collect()
+    };
 
     for (child_key, child_schema) in &schemas {
         if child_schema.foreign_keys.is_empty() {
@@ -1427,13 +1527,22 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
             }
 
             let cache_key = (parent_key.clone(), pcol_names.clone());
+            let parent_col_defs: Vec<crate::catalog::ColumnDef> = pcol_indices
+                .iter()
+                .map(|&i| parent_schema.columns[i].clone())
+                .collect();
+            let child_col_defs: Vec<crate::catalog::ColumnDef> = fk
+                .columns
+                .iter()
+                .map(|&i| child_schema.columns[i].clone())
+                .collect();
             if !parent_tuple_cache.contains_key(&cache_key) {
                 let parent_rows = scan_catalog_table_rows(catalog, parent_key)?;
                 let mut tuples = BTreeSet::new();
                 for r in parent_rows {
                     let tuple: Vec<Value> = pcol_indices.iter().map(|&i| r[i].clone()).collect();
                     if !tuple.iter().any(|v| matches!(v, Value::Null)) {
-                        tuples.insert(tuple);
+                        tuples.insert(fk_tuple_key(&tuple, &parent_col_defs));
                     }
                 }
                 parent_tuple_cache.insert(cache_key.clone(), tuples);
@@ -1447,7 +1556,7 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
                 if tuple.iter().any(|v| matches!(v, Value::Null)) {
                     continue;
                 }
-                if !parent_tuples.contains(&tuple) {
+                if !parent_tuples.contains(&fk_tuple_key(&tuple, &child_col_defs)) {
                     let orphan_val = tuple
                         .iter()
                         .map(ToString::to_string)
@@ -1532,6 +1641,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             user_vars: None,
             dml_target_db: Some(sim_db.as_str()),
             live_database: None,
+            database_collation: crate::collation::Collation::Utf8mb4Bin,
         };
 
         let step: Result<MigrationPreview, SqlError> = match action {
@@ -1558,12 +1668,13 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     auto_increment: col_ast.auto_increment,
                     default_current_timestamp: col_ast.default_current_timestamp,
                     default_current_timestamp_fsp: col_ast.default_current_timestamp_fsp,
+                    collation: col_ast.collation.unwrap_or(sim_schema.default_collation),
+                    zerofill: col_ast.zerofill,
+                    display_width: col_ast.display_width,
+                    enum_values: col_ast.enum_values.clone(),
                 };
                 if col_ast.auto_increment {
-                    if !matches!(
-                        col_ast.col_type,
-                        ColumnType::TinyInt | ColumnType::Int | ColumnType::BigInt
-                    ) {
+                    if !col_ast.col_type.is_integer() {
                         precheck_errors.push(format!(
                             "AUTO_INCREMENT column '{col_name}' must be an integer type"
                         ));
@@ -2685,6 +2796,45 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     affected_rows: 0,
                     estimated_rewrite_bytes: 0,
                     lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: true,
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::SetDefaultCollation(coll) => {
+                sim_schema.default_collation = *coll;
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation: format!("DEFAULT COLLATE {}", coll.name()),
+                    requires_table_rewrite: false,
+                    affected_rows: 0,
+                    estimated_rewrite_bytes: 0,
+                    lock_risk: LockRisk::MetadataOnly,
+                    warnings,
+                    safe_to_execute: true,
+                    precheck_errors,
+                })
+            }
+            AlterTableAction::ConvertToCharset { collation } => {
+                sim_schema.default_collation = *collation;
+                for col in &mut sim_schema.columns {
+                    if col.col_type.is_text_like() {
+                        col.collation = *collation;
+                    }
+                }
+                Ok(MigrationPreview {
+                    table: String::new(),
+                    operation: format!(
+                        "CONVERT TO CHARACTER SET utf8mb4 COLLATE {}",
+                        collation.name()
+                    ),
+                    requires_table_rewrite: true,
+                    affected_rows: row_count,
+                    estimated_rewrite_bytes: sim_rows
+                        .iter()
+                        .map(|r| crate::storage::format::encode_row(r).len() as u64)
+                        .sum(),
+                    lock_risk: LockRisk::ExclusiveTableRewrite,
                     warnings,
                     safe_to_execute: true,
                     precheck_errors,
@@ -5108,7 +5258,18 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
 
     if is_multi_db {
         for db in &databases {
-            let _ = writeln!(out, "CREATE DATABASE IF NOT EXISTS {};", quote_ident(db));
+            let db_coll = catalog.database_collation(db);
+            if db_coll != crate::collation::Collation::Utf8mb4Bin {
+                let _ = writeln!(
+                    out,
+                    "CREATE DATABASE IF NOT EXISTS {} DEFAULT CHARACTER SET {} COLLATE {};",
+                    quote_ident(db),
+                    db_coll.charset_name(),
+                    db_coll.name()
+                );
+            } else {
+                let _ = writeln!(out, "CREATE DATABASE IF NOT EXISTS {};", quote_ident(db));
+            }
         }
     }
 
@@ -6371,6 +6532,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: crate::collation::Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "member_id".to_owned(),
@@ -6381,6 +6546,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: crate::collation::Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
                 ColumnDef {
                     name: "role".to_owned(),
@@ -6391,6 +6560,10 @@ mod tests {
                     auto_increment: false,
                     default_current_timestamp: false,
                     default_current_timestamp_fsp: 0,
+                    collation: crate::collation::Collation::Binary,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
                 },
             ],
             pk_index,
@@ -6399,6 +6572,7 @@ mod tests {
             column_defaults: vec![None, None, None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: crate::collation::Collation::Utf8mb4Bin,
         }
     }
 
@@ -6428,6 +6602,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             }],
             pk_index: None,
             pk_columns: Vec::new(),
@@ -6435,6 +6613,7 @@ mod tests {
             column_defaults: vec![None],
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
+            default_collation: crate::collation::Collation::Utf8mb4Bin,
         };
 
         let dt0 = make_ts_schema(ColumnType::DateTime, 0);

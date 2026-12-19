@@ -3,8 +3,12 @@ use std::io;
 use std::path::PathBuf;
 
 use crate::catalog::ColumnDef;
+use crate::collation::Collation;
 use crate::error::{ErrorCategory, SqlError};
-use crate::types::{ColumnType, DecimalVal, MAX_DECIMAL_SCALE, Value};
+use crate::types::{
+    ColumnType, DecimalVal, MAX_DECIMAL_SCALE, Value, bit_to_be_bytes, format_time_fsp,
+    normalize_f32, normalize_f64,
+};
 
 /// Fixed 8 KiB on-disk page size selected in Gate B (E04/E05).
 pub const PAGE_SIZE: usize = 8192;
@@ -51,6 +55,42 @@ const VALUE_TAG_DATE: u8 = 7;
 const VALUE_TAG_DATETIME: u8 = 8;
 const VALUE_TAG_JSON: u8 = 9;
 const VALUE_TAG_BYTES: u8 = 10;
+const VALUE_TAG_SMALLINT: u8 = 11;
+const VALUE_TAG_UINT: u8 = 12;
+const VALUE_TAG_FLOAT32: u8 = 13;
+const VALUE_TAG_TIME: u8 = 14;
+const VALUE_TAG_YEAR: u8 = 15;
+const VALUE_TAG_BIT: u8 = 16;
+const VALUE_TAG_ENUM: u8 = 17;
+const VALUE_TAG_SET: u8 = 18;
+
+/// Reconstructs the display label for a 1-based `ENUM` index from `col.enum_values`.
+pub fn reconstruct_enum_label(enum_values: &[String], idx: u16) -> Box<str> {
+    if idx == 0 {
+        return Box::from("");
+    }
+    enum_values
+        .get(usize::from(idx - 1))
+        .map(|s| s.as_str().into())
+        .unwrap_or_else(|| Box::from(""))
+}
+
+/// Reconstructs the canonical comma-joined label for a `SET` bitmask from `col.enum_values`.
+pub fn reconstruct_set_label(enum_values: &[String], bits: u64) -> Box<str> {
+    if bits == 0 {
+        return Box::from("");
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for (i, name) in enum_values.iter().enumerate() {
+        if i >= 64 {
+            break;
+        }
+        if (bits & (1u64 << i)) != 0 {
+            parts.push(name.as_str());
+        }
+    }
+    parts.join(",").into_boxed_str()
+}
 
 /// Bit layout for E05 generation-tagged 64-bit RowIDs: `(gen: u24 << 40) | slot: u40`.
 pub const ROWID_SLOT_BITS: u32 = 40;
@@ -666,6 +706,67 @@ pub fn decode_i8_key(bytes: &[u8]) -> Result<i8, StorageError> {
     Ok((bytes[0] ^ 0x80) as i8)
 }
 
+/// Encodes a signed `i16` into 2 bytes whose lexicographic order equals signed ascending order.
+pub const fn encode_i16_key(v: i16) -> [u8; 2] {
+    ((v as u16) ^ 0x8000).to_be_bytes()
+}
+
+/// Decodes a 2-byte sign-flipped big-endian `i16` key.
+pub fn decode_i16_key(bytes: &[u8]) -> Result<i16, StorageError> {
+    if bytes.len() != 2 {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("invalid i16 key length {} (expected 2)", bytes.len()),
+        });
+    }
+    Ok((u16::from_be_bytes([bytes[0], bytes[1]]) ^ 0x8000) as i16)
+}
+
+/// Encodes an unsigned `u16` into 2 big-endian bytes.
+pub const fn encode_u16_key(v: u16) -> [u8; 2] {
+    v.to_be_bytes()
+}
+
+/// Decodes a 2-byte big-endian unsigned `u16` key.
+pub fn decode_u16_key(bytes: &[u8]) -> Result<u16, StorageError> {
+    if bytes.len() != 2 {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("invalid u16 key length {} (expected 2)", bytes.len()),
+        });
+    }
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+/// Encodes an `f32` into 4 bytes whose lexicographic order matches total numeric order.
+pub fn encode_f32_key(v: f32) -> [u8; 4] {
+    let norm = normalize_f32(v);
+    let bits = norm.to_bits();
+    let ordered = if (bits & 0x8000_0000) != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    };
+    ordered.to_be_bytes()
+}
+
+/// Decodes a 4-byte order-preserving `f32` key.
+pub fn decode_f32_key(bytes: &[u8]) -> Result<f32, StorageError> {
+    if bytes.len() != 4 {
+        return Err(StorageError::CorruptPage {
+            page_id: 0,
+            reason: format!("invalid f32 key length {} (expected 4)", bytes.len()),
+        });
+    }
+    let ordered = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let bits = if (ordered & 0x8000_0000) != 0 {
+        ordered ^ 0x8000_0000
+    } else {
+        !ordered
+    };
+    Ok(f32::from_bits(bits))
+}
+
 /// Encodes a signed `i32` into 4 bytes whose lexicographic order equals signed ascending order.
 pub const fn encode_i32_key(v: i32) -> [u8; 4] {
     ((v as u32) ^ 0x8000_0000).to_be_bytes()
@@ -856,9 +957,10 @@ pub fn decode_escaped_str(bytes: &[u8], pos: &mut usize) -> Result<String, Stora
 /// Appends one null-prefixed, lexicographically order-preserving index column value.
 pub fn encode_index_col(
     out: &mut Vec<u8>,
-    col_type: ColumnType,
+    col: &ColumnDef,
     val: &Value,
 ) -> Result<(), StorageError> {
+    let col_type = col.col_type;
     if matches!(val, Value::Null) {
         out.push(INDEX_NULL_PREFIX);
         return Ok(());
@@ -869,7 +971,12 @@ pub fn encode_index_col(
             out.extend_from_slice(&encode_i8_key(*v));
             Ok(())
         }
-        (ColumnType::Int, Value::Int(v)) => {
+        (ColumnType::SmallInt, Value::SmallInt(v)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_i16_key(*v));
+            Ok(())
+        }
+        (ColumnType::MediumInt | ColumnType::Int, Value::Int(v)) => {
             out.push(INDEX_NON_NULL_PREFIX);
             out.extend_from_slice(&encode_i32_key(*v));
             Ok(())
@@ -877,6 +984,23 @@ pub fn encode_index_col(
         (ColumnType::BigInt, Value::BigInt(v)) => {
             out.push(INDEX_NON_NULL_PREFIX);
             out.extend_from_slice(&encode_i64_key(*v));
+            Ok(())
+        }
+        (
+            ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned,
+            Value::UInt(v),
+        ) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_u64_key(*v));
+            Ok(())
+        }
+        (ColumnType::Float, Value::Float32(v)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_f32_key(*v));
             Ok(())
         }
         (ColumnType::Double, Value::Float(v)) => {
@@ -911,9 +1035,35 @@ pub fn encode_index_col(
             out.extend_from_slice(&encode_i64_key(*us));
             Ok(())
         }
-        (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
+        (ColumnType::Time, Value::Time(us)) => {
             out.push(INDEX_NON_NULL_PREFIX);
-            encode_escaped_str(out, s);
+            out.extend_from_slice(&encode_i64_key(*us));
+            Ok(())
+        }
+        (ColumnType::Year, Value::Year(y)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_u16_key(*y));
+            Ok(())
+        }
+        (ColumnType::Bit(_), Value::Bit { value, .. }) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_u64_key(*value));
+            Ok(())
+        }
+        (ColumnType::Enum, Value::Enum { idx, .. }) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_u16_key(*idx));
+            Ok(())
+        }
+        (ColumnType::Set, Value::Set { bits, .. }) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            out.extend_from_slice(&encode_u64_key(*bits));
+            Ok(())
+        }
+        (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
+            out.push(INDEX_NON_NULL_PREFIX);
+            let key = col.collation.sort_key(s);
+            encode_escaped_bytes(out, key.as_ref());
             Ok(())
         }
         (ColumnType::VarBinary(_) | ColumnType::Binary(_), Value::Bytes(b)) => {
@@ -934,8 +1084,9 @@ pub fn encode_index_col(
 pub fn decode_index_col(
     bytes: &[u8],
     pos: &mut usize,
-    col_type: ColumnType,
+    col: &ColumnDef,
 ) -> Result<Value, StorageError> {
+    let col_type = col.col_type;
     let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
     let tag = *bytes
         .get(*pos)
@@ -954,7 +1105,17 @@ pub fn decode_index_col(
                 *pos = end;
                 Ok(Value::TinyInt(decode_i8_key(slice)?))
             }
-            ColumnType::Int => {
+            ColumnType::SmallInt => {
+                let end = pos.checked_add(2).ok_or_else(|| {
+                    corrupt("offset overflow decoding SMALLINT index col".to_owned())
+                })?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated SMALLINT in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::SmallInt(decode_i16_key(slice)?))
+            }
+            ColumnType::MediumInt | ColumnType::Int => {
                 let end = pos
                     .checked_add(4)
                     .ok_or_else(|| corrupt("offset overflow decoding INT index col".to_owned()))?;
@@ -973,6 +1134,30 @@ pub fn decode_index_col(
                     .ok_or_else(|| corrupt("truncated BIGINT in index key".to_owned()))?;
                 *pos = end;
                 Ok(Value::BigInt(decode_i64_key(slice)?))
+            }
+            ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned => {
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow decoding UINT index col".to_owned()))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated UINT in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::UInt(decode_u64_key(slice)?))
+            }
+            ColumnType::Float => {
+                let end = pos.checked_add(4).ok_or_else(|| {
+                    corrupt("offset overflow decoding FLOAT index col".to_owned())
+                })?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated FLOAT in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::float32(decode_f32_key(slice)?))
             }
             ColumnType::Double => {
                 let end = pos.checked_add(8).ok_or_else(|| {
@@ -1017,8 +1202,76 @@ pub fn decode_index_col(
                 *pos = end;
                 Ok(Value::DateTime(decode_i64_key(slice)?))
             }
-            ColumnType::Varchar(_) | ColumnType::Text => {
-                Ok(Value::Text(decode_escaped_str(bytes, pos)?))
+            ColumnType::Time => {
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow decoding TIME index col".to_owned()))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated TIME in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::Time(decode_i64_key(slice)?))
+            }
+            ColumnType::Year => {
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| corrupt("offset overflow decoding YEAR index col".to_owned()))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated YEAR in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::Year(decode_u16_key(slice)?))
+            }
+            ColumnType::Bit(width) => {
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow decoding BIT index col".to_owned()))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated BIT in index key".to_owned()))?;
+                *pos = end;
+                Ok(Value::Bit {
+                    value: decode_u64_key(slice)?,
+                    width,
+                })
+            }
+            ColumnType::Enum => {
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| corrupt("offset overflow decoding ENUM index col".to_owned()))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated ENUM in index key".to_owned()))?;
+                *pos = end;
+                let idx = decode_u16_key(slice)?;
+                Ok(Value::Enum {
+                    idx,
+                    label: reconstruct_enum_label(&col.enum_values, idx),
+                })
+            }
+            ColumnType::Set => {
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow decoding SET index col".to_owned()))?;
+                let slice = bytes
+                    .get(*pos..end)
+                    .ok_or_else(|| corrupt("truncated SET in index key".to_owned()))?;
+                *pos = end;
+                let bits = decode_u64_key(slice)?;
+                Ok(Value::Set {
+                    bits,
+                    label: reconstruct_set_label(&col.enum_values, bits),
+                })
+            }
+            ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => {
+                if col.collation.is_binary() {
+                    Ok(Value::Text(decode_escaped_str(bytes, pos)?))
+                } else {
+                    // Non-binary collated keys are lossy sort keys; callers must disable covering scans
+                    // and fetch primary rows. Advance past the escaped byte sequence cleanly.
+                    let _ = decode_escaped_bytes(bytes, pos)?;
+                    Ok(Value::Text(String::new()))
+                }
             }
             ColumnType::VarBinary(_) | ColumnType::Binary(_) => {
                 Ok(Value::Bytes(decode_escaped_bytes(bytes, pos)?))
@@ -1046,19 +1299,31 @@ pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u
             ColumnType::TinyInt => bytes
                 .get(..2)
                 .ok_or_else(|| corrupt("truncated TINYINT leading index column".to_owned())),
-            ColumnType::Int | ColumnType::Date => bytes
+            ColumnType::SmallInt | ColumnType::Year | ColumnType::Enum => bytes
+                .get(..3)
+                .ok_or_else(|| corrupt("truncated 2B leading index column".to_owned())),
+            ColumnType::MediumInt | ColumnType::Int | ColumnType::Float | ColumnType::Date => bytes
                 .get(..5)
                 .ok_or_else(|| corrupt("truncated 4B leading index column".to_owned())),
             ColumnType::BigInt
+            | ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned
             | ColumnType::Double
             | ColumnType::DateTime
-            | ColumnType::Timestamp => bytes
+            | ColumnType::Timestamp
+            | ColumnType::Time
+            | ColumnType::Bit(_)
+            | ColumnType::Set => bytes
                 .get(..9)
                 .ok_or_else(|| corrupt("truncated 8B leading index column".to_owned())),
             ColumnType::Decimal { .. } => bytes
                 .get(..17)
                 .ok_or_else(|| corrupt("truncated DECIMAL leading index column".to_owned())),
-            ColumnType::Varchar(_)
+            ColumnType::Char(_)
+            | ColumnType::Varchar(_)
             | ColumnType::Text
             | ColumnType::VarBinary(_)
             | ColumnType::Binary(_) => {
@@ -1096,20 +1361,40 @@ pub fn leading_index_col_slice(bytes: &[u8], col_type: ColumnType) -> Result<&[u
 /// Encodes a non-null primary key value into a self-delimiting suffix for Clustered secondary indexes.
 pub fn encode_pk_locator(
     out: &mut Vec<u8>,
-    pk_type: ColumnType,
+    pk_col: &ColumnDef,
     pk_val: &Value,
 ) -> Result<(), StorageError> {
+    let pk_type = pk_col.col_type;
     match (pk_type, pk_val) {
         (ColumnType::TinyInt, Value::TinyInt(v)) => {
             out.extend_from_slice(&encode_i8_key(*v));
             Ok(())
         }
-        (ColumnType::Int, Value::Int(v)) => {
+        (ColumnType::SmallInt, Value::SmallInt(v)) => {
+            out.extend_from_slice(&encode_i16_key(*v));
+            Ok(())
+        }
+        (ColumnType::MediumInt | ColumnType::Int, Value::Int(v)) => {
             out.extend_from_slice(&encode_i32_key(*v));
             Ok(())
         }
         (ColumnType::BigInt, Value::BigInt(v)) => {
             out.extend_from_slice(&encode_i64_key(*v));
+            Ok(())
+        }
+        (
+            ColumnType::TinyIntUnsigned
+            | ColumnType::SmallIntUnsigned
+            | ColumnType::MediumIntUnsigned
+            | ColumnType::IntUnsigned
+            | ColumnType::BigIntUnsigned,
+            Value::UInt(v),
+        ) => {
+            out.extend_from_slice(&encode_u64_key(*v));
+            Ok(())
+        }
+        (ColumnType::Float, Value::Float32(v)) => {
+            out.extend_from_slice(&encode_f32_key(*v));
             Ok(())
         }
         (ColumnType::Double, Value::Float(v)) => {
@@ -1140,8 +1425,29 @@ pub fn encode_pk_locator(
             out.extend_from_slice(&encode_i64_key(*us));
             Ok(())
         }
-        (ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
-            encode_escaped_str(out, s);
+        (ColumnType::Time, Value::Time(us)) => {
+            out.extend_from_slice(&encode_i64_key(*us));
+            Ok(())
+        }
+        (ColumnType::Year, Value::Year(y)) => {
+            out.extend_from_slice(&encode_u16_key(*y));
+            Ok(())
+        }
+        (ColumnType::Bit(_), Value::Bit { value, .. }) => {
+            out.extend_from_slice(&encode_u64_key(*value));
+            Ok(())
+        }
+        (ColumnType::Enum, Value::Enum { idx, .. }) => {
+            out.extend_from_slice(&encode_u16_key(*idx));
+            Ok(())
+        }
+        (ColumnType::Set, Value::Set { bits, .. }) => {
+            out.extend_from_slice(&encode_u64_key(*bits));
+            Ok(())
+        }
+        (ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text, Value::Text(s)) => {
+            let key = pk_col.collation.sort_key(s);
+            encode_escaped_bytes(out, key.as_ref());
             Ok(())
         }
         (ColumnType::VarBinary(_) | ColumnType::Binary(_), Value::Bytes(b)) => {
@@ -1159,8 +1465,9 @@ pub fn encode_pk_locator(
 pub fn decode_pk_locator(
     bytes: &[u8],
     pos: &mut usize,
-    pk_type: ColumnType,
+    pk_col: &ColumnDef,
 ) -> Result<(Value, Vec<u8>), StorageError> {
+    let pk_type = pk_col.col_type;
     let corrupt = |reason: String| StorageError::CorruptPage { page_id: 0, reason };
     match pk_type {
         ColumnType::TinyInt => {
@@ -1173,7 +1480,17 @@ pub fn decode_pk_locator(
             *pos = end;
             Ok((Value::TinyInt(decode_i8_key(slice)?), slice.to_vec()))
         }
-        ColumnType::Int => {
+        ColumnType::SmallInt => {
+            let end = pos.checked_add(2).ok_or_else(|| {
+                corrupt("offset overflow decoding SMALLINT PK locator".to_owned())
+            })?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated SMALLINT PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::SmallInt(decode_i16_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::MediumInt | ColumnType::Int => {
             let end = pos
                 .checked_add(4)
                 .ok_or_else(|| corrupt("offset overflow decoding INT PK locator".to_owned()))?;
@@ -1192,6 +1509,30 @@ pub fn decode_pk_locator(
                 .ok_or_else(|| corrupt("truncated BIGINT PK locator".to_owned()))?;
             *pos = end;
             Ok((Value::BigInt(decode_i64_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| corrupt("offset overflow decoding UINT PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated UINT PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::UInt(decode_u64_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::Float => {
+            let end = pos
+                .checked_add(4)
+                .ok_or_else(|| corrupt("offset overflow decoding FLOAT PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated FLOAT PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::float32(decode_f32_key(slice)?), slice.to_vec()))
         }
         ColumnType::Double => {
             let end = pos
@@ -1236,7 +1577,78 @@ pub fn decode_pk_locator(
             *pos = end;
             Ok((Value::DateTime(decode_i64_key(slice)?), slice.to_vec()))
         }
-        ColumnType::Varchar(_) | ColumnType::Text => {
+        ColumnType::Time => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| corrupt("offset overflow decoding TIME PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated TIME PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::Time(decode_i64_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::Year => {
+            let end = pos
+                .checked_add(2)
+                .ok_or_else(|| corrupt("offset overflow decoding YEAR PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated YEAR PK locator".to_owned()))?;
+            *pos = end;
+            Ok((Value::Year(decode_u16_key(slice)?), slice.to_vec()))
+        }
+        ColumnType::Bit(width) => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| corrupt("offset overflow decoding BIT PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated BIT PK locator".to_owned()))?;
+            *pos = end;
+            Ok((
+                Value::Bit {
+                    value: decode_u64_key(slice)?,
+                    width,
+                },
+                slice.to_vec(),
+            ))
+        }
+        ColumnType::Enum => {
+            let end = pos
+                .checked_add(2)
+                .ok_or_else(|| corrupt("offset overflow decoding ENUM PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated ENUM PK locator".to_owned()))?;
+            *pos = end;
+            let idx = decode_u16_key(slice)?;
+            Ok((
+                Value::Enum {
+                    idx,
+                    label: reconstruct_enum_label(&pk_col.enum_values, idx),
+                },
+                slice.to_vec(),
+            ))
+        }
+        ColumnType::Set => {
+            let end = pos
+                .checked_add(8)
+                .ok_or_else(|| corrupt("offset overflow decoding SET PK locator".to_owned()))?;
+            let slice = bytes
+                .get(*pos..end)
+                .ok_or_else(|| corrupt("truncated SET PK locator".to_owned()))?;
+            *pos = end;
+            let bits = decode_u64_key(slice)?;
+            Ok((
+                Value::Set {
+                    bits,
+                    label: reconstruct_set_label(&pk_col.enum_values, bits),
+                },
+                slice.to_vec(),
+            ))
+        }
+        ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text => {
+            // Clustered text/char PKs always have binary collation (`select_layout_mode` enforces RowId otherwise).
             let s = decode_escaped_str(bytes, pos)?;
             let raw = s.as_bytes().to_vec();
             Ok((Value::Text(s), raw))
@@ -1265,7 +1677,7 @@ pub fn encode_index_prefix(
         if matches!(val, Value::Null) {
             has_null = true;
         }
-        encode_index_col(&mut out, columns[col_idx].col_type, val)?;
+        encode_index_col(&mut out, &columns[col_idx], val)?;
     }
     Ok((out, has_null))
 }
@@ -1300,20 +1712,16 @@ pub fn decode_secondary_index_key(
     bytes: &[u8],
     columns: &[ColumnDef],
     idx_cols: &[usize],
-    clustered_pk_type: Option<ColumnType>,
+    clustered_pk_col: Option<&ColumnDef>,
 ) -> Result<(Vec<Value>, DecodedLocator), StorageError> {
     let mut pos = 0usize;
     let mut vals = Vec::with_capacity(idx_cols.len());
     for &col_idx in idx_cols {
-        vals.push(decode_index_col(
-            bytes,
-            &mut pos,
-            columns[col_idx].col_type,
-        )?);
+        vals.push(decode_index_col(bytes, &mut pos, &columns[col_idx])?);
     }
-    let locator = match clustered_pk_type {
-        Some(pk_type) => {
-            let (pk_val, raw_pk) = decode_pk_locator(bytes, &mut pos, pk_type)?;
+    let locator = match clustered_pk_col {
+        Some(pk_col) => {
+            let (pk_val, raw_pk) = decode_pk_locator(bytes, &mut pos, pk_col)?;
             DecodedLocator::Clustered { pk_val, raw_pk }
         }
         None => {
@@ -1355,8 +1763,15 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
         approx += match v {
             Value::Null => 1,
             Value::TinyInt(_) => 2,
-            Value::Int(_) | Value::Date(_) => 5,
-            Value::BigInt(_) | Value::Float(_) | Value::DateTime(_) => 9,
+            Value::SmallInt(_) | Value::Year(_) | Value::Enum { .. } => 3,
+            Value::Int(_) | Value::Float32(_) | Value::Date(_) => 5,
+            Value::BigInt(_)
+            | Value::UInt(_)
+            | Value::Float(_)
+            | Value::DateTime(_)
+            | Value::Time(_)
+            | Value::Set { .. } => 9,
+            Value::Bit { .. } => 10,
             Value::Decimal(_) => 18,
             Value::Text(s) => 5 + s.len(),
             Value::Json(s) => 5 + s.len(),
@@ -1375,6 +1790,10 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
                 out.push(VALUE_TAG_TINYINT);
                 out.push(*v as u8);
             }
+            Value::SmallInt(v) => {
+                out.push(VALUE_TAG_SMALLINT);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
             Value::Int(v) => {
                 out.push(VALUE_TAG_INT);
                 out.extend_from_slice(&v.to_le_bytes());
@@ -1383,9 +1802,17 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
                 out.push(VALUE_TAG_BIGINT);
                 out.extend_from_slice(&v.to_le_bytes());
             }
+            Value::UInt(v) => {
+                out.push(VALUE_TAG_UINT);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Value::Float32(v) => {
+                out.push(VALUE_TAG_FLOAT32);
+                out.extend_from_slice(&normalize_f32(*v).to_bits().to_le_bytes());
+            }
             Value::Float(v) => {
                 out.push(VALUE_TAG_FLOAT);
-                out.extend_from_slice(&v.to_bits().to_le_bytes());
+                out.extend_from_slice(&normalize_f64(*v).to_bits().to_le_bytes());
             }
             Value::Decimal(d) => {
                 out.push(VALUE_TAG_DECIMAL);
@@ -1399,6 +1826,27 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
             Value::DateTime(us) => {
                 out.push(VALUE_TAG_DATETIME);
                 out.extend_from_slice(&us.to_le_bytes());
+            }
+            Value::Time(us) => {
+                out.push(VALUE_TAG_TIME);
+                out.extend_from_slice(&us.to_le_bytes());
+            }
+            Value::Year(y) => {
+                out.push(VALUE_TAG_YEAR);
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            Value::Bit { value, width } => {
+                out.push(VALUE_TAG_BIT);
+                out.push(*width);
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            Value::Enum { idx, .. } => {
+                out.push(VALUE_TAG_ENUM);
+                out.extend_from_slice(&idx.to_le_bytes());
+            }
+            Value::Set { bits, .. } => {
+                out.push(VALUE_TAG_SET);
+                out.extend_from_slice(&bits.to_le_bytes());
             }
             Value::Text(s) => {
                 out.push(VALUE_TAG_TEXT);
@@ -1466,7 +1914,7 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                 Value::Null
             }
             VALUE_TAG_INT => {
-                if col.col_type != ColumnType::Int {
+                if !matches!(col.col_type, ColumnType::MediumInt | ColumnType::Int) {
                     return Err(corrupt(format!(
                         "INT value decoded for non-INT column '{}'",
                         col.name
@@ -1480,6 +1928,153 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                     .ok_or_else(|| corrupt(format!("truncated INT value at column {idx}")))?;
                 pos = end;
                 Value::Int(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+            }
+            VALUE_TAG_SMALLINT => {
+                if col.col_type != ColumnType::SmallInt {
+                    return Err(corrupt(format!(
+                        "SMALLINT value decoded for non-SMALLINT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| corrupt("offset overflow reading SMALLINT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated SMALLINT value at column {idx}")))?;
+                pos = end;
+                Value::SmallInt(i16::from_le_bytes([slice[0], slice[1]]))
+            }
+            VALUE_TAG_UINT => {
+                if !col.col_type.is_unsigned() {
+                    return Err(corrupt(format!(
+                        "UINT value decoded for non-UNSIGNED column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading UINT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated UINT value at column {idx}")))?;
+                pos = end;
+                Value::UInt(u64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]))
+            }
+            VALUE_TAG_FLOAT32 => {
+                if col.col_type != ColumnType::Float {
+                    return Err(corrupt(format!(
+                        "FLOAT32 value decoded for non-FLOAT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading FLOAT32".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated FLOAT32 value at column {idx}")))?;
+                pos = end;
+                let bits = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                Value::float32(f32::from_bits(bits))
+            }
+            VALUE_TAG_TIME => {
+                if col.col_type != ColumnType::Time {
+                    return Err(corrupt(format!(
+                        "TIME value decoded for non-TIME column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading TIME".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated TIME value at column {idx}")))?;
+                pos = end;
+                Value::Time(i64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]))
+            }
+            VALUE_TAG_YEAR => {
+                if col.col_type != ColumnType::Year {
+                    return Err(corrupt(format!(
+                        "YEAR value decoded for non-YEAR column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| corrupt("offset overflow reading YEAR".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated YEAR value at column {idx}")))?;
+                pos = end;
+                Value::Year(u16::from_le_bytes([slice[0], slice[1]]))
+            }
+            VALUE_TAG_BIT => {
+                if !matches!(col.col_type, ColumnType::Bit(_)) {
+                    return Err(corrupt(format!(
+                        "BIT value decoded for non-BIT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(9)
+                    .ok_or_else(|| corrupt("offset overflow reading BIT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated BIT value at column {idx}")))?;
+                pos = end;
+                let width = slice[0];
+                let value = u64::from_le_bytes([
+                    slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7], slice[8],
+                ]);
+                Value::Bit { value, width }
+            }
+            VALUE_TAG_ENUM => {
+                if col.col_type != ColumnType::Enum {
+                    return Err(corrupt(format!(
+                        "ENUM value decoded for non-ENUM column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| corrupt("offset overflow reading ENUM".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated ENUM value at column {idx}")))?;
+                pos = end;
+                let eidx = u16::from_le_bytes([slice[0], slice[1]]);
+                Value::Enum {
+                    idx: eidx,
+                    label: reconstruct_enum_label(&col.enum_values, eidx),
+                }
+            }
+            VALUE_TAG_SET => {
+                if col.col_type != ColumnType::Set {
+                    return Err(corrupt(format!(
+                        "SET value decoded for non-SET column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading SET".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated SET value at column {idx}")))?;
+                pos = end;
+                let bits = u64::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                ]);
+                Value::Set {
+                    bits,
+                    label: reconstruct_set_label(&col.enum_values, bits),
+                }
             }
             VALUE_TAG_BIGINT => {
                 if col.col_type != ColumnType::BigInt {
@@ -1500,9 +2095,12 @@ pub fn decode_row(bytes: &[u8], columns: &[ColumnDef]) -> Result<Vec<Value>, Sto
                 ]))
             }
             VALUE_TAG_TEXT => {
-                if !matches!(col.col_type, ColumnType::Varchar(_) | ColumnType::Text) {
+                if !matches!(
+                    col.col_type,
+                    ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
+                ) {
                     return Err(corrupt(format!(
-                        "TEXT value decoded for non-VARCHAR/TEXT column '{}'",
+                        "TEXT value decoded for non-CHAR/VARCHAR/TEXT column '{}'",
                         col.name
                     )));
                 }
@@ -1768,15 +2366,26 @@ pub fn decode_row_projected(
                         .checked_add(1)
                         .ok_or_else(|| corrupt("offset overflow skipping TINYINT".to_owned()))?;
                 }
-                VALUE_TAG_INT | VALUE_TAG_DATE => {
+                VALUE_TAG_SMALLINT | VALUE_TAG_YEAR | VALUE_TAG_ENUM => {
+                    scan_pos = scan_pos
+                        .checked_add(2)
+                        .ok_or_else(|| corrupt("offset overflow skipping 2B scalar".to_owned()))?;
+                }
+                VALUE_TAG_INT | VALUE_TAG_FLOAT32 | VALUE_TAG_DATE => {
                     scan_pos = scan_pos
                         .checked_add(4)
                         .ok_or_else(|| corrupt("offset overflow skipping 4B scalar".to_owned()))?;
                 }
-                VALUE_TAG_BIGINT | VALUE_TAG_FLOAT | VALUE_TAG_DATETIME => {
+                VALUE_TAG_BIGINT | VALUE_TAG_UINT | VALUE_TAG_FLOAT | VALUE_TAG_DATETIME
+                | VALUE_TAG_TIME | VALUE_TAG_SET => {
                     scan_pos = scan_pos
                         .checked_add(8)
                         .ok_or_else(|| corrupt("offset overflow skipping 8B scalar".to_owned()))?;
+                }
+                VALUE_TAG_BIT => {
+                    scan_pos = scan_pos
+                        .checked_add(9)
+                        .ok_or_else(|| corrupt("offset overflow skipping BIT".to_owned()))?;
                 }
                 VALUE_TAG_DECIMAL => {
                     scan_pos = scan_pos
@@ -1835,7 +2444,7 @@ pub fn decode_row_projected(
                 Value::Null
             }
             VALUE_TAG_INT => {
-                if col.col_type != ColumnType::Int {
+                if !matches!(col.col_type, ColumnType::MediumInt | ColumnType::Int) {
                     return Err(corrupt(format!(
                         "INT value decoded for non-INT column '{}'",
                         col.name
@@ -1850,6 +2459,189 @@ pub fn decode_row_projected(
                 pos = end;
                 if want {
                     Value::Int(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_SMALLINT => {
+                if col.col_type != ColumnType::SmallInt {
+                    return Err(corrupt(format!(
+                        "SMALLINT value decoded for non-SMALLINT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| corrupt("offset overflow reading SMALLINT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated SMALLINT value at column {idx}")))?;
+                pos = end;
+                if want {
+                    Value::SmallInt(i16::from_le_bytes([slice[0], slice[1]]))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_UINT => {
+                if !col.col_type.is_unsigned() {
+                    return Err(corrupt(format!(
+                        "UINT value decoded for non-UNSIGNED column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading UINT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated UINT value at column {idx}")))?;
+                pos = end;
+                if want {
+                    Value::UInt(u64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_FLOAT32 => {
+                if col.col_type != ColumnType::Float {
+                    return Err(corrupt(format!(
+                        "FLOAT32 value decoded for non-FLOAT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| corrupt("offset overflow reading FLOAT32".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated FLOAT32 value at column {idx}")))?;
+                pos = end;
+                if want {
+                    let bits = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                    Value::float32(f32::from_bits(bits))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_TIME => {
+                if col.col_type != ColumnType::Time {
+                    return Err(corrupt(format!(
+                        "TIME value decoded for non-TIME column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading TIME".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated TIME value at column {idx}")))?;
+                pos = end;
+                if want {
+                    Value::Time(i64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_YEAR => {
+                if col.col_type != ColumnType::Year {
+                    return Err(corrupt(format!(
+                        "YEAR value decoded for non-YEAR column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| corrupt("offset overflow reading YEAR".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated YEAR value at column {idx}")))?;
+                pos = end;
+                if want {
+                    Value::Year(u16::from_le_bytes([slice[0], slice[1]]))
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_BIT => {
+                if !matches!(col.col_type, ColumnType::Bit(_)) {
+                    return Err(corrupt(format!(
+                        "BIT value decoded for non-BIT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(9)
+                    .ok_or_else(|| corrupt("offset overflow reading BIT".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated BIT value at column {idx}")))?;
+                pos = end;
+                if want {
+                    let width = slice[0];
+                    let value = u64::from_le_bytes([
+                        slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+                        slice[8],
+                    ]);
+                    Value::Bit { value, width }
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_ENUM => {
+                if col.col_type != ColumnType::Enum {
+                    return Err(corrupt(format!(
+                        "ENUM value decoded for non-ENUM column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| corrupt("offset overflow reading ENUM".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated ENUM value at column {idx}")))?;
+                pos = end;
+                if want {
+                    let eidx = u16::from_le_bytes([slice[0], slice[1]]);
+                    Value::Enum {
+                        idx: eidx,
+                        label: reconstruct_enum_label(&col.enum_values, eidx),
+                    }
+                } else {
+                    Value::Null
+                }
+            }
+            VALUE_TAG_SET => {
+                if col.col_type != ColumnType::Set {
+                    return Err(corrupt(format!(
+                        "SET value decoded for non-SET column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos
+                    .checked_add(8)
+                    .ok_or_else(|| corrupt("offset overflow reading SET".to_owned()))?;
+                let slice = bytes
+                    .get(pos..end)
+                    .ok_or_else(|| corrupt(format!("truncated SET value at column {idx}")))?;
+                pos = end;
+                if want {
+                    let bits = u64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]);
+                    Value::Set {
+                        bits,
+                        label: reconstruct_set_label(&col.enum_values, bits),
+                    }
                 } else {
                     Value::Null
                 }
@@ -1878,9 +2670,12 @@ pub fn decode_row_projected(
                 }
             }
             VALUE_TAG_TEXT => {
-                if !matches!(col.col_type, ColumnType::Varchar(_) | ColumnType::Text) {
+                if !matches!(
+                    col.col_type,
+                    ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
+                ) {
                     return Err(corrupt(format!(
-                        "TEXT value decoded for non-VARCHAR/TEXT column '{}'",
+                        "TEXT value decoded for non-CHAR/VARCHAR/TEXT column '{}'",
                         col.name
                     )));
                 }
@@ -2179,7 +2974,7 @@ pub fn scan_raw_row_spans(
                 (s, end)
             }
             VALUE_TAG_INT => {
-                if col.col_type != ColumnType::Int {
+                if !matches!(col.col_type, ColumnType::MediumInt | ColumnType::Int) {
                     return Err(corrupt(format!(
                         "INT value decoded for non-INT column '{}'",
                         col.name
@@ -2188,6 +2983,126 @@ pub fn scan_raw_row_spans(
                 let end = pos + 4;
                 if end > bytes.len() {
                     return Err(corrupt(format!("truncated INT at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_SMALLINT => {
+                if col.col_type != ColumnType::SmallInt {
+                    return Err(corrupt(format!(
+                        "SMALLINT value decoded for non-SMALLINT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 2;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated SMALLINT at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_YEAR => {
+                if col.col_type != ColumnType::Year {
+                    return Err(corrupt(format!(
+                        "YEAR value decoded for non-YEAR column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 2;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated YEAR at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_ENUM => {
+                if col.col_type != ColumnType::Enum {
+                    return Err(corrupt(format!(
+                        "ENUM value decoded for non-ENUM column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 2;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated ENUM at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_FLOAT32 => {
+                if col.col_type != ColumnType::Float {
+                    return Err(corrupt(format!(
+                        "FLOAT32 value decoded for non-FLOAT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 4;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated FLOAT32 at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_UINT => {
+                if !col.col_type.is_unsigned() {
+                    return Err(corrupt(format!(
+                        "UINT value decoded for non-UNSIGNED column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 8;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated UINT at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_TIME => {
+                if col.col_type != ColumnType::Time {
+                    return Err(corrupt(format!(
+                        "TIME value decoded for non-TIME column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 8;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated TIME at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_SET => {
+                if col.col_type != ColumnType::Set {
+                    return Err(corrupt(format!(
+                        "SET value decoded for non-SET column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 8;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated SET at column {idx}")));
+                }
+                let s = pos;
+                pos = end;
+                (s, end)
+            }
+            VALUE_TAG_BIT => {
+                if !matches!(col.col_type, ColumnType::Bit(_)) {
+                    return Err(corrupt(format!(
+                        "BIT value decoded for non-BIT column '{}'",
+                        col.name
+                    )));
+                }
+                let end = pos + 9;
+                if end > bytes.len() {
+                    return Err(corrupt(format!("truncated BIT at column {idx}")));
                 }
                 let s = pos;
                 pos = end;
@@ -2275,9 +3190,12 @@ pub fn scan_raw_row_spans(
                 (s, end)
             }
             VALUE_TAG_TEXT => {
-                if !matches!(col.col_type, ColumnType::Varchar(_) | ColumnType::Text) {
+                if !matches!(
+                    col.col_type,
+                    ColumnType::Char(_) | ColumnType::Varchar(_) | ColumnType::Text
+                ) {
                     return Err(corrupt(format!(
-                        "TEXT value decoded for non-VARCHAR/TEXT column '{}'",
+                        "TEXT value decoded for non-CHAR/VARCHAR/TEXT column '{}'",
                         col.name
                     )));
                 }
@@ -2452,6 +3370,10 @@ pub fn encode_raw_row_text_cells(
         match tag {
             VALUE_TAG_NULL => dst.push(0xFB),
             VALUE_TAG_TINYINT => write_mysql_lenenc_i64(dst, i64::from(slice[0] as i8)),
+            VALUE_TAG_SMALLINT => {
+                let v = i16::from_le_bytes([slice[0], slice[1]]);
+                write_mysql_lenenc_i64(dst, i64::from(v));
+            }
             VALUE_TAG_INT => {
                 let v = i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
                 write_mysql_lenenc_i64(dst, i64::from(v));
@@ -2461,6 +3383,48 @@ pub fn encode_raw_row_text_cells(
                     slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
                 ]);
                 write_mysql_lenenc_i64(dst, v);
+            }
+            VALUE_TAG_UINT => {
+                let v = u64::from_le_bytes(slice.try_into().expect("8 bytes"));
+                let col = &columns[col_idx];
+                if col.zerofill
+                    && let Some(w) = col.display_width
+                {
+                    let s = format!("{v:0width$}", width = w as usize);
+                    write_mysql_lenenc_bytes(dst, s.as_bytes());
+                } else {
+                    write_mysql_lenenc_display(dst, v);
+                }
+            }
+            VALUE_TAG_FLOAT32 => {
+                let bits = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                write_mysql_lenenc_display(dst, normalize_f32(f32::from_bits(bits)));
+            }
+            VALUE_TAG_TIME => {
+                let us = i64::from_le_bytes(slice.try_into().expect("8 bytes"));
+                let s = format_time_fsp(us, columns[col_idx].temporal_fsp.min(6));
+                write_mysql_lenenc_bytes(dst, s.as_bytes());
+            }
+            VALUE_TAG_YEAR => {
+                let y = u16::from_le_bytes([slice[0], slice[1]]);
+                let s = format!("{y:04}");
+                write_mysql_lenenc_bytes(dst, s.as_bytes());
+            }
+            VALUE_TAG_BIT => {
+                let width = slice[0];
+                let value = u64::from_le_bytes(slice[1..9].try_into().expect("8 bytes"));
+                let be = bit_to_be_bytes(value, width);
+                write_mysql_lenenc_bytes(dst, &be);
+            }
+            VALUE_TAG_ENUM => {
+                let eidx = u16::from_le_bytes([slice[0], slice[1]]);
+                let label = reconstruct_enum_label(&columns[col_idx].enum_values, eidx);
+                write_mysql_lenenc_bytes(dst, label.as_bytes());
+            }
+            VALUE_TAG_SET => {
+                let bits = u64::from_le_bytes(slice.try_into().expect("8 bytes"));
+                let label = reconstruct_set_label(&columns[col_idx].enum_values, bits);
+                write_mysql_lenenc_bytes(dst, label.as_bytes());
             }
             VALUE_TAG_FLOAT => {
                 let bits = u64::from_le_bytes([
@@ -2526,7 +3490,7 @@ pub fn encode_raw_row_text_cells(
 }
 
 /// Compares two raw-encoded same-column values using exact MySQL `ORDER BY` (`sql_cmp_values`)
-/// semantics without allocating `Value`s or `String`s.
+/// semantics without allocating `Value`s or `String`s (using `Utf8mb4Bin` for text).
 #[inline]
 pub fn compare_raw_encoded_col(
     tag_a: u8,
@@ -2534,27 +3498,71 @@ pub fn compare_raw_encoded_col(
     tag_b: u8,
     bytes_b: &[u8],
 ) -> std::cmp::Ordering {
+    compare_raw_encoded_col_with_collation(tag_a, bytes_a, tag_b, bytes_b, Collation::Utf8mb4Bin)
+}
+
+/// Compares two raw-encoded same-column values using exact MySQL `ORDER BY` semantics and an
+/// explicit `Collation` for text columns.
+#[inline]
+pub fn compare_raw_encoded_col_with_collation(
+    tag_a: u8,
+    bytes_a: &[u8],
+    tag_b: u8,
+    bytes_b: &[u8],
+    collation: Collation,
+) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (tag_a, tag_b) {
         (VALUE_TAG_NULL, VALUE_TAG_NULL) => Ordering::Equal,
         (VALUE_TAG_NULL, _) => Ordering::Less,
         (_, VALUE_TAG_NULL) => Ordering::Greater,
         (VALUE_TAG_TINYINT, VALUE_TAG_TINYINT) => (bytes_a[0] as i8).cmp(&(bytes_b[0] as i8)),
+        (VALUE_TAG_SMALLINT, VALUE_TAG_SMALLINT) => {
+            let a = i16::from_le_bytes([bytes_a[0], bytes_a[1]]);
+            let b = i16::from_le_bytes([bytes_b[0], bytes_b[1]]);
+            a.cmp(&b)
+        }
+        (VALUE_TAG_YEAR, VALUE_TAG_YEAR) | (VALUE_TAG_ENUM, VALUE_TAG_ENUM) => {
+            let a = u16::from_le_bytes([bytes_a[0], bytes_a[1]]);
+            let b = u16::from_le_bytes([bytes_b[0], bytes_b[1]]);
+            a.cmp(&b)
+        }
         (VALUE_TAG_INT, VALUE_TAG_INT) | (VALUE_TAG_DATE, VALUE_TAG_DATE) => {
             let a = i32::from_le_bytes([bytes_a[0], bytes_a[1], bytes_a[2], bytes_a[3]]);
             let b = i32::from_le_bytes([bytes_b[0], bytes_b[1], bytes_b[2], bytes_b[3]]);
             a.cmp(&b)
         }
-        (VALUE_TAG_BIGINT, VALUE_TAG_BIGINT) | (VALUE_TAG_DATETIME, VALUE_TAG_DATETIME) => {
+        (VALUE_TAG_BIGINT, VALUE_TAG_BIGINT)
+        | (VALUE_TAG_DATETIME, VALUE_TAG_DATETIME)
+        | (VALUE_TAG_TIME, VALUE_TAG_TIME) => {
             let a = i64::from_le_bytes(bytes_a.try_into().expect("8 bytes"));
             let b = i64::from_le_bytes(bytes_b.try_into().expect("8 bytes"));
             a.cmp(&b)
         }
+        (VALUE_TAG_UINT, VALUE_TAG_UINT) | (VALUE_TAG_SET, VALUE_TAG_SET) => {
+            let a = u64::from_le_bytes(bytes_a.try_into().expect("8 bytes"));
+            let b = u64::from_le_bytes(bytes_b.try_into().expect("8 bytes"));
+            a.cmp(&b)
+        }
+        (VALUE_TAG_BIT, VALUE_TAG_BIT) => {
+            let a = u64::from_le_bytes(bytes_a[1..9].try_into().expect("8 bytes"));
+            let b = u64::from_le_bytes(bytes_b[1..9].try_into().expect("8 bytes"));
+            a.cmp(&b)
+        }
+        (VALUE_TAG_FLOAT32, VALUE_TAG_FLOAT32) => {
+            let a = normalize_f32(f32::from_bits(u32::from_le_bytes(
+                bytes_a.try_into().expect("4 bytes"),
+            )));
+            let b = normalize_f32(f32::from_bits(u32::from_le_bytes(
+                bytes_b.try_into().expect("4 bytes"),
+            )));
+            a.total_cmp(&b)
+        }
         (VALUE_TAG_FLOAT, VALUE_TAG_FLOAT) => {
-            let a = crate::types::normalize_f64(f64::from_bits(u64::from_le_bytes(
+            let a = normalize_f64(f64::from_bits(u64::from_le_bytes(
                 bytes_a.try_into().expect("8 bytes"),
             )));
-            let b = crate::types::normalize_f64(f64::from_bits(u64::from_le_bytes(
+            let b = normalize_f64(f64::from_bits(u64::from_le_bytes(
                 bytes_b.try_into().expect("8 bytes"),
             )));
             a.total_cmp(&b)
@@ -2570,9 +3578,18 @@ pub fn compare_raw_encoded_col(
             );
             da.cmp_numeric(db)
         }
-        (VALUE_TAG_TEXT, VALUE_TAG_TEXT) | (VALUE_TAG_BYTES, VALUE_TAG_BYTES) => {
-            bytes_a.cmp(bytes_b)
+        (VALUE_TAG_TEXT, VALUE_TAG_TEXT) => {
+            if collation.is_binary() {
+                bytes_a.cmp(bytes_b)
+            } else if let (Ok(sa), Ok(sb)) =
+                (std::str::from_utf8(bytes_a), std::str::from_utf8(bytes_b))
+            {
+                collation.cmp_str(sa, sb)
+            } else {
+                bytes_a.cmp(bytes_b)
+            }
         }
+        (VALUE_TAG_BYTES, VALUE_TAG_BYTES) => bytes_a.cmp(bytes_b),
         (VALUE_TAG_JSON, VALUE_TAG_JSON) => crate::json::json_compare_bytes(bytes_a, bytes_b),
         _ => tag_a.cmp(&tag_b),
     }
@@ -2668,6 +3685,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
             ColumnDef {
                 name: "label".to_owned(),
@@ -2678,6 +3699,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
             ColumnDef {
                 name: "big".to_owned(),
@@ -2688,6 +3713,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
         ];
 
@@ -2728,6 +3757,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
             ColumnDef {
                 name: "n".to_owned(),
@@ -2738,6 +3771,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
         ];
         let samples = vec![
@@ -2831,6 +3868,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
             ColumnDef {
                 name: "price".to_owned(),
@@ -2844,6 +3885,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
             ColumnDef {
                 name: "d".to_owned(),
@@ -2854,6 +3899,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
             ColumnDef {
                 name: "dt".to_owned(),
@@ -2864,6 +3913,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
             ColumnDef {
                 name: "ts".to_owned(),
@@ -2874,6 +3927,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: true,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
             ColumnDef {
                 name: "body".to_owned(),
@@ -2884,6 +3941,10 @@ mod tests {
                 auto_increment: false,
                 default_current_timestamp: false,
                 default_current_timestamp_fsp: 0,
+                collation: crate::collation::Collation::Binary,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
             },
         ];
 
@@ -3012,23 +4073,41 @@ mod tests {
         ];
 
         for (col_type, vals) in cases {
+            let col_def = ColumnDef {
+                name: "k".to_owned(),
+                col_type,
+                temporal_fsp: 0,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
+                collation: if col_type.is_text_like() {
+                    crate::collation::Collation::Utf8mb4Bin
+                } else {
+                    crate::collation::Collation::Binary
+                },
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
+            };
             let mut keys = Vec::new();
             for val in &vals {
                 let mut key = Vec::new();
-                encode_index_col(&mut key, col_type, val).unwrap();
+                encode_index_col(&mut key, &col_def, val).unwrap();
                 let lead = leading_index_col_slice(&key, col_type).unwrap();
                 assert_eq!(lead, key.as_slice());
 
                 let mut pos = 0;
-                let decoded = decode_index_col(&key, &mut pos, col_type).unwrap();
+                let decoded = decode_index_col(&key, &mut pos, &col_def).unwrap();
                 assert_eq!(decoded, *val);
                 assert_eq!(pos, key.len());
 
                 if !matches!(val, Value::Null) {
                     let mut loc = Vec::new();
-                    encode_pk_locator(&mut loc, col_type, val).unwrap();
+                    encode_pk_locator(&mut loc, &col_def, val).unwrap();
                     let mut lpos = 0;
-                    let (pk_val, _raw) = decode_pk_locator(&loc, &mut lpos, col_type).unwrap();
+                    let (pk_val, _raw) = decode_pk_locator(&loc, &mut lpos, &col_def).unwrap();
                     assert_eq!(pk_val, *val);
                     assert_eq!(lpos, loc.len());
                 }
@@ -3045,10 +4124,24 @@ mod tests {
         }
 
         // Rescaling a lower-scale Decimal during index key encoding produces canonical column scale.
+        let dec_col = ColumnDef {
+            name: "d".to_owned(),
+            col_type: dec_type,
+            temporal_fsp: 0,
+            not_null: false,
+            primary_key: false,
+            auto_increment: false,
+            default_current_timestamp: false,
+            default_current_timestamp_fsp: 0,
+            collation: crate::collation::Collation::Binary,
+            zerofill: false,
+            display_width: None,
+            enum_values: Vec::new(),
+        };
         let mut key = Vec::new();
-        encode_index_col(&mut key, dec_type, &Value::Decimal(DecimalVal::new(15, 1))).unwrap();
+        encode_index_col(&mut key, &dec_col, &Value::Decimal(DecimalVal::new(15, 1))).unwrap();
         let mut pos = 0;
-        let decoded = decode_index_col(&key, &mut pos, dec_type).unwrap();
+        let decoded = decode_index_col(&key, &mut pos, &dec_col).unwrap();
         assert_eq!(decoded, Value::Decimal(DecimalVal::new(150, 2)));
     }
 

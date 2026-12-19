@@ -15,13 +15,17 @@ use crate::binary_proto::{
     write_binary_resultset, write_stmt_prepare_response,
 };
 use crate::catalog::SharedCatalog;
+use crate::collation::Collation;
 use crate::error::SqlError;
 use crate::observability::{
     ObservabilityRegistry, QueryEvent, SimpleCommand, classify_sql_statement,
 };
 use crate::session::{SERVER_VERSION, Session, SessionConfig, WireQueryOutput};
 use crate::storage::WireTextRowBatch;
-use crate::types::{ColumnMeta, ColumnType, QueryOutput, Value, format_date, format_datetime};
+use crate::types::{
+    ColumnMeta, ColumnType, QueryOutput, Value, bit_to_be_bytes, format_date, format_datetime,
+    format_time_fsp,
+};
 
 /// Block O: records one finished statement into the server registry + session counters.
 /// Shared by `COM_QUERY` and `COM_STMT_EXECUTE` instrumentation.
@@ -161,7 +165,12 @@ pub const CHARSET_UTF8MB4_DEFAULT: u8 = 255;
 pub const FIELD_FLAG_NOT_NULL: u16 = 0x0001;
 pub const FIELD_FLAG_PRI_KEY: u16 = 0x0002;
 pub const FIELD_FLAG_BLOB: u16 = 0x0010;
+pub const FIELD_FLAG_UNSIGNED: u16 = 0x0020;
+pub const FIELD_FLAG_ZEROFILL: u16 = 0x0040;
 pub const FIELD_FLAG_BINARY: u16 = 0x0080;
+pub const FIELD_FLAG_ENUM: u16 = 0x0100;
+pub const FIELD_FLAG_AUTO_INCREMENT: u16 = 0x0200;
+pub const FIELD_FLAG_SET: u16 = 0x0800;
 pub const FIELD_FLAG_NUM: u16 = 0x8000;
 
 /// Default MySQL authentication plugin advertised in Stage 2.
@@ -1076,33 +1085,84 @@ fn encode_column_definition_into_with_charset(
 
     let text_charset = if binary_results {
         CHARSET_BINARY
+    } else if col.collation_id != 0 {
+        col.collation_id
     } else {
         CHARSET_UTF8MB4_BIN
+    };
+    let text_coll = Collation::from_wire_id(col.collation_id).unwrap_or(Collation::Utf8mb4Bin);
+    let text_bin_flag = if binary_results || text_coll.is_binary() {
+        FIELD_FLAG_BINARY
+    } else {
+        0
     };
 
     let (charset, column_length, mut flags): (u16, u32, u16) = match col.col_type {
         ColumnType::TinyInt => (CHARSET_BINARY, 4, FIELD_FLAG_NUM),
-        ColumnType::BigInt => (CHARSET_BINARY, 2, FIELD_FLAG_NUM),
+        ColumnType::TinyIntUnsigned => (CHARSET_BINARY, 3, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
+        ColumnType::SmallInt => (CHARSET_BINARY, 6, FIELD_FLAG_NUM),
+        ColumnType::SmallIntUnsigned => (CHARSET_BINARY, 5, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
+        ColumnType::MediumInt => (CHARSET_BINARY, 9, FIELD_FLAG_NUM),
+        ColumnType::MediumIntUnsigned => (CHARSET_BINARY, 8, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
         ColumnType::Int => (CHARSET_BINARY, 11, FIELD_FLAG_NUM),
+        ColumnType::IntUnsigned => (CHARSET_BINARY, 10, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
+        ColumnType::BigInt => (CHARSET_BINARY, 20, FIELD_FLAG_NUM),
+        ColumnType::BigIntUnsigned => (CHARSET_BINARY, 20, FIELD_FLAG_NUM | FIELD_FLAG_UNSIGNED),
+        ColumnType::Float => (CHARSET_BINARY, 12, FIELD_FLAG_NUM),
         ColumnType::Double => (CHARSET_BINARY, 22, FIELD_FLAG_NUM),
         ColumnType::Decimal { precision, .. } => {
             (CHARSET_BINARY, u32::from(precision) + 2, FIELD_FLAG_NUM)
         }
         ColumnType::Date => (CHARSET_BINARY, 10, FIELD_FLAG_BINARY),
-        ColumnType::DateTime | ColumnType::Timestamp => (CHARSET_BINARY, 19, FIELD_FLAG_BINARY),
-        ColumnType::Varchar(len) => (text_charset, len.saturating_mul(4), FIELD_FLAG_BINARY),
-        ColumnType::Text => (text_charset, 65_535 * 4, FIELD_FLAG_BINARY),
+        ColumnType::DateTime | ColumnType::Timestamp => {
+            let extra = if col.decimals > 0 {
+                u32::from(col.decimals) + 1
+            } else {
+                0
+            };
+            (CHARSET_BINARY, 19 + extra, FIELD_FLAG_BINARY)
+        }
+        ColumnType::Time => {
+            let extra = if col.decimals > 0 {
+                u32::from(col.decimals) + 1
+            } else {
+                0
+            };
+            (CHARSET_BINARY, 10 + extra, FIELD_FLAG_BINARY)
+        }
+        ColumnType::Year => (CHARSET_BINARY, 4, FIELD_FLAG_UNSIGNED | FIELD_FLAG_ZEROFILL),
+        ColumnType::Bit(w) => (CHARSET_BINARY, u32::from(w), FIELD_FLAG_UNSIGNED),
+        ColumnType::Char(len) => (text_charset, len.saturating_mul(4), text_bin_flag),
+        ColumnType::Varchar(len) => (text_charset, len.saturating_mul(4), text_bin_flag),
+        ColumnType::Text => (text_charset, 65_535 * 4, text_bin_flag),
+        ColumnType::Enum => (text_charset, 255 * 4, text_bin_flag | FIELD_FLAG_ENUM),
+        ColumnType::Set => (text_charset, 255 * 4, text_bin_flag | FIELD_FLAG_SET),
         ColumnType::Json => (text_charset, u32::MAX, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
         ColumnType::Blob => (CHARSET_BINARY, 65_535, FIELD_FLAG_BINARY | FIELD_FLAG_BLOB),
         ColumnType::VarBinary(len) | ColumnType::Binary(len) => {
             (CHARSET_BINARY, len, FIELD_FLAG_BINARY)
         }
     };
+    if col.unsigned {
+        flags |= FIELD_FLAG_UNSIGNED;
+    }
+    if col.zerofill {
+        flags |= FIELD_FLAG_ZEROFILL;
+    }
+    if col.is_enum {
+        flags |= FIELD_FLAG_ENUM;
+    }
+    if col.is_set {
+        flags |= FIELD_FLAG_SET;
+    }
     if col.not_null {
         flags |= FIELD_FLAG_NOT_NULL;
     }
     if col.primary_key {
         flags |= FIELD_FLAG_PRI_KEY;
+    }
+    if col.auto_increment {
+        flags |= FIELD_FLAG_AUTO_INCREMENT;
     }
 
     buf.extend_from_slice(&charset.to_le_bytes());
@@ -1161,14 +1221,29 @@ fn write_lenenc_display(buf: &mut Vec<u8>, val: &Value) {
     }
 }
 
-fn encode_text_row_into(buf: &mut Vec<u8>, row: &[Value]) {
-    for val in row {
+fn encode_text_row_into(buf: &mut Vec<u8>, columns: &[ColumnMeta], row: &[Value]) {
+    for (idx, val) in row.iter().enumerate() {
+        let col = columns.get(idx);
         match val {
             Value::Null => buf.push(0xFB),
             Value::TinyInt(v) => write_lenenc_i64(buf, i64::from(*v)),
+            Value::SmallInt(v) => write_lenenc_i64(buf, i64::from(*v)),
             Value::Int(v) => write_lenenc_i64(buf, i64::from(*v)),
             Value::BigInt(v) => write_lenenc_i64(buf, *v),
-            Value::Float(_) | Value::Decimal(_) => write_lenenc_display(buf, val),
+            Value::UInt(v) => {
+                if let Some(c) = col
+                    && c.zerofill
+                    && let Some(w) = c.display_width
+                {
+                    let s = format!("{v:0width$}", width = w as usize);
+                    write_lenenc_str(buf, s.as_bytes());
+                } else {
+                    write_lenenc_display(buf, val);
+                }
+            }
+            Value::Float32(_) | Value::Float(_) | Value::Decimal(_) => {
+                write_lenenc_display(buf, val)
+            }
             Value::Date(days) => {
                 let s = format_date(*days);
                 write_lenenc_str(buf, s.as_bytes());
@@ -1177,6 +1252,21 @@ fn encode_text_row_into(buf: &mut Vec<u8>, row: &[Value]) {
                 let s = format_datetime(*us);
                 write_lenenc_str(buf, s.as_bytes());
             }
+            Value::Time(us) => {
+                let fsp = col.map_or(0, |c| c.decimals.min(6));
+                let s = format_time_fsp(*us, fsp);
+                write_lenenc_str(buf, s.as_bytes());
+            }
+            Value::Year(y) => {
+                let s = format!("{y:04}");
+                write_lenenc_str(buf, s.as_bytes());
+            }
+            Value::Bit { value, width } => {
+                let bytes = bit_to_be_bytes(*value, *width);
+                write_lenenc_str(buf, &bytes);
+            }
+            Value::Enum { label, .. } => write_lenenc_str(buf, label.as_bytes()),
+            Value::Set { label, .. } => write_lenenc_str(buf, label.as_bytes()),
             Value::Text(s) => write_lenenc_str(buf, s.as_bytes()),
             Value::Json(s) => write_lenenc_str(buf, s.as_bytes()),
             Value::Bytes(b) => write_lenenc_str(buf, b),
@@ -1232,7 +1322,7 @@ fn write_text_resultset_into(
 
     for row in rows {
         seq = write_packet_in_place(out_buf, seq, |buf| {
-            encode_text_row_into(buf, row);
+            encode_text_row_into(buf, columns, row);
         });
     }
 
@@ -3028,7 +3118,7 @@ mod tests {
             Value::Text("hello world".to_owned()),
         ];
         let mut actual = Vec::new();
-        encode_text_row_into(&mut actual, &row);
+        encode_text_row_into(&mut actual, &[], &row);
         let mut expected = Vec::new();
         for s in [
             "-1",
@@ -3060,6 +3150,14 @@ mod tests {
             auto_increment: false,
             default_current_timestamp: false,
             default_current_timestamp_fsp: 0,
+            collation: if col_type.is_text_like() {
+                crate::collation::Collation::Utf8mb4Bin
+            } else {
+                crate::collation::Collation::Binary
+            },
+            zerofill: false,
+            display_width: None,
+            enum_values: Vec::new(),
         };
         let schema_cols = vec![
             col("id", ColumnType::BigInt, true, true),
