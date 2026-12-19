@@ -1137,7 +1137,11 @@ mod tests {
         let mgr2 = Arc::clone(&mgr);
         let h = thread::spawn(move || mgr2.acquire(tx2, pk(1), Duration::from_secs(2)).unwrap());
 
-        thread::sleep(Duration::from_millis(20));
+        // Wait for the worker to queue, including on a busy test runner.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while mgr.metrics().active_waiters == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(mgr.metrics().active_waiters, 1);
         mgr.release_all(tx1);
 
