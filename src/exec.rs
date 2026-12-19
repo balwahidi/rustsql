@@ -35873,6 +35873,9 @@ fn execute_grace_hash_join(
                     ctx.check_cancelled()?;
                 }
                 let hits = table.probe_from_slice(&p_row, probe_cols, domains);
+                if is_anti_join && exact_on && !hits.is_empty() {
+                    continue;
+                }
                 let mut matched_any = false;
                 for &b_idx in hits {
                     let mut joined = Vec::with_capacity(left_width + inner_width);
@@ -35904,9 +35907,10 @@ fn execute_grace_hash_join(
                         if keep_unmatched_build {
                             matched_build[b_idx] = true;
                         }
-                        if !is_anti_join {
-                            out.borrow_mut().push(joined);
+                        if is_anti_join {
+                            break;
                         }
+                        out.borrow_mut().push(joined);
                     }
                 }
                 if !matched_any && keep_unmatched_probe {

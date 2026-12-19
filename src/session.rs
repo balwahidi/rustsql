@@ -55,7 +55,7 @@ use crate::spill::{
     DEFAULT_MAX_SPILL_BYTES, DEFAULT_SORT_BUFFER_SIZE, DEFAULT_TMP_TABLE_SIZE,
     MAX_SORT_BUFFER_SIZE, MAX_TMP_TABLE_SIZE, MIN_SORT_BUFFER_SIZE, MIN_TMP_TABLE_SIZE, SpillArena,
 };
-use crate::stats::{TableStats, collect_table_stats};
+use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
 use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix, next_prefix_key};
 use crate::storage::lock_mgr::{
     AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, SchemaReadGuard, TryLockResult,
@@ -127,6 +127,87 @@ impl VirtualSchemaNeeds {
     #[inline]
     fn both(self) -> bool {
         self.info && self.perf
+    }
+}
+
+fn analyze_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta::new("Table", "", ColumnType::Varchar(256), true, false),
+        ColumnMeta::new("Op", "", ColumnType::Varchar(32), true, false),
+        ColumnMeta::new("Msg_type", "", ColumnType::Varchar(32), true, false),
+        ColumnMeta::new("Msg_text", "", ColumnType::Varchar(256), true, false),
+    ]
+}
+
+/// Sample in physical row order, retaining at most MAX_STATS_SAMPLE_ROWS
+/// decoded rows. Both passes run under the same catalog snapshot.
+fn analyze_sample(
+    cat: &mut Catalog,
+    key: &str,
+    schema: &TableSchema,
+    check: &impl Fn() -> Result<(), SqlError>,
+) -> Result<(Vec<Vec<Value>>, u64), SqlError> {
+    use crate::storage::{btree::BTree, format::decode_row};
+    check()?;
+    if let Some(store) = cat.persistent_store_mut() {
+        let root = store
+            .get_entry(key)
+            .ok_or_else(|| SqlError::storage("missing ANALYZE table"))?
+            .root_page_id;
+        let mut total = 0usize;
+        let mut interrupted = None;
+        BTree::visit_range(store.pager_mut(), root, None, true, None, true, |_, _| {
+            total += 1;
+            if total.is_multiple_of(256) {
+                interrupted = check().err();
+            }
+            Ok(interrupted.is_none())
+        })?;
+        if let Some(err) = interrupted {
+            return Err(err);
+        }
+        let indices = select_sample_indices(total);
+        let mut rows = Vec::with_capacity(indices.len());
+        let mut pos = 0;
+        BTree::visit_range(
+            store.pager_mut(),
+            root,
+            None,
+            true,
+            None,
+            true,
+            |_, bytes| {
+                if indices.get(rows.len()) == Some(&pos) {
+                    rows.push(decode_row(bytes, &schema.columns)?);
+                }
+                pos += 1;
+                if pos.is_multiple_of(256) {
+                    interrupted = check().err();
+                }
+                Ok(interrupted.is_none())
+            },
+        )?;
+        if let Some(err) = interrupted {
+            return Err(err);
+        }
+        check()?;
+        if pos != total || rows.len() != indices.len() {
+            return Err(SqlError::storage("inconsistent ANALYZE snapshot"));
+        }
+        Ok((rows, total as u64))
+    } else {
+        let table = cat.get_table(key)?;
+        let indices = select_sample_indices(table.rows.len());
+        let mut rows = Vec::with_capacity(indices.len());
+        for (pos, row) in table.rows.values().enumerate() {
+            if pos.is_multiple_of(256) {
+                check()?;
+            }
+            if indices.get(rows.len()) == Some(&pos) {
+                rows.push(row.clone());
+            }
+        }
+        Ok((rows, table.rows.len() as u64))
     }
 }
 
@@ -2166,7 +2247,7 @@ impl Session {
             sql: sql.to_owned(),
             prepare_db: prepare_db.map(str::to_owned),
         };
-        let fp = self.current_plan_fingerprint(prepare_db);
+
         let staged_ddl = self.active_tx_has_staged_ddl();
         let (param_shapes, params_cacheable) = classify_param_shapes(params, string_wire_params);
 
@@ -2174,7 +2255,7 @@ impl Session {
         if !staged_ddl
             && params_cacheable
             && let Some(cached) = self.plan_cache.get(&cache_key).cloned()
-            && cached.fingerprint == fp
+            && cached.fingerprint == self.current_plan_fingerprint(prepare_db)
             && cached.template.param_shapes == param_shapes
             && !Self::stmt_touches_virtual_schema(&cached.stmt, prepare_db)
         {
@@ -2239,6 +2320,9 @@ impl Session {
             && params_cacheable
             && matches!(stmt, Statement::Select(_))
             && !Self::stmt_touches_virtual_schema(&stmt, prepare_db);
+        // Fingerprinting reads the catalog. Non-SELECT commands such as
+        // prepared KILL must never queue behind the statement being cancelled.
+        let fingerprint = is_cacheable_select.then(|| self.current_plan_fingerprint(prepare_db));
         if matches!(stmt, Statement::Select(_)) {
             self.record_plan_cache_miss();
         }
@@ -2286,8 +2370,8 @@ impl Session {
                 r
             };
         self.active_string_wire_params.clear();
-        match res {
-            Ok((out, Some(template))) => {
+        match (res, fingerprint) {
+            (Ok((out, Some(template))), Some(fp)) => {
                 let owned_stmt = Arc::new(stmt.into_owned());
                 self.plan_cache.insert(
                     cache_key,
@@ -2299,8 +2383,8 @@ impl Session {
                 );
                 Ok(out)
             }
-            Ok((out, None)) => Ok(out),
-            Err(err) => {
+            (Ok((out, _)), _) => Ok(out),
+            (Err(err), _) => {
                 if is_cacheable_select {
                     self.record_error_warning(&err);
                 }
@@ -3695,6 +3779,7 @@ impl Session {
         reject_unsupported_nested_locks(stmt)?;
         let dummy_params = vec![Value::Null; num_params];
         match stmt {
+            Statement::AnalyzeTable { .. } => Ok(analyze_columns()),
             Statement::Select(s) => self.validate_query_prepare(QueryRef::Select(s), num_params),
             Statement::Union(u) => self.validate_query_prepare(QueryRef::Union(u), num_params),
             Statement::Explain { options, body } => {
@@ -7272,6 +7357,19 @@ impl Session {
         &mut self,
         tables: &[QualifiedTable<'_>],
     ) -> Result<QueryOutput, SqlError> {
+        let flag = self.cancel_flag.clone();
+        let deadline = self.compute_deadline();
+        let check = || {
+            if flag
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                || deadline.is_some_and(|end| Instant::now() >= end)
+            {
+                return Err(SqlError::query_interrupted());
+            }
+            Ok(())
+        };
+        check()?;
         // Implicitly commit any active transaction (matching DDL semantics).
         if self.active_tx.is_some() {
             self.commit_active_tx()?;
@@ -7280,6 +7378,7 @@ impl Session {
         let mut out_rows = Vec::with_capacity(tables.len());
 
         for qt in tables {
+            check()?;
             let req_db = match qt.schema_name().or(self.config.database.as_deref()) {
                 Some(d) => d.to_owned(),
                 None => return Err(SqlError::no_database_selected(Some(qt.span()))),
@@ -7300,7 +7399,7 @@ impl Session {
             if let Some(sc) = shared_opt {
                 {
                     // Phase 1: snapshot table schema & rows under L0 read (never hold L0 write during scan).
-                    let (canonical_db, storage_key, schema, rows, schema_ver_before) = {
+                    let (canonical_db, storage_key, schema, rows, total, schema_ver_before) = {
                         let _sr = sc.schema_lock().read();
                         let schema_ver = sc.schema_version();
                         let mut cat = sc.lock();
@@ -7332,25 +7431,12 @@ impl Session {
                             ]);
                             continue;
                         }
-                        if let Some(store) = cat.persistent_store_mut() {
-                            let entry = store.get_entry(&key).cloned().expect("table exists");
-                            let rows: Vec<Vec<Value>> = store
-                                .scan_rows_in_tx(None, &key)
-                                .map_err(SqlError::from)?
-                                .into_iter()
-                                .map(|(_, r)| r)
-                                .collect();
-                            (canon_db, key, entry.schema, rows, schema_ver)
-                        } else {
-                            let tbl = cat.get_table(&key)?;
-                            let schema = tbl.schema.clone();
-                            let rows: Vec<Vec<Value>> =
-                                tbl.scan_all_keyed().into_iter().map(|(_, r)| r).collect();
-                            (canon_db, key, schema, rows, schema_ver)
-                        }
+                        let schema = cat.get_schema(&key)?.clone();
+                        let (rows, total) = analyze_sample(&mut cat, &key, &schema, &check)?;
+                        (canon_db, key, schema, rows, total, schema_ver)
                     };
                     // Phase 2: compute stats completely lock-free.
-                    let stats = collect_table_stats(&schema, &rows, now_us);
+                    let stats = collect_sample_stats(&schema, &rows, total, now_us, &check)?;
                     drop(rows);
                     // Phase 3: briefly acquire L0 write -> L1.5 -> L2 to persist & publish stats.
                     let sw = sc.schema_lock().write();
@@ -7370,6 +7456,7 @@ impl Session {
                     let (still_ok, maybe_ticket) = {
                         let _cp = sc.checkpoint_gate().read();
                         let mut cat = sc.lock();
+                        check()?;
                         if let Some(store) = cat.persistent_store_mut() {
                             let schema_matches = store
                                 .get_entry(&storage_key)
@@ -7467,15 +7554,10 @@ impl Session {
                         ]);
                         continue;
                     }
-                    let schema = if let Some(store) = cat.persistent_store_mut() {
-                        let entry = store.get_entry(&key).cloned().expect("table exists");
-                        let rows: Vec<Vec<Value>> = store
-                            .scan_rows_in_tx(None, &key)
-                            .map_err(SqlError::from)?
-                            .into_iter()
-                            .map(|(_, r)| r)
-                            .collect();
-                        let stats = collect_table_stats(&entry.schema, &rows, now_us);
+                    let schema = cat.get_schema(&key)?.clone();
+                    let (rows, total) = analyze_sample(cat, &key, &schema, &check)?;
+                    let stats = collect_sample_stats(&schema, &rows, total, now_us, &check)?;
+                    if let Some(store) = cat.persistent_store_mut() {
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
                         store
                             .set_table_stats_in_tx(&mut overlay, &key, stats)
@@ -7484,16 +7566,9 @@ impl Session {
                             .commit_overlay_owned(overlay)
                             .map_err(SqlError::from)?;
                         cat.bump_stats_version();
-                        entry.schema
                     } else {
-                        let tbl = cat.get_table(&key)?;
-                        let schema = tbl.schema.clone();
-                        let rows: Vec<Vec<Value>> =
-                            tbl.scan_all_keyed().into_iter().map(|(_, r)| r).collect();
-                        let stats = collect_table_stats(&schema, &rows, now_us);
                         cat.set_in_memory_table_stats(key, stats);
-                        schema
-                    };
+                    }
                     out_rows.push(vec![
                         Value::Text(format!("{canon_db}.{}", schema.name)),
                         Value::Text("analyze".to_owned()),
@@ -7505,12 +7580,7 @@ impl Session {
         }
 
         Ok(QueryOutput::Rows {
-            columns: vec![
-                ColumnMeta::new("Table", "", ColumnType::Varchar(256), true, false),
-                ColumnMeta::new("Op", "", ColumnType::Varchar(32), true, false),
-                ColumnMeta::new("Msg_type", "", ColumnType::Varchar(32), true, false),
-                ColumnMeta::new("Msg_text", "", ColumnType::Varchar(256), true, false),
-            ],
+            columns: analyze_columns(),
             rows: out_rows,
         })
     }

@@ -188,7 +188,7 @@ fn scale_ndv(distinct_in_sample: u64, singletons: u64, sample_rows: u64, total_r
         .clamp(distinct_in_sample as f64, total_rows as f64) as u64
 }
 
-fn select_sample_indices(total: usize) -> Vec<usize> {
+pub(crate) fn select_sample_indices(total: usize) -> Vec<usize> {
     if total <= MAX_STATS_SAMPLE_ROWS {
         return (0..total).collect();
     }
@@ -320,12 +320,25 @@ fn cmp_stats_values(a: &Value, b: &Value, collation: Collation) -> Ordering {
 /// Uses deterministic stride sampling when `rows.len() > MAX_STATS_SAMPLE_ROWS`
 /// while preserving the exact `row_count`.
 pub fn collect_table_stats(schema: &TableSchema, rows: &[Vec<Value>], now_us: i64) -> TableStats {
-    let row_count = rows.len() as u64;
+    let Ok(stats) = collect_sample_stats(schema, rows, rows.len() as u64, now_us, &|| {
+        Ok::<_, std::convert::Infallible>(())
+    });
+    stats
+}
+
+pub(crate) fn collect_sample_stats<E>(
+    schema: &TableSchema,
+    rows: &[Vec<Value>],
+    row_count: u64,
+    now_us: i64,
+    check: &impl Fn() -> Result<(), E>,
+) -> Result<TableStats, E> {
     let sample_indices = select_sample_indices(rows.len());
     let sample_rows = sample_indices.len() as u64;
 
     let mut columns = Vec::with_capacity(schema.columns.len());
     for (col_idx, col_def) in schema.columns.iter().enumerate() {
+        check()?;
         let coll = col_def.collation;
         let mut null_sample = 0u64;
         let mut non_null: Vec<&Value> = Vec::with_capacity(sample_indices.len());
@@ -338,6 +351,7 @@ pub fn collect_table_stats(schema: &TableSchema, rows: &[Vec<Value>], now_us: i6
             }
         }
 
+        check()?;
         non_null.sort_unstable_by(|a, b| cmp_stats_values(a, b, coll));
 
         let min_val = non_null.first().map(|v| truncate_stats_value(v));
@@ -418,15 +432,19 @@ pub fn collect_table_stats(schema: &TableSchema, rows: &[Vec<Value>], now_us: i6
     }
 
     let mut indexes = Vec::with_capacity(schema.indexes.len() + usize::from(schema.has_pk()));
-    let compute_prefix_ndv = |cols: &[usize]| -> Vec<u64> {
+    let compute_prefix_ndv = |cols: &[usize]| -> Result<Vec<u64>, E> {
         let mut out = Vec::with_capacity(cols.len());
         for prefix_len in 1..=cols.len() {
+            check()?;
             let mut seen: HashSet<Vec<u8>> = HashSet::new();
             let mut single_seen_count = 0u64;
             let mut key_counts: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
             let use_exact_singletons = sample_rows < row_count;
             let mut non_null_sample = 0u64;
-            for &r_idx in &sample_indices {
+            for (i, &r_idx) in sample_indices.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    check()?;
+                }
                 let row = &rows[r_idx];
                 let mut tuple_key = Vec::new();
                 for &c_idx in &cols[..prefix_len] {
@@ -463,30 +481,31 @@ pub fn collect_table_stats(schema: &TableSchema, rows: &[Vec<Value>], now_us: i6
                 row_count,
             ));
         }
-        out
+        Ok(out)
     };
 
     if schema.has_pk() {
         let pk_cols = schema.pk_cols();
         indexes.push(IndexStats {
             index_name: "PRIMARY".to_owned(),
-            prefix_ndv: compute_prefix_ndv(pk_cols),
+            prefix_ndv: compute_prefix_ndv(pk_cols)?,
         });
     }
     for idx in &schema.indexes {
         indexes.push(IndexStats {
             index_name: idx.name.clone(),
-            prefix_ndv: compute_prefix_ndv(&idx.columns),
+            prefix_ndv: compute_prefix_ndv(&idx.columns)?,
         });
     }
 
-    TableStats {
+    check()?;
+    Ok(TableStats {
         row_count,
         sample_rows,
         analyzed_at_us: now_us,
         columns,
         indexes,
-    }
+    })
 }
 
 // ============================================================================
@@ -1406,6 +1425,29 @@ mod tests {
             check_constraints: Vec::new(),
             default_collation: Collation::Utf8mb4Bin,
         }
+    }
+
+    #[test]
+    fn bounded_stats_sample_preserves_cardinality_and_can_be_interrupted() {
+        let schema = sample_schema();
+        let rows = vec![vec![Value::Int(1), Value::Null]; MAX_STATS_SAMPLE_ROWS + 1];
+        let sample: Vec<_> = select_sample_indices(rows.len())
+            .into_iter()
+            .map(|i| rows[i].clone())
+            .collect();
+        let checks = std::cell::Cell::new(0);
+        let result = collect_sample_stats(&schema, &sample, rows.len() as u64, 0, &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 3 {
+                Err("interrupted")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.unwrap_err(), "interrupted");
+        let stats = collect_table_stats(&schema, &rows, 0);
+        assert_eq!(stats.row_count, rows.len() as u64);
+        assert_eq!(stats.sample_rows, MAX_STATS_SAMPLE_ROWS as u64);
     }
 
     #[test]

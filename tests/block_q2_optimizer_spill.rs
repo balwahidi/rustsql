@@ -1687,3 +1687,30 @@ fn analyze_wide_index_reopens_with_all_prefixes() {
     let mut s = Session::open(dir.path()).unwrap();
     assert_eq!(query_rows(&mut s, "SHOW INDEX FROM wide").1.len(), 258);
 }
+
+#[test]
+fn prepared_analyze_matches_execution_and_kill_bypasses_catalog_lock() {
+    let sc = SharedCatalog::new();
+    let mut s = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+    let sql = "ANALYZE TABLE t";
+    let (count, prepared) = s.prepare_statement(sql).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(prepared.len(), 4);
+    let QueryOutput::Rows { columns, .. } = s.execute_with_params(sql, &[]).unwrap() else {
+        panic!("expected ANALYZE rows")
+    };
+    assert_eq!(prepared, columns);
+    let guard = sc.lock();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let err = s
+            .execute_with_params("KILL QUERY ?", &[Value::Int(77)])
+            .unwrap_err();
+        tx.send(err.errno).unwrap();
+    });
+    let result = rx.recv_timeout(Duration::from_secs(3));
+    drop(guard);
+    worker.join().unwrap();
+    assert_eq!(result, Ok(1094));
+}
