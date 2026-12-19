@@ -538,8 +538,8 @@ fn s1_natural_using_joins_and_right_join_lateral() {
         assert_eq!(
             query_rows(s, "SELECT id, shared, lv, rv FROM v_nat;"),
             vec![vec![
-                Value::BigInt(1),
-                Value::BigInt(100),
+                Value::Int(1),
+                Value::Int(100),
                 Value::Text("L1".into()),
                 Value::Text("R1".into()),
             ]],
@@ -1168,4 +1168,501 @@ fn s1_updatable_view_cross_db_definer_and_v10_persistence() {
             .unwrap();
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn s1_r1_track_a_regressions() {
+    run_on_all_backends("r1_track_a", |s, backend| {
+        // [HIGH-1] LATERAL referencing a coalesced column from an earlier NATURAL/USING join
+        s.execute_one("CREATE TABLE nl (id INT, shared INT, lv VARCHAR(8));")
+            .unwrap();
+        s.execute_one("CREATE TABLE nr (id BIGINT, shared INT, rv VARCHAR(8));")
+            .unwrap();
+        s.execute_one("INSERT INTO nl VALUES (1, 10, 'L1'), (2, 20, 'L2');")
+            .unwrap();
+        s.execute_one("INSERT INTO nr VALUES (1, 10, 'R1'), (3, 30, 'R3');")
+            .unwrap();
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id, d.x FROM nl NATURAL JOIN nr JOIN LATERAL (SELECT id * 2 AS x) AS d ON TRUE;"
+            ),
+            vec![vec![Value::Int(1), Value::BigInt(2)]],
+            "LATERAL coalesced NATURAL col backend={backend}"
+        );
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT nl.id, d.x FROM nl JOIN nr USING (id), (SELECT 1 AS z) AS dummy RIGHT JOIN LATERAL (SELECT id + 100 AS x) AS d ON dummy.z = 999 ORDER BY d.x LIMIT 1;"
+            ),
+            vec![vec![Value::Int(1), Value::BigInt(101)]],
+            "RIGHT JOIN LATERAL coalesced USING col backend={backend}"
+        );
+        // RIGHT JOIN LATERAL referencing coalesced col on its own left side must be rejected (1064)
+        assert_err_code(
+            s,
+            "SELECT * FROM nl NATURAL JOIN nr RIGHT JOIN LATERAL (SELECT id AS x) AS d ON TRUE;",
+            1064,
+            backend,
+        );
+
+        // [MEDIUM-3] Direct vs view column type equality (INT + INT stays INT; INT + BIGINT widens)
+        s.execute_one("CREATE TABLE ni (id INT, v INT);").unwrap();
+        s.execute_one("CREATE TABLE nj (id INT, w INT);").unwrap();
+        s.execute_one("INSERT INTO ni VALUES (1, 10);").unwrap();
+        s.execute_one("INSERT INTO nj VALUES (1, 20);").unwrap();
+        s.execute_one("CREATE VIEW v_nat_i AS SELECT * FROM ni NATURAL JOIN nj;")
+            .unwrap();
+        let desc_rows = query_rows(s, "DESCRIBE v_nat_i;");
+        assert_eq!(
+            desc_rows[0][1],
+            Value::Text("int".into()),
+            "DESCRIBE v_nat_i id type backend={backend}"
+        );
+        let direct_out = s.execute_one("SELECT * FROM ni NATURAL JOIN nj;").unwrap();
+        let view_out = s.execute_one("SELECT * FROM v_nat_i;").unwrap();
+        match (direct_out, view_out) {
+            (
+                QueryOutput::Rows {
+                    columns: dc,
+                    rows: dr,
+                },
+                QueryOutput::Rows {
+                    columns: vc,
+                    rows: vr,
+                },
+            ) => {
+                assert_eq!(dc[0].col_type, vc[0].col_type, "col_type backend={backend}");
+                assert_eq!(dr, vr, "rows backend={backend}");
+            }
+            _ => panic!("expected Rows outputs"),
+        }
+        s.execute_one("CREATE VIEW v_mix_u AS SELECT id, lv, rv FROM nl JOIN nr USING (id);")
+            .unwrap();
+        let mix_direct = s
+            .execute_one("SELECT id FROM nl JOIN nr USING (id);")
+            .unwrap();
+        let mix_desc = query_rows(s, "DESCRIBE v_mix_u;");
+        assert_eq!(
+            mix_desc[0][1],
+            Value::Text("bigint".into()),
+            "DESCRIBE v_mix_u widened id backend={backend}"
+        );
+        if let QueryOutput::Rows { columns, .. } = mix_direct {
+            assert_eq!(
+                columns[0].col_type,
+                rustsql::ColumnType::BigInt,
+                "direct mixed USING widens to BigInt backend={backend}"
+            );
+        }
+
+        // [HIGH-2] Nested correlated (SELECT t1.s_bin) = ANY (SELECT t3.s_ci FROM t3) raises 1267
+        s.execute_one("CREATE TABLE c1 (s_bin VARCHAR(16) COLLATE utf8mb4_bin);")
+            .unwrap();
+        s.execute_one("CREATE TABLE c2 (k INT);").unwrap();
+        s.execute_one("CREATE TABLE c3 (s_ci VARCHAR(16) COLLATE utf8mb4_0900_ai_ci);")
+            .unwrap();
+        s.execute_one("INSERT INTO c1 VALUES ('a');").unwrap();
+        s.execute_one("INSERT INTO c2 VALUES (1);").unwrap();
+        s.execute_one("INSERT INTO c3 VALUES ('A');").unwrap();
+        assert_err_code(
+            s,
+            "SELECT * FROM c1 WHERE EXISTS (SELECT 1 FROM c2 WHERE (SELECT c1.s_bin) = ANY (SELECT c3.s_ci FROM c3));",
+            1267,
+            backend,
+        );
+        assert_err_code(
+            s,
+            "SELECT * FROM c1 WHERE EXISTS (SELECT 1 FROM c2 WHERE (SELECT c1.s_bin) IN (SELECT c3.s_ci FROM c3));",
+            1267,
+            backend,
+        );
+
+        // [MEDIUM-1] IN (...) with nested parenthesized scalar subqueries
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT 1 IN ((SELECT 1) + 1), 2 IN ((SELECT 1) + 1), 1 IN ((SELECT 1), (SELECT 2)), 1 IN (((SELECT 1)), (SELECT 2)), 1 IN ((SELECT 1) INTERSECT (SELECT 1));"
+            ),
+            vec![vec![
+                Value::BigInt(0),
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::BigInt(1),
+            ]],
+            "IN nested parens backend={backend}"
+        );
+
+        // [LOW-1] ((SELECT 1)) ORDER BY 1 LIMIT 1
+        assert_eq!(
+            query_rows(s, "((SELECT 1)) ORDER BY 1 LIMIT 1;"),
+            vec![vec![Value::BigInt(1)]],
+            "double-paren ORDER BY LIMIT backend={backend}"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT (((SELECT 1)) ORDER BY 1 LIMIT 1);"),
+            vec![vec![Value::BigInt(1)]],
+            "scalar double-paren ORDER BY LIMIT backend={backend}"
+        );
+
+        // [MEDIUM-2] EXPLAIN + execution of RIGHT JOIN LATERAL with outer alias shadowing left operand
+        s.execute_one("CREATE TABLE ox (id INT);").unwrap();
+        s.execute_one("CREATE TABLE ix (id INT);").unwrap();
+        s.execute_one("INSERT INTO ox VALUES (10);").unwrap();
+        s.execute_one("INSERT INTO ix VALUES (1);").unwrap();
+        let explain_res = s.execute_one(
+            "EXPLAIN SELECT * FROM ox WHERE EXISTS (SELECT 1 FROM ix AS ox RIGHT JOIN LATERAL (SELECT ox.id AS oid) AS d ON TRUE);"
+        );
+        assert!(
+            explain_res.is_ok(),
+            "EXPLAIN RIGHT JOIN LATERAL with outer alias shadowing failed: {explain_res:?} backend={backend}"
+        );
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id FROM ox WHERE EXISTS (SELECT 1 FROM ix AS ox RIGHT JOIN LATERAL (SELECT ox.id AS oid) AS d ON TRUE);"
+            ),
+            vec![vec![Value::Int(10)]],
+            "exec RIGHT JOIN LATERAL outer alias shadowing backend={backend}"
+        );
+
+        // Set-op spill path with NULLs, INTERSECT ALL / EXCEPT ALL duplicates, and CI collation
+        s.execute_one("SET SESSION tmp_table_size = 1024;").unwrap();
+        s.execute_one("CREATE TABLE sa (v VARCHAR(32) COLLATE utf8mb4_0900_ai_ci);")
+            .unwrap();
+        s.execute_one("CREATE TABLE sb (v VARCHAR(32) COLLATE utf8mb4_0900_ai_ci);")
+            .unwrap();
+        for _ in 0..80 {
+            s.execute_one("INSERT INTO sa VALUES ('Alpha_padding_string_0123456789'), ('Alpha_padding_string_0123456789'), (NULL);").unwrap();
+            s.execute_one("INSERT INTO sb VALUES ('alpha_padding_string_0123456789'), (NULL);")
+                .unwrap();
+        }
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT COUNT(*) FROM (SELECT v FROM sa INTERSECT ALL SELECT v FROM sb) AS t;"
+            ),
+            vec![vec![Value::BigInt(160)]],
+            "spill INTERSECT ALL backend={backend}"
+        );
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT COUNT(*) FROM (SELECT v FROM sa EXCEPT ALL SELECT v FROM sb) AS t;"
+            ),
+            vec![vec![Value::BigInt(80)]],
+            "spill EXCEPT ALL backend={backend}"
+        );
+        s.execute_one("SET SESSION tmp_table_size = 16777216;")
+            .unwrap();
+    });
+}
+
+#[test]
+fn s1_r1_track_b_regressions() {
+    run_on_all_backends("r1_track_b", |s, backend| {
+        // [CRITICAL-1] Hidden base-column exfiltration blocked with 1054
+        s.execute_one(
+            "CREATE TABLE accounts (id INT PRIMARY KEY, vname VARCHAR(32), secret_pin INT);",
+        )
+        .unwrap();
+        s.execute_one("CREATE TABLE other (k INT, id INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO accounts VALUES (1, 'alice', 9999), (2, 'bob', 1234);")
+            .unwrap();
+        s.execute_one("INSERT INTO other VALUES (1, 99), (2, 1);")
+            .unwrap();
+        s.execute_one("CREATE VIEW v_acc AS SELECT id, vname FROM accounts;")
+            .unwrap();
+
+        for bad_sql in [
+            "UPDATE v_acc SET vname = 'x' WHERE secret_pin = 9999;",
+            "UPDATE v_acc SET vname = 'x' WHERE accounts.secret_pin = 9999;",
+            "UPDATE v_acc SET vname = 'x' WHERE EXISTS (SELECT 1 FROM other o WHERE o.k = accounts.secret_pin);",
+            "UPDATE v_acc SET vname = CAST(secret_pin AS CHAR) WHERE id = 1;",
+            "UPDATE v_acc SET vname = 'x' ORDER BY secret_pin LIMIT 1;",
+            "DELETE FROM v_acc WHERE secret_pin = 9999;",
+            "DELETE FROM v_acc WHERE accounts.secret_pin = 9999;",
+            "DELETE FROM v_acc ORDER BY accounts.secret_pin LIMIT 1;",
+            "INSERT INTO v_acc (id, vname) VALUES (1, 'z') ON DUPLICATE KEY UPDATE vname = CAST(secret_pin AS CHAR);",
+            "INSERT INTO v_acc (id, vname) VALUES (1, 'z') ON DUPLICATE KEY UPDATE vname = CAST(accounts.secret_pin AS CHAR);",
+        ] {
+            assert_err_code(s, bad_sql, 1054, backend);
+        }
+        // Qualified LHS in ON DUPLICATE KEY UPDATE is rejected at parse time (1064) as well as
+        // validated in rewrite_insert_for_view.
+        assert_err_code(
+            s,
+            "INSERT INTO v_acc (id, vname) VALUES (1, 'z') ON DUPLICATE KEY UPDATE bogus.vname = 'z';",
+            1064,
+            backend,
+        );
+
+        // [HIGH-4] row_alias == outer_view_name on ON DUPLICATE KEY UPDATE
+        s.execute_one(
+            "INSERT INTO v_acc (id, vname) VALUES (1, 'NEW') AS v_acc ON DUPLICATE KEY UPDATE vname = CONCAT(vname, ':', v_acc.vname);",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT vname FROM v_acc WHERE id = 1;"),
+            vec![vec![Value::Text("alice:NEW".into())]],
+            "row_alias == outer_view_name backend={backend}"
+        );
+
+        // [HIGH-2] Correlated WHERE subquery in updatable view preserves table qualifier when `other` shares column name `id`
+        s.execute_one(
+            "CREATE VIEW v_corr AS SELECT id, vname FROM accounts WHERE EXISTS (SELECT 1 FROM other o WHERE o.k = accounts.id);",
+        )
+        .unwrap();
+        s.execute_one("UPDATE v_corr SET vname = 'corr_ok' WHERE id = 1;")
+            .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT vname FROM accounts WHERE id = 1;"),
+            vec![vec![Value::Text("corr_ok".into())]],
+            "correlated view WHERE update backend={backend}"
+        );
+        // [MEDIUM-8] Derived table in WHERE EXISTS inside UPDATE on view
+        s.execute_one(
+            "UPDATE v_corr SET vname = 'drv_ok' WHERE EXISTS (SELECT 1 FROM (SELECT v_corr.id) AS d);",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT vname FROM accounts WHERE id = 1;"),
+            vec![vec![Value::Text("drv_ok".into())]],
+            "derived table in view UPDATE WHERE backend={backend}"
+        );
+
+        // [MEDIUM-7] Indirect WHERE subquery self-reference via intermediate view -> non-updatable (1288)
+        s.execute_one("CREATE VIEW v_mid AS SELECT id FROM accounts;")
+            .unwrap();
+        s.execute_one(
+            "CREATE VIEW v_ind_self AS SELECT id, vname FROM accounts WHERE id IN (SELECT id FROM v_mid);",
+        )
+        .unwrap();
+        assert_err_code(
+            s,
+            "UPDATE v_ind_self SET vname = 'nope' WHERE id = 1;",
+            1288,
+            backend,
+        );
+
+        // [HIGH-3] Cross-DB view with unqualified WHERE subquery resolves against view_db
+        s.execute_one("CREATE DATABASE vdb1;").unwrap();
+        s.execute_one("CREATE DATABASE vdb2;").unwrap();
+        s.execute_one("CREATE TABLE vdb1.allow_ids (aid INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO vdb1.allow_ids VALUES (1);")
+            .unwrap();
+        s.execute_one("CREATE TABLE vdb2.base_t (id INT PRIMARY KEY, val INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO vdb2.base_t VALUES (1, 10), (2, 20);")
+            .unwrap();
+        s.execute_one("USE vdb1;").unwrap();
+        s.execute_one(
+            "CREATE VIEW v_xdb AS SELECT id, val FROM vdb2.base_t WHERE id IN (SELECT aid FROM allow_ids);",
+        )
+        .unwrap();
+        s.execute_one("USE `default`;").unwrap();
+        s.execute_one("UPDATE vdb1.v_xdb SET val = 99 WHERE id = 1;")
+            .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT val FROM vdb2.base_t WHERE id = 1;"),
+            vec![vec![Value::Int(99)]],
+            "cross-DB view UPDATE backend={backend}"
+        );
+        s.execute_one("DELETE FROM vdb1.v_xdb WHERE id = 1;")
+            .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT id FROM vdb2.base_t ORDER BY id;"),
+            vec![vec![Value::Int(2)]],
+            "cross-DB view DELETE backend={backend}"
+        );
+
+        // [LOW-14] UPDATE/DELETE via view whose visibility_where references INFORMATION_SCHEMA
+        s.execute_one(
+            "CREATE VIEW v_is AS SELECT id, vname FROM accounts WHERE EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'accounts');",
+        )
+        .unwrap();
+        s.execute_one("UPDATE v_is SET vname = 'is_ok' WHERE id = 2;")
+            .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT vname FROM accounts WHERE id = 2;"),
+            vec![vec![Value::Text("is_ok".into())]],
+            "view UPDATE with INFORMATION_SCHEMA visibility_where backend={backend}"
+        );
+        s.execute_one("DELETE FROM v_is WHERE id = 2;").unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT COUNT(*) FROM accounts WHERE id = 2;"),
+            vec![vec![Value::BigInt(0)]],
+            "view DELETE with INFORMATION_SCHEMA visibility_where backend={backend}"
+        );
+
+        // [LOW-10] CREATE VIEW ... -- comment\nWITH CHECK OPTION round-trip
+        s.execute_one(
+            "CREATE VIEW v_cmt AS SELECT id, vname FROM accounts -- trailing comment\nWITH LOCAL CHECK OPTION;",
+        )
+        .unwrap();
+        let show_cmt = query_rows(s, "SHOW CREATE VIEW v_cmt;");
+        let ddl = match &show_cmt[0][1] {
+            Value::Text(t) => t.clone(),
+            other => panic!("expected Text DDL, got {other:?}"),
+        };
+        assert!(
+            ddl.contains("-- trailing comment\nWITH LOCAL CHECK OPTION"),
+            "expected newline before WITH LOCAL CHECK OPTION, got: {ddl:?}"
+        );
+        s.execute_one("DROP VIEW v_cmt;").unwrap();
+        s.execute_one(&format!("{ddl};")).unwrap();
+
+        // [MEDIUM-5 & MEDIUM-9] Float -0.0 vs +0.0, > 2^53 BIGINT + 0.5 offset
+        s.execute_one("CREATE TABLE flt (id INT, x DOUBLE);")
+            .unwrap();
+        s.execute_one("INSERT INTO flt VALUES (1, -0.0), (2, 0.0), (3, 1.0);")
+            .unwrap();
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id, COUNT(*) OVER (ORDER BY x RANGE BETWEEN 0.0 PRECEDING AND 0.0 FOLLOWING) FROM flt ORDER BY id;"
+            ),
+            vec![
+                vec![Value::Int(1), Value::BigInt(2)],
+                vec![Value::Int(2), Value::BigInt(2)],
+                vec![Value::Int(3), Value::BigInt(1)],
+            ],
+            "RANGE -0.0 == +0.0 backend={backend}"
+        );
+        s.execute_one("CREATE TABLE bigk (id INT, k BIGINT);")
+            .unwrap();
+        s.execute_one(
+            "INSERT INTO bigk VALUES (1, 9007199254740992), (2, 9007199254740993), (3, 9007199254740994);",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id, COUNT(*) OVER (ORDER BY k RANGE BETWEEN 0.5 PRECEDING AND 0.5 FOLLOWING) FROM bigk ORDER BY id;"
+            ),
+            vec![
+                vec![Value::Int(1), Value::BigInt(1)],
+                vec![Value::Int(2), Value::BigInt(1)],
+                vec![Value::Int(3), Value::BigInt(1)],
+            ],
+            "RANGE BIGINT > 2^53 + 0.5 offset backend={backend}"
+        );
+
+        // [MEDIUM-6 & LOW-12] Empty-table & ranking-func 3586, subquery-in-offset, mixed interval/numeric,
+        // INTERVAL '1' DAY numeric string, side-effecting frame offset evaluated once across partitions
+        s.execute_one("CREATE TABLE empty_w (p INT, v INT);")
+            .unwrap();
+        assert_err_code(
+            s,
+            "SELECT COUNT(*) OVER (ORDER BY v ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM empty_w;",
+            3586,
+            backend,
+        );
+        assert_err_code(
+            s,
+            "SELECT ROW_NUMBER() OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM bigk;",
+            3586,
+            backend,
+        );
+        assert_err_code(
+            s,
+            "SELECT COUNT(*) OVER (ORDER BY id ROWS BETWEEN (SELECT 1) PRECEDING AND CURRENT ROW) FROM bigk;",
+            3586,
+            backend,
+        );
+        assert_err_code(
+            s,
+            "SELECT COUNT(*) OVER (ORDER BY id RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND 1 FOLLOWING) FROM bigk;",
+            3586,
+            backend,
+        );
+        s.execute_one("SET @fc = 0;").unwrap();
+        s.execute_one("CREATE TABLE mp (p INT, v INT);").unwrap();
+        s.execute_one("INSERT INTO mp VALUES (1, 1), (2, 1), (3, 1);")
+            .unwrap();
+        query_rows(
+            s,
+            "SELECT COUNT(*) OVER (PARTITION BY p ORDER BY v ROWS BETWEEN (@fc := @fc + 1) PRECEDING AND CURRENT ROW) FROM mp;",
+        );
+        assert_eq!(
+            query_rows(s, "SELECT @fc;"),
+            vec![vec![Value::BigInt(1)]],
+            "frame offset evaluated once per query backend={backend}"
+        );
+
+        // DATE + MONTH/QUARTER/YEAR calendar-month edge cases & INTERVAL '1' DAY string
+        s.execute_one("CREATE TABLE cal (id INT, d DATE);").unwrap();
+        s.execute_one(
+            "INSERT INTO cal VALUES (1, '2024-01-31'), (2, '2024-02-29'), (3, '2024-03-31'), (4, '2025-02-28');",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id, COUNT(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND INTERVAL 1 MONTH FOLLOWING) FROM cal ORDER BY id;"
+            ),
+            vec![
+                vec![Value::Int(1), Value::BigInt(2)],
+                vec![Value::Int(2), Value::BigInt(1)],
+                vec![Value::Int(3), Value::BigInt(1)],
+                vec![Value::Int(4), Value::BigInt(1)],
+            ],
+            "DATE + INTERVAL 1 MONTH leap year backend={backend}"
+        );
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id, COUNT(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND INTERVAL 1 YEAR FOLLOWING) FROM cal ORDER BY id;"
+            ),
+            vec![
+                vec![Value::Int(1), Value::BigInt(3)],
+                vec![Value::Int(2), Value::BigInt(3)],
+                vec![Value::Int(3), Value::BigInt(2)],
+                vec![Value::Int(4), Value::BigInt(1)],
+            ],
+            "DATE + INTERVAL 1 YEAR leap year backend={backend}"
+        );
+        s.execute_one("INSERT INTO cal VALUES (5, '2024-11-30');")
+            .unwrap();
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT COUNT(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND INTERVAL 1 QUARTER FOLLOWING) FROM cal WHERE id IN (4, 5) ORDER BY id;"
+            ),
+            vec![vec![Value::BigInt(1)], vec![Value::BigInt(2)]],
+            "DATE + INTERVAL 1 QUARTER clamps Nov 30 to Feb 28 backend={backend}"
+        );
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id, COUNT(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL '1' MONTH PRECEDING AND CURRENT ROW) FROM cal WHERE id <= 2 ORDER BY id;"
+            ),
+            vec![
+                vec![Value::Int(1), Value::BigInt(1)],
+                vec![Value::Int(2), Value::BigInt(2)],
+            ],
+            "INTERVAL string arg backend={backend}"
+        );
+
+        // RANGE BETWEEN ... AND UNBOUNDED FOLLOWING NULL inclusion for DESC
+        s.execute_one("CREATE TABLE desc_n (id INT, v INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO desc_n VALUES (1, 10), (2, 5), (3, NULL);")
+            .unwrap();
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id, COUNT(*) OVER (ORDER BY v DESC RANGE BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM desc_n ORDER BY id;"
+            ),
+            vec![
+                vec![Value::Int(1), Value::BigInt(2)],
+                vec![Value::Int(2), Value::BigInt(1)],
+                vec![Value::Int(3), Value::BigInt(1)],
+            ],
+            "DESC UNBOUNDED FOLLOWING includes trailing NULL backend={backend}"
+        );
+    });
 }

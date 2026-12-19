@@ -461,12 +461,19 @@ impl ViewDef {
         }
         let check_suffix = match self.check_option {
             crate::ast::ViewCheckOption::None => "",
-            crate::ast::ViewCheckOption::Local => " WITH LOCAL CHECK OPTION",
-            crate::ast::ViewCheckOption::Cascaded => " WITH CASCADED CHECK OPTION",
+            crate::ast::ViewCheckOption::Local => "WITH LOCAL CHECK OPTION",
+            crate::ast::ViewCheckOption::Cascaded => "WITH CASCADED CHECK OPTION",
+        };
+        let check_sep = if check_suffix.is_empty() {
+            ""
+        } else if sql_ends_with_line_comment(&self.definition_sql) {
+            "\n"
+        } else {
+            " "
         };
         if self.columns.is_empty() {
             format!(
-                "CREATE VIEW {} AS {}{check_suffix}",
+                "CREATE VIEW {} AS {}{check_sep}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
@@ -478,12 +485,73 @@ impl ViewDef {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "CREATE VIEW {} ({cols}) AS {}{check_suffix}",
+                "CREATE VIEW {} ({cols}) AS {}{check_sep}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
         }
     }
+}
+
+/// Returns `true` if `sql` ends inside a `--` or `#` line comment (ignoring comments inside
+/// string literals, backtick identifiers, or `/* ... */` block comments).
+fn sql_ends_with_line_comment(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                let quote = b;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && quote != b'`' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == quote {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                let next = bytes.get(i + 2).copied();
+                if matches!(next, None | Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    in_line_comment = true;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                in_line_comment = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    in_line_comment
 }
 
 /// Formats a SQL `Value` as a MySQL-compatible literal string for DDL/DML export.

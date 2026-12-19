@@ -2098,6 +2098,12 @@ fn coalesced_col_meta(scope: &QueryScope, cc: &CoalescedCol, out_name: String) -
         let bt = &scope.tables[ti];
         bt.schema.columns[li].primary_key && !bt.nullable_from_join
     });
+    let col_types: Vec<ColumnType> = cc
+        .phys_locs
+        .iter()
+        .map(|&(ti, li)| scope.tables[ti].schema.columns[li].col_type)
+        .collect();
+    let merged_type = merge_column_types(&col_types);
     let mut meta = col_def_to_meta(
         first_col,
         out_name,
@@ -2106,6 +2112,10 @@ fn coalesced_col_meta(scope: &QueryScope, cc: &CoalescedCol, out_name: String) -
         primary_key,
     )
     .with_schema(first_bt.db_name.as_deref().unwrap_or(""));
+    if merged_type != first_col.col_type {
+        meta.col_type = merged_type;
+        meta = meta.with_zerofill(false, None).with_auto_increment(false);
+    }
     let dc = coalesced_col_derived_collation(scope, cc);
     if meta.col_type.is_text_like() {
         meta = meta.with_collation(dc.collation);
@@ -8359,6 +8369,12 @@ fn validate_expr_full(
                     )
                 };
                 for oe in frame.offset_exprs().into_iter().flatten() {
+                    if expr_has_subquery(oe) {
+                        return Err(SqlError::window_frame_error(
+                            "Window frame offset cannot contain a subquery",
+                            Some(oe.span),
+                        ));
+                    }
                     validate_expr_full(
                         oe,
                         None,
@@ -8390,6 +8406,12 @@ fn validate_expr_full(
                     let has_numeric = (is_finite_bound(&frame.start)
                         && !is_interval_bound(&frame.start))
                         || (is_finite_bound(&frame.end) && !is_interval_bound(&frame.end));
+                    if has_interval && has_numeric {
+                        return Err(SqlError::window_frame_error(
+                            "RANGE frame cannot mix numeric and INTERVAL bounds",
+                            Some(expr.span),
+                        ));
+                    }
                     if matches!(ob_expr.kind, ExprKind::NullLit) {
                         return Err(SqlError::window_range_order_type_error(
                             "RANGE frame ORDER BY expression must be numeric or temporal",
@@ -12605,16 +12627,18 @@ fn eval_bool_with_upsert(
             let lhs_coll = if let (ExprKind::ScalarSubquery(lhs_q), Some(sq)) =
                 (&target.kind, subq.as_deref_mut())
             {
+                let parent_outer = sq.outer.map(OuterScope::Ctx);
                 let child_outer = scope.map(|sc| OuterScope::Scope {
                     scope: sc,
-                    parent: None,
+                    parent: parent_outer.as_ref(),
                 });
+                let eff_outer = child_outer.as_ref().or(parent_outer.as_ref());
                 match infer_query_body_columns(
                     sq.store,
                     lhs_q,
                     ctx,
                     params,
-                    child_outer.as_ref(),
+                    eff_outer,
                     sq.ctes,
                     sq.depth + 1,
                 ) {
@@ -12648,16 +12672,18 @@ fn eval_bool_with_upsert(
             let lhs_coll = if let (ExprKind::ScalarSubquery(lhs_q), Some(sq)) =
                 (&target.kind, subq.as_deref_mut())
             {
+                let parent_outer = sq.outer.map(OuterScope::Ctx);
                 let child_outer = scope.map(|sc| OuterScope::Scope {
                     scope: sc,
-                    parent: None,
+                    parent: parent_outer.as_ref(),
                 });
+                let eff_outer = child_outer.as_ref().or(parent_outer.as_ref());
                 match infer_query_body_columns(
                     sq.store,
                     lhs_q,
                     ctx,
                     params,
-                    child_outer.as_ref(),
+                    eff_outer,
                     sq.ctes,
                     sq.depth + 1,
                 ) {
@@ -16672,6 +16698,29 @@ fn eval_projected_with_subq<'a>(
     // Preserve exact Value variant returned by a direct scalar subquery.
     if let ExprKind::ScalarSubquery(query) = &expr.kind {
         return eval_scalar_subquery_val(query, expr.span, scope, src, ctx, params, subq);
+    }
+    // Preserve exact Value variant (e.g. Value::Int vs Value::BigInt) for COALESCE projections,
+    // keeping view-expanded `COALESCE(l.id, r.id)` consistent with direct `NATURAL`/`USING`.
+    if let ExprKind::FuncCall { name, args } = &expr.kind
+        && name.eq_ignore_ascii_case("COALESCE")
+        && !args.is_empty()
+    {
+        for a in args {
+            let v = eval_projected_with_subq(
+                a,
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                subq.as_deref_mut(),
+            )?;
+            if !matches!(v, Value::Null) {
+                return Ok(v);
+            }
+        }
+        return Ok(Value::Null);
     }
     // Preserve exact Value variant returned by a direct window function (e.g. FIRST_VALUE/LAG/MIN/MAX).
     if let ExprKind::Window { .. } = &expr.kind {
@@ -21099,19 +21148,8 @@ fn bind_table_ref_exec(
     }
 }
 
-fn on_clause_scope<'a>(
-    scope: &'a QueryScope,
-    range: std::ops::RangeInclusive<usize>,
-) -> ScopeRef<'a> {
-    if !scope.tables.is_empty()
-        && *range.start() == 0
-        && *range.end() + 1 == scope.tables.len()
-        && scope.visible_tables.is_none()
-    {
-        return ScopeRef::Borrowed(scope);
-    }
-    let tables = scope
-        .tables
+fn strip_derived_rows(tables: &[BoundTable]) -> Vec<BoundTable> {
+    tables
         .iter()
         .map(|bt| BoundTable {
             table_name: bt.table_name.clone(),
@@ -21133,9 +21171,22 @@ fn on_clause_scope<'a>(
             },
             table_stats: bt.table_stats.clone(),
         })
-        .collect();
+        .collect()
+}
+
+fn on_clause_scope<'a>(
+    scope: &'a QueryScope,
+    range: std::ops::RangeInclusive<usize>,
+) -> ScopeRef<'a> {
+    if !scope.tables.is_empty()
+        && *range.start() == 0
+        && *range.end() + 1 == scope.tables.len()
+        && scope.visible_tables.is_none()
+    {
+        return ScopeRef::Borrowed(scope);
+    }
     ScopeRef::Owned(QueryScope {
-        tables,
+        tables: strip_derived_rows(&scope.tables),
         total_cols: scope.total_cols,
         visible_tables: Some(range),
         coalesced_cols: scope.coalesced_cols.clone(),
@@ -21249,7 +21300,6 @@ fn build_query_scope_readonly(
     offset += base_bt.schema.columns.len();
     tables.push(base_bt);
 
-    let has_comma_then_right = has_comma_then_right_join(&stmt.joins);
     let mut chain_t0 = 0usize;
     for (j_idx, join) in stmt.joins.iter().enumerate() {
         let t_idx = j_idx + 1;
@@ -21259,10 +21309,10 @@ fn build_query_scope_readonly(
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
         let bt = if join.table.lateral {
             if join.join_type == JoinType::Right {
-                let allowed_tables = tables[..chain_t0].to_vec();
+                let allowed_tables = strip_derived_rows(&tables[..chain_t0]);
                 let allowed_cols: usize =
                     allowed_tables.iter().map(|t| t.schema.columns.len()).sum();
-                let allowed_scope = QueryScope {
+                let mut allowed_scope = QueryScope {
                     tables: allowed_tables,
                     total_cols: allowed_cols,
                     visible_tables: None,
@@ -21270,6 +21320,9 @@ fn build_query_scope_readonly(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                 };
+                if chain_t0 > 0 {
+                    finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
+                }
                 let allowed_outer = if chain_t0 > 0 {
                     Some(OuterScope::Scope {
                         scope: &allowed_scope,
@@ -21291,14 +21344,15 @@ fn build_query_scope_readonly(
                 ) {
                     Ok(bt) => bt,
                     Err(err) if err.errno == 1054 => {
-                        let full_scope = QueryScope {
-                            tables,
+                        let mut full_scope = QueryScope {
+                            tables: strip_derived_rows(&tables),
                             total_cols: offset,
                             visible_tables: None,
                             coalesced_cols: Vec::new(),
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
                         };
+                        finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
                             scope: &full_scope,
                             parent: outer,
@@ -21328,8 +21382,6 @@ fn build_query_scope_readonly(
                             } else {
                                 false
                             };
-                        tables = full_scope.tables;
-                        let _ = tables;
                         if refs_left {
                             return Err(SqlError::syntax(
                                 "LATERAL derived table cannot reference a table from the left side of the same RIGHT JOIN",
@@ -21341,22 +21393,20 @@ fn build_query_scope_readonly(
                     Err(err) => return Err(err),
                 }
             } else {
-                if has_comma_then_right && chain_t0 == 0 {
-                    // Safe in chain 0; handled per-left-row in later chains.
-                }
-                let prefix_scope = QueryScope {
-                    tables,
+                let mut prefix_scope = QueryScope {
+                    tables: strip_derived_rows(&tables),
                     total_cols: offset,
                     visible_tables: None,
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                 };
+                finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
                     scope: &prefix_scope,
                     parent: outer,
                 };
-                let res = bind_table_ref_readonly(
+                bind_table_ref_readonly(
                     store,
                     ctes,
                     &join.table,
@@ -21366,9 +21416,7 @@ fn build_query_scope_readonly(
                     ctx,
                     params,
                     depth,
-                );
-                tables = prefix_scope.tables;
-                res?
+                )?
             }
         } else {
             bind_table_ref_readonly(
@@ -21447,10 +21495,10 @@ fn build_query_scope_infer(
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
         let bt = if join.table.lateral {
             if join.join_type == JoinType::Right {
-                let allowed_tables = tables[..chain_t0].to_vec();
+                let allowed_tables = strip_derived_rows(&tables[..chain_t0]);
                 let allowed_cols: usize =
                     allowed_tables.iter().map(|t| t.schema.columns.len()).sum();
-                let allowed_scope = QueryScope {
+                let mut allowed_scope = QueryScope {
                     tables: allowed_tables,
                     total_cols: allowed_cols,
                     visible_tables: None,
@@ -21458,6 +21506,9 @@ fn build_query_scope_infer(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                 };
+                if chain_t0 > 0 {
+                    finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
+                }
                 let allowed_outer = if chain_t0 > 0 {
                     Some(OuterScope::Scope {
                         scope: &allowed_scope,
@@ -21479,14 +21530,15 @@ fn build_query_scope_infer(
                 ) {
                     Ok(bt) => bt,
                     Err(err) if err.errno == 1054 => {
-                        let full_scope = QueryScope {
-                            tables,
+                        let mut full_scope = QueryScope {
+                            tables: strip_derived_rows(&tables),
                             total_cols: offset,
                             visible_tables: None,
                             coalesced_cols: Vec::new(),
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
                         };
+                        finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
                             scope: &full_scope,
                             parent: outer,
@@ -21516,8 +21568,6 @@ fn build_query_scope_infer(
                             } else {
                                 false
                             };
-                        tables = full_scope.tables;
-                        let _ = tables;
                         if refs_left {
                             return Err(SqlError::syntax(
                                 "LATERAL derived table cannot reference a table from the left side of the same RIGHT JOIN",
@@ -21529,19 +21579,20 @@ fn build_query_scope_infer(
                     Err(err) => return Err(err),
                 }
             } else {
-                let prefix_scope = QueryScope {
-                    tables,
+                let mut prefix_scope = QueryScope {
+                    tables: strip_derived_rows(&tables),
                     total_cols: offset,
                     visible_tables: None,
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                 };
+                finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
                     scope: &prefix_scope,
                     parent: outer,
                 };
-                let res = bind_table_ref_infer(
+                bind_table_ref_infer(
                     store,
                     ctes,
                     &join.table,
@@ -21551,9 +21602,7 @@ fn build_query_scope_infer(
                     ctx,
                     params,
                     depth,
-                );
-                tables = prefix_scope.tables;
-                res?
+                )?
             }
         } else {
             bind_table_ref_infer(
@@ -21633,10 +21682,10 @@ fn build_query_scope_exec(
         let nullable_from_join = table_nullable_from_joins(&stmt.joins, t_idx);
         let bt = if join.table.lateral {
             if join.join_type == JoinType::Right {
-                let allowed_tables = tables[..chain_t0].to_vec();
+                let allowed_tables = strip_derived_rows(&tables[..chain_t0]);
                 let allowed_cols: usize =
                     allowed_tables.iter().map(|t| t.schema.columns.len()).sum();
-                let allowed_scope = QueryScope {
+                let mut allowed_scope = QueryScope {
                     tables: allowed_tables,
                     total_cols: allowed_cols,
                     visible_tables: None,
@@ -21644,6 +21693,9 @@ fn build_query_scope_exec(
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                 };
+                if chain_t0 > 0 {
+                    finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
+                }
                 let allowed_outer = if chain_t0 > 0 {
                     Some(OuterScope::Scope {
                         scope: &allowed_scope,
@@ -21665,14 +21717,15 @@ fn build_query_scope_exec(
                 ) {
                     Ok(bt) => bt,
                     Err(err) if err.errno == 1054 => {
-                        let full_scope = QueryScope {
-                            tables,
+                        let mut full_scope = QueryScope {
+                            tables: strip_derived_rows(&tables),
                             total_cols: offset,
                             visible_tables: None,
                             coalesced_cols: Vec::new(),
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
                         };
+                        finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
                             scope: &full_scope,
                             parent: outer_scope.as_ref(),
@@ -21702,8 +21755,6 @@ fn build_query_scope_exec(
                             } else {
                                 false
                             };
-                        tables = full_scope.tables;
-                        let _ = tables;
                         if refs_left {
                             return Err(SqlError::syntax(
                                 "LATERAL derived table cannot reference a table from the left side of the same RIGHT JOIN",
@@ -21717,19 +21768,20 @@ fn build_query_scope_exec(
             } else {
                 // Do NOT eagerly materialize a LATERAL derived table; validate and bind its schema
                 // against preceding tables so execution can evaluate it per outer row in the join loop.
-                let prefix_scope = QueryScope {
-                    tables,
+                let mut prefix_scope = QueryScope {
+                    tables: strip_derived_rows(&tables),
                     total_cols: offset,
                     visible_tables: None,
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
                 };
+                finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
                     scope: &prefix_scope,
                     parent: outer_scope.as_ref(),
                 };
-                let res = bind_table_ref_readonly(
+                bind_table_ref_readonly(
                     store,
                     ctes,
                     &join.table,
@@ -21739,9 +21791,7 @@ fn build_query_scope_exec(
                     ctx,
                     params,
                     depth,
-                );
-                tables = prefix_scope.tables;
-                res?
+                )?
             }
         } else {
             bind_table_ref_exec(
@@ -24391,34 +24441,49 @@ fn apply_set_op_step(
         let mut cur_row: Option<Vec<Value>> = None;
         let mut left_cnt = 0usize;
         let mut right_cnt = 0usize;
-        let flush = |out: &mut Vec<Vec<Value>>, row: Vec<Value>, l: usize, r: usize| match (op, all)
-        {
-            (SetOpKind::Union, false) => out.push(row),
-            (SetOpKind::Union, true) => {
-                for _ in 0..l.saturating_add(r) {
-                    out.push(row.clone());
+        let flush = |out: &mut Vec<Vec<Value>>,
+                     row: Vec<Value>,
+                     l: usize,
+                     r: usize|
+         -> Result<(), SqlError> {
+            match (op, all) {
+                (SetOpKind::Union, false) => out.push(row),
+                (SetOpKind::Union, true) => {
+                    for i in 0..l.saturating_add(r) {
+                        if (i & 0xFF) == 0 {
+                            ctx.check_cancelled()?;
+                        }
+                        out.push(row.clone());
+                    }
+                }
+                (SetOpKind::Intersect, false) => {
+                    if l > 0 && r > 0 {
+                        out.push(row);
+                    }
+                }
+                (SetOpKind::Intersect, true) => {
+                    for i in 0..l.min(r) {
+                        if (i & 0xFF) == 0 {
+                            ctx.check_cancelled()?;
+                        }
+                        out.push(row.clone());
+                    }
+                }
+                (SetOpKind::Except, false) => {
+                    if l > 0 && r == 0 {
+                        out.push(row);
+                    }
+                }
+                (SetOpKind::Except, true) => {
+                    for i in 0..l.saturating_sub(r) {
+                        if (i & 0xFF) == 0 {
+                            ctx.check_cancelled()?;
+                        }
+                        out.push(row.clone());
+                    }
                 }
             }
-            (SetOpKind::Intersect, false) => {
-                if l > 0 && r > 0 {
-                    out.push(row);
-                }
-            }
-            (SetOpKind::Intersect, true) => {
-                for _ in 0..l.min(r) {
-                    out.push(row.clone());
-                }
-            }
-            (SetOpKind::Except, false) => {
-                if l > 0 && r == 0 {
-                    out.push(row);
-                }
-            }
-            (SetOpKind::Except, true) => {
-                for _ in 0..l.saturating_sub(r) {
-                    out.push(row.clone());
-                }
-            }
+            Ok(())
         };
         let _ = sorter.finish_streaming(
             |row, tag| {
@@ -24434,7 +24499,7 @@ fn apply_set_op_step(
                     }
                 } else {
                     if let Some(prev) = cur_row.take() {
-                        flush(&mut out, prev, left_cnt, right_cnt);
+                        flush(&mut out, prev, left_cnt, right_cnt)?;
                     }
                     cur_row = Some(row);
                     left_cnt = usize::from(!is_right);
@@ -24445,7 +24510,7 @@ fn apply_set_op_step(
             || ctx.check_cancelled(),
         )?;
         if let Some(prev) = cur_row {
-            flush(&mut out, prev, left_cnt, right_cnt);
+            flush(&mut out, prev, left_cnt, right_cnt)?;
         }
         return Ok(out);
     }
@@ -28971,12 +29036,163 @@ struct ResolvedWindowFrame {
     span: Span,
 }
 
+const TWO_POW_127: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+
+#[inline]
+fn norm_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+#[inline]
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    norm_f64(a).total_cmp(&norm_f64(b))
+}
+
+fn cmp_i128_f64(x: i128, b: f64) -> Ordering {
+    if b.is_nan() {
+        return Ordering::Less;
+    }
+    if b >= TWO_POW_127 {
+        return Ordering::Less;
+    }
+    if b < -TWO_POW_127 {
+        return Ordering::Greater;
+    }
+    let trunc = b.trunc() as i128;
+    let frac = b - b.trunc();
+    match x.cmp(&trunc) {
+        Ordering::Equal => {
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
+}
+
+fn split_decimal_floor(d: DecimalVal) -> (i128, f64) {
+    let scale = d.scale();
+    if scale == 0 {
+        return (d.unscaled(), 0.0);
+    }
+    if let Some(p) = 10i128.checked_pow(u32::from(scale)) {
+        let int_part = d.unscaled().div_euclid(p);
+        let rem = d.unscaled().rem_euclid(p);
+        (int_part, rem as f64 / p as f64)
+    } else {
+        let v = d.to_f64();
+        let f = v.floor();
+        if f.abs() < TWO_POW_127 {
+            (f as i128, v - f)
+        } else {
+            (0, 0.0)
+        }
+    }
+}
+
+fn cmp_decimal_to_int_plus_frac(d: DecimalVal, bi: i128, bf: f64) -> Ordering {
+    let (di, df) = split_decimal_floor(d);
+    match di.cmp(&bi) {
+        Ordering::Equal => cmp_f64(df, bf),
+        ord => ord,
+    }
+}
+
+fn cmp_decimal_to_f64(d: DecimalVal, b: f64) -> Ordering {
+    if b.is_nan() {
+        return Ordering::Less;
+    }
+    if b >= TWO_POW_127 {
+        return Ordering::Less;
+    }
+    if b < -TWO_POW_127 {
+        return Ordering::Greater;
+    }
+    let bf_floor = b.floor();
+    let bi = bf_floor as i128;
+    let bf = b - bf_floor;
+    cmp_decimal_to_int_plus_frac(d, bi, bf)
+}
+
+fn cmp_f64_to_int_plus_frac(f: f64, bi: i128, bf: f64) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Greater;
+    }
+    match cmp_i128_f64(bi, f) {
+        Ordering::Greater => return Ordering::Less, // f < bi <= bi + bf
+        Ordering::Equal => {
+            return if bf > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            };
+        }
+        Ordering::Less => {} // f > bi
+    }
+    if let Some(bi_plus_1) = bi.checked_add(1) {
+        match cmp_i128_f64(bi_plus_1, f) {
+            Ordering::Less | Ordering::Equal => return Ordering::Greater, // f >= bi + 1 > bi + bf
+            Ordering::Greater => {}
+        }
+    } else {
+        // bi == i128::MAX; f > bi implies f >= bi + 1 (since next f64 above 2^127-1 is 2^127)
+        return Ordering::Greater;
+    }
+    // Now bi < f < bi + 1, so |bi| < 2^52 and `bi as f64` is exact.
+    cmp_f64(f - bi as f64, bf)
+}
+
+fn add_sub_int_plus_frac(
+    ki: i128,
+    kfrac: f64,
+    of_int: i128,
+    of_frac: f64,
+    add: bool,
+    clamped_inf: RangeBoundVal,
+) -> RangeBoundVal {
+    let (mut int_part, mut frac) = if add {
+        let Some(s) = ki.checked_add(of_int) else {
+            return clamped_inf;
+        };
+        (s, kfrac + of_frac)
+    } else {
+        let Some(s) = ki.checked_sub(of_int) else {
+            return clamped_inf;
+        };
+        (s, kfrac - of_frac)
+    };
+    if frac >= 1.0 {
+        let Some(s) = int_part.checked_add(1) else {
+            return RangeBoundVal::PosInf;
+        };
+        int_part = s;
+        frac -= 1.0;
+    } else if frac < 0.0 {
+        let Some(s) = int_part.checked_sub(1) else {
+            return RangeBoundVal::NegInf;
+        };
+        int_part = s;
+        frac += 1.0;
+    }
+    let frac = norm_f64(frac);
+    if frac == 0.0 {
+        RangeBoundVal::NumInt(int_part)
+    } else {
+        RangeBoundVal::IntPlusFrac(int_part, frac)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum RangeBoundVal {
     NegInf,
     PosInf,
     NumInt(i128),
     NumDec(DecimalVal),
+    IntPlusFrac(i128, f64),
     NumFloat(f64),
     DateDays(i32),
     DateTimeUs(i128),
@@ -29053,15 +29269,12 @@ fn eval_range_offset(
                         Some(amount.span),
                     ));
                 }
-                EvalValue::Int(v) => v,
-                EvalValue::UInt(u) => i128::from(u),
-                EvalValue::Bool(b) => i128::from(b),
-                _ => {
-                    return Err(SqlError::window_frame_error(
+                _ => eval_to_int_arg(&ev, amount.span).map_err(|_| {
+                    SqlError::window_frame_error(
                         "Window frame INTERVAL offset must be a non-negative integer",
                         Some(amount.span),
-                    ));
-                }
+                    )
+                })?,
             };
             if n < 0 {
                 return Err(SqlError::window_frame_error(
@@ -29414,15 +29627,13 @@ fn range_key_add_sub(
                         res.map_or(clamped_inf, RangeBoundVal::NumDec)
                     }
                     ResolvedRangeOffset::NumFloat(of) => {
-                        let r = if add {
-                            (ki as f64) + of
-                        } else {
-                            (ki as f64) - of
-                        };
-                        if !r.is_finite() {
+                        if !of.is_finite() || of >= TWO_POW_127 {
                             clamped_inf
                         } else {
-                            RangeBoundVal::NumFloat(r)
+                            let of_floor = of.floor();
+                            let of_int = of_floor as i128;
+                            let of_frac = of - of_floor;
+                            add_sub_int_plus_frac(ki, 0.0, of_int, of_frac, add, clamped_inf)
                         }
                     }
                     ResolvedRangeOffset::Interval { .. } => unreachable!(),
@@ -29448,21 +29659,57 @@ fn range_key_add_sub(
                         res.map_or(clamped_inf, RangeBoundVal::NumDec)
                     }
                     ResolvedRangeOffset::NumFloat(of) => {
-                        let r = if add {
-                            kd.to_f64() + of
-                        } else {
-                            kd.to_f64() - of
-                        };
-                        if !r.is_finite() {
+                        if !of.is_finite() || of >= TWO_POW_127 {
                             clamped_inf
+                        } else if kd.scale() == 0 || kd.unscaled().unsigned_abs() > (1u128 << 52) {
+                            let (ki, kfrac) = split_decimal_floor(*kd);
+                            let of_floor = of.floor();
+                            add_sub_int_plus_frac(
+                                ki,
+                                kfrac,
+                                of_floor as i128,
+                                of - of_floor,
+                                add,
+                                clamped_inf,
+                            )
                         } else {
-                            RangeBoundVal::NumFloat(r)
+                            let r = if add {
+                                kd.to_f64() + of
+                            } else {
+                                kd.to_f64() - of
+                            };
+                            if !r.is_finite() {
+                                clamped_inf
+                            } else {
+                                RangeBoundVal::NumFloat(norm_f64(r))
+                            }
                         }
                     }
                     ResolvedRangeOffset::Interval { .. } => unreachable!(),
                 }),
                 Value::Float32(kf) => {
                     let kf64 = f64::from(*kf);
+                    if kf64.is_nan() {
+                        return Err(SqlError::window_frame_error(
+                            "RANGE frame offset cannot be applied to NaN",
+                            Some(span),
+                        ));
+                    }
+                    if let ResolvedRangeOffset::NumInt(oi) = off
+                        && kf64.is_finite()
+                        && kf64.abs() < TWO_POW_127
+                        && oi.unsigned_abs() > (1u128 << 52)
+                    {
+                        let kf_floor = kf64.floor();
+                        return Ok(add_sub_int_plus_frac(
+                            kf_floor as i128,
+                            kf64 - kf_floor,
+                            oi,
+                            0.0,
+                            add,
+                            clamped_inf,
+                        ));
+                    }
                     let of64 = match off {
                         ResolvedRangeOffset::NumInt(oi) => oi as f64,
                         ResolvedRangeOffset::NumDec(od) => od.to_f64(),
@@ -29473,10 +29720,31 @@ fn range_key_add_sub(
                     Ok(if !r.is_finite() {
                         clamped_inf
                     } else {
-                        RangeBoundVal::NumFloat(r)
+                        RangeBoundVal::NumFloat(norm_f64(r))
                     })
                 }
                 Value::Float(kf) => {
+                    if kf.is_nan() {
+                        return Err(SqlError::window_frame_error(
+                            "RANGE frame offset cannot be applied to NaN",
+                            Some(span),
+                        ));
+                    }
+                    if let ResolvedRangeOffset::NumInt(oi) = off
+                        && kf.is_finite()
+                        && kf.abs() < TWO_POW_127
+                        && oi.unsigned_abs() > (1u128 << 52)
+                    {
+                        let kf_floor = kf.floor();
+                        return Ok(add_sub_int_plus_frac(
+                            kf_floor as i128,
+                            *kf - kf_floor,
+                            oi,
+                            0.0,
+                            add,
+                            clamped_inf,
+                        ));
+                    }
                     let of64 = match off {
                         ResolvedRangeOffset::NumInt(oi) => oi as f64,
                         ResolvedRangeOffset::NumDec(od) => od.to_f64(),
@@ -29487,7 +29755,7 @@ fn range_key_add_sub(
                     Ok(if !r.is_finite() {
                         clamped_inf
                     } else {
-                        RangeBoundVal::NumFloat(r)
+                        RangeBoundVal::NumFloat(norm_f64(r))
                     })
                 }
                 _ => Err(SqlError::window_range_order_type_error(
@@ -29512,8 +29780,8 @@ fn cmp_value_to_range_bound(val: &Value, bound: RangeBoundVal) -> Ordering {
             Value::Year(y) => i128::from(*y).cmp(&b),
             Value::Bit { value, .. } => i128::from(*value).cmp(&b),
             Value::Decimal(d) => d.cmp_numeric(DecimalVal::from_i128(b)),
-            Value::Float32(f) => f64::from(*f).total_cmp(&(b as f64)),
-            Value::Float(f) => f.total_cmp(&(b as f64)),
+            Value::Float32(f) => cmp_i128_f64(b, f64::from(*f)).reverse(),
+            Value::Float(f) => cmp_i128_f64(b, *f).reverse(),
             _ => Ordering::Equal,
         },
         RangeBoundVal::NumDec(b) => match val {
@@ -29525,21 +29793,46 @@ fn cmp_value_to_range_bound(val: &Value, bound: RangeBoundVal) -> Ordering {
             Value::Year(y) => DecimalVal::from_i128(i128::from(*y)).cmp_numeric(b),
             Value::Bit { value, .. } => DecimalVal::from_i128(i128::from(*value)).cmp_numeric(b),
             Value::Decimal(d) => d.cmp_numeric(b),
-            Value::Float32(f) => f64::from(*f).total_cmp(&b.to_f64()),
-            Value::Float(f) => f.total_cmp(&b.to_f64()),
+            Value::Float32(f) => cmp_decimal_to_f64(b, f64::from(*f)).reverse(),
+            Value::Float(f) => cmp_decimal_to_f64(b, *f).reverse(),
             _ => Ordering::Equal,
         },
+        RangeBoundVal::IntPlusFrac(bi, bf) => {
+            let cmp_int = |v: i128| match v.cmp(&bi) {
+                Ordering::Equal => {
+                    if bf > 0.0 {
+                        Ordering::Less
+                    } else {
+                        Ordering::Equal
+                    }
+                }
+                ord => ord,
+            };
+            match val {
+                Value::TinyInt(v) => cmp_int(i128::from(*v)),
+                Value::SmallInt(v) => cmp_int(i128::from(*v)),
+                Value::Int(v) => cmp_int(i128::from(*v)),
+                Value::BigInt(v) => cmp_int(i128::from(*v)),
+                Value::UInt(u) => cmp_int(i128::from(*u)),
+                Value::Year(y) => cmp_int(i128::from(*y)),
+                Value::Bit { value, .. } => cmp_int(i128::from(*value)),
+                Value::Decimal(d) => cmp_decimal_to_int_plus_frac(*d, bi, bf),
+                Value::Float32(f) => cmp_f64_to_int_plus_frac(f64::from(*f), bi, bf),
+                Value::Float(f) => cmp_f64_to_int_plus_frac(*f, bi, bf),
+                _ => Ordering::Equal,
+            }
+        }
         RangeBoundVal::NumFloat(b) => match val {
-            Value::TinyInt(v) => f64::from(*v).total_cmp(&b),
-            Value::SmallInt(v) => f64::from(*v).total_cmp(&b),
-            Value::Int(v) => f64::from(*v).total_cmp(&b),
-            Value::BigInt(v) => (*v as f64).total_cmp(&b),
-            Value::UInt(u) => (*u as f64).total_cmp(&b),
-            Value::Year(y) => f64::from(*y).total_cmp(&b),
-            Value::Bit { value, .. } => (*value as f64).total_cmp(&b),
-            Value::Decimal(d) => d.to_f64().total_cmp(&b),
-            Value::Float32(f) => f64::from(*f).total_cmp(&b),
-            Value::Float(f) => f.total_cmp(&b),
+            Value::TinyInt(v) => cmp_i128_f64(i128::from(*v), b),
+            Value::SmallInt(v) => cmp_i128_f64(i128::from(*v), b),
+            Value::Int(v) => cmp_i128_f64(i128::from(*v), b),
+            Value::BigInt(v) => cmp_i128_f64(i128::from(*v), b),
+            Value::UInt(u) => cmp_i128_f64(i128::from(*u), b),
+            Value::Year(y) => cmp_i128_f64(i128::from(*y), b),
+            Value::Bit { value, .. } => cmp_i128_f64(i128::from(*value), b),
+            Value::Decimal(d) => cmp_decimal_to_f64(*d, b),
+            Value::Float32(f) => cmp_f64(f64::from(*f), b),
+            Value::Float(f) => cmp_f64(*f, b),
             _ => Ordering::Equal,
         },
         RangeBoundVal::DateDays(b) => match val {
@@ -29638,7 +29931,9 @@ fn window_frame_bounds(
                 });
             }
             let key = &items[i].1[0];
-            if matches!(key, Value::Null) {
+            let is_nan = matches!(key, Value::Float(f) if f.is_nan())
+                || matches!(key, Value::Float32(f) if f.is_nan());
+            if matches!(key, Value::Null) || is_nan {
                 let lo = match frame.start {
                     ResolvedWindowBound::UnboundedPreceding => 0,
                     ResolvedWindowBound::UnboundedFollowing => len,
@@ -29999,6 +30294,29 @@ fn evaluate_windows<'a>(
         let ExprKind::Window { func, args, over } = &win_expr.kind else {
             unreachable!();
         };
+        // Validate and evaluate frame offsets once per window expression even when `n == 0`
+        // or on ranking/offset functions, so invalid offsets always fail and side-effecting
+        // expressions (e.g. `@n := @n + 1`) are not re-evaluated once per partition.
+        let effective_frame = match &over.frame {
+            Some(f) => resolve_window_frame(f, ctx, params, win_expr.span)?,
+            None => {
+                if over.order_by.is_empty() {
+                    ResolvedWindowFrame {
+                        unit: WindowFrameUnit::Range,
+                        start: ResolvedWindowBound::UnboundedPreceding,
+                        end: ResolvedWindowBound::UnboundedFollowing,
+                        span: win_expr.span,
+                    }
+                } else {
+                    ResolvedWindowFrame {
+                        unit: WindowFrameUnit::Range,
+                        start: ResolvedWindowBound::UnboundedPreceding,
+                        end: ResolvedWindowBound::CurrentRow,
+                        span: win_expr.span,
+                    }
+                }
+            }
+        };
         let mut out_vals = vec![Value::Null; n];
         if n == 0 {
             values.insert(expr_ptr_key(win_expr), out_vals);
@@ -30235,26 +30553,6 @@ fn evaluate_windows<'a>(
                 | WindowFunc::Avg
                 | WindowFunc::Min
                 | WindowFunc::Max => {
-                    let effective_frame = match &over.frame {
-                        Some(f) => resolve_window_frame(f, ctx, params, win_expr.span)?,
-                        None => {
-                            if over.order_by.is_empty() {
-                                ResolvedWindowFrame {
-                                    unit: WindowFrameUnit::Range,
-                                    start: ResolvedWindowBound::UnboundedPreceding,
-                                    end: ResolvedWindowBound::UnboundedFollowing,
-                                    span: win_expr.span,
-                                }
-                            } else {
-                                ResolvedWindowFrame {
-                                    unit: WindowFrameUnit::Range,
-                                    start: ResolvedWindowBound::UnboundedPreceding,
-                                    end: ResolvedWindowBound::CurrentRow,
-                                    span: win_expr.span,
-                                }
-                            }
-                        }
-                    };
                     let order_dir = over
                         .order_by
                         .first()
@@ -35745,22 +36043,48 @@ fn explain_select_rows(
                     && let TableSource::Derived(ref qb) = stmt.joins[step.join_idx].table.source
                 {
                     let derived_id = *next_id;
-                    let prefix_scope = on_clause_scope(&plan.scope, 0..=step.join_idx);
-                    let lat_outer = OuterScope::Scope {
-                        scope: prefix_scope.as_ref(),
-                        parent: outer,
+                    let join_ref = &stmt.joins[step.join_idx];
+                    let lat_chain_t0 = stmt.joins[..=step.join_idx]
+                        .iter()
+                        .enumerate()
+                        .rfind(|(_, jc)| jc.is_comma)
+                        .map_or(0, |(idx, _)| idx + 1);
+                    let mut sub_rows = if join_ref.join_type == JoinType::Right && lat_chain_t0 == 0
+                    {
+                        explain_query_body_rows(
+                            store,
+                            qb,
+                            next_id,
+                            "DEPENDENT DERIVED",
+                            outer,
+                            active_ctes,
+                            ctx,
+                            params,
+                            depth + 1,
+                        )?
+                    } else {
+                        let end = if join_ref.join_type == JoinType::Right {
+                            lat_chain_t0 - 1
+                        } else {
+                            step.join_idx
+                        };
+                        let prefix_scope = on_clause_scope(&plan.scope, 0..=end);
+                        let lat_outer = OuterScope::Scope {
+                            scope: prefix_scope.as_ref(),
+                            parent: outer,
+                        };
+                        explain_query_body_rows(
+                            store,
+                            qb,
+                            next_id,
+                            "DEPENDENT DERIVED",
+                            Some(&lat_outer),
+                            active_ctes,
+                            ctx,
+                            params,
+                            depth + 1,
+                        )?
                     };
-                    let mut sub_rows = explain_query_body_rows(
-                        store,
-                        qb,
-                        next_id,
-                        "DEPENDENT DERIVED",
-                        Some(&lat_outer),
-                        active_ctes,
-                        ctx,
-                        params,
-                        depth + 1,
-                    )?;
                     lateral_derived_rows.append(&mut sub_rows);
                     format!("<derived{derived_id}>")
                 } else {

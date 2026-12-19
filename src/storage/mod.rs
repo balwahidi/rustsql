@@ -7127,6 +7127,7 @@ fn decode_catalog(
                 "catalog view check_option count {cv_count} exceeds remaining {remaining} bytes"
             )));
         }
+        let mut seen_view_keys = std::collections::HashSet::with_capacity(cv_count);
         for _ in 0..cv_count {
             let vk_len_b = read_exact_slice(&mut pos, 2)?;
             let vk_len = u16::from_le_bytes([vk_len_b[0], vk_len_b[1]]) as usize;
@@ -7136,6 +7137,11 @@ fn decode_catalog(
                     "invalid UTF-8 view key in check_option section: {err}"
                 ))
             })?;
+            if !seen_view_keys.insert(view_key) {
+                return Err(corrupt(format!(
+                    "duplicate view check_option entry for view '{view_key}'"
+                )));
+            }
             let tag = read_exact_slice(&mut pos, 1)?[0];
             let opt = match tag {
                 1 => crate::ast::ViewCheckOption::Local,
@@ -7689,6 +7695,79 @@ mod tests {
 
         let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
         assert_eq!(decoded_v7.entries, v5_entries);
+
+        // Verify V10 check_option round-trip for Local & Cascaded, and corrupt tag / unknown /
+        // duplicate view key rejection.
+        {
+            let mut v10_views = v7_views.clone();
+            v10_views
+                .get_mut("active_orders")
+                .expect("exists")
+                .check_option = crate::ast::ViewCheckOption::Local;
+            v10_views
+                .get_mut("analytics\0active_orders")
+                .expect("exists")
+                .check_option = crate::ast::ViewCheckOption::Cascaded;
+            let enc = encode_catalog(
+                &v5_entries,
+                &[],
+                &v10_views,
+                None,
+                &default_dbs,
+                &BTreeMap::new(),
+                true,
+                &BTreeMap::new(),
+            )
+            .expect("encode v10");
+            let dec = decode_catalog(&enc, 8, 1).expect("decode v10");
+            assert_eq!(
+                dec.views["active_orders"].check_option,
+                crate::ast::ViewCheckOption::Local
+            );
+            assert_eq!(
+                dec.views["analytics\0active_orders"].check_option,
+                crate::ast::ViewCheckOption::Cascaded
+            );
+
+            // Helper to append a raw check_option section onto the empty-section V9 prefix.
+            let make_with_cv = |items: &[(&str, u8)]| {
+                let mut buf = v9.clone();
+                buf[..4].copy_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
+                buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for (k, tag) in items {
+                    buf.extend_from_slice(&(k.len() as u16).to_le_bytes());
+                    buf.extend_from_slice(k.as_bytes());
+                    buf.push(*tag);
+                }
+                buf
+            };
+            for bad_tag in [0u8, 3u8] {
+                let bad = make_with_cv(&[("active_orders", bad_tag)]);
+                let err = decode_catalog(&bad, 8, 1)
+                    .err()
+                    .expect("invalid tag must fail");
+                assert!(
+                    err.to_string().contains("unknown view check_option tag"),
+                    "unexpected err for tag {bad_tag}: {err}"
+                );
+            }
+            let unknown_key = make_with_cv(&[("missing_view", 1)]);
+            let err = decode_catalog(&unknown_key, 8, 1)
+                .err()
+                .expect("unknown key must fail");
+            assert!(
+                err.to_string().contains("unknown view"),
+                "unexpected err for unknown key: {err}"
+            );
+            let dup_key = make_with_cv(&[("active_orders", 1), ("active_orders", 2)]);
+            let err = decode_catalog(&dup_key, 8, 1)
+                .err()
+                .expect("duplicate key must fail");
+            assert!(
+                err.to_string().contains("duplicate view check_option"),
+                "unexpected err for duplicate key: {err}"
+            );
+        }
         let orders_dec = &decoded_v7.entries["orders"].schema;
         assert_eq!(orders_dec.columns[4].temporal_fsp, 6);
         assert_eq!(orders_dec.columns[5].temporal_fsp, 3);

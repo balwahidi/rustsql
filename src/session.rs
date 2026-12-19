@@ -10699,6 +10699,30 @@ impl Session {
         if let Some(ref w) = stmt.where_clause {
             collect_expr_table_refs(w, &mut refs);
         }
+        let view_vis_exprs: Vec<Expr<'static>> = if matches!(
+            self.lookup_table_schema(&stmt.table, false),
+            Err(ref e) if e.errno == 1146
+        ) {
+            if let Ok(Some((vdb, vdef))) = self.lookup_view_def_qualified(&stmt.table)
+                && let Some(chain) = self.resolve_view_chain_in_session(&vdb, &vdef)
+            {
+                let mut extra = Vec::new();
+                if let Some(vw) = chain.visibility_where {
+                    extra.push(vw);
+                }
+                for (_, _, vc) in chain.view_checks {
+                    extra.push(vc);
+                }
+                extra
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        for expr in &view_vis_exprs {
+            collect_expr_table_refs(expr, &mut refs);
+        }
         let needs = self.virtual_schema_needs_for_refs(&refs, self.config.database.as_deref());
         let perf_tables =
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
@@ -10779,12 +10803,27 @@ impl Session {
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
         let perf_schema_denied = !self.caller_is_super_or_admin();
-        let needs = stmt
-            .where_clause
-            .as_ref()
-            .map_or(VirtualSchemaNeeds::default(), |w| {
-                self.expr_virtual_schema_needs(w)
-            });
+        let mut refs = Vec::new();
+        if let Some(ref w) = stmt.where_clause {
+            collect_expr_table_refs(w, &mut refs);
+        }
+        let view_vis_where: Option<Expr<'static>> = if matches!(
+            self.lookup_table_schema(&stmt.table, false),
+            Err(ref e) if e.errno == 1146
+        ) {
+            if let Ok(Some((vdb, vdef))) = self.lookup_view_def_qualified(&stmt.table) {
+                self.resolve_view_chain_in_session(&vdb, &vdef)
+                    .and_then(|c| c.visibility_where)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ref vw) = view_vis_where {
+            collect_expr_table_refs(vw, &mut refs);
+        }
+        let needs = self.virtual_schema_needs_for_refs(&refs, self.config.database.as_deref());
         let perf_tables =
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
         let uf = UserTableFilter {
@@ -13343,42 +13382,46 @@ fn expr_has_agg_or_window(expr: &Expr<'_>) -> bool {
     }
 }
 
-fn select_shadows_qualifier(stmt: &SelectStmt<'_>, qual: &str) -> bool {
-    let check_ref = |t: &TableRef<'_>| {
-        let name = t
-            .alias
-            .as_ref()
-            .map(|a| a.name.as_ref())
-            .or_else(|| t.table_name_ident().map(|n| n.name.as_ref()));
-        name.is_some_and(|n| n.eq_ignore_ascii_case(qual))
-    };
-    if stmt.from.as_ref().is_some_and(check_ref) {
-        return true;
-    }
-    stmt.joins.iter().any(|j| check_ref(&j.table))
+fn empty_select_body() -> QueryBody<'static> {
+    QueryBody::Select(Box::new(SelectStmt {
+        ctes: Vec::new(),
+        distinct: false,
+        projection: Vec::new(),
+        from: None,
+        joins: Vec::new(),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        lock: None,
+    }))
 }
 
-fn expr_subquery_refs_target(
-    expr: &Expr<'_>,
-    default_db: &str,
-    forbidden: &HashSet<(String, String)>,
-) -> bool {
-    let query_refs = |qb: &QueryBody<'_>| {
-        let mut refs = Vec::new();
-        collect_query_table_refs(qb, &mut refs);
-        refs.into_iter().any(|(s, t)| {
-            let eff_db = s.unwrap_or(default_db).to_ascii_lowercase();
-            forbidden.contains(&(eff_db, t.to_ascii_lowercase()))
-        })
-    };
+fn table_ref_qualifier(t: &TableRef<'_>) -> Option<String> {
+    t.alias
+        .as_ref()
+        .map(|a| a.name.to_string())
+        .or_else(|| t.table_name_ident().map(|n| n.name.to_string()))
+}
+
+fn collect_expr_subquery_table_refs<'a>(
+    expr: &'a Expr<'_>,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
     match &expr.kind {
-        ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => query_refs(q),
+        ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
+            collect_query_table_refs(q, out);
+        }
         ExprKind::InSubquery {
             expr: e, query: q, ..
         }
         | ExprKind::QuantifiedSubquery {
             expr: e, query: q, ..
-        } => expr_subquery_refs_target(e, default_db, forbidden) || query_refs(q),
+        } => {
+            collect_expr_subquery_table_refs(e, out);
+            collect_query_table_refs(q, out);
+        }
         ExprKind::NullLit
         | ExprKind::BoolLit(_)
         | ExprKind::IntLit(_)
@@ -13392,7 +13435,7 @@ fn expr_subquery_refs_target(
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
-        | ExprKind::DefaultVal => false,
+        | ExprKind::DefaultVal => {}
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -13401,29 +13444,27 @@ fn expr_subquery_refs_target(
         | ExprKind::Not(e)
         | ExprKind::IsNull { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
-        | ExprKind::AssignUserVar { value: e, .. } => {
-            expr_subquery_refs_target(e, default_db, forbidden)
-        }
+        | ExprKind::AssignUserVar { value: e, .. } => collect_expr_subquery_table_refs(e, out),
         ExprKind::Binary { left, right, .. } => {
-            expr_subquery_refs_target(left, default_db, forbidden)
-                || expr_subquery_refs_target(right, default_db, forbidden)
+            collect_expr_subquery_table_refs(left, out);
+            collect_expr_subquery_table_refs(right, out);
         }
         ExprKind::DateAddSub { base, amount, .. } => {
-            expr_subquery_refs_target(base, default_db, forbidden)
-                || expr_subquery_refs_target(amount, default_db, forbidden)
+            collect_expr_subquery_table_refs(base, out);
+            collect_expr_subquery_table_refs(amount, out);
         }
         ExprKind::Between {
             expr, low, high, ..
         } => {
-            expr_subquery_refs_target(expr, default_db, forbidden)
-                || expr_subquery_refs_target(low, default_db, forbidden)
-                || expr_subquery_refs_target(high, default_db, forbidden)
+            collect_expr_subquery_table_refs(expr, out);
+            collect_expr_subquery_table_refs(low, out);
+            collect_expr_subquery_table_refs(high, out);
         }
         ExprKind::InList { expr, list, .. } => {
-            expr_subquery_refs_target(expr, default_db, forbidden)
-                || list
-                    .iter()
-                    .any(|e| expr_subquery_refs_target(e, default_db, forbidden))
+            collect_expr_subquery_table_refs(expr, out);
+            for e in list {
+                collect_expr_subquery_table_refs(e, out);
+            }
         }
         ExprKind::Like {
             expr,
@@ -13431,76 +13472,224 @@ fn expr_subquery_refs_target(
             escape,
             ..
         } => {
-            expr_subquery_refs_target(expr, default_db, forbidden)
-                || expr_subquery_refs_target(pattern, default_db, forbidden)
-                || escape
-                    .as_deref()
-                    .is_some_and(|e| expr_subquery_refs_target(e, default_db, forbidden))
+            collect_expr_subquery_table_refs(expr, out);
+            collect_expr_subquery_table_refs(pattern, out);
+            if let Some(e) = escape {
+                collect_expr_subquery_table_refs(e, out);
+            }
         }
         ExprKind::Regexp { expr, pattern, .. } => {
-            expr_subquery_refs_target(expr, default_db, forbidden)
-                || expr_subquery_refs_target(pattern, default_db, forbidden)
+            collect_expr_subquery_table_refs(expr, out);
+            collect_expr_subquery_table_refs(pattern, out);
         }
-        ExprKind::FuncCall { args, .. } | ExprKind::Aggregate { args, .. } => args
-            .iter()
-            .any(|e| expr_subquery_refs_target(e, default_db, forbidden)),
+        ExprKind::FuncCall { args, .. } | ExprKind::Aggregate { args, .. } => {
+            for e in args {
+                collect_expr_subquery_table_refs(e, out);
+            }
+        }
         ExprKind::Window { args, over, .. } => {
-            args.iter()
-                .any(|e| expr_subquery_refs_target(e, default_db, forbidden))
-                || over
-                    .partition_by
-                    .iter()
-                    .any(|e| expr_subquery_refs_target(e, default_db, forbidden))
-                || over
-                    .order_by
-                    .iter()
-                    .any(|ob| expr_subquery_refs_target(&ob.expr, default_db, forbidden))
-                || over.frame.as_ref().is_some_and(|f| {
-                    f.offset_exprs()
-                        .into_iter()
-                        .flatten()
-                        .any(|e| expr_subquery_refs_target(e, default_db, forbidden))
-                })
+            for e in args {
+                collect_expr_subquery_table_refs(e, out);
+            }
+            for e in &over.partition_by {
+                collect_expr_subquery_table_refs(e, out);
+            }
+            for ob in &over.order_by {
+                collect_expr_subquery_table_refs(&ob.expr, out);
+            }
+            if let Some(ref f) = over.frame {
+                for e in f.offset_exprs().into_iter().flatten() {
+                    collect_expr_subquery_table_refs(e, out);
+                }
+            }
         }
         ExprKind::GroupConcat {
             exprs, order_by, ..
         } => {
-            exprs
-                .iter()
-                .any(|e| expr_subquery_refs_target(e, default_db, forbidden))
-                || order_by
-                    .iter()
-                    .any(|ob| expr_subquery_refs_target(&ob.expr, default_db, forbidden))
+            for e in exprs {
+                collect_expr_subquery_table_refs(e, out);
+            }
+            for ob in order_by {
+                collect_expr_subquery_table_refs(&ob.expr, out);
+            }
         }
         ExprKind::Case {
             operand,
             when_clauses,
             else_expr,
         } => {
-            operand
-                .as_deref()
-                .is_some_and(|e| expr_subquery_refs_target(e, default_db, forbidden))
-                || when_clauses.iter().any(|(w, t)| {
-                    expr_subquery_refs_target(w, default_db, forbidden)
-                        || expr_subquery_refs_target(t, default_db, forbidden)
-                })
-                || else_expr
-                    .as_deref()
-                    .is_some_and(|e| expr_subquery_refs_target(e, default_db, forbidden))
+            if let Some(e) = operand {
+                collect_expr_subquery_table_refs(e, out);
+            }
+            for (w, t) in when_clauses {
+                collect_expr_subquery_table_refs(w, out);
+                collect_expr_subquery_table_refs(t, out);
+            }
+            if let Some(e) = else_expr {
+                collect_expr_subquery_table_refs(e, out);
+            }
+        }
+    }
+}
+
+fn expr_subquery_refs_forbidden_transitively<FDb, FView>(
+    expr: &Expr<'_>,
+    default_db: &str,
+    cfg: &SessionConfig,
+    forbidden: &HashSet<(String, String)>,
+    resolve_db: &FDb,
+    lookup_view: &FView,
+) -> bool
+where
+    FDb: Fn(&str) -> Option<String>,
+    FView: Fn(&str, &str) -> Option<(String, ViewDef)>,
+{
+    let mut initial = Vec::new();
+    collect_expr_subquery_table_refs(expr, &mut initial);
+    let mut seen_views: HashSet<(String, String)> = HashSet::new();
+    let mut stack: Vec<(String, String)> = Vec::new();
+    for (schema_opt, tbl) in initial {
+        let req_db = schema_opt.unwrap_or(default_db);
+        let eff_db = resolve_db(req_db)
+            .unwrap_or_else(|| req_db.to_owned())
+            .to_ascii_lowercase();
+        stack.push((eff_db, tbl.to_ascii_lowercase()));
+    }
+    while let Some((db_lc, tbl_lc)) = stack.pop() {
+        if forbidden.contains(&(db_lc.clone(), tbl_lc.clone())) {
+            return true;
+        }
+        if !seen_views.insert((db_lc.clone(), tbl_lc.clone())) {
+            continue;
+        }
+        let lookup_db = resolve_db(&db_lc).unwrap_or_else(|| db_lc.clone());
+        let Some((v_db, v_def)) = lookup_view(&lookup_db, &tbl_lc) else {
+            continue;
+        };
+        let v_cfg = SessionConfig {
+            no_backslash_escapes: false,
+            database: Some(v_db.clone()),
+            ..cfg.clone()
+        };
+        let Ok(body) = parse_query_body_standalone(&v_def.definition_sql, &v_cfg) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        collect_query_table_refs(&body, &mut refs);
+        for (schema_opt, tbl) in refs {
+            let req_db = schema_opt.unwrap_or(&v_db);
+            let eff_db = resolve_db(req_db)
+                .unwrap_or_else(|| req_db.to_owned())
+                .to_ascii_lowercase();
+            stack.push((eff_db, tbl.to_ascii_lowercase()));
+        }
+    }
+    false
+}
+
+struct ViewRewriteCtx<'a> {
+    user_qual: &'a str,
+    col_exprs: &'a [(String, Expr<'static>)],
+    row_alias: Option<(&'a str, &'a [(String, Expr<'static>)])>,
+    unknown_is_err: bool,
+    inner_quals: Vec<String>,
+    user_qual_shadowed: bool,
+    row_alias_shadowed: bool,
+}
+
+impl<'a> ViewRewriteCtx<'a> {
+    fn child_with_quals(&self, extra_quals: &[String]) -> ViewRewriteCtx<'a> {
+        let mut inner_quals = self.inner_quals.clone();
+        let mut user_qual_shadowed = self.user_qual_shadowed;
+        let mut row_alias_shadowed = self.row_alias_shadowed;
+        for q in extra_quals {
+            if q.eq_ignore_ascii_case(self.user_qual) {
+                user_qual_shadowed = true;
+            }
+            if let Some((ra, _)) = self.row_alias
+                && q.eq_ignore_ascii_case(ra)
+            {
+                row_alias_shadowed = true;
+            }
+            inner_quals.push(q.clone());
+        }
+        ViewRewriteCtx {
+            user_qual: self.user_qual,
+            col_exprs: self.col_exprs,
+            row_alias: self.row_alias,
+            unknown_is_err: self.unknown_is_err,
+            inner_quals,
+            user_qual_shadowed,
+            row_alias_shadowed,
         }
     }
 }
 
 fn rewrite_query_body_for_view(
     qb: QueryBody<'static>,
-    qual: &str,
-    col_exprs: &[(String, Expr<'static>)],
-    unknown_is_err: bool,
+    ctx: &ViewRewriteCtx<'_>,
 ) -> Result<QueryBody<'static>, SqlError> {
     match qb {
         QueryBody::Select(mut sel) => {
-            if select_shadows_qualifier(&sel, qual) {
-                return Ok(QueryBody::Select(sel));
+            let mut cte_quals: Vec<String> = Vec::new();
+            for cte in &mut sel.ctes {
+                if cte.recursive {
+                    cte_quals.push(cte.name.name.to_string());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                let cte_ctx = ctx.child_with_quals(&cte_quals);
+                *cte.query = rewrite_query_body_for_view(q, &cte_ctx)?;
+                if !cte.recursive {
+                    cte_quals.push(cte.name.name.to_string());
+                }
+            }
+            let cte_ctx = ctx.child_with_quals(&cte_quals);
+            let mut table_quals: Vec<String> = Vec::new();
+            if let Some(ref mut from_ref) = sel.from {
+                if let TableSource::Derived(inner) = &mut from_ref.source {
+                    let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                    **inner = rewrite_query_body_for_view(q, &cte_ctx)?;
+                }
+                if let Some(qname) = table_ref_qualifier(from_ref) {
+                    table_quals.push(qname);
+                }
+            }
+            let mut chain_t0 = 0usize;
+            for (j_idx, j) in sel.joins.iter_mut().enumerate() {
+                if j.is_comma {
+                    chain_t0 = j_idx + 1;
+                }
+                if let TableSource::Derived(inner) = &mut j.table.source {
+                    let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                    let derived_ctx = if j.table.lateral {
+                        if j.join_type == JoinType::Right && chain_t0 == 0 {
+                            cte_ctx.child_with_quals(&[])
+                        } else if j.join_type == JoinType::Right {
+                            cte_ctx.child_with_quals(&table_quals[..chain_t0])
+                        } else {
+                            cte_ctx.child_with_quals(&table_quals)
+                        }
+                    } else {
+                        cte_ctx.child_with_quals(&[])
+                    };
+                    **inner = rewrite_query_body_for_view(q, &derived_ctx)?;
+                }
+                if let Some(qname) = table_ref_qualifier(&j.table) {
+                    table_quals.push(qname);
+                }
+            }
+            let child_ctx = cte_ctx.child_with_quals(&table_quals);
+            for j in &mut sel.joins {
+                if let Some(ref mut on) = j.on {
+                    let e = std::mem::replace(
+                        on,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: on.span,
+                        },
+                    );
+                    *on = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
+                }
             }
             for item in &mut sel.projection {
                 if let SelectProjectionItem::Expr { expr, .. } = item {
@@ -13511,7 +13700,7 @@ fn rewrite_query_body_for_view(
                             span: expr.span,
                         },
                     );
-                    *expr = rewrite_expr_for_view(e, qual, col_exprs, false, unknown_is_err)?;
+                    *expr = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
                 }
             }
             if let Some(ref mut w) = sel.where_clause {
@@ -13522,7 +13711,7 @@ fn rewrite_query_body_for_view(
                         span: w.span,
                     },
                 );
-                *w = rewrite_expr_for_view(e, qual, col_exprs, false, unknown_is_err)?;
+                *w = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
             }
             for g in &mut sel.group_by {
                 let e = std::mem::replace(
@@ -13532,7 +13721,7 @@ fn rewrite_query_body_for_view(
                         span: g.span,
                     },
                 );
-                *g = rewrite_expr_for_view(e, qual, col_exprs, false, unknown_is_err)?;
+                *g = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
             }
             if let Some(ref mut h) = sel.having {
                 let e = std::mem::replace(
@@ -13542,7 +13731,7 @@ fn rewrite_query_body_for_view(
                         span: h.span,
                     },
                 );
-                *h = rewrite_expr_for_view(e, qual, col_exprs, false, unknown_is_err)?;
+                *h = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
             }
             for ob in &mut sel.order_by {
                 let sp = ob.expr.span;
@@ -13553,61 +13742,39 @@ fn rewrite_query_body_for_view(
                         span: sp,
                     },
                 );
-                ob.expr = rewrite_expr_for_view(e, qual, col_exprs, false, unknown_is_err)?;
-            }
-            for j in &mut sel.joins {
-                if let Some(ref mut on) = j.on {
-                    let e = std::mem::replace(
-                        on,
-                        Expr {
-                            kind: ExprKind::NullLit,
-                            span: on.span,
-                        },
-                    );
-                    *on = rewrite_expr_for_view(e, qual, col_exprs, false, unknown_is_err)?;
-                }
-                if let TableSource::Derived(inner) = &mut j.table.source {
-                    let q = std::mem::replace(
-                        inner.as_mut(),
-                        QueryBody::Select(Box::new(SelectStmt {
-                            ctes: Vec::new(),
-                            distinct: false,
-                            projection: Vec::new(),
-                            from: None,
-                            joins: Vec::new(),
-                            where_clause: None,
-                            group_by: Vec::new(),
-                            having: None,
-                            order_by: Vec::new(),
-                            limit: None,
-                            lock: None,
-                        })),
-                    );
-                    **inner = rewrite_query_body_for_view(q, qual, col_exprs, unknown_is_err)?;
-                }
+                ob.expr = rewrite_expr_for_view_ctx(e, &child_ctx, false)?;
             }
             Ok(QueryBody::Select(sel))
         }
         QueryBody::Union(mut u) => {
-            *u.first = rewrite_query_body_for_view(*u.first, qual, col_exprs, unknown_is_err)?;
+            let mut cte_quals: Vec<String> = Vec::new();
+            for cte in &mut u.ctes {
+                if cte.recursive {
+                    cte_quals.push(cte.name.name.to_string());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                let cte_ctx = ctx.child_with_quals(&cte_quals);
+                *cte.query = rewrite_query_body_for_view(q, &cte_ctx)?;
+                if !cte.recursive {
+                    cte_quals.push(cte.name.name.to_string());
+                }
+            }
+            let union_ctx = ctx.child_with_quals(&cte_quals);
+            *u.first = rewrite_query_body_for_view(*u.first, &union_ctx)?;
             for b in &mut u.branches {
-                let body = std::mem::replace(
-                    &mut b.body,
-                    QueryBody::Select(Box::new(SelectStmt {
-                        ctes: Vec::new(),
-                        distinct: false,
-                        projection: Vec::new(),
-                        from: None,
-                        joins: Vec::new(),
-                        where_clause: None,
-                        group_by: Vec::new(),
-                        having: None,
-                        order_by: Vec::new(),
-                        limit: None,
-                        lock: None,
-                    })),
+                let body = std::mem::replace(&mut b.body, empty_select_body());
+                b.body = rewrite_query_body_for_view(body, &union_ctx)?;
+            }
+            for ob in &mut u.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
                 );
-                b.body = rewrite_query_body_for_view(body, qual, col_exprs, unknown_is_err)?;
+                ob.expr = rewrite_expr_for_view_ctx(e, &union_ctx, false)?;
             }
             Ok(QueryBody::Union(u))
         }
@@ -13621,22 +13788,102 @@ fn rewrite_expr_for_view(
     rewrite_unqualified: bool,
     unknown_is_err: bool,
 ) -> Result<Expr<'static>, SqlError> {
-    let span = expr.span;
-    let rw = |e: Expr<'static>| {
-        rewrite_expr_for_view(e, qual, col_exprs, rewrite_unqualified, unknown_is_err)
+    let ctx = ViewRewriteCtx {
+        user_qual: qual,
+        col_exprs,
+        row_alias: None,
+        unknown_is_err,
+        inner_quals: Vec::new(),
+        user_qual_shadowed: false,
+        row_alias_shadowed: false,
     };
+    rewrite_expr_for_view_ctx(expr, &ctx, rewrite_unqualified)
+}
+
+fn rewrite_expr_for_view_ctx(
+    expr: Expr<'static>,
+    ctx: &ViewRewriteCtx<'_>,
+    rewrite_unqualified: bool,
+) -> Result<Expr<'static>, SqlError> {
+    let span = expr.span;
+    let rw = |e: Expr<'static>| rewrite_expr_for_view_ctx(e, ctx, rewrite_unqualified);
     let kind = match expr.kind {
         ExprKind::Column {
             schema,
             table,
             column,
         } => {
-            let matches_qual = match &table {
-                Some(t) => t.name.eq_ignore_ascii_case(qual),
-                None => rewrite_unqualified,
-            };
-            if matches_qual {
-                if let Some((_, mapped)) = col_exprs
+            if let Some(ref t) = table {
+                let tname = t.name.as_ref();
+                if ctx
+                    .inner_quals
+                    .iter()
+                    .any(|q| q.eq_ignore_ascii_case(tname))
+                {
+                    return Ok(Expr {
+                        kind: ExprKind::Column {
+                            schema,
+                            table,
+                            column,
+                        },
+                        span,
+                    });
+                }
+                if !ctx.row_alias_shadowed
+                    && let Some((ra, ra_exprs)) = ctx.row_alias
+                    && tname.eq_ignore_ascii_case(ra)
+                {
+                    if let Some((_, mapped)) = ra_exprs
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
+                    {
+                        let mut out = mapped.clone();
+                        out.span = span;
+                        return Ok(out);
+                    }
+                    if ctx.unknown_is_err {
+                        return Err(SqlError::unknown_column(
+                            &format!("{tname}.{}", column.name),
+                            "where clause",
+                            Some(span),
+                        ));
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::Column {
+                            schema,
+                            table,
+                            column,
+                        },
+                        span,
+                    });
+                }
+                if !ctx.user_qual_shadowed && tname.eq_ignore_ascii_case(ctx.user_qual) {
+                    if let Some((_, mapped)) = ctx
+                        .col_exprs
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
+                    {
+                        let mut out = mapped.clone();
+                        out.span = span;
+                        return Ok(out);
+                    }
+                    if ctx.unknown_is_err {
+                        return Err(SqlError::unknown_column(
+                            &format!("{tname}.{}", column.name),
+                            "where clause",
+                            Some(span),
+                        ));
+                    }
+                } else if ctx.unknown_is_err {
+                    return Err(SqlError::unknown_column(
+                        &format!("{tname}.{}", column.name),
+                        "where clause",
+                        Some(span),
+                    ));
+                }
+            } else if rewrite_unqualified {
+                if let Some((_, mapped)) = ctx
+                    .col_exprs
                     .iter()
                     .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
                 {
@@ -13644,13 +13891,9 @@ fn rewrite_expr_for_view(
                     out.span = span;
                     return Ok(out);
                 }
-                if unknown_is_err && rewrite_unqualified {
-                    let display = match &table {
-                        Some(t) => format!("{}.{}", t.name, column.name),
-                        None => column.name.to_string(),
-                    };
+                if ctx.unknown_is_err {
                     return Err(SqlError::unknown_column(
-                        &display,
+                        column.name.as_ref(),
                         "where clause",
                         Some(span),
                     ));
@@ -13737,9 +13980,7 @@ fn rewrite_expr_for_view(
             expr: Box::new(rw(*e)?),
             list: list
                 .into_iter()
-                .map(|x| {
-                    rewrite_expr_for_view(x, qual, col_exprs, rewrite_unqualified, unknown_is_err)
-                })
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
                 .collect::<Result<Vec<_>, _>>()?,
             negated,
         },
@@ -13767,9 +14008,7 @@ fn rewrite_expr_for_view(
             name,
             args: args
                 .into_iter()
-                .map(|x| {
-                    rewrite_expr_for_view(x, qual, col_exprs, rewrite_unqualified, unknown_is_err)
-                })
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
                 .collect::<Result<Vec<_>, _>>()?,
         },
         ExprKind::Aggregate {
@@ -13781,9 +14020,7 @@ fn rewrite_expr_for_view(
             distinct,
             args: args
                 .into_iter()
-                .map(|x| {
-                    rewrite_expr_for_view(x, qual, col_exprs, rewrite_unqualified, unknown_is_err)
-                })
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
                 .collect::<Result<Vec<_>, _>>()?,
         },
         ExprKind::Window {
@@ -13793,28 +14030,18 @@ fn rewrite_expr_for_view(
         } => {
             let new_args = args
                 .into_iter()
-                .map(|x| {
-                    rewrite_expr_for_view(x, qual, col_exprs, rewrite_unqualified, unknown_is_err)
-                })
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
                 .collect::<Result<Vec<_>, _>>()?;
             over.partition_by = over
                 .partition_by
                 .into_iter()
-                .map(|x| {
-                    rewrite_expr_for_view(x, qual, col_exprs, rewrite_unqualified, unknown_is_err)
-                })
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
                 .collect::<Result<Vec<_>, _>>()?;
             over.order_by = over
                 .order_by
                 .into_iter()
                 .map(|mut ob| {
-                    ob.expr = rewrite_expr_for_view(
-                        ob.expr,
-                        qual,
-                        col_exprs,
-                        rewrite_unqualified,
-                        unknown_is_err,
-                    )?;
+                    ob.expr = rewrite_expr_for_view_ctx(ob.expr, ctx, rewrite_unqualified)?;
                     Ok::<_, SqlError>(ob)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -13822,15 +14049,13 @@ fn rewrite_expr_for_view(
                 let rw_offset = |off: WindowFrameOffset<'static>| -> Result<WindowFrameOffset<'static>, SqlError> {
                     match off {
                         WindowFrameOffset::Expr(e) => Ok(WindowFrameOffset::Expr(Box::new(
-                            rewrite_expr_for_view(*e, qual, col_exprs, rewrite_unqualified, unknown_is_err)?,
+                            rewrite_expr_for_view_ctx(*e, ctx, rewrite_unqualified)?,
                         ))),
                         WindowFrameOffset::Interval { amount, unit } => Ok(WindowFrameOffset::Interval {
-                            amount: Box::new(rewrite_expr_for_view(
+                            amount: Box::new(rewrite_expr_for_view_ctx(
                                 *amount,
-                                qual,
-                                col_exprs,
+                                ctx,
                                 rewrite_unqualified,
-                                unknown_is_err,
                             )?),
                             unit,
                         }),
@@ -13879,20 +14104,12 @@ fn rewrite_expr_for_view(
             distinct,
             exprs: exprs
                 .into_iter()
-                .map(|x| {
-                    rewrite_expr_for_view(x, qual, col_exprs, rewrite_unqualified, unknown_is_err)
-                })
+                .map(|x| rewrite_expr_for_view_ctx(x, ctx, rewrite_unqualified))
                 .collect::<Result<Vec<_>, _>>()?,
             order_by: order_by
                 .into_iter()
                 .map(|mut ob| {
-                    ob.expr = rewrite_expr_for_view(
-                        ob.expr,
-                        qual,
-                        col_exprs,
-                        rewrite_unqualified,
-                        unknown_is_err,
-                    )?;
+                    ob.expr = rewrite_expr_for_view_ctx(ob.expr, ctx, rewrite_unqualified)?;
                     Ok::<_, SqlError>(ob)
                 })
                 .collect::<Result<Vec<_>, _>>()?,
@@ -13908,35 +14125,18 @@ fn rewrite_expr_for_view(
                 .into_iter()
                 .map(|(w, t)| {
                     Ok::<_, SqlError>((
-                        rewrite_expr_for_view(
-                            w,
-                            qual,
-                            col_exprs,
-                            rewrite_unqualified,
-                            unknown_is_err,
-                        )?,
-                        rewrite_expr_for_view(
-                            t,
-                            qual,
-                            col_exprs,
-                            rewrite_unqualified,
-                            unknown_is_err,
-                        )?,
+                        rewrite_expr_for_view_ctx(w, ctx, rewrite_unqualified)?,
+                        rewrite_expr_for_view_ctx(t, ctx, rewrite_unqualified)?,
                     ))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
             else_expr: else_expr.map(|x| rw(*x).map(Box::new)).transpose()?,
         },
-        ExprKind::ScalarSubquery(q) => ExprKind::ScalarSubquery(Box::new(
-            rewrite_query_body_for_view(*q, qual, col_exprs, unknown_is_err)?,
-        )),
+        ExprKind::ScalarSubquery(q) => {
+            ExprKind::ScalarSubquery(Box::new(rewrite_query_body_for_view(*q, ctx)?))
+        }
         ExprKind::Exists { query, negated } => ExprKind::Exists {
-            query: Box::new(rewrite_query_body_for_view(
-                *query,
-                qual,
-                col_exprs,
-                unknown_is_err,
-            )?),
+            query: Box::new(rewrite_query_body_for_view(*query, ctx)?),
             negated,
         },
         ExprKind::InSubquery {
@@ -13945,12 +14145,7 @@ fn rewrite_expr_for_view(
             negated,
         } => ExprKind::InSubquery {
             expr: Box::new(rw(*e)?),
-            query: Box::new(rewrite_query_body_for_view(
-                *query,
-                qual,
-                col_exprs,
-                unknown_is_err,
-            )?),
+            query: Box::new(rewrite_query_body_for_view(*query, ctx)?),
             negated,
         },
         ExprKind::QuantifiedSubquery {
@@ -13962,86 +14157,735 @@ fn rewrite_expr_for_view(
             op,
             quantifier,
             expr: Box::new(rw(*e)?),
-            query: Box::new(rewrite_query_body_for_view(
-                *query,
-                qual,
-                col_exprs,
-                unknown_is_err,
-            )?),
+            query: Box::new(rewrite_query_body_for_view(*query, ctx)?),
         },
     };
     Ok(Expr { kind, span })
 }
 
-fn qualify_base_col_exprs(
-    exprs: &[(String, Expr<'static>)],
-    target_qual: &str,
-) -> Vec<(String, Expr<'static>)> {
-    fn rebind(e: Expr<'static>, target_qual: &str) -> Expr<'static> {
-        let span = e.span;
-        let kind = match e.kind {
-            ExprKind::Column { column, .. } => ExprKind::Column {
-                schema: None,
-                table: Some(Ident {
-                    name: Cow::Owned(target_qual.to_owned()),
-                    quoted: false,
-                    span,
-                }),
-                column,
-            },
-            other => {
-                // Only simple column refs occur in `col_expr_map` for updatable targets;
-                // for computed expressions, recursively rewrite inner columns too.
-                return rebind_expr_cols(Expr { kind: other, span }, target_qual);
+fn qualify_query_body_tables_with_db(
+    qb: QueryBody<'static>,
+    view_db: &str,
+    active_ctes: &HashSet<String>,
+) -> QueryBody<'static> {
+    match qb {
+        QueryBody::Select(mut sel) => {
+            let mut scoped_ctes = active_ctes.clone();
+            for cte in &mut sel.ctes {
+                if cte.recursive {
+                    scoped_ctes.insert(cte.name.name.to_ascii_lowercase());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                *cte.query = qualify_query_body_tables_with_db(q, view_db, &scoped_ctes);
+                scoped_ctes.insert(cte.name.name.to_ascii_lowercase());
             }
-        };
-        Expr { kind, span }
+            let qualify_tref = |tref: &mut TableRef<'static>, ctes: &HashSet<String>| {
+                let sp = tref.span;
+                match &mut tref.source {
+                    TableSource::Named { schema, name } => {
+                        if schema.is_none() && !ctes.contains(&name.name.to_ascii_lowercase()) {
+                            *schema = Some(Ident {
+                                name: Cow::Owned(view_db.to_owned()),
+                                quoted: false,
+                                span: sp,
+                            });
+                        }
+                    }
+                    TableSource::Derived(inner) => {
+                        let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                        **inner = qualify_query_body_tables_with_db(q, view_db, ctes);
+                    }
+                }
+            };
+            if let Some(ref mut from_ref) = sel.from {
+                qualify_tref(from_ref, &scoped_ctes);
+            }
+            for j in &mut sel.joins {
+                qualify_tref(&mut j.table, &scoped_ctes);
+                if let Some(ref mut on) = j.on {
+                    let e = std::mem::replace(
+                        on,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: on.span,
+                        },
+                    );
+                    *on = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+                }
+            }
+            for item in &mut sel.projection {
+                if let SelectProjectionItem::Expr { expr, .. } = item {
+                    let e = std::mem::replace(
+                        expr,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: expr.span,
+                        },
+                    );
+                    *expr = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+                }
+            }
+            if let Some(ref mut w) = sel.where_clause {
+                let e = std::mem::replace(
+                    w,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: w.span,
+                    },
+                );
+                *w = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            for g in &mut sel.group_by {
+                let e = std::mem::replace(
+                    g,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: g.span,
+                    },
+                );
+                *g = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            if let Some(ref mut h) = sel.having {
+                let e = std::mem::replace(
+                    h,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: h.span,
+                    },
+                );
+                *h = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            for ob in &mut sel.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            QueryBody::Select(sel)
+        }
+        QueryBody::Union(mut u) => {
+            let mut scoped_ctes = active_ctes.clone();
+            for cte in &mut u.ctes {
+                if cte.recursive {
+                    scoped_ctes.insert(cte.name.name.to_ascii_lowercase());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                *cte.query = qualify_query_body_tables_with_db(q, view_db, &scoped_ctes);
+                scoped_ctes.insert(cte.name.name.to_ascii_lowercase());
+            }
+            *u.first = qualify_query_body_tables_with_db(*u.first, view_db, &scoped_ctes);
+            for b in &mut u.branches {
+                let body = std::mem::replace(&mut b.body, empty_select_body());
+                b.body = qualify_query_body_tables_with_db(body, view_db, &scoped_ctes);
+            }
+            for ob in &mut u.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr = qualify_expr_tables_with_db(e, view_db, &scoped_ctes);
+            }
+            QueryBody::Union(u)
+        }
     }
-    fn rebind_expr_cols(expr: Expr<'static>, target_qual: &str) -> Expr<'static> {
-        let span = expr.span;
-        let kind = match expr.kind {
-            ExprKind::Column { column, .. } => ExprKind::Column {
-                schema: None,
-                table: Some(Ident {
-                    name: Cow::Owned(target_qual.to_owned()),
-                    quoted: false,
-                    span,
-                }),
+}
+
+fn qualify_expr_tables_with_db(
+    expr: Expr<'static>,
+    view_db: &str,
+    active_ctes: &HashSet<String>,
+) -> Expr<'static> {
+    let span = expr.span;
+    let q = |e: Expr<'static>| qualify_expr_tables_with_db(e, view_db, active_ctes);
+    let kind = match expr.kind {
+        ExprKind::ScalarSubquery(qb) => ExprKind::ScalarSubquery(Box::new(
+            qualify_query_body_tables_with_db(*qb, view_db, active_ctes),
+        )),
+        ExprKind::Exists { query, negated } => ExprKind::Exists {
+            query: Box::new(qualify_query_body_tables_with_db(
+                *query,
+                view_db,
+                active_ctes,
+            )),
+            negated,
+        },
+        ExprKind::InSubquery {
+            expr: e,
+            query,
+            negated,
+        } => ExprKind::InSubquery {
+            expr: Box::new(q(*e)),
+            query: Box::new(qualify_query_body_tables_with_db(
+                *query,
+                view_db,
+                active_ctes,
+            )),
+            negated,
+        },
+        ExprKind::QuantifiedSubquery {
+            op,
+            quantifier,
+            expr: e,
+            query,
+        } => ExprKind::QuantifiedSubquery {
+            op,
+            quantifier,
+            expr: Box::new(q(*e)),
+            query: Box::new(qualify_query_body_tables_with_db(
+                *query,
+                view_db,
+                active_ctes,
+            )),
+        },
+        ExprKind::UnaryPos(e) => ExprKind::UnaryPos(Box::new(q(*e))),
+        ExprKind::UnaryNeg(e) => ExprKind::UnaryNeg(Box::new(q(*e))),
+        ExprKind::UnaryBinary(e) => ExprKind::UnaryBinary(Box::new(q(*e))),
+        ExprKind::Not(e) => ExprKind::Not(Box::new(q(*e))),
+        ExprKind::Collate { expr: e, collation } => ExprKind::Collate {
+            expr: Box::new(q(*e)),
+            collation,
+        },
+        ExprKind::ConvertUsing {
+            expr: e,
+            charset_binary,
+        } => ExprKind::ConvertUsing {
+            expr: Box::new(q(*e)),
+            charset_binary,
+        },
+        ExprKind::IsNull { expr: e, negated } => ExprKind::IsNull {
+            expr: Box::new(q(*e)),
+            negated,
+        },
+        ExprKind::Cast { expr: e, target } => ExprKind::Cast {
+            expr: Box::new(q(*e)),
+            target,
+        },
+        ExprKind::AssignUserVar { name, value } => ExprKind::AssignUserVar {
+            name,
+            value: Box::new(q(*value)),
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op,
+            left: Box::new(q(*left)),
+            right: Box::new(q(*right)),
+        },
+        ExprKind::DateAddSub {
+            base,
+            amount,
+            unit,
+            add,
+        } => ExprKind::DateAddSub {
+            base: Box::new(q(*base)),
+            amount: Box::new(q(*amount)),
+            unit,
+            add,
+        },
+        ExprKind::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => ExprKind::Between {
+            expr: Box::new(q(*e)),
+            low: Box::new(q(*low)),
+            high: Box::new(q(*high)),
+            negated,
+        },
+        ExprKind::InList {
+            expr: e,
+            list,
+            negated,
+        } => ExprKind::InList {
+            expr: Box::new(q(*e)),
+            list: list
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect(),
+            negated,
+        },
+        ExprKind::Like {
+            expr: e,
+            pattern,
+            escape,
+            negated,
+        } => ExprKind::Like {
+            expr: Box::new(q(*e)),
+            pattern: Box::new(q(*pattern)),
+            escape: escape.map(|x| Box::new(q(*x))),
+            negated,
+        },
+        ExprKind::Regexp {
+            expr: e,
+            pattern,
+            negated,
+        } => ExprKind::Regexp {
+            expr: Box::new(q(*e)),
+            pattern: Box::new(q(*pattern)),
+            negated,
+        },
+        ExprKind::FuncCall { name, args } => ExprKind::FuncCall {
+            name,
+            args: args
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect(),
+        },
+        ExprKind::Aggregate {
+            func,
+            distinct,
+            args,
+        } => ExprKind::Aggregate {
+            func,
+            distinct,
+            args: args
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect(),
+        },
+        ExprKind::Window {
+            func,
+            args,
+            mut over,
+        } => {
+            let new_args = args
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect();
+            over.partition_by = over
+                .partition_by
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect();
+            over.order_by = over
+                .order_by
+                .into_iter()
+                .map(|mut ob| {
+                    ob.expr = qualify_expr_tables_with_db(ob.expr, view_db, active_ctes);
+                    ob
+                })
+                .collect();
+            if let Some(ref mut f) = over.frame {
+                for bound in [&mut f.start, &mut f.end] {
+                    match bound {
+                        crate::ast::WindowFrameBound::Preceding(off)
+                        | crate::ast::WindowFrameBound::Following(off) => match off {
+                            WindowFrameOffset::Expr(e) => {
+                                let old = std::mem::replace(
+                                    e.as_mut(),
+                                    Expr {
+                                        kind: ExprKind::NullLit,
+                                        span,
+                                    },
+                                );
+                                **e = qualify_expr_tables_with_db(old, view_db, active_ctes);
+                            }
+                            WindowFrameOffset::Interval { amount, .. } => {
+                                let old = std::mem::replace(
+                                    amount.as_mut(),
+                                    Expr {
+                                        kind: ExprKind::NullLit,
+                                        span,
+                                    },
+                                );
+                                **amount = qualify_expr_tables_with_db(old, view_db, active_ctes);
+                            }
+                        },
+                        crate::ast::WindowFrameBound::UnboundedPreceding
+                        | crate::ast::WindowFrameBound::CurrentRow
+                        | crate::ast::WindowFrameBound::UnboundedFollowing => {}
+                    }
+                }
+            }
+            ExprKind::Window {
+                func,
+                args: new_args,
+                over,
+            }
+        }
+        ExprKind::GroupConcat {
+            distinct,
+            exprs,
+            order_by,
+            separator,
+        } => ExprKind::GroupConcat {
+            distinct,
+            exprs: exprs
+                .into_iter()
+                .map(|x| qualify_expr_tables_with_db(x, view_db, active_ctes))
+                .collect(),
+            order_by: order_by
+                .into_iter()
+                .map(|mut ob| {
+                    ob.expr = qualify_expr_tables_with_db(ob.expr, view_db, active_ctes);
+                    ob
+                })
+                .collect(),
+            separator,
+        },
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => ExprKind::Case {
+            operand: operand.map(|x| Box::new(q(*x))),
+            when_clauses: when_clauses
+                .into_iter()
+                .map(|(w, t)| {
+                    (
+                        qualify_expr_tables_with_db(w, view_db, active_ctes),
+                        qualify_expr_tables_with_db(t, view_db, active_ctes),
+                    )
+                })
+                .collect(),
+            else_expr: else_expr.map(|x| Box::new(q(*x))),
+        },
+        other => other,
+    };
+    Expr { kind, span }
+}
+
+fn qualify_query_body_cols(
+    qb: QueryBody<'static>,
+    base_qual: &str,
+    target_qual: &str,
+    inner_quals: &[String],
+    shadowed: bool,
+) -> QueryBody<'static> {
+    match qb {
+        QueryBody::Select(mut sel) => {
+            let mut cte_quals = inner_quals.to_vec();
+            let mut cte_shadowed = shadowed;
+            for cte in &mut sel.ctes {
+                if cte.recursive {
+                    if cte.name.name.eq_ignore_ascii_case(base_qual) {
+                        cte_shadowed = true;
+                    }
+                    cte_quals.push(cte.name.name.to_string());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                *cte.query =
+                    qualify_query_body_cols(q, base_qual, target_qual, &cte_quals, cte_shadowed);
+                if !cte.recursive {
+                    if cte.name.name.eq_ignore_ascii_case(base_qual) {
+                        cte_shadowed = true;
+                    }
+                    cte_quals.push(cte.name.name.to_string());
+                }
+            }
+            let mut child_quals = cte_quals.clone();
+            let mut child_shadowed = cte_shadowed;
+            if let Some(ref mut from_ref) = sel.from {
+                if let TableSource::Derived(inner) = &mut from_ref.source {
+                    let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                    **inner = qualify_query_body_cols(
+                        q,
+                        base_qual,
+                        target_qual,
+                        &cte_quals,
+                        cte_shadowed,
+                    );
+                }
+                if let Some(qn) = table_ref_qualifier(from_ref) {
+                    if qn.eq_ignore_ascii_case(base_qual) {
+                        child_shadowed = true;
+                    }
+                    child_quals.push(qn);
+                }
+            }
+            let mut chain_t0 = 0usize;
+            let mut tbl_quals: Vec<String> = Vec::new();
+            if let Some(ref from_ref) = sel.from
+                && let Some(qn) = table_ref_qualifier(from_ref)
+            {
+                tbl_quals.push(qn);
+            }
+            for (j_idx, j) in sel.joins.iter_mut().enumerate() {
+                if j.is_comma {
+                    chain_t0 = j_idx + 1;
+                }
+                if let TableSource::Derived(inner) = &mut j.table.source {
+                    let q = std::mem::replace(inner.as_mut(), empty_select_body());
+                    let (d_quals, d_shad) = if j.table.lateral {
+                        if j.join_type == JoinType::Right && chain_t0 == 0 {
+                            (cte_quals.clone(), cte_shadowed)
+                        } else if j.join_type == JoinType::Right {
+                            let mut dq = cte_quals.clone();
+                            let mut ds = cte_shadowed;
+                            for tq in &tbl_quals[..chain_t0] {
+                                if tq.eq_ignore_ascii_case(base_qual) {
+                                    ds = true;
+                                }
+                                dq.push(tq.clone());
+                            }
+                            (dq, ds)
+                        } else {
+                            (child_quals.clone(), child_shadowed)
+                        }
+                    } else {
+                        (cte_quals.clone(), cte_shadowed)
+                    };
+                    **inner = qualify_query_body_cols(q, base_qual, target_qual, &d_quals, d_shad);
+                }
+                if let Some(qn) = table_ref_qualifier(&j.table) {
+                    if qn.eq_ignore_ascii_case(base_qual) {
+                        child_shadowed = true;
+                    }
+                    tbl_quals.push(qn.clone());
+                    child_quals.push(qn);
+                }
+            }
+            for j in &mut sel.joins {
+                if let Some(ref mut on) = j.on {
+                    let e = std::mem::replace(
+                        on,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: on.span,
+                        },
+                    );
+                    *on = qualify_expr_cols(
+                        e,
+                        base_qual,
+                        target_qual,
+                        &child_quals,
+                        child_shadowed,
+                        true,
+                    );
+                }
+            }
+            for item in &mut sel.projection {
+                if let SelectProjectionItem::Expr { expr, .. } = item {
+                    let e = std::mem::replace(
+                        expr,
+                        Expr {
+                            kind: ExprKind::NullLit,
+                            span: expr.span,
+                        },
+                    );
+                    *expr = qualify_expr_cols(
+                        e,
+                        base_qual,
+                        target_qual,
+                        &child_quals,
+                        child_shadowed,
+                        true,
+                    );
+                }
+            }
+            if let Some(ref mut w) = sel.where_clause {
+                let e = std::mem::replace(
+                    w,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: w.span,
+                    },
+                );
+                *w = qualify_expr_cols(
+                    e,
+                    base_qual,
+                    target_qual,
+                    &child_quals,
+                    child_shadowed,
+                    true,
+                );
+            }
+            for g in &mut sel.group_by {
+                let e = std::mem::replace(
+                    g,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: g.span,
+                    },
+                );
+                *g = qualify_expr_cols(
+                    e,
+                    base_qual,
+                    target_qual,
+                    &child_quals,
+                    child_shadowed,
+                    true,
+                );
+            }
+            if let Some(ref mut h) = sel.having {
+                let e = std::mem::replace(
+                    h,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: h.span,
+                    },
+                );
+                *h = qualify_expr_cols(
+                    e,
+                    base_qual,
+                    target_qual,
+                    &child_quals,
+                    child_shadowed,
+                    true,
+                );
+            }
+            for ob in &mut sel.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr = qualify_expr_cols(
+                    e,
+                    base_qual,
+                    target_qual,
+                    &child_quals,
+                    child_shadowed,
+                    true,
+                );
+            }
+            QueryBody::Select(sel)
+        }
+        QueryBody::Union(mut u) => {
+            let mut cte_quals = inner_quals.to_vec();
+            let mut cte_shadowed = shadowed;
+            for cte in &mut u.ctes {
+                if cte.recursive {
+                    if cte.name.name.eq_ignore_ascii_case(base_qual) {
+                        cte_shadowed = true;
+                    }
+                    cte_quals.push(cte.name.name.to_string());
+                }
+                let q = std::mem::replace(cte.query.as_mut(), empty_select_body());
+                *cte.query =
+                    qualify_query_body_cols(q, base_qual, target_qual, &cte_quals, cte_shadowed);
+                if !cte.recursive {
+                    if cte.name.name.eq_ignore_ascii_case(base_qual) {
+                        cte_shadowed = true;
+                    }
+                    cte_quals.push(cte.name.name.to_string());
+                }
+            }
+            *u.first =
+                qualify_query_body_cols(*u.first, base_qual, target_qual, &cte_quals, cte_shadowed);
+            for b in &mut u.branches {
+                let body = std::mem::replace(&mut b.body, empty_select_body());
+                b.body =
+                    qualify_query_body_cols(body, base_qual, target_qual, &cte_quals, cte_shadowed);
+            }
+            for ob in &mut u.order_by {
+                let sp = ob.expr.span;
+                let e = std::mem::replace(
+                    &mut ob.expr,
+                    Expr {
+                        kind: ExprKind::NullLit,
+                        span: sp,
+                    },
+                );
+                ob.expr =
+                    qualify_expr_cols(e, base_qual, target_qual, &cte_quals, cte_shadowed, true);
+            }
+            QueryBody::Union(u)
+        }
+    }
+}
+
+fn qualify_expr_cols(
+    expr: Expr<'static>,
+    base_qual: &str,
+    target_qual: &str,
+    inner_quals: &[String],
+    shadowed: bool,
+    in_subquery: bool,
+) -> Expr<'static> {
+    let span = expr.span;
+    let rec = |e: Expr<'static>| {
+        qualify_expr_cols(
+            e,
+            base_qual,
+            target_qual,
+            inner_quals,
+            shadowed,
+            in_subquery,
+        )
+    };
+    let kind =
+        match expr.kind {
+            ExprKind::Column {
+                schema,
+                table,
                 column,
+            } => match table {
+                None if !in_subquery => ExprKind::Column {
+                    schema: None,
+                    table: Some(Ident {
+                        name: Cow::Owned(target_qual.to_owned()),
+                        quoted: false,
+                        span,
+                    }),
+                    column,
+                },
+                Some(ref t)
+                    if schema.is_none()
+                        && !shadowed
+                        && !inner_quals
+                            .iter()
+                            .any(|q| q.eq_ignore_ascii_case(t.name.as_ref()))
+                        && t.name.eq_ignore_ascii_case(base_qual) =>
+                {
+                    ExprKind::Column {
+                        schema: None,
+                        table: Some(Ident {
+                            name: Cow::Owned(target_qual.to_owned()),
+                            quoted: false,
+                            span,
+                        }),
+                        column,
+                    }
+                }
+                _ => ExprKind::Column {
+                    schema,
+                    table,
+                    column,
+                },
             },
-            ExprKind::UnaryPos(x) => {
-                ExprKind::UnaryPos(Box::new(rebind_expr_cols(*x, target_qual)))
-            }
-            ExprKind::UnaryNeg(x) => {
-                ExprKind::UnaryNeg(Box::new(rebind_expr_cols(*x, target_qual)))
-            }
-            ExprKind::UnaryBinary(x) => {
-                ExprKind::UnaryBinary(Box::new(rebind_expr_cols(*x, target_qual)))
-            }
-            ExprKind::Not(x) => ExprKind::Not(Box::new(rebind_expr_cols(*x, target_qual))),
+            ExprKind::UnaryPos(x) => ExprKind::UnaryPos(Box::new(rec(*x))),
+            ExprKind::UnaryNeg(x) => ExprKind::UnaryNeg(Box::new(rec(*x))),
+            ExprKind::UnaryBinary(x) => ExprKind::UnaryBinary(Box::new(rec(*x))),
+            ExprKind::Not(x) => ExprKind::Not(Box::new(rec(*x))),
             ExprKind::Collate { expr: x, collation } => ExprKind::Collate {
-                expr: Box::new(rebind_expr_cols(*x, target_qual)),
+                expr: Box::new(rec(*x)),
                 collation,
             },
             ExprKind::ConvertUsing {
                 expr: x,
                 charset_binary,
             } => ExprKind::ConvertUsing {
-                expr: Box::new(rebind_expr_cols(*x, target_qual)),
+                expr: Box::new(rec(*x)),
                 charset_binary,
             },
             ExprKind::IsNull { expr: x, negated } => ExprKind::IsNull {
-                expr: Box::new(rebind_expr_cols(*x, target_qual)),
+                expr: Box::new(rec(*x)),
                 negated,
             },
             ExprKind::Cast { expr: x, target } => ExprKind::Cast {
-                expr: Box::new(rebind_expr_cols(*x, target_qual)),
+                expr: Box::new(rec(*x)),
                 target,
+            },
+            ExprKind::AssignUserVar { name, value } => ExprKind::AssignUserVar {
+                name,
+                value: Box::new(rec(*value)),
             },
             ExprKind::Binary { op, left, right } => ExprKind::Binary {
                 op,
-                left: Box::new(rebind_expr_cols(*left, target_qual)),
-                right: Box::new(rebind_expr_cols(*right, target_qual)),
+                left: Box::new(rec(*left)),
+                right: Box::new(rec(*right)),
             },
             ExprKind::DateAddSub {
                 base,
@@ -14049,8 +14893,8 @@ fn qualify_base_col_exprs(
                 unit,
                 add,
             } => ExprKind::DateAddSub {
-                base: Box::new(rebind_expr_cols(*base, target_qual)),
-                amount: Box::new(rebind_expr_cols(*amount, target_qual)),
+                base: Box::new(rec(*base)),
+                amount: Box::new(rec(*amount)),
                 unit,
                 add,
             },
@@ -14060,9 +14904,9 @@ fn qualify_base_col_exprs(
                 high,
                 negated,
             } => ExprKind::Between {
-                expr: Box::new(rebind_expr_cols(*x, target_qual)),
-                low: Box::new(rebind_expr_cols(*low, target_qual)),
-                high: Box::new(rebind_expr_cols(*high, target_qual)),
+                expr: Box::new(rec(*x)),
+                low: Box::new(rec(*low)),
+                high: Box::new(rec(*high)),
                 negated,
             },
             ExprKind::InList {
@@ -14070,10 +14914,19 @@ fn qualify_base_col_exprs(
                 list,
                 negated,
             } => ExprKind::InList {
-                expr: Box::new(rebind_expr_cols(*x, target_qual)),
+                expr: Box::new(rec(*x)),
                 list: list
                     .into_iter()
-                    .map(|i| rebind_expr_cols(i, target_qual))
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
                     .collect(),
                 negated,
             },
@@ -14083,9 +14936,9 @@ fn qualify_base_col_exprs(
                 escape,
                 negated,
             } => ExprKind::Like {
-                expr: Box::new(rebind_expr_cols(*x, target_qual)),
-                pattern: Box::new(rebind_expr_cols(*pattern, target_qual)),
-                escape: escape.map(|i| Box::new(rebind_expr_cols(*i, target_qual))),
+                expr: Box::new(rec(*x)),
+                pattern: Box::new(rec(*pattern)),
+                escape: escape.map(|i| Box::new(rec(*i))),
                 negated,
             },
             ExprKind::Regexp {
@@ -14093,42 +14946,330 @@ fn qualify_base_col_exprs(
                 pattern,
                 negated,
             } => ExprKind::Regexp {
-                expr: Box::new(rebind_expr_cols(*x, target_qual)),
-                pattern: Box::new(rebind_expr_cols(*pattern, target_qual)),
+                expr: Box::new(rec(*x)),
+                pattern: Box::new(rec(*pattern)),
                 negated,
             },
             ExprKind::FuncCall { name, args } => ExprKind::FuncCall {
                 name,
                 args: args
                     .into_iter()
-                    .map(|i| rebind_expr_cols(i, target_qual))
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
                     .collect(),
+            },
+            ExprKind::Aggregate {
+                func,
+                distinct,
+                args,
+            } => ExprKind::Aggregate {
+                func,
+                distinct,
+                args: args
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect(),
+            },
+            ExprKind::Window {
+                func,
+                args,
+                mut over,
+            } => {
+                let new_args = args
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect();
+                over.partition_by = over
+                    .partition_by
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect();
+                over.order_by = over
+                    .order_by
+                    .into_iter()
+                    .map(|mut ob| {
+                        ob.expr = qualify_expr_cols(
+                            ob.expr,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        );
+                        ob
+                    })
+                    .collect();
+                if let Some(ref mut f) = over.frame {
+                    for bound in [&mut f.start, &mut f.end] {
+                        match bound {
+                            crate::ast::WindowFrameBound::Preceding(off)
+                            | crate::ast::WindowFrameBound::Following(off) => match off {
+                                WindowFrameOffset::Expr(e) => {
+                                    let old = std::mem::replace(
+                                        e.as_mut(),
+                                        Expr {
+                                            kind: ExprKind::NullLit,
+                                            span,
+                                        },
+                                    );
+                                    **e = qualify_expr_cols(
+                                        old,
+                                        base_qual,
+                                        target_qual,
+                                        inner_quals,
+                                        shadowed,
+                                        in_subquery,
+                                    );
+                                }
+                                WindowFrameOffset::Interval { amount, .. } => {
+                                    let old = std::mem::replace(
+                                        amount.as_mut(),
+                                        Expr {
+                                            kind: ExprKind::NullLit,
+                                            span,
+                                        },
+                                    );
+                                    **amount = qualify_expr_cols(
+                                        old,
+                                        base_qual,
+                                        target_qual,
+                                        inner_quals,
+                                        shadowed,
+                                        in_subquery,
+                                    );
+                                }
+                            },
+                            crate::ast::WindowFrameBound::UnboundedPreceding
+                            | crate::ast::WindowFrameBound::CurrentRow
+                            | crate::ast::WindowFrameBound::UnboundedFollowing => {}
+                        }
+                    }
+                }
+                ExprKind::Window {
+                    func,
+                    args: new_args,
+                    over,
+                }
+            }
+            ExprKind::GroupConcat {
+                distinct,
+                exprs,
+                order_by,
+                separator,
+            } => ExprKind::GroupConcat {
+                distinct,
+                exprs: exprs
+                    .into_iter()
+                    .map(|i| {
+                        qualify_expr_cols(
+                            i,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        )
+                    })
+                    .collect(),
+                order_by: order_by
+                    .into_iter()
+                    .map(|mut ob| {
+                        ob.expr = qualify_expr_cols(
+                            ob.expr,
+                            base_qual,
+                            target_qual,
+                            inner_quals,
+                            shadowed,
+                            in_subquery,
+                        );
+                        ob
+                    })
+                    .collect(),
+                separator,
             },
             ExprKind::Case {
                 operand,
                 when_clauses,
                 else_expr,
             } => ExprKind::Case {
-                operand: operand.map(|i| Box::new(rebind_expr_cols(*i, target_qual))),
+                operand: operand.map(|i| Box::new(rec(*i))),
                 when_clauses: when_clauses
                     .into_iter()
                     .map(|(w, t)| {
                         (
-                            rebind_expr_cols(w, target_qual),
-                            rebind_expr_cols(t, target_qual),
+                            qualify_expr_cols(
+                                w,
+                                base_qual,
+                                target_qual,
+                                inner_quals,
+                                shadowed,
+                                in_subquery,
+                            ),
+                            qualify_expr_cols(
+                                t,
+                                base_qual,
+                                target_qual,
+                                inner_quals,
+                                shadowed,
+                                in_subquery,
+                            ),
                         )
                     })
                     .collect(),
-                else_expr: else_expr.map(|i| Box::new(rebind_expr_cols(*i, target_qual))),
+                else_expr: else_expr.map(|i| Box::new(rec(*i))),
+            },
+            ExprKind::ScalarSubquery(q) => ExprKind::ScalarSubquery(Box::new(
+                qualify_query_body_cols(*q, base_qual, target_qual, inner_quals, shadowed),
+            )),
+            ExprKind::Exists { query, negated } => ExprKind::Exists {
+                query: Box::new(qualify_query_body_cols(
+                    *query,
+                    base_qual,
+                    target_qual,
+                    inner_quals,
+                    shadowed,
+                )),
+                negated,
+            },
+            ExprKind::InSubquery {
+                expr: e,
+                query,
+                negated,
+            } => ExprKind::InSubquery {
+                expr: Box::new(rec(*e)),
+                query: Box::new(qualify_query_body_cols(
+                    *query,
+                    base_qual,
+                    target_qual,
+                    inner_quals,
+                    shadowed,
+                )),
+                negated,
+            },
+            ExprKind::QuantifiedSubquery {
+                op,
+                quantifier,
+                expr: e,
+                query,
+            } => ExprKind::QuantifiedSubquery {
+                op,
+                quantifier,
+                expr: Box::new(rec(*e)),
+                query: Box::new(qualify_query_body_cols(
+                    *query,
+                    base_qual,
+                    target_qual,
+                    inner_quals,
+                    shadowed,
+                )),
             },
             other => other,
         };
-        Expr { kind, span }
-    }
+    Expr { kind, span }
+}
+
+fn qualify_base_col_exprs(
+    exprs: &[(String, Expr<'static>)],
+    base_qual: &str,
+    target_qual: &str,
+) -> Vec<(String, Expr<'static>)> {
     exprs
         .iter()
-        .map(|(n, e)| (n.clone(), rebind(e.clone(), target_qual)))
+        .map(|(n, e)| {
+            (
+                n.clone(),
+                qualify_expr_cols(e.clone(), base_qual, target_qual, &[], false, false),
+            )
+        })
         .collect()
+}
+
+fn strip_top_level_col_qual(expr: Expr<'static>, base_qual: &str) -> Expr<'static> {
+    let span = expr.span;
+    let s = |e: Expr<'static>| strip_top_level_col_qual(e, base_qual);
+    let kind = match expr.kind {
+        ExprKind::Column {
+            schema: None,
+            table: Some(ref t),
+            column,
+        } if t.name.eq_ignore_ascii_case(base_qual) => ExprKind::Column {
+            schema: None,
+            table: None,
+            column,
+        },
+        ExprKind::UnaryPos(x) => ExprKind::UnaryPos(Box::new(s(*x))),
+        ExprKind::UnaryNeg(x) => ExprKind::UnaryNeg(Box::new(s(*x))),
+        ExprKind::UnaryBinary(x) => ExprKind::UnaryBinary(Box::new(s(*x))),
+        ExprKind::Not(x) => ExprKind::Not(Box::new(s(*x))),
+        ExprKind::Collate { expr: x, collation } => ExprKind::Collate {
+            expr: Box::new(s(*x)),
+            collation,
+        },
+        ExprKind::ConvertUsing {
+            expr: x,
+            charset_binary,
+        } => ExprKind::ConvertUsing {
+            expr: Box::new(s(*x)),
+            charset_binary,
+        },
+        ExprKind::IsNull { expr: x, negated } => ExprKind::IsNull {
+            expr: Box::new(s(*x)),
+            negated,
+        },
+        ExprKind::Cast { expr: x, target } => ExprKind::Cast {
+            expr: Box::new(s(*x)),
+            target,
+        },
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op,
+            left: Box::new(s(*left)),
+            right: Box::new(s(*right)),
+        },
+        ExprKind::FuncCall { name, args } => ExprKind::FuncCall {
+            name,
+            args: args
+                .into_iter()
+                .map(|x| strip_top_level_col_qual(x, base_qual))
+                .collect(),
+        },
+        other => other,
+    };
+    Expr { kind, span }
 }
 
 fn resolve_updatable_view_chain<FDb, FTbl, FView>(
@@ -14234,7 +15375,11 @@ where
                         Expr {
                             kind: ExprKind::Column {
                                 schema: None,
-                                table: None,
+                                table: Some(Ident {
+                                    name: Cow::Owned(schema.name.clone()),
+                                    quoted: false,
+                                    span: Span::new(0, 0, 1, 1),
+                                }),
                                 column: Ident {
                                     name: Cow::Owned(c.name.clone()),
                                     quoted: false,
@@ -14372,6 +15517,7 @@ where
                                 false,
                             )
                             .ok()?;
+                            let rw = qualify_expr_tables_with_db(rw, view_db, &HashSet::new());
                             raw_cols.push((inferred_name, None, rw));
                         }
                     }
@@ -14405,6 +15551,7 @@ where
         if let Some(w) = sel.where_clause {
             let rewritten_w =
                 rewrite_expr_for_view(w, from_qual, &inner_col_expr_map, true, false).ok()?;
+            let rewritten_w = qualify_expr_tables_with_db(rewritten_w, view_db, &HashSet::new());
             let must_check = view_def.check_option != ViewCheckOption::None || ancestor_cascaded;
             if must_check {
                 // Ensure outer view check errors appear in predictable order after inner checks,
@@ -14464,7 +15611,14 @@ where
         chain.base_table_name.to_ascii_lowercase(),
     ));
     for (sq_db, sq_expr) in &where_subqueries {
-        if expr_subquery_refs_target(sq_expr, sq_db, &forbidden) {
+        if expr_subquery_refs_forbidden_transitively(
+            sq_expr,
+            sq_db,
+            cfg,
+            &forbidden,
+            resolve_db,
+            lookup_view,
+        ) {
             return None;
         }
     }
@@ -14659,8 +15813,34 @@ fn rewrite_insert_for_view(
     };
 
     let row_alias = stmt.row_alias.as_ref().map(|a| a.clone().into_owned());
+    let base_col_exprs: Vec<(String, Expr<'static>)> = chain
+        .col_expr_map
+        .iter()
+        .map(|(n, e)| {
+            (
+                n.clone(),
+                strip_top_level_col_qual(e.clone(), &chain.base_table_name),
+            )
+        })
+        .collect();
+    let ra_exprs = row_alias.as_ref().map(|ra| {
+        qualify_base_col_exprs(
+            &chain.col_expr_map,
+            &chain.base_table_name,
+            ra.name.as_ref(),
+        )
+    });
     let mut on_duplicate = Vec::with_capacity(stmt.on_duplicate.len());
     for assign in &stmt.on_duplicate {
+        if let Some(ref tbl) = assign.table
+            && !tbl.name.eq_ignore_ascii_case(&chain.outer_view_name)
+        {
+            return Err(SqlError::unknown_column(
+                &format!("{}.{}", tbl.name, assign.column.name),
+                "field list",
+                Some(tbl.span),
+            ));
+        }
         let Some((_, bidx)) = chain
             .col_map
             .iter()
@@ -14678,17 +15858,19 @@ fn rewrite_insert_for_view(
                 Some(assign.column.span),
             ));
         };
-        let mut val = rewrite_expr_for_view(
-            assign.value.clone().into_owned(),
-            &chain.outer_view_name,
-            &chain.col_expr_map,
-            true,
-            false,
-        )?;
-        if let Some(ref ra) = row_alias {
-            let ra_exprs = qualify_base_col_exprs(&chain.col_expr_map, ra.name.as_ref());
-            val = rewrite_expr_for_view(val, ra.name.as_ref(), &ra_exprs, false, false)?;
-        }
+        let rw_ctx = ViewRewriteCtx {
+            user_qual: &chain.outer_view_name,
+            col_exprs: &base_col_exprs,
+            row_alias: row_alias
+                .as_ref()
+                .zip(ra_exprs.as_deref())
+                .map(|(ra, exprs)| (ra.name.as_ref(), exprs)),
+            unknown_is_err: true,
+            inner_quals: Vec::new(),
+            user_qual_shadowed: false,
+            row_alias_shadowed: false,
+        };
+        let val = rewrite_expr_for_view_ctx(assign.value.clone().into_owned(), &rw_ctx, true)?;
         on_duplicate.push(Assignment {
             table: None,
             column: Ident {
@@ -14725,7 +15907,8 @@ fn rewrite_update_for_view(
         .as_ref()
         .map(|a| a.name.as_ref())
         .unwrap_or(chain.base_table_name.as_str());
-    let qualified_exprs = qualify_base_col_exprs(&chain.col_expr_map, target_qual);
+    let qualified_exprs =
+        qualify_base_col_exprs(&chain.col_expr_map, &chain.base_table_name, target_qual);
 
     let mut assignments = Vec::with_capacity(stmt.assignments.len());
     for assign in &stmt.assignments {
@@ -14763,7 +15946,7 @@ fn rewrite_update_for_view(
                 user_qual,
                 &qualified_exprs,
                 true,
-                false,
+                true,
             )?
         };
         assignments.push(Assignment {
@@ -14790,14 +15973,14 @@ fn rewrite_update_for_view(
                 user_qual,
                 &qualified_exprs,
                 true,
-                false,
+                true,
             )
         })
         .transpose()?;
     let vis_where = chain
         .visibility_where
         .as_ref()
-        .map(|vw| qualify_visibility_where(vw.clone(), target_qual));
+        .map(|vw| qualify_visibility_where(vw.clone(), &chain.base_table_name, target_qual));
     let where_clause = match (vis_where, user_where) {
         (None, None) => None,
         (Some(v), None) => Some(v),
@@ -14822,7 +16005,7 @@ fn rewrite_update_for_view(
                     user_qual,
                     &qualified_exprs,
                     true,
-                    false,
+                    true,
                 )?,
                 direction: ob.direction,
             })
@@ -14839,137 +16022,12 @@ fn rewrite_update_for_view(
     })
 }
 
-fn qualify_visibility_where(expr: Expr<'static>, target_qual: &str) -> Expr<'static> {
-    let span = expr.span;
-    let kind = match expr.kind {
-        ExprKind::Column {
-            schema: None,
-            table: None,
-            column,
-        } => ExprKind::Column {
-            schema: None,
-            table: Some(Ident {
-                name: Cow::Owned(target_qual.to_owned()),
-                quoted: false,
-                span,
-            }),
-            column,
-        },
-        ExprKind::UnaryPos(e) => {
-            ExprKind::UnaryPos(Box::new(qualify_visibility_where(*e, target_qual)))
-        }
-        ExprKind::UnaryNeg(e) => {
-            ExprKind::UnaryNeg(Box::new(qualify_visibility_where(*e, target_qual)))
-        }
-        ExprKind::UnaryBinary(e) => {
-            ExprKind::UnaryBinary(Box::new(qualify_visibility_where(*e, target_qual)))
-        }
-        ExprKind::Not(e) => ExprKind::Not(Box::new(qualify_visibility_where(*e, target_qual))),
-        ExprKind::Collate { expr: e, collation } => ExprKind::Collate {
-            expr: Box::new(qualify_visibility_where(*e, target_qual)),
-            collation,
-        },
-        ExprKind::ConvertUsing {
-            expr: e,
-            charset_binary,
-        } => ExprKind::ConvertUsing {
-            expr: Box::new(qualify_visibility_where(*e, target_qual)),
-            charset_binary,
-        },
-        ExprKind::IsNull { expr: e, negated } => ExprKind::IsNull {
-            expr: Box::new(qualify_visibility_where(*e, target_qual)),
-            negated,
-        },
-        ExprKind::Cast { expr: e, target } => ExprKind::Cast {
-            expr: Box::new(qualify_visibility_where(*e, target_qual)),
-            target,
-        },
-        ExprKind::Binary { op, left, right } => ExprKind::Binary {
-            op,
-            left: Box::new(qualify_visibility_where(*left, target_qual)),
-            right: Box::new(qualify_visibility_where(*right, target_qual)),
-        },
-        ExprKind::DateAddSub {
-            base,
-            amount,
-            unit,
-            add,
-        } => ExprKind::DateAddSub {
-            base: Box::new(qualify_visibility_where(*base, target_qual)),
-            amount: Box::new(qualify_visibility_where(*amount, target_qual)),
-            unit,
-            add,
-        },
-        ExprKind::Between {
-            expr: e,
-            low,
-            high,
-            negated,
-        } => ExprKind::Between {
-            expr: Box::new(qualify_visibility_where(*e, target_qual)),
-            low: Box::new(qualify_visibility_where(*low, target_qual)),
-            high: Box::new(qualify_visibility_where(*high, target_qual)),
-            negated,
-        },
-        ExprKind::InList {
-            expr: e,
-            list,
-            negated,
-        } => ExprKind::InList {
-            expr: Box::new(qualify_visibility_where(*e, target_qual)),
-            list: list
-                .into_iter()
-                .map(|x| qualify_visibility_where(x, target_qual))
-                .collect(),
-            negated,
-        },
-        ExprKind::Like {
-            expr: e,
-            pattern,
-            escape,
-            negated,
-        } => ExprKind::Like {
-            expr: Box::new(qualify_visibility_where(*e, target_qual)),
-            pattern: Box::new(qualify_visibility_where(*pattern, target_qual)),
-            escape: escape.map(|x| Box::new(qualify_visibility_where(*x, target_qual))),
-            negated,
-        },
-        ExprKind::Regexp {
-            expr: e,
-            pattern,
-            negated,
-        } => ExprKind::Regexp {
-            expr: Box::new(qualify_visibility_where(*e, target_qual)),
-            pattern: Box::new(qualify_visibility_where(*pattern, target_qual)),
-            negated,
-        },
-        ExprKind::FuncCall { name, args } => ExprKind::FuncCall {
-            name,
-            args: args
-                .into_iter()
-                .map(|x| qualify_visibility_where(x, target_qual))
-                .collect(),
-        },
-        ExprKind::Case {
-            operand,
-            when_clauses,
-            else_expr,
-        } => ExprKind::Case {
-            operand: operand.map(|x| Box::new(qualify_visibility_where(*x, target_qual))),
-            when_clauses: when_clauses
-                .into_iter()
-                .map(|(w, t)| {
-                    (
-                        qualify_visibility_where(w, target_qual),
-                        qualify_visibility_where(t, target_qual),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr.map(|x| Box::new(qualify_visibility_where(*x, target_qual))),
-        },
-        other => other,
-    };
-    Expr { kind, span }
+fn qualify_visibility_where(
+    expr: Expr<'static>,
+    base_qual: &str,
+    target_qual: &str,
+) -> Expr<'static> {
+    qualify_expr_cols(expr, base_qual, target_qual, &[], false, false)
 }
 
 fn rewrite_delete_for_view(
@@ -14979,7 +16037,8 @@ fn rewrite_delete_for_view(
     let span = stmt.table.span();
     let user_qual = stmt.table.table_name();
     let target_qual = chain.base_table_name.as_str();
-    let qualified_exprs = qualify_base_col_exprs(&chain.col_expr_map, target_qual);
+    let qualified_exprs =
+        qualify_base_col_exprs(&chain.col_expr_map, &chain.base_table_name, target_qual);
 
     let user_where = stmt
         .where_clause
@@ -14990,14 +16049,14 @@ fn rewrite_delete_for_view(
                 user_qual,
                 &qualified_exprs,
                 true,
-                false,
+                true,
             )
         })
         .transpose()?;
     let vis_where = chain
         .visibility_where
         .as_ref()
-        .map(|vw| qualify_visibility_where(vw.clone(), target_qual));
+        .map(|vw| qualify_visibility_where(vw.clone(), &chain.base_table_name, target_qual));
     let where_clause = match (vis_where, user_where) {
         (None, None) => None,
         (Some(v), None) => Some(v),
@@ -15022,7 +16081,7 @@ fn rewrite_delete_for_view(
                     user_qual,
                     &qualified_exprs,
                     true,
-                    false,
+                    true,
                 )?,
                 direction: ob.direction,
             })
