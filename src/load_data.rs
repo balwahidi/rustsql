@@ -465,6 +465,12 @@ pub fn for_each_load_data_row<F>(
 where
     F: FnMut(u64, &mut Vec<LoadField>) -> Result<(), SqlError>,
 {
+    if opts.fields_terminated_by.is_empty() || opts.lines_terminated_by.is_empty() {
+        return Err(SqlError::syntax(
+            "LOAD DATA delimiters must not be empty",
+            None,
+        ));
+    }
     if bytes.is_empty() {
         return Ok(0);
     }
@@ -489,23 +495,32 @@ where
         }
         line_idx += 1;
         let record_start = pos;
+        let mut next_poll = pos;
+        let mut check_record = |cursor: usize| -> Result<(), SqlError> {
+            if cursor - record_start > MAX_LOAD_DATA_RECORD_BYTES {
+                return Err(SqlError::new(
+                    ErrorCategory::LimitExceeded,
+                    1153,
+                    "42000",
+                    format!(
+                        "LOAD DATA record exceeds maximum length of {MAX_LOAD_DATA_RECORD_BYTES} bytes"
+                    ),
+                    None,
+                ));
+            }
+            if cursor >= next_poll {
+                check_cancelled(cancel_flag)?;
+                next_poll = cursor.saturating_add(4096);
+            }
+            Ok(())
+        };
 
         // If `LINES STARTING BY` is set and we're past `IGNORE n LINES`, seek the prefix within
         // the current line; lines lacking the prefix are skipped entirely.
         if !line_start.is_empty() && skipped_lines >= opts.ignore_lines {
             let mut matched_prefix = false;
             while pos < bytes.len() {
-                if pos - record_start > MAX_LOAD_DATA_RECORD_BYTES {
-                    return Err(SqlError::new(
-                        ErrorCategory::LimitExceeded,
-                        1153,
-                        "42000",
-                        format!(
-                            "LOAD DATA record exceeds maximum length of {MAX_LOAD_DATA_RECORD_BYTES} bytes"
-                        ),
-                        None,
-                    ));
-                }
+                check_record(pos)?;
                 if bytes[pos..].starts_with(line_start) {
                     pos += line_start.len();
                     matched_prefix = true;
@@ -518,6 +533,9 @@ where
                 pos += 1;
             }
             if !matched_prefix {
+                if pos == bytes.len() && !bytes.ends_with(line_term) {
+                    check_record(pos)?;
+                }
                 continue;
             }
         }
@@ -534,20 +552,7 @@ where
             ));
         }
         loop {
-            if pos - record_start > MAX_LOAD_DATA_RECORD_BYTES {
-                return Err(SqlError::new(
-                    ErrorCategory::LimitExceeded,
-                    1153,
-                    "42000",
-                    format!(
-                        "LOAD DATA record exceeds maximum length of {MAX_LOAD_DATA_RECORD_BYTES} bytes"
-                    ),
-                    None,
-                ));
-            }
-            if (pos - record_start) & 0xFFF == 0 {
-                check_cancelled(cancel_flag)?;
-            }
+            check_record(pos)?;
 
             let (field, end_of_line) = if let Some(ec) = enc_char
                 && let Some(ec_len) = match_char_at(bytes, pos, ec, &mut enc_buf)
@@ -557,17 +562,7 @@ where
                 let mut raw = Vec::new();
                 let mut closed = false;
                 while pos < bytes.len() {
-                    if pos - record_start > MAX_LOAD_DATA_RECORD_BYTES {
-                        return Err(SqlError::new(
-                            ErrorCategory::LimitExceeded,
-                            1153,
-                            "42000",
-                            format!(
-                                "LOAD DATA record exceeds maximum length of {MAX_LOAD_DATA_RECORD_BYTES} bytes"
-                            ),
-                            None,
-                        ));
-                    }
+                    check_record(pos)?;
                     if let Some(el) = match_char_at(bytes, pos, ec, &mut enc_buf) {
                         // Doubled enclosure produces one literal enclosure character.
                         if let Some(el2) = match_char_at(bytes, pos + el, ec, &mut enc_buf) {
@@ -608,6 +603,7 @@ where
                     raw.push(bytes[pos]);
                     pos += 1;
                 }
+                check_record(pos)?;
                 if !closed {
                     return Err(SqlError::syntax(
                         "LOAD DATA input has an unterminated enclosed field",
@@ -644,23 +640,14 @@ where
                 };
                 (f, eol)
             } else {
-                // Unenclosed field.
+                // Only a literal, unquoted NULL is a null marker in enclosed formats.
+                let field_start = pos;
                 let mut raw = Vec::new();
                 let mut saw_only_escape_null = false;
                 let mut first_token = true;
                 let eol;
                 loop {
-                    if pos - record_start > MAX_LOAD_DATA_RECORD_BYTES {
-                        return Err(SqlError::new(
-                            ErrorCategory::LimitExceeded,
-                            1153,
-                            "42000",
-                            format!(
-                                "LOAD DATA record exceeds maximum length of {MAX_LOAD_DATA_RECORD_BYTES} bytes"
-                            ),
-                            None,
-                        ));
-                    }
+                    check_record(pos)?;
                     if pos >= bytes.len() {
                         eol = true;
                         break;
@@ -714,7 +701,12 @@ where
                     raw.push(bytes[pos]);
                     pos += 1;
                 }
-                let f = if should_ignore || (saw_only_escape_null && raw.len() == 1) {
+                let f = if should_ignore
+                    || (saw_only_escape_null && raw.len() == 1)
+                    || (enc_char.is_some()
+                        && raw == b"NULL"
+                        && bytes[field_start..].starts_with(b"NULL"))
+                {
                     LoadField::Null
                 } else if opts.is_binary {
                     LoadField::Bytes(raw)
@@ -914,6 +906,20 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], LoadField::Text("1".into()));
         assert_eq!(rows[1][0], LoadField::Text("2".into()));
+    }
+
+    #[test]
+    fn rejects_empty_delimiters_and_oversized_quoted_record() {
+        let mut opts = default_opts();
+        opts.ignore_lines = 1;
+        opts.fields_terminated_by.clear();
+        assert!(collect_rows(b"x", &opts).is_err());
+        let mut opts = default_opts();
+        opts.fields_enclosed_char = Some('"');
+        let mut bytes = vec![b'x'; MAX_LOAD_DATA_RECORD_BYTES + 1];
+        bytes[0] = b'"';
+        bytes[MAX_LOAD_DATA_RECORD_BYTES] = b'"';
+        assert_eq!(collect_rows(&bytes, &opts).unwrap_err().errno, 1153);
     }
 
     #[test]

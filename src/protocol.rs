@@ -1846,6 +1846,7 @@ fn handle_com_query(
         let t0 = std::time::Instant::now();
         let lock_wait_before = session.session_lock_wait_us();
         let exec_res = if let Some(ld) = local_load_stmt {
+            let deadline = session.compute_deadline();
             match session.prepare_load_data_local(&ld) {
                 Err(err) => Err(err),
                 Ok(()) => {
@@ -1898,7 +1899,9 @@ fn handle_com_query(
                             keep_open = false;
                             break;
                         }
-                        if cancel_guard.flag().load(Ordering::Acquire) {
+                        if cancel_guard.flag().load(Ordering::Acquire)
+                            || deadline.is_some_and(|end| std::time::Instant::now() >= end)
+                        {
                             let err = SqlError::query_interrupted();
                             record_query_observability(
                                 observability,
@@ -2115,7 +2118,7 @@ fn handle_com_query(
                         break;
                     }
                     session
-                        .execute_load_data_bytes(&ld, &payload)
+                        .execute_load_data_until(&ld, &payload, deadline)
                         .map(|out| match out {
                             QueryOutput::Exec {
                                 matched_rows,

@@ -18,7 +18,7 @@ use crate::load_data::{DEFAULT_MAX_LOAD_DATA_BYTES, validate_secure_file_priv_di
 use crate::observability::{DEFAULT_LONG_QUERY_TIME_US, ObservabilityRegistry};
 use crate::server::ServerConfig;
 use crate::storage::lock_mgr::DEFAULT_LOCK_WAIT_TIMEOUT_MS;
-use crate::storage::write_file_atomic_replace;
+use crate::storage::wal::{replace_file_before_dir_sync, sync_dir_best_effort};
 use crate::types::current_utc_datetime_us_precise;
 
 /// Filename of the persisted system-variable store inside `--data-dir`.
@@ -413,6 +413,11 @@ impl RuntimeConfig {
         values: &[DynamicGlobalValue],
         obs: Option<&ObservabilityRegistry>,
     ) {
+        let _guard = self.lock_persisted();
+        self.publish_globals(values, obs);
+    }
+
+    fn publish_globals(&self, values: &[DynamicGlobalValue], obs: Option<&ObservabilityRegistry>) {
         for &val in values {
             self.apply_atomic(val);
             if let (DynamicGlobalValue::LongQueryTimeUs(us), Some(reg)) = (val, obs) {
@@ -426,6 +431,18 @@ impl RuntimeConfig {
     pub fn persist_batch(
         &self,
         values: &[DynamicGlobalValue],
+        set_user: &str,
+    ) -> Result<(), SqlError> {
+        self.persist_and_apply(values, &[], None, set_user)
+    }
+
+    /// Serialize publication with PERSIST, GLOBAL and RESET writers. Readers
+    /// still use the individual atomics without taking the persistence lock.
+    pub(crate) fn persist_and_apply(
+        &self,
+        values: &[DynamicGlobalValue],
+        globals: &[DynamicGlobalValue],
+        obs: Option<&ObservabilityRegistry>,
         set_user: &str,
     ) -> Result<(), SqlError> {
         if values.is_empty() {
@@ -444,17 +461,21 @@ impl RuntimeConfig {
         let mut store = self.lock_persisted();
         let mut next = store.vars.clone();
         for &val in values {
+            let value = val.to_display_string();
+            DynamicGlobalValue::parse_persisted(val.var_name(), &value)
+                .map_err(SqlError::storage)?;
             next.insert(
                 val.var_name().to_owned(),
                 PersistedVarEntry {
-                    value: val.to_display_string(),
+                    value,
                     set_time_us: now_us,
                     set_user: set_user.to_owned(),
                 },
             );
         }
-        write_auto_cnf(dir, &next)?;
+        write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
         store.vars = next;
+        self.publish_globals(globals, obs);
         Ok(())
     }
 
@@ -487,13 +508,13 @@ impl RuntimeConfig {
                 }
                 let mut next = store.vars.clone();
                 next.remove(&lower);
-                write_auto_cnf(dir, &next)?;
+                write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
                 store.vars = next;
                 Ok(())
             }
             None => {
                 let next = BTreeMap::new();
-                write_auto_cnf(dir, &next)?;
+                write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
                 store.vars = next;
                 Ok(())
             }
@@ -661,9 +682,14 @@ fn serialize_auto_cnf(vars: &BTreeMap<String, PersistedVarEntry>) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn write_auto_cnf(dir: &Path, vars: &BTreeMap<String, PersistedVarEntry>) -> Result<(), SqlError> {
+fn write_auto_cnf(
+    dir: &Path,
+    previous: &BTreeMap<String, PersistedVarEntry>,
+    vars: &BTreeMap<String, PersistedVarEntry>,
+    sync: impl FnOnce(&Path) -> Result<(), crate::StorageError>,
+) -> Result<(), SqlError> {
     let path = dir.join(AUTO_CNF_FILE);
-    ensure_not_symlink_or_non_file(&path)
+    let existing = ensure_not_symlink_or_non_file(&path)
         .map_err(|e| SqlError::storage(format!("refusing to write '{AUTO_CNF_FILE}': {e}")))?;
     let bytes = serialize_auto_cnf(vars);
     if bytes.len() as u64 > MAX_AUTO_CNF_BYTES {
@@ -671,7 +697,25 @@ fn write_auto_cnf(dir: &Path, vars: &BTreeMap<String, PersistedVarEntry>) -> Res
             "persisted config exceeds maximum size of {MAX_AUTO_CNF_BYTES} bytes"
         )));
     }
-    write_file_atomic_replace(dir, AUTO_CNF_FILE, &bytes).map_err(SqlError::from)
+    replace_file_before_dir_sync(dir, AUTO_CNF_FILE, &bytes)?;
+    if let Err(err) = sync(dir) {
+        // Rename succeeded, but publication was not durable. Undo it while
+        // the writer lock still protects the previous persisted snapshot.
+        let rollback = if existing.is_some() {
+            replace_file_before_dir_sync(dir, AUTO_CNF_FILE, &serialize_auto_cnf(previous))
+        } else {
+            fs::remove_file(path).map_err(crate::StorageError::from)
+        };
+        rollback
+            .and_then(|()| sync_dir_best_effort(dir))
+            .map_err(|retry| {
+                SqlError::storage(format!(
+                    "config sync failed ({err}), rollback durability uncertain ({retry})"
+                ))
+            })?;
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 fn load_auto_cnf(dir: &Path) -> io::Result<BTreeMap<String, PersistedVarEntry>> {
@@ -932,4 +976,35 @@ mod tests {
         let dup_entry = raw.replace("\"value\":\"ON\"", "\"value\":\"OFF\",\"value\":\"ON\"");
         assert!(parse_and_verify_auto_cnf(&dup_entry).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_directory_sync_restores_previous_config() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustsql-config-sync-{}-{}",
+        std::process::id(),
+        current_utc_datetime_us_precise()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let old = BTreeMap::new();
+    let new = BTreeMap::from([(
+        "max_connections".to_owned(),
+        PersistedVarEntry {
+            value: "15".to_owned(),
+            set_time_us: 1,
+            set_user: "test".to_owned(),
+        },
+    )]);
+    let fail = |_: &Path| {
+        Err(crate::StorageError::Io(io::Error::other(
+            "injected directory sync error",
+        )))
+    };
+    assert!(write_auto_cnf(&dir, &old, &new, fail).is_err());
+    assert!(!dir.join(AUTO_CNF_FILE).exists());
+    write_auto_cnf(&dir, &old, &new, sync_dir_best_effort).unwrap();
+    assert!(write_auto_cnf(&dir, &new, &old, fail).is_err());
+    assert_eq!(load_auto_cnf(&dir).unwrap()["max_connections"].value, "15");
+    fs::remove_dir_all(dir).unwrap();
 }

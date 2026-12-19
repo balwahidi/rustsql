@@ -1200,6 +1200,12 @@ fn set_persist_reset_persist_auto_cnf_live_propagation_and_backup_exclusion() {
         let port = server.port();
         let mut c1 = WireConn::connect(port, "admin", "Secret#1", "app", CLIENT_LOCAL_FILES);
 
+        assert_eq!(
+            c1.query_err("SELECT * FROM performance_schema.persisted_variables")
+                .0,
+            1044
+        );
+        c1.query_ok("GRANT SUPER ON *.* TO 'admin'@'127.0.0.1'");
         // Read-only secure_file_priv fails 1238 even on PERSIST_ONLY.
         let (e, st, _) = c1.query_err("SET PERSIST_ONLY secure_file_priv = '/tmp'");
         assert_eq!((e, st.as_str()), (1238, "HY000"));
@@ -1633,4 +1639,125 @@ fn cli_serve_local_infile_and_secure_file_priv_flags() {
         .expect("expected secure_file_priv");
     assert_eq!(fs::canonicalize(Path::new(&got_sfp)).unwrap(), expected_sfp);
     c.quit();
+}
+
+#[test]
+fn load_data_typed_fields_defaults_nulls_and_atomic_errors() {
+    let root = TempDirGuard::new("typed_load");
+    let server = LoopbackServer::bind(
+        ServerConfig::new(0, "admin", "pass", "app")
+            .with_secure_file_priv(root.path())
+            .with_local_infile(true),
+    )
+    .unwrap();
+    let mut c = WireConn::connect(server.port(), "admin", "pass", "app", CLIENT_LOCAL_FILES);
+    c.query_ok("GRANT SUPER ON *.* TO 'admin'@'127.0.0.1'");
+    c.query_ok("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(20), x INT, y INT)");
+    fs::write(root.path().join("ok.csv"), b"NULL,42\n\"NULL\",43\n").unwrap();
+    c.query_ok(r#"LOAD DATA INFILE 'ok.csv' INTO TABLE t CHARACTER SET binary FIELDS TERMINATED BY ',' OPTIONALLY ENCLOSED BY '"' ESCAPED BY '' (v,id) SET x=id+1, y=x+1"#);
+    assert_eq!(
+        c.query_rows("SELECT id,v,x,y FROM t ORDER BY id"),
+        vec![
+            vec![
+                Some("42".into()),
+                None,
+                Some("43".into()),
+                Some("44".into())
+            ],
+            vec![
+                Some("43".into()),
+                Some("NULL".into()),
+                Some("44".into()),
+                Some("45".into())
+            ]
+        ]
+    );
+    fs::write(root.path().join("bad.tsv"), b"51\tok\n52\tbad\textra\n").unwrap();
+    assert_eq!(
+        c.query_err("LOAD DATA INFILE 'bad.tsv' INTO TABLE t (id,v)")
+            .0,
+        1262
+    );
+    assert_eq!(
+        c.query_rows("SELECT COUNT(*) FROM t"),
+        vec![vec![Some("2".into())]]
+    );
+    c.query_ok("CREATE TABLE d (id INT AUTO_INCREMENT PRIMARY KEY, k INT DEFAULT 7)");
+    let msg = c.load_data_local(
+        "LOAD DATA LOCAL INFILE 'd' INTO TABLE d (@ignored)",
+        &[b"foo\nbar\n"],
+    );
+    assert!(matches!(msg, WireMsg::Ok { affected: 2, .. }), "{msg:?}");
+    assert_eq!(
+        c.query_rows("SELECT SUM(k), @ignored FROM d"),
+        vec![vec![Some("14".into()), Some("bar".into())]]
+    );
+    c.query_ok("SET SESSION max_execution_time=30");
+    c.send_query("LOAD DATA LOCAL INFILE 'slow' INTO TABLE t (id,v)");
+    let mut seq = 1;
+    assert!(matches!(
+        c.read_one_msg(&mut seq),
+        WireMsg::LocalInfileRequest { .. }
+    ));
+    // Leave the upload idle. The terminal error is the next packet.
+    let mut other = WireConn::connect(server.port(), "admin", "pass", "app", 0);
+    let err = c.read_one_msg(&mut seq);
+    assert!(matches!(err, WireMsg::Err { errno: 1317, .. }), "{err:?}");
+    assert_eq!(
+        other.query_rows("SELECT COUNT(*) FROM t"),
+        vec![vec![Some("2".into())]]
+    );
+}
+
+#[test]
+fn attached_catalog_confinement_and_persist_writer_validation() {
+    use rustsql::runtime_config::DynamicGlobalValue;
+    let dir = TempDirGuard::new("attached_catalog");
+    let catalog = rustsql::SharedCatalog::open(dir.path()).unwrap();
+    let config = ServerConfig::new(0, "admin", "pass", "app");
+    let err = LoopbackServer::bind_with_catalog(
+        config.clone().with_secure_file_priv(dir.path()),
+        catalog.clone(),
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("overlap"), "{err}");
+    let server = LoopbackServer::bind_with_catalog(config, catalog).unwrap();
+    let rt = server.runtime_config();
+    assert!(
+        rt.persist_batch(&[DynamicGlobalValue::MaxConnections(0)], "admin")
+            .is_err()
+    );
+    assert!(!dir.path().join("rustsql.auto.cnf").exists());
+    assert!(rt.snapshot_persisted_variables().is_empty());
+}
+
+#[test]
+fn concurrent_persist_matches_restart() {
+    let dir = TempDirGuard::new("persist_race");
+    let config = ServerConfig::new(0, "admin", "pass", "app").with_data_dir(dir.path());
+    let live = {
+        let server = LoopbackServer::bind(config.clone()).unwrap();
+        let port = server.port();
+        std::thread::scope(|scope| {
+            for writer in 1..=4 {
+                scope.spawn(move || {
+                    let mut c = WireConn::connect(port, "admin", "pass", "app", 0);
+                    for i in 0..10 {
+                        c.query_ok(&format!("SET PERSIST max_connections={}", 100 * writer + i));
+                    }
+                    c.quit();
+                });
+            }
+        });
+        let rt = server.runtime_config();
+        let live = rt.max_connections();
+        assert_eq!(
+            rt.snapshot_persisted_variables(),
+            vec![("max_connections".into(), live.to_string())]
+        );
+        live
+    };
+    let reopened = LoopbackServer::bind(config).unwrap();
+    assert_eq!(reopened.runtime_config().max_connections(), live);
 }

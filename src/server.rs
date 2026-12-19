@@ -309,7 +309,19 @@ impl LoopbackServer {
     }
 
     /// Binds a `LoopbackServer` sharing `catalog` across all connections.
-    pub fn bind_with_catalog(config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
+    pub fn bind_with_catalog(mut config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
+        // The attached store owns the auth/config files and defines import containment.
+        if let Some(actual) = catalog.data_dir() {
+            if let Some(requested) = &config.data_dir
+                && requested.canonicalize()? != actual.canonicalize()?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "configured data directory differs from the attached catalog",
+                ));
+            }
+            config.data_dir = Some(actual.to_path_buf());
+        }
         if config.database.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
