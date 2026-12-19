@@ -206,6 +206,14 @@ pub enum Statement<'a> {
     BackupDatabase {
         output_dir: String,
     },
+    // Block N1: `LOAD DATA [LOW_PRIORITY | CONCURRENT] [LOCAL] INFILE ...`.
+    LoadData(Box<LoadDataStmt<'a>>),
+    // Block N1: `RESET PERSIST [IF EXISTS] [var_name]`.
+    ResetPersist {
+        var_name: Option<Cow<'a, str>>,
+        if_exists: bool,
+        span: Span,
+    },
 }
 
 // Stage 7: account specifier `'user'[@'host']`.
@@ -256,14 +264,55 @@ pub struct TableLockItem<'a> {
     pub write: bool,
 }
 
-/// Target of a single `SET` variable assignment (`@user_var` or `[SESSION|GLOBAL] sysvar`).
+/// Scope qualifier for a `SET` system variable assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetScope {
+    Session,
+    Global,
+    Persist,
+    PersistOnly,
+}
+
+/// Target of a single `SET` variable assignment (`@user_var` or `[SESSION|GLOBAL|PERSIST|PERSIST_ONLY] sysvar`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAssignmentTarget<'a> {
     UserVar(Cow<'a, str>),
-    SysVar(Cow<'a, str>),
-    /// Block O: `SET GLOBAL var = ...` / `SET @@GLOBAL.var = ...` (only allowed for sysvars
-    /// explicitly supporting the GLOBAL scope; enforced in the executor).
-    SysVarGlobal(Cow<'a, str>),
+    SysVar { name: Cow<'a, str>, scope: SetScope },
+}
+
+/// Duplicate-key policy on `LOAD DATA [LOCAL] INFILE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadDataDuplicateMode {
+    Default,
+    Ignore,
+    Replace,
+}
+
+/// Target binding inside `LOAD DATA ... (col_or_user_var, ...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadDataTarget<'a> {
+    Column(Ident<'a>),
+    UserVar(Cow<'a, str>, Span),
+}
+
+/// Parsed `LOAD DATA [LOW_PRIORITY | CONCURRENT] [LOCAL] INFILE` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadDataStmt<'a> {
+    pub local: bool,
+    pub file_name: String,
+    pub file_name_span: Span,
+    pub duplicate_mode: LoadDataDuplicateMode,
+    pub table: QualifiedTable<'a>,
+    pub charset: Option<Cow<'a, str>>,
+    pub fields_terminated_by: String,
+    pub fields_enclosed_by: String,
+    pub fields_optionally_enclosed: bool,
+    pub fields_escaped_by: String,
+    pub lines_starting_by: String,
+    pub lines_terminated_by: String,
+    pub ignore_lines: u64,
+    pub targets: Vec<LoadDataTarget<'a>>,
+    pub set_assignments: Vec<Assignment<'a>>,
 }
 
 /// Value of a single `SET` variable assignment.

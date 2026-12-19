@@ -5,10 +5,11 @@ use crate::ast::{
     ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt,
     DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget,
     Ident, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause,
-    JoinType, LimitClause, LimitParam, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt,
-    OrderByItem, PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode,
-    SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget,
-    SetAssignmentValue, SetOpQuery, SetStmt, SortDirection, Statement, SysVarScope, TableIndexAst,
+    JoinType, LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget,
+    MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
+    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
+    SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
+    SetOpQuery, SetScope, SetStmt, SortDirection, Statement, SysVarScope, TableIndexAst,
     TableLockItem, TableRef, TableSource, UnionBranch, UpdateStmt, UserSpec, WindowFrame,
     WindowFrameBound, WindowFrameUnit, WindowFunc, WindowSpec,
 };
@@ -366,6 +367,9 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("KILL") => self.parse_kill(),
             // Block R2: online hot backup (`BACKUP DATABASE TO '<dir>'`; contextual keyword).
             TokenKind::Word(w) if w.eq_ignore_ascii_case("BACKUP") => self.parse_backup(),
+            // Block N1: `LOAD DATA [LOW_PRIORITY | CONCURRENT] [LOCAL] INFILE ...` and `RESET PERSIST`.
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("LOAD") => self.parse_load_data(),
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("RESET") => self.parse_reset_persist(),
             // Block T: LOCK / UNLOCK TABLES and comment-only / empty input handling.
             TokenKind::Word(w) if w.eq_ignore_ascii_case("LOCK") => self.parse_lock_tables(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("UNLOCK") => self.parse_unlock_tables(),
@@ -3585,11 +3589,12 @@ impl<'a> Parser<'a> {
         }
 
         let mut assignments = Vec::with_capacity(2);
-        // MySQL 8.4: `GLOBAL` / `SESSION` / `LOCAL` keyword scope carries forward to subsequent
-        // unqualified bare system-variable assignments until overridden by another scope keyword.
-        let mut default_global = false;
+        // MySQL 8.4: `GLOBAL` / `PERSIST` / `PERSIST_ONLY` / `SESSION` / `LOCAL` keyword scope
+        // carries forward to subsequent unqualified bare system-variable assignments until
+        // overridden by another scope keyword.
+        let mut default_scope = SetScope::Session;
         loop {
-            assignments.push(self.parse_set_assignment_item(&mut default_global)?);
+            assignments.push(self.parse_set_assignment_item(&mut default_scope)?);
             if matches!(self.current.kind, TokenKind::Comma) {
                 self.advance()?;
             } else {
@@ -3601,7 +3606,7 @@ impl<'a> Parser<'a> {
 
     fn parse_set_assignment_item(
         &mut self,
-        default_global: &mut bool,
+        default_scope: &mut SetScope,
     ) -> Result<SetAssignment<'a>, SqlError> {
         if matches!(self.current.kind, TokenKind::At) {
             let (name, var_span) = self.parse_user_var_name()?;
@@ -3624,46 +3629,52 @@ impl<'a> Parser<'a> {
             });
         }
 
-        if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
-            let span = self.current.span;
-            return Err(SqlError::unsupported(
-                "SET PERSIST is not supported",
-                Some(span),
-            ));
-        }
-        // Block O: `SET GLOBAL var = ...` enables GLOBAL scope and carries it forward to later
-        // bare unqualified sysvars until `SESSION`/`LOCAL` overrides it (explicit `@@` targets do
-        // not modify the carried keyword scope, matching MySQL 8.4).
-        let had_global_kw = self.consume_kw("GLOBAL")?;
-        let had_session_kw =
-            !had_global_kw && (self.consume_kw("SESSION")? || self.consume_kw("LOCAL")?);
-        if had_global_kw {
-            *default_global = true;
-        } else if had_session_kw {
-            *default_global = false;
+        // Block O / N1: `SET {GLOBAL|PERSIST|PERSIST_ONLY|SESSION|LOCAL} var = ...` carries
+        // forward to later bare unqualified sysvars until another scope keyword overrides it
+        // (explicit `@@` targets do not modify `default_scope`, matching MySQL 8.4).
+        let kw_scope = if self.consume_kw("GLOBAL")? {
+            Some(SetScope::Global)
+        } else if self.consume_kw("PERSIST")? {
+            Some(SetScope::Persist)
+        } else if self.consume_kw("PERSIST_ONLY")? {
+            Some(SetScope::PersistOnly)
+        } else if self.consume_kw("SESSION")? || self.consume_kw("LOCAL")? {
+            Some(SetScope::Session)
+        } else {
+            None
+        };
+        if let Some(s) = kw_scope {
+            *default_scope = s;
         }
         let mut had_at_at = false;
-        let mut at_at_global = false;
+        let mut at_at_scope = SetScope::Session;
         if matches!(self.current.kind, TokenKind::AtAt) {
-            if had_session_kw || had_global_kw {
+            if kw_scope.is_some() {
                 return Err(self.unexpected_token("system variable name"));
             }
             had_at_at = true;
             self.advance()?;
             if self.is_kw("GLOBAL") {
-                // `SET @@GLOBAL.var = ...` — allowed for whitelisted sysvars.
                 self.advance()?;
                 if !matches!(self.current.kind, TokenKind::Dot) {
                     return Err(self.unexpected_token("'.' after @@GLOBAL"));
                 }
                 self.advance()?; // '.'
-                at_at_global = true;
-            } else if self.is_kw("PERSIST") || self.is_kw("PERSIST_ONLY") {
-                let span = self.current.span;
-                return Err(SqlError::unsupported(
-                    "SET @@PERSIST is not supported",
-                    Some(span),
-                ));
+                at_at_scope = SetScope::Global;
+            } else if self.is_kw("PERSIST") {
+                self.advance()?;
+                if !matches!(self.current.kind, TokenKind::Dot) {
+                    return Err(self.unexpected_token("'.' after @@PERSIST"));
+                }
+                self.advance()?; // '.'
+                at_at_scope = SetScope::Persist;
+            } else if self.is_kw("PERSIST_ONLY") {
+                self.advance()?;
+                if !matches!(self.current.kind, TokenKind::Dot) {
+                    return Err(self.unexpected_token("'.' after @@PERSIST_ONLY"));
+                }
+                self.advance()?; // '.'
+                at_at_scope = SetScope::PersistOnly;
             } else if (self.is_kw("SESSION") || self.is_kw("LOCAL"))
                 && matches!(self.peek()?.kind, TokenKind::Dot)
             {
@@ -3692,7 +3703,9 @@ impl<'a> Parser<'a> {
 
         if had_at_at && matches!(self.current.kind, TokenKind::Dot) {
             return Err(SqlError::syntax(
-                format!("Unknown system variable scope '{var_name}'; expected SESSION or GLOBAL"),
+                format!(
+                    "Unknown system variable scope '{var_name}'; expected SESSION, GLOBAL, PERSIST, or PERSIST_ONLY"
+                ),
                 Some(var_span),
             ));
         }
@@ -3730,18 +3743,16 @@ impl<'a> Parser<'a> {
                 (SetAssignmentValue::Expr(expr), sp)
             };
 
-        let is_global = if had_at_at {
-            at_at_global
+        let scope = if had_at_at {
+            at_at_scope
         } else {
-            had_global_kw || (!had_session_kw && *default_global)
-        };
-        let target = if is_global {
-            SetAssignmentTarget::SysVarGlobal(var_name)
-        } else {
-            SetAssignmentTarget::SysVar(var_name)
+            kw_scope.unwrap_or(*default_scope)
         };
         Ok(SetAssignment {
-            target,
+            target: SetAssignmentTarget::SysVar {
+                name: var_name,
+                scope,
+            },
             value,
             span: Span::new(var_span.start, val_span.end, var_span.line, var_span.column),
         })
@@ -4168,6 +4179,268 @@ impl<'a> Parser<'a> {
         Ok(Statement::BackupDatabase {
             output_dir: dir.into_owned(),
         })
+    }
+
+    fn parse_reset_persist(&mut self) -> Result<Statement<'a>, SqlError> {
+        let reset_span = self.expect_kw("RESET")?;
+        if !self.consume_kw("PERSIST")? {
+            return Err(SqlError::unsupported(
+                "Only RESET PERSIST is supported",
+                Some(self.current.span),
+            ));
+        }
+        let if_exists = if self.consume_kw("IF")? {
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let (var_name, end_span) = match &self.current.kind {
+            TokenKind::Word(_) => {
+                let tok = self.advance()?;
+                let TokenKind::Word(w) = tok.kind else {
+                    unreachable!();
+                };
+                (Some(Cow::Borrowed(w)), tok.span)
+            }
+            TokenKind::QuotedIdent(_) => {
+                let tok = self.advance()?;
+                let TokenKind::QuotedIdent(s) = tok.kind else {
+                    unreachable!();
+                };
+                (Some(s), tok.span)
+            }
+            _ => {
+                if if_exists {
+                    return Err(self.unexpected_token("system variable name after IF EXISTS"));
+                }
+                (None, reset_span)
+            }
+        };
+        Ok(Statement::ResetPersist {
+            var_name,
+            if_exists,
+            span: Span::new(
+                reset_span.start,
+                end_span.end,
+                reset_span.line,
+                reset_span.column,
+            ),
+        })
+    }
+
+    fn parse_load_data(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("LOAD")?;
+        self.expect_kw("DATA")?;
+        let _ = self.consume_kw("LOW_PRIORITY")? || self.consume_kw("CONCURRENT")?;
+        let local = self.consume_kw("LOCAL")?;
+        self.expect_kw("INFILE")?;
+        let file_tok = self.expect_kind("file name string literal", |k| {
+            matches!(k, TokenKind::StrLit(_))
+        })?;
+        let file_name_span = file_tok.span;
+        let TokenKind::StrLit(file_name) = file_tok.kind else {
+            unreachable!();
+        };
+
+        let duplicate_mode = if self.consume_kw("REPLACE")? {
+            LoadDataDuplicateMode::Replace
+        } else if self.consume_kw("IGNORE")? {
+            LoadDataDuplicateMode::Ignore
+        } else {
+            LoadDataDuplicateMode::Default
+        };
+
+        self.expect_kw("INTO")?;
+        self.expect_kw("TABLE")?;
+        let table = self.parse_qualified_table()?;
+
+        let charset = if self.consume_kw("CHARACTER")? {
+            self.expect_kw("SET")?;
+            let (cs, _) = self.parse_word_or_str("character set name")?;
+            Some(cs)
+        } else {
+            None
+        };
+
+        let mut fields_terminated_by = "\t".to_owned();
+        let mut fields_enclosed_by = String::new();
+        let mut fields_optionally_enclosed = false;
+        let mut fields_escaped_by = "\\".to_owned();
+        if self.consume_kw("FIELDS")? || self.consume_kw("COLUMNS")? {
+            let mut matched_any = false;
+            loop {
+                if self.consume_kw("TERMINATED")? {
+                    self.expect_kw("BY")?;
+                    let tok = self.expect_kind("FIELDS TERMINATED BY string literal", |k| {
+                        matches!(k, TokenKind::StrLit(_))
+                    })?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    fields_terminated_by = s.into_owned();
+                    matched_any = true;
+                } else if self.consume_kw("OPTIONALLY")? {
+                    self.expect_kw("ENCLOSED")?;
+                    self.expect_kw("BY")?;
+                    let tok = self.expect_kind("ENCLOSED BY string literal", |k| {
+                        matches!(k, TokenKind::StrLit(_))
+                    })?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    fields_enclosed_by = s.into_owned();
+                    fields_optionally_enclosed = true;
+                    matched_any = true;
+                } else if self.consume_kw("ENCLOSED")? {
+                    self.expect_kw("BY")?;
+                    let tok = self.expect_kind("ENCLOSED BY string literal", |k| {
+                        matches!(k, TokenKind::StrLit(_))
+                    })?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    fields_enclosed_by = s.into_owned();
+                    fields_optionally_enclosed = false;
+                    matched_any = true;
+                } else if self.consume_kw("ESCAPED")? {
+                    self.expect_kw("BY")?;
+                    let tok = self.expect_kind("ESCAPED BY string literal", |k| {
+                        matches!(k, TokenKind::StrLit(_))
+                    })?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    fields_escaped_by = s.into_owned();
+                    matched_any = true;
+                } else {
+                    break;
+                }
+            }
+            if !matched_any {
+                return Err(
+                    self.unexpected_token("TERMINATED BY, [OPTIONALLY] ENCLOSED BY, or ESCAPED BY")
+                );
+            }
+        }
+
+        let mut lines_starting_by = String::new();
+        let mut lines_terminated_by = "\n".to_owned();
+        if self.consume_kw("LINES")? {
+            let mut matched_any = false;
+            loop {
+                if self.consume_kw("STARTING")? {
+                    self.expect_kw("BY")?;
+                    let tok = self.expect_kind("LINES STARTING BY string literal", |k| {
+                        matches!(k, TokenKind::StrLit(_))
+                    })?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    lines_starting_by = s.into_owned();
+                    matched_any = true;
+                } else if self.consume_kw("TERMINATED")? {
+                    self.expect_kw("BY")?;
+                    let tok = self.expect_kind("LINES TERMINATED BY string literal", |k| {
+                        matches!(k, TokenKind::StrLit(_))
+                    })?;
+                    let TokenKind::StrLit(s) = tok.kind else {
+                        unreachable!();
+                    };
+                    lines_terminated_by = s.into_owned();
+                    matched_any = true;
+                } else {
+                    break;
+                }
+            }
+            if !matched_any {
+                return Err(self.unexpected_token("STARTING BY or TERMINATED BY"));
+            }
+        }
+
+        let mut ignore_lines = 0u64;
+        if self.consume_kw("IGNORE")? {
+            let tok = self.expect_kind("non-negative integer line count", |k| {
+                matches!(k, TokenKind::IntLit(_))
+            })?;
+            let TokenKind::IntLit(n) = tok.kind else {
+                unreachable!();
+            };
+            ignore_lines = u64::try_from(n).map_err(|_| {
+                SqlError::scalar_out_of_range("IGNORE line count out of range", Some(tok.span))
+            })?;
+            if !(self.consume_kw("LINES")? || self.consume_kw("ROWS")?) {
+                return Err(self.unexpected_token("LINES or ROWS"));
+            }
+        }
+
+        let mut targets = Vec::new();
+        if matches!(self.current.kind, TokenKind::LParen) {
+            self.advance()?;
+            if matches!(self.current.kind, TokenKind::RParen) {
+                return Err(self.unexpected_token("column name or @user_variable"));
+            }
+            loop {
+                if matches!(self.current.kind, TokenKind::At) {
+                    let (name, span) = self.parse_user_var_name()?;
+                    targets.push(LoadDataTarget::UserVar(name, span));
+                } else {
+                    targets.push(LoadDataTarget::Column(self.parse_ident()?));
+                }
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                } else {
+                    break;
+                }
+            }
+            self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+        }
+
+        let mut set_assignments = Vec::new();
+        if self.consume_kw("SET")? {
+            loop {
+                let col = self.parse_ident()?;
+                self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+                let value =
+                    if self.is_kw("DEFAULT") && !matches!(self.peek()?.kind, TokenKind::LParen) {
+                        let tok = self.advance()?;
+                        Expr {
+                            kind: ExprKind::DefaultVal,
+                            span: tok.span,
+                        }
+                    } else {
+                        self.parse_expr()?
+                    };
+                set_assignments.push(Assignment {
+                    table: None,
+                    column: col,
+                    value,
+                });
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Ok(Statement::LoadData(Box::new(LoadDataStmt {
+            local,
+            file_name: file_name.into_owned(),
+            file_name_span,
+            duplicate_mode,
+            table,
+            charset,
+            fields_terminated_by,
+            fields_enclosed_by,
+            fields_optionally_enclosed,
+            fields_escaped_by,
+            lines_starting_by,
+            lines_terminated_by,
+            ignore_lines,
+            targets,
+            set_assignments,
+        })))
     }
 
     fn parse_use(&mut self) -> Result<Statement<'a>, SqlError> {
@@ -6502,7 +6775,13 @@ mod stack_and_ast_tests {
         };
         assert_eq!(items.len(), 5);
         assert!(matches!(items[0].target, SetAssignmentTarget::UserVar(_)));
-        assert!(matches!(items[1].target, SetAssignmentTarget::SysVar(_)));
+        assert!(matches!(
+            items[1].target,
+            SetAssignmentTarget::SysVar {
+                scope: SetScope::Session,
+                ..
+            }
+        ));
         assert!(matches!(items[2].value, SetAssignmentValue::Ident(ref w) if w == "ON"));
         assert!(matches!(items[3].value, SetAssignmentValue::Ident(ref w) if w == "utf8mb4"));
         assert!(matches!(items[4].value, SetAssignmentValue::Default));
@@ -6520,7 +6799,10 @@ mod stack_and_ast_tests {
         };
         assert!(matches!(
             gitems[0].target,
-            SetAssignmentTarget::SysVarGlobal(_)
+            SetAssignmentTarget::SysVar {
+                scope: SetScope::Global,
+                ..
+            }
         ));
         let g2 = parse_statement("SET @@GLOBAL.sql_mode = '';", &cfg).unwrap();
         let Statement::Set(SetStmt::Assignments(gitems2)) = g2 else {
@@ -6528,7 +6810,10 @@ mod stack_and_ast_tests {
         };
         assert!(matches!(
             gitems2[0].target,
-            SetAssignmentTarget::SysVarGlobal(_)
+            SetAssignmentTarget::SysVar {
+                scope: SetScope::Global,
+                ..
+            }
         ));
         let g3 = parse_statement("SET @a = 1, GLOBAL autocommit = 1;", &cfg).unwrap();
         let Statement::Set(SetStmt::Assignments(gitems3)) = g3 else {
@@ -6536,7 +6821,10 @@ mod stack_and_ast_tests {
         };
         assert!(matches!(
             gitems3[1].target,
-            SetAssignmentTarget::SysVarGlobal(_)
+            SetAssignmentTarget::SysVar {
+                scope: SetScope::Global,
+                ..
+            }
         ));
         assert!(parse_statement("SET SESSION sql_mode = '';", &cfg).is_ok());
 
@@ -6723,7 +7011,7 @@ mod stack_and_ast_tests {
             .expect_err("malformed double scope must be rejected");
         assert_eq!(err.errno, 1064);
 
-        // @@GLOBAL.PERSIST must NOT mis-trigger the @@PERSIST unsupported branch.
+        // @@GLOBAL.PERSIST must NOT mis-trigger the @@PERSIST scope branch.
         let Statement::Set(SetStmt::Assignments(items)) =
             parse_statement("SET @@GLOBAL.PERSIST = 1;", &cfg).expect("parses as global sysvar")
         else {
@@ -6732,19 +7020,36 @@ mod stack_and_ast_tests {
         assert_eq!(items.len(), 1);
         assert_eq!(
             items[0].target,
-            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("PERSIST"))
+            SetAssignmentTarget::SysVar {
+                name: Cow::Borrowed("PERSIST"),
+                scope: SetScope::Global,
+            }
         );
 
-        // Real @@PERSIST / @@PERSIST_ONLY remain unsupported (1235).
-        for sql in [
-            "SET @@PERSIST.long_query_time = 1;",
-            "SET @@PERSIST_ONLY.long_query_time = 1;",
-        ] {
-            let err = parse_statement(sql, &cfg).expect_err(sql);
-            assert_eq!(err.errno, 1235, "expected 1235 for: {sql}");
-        }
+        // Block N1: @@PERSIST and @@PERSIST_ONLY now parse with their respective SetScope.
+        let Statement::Set(SetStmt::Assignments(pitems)) = parse_statement(
+            "SET @@PERSIST.long_query_time = 1, @@PERSIST_ONLY.max_connections = 50;",
+            &cfg,
+        )
+        .expect("parses @@PERSIST and @@PERSIST_ONLY") else {
+            panic!("expected Set::Assignments");
+        };
+        assert_eq!(
+            pitems[0].target,
+            SetAssignmentTarget::SysVar {
+                name: Cow::Borrowed("long_query_time"),
+                scope: SetScope::Persist,
+            }
+        );
+        assert_eq!(
+            pitems[1].target,
+            SetAssignmentTarget::SysVar {
+                name: Cow::Borrowed("max_connections"),
+                scope: SetScope::PersistOnly,
+            }
+        );
 
-        // Valid GLOBAL / SESSION assignments continue to parse accurately.
+        // Valid GLOBAL / SESSION / PERSIST sticky keyword scope assignments parse accurately.
         let Statement::Set(SetStmt::Assignments(items)) = parse_statement(
             "SET @@GLOBAL.long_query_time = 1, @@SESSION.long_query_time = 2, GLOBAL long_query_time = 3;",
             &cfg,
@@ -6754,15 +7059,24 @@ mod stack_and_ast_tests {
         };
         assert_eq!(
             items[0].target,
-            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("long_query_time"))
+            SetAssignmentTarget::SysVar {
+                name: Cow::Borrowed("long_query_time"),
+                scope: SetScope::Global,
+            }
         );
         assert_eq!(
             items[1].target,
-            SetAssignmentTarget::SysVar(Cow::Borrowed("long_query_time"))
+            SetAssignmentTarget::SysVar {
+                name: Cow::Borrowed("long_query_time"),
+                scope: SetScope::Session,
+            }
         );
         assert_eq!(
             items[2].target,
-            SetAssignmentTarget::SysVarGlobal(Cow::Borrowed("long_query_time"))
+            SetAssignmentTarget::SysVar {
+                name: Cow::Borrowed("long_query_time"),
+                scope: SetScope::Global,
+            }
         );
     }
 }

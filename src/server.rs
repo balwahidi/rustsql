@@ -61,6 +61,10 @@ pub struct ServerConfig {
     pub long_query_time_ms: u64,
     // Block R2: optional base directory restricting SQL `BACKUP DATABASE TO '<dir>'` targets.
     pub backup_base_dir: Option<PathBuf>,
+    // Block N1: `LOAD DATA LOCAL INFILE` master switch (default `false`) and server-side
+    // `--secure-file-priv <DIR>` directory (`None` disables server-side `LOAD DATA INFILE`).
+    pub local_infile: bool,
+    pub secure_file_priv: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -85,6 +89,8 @@ impl fmt::Debug for ServerConfig {
             .field("slow_query_log", &self.slow_query_log)
             .field("long_query_time_ms", &self.long_query_time_ms)
             .field("backup_base_dir", &self.backup_base_dir)
+            .field("local_infile", &self.local_infile)
+            .field("secure_file_priv", &self.secure_file_priv)
             .finish()
     }
 }
@@ -115,6 +121,8 @@ impl ServerConfig {
             slow_query_log: None,
             long_query_time_ms: DEFAULT_LONG_QUERY_TIME_MS,
             backup_base_dir: None,
+            local_infile: false,
+            secure_file_priv: None,
         }
     }
 
@@ -186,6 +194,18 @@ impl ServerConfig {
         self.backup_base_dir = Some(dir.into());
         self
     }
+
+    /// Block N1: enables or disables `LOAD DATA LOCAL INFILE` server-side (default `false`).
+    pub fn with_local_infile(mut self, enabled: bool) -> Self {
+        self.local_infile = enabled;
+        self
+    }
+
+    /// Block N1: confines server-side `LOAD DATA INFILE` reads to existing non-symlink `dir`.
+    pub fn with_secure_file_priv(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.secure_file_priv = Some(dir.into());
+        self
+    }
 }
 
 struct ActiveConnGuard {
@@ -229,6 +249,8 @@ pub struct LoopbackServer {
     metrics_server: Option<MetricsHttpServer>,
     /// Block R2: optional base directory confining SQL `BACKUP DATABASE TO '<dir>'`.
     backup_base_dir: Option<PathBuf>,
+    /// Block N1: lock-free runtime config and `rustsql.auto.cnf` persistence.
+    runtime_config: crate::runtime_config::RuntimeConfig,
 }
 
 impl LoopbackServer {
@@ -236,19 +258,31 @@ impl LoopbackServer {
     /// set or an empty in-memory `SharedCatalog` otherwise.
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
         // Opening the store can persist a new archive binding. Reject invalid output roots first.
-        if let Some(base) = &config.backup_base_dir {
-            let mut archive = config.wal_archive_dir.clone();
-            if archive.is_none()
-                && let Some(data) = &config.data_dir
-            {
-                archive = crate::storage::load_persisted_wal_archive_config(data)
-                    .map_err(|err| io::Error::other(err.to_string()))?
-                    .map(|cfg| cfg.archive_dir);
-            }
-            crate::admin::validate_backup_base_dir(
-                base,
+        let mut pre_archive = config.wal_archive_dir.clone();
+        if pre_archive.is_none()
+            && let Some(data) = &config.data_dir
+        {
+            pre_archive = crate::storage::load_persisted_wal_archive_config(data)
+                .map_err(|err| io::Error::other(err.to_string()))?
+                .map(|cfg| cfg.archive_dir);
+        }
+        let pre_backup_dir = match config.backup_base_dir.as_deref() {
+            Some(base) => Some(
+                crate::admin::validate_backup_base_dir(
+                    base,
+                    config.data_dir.as_deref(),
+                    pre_archive.as_deref(),
+                )
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?,
+            ),
+            None => None,
+        };
+        if let Some(sfp) = config.secure_file_priv.as_deref() {
+            crate::load_data::validate_secure_file_priv_dir(
+                sfp,
                 config.data_dir.as_deref(),
-                archive.as_deref(),
+                pre_archive.as_deref(),
+                pre_backup_dir.as_deref(),
             )
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
         }
@@ -275,7 +309,19 @@ impl LoopbackServer {
     }
 
     /// Binds a `LoopbackServer` sharing `catalog` across all connections.
-    pub fn bind_with_catalog(config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
+    pub fn bind_with_catalog(mut config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
+        // The attached store owns the auth/config files and defines import containment.
+        if let Some(actual) = catalog.data_dir() {
+            if let Some(requested) = &config.data_dir
+                && requested.canonicalize()? != actual.canonicalize()?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "configured data directory differs from the attached catalog",
+                ));
+            }
+            config.data_dir = Some(actual.to_path_buf());
+        }
         if config.database.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -309,6 +355,15 @@ impl LoopbackServer {
             ),
             None => None,
         };
+
+        // Block N1: validate `--secure-file-priv` and load `rustsql.auto.cnf` BEFORE touching
+        // `AccountStore::open_or_init` so invalid startup configs fail cleanly without creating
+        // side-effect files.
+        let runtime_config = crate::runtime_config::RuntimeConfig::from_server_config(
+            &config,
+            effective_wal_archive_dir.as_deref(),
+            backup_base_dir.as_deref(),
+        )?;
 
         catalog
             .ensure_startup_database(&config.database, true)
@@ -365,11 +420,11 @@ impl LoopbackServer {
         // honor `--long-query-time-ms` / `with_long_query_time_ms`.
         let slow_cfg = config.slow_query_log.as_ref().map(|path| SlowQueryConfig {
             path: path.clone(),
-            long_query_time_ms: config.long_query_time_ms,
+            long_query_time_ms: runtime_config.long_query_time_us() / 1_000,
             max_file_bytes: DEFAULT_MAX_SLOW_LOG_BYTES,
         });
         let observability = ObservabilityRegistry::new(slow_cfg)?;
-        observability.set_long_query_time_ms(config.long_query_time_ms);
+        observability.set_long_query_time_us(runtime_config.long_query_time_us());
 
         // Block O: optional loopback metrics/health HTTP server (never touches L2 on scrapes).
         let metrics_server = match config.metrics_port {
@@ -391,12 +446,10 @@ impl LoopbackServer {
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_observability = observability.clone();
         let accept_backup_base_dir = backup_base_dir.clone();
+        let accept_runtime_config = runtime_config.clone();
         let database_for_loop = config.database.clone();
-        let max_connections = config.max_connections;
-        let max_packet_bytes = config.max_packet_bytes;
         let read_timeout = config.read_timeout;
         let write_timeout = config.write_timeout;
-        let max_execution_time_ms = config.max_execution_time_ms;
 
         let accept_thread = thread::Builder::new()
             .name("rustsql-accept".to_owned())
@@ -419,7 +472,7 @@ impl LoopbackServer {
                         break;
                     }
 
-                    if !try_acquire_slot(&accept_active, max_connections) {
+                    if !try_acquire_slot(&accept_active, accept_runtime_config.max_connections()) {
                         accept_telemetry.record_rejected_limit();
                         accept_observability.record_connection_rejected();
                         let err = SqlError::too_many_connections();
@@ -447,15 +500,19 @@ impl LoopbackServer {
                         peer_addr: peer.to_string(),
                         server_port: bound_port,
                         database: database_for_loop.clone(),
-                        max_packet_bytes,
+                        max_packet_bytes: accept_runtime_config.max_allowed_packet(),
                         accounts: accept_accounts.clone(),
                         catalog: accept_catalog.clone(),
                         telemetry: accept_telemetry.clone(),
                         tls_config: accept_tls.clone(),
                         cancel_registry: accept_cancel.clone(),
-                        max_execution_time_ms,
+                        max_execution_time_ms: {
+                            let ms = accept_runtime_config.max_execution_time_ms();
+                            (ms > 0).then_some(ms)
+                        },
                         observability: accept_observability.clone(),
                         backup_base_dir: accept_backup_base_dir.clone(),
+                        runtime_config: accept_runtime_config.clone(),
                     };
 
                     let spawn_res = thread::Builder::new()
@@ -487,6 +544,7 @@ impl LoopbackServer {
             observability,
             metrics_server,
             backup_base_dir,
+            runtime_config,
         })
     }
 
@@ -535,6 +593,11 @@ impl LoopbackServer {
     /// Block O: bound metrics/health HTTP address (`None` when disabled).
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics_server.as_ref().map(|m| m.local_addr())
+    }
+
+    /// Block N1: lock-free runtime server configuration.
+    pub fn runtime_config(&self) -> &crate::runtime_config::RuntimeConfig {
+        &self.runtime_config
     }
 
     /// Block R2: takes a non-blocking online hot backup of this live server's database into

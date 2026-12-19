@@ -230,7 +230,10 @@ pub fn classify_sql_statement(sql: &str) -> StatementKind {
         || word.eq_ignore_ascii_case("table")
     {
         StatementKind::Select
-    } else if word.eq_ignore_ascii_case("insert") || word.eq_ignore_ascii_case("replace") {
+    } else if word.eq_ignore_ascii_case("insert")
+        || word.eq_ignore_ascii_case("replace")
+        || word.eq_ignore_ascii_case("load")
+    {
         StatementKind::Insert
     } else if word.eq_ignore_ascii_case("update") {
         StatementKind::Update
@@ -267,6 +270,7 @@ pub fn classify_sql_statement(sql: &str) -> StatementKind {
         || word.eq_ignore_ascii_case("check")
         || word.eq_ignore_ascii_case("flush")
         || word.eq_ignore_ascii_case("backup")
+        || word.eq_ignore_ascii_case("reset")
         || word.eq_ignore_ascii_case("use")
     {
         StatementKind::Admin

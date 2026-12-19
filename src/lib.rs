@@ -13,12 +13,14 @@ pub mod explain;
 pub mod hash_join;
 pub mod json;
 pub mod lexer;
+pub mod load_data;
 pub mod metrics_http;
 pub mod observability;
 pub mod parser;
 pub mod perf_schema;
 pub mod protocol;
 pub mod regex;
+pub mod runtime_config;
 pub mod server;
 pub mod session;
 pub mod storage;
@@ -54,7 +56,7 @@ pub use collation::{
     ALL_COLLATIONS, Coercibility, Collation, DerivedCollation, resolve_binary_collation,
 };
 pub use error::{ErrorCategory, Span, SqlError};
-pub use lexer::split_statements;
+pub use lexer::{split_statements, take_next_statement, take_next_statement_for_exec};
 pub use metrics_http::MetricsHttpServer;
 pub use observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_LONG_QUERY_TIME_US, DEFAULT_MAX_SLOW_LOG_BYTES,
@@ -64,8 +66,9 @@ pub use observability::{
 };
 pub use parser::parse_statement;
 pub use protocol::{
-    ConnectionTelemetry, SERVER_CAPABILITIES, SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS,
-    ServerTelemetry, TelemetrySnapshot, capability_names, compute_caching_sha2_scramble,
+    ConnectionTelemetry, SERVER_CAPABILITIES, SERVER_MORE_RESULTS_EXISTS, SERVER_STATUS_AUTOCOMMIT,
+    SERVER_STATUS_IN_TRANS, ServerTelemetry, TelemetrySnapshot, capability_names,
+    compute_caching_sha2_scramble,
 };
 pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
 pub use session::{

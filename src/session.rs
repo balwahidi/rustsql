@@ -13,10 +13,11 @@ use crate::ast::{
     AlterTableAction, AlterTableStmt, Assignment, ColumnDefAst, CreateIndexStmt, CreateTableStmt,
     CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr,
     ExprKind, ForeignKeyAst, GrantTarget, Ident, InsertMode, InsertSource, InsertStmt, JoinClause,
-    JoinType, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
-    QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetAssignmentTarget, SetAssignmentValue, SetOpQuery, SetStmt,
-    Statement, TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
+    JoinType, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
+    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
+    SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
+    SetAssignmentTarget, SetAssignmentValue, SetOpQuery, SetScope, SetStmt, Statement,
+    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
@@ -643,6 +644,14 @@ pub struct SessionConfig {
     pub server_long_query_time_us: u64,
     /// Whether the server was started with `--slow-query-log` (`@@slow_query_log`, read-only).
     pub slow_query_log_enabled: bool,
+    // Block N1: server-scope dynamic config synced live from `RuntimeConfig`.
+    pub server_max_connections: usize,
+    pub server_max_execution_time_ms: u64,
+    pub server_lock_wait_timeout_secs: u64,
+    pub server_cte_max_recursion_depth: u32,
+    pub local_infile: bool,
+    /// Path to `--secure-file-priv` — populated ONLY for SUPER / admin / unauthenticated sessions.
+    pub secure_file_priv: Option<String>,
     /// Slow-query log path — populated ONLY for SUPER / unauthenticated sessions so
     /// `@@slow_query_log_file` never leaks host filesystem paths to unprivileged users.
     pub slow_query_log_file: Option<String>,
@@ -703,6 +712,12 @@ impl Default for SessionConfig {
             long_query_time_us: None,
             server_long_query_time_us: crate::observability::DEFAULT_LONG_QUERY_TIME_US,
             slow_query_log_enabled: false,
+            server_max_connections: crate::server::DEFAULT_MAX_CONNECTIONS,
+            server_max_execution_time_ms: 0,
+            server_lock_wait_timeout_secs: DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
+            server_cte_max_recursion_depth: DEFAULT_CTE_MAX_RECURSION_DEPTH as u32,
+            local_infile: false,
+            secure_file_priv: None,
             slow_query_log_file: None,
         }
     }
@@ -1196,6 +1211,7 @@ pub struct Session {
     // Stage 7: optional account store, cancellation flag, and cancel registry.
     account_store: Option<AccountStore>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    load_deadline: Option<Instant>,
     cancel_registry: Option<CancelRegistry>,
     schema_cache: SessionSchemaCache,
     active_string_wire_params: Vec<bool>,
@@ -1211,6 +1227,9 @@ pub struct Session {
     observability: Option<crate::observability::ObservabilityRegistry>,
     // Block R2: optional base directory confining SQL `BACKUP DATABASE TO '<dir>'`.
     backup_base_dir: Option<std::path::PathBuf>,
+    // Block N1: lock-free runtime server config and client `CLIENT_LOCAL_FILES` capability flag.
+    runtime_config: Option<crate::runtime_config::RuntimeConfig>,
+    client_local_files: bool,
 }
 
 impl Default for Session {
@@ -1240,6 +1259,7 @@ impl Session {
             last_ok_insert_id: 0,
             account_store: None,
             cancel_flag: None,
+            load_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -1249,6 +1269,8 @@ impl Session {
             session_counters: SessionStatusCounters::default(),
             observability: None,
             backup_base_dir: None,
+            runtime_config: None,
+            client_local_files: false,
         }
     }
 
@@ -1276,6 +1298,7 @@ impl Session {
             last_ok_insert_id: 0,
             account_store: None,
             cancel_flag: None,
+            load_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -1285,6 +1308,8 @@ impl Session {
             session_counters: SessionStatusCounters::default(),
             observability: None,
             backup_base_dir: None,
+            runtime_config: None,
+            client_local_files: false,
         }
     }
 
@@ -1337,6 +1362,7 @@ impl Session {
             last_ok_insert_id: 0,
             account_store: None,
             cancel_flag: None,
+            load_deadline: None,
             cancel_registry: None,
             schema_cache: SessionSchemaCache::default(),
             active_string_wire_params: Vec::new(),
@@ -1346,6 +1372,8 @@ impl Session {
             session_counters: SessionStatusCounters::default(),
             observability: None,
             backup_base_dir: None,
+            runtime_config: None,
+            client_local_files: false,
         }
     }
 
@@ -1371,34 +1399,70 @@ impl Session {
         self
     }
 
-    // ---- Block O: observability plumbing -------------------------------------------
+    /// Block N1: attaches the server-wide lock-free `RuntimeConfig` and syncs live server settings.
+    pub fn with_runtime_config(mut self, cfg: crate::runtime_config::RuntimeConfig) -> Self {
+        self.runtime_config = Some(cfg);
+        self.sync_live_runtime_config();
+        self
+    }
 
-    /// Refreshes live server-scope observability sysvars (`server_long_query_time_us`,
-    /// `slow_query_log_enabled`, and privilege-gated `slow_query_log_file`) so live
-    /// `SET GLOBAL long_query_time` and live `REVOKE SUPER` take effect immediately on all
+    /// Block N1: records whether the client negotiated `CLIENT_LOCAL_FILES`.
+    pub fn with_client_local_files(mut self, enabled: bool) -> Self {
+        self.client_local_files = enabled;
+        self
+    }
+
+    pub fn runtime_config(&self) -> Option<&crate::runtime_config::RuntimeConfig> {
+        self.runtime_config.as_ref()
+    }
+
+    // ---- Block O / N1: observability & runtime config plumbing ----------------------
+
+    /// Refreshes live server-scope observability and `RuntimeConfig` sysvars so live
+    /// `SET GLOBAL` / `SET PERSIST` and live `REVOKE SUPER` take effect immediately on all
     /// open sessions.
-    fn sync_live_observability_config(&mut self) {
-        let Some(reg) = self.observability.as_ref() else {
-            return;
-        };
-        self.config.server_long_query_time_us = reg.long_query_time_us();
-        self.config.slow_query_log_enabled = reg.slow_log_enabled();
-        self.config.slow_query_log_file = if let Some(path) = reg.slow_log_file_path() {
-            if self.caller_is_super_or_admin() {
-                Some(path.display().to_string())
+    pub fn sync_live_runtime_config(&mut self) {
+        if let Some(reg) = self.observability.as_ref() {
+            self.config.server_long_query_time_us = reg.long_query_time_us();
+            self.config.slow_query_log_enabled = reg.slow_log_enabled();
+            self.config.slow_query_log_file = if let Some(path) = reg.slow_log_file_path() {
+                if self.caller_is_super_or_admin() {
+                    Some(path.display().to_string())
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
+        }
+        if let Some(rt) = self.runtime_config.as_ref() {
+            let snap = rt.snapshot();
+            self.config.server_long_query_time_us = self
+                .observability
+                .as_ref()
+                .map_or(snap.long_query_time_us, |reg| reg.long_query_time_us());
+            self.config.server_max_connections = snap.max_connections;
+            self.config.server_max_execution_time_ms = snap.max_execution_time_ms;
+            self.config.server_lock_wait_timeout_secs = snap.innodb_lock_wait_timeout_secs;
+            self.config.server_cte_max_recursion_depth = snap.cte_max_recursion_depth;
+            self.config.local_infile = snap.local_infile;
+            self.config.max_packet_bytes = snap.max_allowed_packet;
+            self.config.secure_file_priv = rt
+                .secure_file_priv()
+                .filter(|_| self.caller_is_super_or_admin())
+                .map(|p| p.display().to_string());
+        }
+    }
+
+    fn sync_live_observability_config(&mut self) {
+        self.sync_live_runtime_config();
     }
 
     /// Attaches the server-wide observability registry (called once by `protocol.rs` after
     /// authentication). Embedded/CLI sessions leave this `None`.
     pub fn set_observability(&mut self, reg: crate::observability::ObservabilityRegistry) {
         self.observability = Some(reg);
-        self.sync_live_observability_config();
+        self.sync_live_runtime_config();
     }
 
     pub fn observability(&self) -> Option<&crate::observability::ObservabilityRegistry> {
@@ -1476,16 +1540,22 @@ impl Session {
         crate::perf_schema::build_performance_schema_tables(
             &self.session_counters,
             self.observability.as_ref(),
+            self.runtime_config
+                .as_ref()
+                .filter(|_| self.caller_has_super()),
             shared_cat,
             owned_cat,
         )
     }
 
-    fn compute_deadline(&self) -> Option<Instant> {
+    pub(crate) fn compute_deadline(&self) -> Option<Instant> {
+        if self.load_deadline.is_some() {
+            return self.load_deadline;
+        }
         self.config
             .max_execution_time_ms
             .filter(|&ms| ms > 0)
-            .map(|ms| Instant::now() + Duration::from_millis(ms))
+            .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)))
     }
 
     fn active_database_collation(&self) -> Collation {
@@ -1534,6 +1604,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -1560,7 +1631,16 @@ impl Session {
         self.config.sql_quote_show_create = true;
         self.config.information_schema_stats_expiry = 86400;
         self.config.long_query_time_us = None;
-        self.sync_live_observability_config();
+        self.sync_live_runtime_config();
+        if let Some(rt) = self.runtime_config.as_ref() {
+            let snap = rt.snapshot();
+            self.config.max_execution_time_ms =
+                (snap.max_execution_time_ms > 0).then_some(snap.max_execution_time_ms);
+            self.config.lock_wait_timeout_ms =
+                snap.innodb_lock_wait_timeout_secs.saturating_mul(1_000);
+            self.config.cte_max_recursion_depth =
+                usize::try_from(snap.cte_max_recursion_depth).unwrap_or(usize::MAX);
+        }
         self.last_warnings.clear();
         self.last_info = None;
         self.last_insert_id = 0;
@@ -2208,7 +2288,10 @@ impl Session {
                     continue;
                 }
                 if is_performance_schema_name(eff_db) {
-                    if !caller_is_admin {
+                    if !caller_is_admin
+                        || (tbl.eq_ignore_ascii_case("persisted_variables")
+                            && !self.caller_has_super())
+                    {
                         return Err(SqlError::db_access_denied(
                             user,
                             host,
@@ -3085,6 +3168,41 @@ impl Session {
                 }
                 Ok(())
             }
+            Statement::LoadData(ld) => {
+                // Server-side LOAD DATA INFILE requires strict global SUPER FIRST (zero path oracle).
+                if !ld.local && !store.has_super(user, host) {
+                    return Err(SqlError::super_privilege_required(None));
+                }
+                if !ld.local {
+                    self.secure_import_dir()?;
+                }
+                let tdb = check_target_db(&ld.table, db, user, host, false)?;
+                store.check_privilege(
+                    user,
+                    host,
+                    Some(tdb),
+                    Some(ld.table.table_name()),
+                    Privilege::INSERT,
+                    "INSERT",
+                )?;
+                if ld.duplicate_mode == crate::ast::LoadDataDuplicateMode::Replace {
+                    store.check_privilege(
+                        user,
+                        host,
+                        Some(tdb),
+                        Some(ld.table.table_name()),
+                        Privilege::DELETE,
+                        "DELETE",
+                    )?;
+                }
+                Ok(())
+            }
+            Statement::ResetPersist { .. } => {
+                if !store.has_super_or_admin(user, host) {
+                    return Err(SqlError::super_privilege_required(None));
+                }
+                Ok(())
+            }
             Statement::Set(_)
             | Statement::ShowWarnings
             | Statement::ShowDatabases { .. }
@@ -3599,6 +3717,9 @@ impl Session {
             }
             Statement::ShowProcesslist { .. } => Ok(show_processlist_columns()),
             Statement::BackupDatabase { .. } => Ok(backup_database_columns()),
+            Statement::LoadData(_) | Statement::ResetPersist { .. } => {
+                Err(SqlError::unsupported_prepared_stmt())
+            }
             Statement::ShowWarnings => Ok(vec![
                 ColumnMeta::new("Level", "", ColumnType::Varchar(7), true, false),
                 ColumnMeta::new("Code", "", ColumnType::Int, true, false),
@@ -3811,6 +3932,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -3988,6 +4110,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -4322,6 +4445,14 @@ impl Session {
                 span,
             } => self.exec_kill(connection_id, *span, params, true),
             Statement::BackupDatabase { output_dir } => self.exec_backup_database(output_dir),
+            Statement::LoadData(ld) => {
+                self.with_load_deadline(self.compute_deadline(), |s| s.exec_load_data(ld))
+            }
+            Statement::ResetPersist {
+                var_name,
+                if_exists,
+                span,
+            } => self.exec_reset_persist(var_name.as_deref(), *if_exists, *span),
         };
 
         if let Err(err) = &result {
@@ -4515,7 +4646,7 @@ impl Session {
                 enum EvaluatedAssign<'a> {
                     UserVar(String, Value),
                     SysVar {
-                        global: bool,
+                        scope: SetScope,
                         name: &'a str,
                         val: ResolvedSetVal,
                         span: Span,
@@ -4548,8 +4679,10 @@ impl Session {
                                 ));
                             }
                             (
-                                SetAssignmentTarget::SysVar(var_name)
-                                | SetAssignmentTarget::SysVarGlobal(var_name),
+                                SetAssignmentTarget::SysVar {
+                                    name: var_name,
+                                    scope,
+                                },
                                 val,
                             ) => {
                                 let resolved = match val {
@@ -4564,10 +4697,7 @@ impl Session {
                                     }
                                 };
                                 evaluated.push(EvaluatedAssign::SysVar {
-                                    global: matches!(
-                                        item.target,
-                                        SetAssignmentTarget::SysVarGlobal(_)
-                                    ),
+                                    scope: *scope,
                                     name: var_name.as_ref(),
                                     val: resolved,
                                     span: item.span,
@@ -4578,14 +4708,17 @@ impl Session {
 
                     let mut staged_config = self.config.clone();
                     let mut staged_autocommit = self.autocommit;
-                    let mut staged_global_lqt_us: Option<u64> = None;
+                    let mut staged_global_writes: Vec<crate::runtime_config::DynamicGlobalValue> =
+                        Vec::new();
+                    let mut staged_persist_writes: Vec<crate::runtime_config::DynamicGlobalValue> =
+                        Vec::new();
                     let mut user_var_writes: Vec<(String, Value)> = Vec::new();
 
                     for entry in evaluated {
                         match entry {
                             EvaluatedAssign::UserVar(key, val) => user_var_writes.push((key, val)),
                             EvaluatedAssign::SysVar {
-                                global: false,
+                                scope: SetScope::Session,
                                 name,
                                 val,
                                 span,
@@ -4599,29 +4732,106 @@ impl Session {
                                 )?;
                             }
                             EvaluatedAssign::SysVar {
-                                global: true,
+                                scope,
                                 name,
                                 val,
                                 span,
                             } => {
-                                self.apply_global_sysvar_assignment(
-                                    &mut staged_global_lqt_us,
-                                    name,
-                                    &val,
-                                    span,
-                                )?;
+                                let dyn_val = self
+                                    .validate_global_sysvar_assignment(scope, name, &val, span)?;
+                                if matches!(scope, SetScope::Global | SetScope::Persist) {
+                                    staged_global_writes.push(dyn_val);
+                                }
+                                if matches!(scope, SetScope::Persist | SetScope::PersistOnly) {
+                                    staged_persist_writes.push(dyn_val);
+                                }
                             }
                         }
                     }
 
-                    if !self.autocommit && staged_autocommit && self.active_tx.is_some() {
+                    // Reject combining PERSIST/PERSIST_ONLY with an implicit autocommit=1 commit
+                    // inside an active transaction so disk and live state can never diverge if the
+                    // commit fails.
+                    let will_implicitly_commit =
+                        !self.autocommit && staged_autocommit && self.active_tx.is_some();
+                    if !staged_persist_writes.is_empty() && will_implicitly_commit {
+                        return Err(SqlError::new(
+                            ErrorCategory::Unsupported,
+                            1235,
+                            "HY000",
+                            "Cannot combine SET PERSIST/PERSIST_ONLY with an implicit autocommit=1 commit inside an active transaction",
+                            None,
+                        ));
+                    }
+
+                    // Persist to `rustsql.auto.cnf` BEFORE mutating any live global/session/`@var`
+                    // state so disk/permission errors leave zero partial mutations.
+                    if !staged_persist_writes.is_empty() {
+                        let rt = self.runtime_config.as_ref().ok_or_else(|| {
+                            SqlError::new(
+                                ErrorCategory::Unsupported,
+                                1235,
+                                "HY000",
+                                "SET PERSIST requires a persistent --data-dir",
+                                None,
+                            )
+                        })?;
+                        rt.persist_and_apply(
+                            &staged_persist_writes,
+                            &staged_global_writes,
+                            self.observability.as_ref(),
+                            &staged_config.current_user_display(),
+                        )?;
+                    }
+
+                    if will_implicitly_commit {
                         self.commit_active_tx()?;
                     }
-                    if let Some(us) = staged_global_lqt_us {
-                        if let Some(reg) = &self.observability {
-                            reg.set_long_query_time_us(us);
+                    if !staged_global_writes.is_empty() {
+                        if staged_persist_writes.is_empty()
+                            && let Some(rt) = &self.runtime_config
+                        {
+                            rt.apply_global_batch(
+                                &staged_global_writes,
+                                self.observability.as_ref(),
+                            );
                         }
-                        staged_config.server_long_query_time_us = us;
+                        for &dyn_val in &staged_global_writes {
+                            match dyn_val {
+                                crate::runtime_config::DynamicGlobalValue::LongQueryTimeUs(us) => {
+                                    if self.runtime_config.is_none()
+                                        && let Some(reg) = &self.observability
+                                    {
+                                        reg.set_long_query_time_us(us);
+                                    }
+                                    staged_config.server_long_query_time_us = us;
+                                }
+                                crate::runtime_config::DynamicGlobalValue::MaxConnections(n) => {
+                                    staged_config.server_max_connections = n;
+                                }
+                                crate::runtime_config::DynamicGlobalValue::MaxExecutionTimeMs(
+                                    ms,
+                                ) => {
+                                    staged_config.server_max_execution_time_ms = ms;
+                                }
+                                crate::runtime_config::DynamicGlobalValue::InnodbLockWaitTimeoutSecs(
+                                    s,
+                                ) => {
+                                    staged_config.server_lock_wait_timeout_secs = s;
+                                }
+                                crate::runtime_config::DynamicGlobalValue::CteMaxRecursionDepth(
+                                    d,
+                                ) => {
+                                    staged_config.server_cte_max_recursion_depth = d;
+                                }
+                                crate::runtime_config::DynamicGlobalValue::LocalInfile(b) => {
+                                    staged_config.local_infile = b;
+                                }
+                                crate::runtime_config::DynamicGlobalValue::MaxAllowedPacket(n) => {
+                                    staged_config.max_packet_bytes = n;
+                                }
+                            }
+                        }
                     }
                     self.config = staged_config;
                     self.autocommit = staged_autocommit;
@@ -4646,23 +4856,28 @@ impl Session {
         })
     }
 
-    /// Block O: validates and stages a `SET GLOBAL var = ...` assignment so multi-SET statements
-    /// remain 100% atomic. Only `long_query_time` supports `SET GLOBAL` (requires `SUPER`);
-    /// read-only variables fail `1238 / HY000`, session-only variables fail `1228 / HY000`, and
-    /// unknown names fail `1193 / HY000`.
-    fn apply_global_sysvar_assignment(
+    /// Block O / N1: validates a `SET {GLOBAL|PERSIST|PERSIST_ONLY} var = ...` assignment so
+    /// multi-SET statements remain 100% atomic.
+    ///
+    /// Read-only variables (including `secure_file_priv`) fail `1238 / HY000` even on
+    /// `PERSIST_ONLY`, session-only variables fail `1228 / HY000`, unknown names fail
+    /// `1193 / HY000`, and dynamic global variables require `SUPER`/admin (`1227 / 42000`).
+    fn validate_global_sysvar_assignment(
         &self,
-        staged_global_lqt_us: &mut Option<u64>,
+        scope: SetScope,
         var_name: &str,
         val: &ResolvedSetVal,
         span: Span,
-    ) -> Result<(), SqlError> {
+    ) -> Result<crate::runtime_config::DynamicGlobalValue, SqlError> {
+        use crate::runtime_config::{
+            DynamicGlobalValue, MAX_INNODB_LOCK_WAIT_TIMEOUT_SECS, MAX_MAX_ALLOWED_PACKET,
+            MAX_MAX_CONNECTIONS, MIN_DYNAMIC_MAX_ALLOWED_PACKET,
+        };
         const READ_ONLY_GLOBAL_SYSVARS: &[&str] = &[
             "version",
             "version_comment",
             "port",
             "socket",
-            "max_allowed_packet",
             "character_set_server",
             "collation_server",
             "default_storage_engine",
@@ -4671,13 +4886,17 @@ impl Session {
             "time_zone",
             "slow_query_log",
             "slow_query_log_file",
+            "secure_file_priv",
+            "backup_dir",
+            "tls_cert",
+            "tls_key",
+            "auto_increment_increment",
+            "auto_increment_offset",
+            "wait_timeout",
         ];
         const KNOWN_SESSION_SYSVARS: &[&str] = &[
             "sql_mode",
             "autocommit",
-            "innodb_lock_wait_timeout",
-            "max_execution_time",
-            "cte_max_recursion_depth",
             "foreign_key_checks",
             "unique_checks",
             "sql_notes",
@@ -4693,25 +4912,143 @@ impl Session {
             "tx_isolation",
         ];
         let lower = var_name.to_ascii_lowercase();
+        let require_persist_enabled = || -> Result<(), SqlError> {
+            if matches!(scope, SetScope::Persist | SetScope::PersistOnly)
+                && !self
+                    .runtime_config
+                    .as_ref()
+                    .is_some_and(crate::runtime_config::RuntimeConfig::persistence_enabled)
+            {
+                return Err(SqlError::new(
+                    ErrorCategory::Unsupported,
+                    1235,
+                    "HY000",
+                    "SET PERSIST requires a persistent --data-dir",
+                    Some(span),
+                ));
+            }
+            Ok(())
+        };
         match lower.as_str() {
             other if READ_ONLY_GLOBAL_SYSVARS.contains(&other) => {
                 Err(SqlError::variable_is_readonly(other, Some(span)))
             }
             "long_query_time" => {
-                // SET GLOBAL long_query_time requires SUPER (unauthenticated local sessions pass).
                 if !self.caller_is_super_or_admin() {
                     return Err(SqlError::super_privilege_required(Some(span)));
                 }
                 let us = parse_long_query_time_us(val, span)?
                     .unwrap_or(crate::observability::DEFAULT_LONG_QUERY_TIME_US);
-                *staged_global_lqt_us = Some(us);
-                Ok(())
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::LongQueryTimeUs(us))
+            }
+            "max_connections" => {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let n = parse_u64_setting(
+                    "max_connections",
+                    val,
+                    crate::server::DEFAULT_MAX_CONNECTIONS as u64,
+                    1,
+                    MAX_MAX_CONNECTIONS as u64,
+                    span,
+                )? as usize;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::MaxConnections(n))
+            }
+            "max_execution_time" => {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let ms = parse_u64_setting("max_execution_time", val, 0, 0, u64::MAX, span)?;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::MaxExecutionTimeMs(ms))
+            }
+            "innodb_lock_wait_timeout" => {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let secs = parse_u64_setting(
+                    "innodb_lock_wait_timeout",
+                    val,
+                    DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
+                    1,
+                    MAX_INNODB_LOCK_WAIT_TIMEOUT_SECS,
+                    span,
+                )?;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::InnodbLockWaitTimeoutSecs(secs))
+            }
+            "cte_max_recursion_depth" => {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let depth = parse_u64_setting(
+                    "cte_max_recursion_depth",
+                    val,
+                    DEFAULT_CTE_MAX_RECURSION_DEPTH as u64,
+                    0,
+                    u64::from(u32::MAX),
+                    span,
+                )? as u32;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::CteMaxRecursionDepth(depth))
+            }
+            "local_infile" => {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let enabled = parse_bool_setting("local_infile", val, false, span)?;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::LocalInfile(enabled))
+            }
+            "max_allowed_packet" => {
+                if !self.caller_is_super_or_admin() {
+                    return Err(SqlError::super_privilege_required(Some(span)));
+                }
+                let n = parse_u64_setting(
+                    "max_allowed_packet",
+                    val,
+                    crate::protocol::DEFAULT_MAX_PACKET_BYTES as u64,
+                    MIN_DYNAMIC_MAX_ALLOWED_PACKET as u64,
+                    MAX_MAX_ALLOWED_PACKET as u64,
+                    span,
+                )? as usize;
+                require_persist_enabled()?;
+                Ok(DynamicGlobalValue::MaxAllowedPacket(n))
             }
             other if KNOWN_SESSION_SYSVARS.contains(&other) => {
                 Err(SqlError::variable_is_session_only(other, Some(span)))
             }
             _ => Err(SqlError::unknown_system_variable(var_name, Some(span))),
         }
+    }
+
+    fn exec_reset_persist(
+        &mut self,
+        var_name: Option<&str>,
+        if_exists: bool,
+        span: Span,
+    ) -> Result<QueryOutput, SqlError> {
+        if !self.caller_is_super_or_admin() {
+            return Err(SqlError::super_privilege_required(Some(span)));
+        }
+        let rt = self.runtime_config.as_ref().ok_or_else(|| {
+            SqlError::new(
+                ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "RESET PERSIST requires a persistent --data-dir",
+                Some(span),
+            )
+        })?;
+        rt.reset_persist(var_name, if_exists, Some(span))?;
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
     }
 
     fn eval_tableless_expr(
@@ -4731,6 +5068,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -5270,9 +5608,6 @@ impl Session {
     }
 
     /// Executes `BACKUP DATABASE TO '<dir>'`.
-    ///
-    /// Note: `u64` report fields (`backup_lsn`, `wal_generation`, `total_rows`, `replayed_txs`,
-    /// `duration_ms`) saturate at `i64::MAX` to preserve `std::mem::size_of::<Value>() == 32`.
     fn exec_backup_database(&mut self, output_dir: &str) -> Result<QueryOutput, SqlError> {
         if !self.caller_has_super() {
             return Err(SqlError::super_privilege_required(None));
@@ -5305,20 +5640,19 @@ impl Session {
         )?;
         let row = vec![
             Value::Text(report.output_dir.to_string_lossy().into_owned()),
-            report.manifest.backup_lsn.map_or(Value::Null, |v| {
-                Value::BigInt(v.min(i64::MAX as u64) as i64)
-            }),
-            report.manifest.wal_generation.map_or(Value::Null, |v| {
-                Value::BigInt(v.min(i64::MAX as u64) as i64)
-            }),
+            report.manifest.backup_lsn.map_or(Value::Null, Value::UInt),
+            report
+                .manifest
+                .wal_generation
+                .map_or(Value::Null, Value::UInt),
             report.manifest.timeline_id.map_or(Value::Null, Value::Text),
             report
                 .manifest
                 .backup_ts_us
                 .map_or(Value::Null, Value::BigInt),
-            Value::BigInt(report.manifest.total_rows.min(i64::MAX as u64) as i64),
-            Value::BigInt(report.replayed_txs.min(i64::MAX as u64) as i64),
-            Value::BigInt(report.duration_ms.min(i64::MAX as u64) as i64),
+            Value::UInt(report.manifest.total_rows),
+            Value::UInt(report.replayed_txs),
+            Value::UInt(report.duration_ms),
         ];
         Ok(QueryOutput::Rows {
             columns: backup_database_columns(),
@@ -5400,6 +5734,7 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &self.active_string_wire_params,
                 user_vars: Some(&self.user_vars),
+                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: Collation::Utf8mb4Bin,
@@ -6409,6 +6744,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -6877,6 +7213,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -7061,6 +7398,7 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &[],
                 user_vars: Some(&self.user_vars),
+                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -7735,6 +8073,7 @@ impl Session {
                 active_views: &active_views,
                 string_wire_params: &[],
                 user_vars: None,
+                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: cat.database_collation(&target.db),
@@ -8235,6 +8574,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -8656,17 +8996,29 @@ impl Session {
         stmt: &InsertStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        let outcome = self.exec_insert_outcome(stmt, params, None)?;
+        Ok(outcome.output)
+    }
+
+    fn exec_insert_outcome(
+        &mut self,
+        stmt: &InsertStmt<'_>,
+        params: &[Value],
+        pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
+    ) -> Result<InsertOutcome, SqlError> {
         let strict_mode = self.config.strict_mode;
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
         let perf_schema_denied = !self.caller_is_super_or_admin();
         let mut refs = Vec::new();
-        match &stmt.source {
-            InsertSource::Query(body) => collect_query_table_refs(body, &mut refs),
-            InsertSource::Values(rows) => {
-                for e in rows.iter().flatten() {
-                    collect_expr_table_refs(e, &mut refs);
+        if pre_materialized.is_none() {
+            match &stmt.source {
+                InsertSource::Query(body) => collect_query_table_refs(body, &mut refs),
+                InsertSource::Values(rows) => {
+                    for e in rows.iter().flatten() {
+                        collect_expr_table_refs(e, &mut refs);
+                    }
                 }
             }
         }
@@ -8701,9 +9053,11 @@ impl Session {
                     stmt,
                     params,
                     Some(uf),
+                    pre_materialized,
                 )
             })?
         } else if self.active_tx.is_none() && self.autocommit {
+            let pre_mat = RefCell::new(pre_materialized);
             self.exec_autocommit_dml_owned(
                 |tables, views, databases, default_db, ctx| {
                     exec_insert_in_memory(
@@ -8717,13 +9071,24 @@ impl Session {
                         stmt,
                         params,
                         Some(uf),
+                        pre_mat.borrow_mut().take(),
                     )
                 },
                 |store, overlay, ctx| {
-                    exec_insert_persistent(store, overlay, ctx, strict_mode, stmt, params, Some(uf))
+                    exec_insert_persistent(
+                        store,
+                        overlay,
+                        ctx,
+                        strict_mode,
+                        stmt,
+                        params,
+                        Some(uf),
+                        pre_mat.borrow_mut().take(),
+                    )
                 },
             )?
         } else {
+            let pre_mat = RefCell::new(pre_materialized);
             self.exec_tx_dml_owned(
                 |tables, views, databases, default_db, ctx| {
                     exec_insert_in_memory(
@@ -8737,10 +9102,20 @@ impl Session {
                         stmt,
                         params,
                         Some(uf),
+                        pre_mat.borrow_mut().take(),
                     )
                 },
                 |store, overlay, ctx| {
-                    exec_insert_persistent(store, overlay, ctx, strict_mode, stmt, params, Some(uf))
+                    exec_insert_persistent(
+                        store,
+                        overlay,
+                        ctx,
+                        strict_mode,
+                        stmt,
+                        params,
+                        Some(uf),
+                        pre_mat.borrow_mut().take(),
+                    )
                 },
             )?
         };
@@ -8749,7 +9124,561 @@ impl Session {
             self.last_insert_id = first_id;
         }
         self.last_ok_insert_id = outcome.ids.ok_insert_id;
-        self.last_warnings.extend(outcome.warnings);
+        self.last_warnings.extend(outcome.warnings.clone());
+        Ok(outcome)
+    }
+
+    /// Block N1: validates a `LOAD DATA LOCAL INFILE` statement completely BEFORE sending `0xFB`.
+    pub fn prepare_load_data_local(&mut self, stmt: &LoadDataStmt<'_>) -> Result<(), SqlError> {
+        self.sync_live_runtime_config();
+        self.last_warnings.clear();
+        self.last_info = None;
+        let res = (|| {
+            if !self.client_local_files
+                || !self
+                    .runtime_config
+                    .as_ref()
+                    .is_some_and(crate::runtime_config::RuntimeConfig::local_infile)
+            {
+                return Err(SqlError::local_infile_disabled());
+            }
+            let _ = self.validate_load_data_plan(stmt)?;
+            Ok(())
+        })();
+        if let Err(err) = &res {
+            self.last_info = None;
+            self.record_error_warning(err);
+        }
+        res
+    }
+
+    /// Block N1: parses and executes wire-streamed `LOAD DATA LOCAL INFILE` payload bytes.
+    pub fn execute_load_data_bytes(
+        &mut self,
+        stmt: &LoadDataStmt<'_>,
+        payload: &[u8],
+    ) -> Result<QueryOutput, SqlError> {
+        self.execute_load_data_until(stmt, payload, self.compute_deadline())
+    }
+
+    fn with_load_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+        f: impl FnOnce(&mut Self) -> Result<QueryOutput, SqlError>,
+    ) -> Result<QueryOutput, SqlError> {
+        let previous = std::mem::replace(&mut self.load_deadline, deadline);
+        let result = self.check_cancelled_no_lock().and_then(|()| f(self));
+        self.load_deadline = previous;
+        result
+    }
+
+    pub(crate) fn execute_load_data_until(
+        &mut self,
+        stmt: &LoadDataStmt<'_>,
+        payload: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<QueryOutput, SqlError> {
+        self.sync_live_runtime_config();
+        self.last_warnings.clear();
+        self.last_info = None;
+        let res = (|| {
+            if !self.client_local_files
+                || !self
+                    .runtime_config
+                    .as_ref()
+                    .is_some_and(crate::runtime_config::RuntimeConfig::local_infile)
+            {
+                return Err(SqlError::local_infile_disabled());
+            }
+            let plan = self.validate_load_data_plan(stmt)?;
+            self.with_load_deadline(deadline, |s| {
+                s.execute_load_data_bytes_inner(stmt, payload, &plan)
+            })
+        })();
+        if let Err(err) = &res {
+            self.last_info = None;
+            self.record_error_warning(err);
+        }
+        res
+    }
+
+    fn secure_import_dir(&self) -> Result<&Path, SqlError> {
+        self
+            .runtime_config
+            .as_ref()
+            .and_then(crate::runtime_config::RuntimeConfig::secure_file_priv)
+            .ok_or_else(|| {
+                SqlError::secure_file_priv_error(
+                    "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
+                )
+            })
+    }
+
+    fn exec_load_data(&mut self, stmt: &LoadDataStmt<'_>) -> Result<QueryOutput, SqlError> {
+        if stmt.local {
+            // Embedded/CLI sessions have no client wire stream; fail closed with 3948 / 42000.
+            return Err(SqlError::local_infile_disabled());
+        }
+        // Strict global SUPER check FIRST so unprivileged callers get zero path/table oracle.
+        if !self.caller_has_super() {
+            return Err(SqlError::super_privilege_required(None));
+        }
+        let secure_dir = self.secure_import_dir()?;
+        let max_bytes = self
+            .runtime_config
+            .as_ref()
+            .map_or(crate::load_data::DEFAULT_MAX_LOAD_DATA_BYTES, |r| {
+                r.max_load_data_bytes()
+            });
+        let plan = self.validate_load_data_plan(stmt)?;
+        let bytes = crate::load_data::read_secure_file(&stmt.file_name, secure_dir, max_bytes)?;
+        self.execute_load_data_bytes_inner(stmt, &bytes, &plan)
+    }
+
+    fn validate_load_data_plan(
+        &self,
+        stmt: &LoadDataStmt<'_>,
+    ) -> Result<ValidatedLoadDataPlan, SqlError> {
+        // 1. Privilege check (INSERT + DELETE if REPLACE).
+        if let Some(store) = &self.account_store
+            && let Some(user) = self.config.current_user.as_deref()
+        {
+            let host = self.config.current_host.as_str();
+            if !stmt.local && !store.has_super(user, host) {
+                return Err(SqlError::super_privilege_required(None));
+            }
+            let req_db = stmt
+                .table
+                .schema_name()
+                .or(self.config.database.as_deref())
+                .ok_or_else(|| SqlError::no_database_selected(Some(stmt.table.span())))?;
+            store.check_privilege(
+                user,
+                host,
+                Some(req_db),
+                Some(stmt.table.table_name()),
+                Privilege::INSERT,
+                "INSERT",
+            )?;
+            if stmt.duplicate_mode == LoadDataDuplicateMode::Replace {
+                store.check_privilege(
+                    user,
+                    host,
+                    Some(req_db),
+                    Some(stmt.table.table_name()),
+                    Privilege::DELETE,
+                    "DELETE",
+                )?;
+            }
+        }
+
+        // 2. Options (path non-empty/NUL-free, charset, single-char ENCLOSED/ESCAPED BY).
+        let parse_opts = crate::load_data::validate_load_data_options(stmt)?;
+
+        // 3. Target database/table lookup (rejects reserved schemas and views).
+        let (target_db, _storage_key, schema) = self.lookup_table_schema(&stmt.table, false)?;
+
+        // 4. Target column / @user_var list and SET assignments validation.
+        let mut insert_col_indices: Vec<usize> = Vec::new();
+        let mut target_slots: Vec<LoadDataSlot> = Vec::new();
+        let mut seen_target_cols: HashSet<usize> = HashSet::new();
+        if stmt.targets.is_empty() {
+            for idx in 0..schema.columns.len() {
+                insert_col_indices.push(idx);
+                target_slots.push(LoadDataSlot::ColSlot(idx));
+            }
+        } else {
+            for target in &stmt.targets {
+                match target {
+                    LoadDataTarget::Column(ident) => {
+                        let (col_idx, _) =
+                            schema.find_column(ident.name.as_ref()).ok_or_else(|| {
+                                SqlError::unknown_column(
+                                    ident.name.as_ref(),
+                                    "field list",
+                                    Some(ident.span),
+                                )
+                            })?;
+                        if !seen_target_cols.insert(col_idx) {
+                            return Err(SqlError::duplicate_insert_column(
+                                ident.name.as_ref(),
+                                Some(ident.span),
+                            ));
+                        }
+                        let slot = insert_col_indices.len();
+                        insert_col_indices.push(col_idx);
+                        target_slots.push(LoadDataSlot::ColSlot(slot));
+                    }
+                    LoadDataTarget::UserVar(name, _) => {
+                        target_slots.push(LoadDataSlot::UserVar(name.to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+
+        let mut seen_set_cols: HashSet<usize> = HashSet::new();
+        let mut set_slots: Vec<(usize, usize)> = Vec::with_capacity(stmt.set_assignments.len());
+        let mut eval_ctx = self.make_eval_ctx();
+        eval_ctx.dml_target_db = Some(target_db.as_str());
+        for assign in &stmt.set_assignments {
+            let (col_idx, _) =
+                schema
+                    .find_column(assign.column.name.as_ref())
+                    .ok_or_else(|| {
+                        SqlError::unknown_column(
+                            assign.column.name.as_ref(),
+                            "field list",
+                            Some(assign.column.span),
+                        )
+                    })?;
+            if !seen_set_cols.insert(col_idx) {
+                return Err(SqlError::duplicate_insert_column(
+                    assign.column.name.as_ref(),
+                    Some(assign.column.span),
+                ));
+            }
+            if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+                validate_single_table_expr(
+                    &assign.value,
+                    Some(&schema),
+                    eval_ctx,
+                    &[],
+                    "field list",
+                )?;
+            }
+            let slot = if let Some(existing) = insert_col_indices.iter().position(|&c| c == col_idx)
+            {
+                existing
+            } else {
+                let s = insert_col_indices.len();
+                insert_col_indices.push(col_idx);
+                s
+            };
+            set_slots.push((col_idx, slot));
+        }
+
+        let insert_mode = match stmt.duplicate_mode {
+            LoadDataDuplicateMode::Replace => InsertMode::Replace,
+            LoadDataDuplicateMode::Ignore => InsertMode::Ignore,
+            // MySQL 8.4: LOCAL defaults to IGNORE on duplicate keys; server-side defaults to strict error.
+            LoadDataDuplicateMode::Default if stmt.local => InsertMode::Ignore,
+            LoadDataDuplicateMode::Default => InsertMode::Normal,
+        };
+
+        // An empty INSERT target list denotes all columns. A variable-only load
+        // must therefore materialize the default row explicitly.
+        if insert_col_indices.is_empty() {
+            insert_col_indices.extend(0..schema.columns.len());
+        } else if !set_slots.is_empty() {
+            // Carry omitted dynamic defaults through INSERT so SET observes
+            // exactly the timestamp that will be stored.
+            for (idx, col) in schema.columns.iter().enumerate() {
+                if col.default_current_timestamp && !insert_col_indices.contains(&idx) {
+                    insert_col_indices.push(idx);
+                }
+            }
+        }
+        Ok(ValidatedLoadDataPlan {
+            target_db,
+            parse_opts,
+            schema,
+            insert_col_indices,
+            target_slots,
+            set_slots,
+            insert_mode,
+        })
+    }
+
+    fn execute_load_data_bytes_inner(
+        &mut self,
+        stmt: &LoadDataStmt<'_>,
+        bytes: &[u8],
+        plan: &ValidatedLoadDataPlan,
+    ) -> Result<QueryOutput, SqlError> {
+        type BuiltLoadRows = (u64, Vec<Vec<Value>>, Vec<WarningEntry>);
+        let prev_user_vars = self.user_vars.borrow().clone();
+        let build_res: Result<BuiltLoadRows, SqlError> = (|| {
+            let mut materialized_rows: Vec<Vec<Value>> = Vec::new();
+            let mut warnings: Vec<WarningEntry> = Vec::new();
+            let mut decoded_bytes: usize = 0;
+            let num_insert_cols = plan.insert_col_indices.len();
+            let file_byte_vars = RefCell::new(HashSet::new());
+            let mut ctx = self.make_eval_ctx();
+            ctx.dml_target_db = Some(&plan.target_db);
+            ctx.file_byte_vars = Some(&file_byte_vars);
+            let now_utc_us = ctx.now_utc_us;
+            let defaults_only = plan.set_slots.is_empty()
+                && plan
+                    .target_slots
+                    .iter()
+                    .all(|s| matches!(s, LoadDataSlot::UserVar(_)));
+            let cancel_flag = self.cancel_flag.clone();
+            // File columns precede SET-only and implicit columns in the plan.
+            let file_columns = plan
+                .target_slots
+                .iter()
+                .filter(|slot| matches!(slot, LoadDataSlot::ColSlot(_)))
+                .count();
+            let total_records = crate::load_data::for_each_load_data_row(
+                bytes,
+                &plan.parse_opts,
+                cancel_flag.as_deref(),
+                crate::load_data::MAX_LOAD_DATA_FIELDS_PER_ROW,
+                crate::load_data::MAX_LOAD_DATA_ROWS,
+                |row_offset, fields| {
+                    ctx.check_cancelled()?;
+                    let row_num = row_offset as usize + 1;
+                    let mut row_vals = vec![Value::Null; num_insert_cols];
+
+                    if fields.len() != plan.target_slots.len() {
+                        let (code, message) = if fields.len() < plan.target_slots.len() {
+                            (
+                                1261,
+                                format!("Row {row_num} doesn't contain data for all columns"),
+                            )
+                        } else {
+                            (
+                                1262,
+                                format!(
+                                    "Row {row_num} was truncated; it contained more data than there were input columns"
+                                ),
+                            )
+                        };
+                        if !stmt.local
+                            && plan.insert_mode != InsertMode::Ignore
+                            && self.config.strict_mode
+                        {
+                            return Err(SqlError::new(
+                                ErrorCategory::TypeError,
+                                code,
+                                "01000",
+                                message,
+                                None,
+                            ));
+                        }
+                        warnings.push(WarningEntry {
+                            level: "Warning",
+                            code,
+                            message,
+                        });
+                    }
+
+                    if defaults_only {
+                        for (idx, value) in row_vals.iter_mut().enumerate() {
+                            *value =
+                                resolve_load_insert_default_value(&plan.schema, idx, now_utc_us)?;
+                        }
+                    }
+                    for (slot_idx, slot) in plan.target_slots.iter().enumerate() {
+                        let val = if slot_idx < fields.len() {
+                            match std::mem::replace(
+                                &mut fields[slot_idx],
+                                crate::load_data::LoadField::Null,
+                            ) {
+                                crate::load_data::LoadField::Null => Value::Null,
+                                crate::load_data::LoadField::Text(s) => Value::Text(s),
+                                crate::load_data::LoadField::Bytes(b) => {
+                                    Value::Bytes(b.into_boxed_slice())
+                                }
+                            }
+                        } else if let LoadDataSlot::ColSlot(col_slot) = slot {
+                            let col_idx = plan.insert_col_indices[*col_slot];
+                            resolve_load_insert_default_value(&plan.schema, col_idx, now_utc_us)?
+                        } else {
+                            Value::Null
+                        };
+                        match slot {
+                            LoadDataSlot::ColSlot(col_slot) => {
+                                let col = &plan.schema.columns[plan.insert_col_indices[*col_slot]];
+                                row_vals[*col_slot] = load_field_for_column(val, col)?;
+                            }
+                            LoadDataSlot::UserVar(var_key) => {
+                                let is_raw = matches!(val, Value::Bytes(_));
+                                ctx.set_user_var(var_key, val);
+                                if is_raw {
+                                    file_byte_vars.borrow_mut().insert(var_key.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    if !plan.set_slots.is_empty() {
+                        // SET expressions see the typed input row and earlier assignments in
+                        // schema order, even if the file lists its fields in a different order.
+                        let mut row: Vec<Value> = (0..plan.schema.columns.len())
+                            .map(|idx| {
+                                plan.schema
+                                    .column_default(idx)
+                                    .cloned()
+                                    .unwrap_or(Value::Null)
+                            })
+                            .collect();
+                        for (pos, &idx) in plan
+                            .insert_col_indices
+                            .iter()
+                            .enumerate()
+                            .skip(file_columns)
+                        {
+                            if plan.schema.columns[idx].default_current_timestamp {
+                                row[idx] = resolve_load_insert_default_value(
+                                    &plan.schema,
+                                    idx,
+                                    now_utc_us,
+                                )?;
+                                row_vals[pos] = row[idx].clone();
+                            }
+                        }
+                        for slot in &plan.target_slots {
+                            if let LoadDataSlot::ColSlot(pos) = slot {
+                                let idx = plan.insert_col_indices[*pos];
+                                row[idx] = load_expression_value(
+                                    &row_vals[*pos],
+                                    &plan.schema.columns[idx],
+                                    row_num,
+                                    self.config.strict_mode,
+                                )?;
+                            }
+                        }
+                        for (assign, &(col_idx, col_slot)) in
+                            stmt.set_assignments.iter().zip(&plan.set_slots)
+                        {
+                            let col = &plan.schema.columns[col_idx];
+                            let value = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+                                resolve_load_insert_default_value(
+                                    &plan.schema,
+                                    col_idx,
+                                    now_utc_us,
+                                )?
+                            } else {
+                                let result = eval_single_table_expr(
+                                    &assign.value,
+                                    Some(&plan.schema),
+                                    Some(&row),
+                                    ctx,
+                                    &[],
+                                    "field list",
+                                )?;
+                                let is_raw = matches!(result, EvalValue::RawStringBytes(_));
+                                let value = result.to_sql_value(assign.value.span)?;
+                                if is_raw {
+                                    load_field_for_column(value, col)?
+                                } else {
+                                    value
+                                }
+                            };
+                            row[col_idx] = load_expression_value(
+                                &value,
+                                col,
+                                row_num,
+                                self.config.strict_mode,
+                            )?;
+                            row_vals[col_slot] = value;
+                        }
+                    }
+
+                    let row_bytes = row_vals
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Value>())
+                        .saturating_add(
+                            row_vals
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Text(s) => s.len(),
+                                    Value::Json(s) => s.len(),
+                                    Value::Enum { label, .. } | Value::Set { label, .. } => {
+                                        label.len()
+                                    }
+                                    Value::Bytes(b) => b.len(),
+                                    _ => 0,
+                                })
+                                .fold(0usize, usize::saturating_add),
+                        );
+                    decoded_bytes = decoded_bytes
+                        .checked_add(row_bytes)
+                        .filter(|&b| b <= crate::load_data::MAX_LOAD_DATA_DECODED_BYTES)
+                        .ok_or_else(|| {
+                            SqlError::new(
+                                ErrorCategory::LimitExceeded,
+                                1153,
+                                "42000",
+                                format!(
+                                    "LOAD DATA decoded payload exceeds maximum of {} bytes",
+                                    crate::load_data::MAX_LOAD_DATA_DECODED_BYTES
+                                ),
+                                None,
+                            )
+                        })?;
+
+                    materialized_rows.push(row_vals);
+                    Ok(())
+                },
+            )?;
+            Ok((total_records, materialized_rows, warnings))
+        })();
+
+        let (total_records, materialized_rows, load_warnings) = match build_res {
+            Ok(triple) => triple,
+            Err(err) => {
+                *self.user_vars.borrow_mut() = prev_user_vars;
+                return Err(err);
+            }
+        };
+
+        if total_records == 0 {
+            self.last_ok_insert_id = 0;
+            self.last_info = Some("Records: 0  Deleted: 0  Skipped: 0  Warnings: 0".to_owned());
+            return Ok(QueryOutput::Exec {
+                matched_rows: 0,
+                changed_rows: 0,
+                affected_rows: 0,
+            });
+        }
+
+        let columns: Vec<Ident<'_>> = plan
+            .insert_col_indices
+            .iter()
+            .map(|&idx| Ident {
+                name: Cow::Owned(plan.schema.columns[idx].name.clone()),
+                quoted: false,
+                span: stmt.table.span(),
+            })
+            .collect();
+        let col_count = columns.len();
+        let synth_insert = InsertStmt {
+            mode: plan.insert_mode,
+            table: stmt.table.clone(),
+            columns,
+            source: InsertSource::Values(Vec::new()),
+            row_alias: None,
+            on_duplicate: Vec::new(),
+        };
+
+        let outcome = match self.exec_insert_outcome(
+            &synth_insert,
+            &[],
+            Some((col_count, materialized_rows)),
+        ) {
+            Ok(o) => o,
+            Err(err) => {
+                *self.user_vars.borrow_mut() = prev_user_vars;
+                return Err(err);
+            }
+        };
+
+        let affected_rows = match outcome.output {
+            QueryOutput::Exec { affected_rows, .. } => affected_rows,
+            _ => unreachable!("INSERT outcome is always QueryOutput::Exec"),
+        };
+        let (deleted, skipped) = match plan.insert_mode {
+            InsertMode::Replace => (affected_rows.saturating_sub(total_records), 0),
+            InsertMode::Ignore => (0, total_records.saturating_sub(affected_rows)),
+            InsertMode::Normal => (0, 0),
+        };
+        let total_warnings = load_warnings.len() + outcome.warnings.len();
+        self.last_warnings.extend(load_warnings);
+        self.last_info = Some(format!(
+            "Records: {total_records}  Deleted: {deleted}  Skipped: {skipped}  Warnings: {total_warnings}"
+        ));
         Ok(outcome.output)
     }
 
@@ -8942,6 +9871,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -9046,6 +9976,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -9185,6 +10116,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -9515,6 +10447,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: Some(meta.db_name.as_str()),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -9732,6 +10665,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -9832,6 +10766,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -9885,6 +10820,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -10548,13 +11484,19 @@ fn show_processlist_columns() -> Vec<ColumnMeta> {
 fn backup_database_columns() -> Vec<ColumnMeta> {
     vec![
         ColumnMeta::new("backup_dir", "", ColumnType::Varchar(512), true, false),
-        ColumnMeta::new("backup_lsn", "", ColumnType::BigInt, false, false),
-        ColumnMeta::new("wal_generation", "", ColumnType::BigInt, false, false),
+        ColumnMeta::new("backup_lsn", "", ColumnType::BigIntUnsigned, false, false),
+        ColumnMeta::new(
+            "wal_generation",
+            "",
+            ColumnType::BigIntUnsigned,
+            false,
+            false,
+        ),
         ColumnMeta::new("timeline_id", "", ColumnType::Varchar(32), false, false),
         ColumnMeta::new("backup_ts_us", "", ColumnType::BigInt, false, false),
-        ColumnMeta::new("total_rows", "", ColumnType::BigInt, true, false),
-        ColumnMeta::new("replayed_txs", "", ColumnType::BigInt, true, false),
-        ColumnMeta::new("duration_ms", "", ColumnType::BigInt, true, false),
+        ColumnMeta::new("total_rows", "", ColumnType::BigIntUnsigned, true, false),
+        ColumnMeta::new("replayed_txs", "", ColumnType::BigIntUnsigned, true, false),
+        ColumnMeta::new("duration_ms", "", ColumnType::BigIntUnsigned, true, false),
     ]
 }
 
@@ -10839,7 +11781,7 @@ fn apply_sysvar_assignment(
             let secs = parse_u64_setting(
                 "innodb_lock_wait_timeout",
                 val,
-                DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
+                cfg.server_lock_wait_timeout_secs,
                 1,
                 1_073_741_824,
                 span,
@@ -10848,7 +11790,14 @@ fn apply_sysvar_assignment(
             Ok(())
         }
         "max_execution_time" => {
-            let ms = parse_u64_setting("max_execution_time", val, 0, 0, u64::MAX, span)?;
+            let ms = parse_u64_setting(
+                "max_execution_time",
+                val,
+                cfg.server_max_execution_time_ms,
+                0,
+                u64::MAX,
+                span,
+            )?;
             cfg.max_execution_time_ms = if ms == 0 { None } else { Some(ms) };
             Ok(())
         }
@@ -10856,7 +11805,7 @@ fn apply_sysvar_assignment(
             let depth = parse_u64_setting(
                 "cte_max_recursion_depth",
                 val,
-                DEFAULT_CTE_MAX_RECURSION_DEPTH as u64,
+                u64::from(cfg.server_cte_max_recursion_depth),
                 0,
                 u64::from(u32::MAX),
                 span,
@@ -10980,10 +11929,13 @@ fn apply_sysvar_assignment(
             cfg.long_query_time_us = parse_long_query_time_us(val, span)?;
             Ok(())
         }
-        // Block O: read-only server-scope variables — never silently ignored (1238/HY000).
-        "slow_query_log" | "slow_query_log_file" => {
-            Err(SqlError::variable_is_readonly(&lower, Some(span)))
-        }
+        // Block O / N1: read-only / global-only server-scope variables — never silently ignored (1238/HY000).
+        "slow_query_log"
+        | "slow_query_log_file"
+        | "max_allowed_packet"
+        | "max_connections"
+        | "local_infile"
+        | "secure_file_priv" => Err(SqlError::variable_is_readonly(&lower, Some(span))),
         "transaction_isolation" | "tx_isolation" => match val {
             ResolvedSetVal::Default => {
                 cfg.isolation_level = IsolationLevel::RepeatableRead;
@@ -11017,6 +11969,80 @@ fn apply_sysvar_assignment(
             )),
         },
         _ => Err(SqlError::unknown_system_variable(var_name, Some(span))),
+    }
+}
+
+#[derive(Debug)]
+enum LoadDataSlot {
+    ColSlot(usize),
+    UserVar(String),
+}
+
+#[derive(Debug)]
+struct ValidatedLoadDataPlan {
+    target_db: String,
+    parse_opts: crate::load_data::LoadDataParseOptions,
+    schema: TableSchema,
+    insert_col_indices: Vec<usize>,
+    target_slots: Vec<LoadDataSlot>,
+    set_slots: Vec<(usize, usize)>,
+    insert_mode: InsertMode,
+}
+
+// Binary input disables file transcoding. Numeric fields still contain decimal
+// digits, not the big-endian integer encoding of a SQL binary literal.
+fn load_field_for_column(value: Value, col: &ColumnDef) -> Result<Value, SqlError> {
+    match value {
+        Value::Bytes(bytes)
+            if !matches!(
+                col.col_type,
+                ColumnType::Blob | ColumnType::Binary(_) | ColumnType::VarBinary(_)
+            ) =>
+        {
+            String::from_utf8(bytes.into_vec())
+                .map(Value::Text)
+                .map_err(|_| {
+                    SqlError::invalid_utf8_string(format!(
+                        "Invalid input for column '{}'",
+                        col.name
+                    ))
+                })
+        }
+        value => Ok(value),
+    }
+}
+
+fn load_expression_value(
+    value: &Value,
+    col: &ColumnDef,
+    row: usize,
+    strict: bool,
+) -> Result<Value, SqlError> {
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+    coerce_for_column(sql_value_to_eval_value(value.clone()), col, row, strict)
+}
+
+fn resolve_load_insert_default_value(
+    schema: &TableSchema,
+    col_idx: usize,
+    now_utc_us: i64,
+) -> Result<Value, SqlError> {
+    let col = &schema.columns[col_idx];
+    if col.auto_increment {
+        Ok(Value::Null)
+    } else if col.default_current_timestamp {
+        Ok(Value::DateTime(truncate_datetime_us_to_fsp(
+            now_utc_us,
+            col.default_current_timestamp_fsp,
+        )))
+    } else if let Some(def) = schema.column_default(col_idx) {
+        Ok(def.clone())
+    } else if !col.not_null {
+        Ok(Value::Null)
+    } else {
+        Err(SqlError::missing_required_field(&col.name))
     }
 }
 
@@ -18381,6 +19407,7 @@ fn stage_and_validate_insert_rows(
         }
         PreparedInsertInput::Materialized { rows, .. } => {
             for (row_offset, vals) in rows.into_iter().enumerate() {
+                ctx.check_cancelled()?;
                 let row_num = row_offset + 1;
                 if vals.len() != target_indices.len() {
                     return Err(SqlError::column_count_mismatch(row_num));
@@ -18465,6 +19492,7 @@ fn exec_insert_in_memory(
     stmt: &InsertStmt<'_>,
     params: &[Value],
     user_filter: Option<UserTableFilter<'_>>,
+    pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
 ) -> Result<InsertOutcome, SqlError> {
     if stmt.mode == InsertMode::Replace && !stmt.on_duplicate.is_empty() {
         return Err(SqlError::syntax(
@@ -18519,37 +19547,42 @@ fn exec_insert_in_memory(
     };
 
     // Materialize INSERT ... SELECT rows BEFORE mutating target table so self-inserts read a clean snapshot.
-    let input = match &stmt.source {
-        InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
-        InsertSource::Query(query) => {
-            let needs_is = query_body_references_info_schema(query, ctx.config.database.as_deref());
-            let info_tables = build_in_memory_info_schema_opt(
-                needs_is,
-                tables,
-                views,
-                databases,
-                db_collations,
-                default_db,
-                Some(ctx),
-                user_filter,
-                true,
-            );
-            let mut qs = QueryStore::InMemory {
-                tables,
-                views,
-                databases,
-                default_db,
-                snapshot: None,
-                virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
-            };
-            let QueryOutput::Rows { columns, rows } =
-                execute_query_body(&mut qs, query, ctx, params)?
-            else {
-                unreachable!("QueryBody always returns QueryOutput::Rows");
-            };
-            PreparedInsertInput::Materialized {
-                column_count: columns.len(),
-                rows,
+    let input = if let Some((column_count, rows)) = pre_materialized {
+        PreparedInsertInput::Materialized { column_count, rows }
+    } else {
+        match &stmt.source {
+            InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
+            InsertSource::Query(query) => {
+                let needs_is =
+                    query_body_references_info_schema(query, ctx.config.database.as_deref());
+                let info_tables = build_in_memory_info_schema_opt(
+                    needs_is,
+                    tables,
+                    views,
+                    databases,
+                    db_collations,
+                    default_db,
+                    Some(ctx),
+                    user_filter,
+                    true,
+                );
+                let mut qs = QueryStore::InMemory {
+                    tables,
+                    views,
+                    databases,
+                    default_db,
+                    snapshot: None,
+                    virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+                };
+                let QueryOutput::Rows { columns, rows } =
+                    execute_query_body(&mut qs, query, ctx, params)?
+                else {
+                    unreachable!("QueryBody always returns QueryOutput::Rows");
+                };
+                PreparedInsertInput::Materialized {
+                    column_count: columns.len(),
+                    rows,
+                }
             }
         }
     };
@@ -19374,6 +20407,7 @@ fn exec_insert_upsert_in_memory(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_insert_persistent(
     store: &mut PersistentStore,
     overlay: &mut TxOverlay,
@@ -19382,6 +20416,7 @@ fn exec_insert_persistent(
     stmt: &InsertStmt<'_>,
     params: &[Value],
     user_filter: Option<UserTableFilter<'_>>,
+    pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
 ) -> Result<InsertOutcome, SqlError> {
     if stmt.mode == InsertMode::Replace && !stmt.on_duplicate.is_empty() {
         return Err(SqlError::syntax(
@@ -19448,32 +20483,37 @@ fn exec_insert_persistent(
     };
 
     // Materialize INSERT ... SELECT rows BEFORE mutating target table so self-inserts read a clean snapshot.
-    let input = match &stmt.source {
-        InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
-        InsertSource::Query(query) => {
-            let needs_is = query_body_references_info_schema(query, ctx.config.database.as_deref());
-            let info_tables = build_persistent_info_schema_opt(
-                needs_is,
-                store,
-                Some(&*overlay),
-                Some(ctx),
-                user_filter,
-                true,
-            )?;
-            let mut qs = QueryStore::Persistent {
-                store,
-                overlay: Some(&*overlay),
-                snapshot: None,
-                virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
-            };
-            let QueryOutput::Rows { columns, rows } =
-                execute_query_body(&mut qs, query, ctx, params)?
-            else {
-                unreachable!("QueryBody always returns QueryOutput::Rows");
-            };
-            PreparedInsertInput::Materialized {
-                column_count: columns.len(),
-                rows,
+    let input = if let Some((column_count, rows)) = pre_materialized {
+        PreparedInsertInput::Materialized { column_count, rows }
+    } else {
+        match &stmt.source {
+            InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
+            InsertSource::Query(query) => {
+                let needs_is =
+                    query_body_references_info_schema(query, ctx.config.database.as_deref());
+                let info_tables = build_persistent_info_schema_opt(
+                    needs_is,
+                    store,
+                    Some(&*overlay),
+                    Some(ctx),
+                    user_filter,
+                    true,
+                )?;
+                let mut qs = QueryStore::Persistent {
+                    store,
+                    overlay: Some(&*overlay),
+                    snapshot: None,
+                    virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+                };
+                let QueryOutput::Rows { columns, rows } =
+                    execute_query_body(&mut qs, query, ctx, params)?
+                else {
+                    unreachable!("QueryBody always returns QueryOutput::Rows");
+                };
+                PreparedInsertInput::Materialized {
+                    column_count: columns.len(),
+                    rows,
+                }
             }
         }
     };
@@ -22808,6 +23848,7 @@ fn exec_insert_concurrent(
     stmt: &InsertStmt<'_>,
     params: &[Value],
     user_filter: Option<UserTableFilter<'_>>,
+    pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
 ) -> Result<InsertOutcome, SqlError> {
     if stmt.mode == InsertMode::Replace && !stmt.on_duplicate.is_empty() {
         return Err(SqlError::syntax(
@@ -22847,61 +23888,65 @@ fn exec_insert_concurrent(
 
     // Materialize INSERT ... SELECT via the session's MVCC read-view + tx.write_buf BEFORE
     // acquiring any L1 target row/unique locks (preserving strict L0 -> L1 -> L2 ordering).
-    let input = match &stmt.source {
-        InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
-        InsertSource::Query(query) => {
-            let mut table_refs = Vec::new();
-            collect_query_table_refs(query, &mut table_refs);
-            let out = if table_refs.is_empty() {
-                let empty = BTreeMap::new();
-                let empty_dbs = BTreeSet::new();
-                let mut qs = QueryStore::InMemory {
-                    tables: &empty,
-                    views: None,
-                    databases: &empty_dbs,
-                    default_db: None,
-                    snapshot: None,
-                    virtual_schemas: make_virtual_schemas(None, user_filter),
-                };
-                execute_query_body(&mut qs, query, ctx, params)?
-            } else {
-                let needs_is =
-                    refs_direct_virtual_needs(&table_refs, ctx.config.database.as_deref()).info;
-                let stmt_rv: Option<ReadViewGuard> = if !tx.is_autocommit
-                    && ctx.config.isolation_level == IsolationLevel::RepeatableRead
-                {
-                    if tx.read_view.is_none() {
-                        tx.read_view = Some(sc.mvcc().register_snapshot());
-                    }
-                    None
+    let input = if let Some((column_count, rows)) = pre_materialized {
+        PreparedInsertInput::Materialized { column_count, rows }
+    } else {
+        match &stmt.source {
+            InsertSource::Values(rows) => PreparedInsertInput::Values(rows),
+            InsertSource::Query(query) => {
+                let mut table_refs = Vec::new();
+                collect_query_table_refs(query, &mut table_refs);
+                let out = if table_refs.is_empty() {
+                    let empty = BTreeMap::new();
+                    let empty_dbs = BTreeSet::new();
+                    let mut qs = QueryStore::InMemory {
+                        tables: &empty,
+                        views: None,
+                        databases: &empty_dbs,
+                        default_db: None,
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(None, user_filter),
+                    };
+                    execute_query_body(&mut qs, query, ctx, params)?
                 } else {
-                    Some(sc.mvcc().register_snapshot())
+                    let needs_is =
+                        refs_direct_virtual_needs(&table_refs, ctx.config.database.as_deref()).info;
+                    let stmt_rv: Option<ReadViewGuard> = if !tx.is_autocommit
+                        && ctx.config.isolation_level == IsolationLevel::RepeatableRead
+                    {
+                        if tx.read_view.is_none() {
+                            tx.read_view = Some(sc.mvcc().register_snapshot());
+                        }
+                        None
+                    } else {
+                        Some(sc.mvcc().register_snapshot())
+                    };
+                    let snap_seq = stmt_rv
+                        .as_ref()
+                        .or(tx.read_view.as_ref())
+                        .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
+                    let snap_ctx = SnapshotReadCtx {
+                        mvcc: sc.mvcc(),
+                        snap_seq,
+                        write_buf: Some(&tx.write_buf),
+                    };
+                    let mut cat = sc.lock();
+                    with_catalog_query_store(
+                        &mut cat,
+                        Some(snap_ctx),
+                        needs_is,
+                        user_filter,
+                        Some(ctx),
+                        |qs| execute_query_body(qs, query, ctx, params),
+                    )?
                 };
-                let snap_seq = stmt_rv
-                    .as_ref()
-                    .or(tx.read_view.as_ref())
-                    .map_or_else(|| sc.mvcc().visible_seq(), ReadViewGuard::snap_seq);
-                let snap_ctx = SnapshotReadCtx {
-                    mvcc: sc.mvcc(),
-                    snap_seq,
-                    write_buf: Some(&tx.write_buf),
+                let QueryOutput::Rows { columns, rows } = out else {
+                    unreachable!("QueryBody always returns QueryOutput::Rows");
                 };
-                let mut cat = sc.lock();
-                with_catalog_query_store(
-                    &mut cat,
-                    Some(snap_ctx),
-                    needs_is,
-                    user_filter,
-                    Some(ctx),
-                    |qs| execute_query_body(qs, query, ctx, params),
-                )?
-            };
-            let QueryOutput::Rows { columns, rows } = out else {
-                unreachable!("QueryBody always returns QueryOutput::Rows");
-            };
-            PreparedInsertInput::Materialized {
-                column_count: columns.len(),
-                rows,
+                PreparedInsertInput::Materialized {
+                    column_count: columns.len(),
+                    rows,
+                }
             }
         }
     };

@@ -10,8 +10,9 @@ use rustsql::protocol::{
     CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
     CLIENT_SESSION_TRACK, CLIENT_SSL, CLIENT_TRANSACTIONS, CLIENT_ZSTD_COMPRESSION_ALGORITHM,
     COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, FIELD_FLAG_BINARY, FIELD_FLAG_NOT_NULL,
-    FIELD_FLAG_NUM, FIELD_FLAG_PRI_KEY, SERVER_CAPABILITIES, SERVER_STATUS_AUTOCOMMIT,
-    compute_caching_sha2_scramble, read_lenenc_int, read_packet, write_lenenc_int, write_packet,
+    FIELD_FLAG_NUM, FIELD_FLAG_PRI_KEY, SERVER_CAPABILITIES, SERVER_MORE_RESULTS_EXISTS,
+    SERVER_STATUS_AUTOCOMMIT, compute_caching_sha2_scramble, read_lenenc_int, read_packet,
+    write_lenenc_int, write_packet,
 };
 use rustsql::{
     LoopbackServer, MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_VAR_STRING, SERVER_VERSION,
@@ -782,8 +783,38 @@ fn wire_rejects_unsupported_capabilities_and_commands_cleanly() {
         );
     }
 
-    // Even when a client sets CLIENT_MULTI_STATEMENTS (like Oracle mysql.exe 8.4.9 does),
-    // the server does NOT negotiate it and strictly rejects multi-statement COM_QUERY payloads.
+    // 1. Unnegotiated client (no CLIENT_MULTI_STATEMENTS) keeps negotiated bit cleared and
+    // strictly rejects multi-statement COM_QUERY payloads with 1064 / 42000 (SQLi defense).
+    let mut single_client = WireClient::connect(
+        port,
+        "lab",
+        "pw123",
+        Some("lab_db"),
+        default_client_caps(false, true),
+    )
+    .unwrap();
+    assert!(matches!(
+        single_client.query("SELECT 1; SELECT 2;"),
+        WireResponse::Err {
+            errno: 1064,
+            ref sqlstate,
+            ..
+        } if sqlstate == "42000"
+    ));
+    let snap = server.telemetry().snapshot();
+    let single_entry = snap.connections.last().unwrap();
+    assert_eq!(
+        single_entry.client_capabilities & CLIENT_MULTI_STATEMENTS,
+        0
+    );
+    assert_eq!(
+        single_entry.negotiated_capabilities & CLIENT_MULTI_STATEMENTS,
+        0
+    );
+    single_client.quit();
+
+    // 2. Negotiated client (with CLIENT_MULTI_STATEMENTS) receives both resultsets with
+    // continuous wrapping sequence numbers and SERVER_MORE_RESULTS_EXISTS on the first terminator.
     let mut multi_client = WireClient::connect(
         port,
         "lab",
@@ -792,18 +823,48 @@ fn wire_rejects_unsupported_capabilities_and_commands_cleanly() {
         default_client_caps(false, true) | CLIENT_MULTI_STATEMENTS,
     )
     .unwrap();
-    assert!(matches!(
-        multi_client.query("SELECT 1; SELECT 2;"),
-        WireResponse::Err {
-            errno: 1064,
-            ref sqlstate,
-            ..
-        } if sqlstate == "42000"
-    ));
-    let snap = server.telemetry().snapshot();
-    let multi_entry = snap.connections.last().unwrap();
+    let mut cmd = vec![COM_QUERY];
+    cmd.extend_from_slice(b"SELECT 1; SELECT 2;");
+    write_packet(&mut multi_client.stream, 0, &cmd).unwrap();
+    multi_client.stream.flush().unwrap();
+    let mut expected_seq = 1u8;
+    let mut read_next_rs = |expected_val: &str| -> u16 {
+        let (s, cnt_pkt) = read_packet(&mut multi_client.stream, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s, expected_seq);
+        expected_seq = expected_seq.wrapping_add(1);
+        let mut p = 0;
+        assert_eq!(read_lenenc_int(&cnt_pkt, &mut p).unwrap(), 1);
+        let (s, _col_pkt) = read_packet(&mut multi_client.stream, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s, expected_seq);
+        expected_seq = expected_seq.wrapping_add(1);
+        let (s, row_pkt) = read_packet(&mut multi_client.stream, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s, expected_seq);
+        expected_seq = expected_seq.wrapping_add(1);
+        let mut rp = 0;
+        assert_eq!(read_lenenc_str(&row_pkt, &mut rp), expected_val);
+        let (s, term_pkt) = read_packet(&mut multi_client.stream, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s, expected_seq);
+        expected_seq = expected_seq.wrapping_add(1);
+        assert_eq!(term_pkt[0], 0xFE);
+        // DEPRECATE_EOF OK terminator: [0xFE][0x00][0x00][status:2][warnings:2].
+        u16::from_le_bytes([term_pkt[3], term_pkt[4]])
+    };
+    let st1 = read_next_rs("1");
+    let st2 = read_next_rs("2");
+    assert_ne!(st1 & SERVER_MORE_RESULTS_EXISTS, 0);
+    assert_eq!(st2 & SERVER_MORE_RESULTS_EXISTS, 0);
+    let snap2 = server.telemetry().snapshot();
+    let multi_entry = snap2.connections.last().unwrap();
     assert_ne!(multi_entry.client_capabilities & CLIENT_MULTI_STATEMENTS, 0);
-    assert_eq!(
+    assert_ne!(
         multi_entry.negotiated_capabilities & CLIENT_MULTI_STATEMENTS,
         0
     );

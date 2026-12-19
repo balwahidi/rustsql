@@ -42,6 +42,7 @@ pub const PERF_SCHEMA_TABLES: &[&str] = &[
     "data_locks",
     "events_statements_summary_by_digest",
     "global_status",
+    "persisted_variables",
     "rustsql_storage_metrics",
     "session_status",
 ];
@@ -419,6 +420,14 @@ pub fn performance_schema_table_schema(table_name: &str) -> Option<TableSchema> 
                 ("VARIABLE_VALUE", ColumnType::Varchar(1024), 0, false),
             ],
         ))
+    } else if table_name.eq_ignore_ascii_case("persisted_variables") {
+        Some(make_perf_schema(
+            "persisted_variables",
+            &[
+                ("VARIABLE_NAME", ColumnType::Varchar(64), 0, true),
+                ("VARIABLE_VALUE", ColumnType::Varchar(1024), 0, false),
+            ],
+        ))
     } else if table_name.eq_ignore_ascii_case("rustsql_storage_metrics") {
         Some(make_perf_schema(
             "rustsql_storage_metrics",
@@ -434,7 +443,7 @@ pub fn performance_schema_table_schema(table_name: &str) -> Option<TableSchema> 
     }
 }
 
-/// Builds empty schema-only `Table` stubs for all six `performance_schema` tables (zero row
+/// Builds empty schema-only `Table` stubs for all seven `performance_schema` tables (zero row
 /// materialization, zero lock acquisition — used for `PREPARE` / validation).
 pub fn build_performance_schema_empty_tables() -> BTreeMap<String, Table> {
     let mut out = BTreeMap::new();
@@ -682,8 +691,8 @@ fn storage_metric_rows(snap: &StorageStatusSnapshot) -> Vec<Vec<Value>> {
     rows
 }
 
-/// Materializes all six `performance_schema` virtual tables from live observability and storage
-/// state. Callers must enforce `SUPER` / admin access upstream (and set
+/// Materializes all seven `performance_schema` virtual tables from live observability, runtime
+/// config, and storage state. Callers must enforce `SUPER` / admin access upstream (and set
 /// `VirtualSchemas::perf_schema_denied` for unprivileged sessions).
 ///
 /// Lock safety: skips acquiring `L2` (`SharedCatalog::lock`) completely whenever both
@@ -691,6 +700,7 @@ fn storage_metric_rows(snap: &StorageStatusSnapshot) -> Vec<Vec<Value>> {
 pub fn build_performance_schema_tables(
     counters: &SessionStatusCounters,
     obs: Option<&ObservabilityRegistry>,
+    runtime_cfg: Option<&crate::runtime_config::RuntimeConfig>,
     shared_cat: Option<&SharedCatalog>,
     owned_cat: Option<&Catalog>,
 ) -> BTreeMap<String, Table> {
@@ -819,7 +829,19 @@ pub fn build_performance_schema_tables(
         build_virtual_table("session_status", session_rows),
     );
 
-    // 6. rustsql_storage_metrics (works uniformly for both Shared and Owned catalogs).
+    // 6. persisted_variables (Block N1, SUPER-only via perf_schema_denied).
+    let persisted_rows = runtime_cfg
+        .map(crate::runtime_config::RuntimeConfig::snapshot_persisted_variables)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(n, v)| vec![Value::Text(n), Value::Text(v)])
+        .collect();
+    out.insert(
+        "persisted_variables".to_owned(),
+        build_virtual_table("persisted_variables", persisted_rows),
+    );
+
+    // 7. rustsql_storage_metrics (works uniformly for both Shared and Owned catalogs).
     let storage = match (shared_cat, owned_cat) {
         (Some(sc), _) => collect_storage_status_shared(sc),
         (None, Some(cat)) => collect_storage_status_owned(cat),
@@ -842,7 +864,7 @@ mod tests {
         assert_eq!(INFO_SCHEMA_TABLES.len(), 13);
         assert!(INFO_SCHEMA_TABLES.windows(2).all(|w| w[0] < w[1]));
 
-        assert_eq!(PERF_SCHEMA_TABLES.len(), 6);
+        assert_eq!(PERF_SCHEMA_TABLES.len(), 7);
         assert!(PERF_SCHEMA_TABLES.windows(2).all(|w| w[0] < w[1]));
 
         for &name in PERF_SCHEMA_TABLES {
@@ -932,7 +954,7 @@ mod tests {
         // Hold L2 on this same thread: if build_performance_schema_tables tried to lock L2
         // when there are no active locks or lock waits, this would deadlock.
         let _hold_l2 = sc.lock();
-        let tables = build_performance_schema_tables(&counters, Some(&obs), Some(&sc), None);
+        let tables = build_performance_schema_tables(&counters, Some(&obs), None, Some(&sc), None);
         assert_eq!(tables.len(), PERF_SCHEMA_TABLES.len());
         assert!(tables["rustsql_storage_metrics"].row_count() > 0);
         assert!(tables["global_status"].row_count() > 20);
@@ -943,7 +965,7 @@ mod tests {
     fn build_performance_schema_works_for_owned_catalog() {
         let cat = Catalog::new();
         let counters = SessionStatusCounters::new();
-        let tables = build_performance_schema_tables(&counters, None, None, Some(&cat));
+        let tables = build_performance_schema_tables(&counters, None, None, None, Some(&cat));
         assert_eq!(tables.len(), PERF_SCHEMA_TABLES.len());
         assert!(tables["rustsql_storage_metrics"].row_count() > 0);
         assert_eq!(tables["data_locks"].row_count(), 0);
