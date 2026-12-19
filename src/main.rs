@@ -972,7 +972,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::KillConnection { .. }
         | Statement::BackupDatabase { .. }
         | Statement::LoadData(_)
-        | Statement::ResetPersist { .. } => false,
+        | Statement::ResetPersist { .. }
+        | Statement::AnalyzeTable { .. } => false,
     }
 }
 

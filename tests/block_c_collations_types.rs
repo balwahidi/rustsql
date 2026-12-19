@@ -1383,8 +1383,11 @@ fn legacy_v7_catalog_upgrade_preserves_utf8mb4_bin_and_digests() {
         let mut hdr = PageHeader::decode(&cat_page, cat_pid).unwrap();
         let old_len = hdr.aux0 as usize;
         let payload = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 9);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes());
+        // Strip V9 trailing empty table_stats count (4B) -> V8 payload.
+        let v8_len = old_len - 4;
+        assert_eq!(&payload[v8_len - 4..v8_len], &0u32.to_le_bytes());
 
         let mut p = 4usize;
         assert_eq!(u32::from_le_bytes(payload[p..p + 4].try_into().unwrap()), 1);
@@ -1397,7 +1400,7 @@ fn legacy_v7_catalog_upgrade_preserves_utf8mb4_bin_and_digests() {
         p += 2;
         assert_eq!(col_cnt, 2);
 
-        let mut v7 = Vec::with_capacity(old_len);
+        let mut v7 = Vec::with_capacity(v8_len);
         v7.extend_from_slice(&7u32.to_le_bytes());
         let mut cursor = 4usize;
         for _ in 0..col_cnt {
@@ -1408,7 +1411,7 @@ fn legacy_v7_catalog_upgrade_preserves_utf8mb4_bin_and_digests() {
             cursor = p;
         }
         // V7 tail for 1 table, 0 checks, 0 pending_drops, default db block (16B), 0 views = 24B after table_coll.
-        let v7_tail_end = old_len - 4;
+        let v7_tail_end = v8_len - 4;
         let tbl_coll_pos = v7_tail_end - 24 - 2;
         v7.extend_from_slice(&payload[cursor..tbl_coll_pos]);
         assert_eq!(

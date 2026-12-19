@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::catalog::ViewDef;
 use crate::collation::Collation;
+use crate::stats::TableStats;
 use crate::storage::CatalogEntry;
 use crate::storage::format::{
     INVALID_PAGE_ID, PAGE_SIZE, PageHeader, PageType, StorageError, Superblock,
@@ -154,6 +155,7 @@ struct StatementSavepoint {
     prev_views: Arc<BTreeMap<String, ViewDef>>,
     prev_databases: Arc<BTreeSet<String>>,
     prev_database_collations: Arc<BTreeMap<String, Collation>>,
+    prev_table_stats: Arc<BTreeMap<String, TableStats>>,
     prev_default_db: Option<String>,
     prev_databases_explicit: bool,
     prev_pending_drops: Vec<u32>,
@@ -176,6 +178,7 @@ pub struct OverlaySavepoint {
     staged_views: Arc<BTreeMap<String, ViewDef>>,
     staged_databases: Arc<BTreeSet<String>>,
     staged_database_collations: Arc<BTreeMap<String, Collation>>,
+    staged_table_stats: Arc<BTreeMap<String, TableStats>>,
     staged_default_db: Option<String>,
     staged_databases_explicit: bool,
     staged_pending_drops: Vec<u32>,
@@ -195,6 +198,7 @@ pub struct TxOverlay {
     pub staged_views: Arc<BTreeMap<String, ViewDef>>,
     pub staged_databases: Arc<BTreeSet<String>>,
     pub staged_database_collations: Arc<BTreeMap<String, Collation>>,
+    pub staged_table_stats: Arc<BTreeMap<String, TableStats>>,
     pub staged_default_db: Option<String>,
     pub staged_databases_explicit: bool,
     pub staged_pending_drops: Vec<u32>,
@@ -213,6 +217,7 @@ impl TxOverlay {
         base_views: Arc<BTreeMap<String, ViewDef>>,
         base_databases: Arc<BTreeSet<String>>,
         base_database_collations: Arc<BTreeMap<String, Collation>>,
+        base_table_stats: Arc<BTreeMap<String, TableStats>>,
         base_default_db: Option<String>,
         base_databases_explicit: bool,
         base_pending_drops: Vec<u32>,
@@ -227,6 +232,7 @@ impl TxOverlay {
             staged_views: base_views,
             staged_databases: base_databases,
             staged_database_collations: base_database_collations,
+            staged_table_stats: base_table_stats,
             staged_default_db: base_default_db,
             staged_databases_explicit: base_databases_explicit,
             staged_pending_drops: base_pending_drops,
@@ -254,6 +260,7 @@ impl TxOverlay {
             prev_views: Arc::clone(&self.staged_views),
             prev_databases: Arc::clone(&self.staged_databases),
             prev_database_collations: Arc::clone(&self.staged_database_collations),
+            prev_table_stats: Arc::clone(&self.staged_table_stats),
             prev_default_db: self.staged_default_db.clone(),
             prev_databases_explicit: self.staged_databases_explicit,
             prev_pending_drops: self.staged_pending_drops.clone(),
@@ -290,6 +297,7 @@ impl TxOverlay {
         self.staged_views = sp.prev_views;
         self.staged_databases = sp.prev_databases;
         self.staged_database_collations = sp.prev_database_collations;
+        self.staged_table_stats = sp.prev_table_stats;
         self.staged_default_db = sp.prev_default_db;
         self.staged_databases_explicit = sp.prev_databases_explicit;
         self.staged_pending_drops = sp.prev_pending_drops;
@@ -316,6 +324,7 @@ impl TxOverlay {
             staged_views: Arc::clone(&self.staged_views),
             staged_databases: Arc::clone(&self.staged_databases),
             staged_database_collations: Arc::clone(&self.staged_database_collations),
+            staged_table_stats: Arc::clone(&self.staged_table_stats),
             staged_default_db: self.staged_default_db.clone(),
             staged_databases_explicit: self.staged_databases_explicit,
             staged_pending_drops: self.staged_pending_drops.clone(),
@@ -334,6 +343,7 @@ impl TxOverlay {
         self.staged_views = Arc::clone(&sp.staged_views);
         self.staged_databases = Arc::clone(&sp.staged_databases);
         self.staged_database_collations = Arc::clone(&sp.staged_database_collations);
+        self.staged_table_stats = Arc::clone(&sp.staged_table_stats);
         self.staged_default_db = sp.staged_default_db.clone();
         self.staged_databases_explicit = sp.staged_databases_explicit;
         self.staged_pending_drops = sp.staged_pending_drops.clone();

@@ -31,13 +31,14 @@ use crate::catalog::{
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
-    BoundTableSource, DmlSubqueryCache, EvalCtx, EvalValue, QueryScope, QueryStore,
-    SnapshotReadCtx, VirtualSchemas, check_constraint_references_column, coerce_for_column,
-    eval_check_constraints, eval_keyed_join_with_store, eval_multi_table_expr_with_cache,
-    eval_scalar_expr_with_store, eval_single_table_expr, eval_single_table_expr_with_alias,
-    eval_single_table_where_with_alias, eval_single_table_where_with_cache_and_alias,
-    eval_upsert_expr, execute_explain_with_options, execute_query_body, execute_select,
-    execute_select_from_locked_rows, execute_union, expr_has_subquery,
+    BoundTableSource, CachedSelectTemplate, DmlSubqueryCache, EvalCtx, EvalValue, QueryScope,
+    QueryStore, SnapshotReadCtx, VirtualSchemas, check_constraint_references_column,
+    classify_param_shapes, coerce_for_column, eval_check_constraints, eval_keyed_join_with_store,
+    eval_multi_table_expr_with_cache, eval_scalar_expr_with_store, eval_single_table_expr,
+    eval_single_table_expr_with_alias, eval_single_table_where_with_alias,
+    eval_single_table_where_with_cache_and_alias, eval_upsert_expr, execute_explain_with_options,
+    execute_query_body, execute_select, execute_select_from_locked_rows,
+    execute_select_with_template, execute_union, expr_has_subquery,
     freeze_view_definition_wildcards, infer_view_columns, materialize_ctes_for_select,
     project_locked_rows, rewrite_check_constraint_column, rewrite_check_constraint_table,
     sort_keyed_join_rows_for_select, sql_like_match, try_execute_select_wire_text,
@@ -51,6 +52,11 @@ use crate::parser::{
     parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
 };
 pub use crate::perf_schema::SessionStatusCounters;
+use crate::spill::{
+    DEFAULT_MAX_SPILL_BYTES, DEFAULT_SORT_BUFFER_SIZE, DEFAULT_TMP_TABLE_SIZE,
+    MAX_SORT_BUFFER_SIZE, MAX_TMP_TABLE_SIZE, MIN_SORT_BUFFER_SIZE, MIN_TMP_TABLE_SIZE, SpillArena,
+};
+use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
 use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix, next_prefix_key};
 use crate::storage::lock_mgr::{
     AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, SchemaReadGuard, TryLockResult,
@@ -122,6 +128,87 @@ impl VirtualSchemaNeeds {
     #[inline]
     fn both(self) -> bool {
         self.info && self.perf
+    }
+}
+
+fn analyze_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta::new("Table", "", ColumnType::Varchar(256), true, false),
+        ColumnMeta::new("Op", "", ColumnType::Varchar(32), true, false),
+        ColumnMeta::new("Msg_type", "", ColumnType::Varchar(32), true, false),
+        ColumnMeta::new("Msg_text", "", ColumnType::Varchar(256), true, false),
+    ]
+}
+
+/// Sample in physical row order, retaining at most MAX_STATS_SAMPLE_ROWS
+/// decoded rows. Both passes run under the same catalog snapshot.
+fn analyze_sample(
+    cat: &mut Catalog,
+    key: &str,
+    schema: &TableSchema,
+    check: &impl Fn() -> Result<(), SqlError>,
+) -> Result<(Vec<Vec<Value>>, u64), SqlError> {
+    use crate::storage::{btree::BTree, format::decode_row};
+    check()?;
+    if let Some(store) = cat.persistent_store_mut() {
+        let root = store
+            .get_entry(key)
+            .ok_or_else(|| SqlError::storage("missing ANALYZE table"))?
+            .root_page_id;
+        let mut total = 0usize;
+        let mut interrupted = None;
+        BTree::visit_range(store.pager_mut(), root, None, true, None, true, |_, _| {
+            total += 1;
+            if total.is_multiple_of(256) {
+                interrupted = check().err();
+            }
+            Ok(interrupted.is_none())
+        })?;
+        if let Some(err) = interrupted {
+            return Err(err);
+        }
+        let indices = select_sample_indices(total);
+        let mut rows = Vec::with_capacity(indices.len());
+        let mut pos = 0;
+        BTree::visit_range(
+            store.pager_mut(),
+            root,
+            None,
+            true,
+            None,
+            true,
+            |_, bytes| {
+                if indices.get(rows.len()) == Some(&pos) {
+                    rows.push(decode_row(bytes, &schema.columns)?);
+                }
+                pos += 1;
+                if pos.is_multiple_of(256) {
+                    interrupted = check().err();
+                }
+                Ok(interrupted.is_none())
+            },
+        )?;
+        if let Some(err) = interrupted {
+            return Err(err);
+        }
+        check()?;
+        if pos != total || rows.len() != indices.len() {
+            return Err(SqlError::storage("inconsistent ANALYZE snapshot"));
+        }
+        Ok((rows, total as u64))
+    } else {
+        let table = cat.get_table(key)?;
+        let indices = select_sample_indices(table.rows.len());
+        let mut rows = Vec::with_capacity(indices.len());
+        for (pos, row) in table.rows.values().enumerate() {
+            if pos.is_multiple_of(256) {
+                check()?;
+            }
+            if indices.get(rows.len()) == Some(&pos) {
+                rows.push(row.clone());
+            }
+        }
+        Ok((rows, table.rows.len() as u64))
     }
 }
 
@@ -652,6 +739,11 @@ pub struct SessionConfig {
     pub local_infile: bool,
     /// Path to `--secure-file-priv` — populated ONLY for SUPER / admin / unauthenticated sessions.
     pub secure_file_priv: Option<String>,
+    // Block Q2: per-query spill-to-disk execution thresholds and hard budget cap.
+    pub sort_buffer_size: usize,
+    pub tmp_table_size: usize,
+    pub max_heap_table_size: usize,
+    pub max_spill_bytes: u64,
     /// Slow-query log path — populated ONLY for SUPER / unauthenticated sessions so
     /// `@@slow_query_log_file` never leaks host filesystem paths to unprivileged users.
     pub slow_query_log_file: Option<String>,
@@ -719,6 +811,10 @@ impl Default for SessionConfig {
             local_infile: false,
             secure_file_priv: None,
             slow_query_log_file: None,
+            sort_buffer_size: DEFAULT_SORT_BUFFER_SIZE,
+            tmp_table_size: DEFAULT_TMP_TABLE_SIZE,
+            max_heap_table_size: DEFAULT_TMP_TABLE_SIZE,
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
         }
     }
 }
@@ -1230,6 +1326,71 @@ pub struct Session {
     // Block N1: lock-free runtime server config and client `CLIENT_LOCAL_FILES` capability flag.
     runtime_config: Option<crate::runtime_config::RuntimeConfig>,
     client_local_files: bool,
+    // Block Q2: bounded per-session prepared-statement plan cache (capacity 256).
+    plan_cache: PreparedPlanCache,
+}
+
+const MAX_PREPARED_PLAN_CACHE_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PlanCacheKey {
+    sql: String,
+    prepare_db: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanFingerprint {
+    schema_version: u64,
+    stats_version: u64,
+    effective_db: Option<String>,
+    no_backslash_escapes: bool,
+    no_auto_value_on_zero: bool,
+    strict_mode: bool,
+    collation_connection: String,
+    database_collation: Collation,
+    force_full_scan: bool,
+    sort_buffer_size: usize,
+    tmp_table_size: usize,
+    max_heap_table_size: usize,
+    max_spill_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPlanEntry {
+    stmt: Arc<Statement<'static>>,
+    fingerprint: PlanFingerprint,
+    template: CachedSelectTemplate,
+}
+
+#[derive(Debug, Default)]
+struct PreparedPlanCache {
+    entries: HashMap<PlanCacheKey, CachedPlanEntry>,
+    order: std::collections::VecDeque<PlanCacheKey>,
+}
+
+impl PreparedPlanCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn get(&self, key: &PlanCacheKey) -> Option<&CachedPlanEntry> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: PlanCacheKey, entry: CachedPlanEntry) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_PREPARED_PLAN_CACHE_ENTRIES {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, entry);
+    }
 }
 
 impl Default for Session {
@@ -1271,6 +1432,7 @@ impl Session {
             backup_base_dir: None,
             runtime_config: None,
             client_local_files: false,
+            plan_cache: PreparedPlanCache::default(),
         }
     }
 
@@ -1310,6 +1472,7 @@ impl Session {
             backup_base_dir: None,
             runtime_config: None,
             client_local_files: false,
+            plan_cache: PreparedPlanCache::default(),
         }
     }
 
@@ -1374,6 +1537,7 @@ impl Session {
             backup_base_dir: None,
             runtime_config: None,
             client_local_files: false,
+            plan_cache: PreparedPlanCache::default(),
         }
     }
 
@@ -1558,8 +1722,7 @@ impl Session {
             .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)))
     }
 
-    fn active_database_collation(&self) -> Collation {
-        let db = self.config.database.as_deref().unwrap_or(DEFAULT_DATABASE);
+    fn database_collation_for(&self, db: &str) -> Collation {
         match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::Persistent { overlay }) => overlay
                 .staged_database_collations
@@ -1575,6 +1738,11 @@ impl Session {
                 .unwrap_or(Collation::Utf8mb4Bin),
             _ => self.with_catalog(|cat| cat.database_collation(db)),
         }
+    }
+
+    fn active_database_collation(&self) -> Collation {
+        let db = self.config.database.as_deref().unwrap_or(DEFAULT_DATABASE);
+        self.database_collation_for(db)
     }
 
     #[inline]
@@ -1608,6 +1776,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
+            spill_arena: None,
         }
     }
 
@@ -1630,6 +1799,9 @@ impl Session {
         self.config.net_write_timeout = 60;
         self.config.sql_quote_show_create = true;
         self.config.information_schema_stats_expiry = 86400;
+        self.config.sort_buffer_size = DEFAULT_SORT_BUFFER_SIZE;
+        self.config.tmp_table_size = DEFAULT_TMP_TABLE_SIZE;
+        self.config.max_heap_table_size = DEFAULT_TMP_TABLE_SIZE;
         self.config.long_query_time_us = None;
         self.sync_live_runtime_config();
         if let Some(rt) = self.runtime_config.as_ref() {
@@ -1646,6 +1818,7 @@ impl Session {
         self.last_insert_id = 0;
         self.last_ok_insert_id = 0;
         self.schema_cache.invalidate();
+        self.plan_cache.clear();
         self.user_vars.borrow_mut().clear();
         self.live_database_override = None;
         self.locked_tables.clear();
@@ -2063,6 +2236,86 @@ impl Session {
         res
     }
 
+    fn current_plan_fingerprint(&self, effective_db: Option<&str>) -> PlanFingerprint {
+        let (schema_version, stats_version) = match &self.catalog {
+            CatalogBackend::Shared(sc) => (sc.schema_version(), sc.stats_version()),
+            CatalogBackend::Owned(cat) => (cat.schema_version(), cat.stats_version()),
+        };
+        let database_collation =
+            self.database_collation_for(effective_db.unwrap_or(DEFAULT_DATABASE));
+        PlanFingerprint {
+            schema_version,
+            stats_version,
+            effective_db: effective_db.map(str::to_owned),
+            no_backslash_escapes: self.config.no_backslash_escapes,
+            no_auto_value_on_zero: self.config.no_auto_value_on_zero,
+            strict_mode: self.config.strict_mode,
+            collation_connection: self.config.collation_connection.clone(),
+            database_collation,
+            force_full_scan: self.config.force_full_scan,
+            sort_buffer_size: self.config.sort_buffer_size,
+            tmp_table_size: self.config.tmp_table_size,
+            max_heap_table_size: self.config.max_heap_table_size,
+            max_spill_bytes: self.config.max_spill_bytes,
+        }
+    }
+
+    fn active_tx_has_staged_ddl(&self) -> bool {
+        match self.active_tx.as_ref().map(|t| &t.state) {
+            Some(ActiveTxState::Persistent { overlay }) => overlay.catalog_dirty,
+            Some(ActiveTxState::InMemory { .. }) => true,
+            _ => false,
+        }
+    }
+
+    fn stmt_touches_virtual_schema(stmt: &Statement<'_>, prepare_db: Option<&str>) -> bool {
+        let mut refs = Vec::new();
+        match stmt {
+            Statement::Select(s) => collect_select_table_refs(s, &mut refs),
+            Statement::Union(u) => collect_union_table_refs(u, &mut refs),
+            _ => return false,
+        }
+        refs.iter().any(|(schema_name, _)| {
+            matches!(*schema_name, Some(s) if is_reserved_database_name(s))
+                || (schema_name.is_none() && prepare_db.is_some_and(is_reserved_database_name))
+        })
+    }
+
+    fn record_plan_cache_hit(&mut self) {
+        self.session_counters.record_plan_cache_hit();
+        if let Some(ref obs) = self.observability {
+            obs.record_plan_cache_hit();
+        }
+    }
+
+    fn record_plan_cache_miss(&mut self) {
+        self.session_counters.record_plan_cache_miss();
+        if let Some(ref obs) = self.observability {
+            obs.record_plan_cache_miss();
+        }
+    }
+
+    fn record_spill_arena(&mut self, arena: &SpillArena) {
+        let snap = arena.stats_snapshot();
+        if snap.total_written_bytes == 0
+            && snap.tmp_disk_tables == 0
+            && snap.merge_passes == 0
+            && snap.spill_ops == 0
+        {
+            return;
+        }
+        self.session_counters
+            .record_spill_stats(snap.tmp_disk_tables, snap.merge_passes);
+        if let Some(ref obs) = self.observability {
+            obs.record_spill_stats(
+                snap.total_written_bytes,
+                snap.spill_ops,
+                snap.tmp_disk_tables,
+                snap.merge_passes,
+            );
+        }
+    }
+
     fn execute_with_params_in_db_and_meta_inner(
         &mut self,
         sql: &str,
@@ -2070,6 +2323,71 @@ impl Session {
         prepare_db: Option<&str>,
         string_wire_params: &[bool],
     ) -> Result<QueryOutput, SqlError> {
+        let cache_key = PlanCacheKey {
+            sql: sql.to_owned(),
+            prepare_db: prepare_db.map(str::to_owned),
+        };
+
+        let staged_ddl = self.active_tx_has_staged_ddl();
+        let (param_shapes, params_cacheable) = classify_param_shapes(params, string_wire_params);
+
+        // Fast path: check prepared-statement plan cache (ALWAYS re-checking privileges!).
+        if !staged_ddl
+            && params_cacheable
+            && let Some(cached) = self.plan_cache.get(&cache_key).cloned()
+            && cached.fingerprint == self.current_plan_fingerprint(prepare_db)
+            && cached.template.param_shapes == param_shapes
+            && !Self::stmt_touches_virtual_schema(&cached.stmt, prepare_db)
+        {
+            self.active_string_wire_params.clear();
+            self.active_string_wire_params
+                .extend_from_slice(string_wire_params);
+            let run_cached = |this: &mut Self| -> Result<QueryOutput, SqlError> {
+                this.last_warnings.clear();
+                this.check_cancelled_no_lock()?;
+                reject_unsupported_nested_locks(&cached.stmt)?;
+                this.check_stmt_privileges(&cached.stmt)?;
+                let Statement::Select(ref s) = *cached.stmt else {
+                    return Err(SqlError::unsupported("unexpected cached statement", None));
+                };
+                this.exec_query_stmt_inner(QueryRef::Select(s), params, false)
+                    .map(|(out, _)| out)
+            };
+            let res = if self.config.database.as_deref() == prepare_db {
+                run_cached(self)
+            } else {
+                let saved_db =
+                    std::mem::replace(&mut self.config.database, prepare_db.map(str::to_owned));
+                let saved_existed = saved_db.as_deref().is_some_and(|d| {
+                    is_reserved_database_name(d) || self.catalog().has_database(d)
+                });
+                self.live_database_override = Some(saved_db.clone());
+                let r = run_cached(self);
+                self.live_database_override = None;
+                if saved_existed
+                    && let Some(ref d) = saved_db
+                    && !is_reserved_database_name(d)
+                    && !self.catalog().has_database(d)
+                {
+                    self.config.database = None;
+                } else {
+                    self.config.database = saved_db;
+                }
+                r
+            };
+            self.active_string_wire_params.clear();
+            match res {
+                Ok(out) => {
+                    self.record_plan_cache_hit();
+                    return Ok(out);
+                }
+                Err(err) => {
+                    self.record_error_warning(&err);
+                    return Err(err);
+                }
+            }
+        }
+
         let stmt = match parse_statement(sql, &self.config) {
             Ok(s) => s,
             Err(err) => {
@@ -2078,32 +2396,81 @@ impl Session {
                 return Err(err);
             }
         };
+        let is_cacheable_select = !staged_ddl
+            && params_cacheable
+            && matches!(stmt, Statement::Select(_))
+            && !Self::stmt_touches_virtual_schema(&stmt, prepare_db);
+        // Fingerprinting reads the catalog. Non-SELECT commands such as
+        // prepared KILL must never queue behind the statement being cancelled.
+        let fingerprint = is_cacheable_select.then(|| self.current_plan_fingerprint(prepare_db));
+        if matches!(stmt, Statement::Select(_)) {
+            self.record_plan_cache_miss();
+        }
         self.active_string_wire_params.clear();
         self.active_string_wire_params
             .extend_from_slice(string_wire_params);
-        if matches!(stmt, Statement::Use(_)) || self.config.database.as_deref() == prepare_db {
-            let res = self.execute_statement(&stmt, params);
-            self.active_string_wire_params.clear();
-            return res;
-        }
-        let saved_db = std::mem::replace(&mut self.config.database, prepare_db.map(str::to_owned));
-        let saved_existed = saved_db
-            .as_deref()
-            .is_some_and(|d| is_reserved_database_name(d) || self.catalog().has_database(d));
-        self.live_database_override = Some(saved_db.clone());
-        let res = self.execute_statement(&stmt, params);
+
+        let exec_in_scope =
+            |this: &mut Self| -> Result<(QueryOutput, Option<CachedSelectTemplate>), SqlError> {
+                if is_cacheable_select {
+                    let Statement::Select(ref s) = stmt else {
+                        unreachable!();
+                    };
+                    this.last_warnings.clear();
+                    this.check_cancelled_no_lock()
+                        .and_then(|()| reject_unsupported_nested_locks(&stmt))
+                        .and_then(|()| this.check_stmt_privileges(&stmt))?;
+                    this.exec_query_stmt_inner(QueryRef::Select(s), params, true)
+                } else {
+                    this.execute_statement(&stmt, params).map(|o| (o, None))
+                }
+            };
+
+        let res =
+            if matches!(stmt, Statement::Use(_)) || self.config.database.as_deref() == prepare_db {
+                exec_in_scope(self)
+            } else {
+                let saved_db =
+                    std::mem::replace(&mut self.config.database, prepare_db.map(str::to_owned));
+                let saved_existed = saved_db.as_deref().is_some_and(|d| {
+                    is_reserved_database_name(d) || self.catalog().has_database(d)
+                });
+                self.live_database_override = Some(saved_db.clone());
+                let r = exec_in_scope(self);
+                self.live_database_override = None;
+                if saved_existed
+                    && let Some(ref d) = saved_db
+                    && !is_reserved_database_name(d)
+                    && !self.catalog().has_database(d)
+                {
+                    self.config.database = None;
+                } else {
+                    self.config.database = saved_db;
+                }
+                r
+            };
         self.active_string_wire_params.clear();
-        self.live_database_override = None;
-        if saved_existed
-            && let Some(ref d) = saved_db
-            && !is_reserved_database_name(d)
-            && !self.catalog().has_database(d)
-        {
-            self.config.database = None;
-        } else {
-            self.config.database = saved_db;
+        match (res, fingerprint) {
+            (Ok((out, Some(template))), Some(fp)) => {
+                let owned_stmt = Arc::new(stmt.into_owned());
+                self.plan_cache.insert(
+                    cache_key,
+                    CachedPlanEntry {
+                        stmt: owned_stmt,
+                        fingerprint: fp,
+                        template,
+                    },
+                );
+                Ok(out)
+            }
+            (Ok((out, _)), _) => Ok(out),
+            (Err(err), _) => {
+                if is_cacheable_select {
+                    self.record_error_warning(&err);
+                }
+                Err(err)
+            }
         }
-        res
     }
 
     // Stage 7: prepares a SQL statement for `COM_STMT_PREPARE`, performing syntax parsing,
@@ -3032,6 +3399,36 @@ impl Session {
                     "SHOW INDEXES",
                 )
             }
+            Statement::AnalyzeTable { tables, .. } => {
+                for target in tables {
+                    let tdb = check_target_db(target, db, user, host, true)?;
+                    if is_reserved_database_name(tdb) {
+                        return Err(SqlError::db_access_denied(
+                            user,
+                            host,
+                            tdb,
+                            Some(target.span()),
+                        ));
+                    }
+                    store.check_privilege(
+                        user,
+                        host,
+                        Some(tdb),
+                        Some(target.table_name()),
+                        Privilege::SELECT,
+                        "ANALYZE",
+                    )?;
+                    store.check_privilege(
+                        user,
+                        host,
+                        Some(tdb),
+                        Some(target.table_name()),
+                        Privilege::INSERT,
+                        "ANALYZE",
+                    )?;
+                }
+                Ok(())
+            }
             Statement::ShowTables { database, .. }
             | Statement::ShowTableStatus { database, .. } => {
                 let (req_db, db_span) = match database {
@@ -3500,6 +3897,7 @@ impl Session {
         reject_unsupported_nested_locks(stmt)?;
         let dummy_params = vec![Value::Null; num_params];
         match stmt {
+            Statement::AnalyzeTable { .. } => Ok(analyze_columns()),
             Statement::Select(s) => self.validate_query_prepare(QueryRef::Select(s), num_params),
             Statement::Union(u) => self.validate_query_prepare(QueryRef::Union(u), num_params),
             Statement::Explain { options, body } => {
@@ -3936,6 +4334,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
@@ -4004,6 +4403,7 @@ impl Session {
                 default_db: None,
                 snapshot: None,
                 virtual_schemas: make_virtual_schemas(None, Some(user_filter)),
+                table_stats: None,
             };
             return run_validate(&qs);
         }
@@ -4034,7 +4434,7 @@ impl Session {
                 Some(ActiveTxState::InMemory { tables, .. }) => {
                     let (_, views, dbs_set, default_db) =
                         cat.in_memory_all_parts().expect("in-memory catalog");
-                    let info_tables = build_in_memory_info_schema_opt(
+                    let info_tables = build_in_memory_info_schema_opt_with_stats(
                         needs.info,
                         tables,
                         Some(views),
@@ -4044,6 +4444,7 @@ impl Session {
                         Some(ctx),
                         Some(user_filter),
                         true,
+                        cat.in_memory_table_stats(),
                     );
                     let qs = QueryStore::InMemory {
                         tables,
@@ -4055,6 +4456,7 @@ impl Session {
                             info_tables.as_ref(),
                             Some(user_filter),
                         ),
+                        table_stats: None,
                     };
                     run_validate(&qs)
                 }
@@ -4114,6 +4516,7 @@ impl Session {
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         let needs = self.expr_virtual_schema_needs(w);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -4157,7 +4560,7 @@ impl Session {
                 Some(ActiveTxState::InMemory { tables, .. }) => {
                     let (_, views, dbs_set, default_db) =
                         cat.in_memory_all_parts().expect("in-memory catalog");
-                    let info_tables = build_in_memory_info_schema_opt(
+                    let info_tables = build_in_memory_info_schema_opt_with_stats(
                         needs.info,
                         tables,
                         Some(views),
@@ -4167,6 +4570,7 @@ impl Session {
                         Some(ctx),
                         Some(user_filter),
                         true,
+                        cat.in_memory_table_stats(),
                     );
                     let qs = QueryStore::InMemory {
                         tables,
@@ -4178,6 +4582,7 @@ impl Session {
                             info_tables.as_ref(),
                             Some(user_filter),
                         ),
+                        table_stats: None,
                     };
                     validate_single_table_where_with_store_and_alias(
                         w, schema, alias, &qs, ctx, params,
@@ -4324,6 +4729,7 @@ impl Session {
                 self.exec_describe_table(table, *full, like.as_deref())
             }
             Statement::ShowIndexes { table } => self.exec_show_indexes(table),
+            Statement::AnalyzeTable { tables, .. } => self.exec_analyze_table(tables),
             Statement::ShowDatabases { like } => Ok(self.exec_show_databases(like.as_deref())),
             Statement::ShowVariables { global, like } => {
                 Ok(self.exec_show_variables(*global, like.as_deref()))
@@ -4908,6 +5314,9 @@ impl Session {
             "net_read_timeout",
             "net_write_timeout",
             "information_schema_stats_expiry",
+            "sort_buffer_size",
+            "tmp_table_size",
+            "max_heap_table_size",
             "transaction_isolation",
             "tx_isolation",
         ];
@@ -5072,6 +5481,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         if !expr_has_subquery(expr) {
             return eval_scalar_expr_with_store(expr, None, ctx, params, context);
@@ -5144,7 +5554,7 @@ impl Session {
                 Some(ActiveTxState::InMemory { tables, .. }) => {
                     let (_, views, dbs_set, default_db) =
                         cat.in_memory_all_parts().expect("in-memory catalog");
-                    let info_tables = build_in_memory_info_schema_opt(
+                    let info_tables = build_in_memory_info_schema_opt_with_stats(
                         needs.info,
                         tables,
                         Some(views),
@@ -5154,6 +5564,7 @@ impl Session {
                         Some(ctx),
                         Some(user_filter),
                         true,
+                        cat.in_memory_table_stats(),
                     );
                     let mut qs = QueryStore::InMemory {
                         tables,
@@ -5165,6 +5576,7 @@ impl Session {
                             info_tables.as_ref(),
                             Some(user_filter),
                         ),
+                        table_stats: None,
                     };
                     eval_scalar_expr_with_store(expr, Some(&mut qs), ctx, params, context)
                 }
@@ -5738,6 +6150,7 @@ impl Session {
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: Collation::Utf8mb4Bin,
+                spill_arena: None,
             };
             eval_scalar_expr_with_store(conn_id_expr, None, ctx, params, "field list")?
         } else {
@@ -6002,53 +6415,74 @@ impl Session {
         })
     }
 
-    fn lookup_table_schema_and_count(
+    fn lookup_table_schema_count_and_stats(
         &mut self,
         target: &QualifiedTable<'_>,
-    ) -> Result<(TableSchema, u64), SqlError> {
+    ) -> Result<(TableSchema, u64, Option<TableStats>), SqlError> {
         let (_, storage_key, schema) = self.lookup_table_schema(target, false)?;
-        let count = match self.active_tx.as_ref().map(|t| &t.state) {
+        let (count, stats) = match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::InMemory { tables, .. }) => {
-                tables.get(&storage_key).map_or(0, |t| t.row_count() as u64)
+                let c = tables.get(&storage_key).map_or(0, |t| t.row_count() as u64);
+                (c, None)
             }
             Some(ActiveTxState::Persistent { overlay }) => {
                 let CatalogBackend::Owned(cat) = &mut self.catalog else {
                     unreachable!("ActiveTxState::Persistent requires Owned catalog");
                 };
                 let store = cat.persistent_store_mut().expect("persistent catalog");
-                store
-                    .table_entry_count_in_tx(Some(overlay), &storage_key)
-                    .map_err(SqlError::from)?
+                if let Some(ts) = store
+                    .table_stats_in_tx(Some(overlay), &storage_key)
+                    .cloned()
+                {
+                    (ts.row_count, Some(ts))
+                } else {
+                    let c = store
+                        .table_entry_count_in_tx(Some(overlay), &storage_key)
+                        .map_err(SqlError::from)?;
+                    (c, None)
+                }
             }
             _ => match &mut self.catalog {
                 CatalogBackend::Owned(cat) => {
-                    if let Some(store) = cat.persistent_store_mut() {
-                        store
+                    if let Some(ts) = cat.table_stats(&storage_key) {
+                        (ts.row_count, Some(ts))
+                    } else if let Some(store) = cat.persistent_store_mut() {
+                        let c = store
                             .table_entry_count_in_tx(None, &storage_key)
-                            .map_err(SqlError::from)?
+                            .map_err(SqlError::from)?;
+                        (c, None)
                     } else {
-                        cat.in_memory_tables()
+                        let c = cat
+                            .in_memory_tables()
                             .expect("in-memory catalog")
                             .get(&storage_key)
-                            .map_or(0, |t| t.row_count() as u64)
+                            .map_or(0, |t| t.row_count() as u64);
+                        (c, None)
                     }
                 }
                 CatalogBackend::Shared(sc) => {
-                    let mut cat = sc.lock();
-                    if let Some(store) = cat.persistent_store_mut() {
-                        store
-                            .table_entry_count_in_tx(None, &storage_key)
-                            .map_err(SqlError::from)?
+                    if let Some(ts) = sc.cached_table_stats(&storage_key) {
+                        (ts.row_count, Some((*ts).clone()))
                     } else {
-                        cat.in_memory_tables()
-                            .expect("in-memory catalog")
-                            .get(&storage_key)
-                            .map_or(0, |t| t.row_count() as u64)
+                        let mut cat = sc.lock();
+                        if let Some(store) = cat.persistent_store_mut() {
+                            let c = store
+                                .table_entry_count_in_tx(None, &storage_key)
+                                .map_err(SqlError::from)?;
+                            (c, None)
+                        } else {
+                            let c = cat
+                                .in_memory_tables()
+                                .expect("in-memory catalog")
+                                .get(&storage_key)
+                                .map_or(0, |t| t.row_count() as u64);
+                            (c, None)
+                        }
                     }
                 }
             },
         };
-        Ok((schema, count))
+        Ok((schema, count, stats))
     }
 
     fn exec_describe_table(
@@ -6151,13 +6585,17 @@ impl Session {
     }
 
     fn exec_show_indexes(&mut self, table: &QualifiedTable<'_>) -> Result<QueryOutput, SqlError> {
-        let (schema, row_count) = self.lookup_table_schema_and_count(table)?;
+        let (schema, row_count, stats) = self.lookup_table_schema_count_and_stats(table)?;
         let mut rows = Vec::new();
-        let cardinality = Value::BigInt(row_count as i64);
+        let default_card = Value::BigInt(row_count as i64);
 
         let pk_cols = schema.pk_cols();
         for (seq, &col_idx) in pk_cols.iter().enumerate() {
             let col = &schema.columns[col_idx];
+            let cardinality = stats
+                .as_ref()
+                .and_then(|s| s.index_prefix_ndv("PRIMARY", seq + 1))
+                .map_or_else(|| default_card.clone(), |v| Value::BigInt(v as i64));
             rows.push(vec![
                 Value::Text(schema.name.clone()),
                 Value::BigInt(0),
@@ -6165,7 +6603,7 @@ impl Session {
                 Value::BigInt((seq + 1) as i64),
                 Value::Text(col.name.clone()),
                 Value::Text("A".to_owned()),
-                cardinality.clone(),
+                cardinality,
                 Value::Null,
                 Value::Null,
                 Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
@@ -6181,6 +6619,10 @@ impl Session {
             let non_unique = Value::BigInt(i64::from(!idx.unique));
             for (seq, &col_idx) in idx.columns.iter().enumerate() {
                 let col = &schema.columns[col_idx];
+                let cardinality = stats
+                    .as_ref()
+                    .and_then(|s| s.index_prefix_ndv(&idx.name, seq + 1))
+                    .map_or_else(|| default_card.clone(), |v| Value::BigInt(v as i64));
                 rows.push(vec![
                     Value::Text(schema.name.clone()),
                     non_unique.clone(),
@@ -6188,7 +6630,7 @@ impl Session {
                     Value::BigInt((seq + 1) as i64),
                     Value::Text(col.name.clone()),
                     Value::Text("A".to_owned()),
-                    cardinality.clone(),
+                    cardinality,
                     Value::Null,
                     Value::Null,
                     Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
@@ -6416,10 +6858,11 @@ impl Session {
 
         let mut entries: Vec<StatusEntry> = match self.active_tx.as_ref().map(|t| &t.state) {
             Some(ActiveTxState::InMemory { tables, .. }) => {
-                let (eff_default, view_entries) = self.with_catalog(|cat| {
+                let (eff_default, view_entries, stats_map) = self.with_catalog(|cat| {
                     (
                         cat.effective_default_db().to_owned(),
                         cat.views_entries_cloned(),
+                        cat.in_memory_table_stats().cloned(),
                     )
                 });
                 let mut v = Vec::new();
@@ -6429,9 +6872,14 @@ impl Session {
                         .eq_ignore_ascii_case(&canonical_db)
                         && include_name(&t.schema.name)
                     {
+                        let row_count = stats_map
+                            .as_ref()
+                            .and_then(|m| m.get(k))
+                            .map(|s| s.row_count)
+                            .unwrap_or_else(|| t.row_count() as u64);
                         v.push(StatusEntry::Table {
                             name: t.schema.name.clone(),
-                            row_count: t.row_count() as u64,
+                            row_count,
                             auto_inc: t
                                 .schema
                                 .auto_increment_index()
@@ -6468,9 +6916,14 @@ impl Session {
                         .eq_ignore_ascii_case(&canonical_db)
                         && include_name(&e.schema.name)
                     {
-                        let row_count = store
-                            .table_entry_count_in_tx(Some(overlay), k)
-                            .map_err(SqlError::from)?;
+                        let row_count = if let Some(ts) = store.table_stats_in_tx(Some(overlay), k)
+                        {
+                            ts.row_count
+                        } else {
+                            store
+                                .table_entry_count_in_tx(Some(overlay), k)
+                                .map_err(SqlError::from)?
+                        };
                         v.push(StatusEntry::Table {
                             name: e.schema.name.clone(),
                             row_count,
@@ -6513,9 +6966,14 @@ impl Session {
                             if let Some(e) = store.get_latest_entry(&k).cloned()
                                 && include_name(&e.schema.name)
                             {
-                                let row_count = store
-                                    .table_entry_count_in_tx(None, &k)
-                                    .map_err(SqlError::from)?;
+                                let row_count = if let Some(ts) = store.table_stats_in_tx(None, &k)
+                                {
+                                    ts.row_count
+                                } else {
+                                    store
+                                        .table_entry_count_in_tx(None, &k)
+                                        .map_err(SqlError::from)?
+                                };
                                 let auto_inc = e
                                     .schema
                                     .auto_increment_index()
@@ -6529,15 +6987,20 @@ impl Session {
                             }
                         }
                     } else if let Some(tables) = cat.in_memory_tables() {
+                        let stats_map = cat.in_memory_table_stats();
                         for (k, t) in tables {
                             if split_storage_table_key(k, &eff_default)
                                 .0
                                 .eq_ignore_ascii_case(&canonical_db)
                                 && include_name(&t.schema.name)
                             {
+                                let row_count = stats_map
+                                    .and_then(|m| m.get(k))
+                                    .map(|s| s.row_count)
+                                    .unwrap_or_else(|| t.row_count() as u64);
                                 v.push(StatusEntry::Table {
                                     name: t.schema.name.clone(),
-                                    row_count: t.row_count() as u64,
+                                    row_count,
                                     auto_inc: t
                                         .schema
                                         .auto_increment_index()
@@ -6587,9 +7050,13 @@ impl Session {
                             if let Some(e) = store.get_latest_entry(&k).cloned()
                                 && include_name(&e.schema.name)
                             {
-                                let row_count = store
-                                    .table_entry_count_in_tx(None, &k)
-                                    .map_err(SqlError::from)?;
+                                let row_count = if let Some(ts) = sc.cached_table_stats(&k) {
+                                    ts.row_count
+                                } else {
+                                    store
+                                        .table_entry_count_in_tx(None, &k)
+                                        .map_err(SqlError::from)?
+                                };
                                 let auto_inc = e.schema.auto_increment_index().map(|_| {
                                     e.next_auto_inc.max(sc.current_auto_inc(e.table_id)).max(1)
                                 });
@@ -6608,12 +7075,16 @@ impl Session {
                                 .eq_ignore_ascii_case(&canonical_db)
                                 && include_name(&t.schema.name)
                             {
+                                let row_count = sc
+                                    .cached_table_stats(k)
+                                    .map(|s| s.row_count)
+                                    .unwrap_or_else(|| t.row_count() as u64);
                                 let auto_inc = t.schema.auto_increment_index().map(|_| {
                                     t.next_auto_inc.max(sc.current_auto_inc(t.table_id)).max(1)
                                 });
                                 v.push(StatusEntry::Table {
                                     name: t.schema.name.clone(),
-                                    row_count: t.row_count() as u64,
+                                    row_count,
                                     auto_inc,
                                     collation: t.schema.default_collation,
                                 });
@@ -6748,6 +7219,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         let needs = self.view_def_virtual_schema_needs(view_db, view);
         let perf_schema_denied = !self.caller_is_super_or_admin();
@@ -6799,6 +7271,7 @@ impl Session {
                             info_tables.as_ref(),
                             Some(user_filter),
                         ),
+                        table_stats: None,
                     };
                     infer_view_columns(&qs, view_db, view, ctx)
                 }
@@ -6859,7 +7332,12 @@ impl Session {
 
         let created = match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
-                cat.create_database_with_collation(db, if_not_exists, coll, Some(name.span))?
+                let c =
+                    cat.create_database_with_collation(db, if_not_exists, coll, Some(name.span))?;
+                if c {
+                    cat.bump_schema_version();
+                }
+                c
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -6954,6 +7432,7 @@ impl Session {
         match &mut self.catalog {
             CatalogBackend::Owned(cat) => {
                 cat.set_database_collation(db, collation, span)?;
+                cat.bump_schema_version();
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -7072,6 +7551,8 @@ impl Session {
                             ),
                         });
                     }
+                    cat.bump_schema_version();
+                    cat.bump_stats_version();
                     (Some(canonical_db), dropped_tids.len() as u64)
                 } else {
                     let (dropped_db, tids) =
@@ -7082,7 +7563,7 @@ impl Session {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let schema_write = sc.schema_lock().write();
-                let (dropped_db, dropped_tids, maybe_ticket) = {
+                let (dropped_db, dropped_tids, dropped_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     if let Some(store) = cat.persistent_store_mut() {
@@ -7106,20 +7587,44 @@ impl Session {
                                         .map(|(k, e)| (k.as_str(), &e.schema)),
                                 )?;
                             }
+                            let dkeys: Vec<String> = overlay
+                                .staged_entries
+                                .keys()
+                                .filter(|k| {
+                                    split_storage_table_key(k, &eff_default)
+                                        .0
+                                        .eq_ignore_ascii_case(&canonical_db)
+                                })
+                                .cloned()
+                                .collect();
                             let tids = store
                                 .drop_database_in_tx(&mut overlay, &canonical_db)
                                 .map_err(SqlError::from)?;
                             let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
-                            (Some(canonical_db), tids, ticket)
+                            (Some(canonical_db), tids, dkeys, ticket)
                         } else if if_exists {
-                            (None, Vec::new(), None)
+                            (None, Vec::new(), Vec::new(), None)
                         } else {
                             return Err(SqlError::cant_drop_database(db, Some(name.span)));
                         }
                     } else {
+                        let dkeys: Vec<String> = cat
+                            .in_memory_table_stats()
+                            .map(|m| {
+                                let eff_default = cat.effective_default_db();
+                                m.keys()
+                                    .filter(|k| {
+                                        split_storage_table_key(k, eff_default)
+                                            .0
+                                            .eq_ignore_ascii_case(db)
+                                    })
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let (dropped_db, tids) =
                             cat.drop_database_in_memory(db, if_exists, Some(name.span))?;
-                        (dropped_db, tids, None)
+                        (dropped_db, tids, dkeys, None)
                     }
                 };
                 let needs_cp = if let Some(ticket) = maybe_ticket {
@@ -7133,6 +7638,10 @@ impl Session {
                     for tid in dropped_tids {
                         sc.remove_auto_inc(tid);
                         sc.mvcc().remove_table_metadata(tid);
+                    }
+                    let key_refs: Vec<&str> = dropped_keys.iter().map(String::as_str).collect();
+                    if !key_refs.is_empty() {
+                        sc.invalidate_cached_table_stats(&key_refs);
                     }
                     sc.bump_schema_version();
                 }
@@ -7180,16 +7689,260 @@ impl Session {
         })
     }
 
+    fn exec_analyze_table(
+        &mut self,
+        tables: &[QualifiedTable<'_>],
+    ) -> Result<QueryOutput, SqlError> {
+        let flag = self.cancel_flag.clone();
+        let deadline = self.compute_deadline();
+        let check = || {
+            if flag
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                || deadline.is_some_and(|end| Instant::now() >= end)
+            {
+                return Err(SqlError::query_interrupted());
+            }
+            Ok(())
+        };
+        check()?;
+        // Implicitly commit any active transaction (matching DDL semantics).
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+        let now_us = current_utc_datetime_us_precise();
+        let mut out_rows = Vec::with_capacity(tables.len());
+
+        for qt in tables {
+            check()?;
+            let req_db = match qt.schema_name().or(self.config.database.as_deref()) {
+                Some(d) => d.to_owned(),
+                None => return Err(SqlError::no_database_selected(Some(qt.span()))),
+            };
+            if is_reserved_database_name(&req_db) {
+                return Err(SqlError::db_access_denied(
+                    self.config.current_user.as_deref().unwrap_or(""),
+                    &self.config.current_host,
+                    &req_db,
+                    Some(qt.span()),
+                ));
+            }
+            let display_tbl = format!("{req_db}.{}", qt.table_name());
+            let shared_opt = match &self.catalog {
+                CatalogBackend::Shared(sc) => Some(sc.clone()),
+                CatalogBackend::Owned(_) => None,
+            };
+            if let Some(sc) = shared_opt {
+                {
+                    // Phase 1: snapshot table schema & rows under L0 read (never hold L0 write during scan).
+                    let (canonical_db, storage_key, schema, rows, total, schema_ver_before) = {
+                        let _sr = sc.schema_lock().read();
+                        let schema_ver = sc.schema_version();
+                        let mut cat = sc.lock();
+                        let Some(canon_db) = cat.resolve_database(&req_db) else {
+                            out_rows.push(vec![
+                                Value::Text(display_tbl),
+                                Value::Text("analyze".to_owned()),
+                                Value::Text("Error".to_owned()),
+                                Value::Text(format!("Unknown database '{req_db}'")),
+                            ]);
+                            continue;
+                        };
+                        let key = encode_storage_table_key(
+                            &canon_db,
+                            qt.table_name(),
+                            cat.effective_default_db(),
+                        );
+                        if !cat.has_table(&key) {
+                            let msg = if cat.has_view_in_db(&canon_db, qt.table_name()) {
+                                format!("'{canon_db}.{}' is not BASE TABLE", qt.table_name())
+                            } else {
+                                format!("Table '{canon_db}.{}' doesn't exist", qt.table_name())
+                            };
+                            out_rows.push(vec![
+                                Value::Text(format!("{canon_db}.{}", qt.table_name())),
+                                Value::Text("analyze".to_owned()),
+                                Value::Text("Error".to_owned()),
+                                Value::Text(msg),
+                            ]);
+                            continue;
+                        }
+                        let schema = cat.get_schema(&key)?.clone();
+                        let (rows, total) = analyze_sample(&mut cat, &key, &schema, &check)?;
+                        (canon_db, key, schema, rows, total, schema_ver)
+                    };
+                    // Phase 2: compute stats completely lock-free.
+                    let stats = collect_sample_stats(&schema, &rows, total, now_us, &check)?;
+                    drop(rows);
+                    // Phase 3: briefly acquire L0 write -> L1.5 -> L2 to persist & publish stats.
+                    let sw = sc.schema_lock().write();
+                    let stale = sc.schema_version() != schema_ver_before;
+                    if stale {
+                        drop(sw);
+                        out_rows.push(vec![
+                            Value::Text(format!("{canonical_db}.{}", schema.name)),
+                            Value::Text("analyze".to_owned()),
+                            Value::Text("Error".to_owned()),
+                            Value::Text(
+                                "Table definition changed during ANALYZE; please retry".to_owned(),
+                            ),
+                        ]);
+                        continue;
+                    }
+                    let (still_ok, maybe_ticket) = {
+                        let _cp = sc.checkpoint_gate().read();
+                        let mut cat = sc.lock();
+                        check()?;
+                        if let Some(store) = cat.persistent_store_mut() {
+                            let schema_matches = store
+                                .get_entry(&storage_key)
+                                .is_some_and(|e| e.schema == schema);
+                            if !schema_matches {
+                                (false, None)
+                            } else {
+                                let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                                store
+                                    .set_table_stats_in_tx(
+                                        &mut overlay,
+                                        &storage_key,
+                                        stats.clone(),
+                                    )
+                                    .map_err(SqlError::from)?;
+                                (true, store.stage_commit(overlay).map_err(SqlError::from)?)
+                            }
+                        } else {
+                            let schema_matches = cat
+                                .get_table(&storage_key)
+                                .is_ok_and(|t| t.schema == schema);
+                            if !schema_matches {
+                                (false, None)
+                            } else {
+                                cat.set_in_memory_table_stats(storage_key.clone(), stats.clone());
+                                (true, None)
+                            }
+                        }
+                    };
+                    if let Some(ticket) = maybe_ticket {
+                        let needs_cp = sc
+                            .commit_staged_ticket_no_checkpoint(ticket)
+                            .map_err(SqlError::from)?;
+                        if still_ok {
+                            sc.set_cached_table_stats(&storage_key, Some(Arc::new(stats)));
+                        }
+                        drop(sw);
+                        if needs_cp {
+                            sc.try_checkpoint().map_err(SqlError::from)?;
+                        }
+                    } else {
+                        if still_ok {
+                            sc.set_cached_table_stats(&storage_key, Some(Arc::new(stats)));
+                        }
+                        drop(sw);
+                    }
+                    if still_ok {
+                        out_rows.push(vec![
+                            Value::Text(format!("{canonical_db}.{}", schema.name)),
+                            Value::Text("analyze".to_owned()),
+                            Value::Text("status".to_owned()),
+                            Value::Text("OK".to_owned()),
+                        ]);
+                    } else {
+                        out_rows.push(vec![
+                            Value::Text(format!("{canonical_db}.{}", schema.name)),
+                            Value::Text("analyze".to_owned()),
+                            Value::Text("Error".to_owned()),
+                            Value::Text(
+                                "Table definition changed during ANALYZE; please retry".to_owned(),
+                            ),
+                        ]);
+                    }
+                }
+            } else {
+                {
+                    let CatalogBackend::Owned(cat) = &mut self.catalog else {
+                        unreachable!();
+                    };
+                    let Some(canon_db) = cat.resolve_database(&req_db) else {
+                        out_rows.push(vec![
+                            Value::Text(display_tbl),
+                            Value::Text("analyze".to_owned()),
+                            Value::Text("Error".to_owned()),
+                            Value::Text(format!("Unknown database '{req_db}'")),
+                        ]);
+                        continue;
+                    };
+                    let key = encode_storage_table_key(
+                        &canon_db,
+                        qt.table_name(),
+                        cat.effective_default_db(),
+                    );
+                    if !cat.has_table(&key) {
+                        let msg = if cat.has_view_in_db(&canon_db, qt.table_name()) {
+                            format!("'{canon_db}.{}' is not BASE TABLE", qt.table_name())
+                        } else {
+                            format!("Table '{canon_db}.{}' doesn't exist", qt.table_name())
+                        };
+                        out_rows.push(vec![
+                            Value::Text(format!("{canon_db}.{}", qt.table_name())),
+                            Value::Text("analyze".to_owned()),
+                            Value::Text("Error".to_owned()),
+                            Value::Text(msg),
+                        ]);
+                        continue;
+                    }
+                    let schema = cat.get_schema(&key)?.clone();
+                    let (rows, total) = analyze_sample(cat, &key, &schema, &check)?;
+                    let stats = collect_sample_stats(&schema, &rows, total, now_us, &check)?;
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        store
+                            .set_table_stats_in_tx(&mut overlay, &key, stats)
+                            .map_err(SqlError::from)?;
+                        store
+                            .commit_overlay_owned(overlay)
+                            .map_err(SqlError::from)?;
+                        cat.bump_stats_version();
+                    } else {
+                        cat.set_in_memory_table_stats(key, stats);
+                    }
+                    out_rows.push(vec![
+                        Value::Text(format!("{canon_db}.{}", schema.name)),
+                        Value::Text("analyze".to_owned()),
+                        Value::Text("status".to_owned()),
+                        Value::Text("OK".to_owned()),
+                    ]);
+                }
+            }
+        }
+
+        Ok(QueryOutput::Rows {
+            columns: analyze_columns(),
+            rows: out_rows,
+        })
+    }
+
     fn exec_query_stmt(
         &mut self,
         query: QueryRef<'_, '_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        self.exec_query_stmt_inner(query, params, false)
+            .map(|(out, _)| out)
+    }
+
+    fn exec_query_stmt_inner(
+        &mut self,
+        query: QueryRef<'_, '_>,
+        params: &[Value],
+        capture_template: bool,
+    ) -> Result<(QueryOutput, Option<CachedSelectTemplate>), SqlError> {
         if let QueryRef::Select(s) = query
             && let Some(lock_clause) = s.lock
             && matches!(self.catalog, CatalogBackend::Shared(_))
         {
-            return self.exec_locking_select_shared(s, lock_clause, params);
+            return self
+                .exec_locking_select_shared(s, lock_clause, params)
+                .map(|o| (o, None));
         }
 
         let mut table_refs = Vec::new();
@@ -7201,6 +7954,8 @@ impl Session {
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
         let is_non_analyze_explain = query.is_non_analyze_explain();
 
+        // Block Q2: lazy per-query disk-spill arena (zero filesystem syscalls unless spilling).
+        let spill_arena = SpillArena::new(self.config.max_spill_bytes);
         // Stage 7: carry cancel_flag & deadline into EvalCtx.
         let deadline = self.compute_deadline();
         let ctx = EvalCtx {
@@ -7217,6 +7972,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: Some(&spill_arena),
         };
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
@@ -7225,18 +7981,20 @@ impl Session {
             perf_tables.as_ref(),
             perf_schema_denied,
         );
-        let run = |qs: &mut QueryStore<'_>| -> Result<QueryOutput, SqlError> {
+        let run = |qs: &mut QueryStore<'_>| -> Result<(QueryOutput, Option<CachedSelectTemplate>), SqlError> {
             match query {
-                QueryRef::Select(s) => execute_select(qs, s, ctx, params),
-                QueryRef::Union(u) => execute_union(qs, u, ctx, params),
-                QueryRef::Body(body) => execute_query_body(qs, body, ctx, params),
+                QueryRef::Select(s) => {
+                    execute_select_with_template(qs, s, ctx, params, capture_template)
+                }
+                QueryRef::Union(u) => execute_union(qs, u, ctx, params).map(|o| (o, None)),
+                QueryRef::Body(body) => execute_query_body(qs, body, ctx, params).map(|o| (o, None)),
                 QueryRef::Explain(options, body) => {
-                    execute_explain_with_options(qs, body, options, ctx, params)
+                    execute_explain_with_options(qs, body, options, ctx, params).map(|o| (o, None))
                 }
             }
         };
 
-        if !has_tables {
+        let result = if !has_tables {
             // Table-less expression/sysvar query (`SELECT 1`, `SELECT @@version`, `SELECT DATABASE()`): zero locks!
             let empty = BTreeMap::new();
             let empty_dbs = BTreeSet::new();
@@ -7247,12 +8005,11 @@ impl Session {
                 default_db: None,
                 snapshot: None,
                 virtual_schemas: make_virtual_schemas(None, Some(user_filter)),
+                table_stats: None,
             };
-            return run(&mut qs);
-        }
-
-        // SharedCatalog path: non-locking consistent MVCC ReadView snapshot + TxWriteBuffer overlay!
-        if let CatalogBackend::Shared(sc) = &self.catalog {
+            run(&mut qs)
+        } else if let CatalogBackend::Shared(sc) = &self.catalog {
+            // SharedCatalog path: non-locking consistent MVCC ReadView snapshot + TxWriteBuffer overlay!
             let sc = sc.clone();
 
             // If autocommit=0 and no active tx yet, start an implicit transaction on first read
@@ -7288,92 +8045,110 @@ impl Session {
                 };
 
                 let mut cat = sc.lock();
-                return with_catalog_query_store(
+                with_catalog_query_store(
                     &mut cat,
                     Some(snap_ctx),
                     needs.info,
                     Some(user_filter),
                     Some(ctx),
                     run,
-                );
-            }
-
-            // Autocommit SELECT / UNION / EXPLAIN on SharedCatalog: statement-scoped SchemaLock::read + ReadView!
-            let _schema_guard = sc.schema_lock().read();
-            let stmt_rv = sc.mvcc().register_snapshot();
-            let snap_ctx = SnapshotReadCtx {
-                mvcc: sc.mvcc(),
-                snap_seq: stmt_rv.snap_seq(),
-                write_buf: None,
-            };
-            let mut cat = sc.lock();
-            return with_catalog_query_store(
-                &mut cat,
-                Some(snap_ctx),
-                needs.info,
-                Some(user_filter),
-                Some(ctx),
-                run,
-            );
-        }
-
-        // Owned single-session catalog path (Stage 1-5 single-owner CLI / FaultDisk tests).
-        match self.active_tx.as_ref().map(|t| &t.state) {
-            Some(ActiveTxState::InMemory { tables, .. }) => {
-                let CatalogBackend::Owned(cat) = &self.catalog else {
-                    unreachable!();
+                )
+            } else {
+                // Autocommit SELECT / UNION / EXPLAIN on SharedCatalog: statement-scoped SchemaLock::read + ReadView!
+                let _schema_guard = sc.schema_lock().read();
+                let stmt_rv = sc.mvcc().register_snapshot();
+                let snap_ctx = SnapshotReadCtx {
+                    mvcc: sc.mvcc(),
+                    snap_seq: stmt_rv.snap_seq(),
+                    write_buf: None,
                 };
-                let (_, views, dbs_set, default_db) =
-                    cat.in_memory_all_parts().expect("in-memory catalog");
-                let info_tables = build_in_memory_info_schema_opt(
+                let mut cat = sc.lock();
+                with_catalog_query_store(
+                    &mut cat,
+                    Some(snap_ctx),
                     needs.info,
-                    tables,
-                    Some(views),
-                    dbs_set,
-                    cat.in_memory_database_collations(),
-                    default_db,
-                    Some(ctx),
                     Some(user_filter),
-                    true,
-                );
-                let mut qs = QueryStore::InMemory {
-                    tables,
-                    views: Some(views),
-                    databases: dbs_set,
-                    default_db,
-                    snapshot: None,
-                    virtual_schemas: make_virtual_schemas(info_tables.as_ref(), Some(user_filter)),
-                };
-                run(&mut qs)
-            }
-            Some(ActiveTxState::Persistent { overlay }) => {
-                let CatalogBackend::Owned(cat) = &mut self.catalog else {
-                    unreachable!();
-                };
-                let store = cat.persistent_store_mut().expect("persistent catalog");
-                let info_tables = build_persistent_info_schema_opt(
-                    needs.info,
-                    store,
-                    Some(overlay),
                     Some(ctx),
-                    Some(user_filter),
-                    true,
-                )?;
-                let mut qs = QueryStore::Persistent {
-                    store,
-                    overlay: Some(overlay),
-                    snapshot: None,
-                    virtual_schemas: make_virtual_schemas(info_tables.as_ref(), Some(user_filter)),
-                };
-                run(&mut qs)
+                    run,
+                )
             }
-            _ => {
-                let CatalogBackend::Owned(cat) = &mut self.catalog else {
-                    unreachable!();
-                };
-                with_catalog_query_store(cat, None, needs.info, Some(user_filter), Some(ctx), run)
+        } else {
+            // Owned single-session catalog path (Stage 1-5 single-owner CLI / FaultDisk tests).
+            match self.active_tx.as_ref().map(|t| &t.state) {
+                Some(ActiveTxState::InMemory { tables, .. }) => {
+                    let CatalogBackend::Owned(cat) = &self.catalog else {
+                        unreachable!();
+                    };
+                    let (_, views, dbs_set, default_db) =
+                        cat.in_memory_all_parts().expect("in-memory catalog");
+                    let info_tables = build_in_memory_info_schema_opt_with_stats(
+                        needs.info,
+                        tables,
+                        Some(views),
+                        dbs_set,
+                        cat.in_memory_database_collations(),
+                        default_db,
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                        cat.in_memory_table_stats(),
+                    );
+                    let mut qs = QueryStore::InMemory {
+                        tables,
+                        views: Some(views),
+                        databases: dbs_set,
+                        default_db,
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                        table_stats: cat.in_memory_table_stats(),
+                    };
+                    run(&mut qs)
+                }
+                Some(ActiveTxState::Persistent { overlay }) => {
+                    let CatalogBackend::Owned(cat) = &mut self.catalog else {
+                        unreachable!();
+                    };
+                    let store = cat.persistent_store_mut().expect("persistent catalog");
+                    let info_tables = build_persistent_info_schema_opt(
+                        needs.info,
+                        store,
+                        Some(overlay),
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                    )?;
+                    let mut qs = QueryStore::Persistent {
+                        store,
+                        overlay: Some(overlay),
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                    };
+                    run(&mut qs)
+                }
+                _ => {
+                    let CatalogBackend::Owned(cat) = &mut self.catalog else {
+                        unreachable!();
+                    };
+                    with_catalog_query_store(
+                        cat,
+                        None,
+                        needs.info,
+                        Some(user_filter),
+                        Some(ctx),
+                        run,
+                    )
+                }
             }
-        }
+        };
+        self.record_spill_arena(&spill_arena);
+        drop(spill_arena);
+        result
     }
 
     fn exec_create_table_stmt(
@@ -7402,6 +8177,7 @@ impl Session {
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
+                spill_arena: None,
             };
             validate_create_table_local(stmt, db_coll, ctx)?
         };
@@ -7468,6 +8244,7 @@ impl Session {
                     foreign_key_checks,
                 )?;
                 cat.create_table_in_db_with_auto_inc(&target.db, schema, initial_auto_inc)?;
+                cat.bump_schema_version();
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
                     changed_rows: 0,
@@ -7682,6 +8459,8 @@ impl Session {
                                 ),
                             });
                         }
+                        cat.bump_schema_version();
+                        cat.bump_stats_version();
                     }
                 } else {
                     let (mem_tables, dbs, default_db) =
@@ -7705,12 +8484,18 @@ impl Session {
                     for key in &to_drop {
                         mem_tables.remove(key);
                     }
+                    for key in &to_drop {
+                        cat.remove_in_memory_table_stats(key);
+                    }
+                    if !to_drop.is_empty() {
+                        cat.bump_schema_version();
+                    }
                 }
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let schema_write = sc.schema_lock().write();
-                let (dropped_tids, maybe_ticket) = {
+                let (dropped_tids, dropped_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     for target in tables {
@@ -7740,7 +8525,7 @@ impl Session {
                             foreign_key_checks,
                         )?;
                         if to_drop.is_empty() {
-                            (Vec::new(), None)
+                            (Vec::new(), Vec::new(), None)
                         } else {
                             let mut tids = Vec::with_capacity(to_drop.len());
                             for key in &to_drop {
@@ -7750,7 +8535,7 @@ impl Session {
                                 tids.push(tid);
                             }
                             let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
-                            (tids, ticket)
+                            (tids, to_drop, ticket)
                         }
                     } else {
                         let (mem_tables, dbs, default_db) =
@@ -7777,7 +8562,10 @@ impl Session {
                                 tids.push(tbl.table_id);
                             }
                         }
-                        (tids, None)
+                        for key in &to_drop {
+                            cat.remove_in_memory_table_stats(key);
+                        }
+                        (tids, to_drop, None)
                     }
                 };
                 let needs_cp = if let Some(ticket) = maybe_ticket {
@@ -7791,6 +8579,8 @@ impl Session {
                         sc.remove_auto_inc(tid);
                         sc.mvcc().remove_table_metadata(tid);
                     }
+                    let key_refs: Vec<&str> = dropped_keys.iter().map(String::as_str).collect();
+                    sc.invalidate_cached_table_stats(&key_refs);
                     sc.bump_schema_version();
                 }
                 drop(schema_write);
@@ -7880,6 +8670,8 @@ impl Session {
                             ),
                         });
                     }
+                    cat.bump_schema_version();
+                    cat.bump_stats_version();
                 } else {
                     let (mem_tables, dbs, default_db) =
                         cat.in_memory_parts_mut().expect("in-memory catalog");
@@ -7902,12 +8694,14 @@ impl Session {
                         .get_mut(&target_key)
                         .expect("validated table")
                         .truncate();
+                    cat.remove_in_memory_table_stats(&target_key);
+                    cat.bump_schema_version();
                 }
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let schema_write = sc.schema_lock().write();
-                let (table_id, maybe_ticket) = {
+                let (table_id, target_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     check_target_not_view(&cat, table, session_db.as_deref())?;
@@ -7937,7 +8731,7 @@ impl Session {
                             .truncate_table_in_tx(&mut overlay, &target_key)
                             .map_err(SqlError::from)?;
                         let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
-                        (tid, ticket)
+                        (tid, target_key, ticket)
                     } else {
                         let (mem_tables, dbs, default_db) =
                             cat.in_memory_parts_mut().expect("in-memory catalog");
@@ -7959,7 +8753,8 @@ impl Session {
                         let tbl = mem_tables.get_mut(&target_key).expect("validated table");
                         let tid = tbl.table_id;
                         tbl.truncate();
-                        (tid, None)
+                        cat.remove_in_memory_table_stats(&target_key);
+                        (tid, target_key, None)
                     }
                 };
                 let needs_cp = if let Some(ticket) = maybe_ticket {
@@ -7969,6 +8764,7 @@ impl Session {
                     false
                 };
                 sc.reset_auto_inc(table_id);
+                sc.invalidate_cached_table_stats(&[target_key.as_str()]);
                 sc.bump_schema_version();
                 drop(schema_write);
                 if needs_cp {
@@ -8077,6 +8873,7 @@ impl Session {
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: cat.database_collation(&target.db),
+                spill_arena: None,
             };
             let (cols, frozen_sql) = with_catalog_query_store(
                 cat,
@@ -8086,8 +8883,12 @@ impl Session {
                 Some(ctx),
                 |qs| {
                     let cols = validate_query_body_and_columns(qs, &stmt.query, ctx, 0)?;
-                    let frozen =
-                        freeze_view_definition_wildcards(qs, stmt.definition_sql, &target.db, ctx)?;
+                    let frozen = freeze_view_definition_wildcards(
+                        qs,
+                        stmt.definition_sql.as_ref(),
+                        &target.db,
+                        ctx,
+                    )?;
                     Ok((cols, frozen))
                 },
             )
@@ -8133,8 +8934,10 @@ impl Session {
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
+                    cat.bump_schema_version();
                 } else {
                     cat.create_or_replace_view_in_db(&target_db, view_def)?;
+                    cat.bump_schema_version();
                 }
             }
             CatalogBackend::Shared(sc) => {
@@ -8251,10 +9054,12 @@ impl Session {
                         store
                             .commit_overlay_owned(overlay)
                             .map_err(SqlError::from)?;
+                        cat.bump_schema_version();
                     } else {
                         for (db, name) in &to_drop {
                             cat.drop_view_in_db(db, name)?;
                         }
+                        cat.bump_schema_version();
                     }
                 }
             }
@@ -8474,29 +9279,44 @@ impl Session {
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
+                    cat.bump_schema_version();
+                    cat.bump_stats_version();
                 } else {
                     let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
                     apply_in_memory_renames(tables, &eff_default, &resolved);
+                    for (old_k, new_k) in &resolved {
+                        cat.remove_in_memory_table_stats(old_k);
+                        cat.remove_in_memory_table_stats(new_k);
+                    }
+                    cat.bump_schema_version();
                 }
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let schema_write = sc.schema_lock().write();
-                let maybe_ticket = {
+                let (stale_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     let eff_default = cat.effective_default_db().to_owned();
                     let resolved = validate_pairs(&cat)?;
+                    let mut stale = Vec::with_capacity(resolved.len() * 2);
+                    for (old_k, new_k) in &resolved {
+                        stale.push(old_k.clone());
+                        stale.push(new_k.clone());
+                    }
                     if let Some(store) = cat.persistent_store_mut() {
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
                         store
                             .rename_tables_in_tx(&mut overlay, &resolved)
                             .map_err(SqlError::from)?;
-                        store.stage_commit(overlay).map_err(SqlError::from)?
+                        (stale, store.stage_commit(overlay).map_err(SqlError::from)?)
                     } else {
                         let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
                         apply_in_memory_renames(tables, &eff_default, &resolved);
-                        None
+                        for k in &stale {
+                            cat.remove_in_memory_table_stats(k);
+                        }
+                        (stale, None)
                     }
                 };
                 sc.bump_schema_version();
@@ -8506,6 +9326,10 @@ impl Session {
                 } else {
                     false
                 };
+                let stale_refs: Vec<&str> = stale_keys.iter().map(String::as_str).collect();
+                if !stale_refs.is_empty() {
+                    sc.invalidate_cached_table_stats(&stale_refs);
+                }
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -8578,6 +9402,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
 
         let session_db = self.config.database.clone();
@@ -8604,12 +9429,14 @@ impl Session {
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
+                    cat.bump_schema_version();
+                    cat.bump_stats_version();
                     (affected, final_key)
                 } else {
                     let (tables, views, databases, default_db) =
                         cat.in_memory_all_parts_mut().expect("in-memory catalog");
                     let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
-                    exec_alter_table_in_memory(
+                    let res = exec_alter_table_in_memory(
                         tables,
                         Some(&*views),
                         databases,
@@ -8617,16 +9444,42 @@ impl Session {
                         stmt,
                         ctx,
                         Some(user_filter),
-                    )?
+                    )?;
+                    cat.remove_in_memory_table_stats(&res.1);
+                    if let Some(db) = stmt.table.schema_name().or(session_db.as_deref()) {
+                        let canonical = cat.resolve_database(db).unwrap_or_else(|| db.to_owned());
+                        let old_k = encode_storage_table_key(
+                            &canonical,
+                            stmt.table.table_name(),
+                            cat.effective_default_db(),
+                        );
+                        cat.remove_in_memory_table_stats(&old_k);
+                    }
+                    cat.bump_schema_version();
+                    res
                 }
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let schema_write = sc.schema_lock().write();
-                let (affected, final_key, auto_inc_sync, maybe_ticket) = {
+                let (affected, old_key, final_key, auto_inc_sync, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     check_target_not_view(&cat, &stmt.table, session_db.as_deref())?;
+                    let old_key =
+                        stmt.table
+                            .schema_name()
+                            .or(session_db.as_deref())
+                            .map(|req_db| {
+                                let canonical = cat
+                                    .resolve_database(req_db)
+                                    .unwrap_or_else(|| req_db.to_owned());
+                                encode_storage_table_key(
+                                    &canonical,
+                                    stmt.table.table_name(),
+                                    cat.effective_default_db(),
+                                )
+                            });
                     if let Some(store) = cat.persistent_store_mut() {
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
                         let (affected, final_key) = exec_alter_table_persistent(
@@ -8641,7 +9494,7 @@ impl Session {
                             .get(&final_key)
                             .map(|e| (e.table_id, e.next_auto_inc));
                         let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
-                        (affected, final_key, ai_sync, ticket)
+                        (affected, old_key, final_key, ai_sync, ticket)
                     } else {
                         let (tables, views, databases, default_db) =
                             cat.in_memory_all_parts_mut().expect("in-memory catalog");
@@ -8658,7 +9511,11 @@ impl Session {
                         let ai_sync = tables
                             .get(&final_key)
                             .map(|t| (t.table_id, t.next_auto_inc));
-                        (affected, final_key, ai_sync, None)
+                        if let Some(ref ok) = old_key {
+                            cat.remove_in_memory_table_stats(ok);
+                        }
+                        cat.remove_in_memory_table_stats(&final_key);
+                        (affected, old_key, final_key, ai_sync, None)
                     }
                 };
                 if let Some((tid, next_ai)) = auto_inc_sync
@@ -8673,6 +9530,11 @@ impl Session {
                 } else {
                     false
                 };
+                if let Some(ref ok) = old_key {
+                    sc.invalidate_cached_table_stats(&[ok.as_str(), final_key.as_str()]);
+                } else {
+                    sc.invalidate_cached_table_stats(&[final_key.as_str()]);
+                }
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -8748,6 +9610,8 @@ impl Session {
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
+                    cat.bump_schema_version();
+                    cat.bump_stats_version();
                 } else {
                     let (tables, dbs, default_db) =
                         cat.in_memory_parts_mut().expect("in-memory catalog");
@@ -8762,6 +9626,8 @@ impl Session {
                         false,
                     )?;
                     exec_create_index_in_memory(tables, &target.storage_key, stmt)?;
+                    cat.remove_in_memory_table_stats(&target.storage_key);
+                    cat.bump_schema_version();
                 }
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
@@ -8772,7 +9638,7 @@ impl Session {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let schema_write = sc.schema_lock().write();
-                let maybe_ticket = {
+                let (stale_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     check_target_not_view(&cat, &stmt.table, session_db.as_deref())?;
@@ -8801,7 +9667,10 @@ impl Session {
                         store
                             .create_index_in_tx(&mut overlay, &target.storage_key, index)
                             .map_err(SqlError::from)?;
-                        store.stage_commit(overlay).map_err(SqlError::from)?
+                        (
+                            target.storage_key,
+                            store.stage_commit(overlay).map_err(SqlError::from)?,
+                        )
                     } else {
                         let (tables, dbs, default_db) =
                             cat.in_memory_parts_mut().expect("in-memory catalog");
@@ -8816,7 +9685,8 @@ impl Session {
                             false,
                         )?;
                         exec_create_index_in_memory(tables, &target.storage_key, stmt)?;
-                        None
+                        cat.remove_in_memory_table_stats(&target.storage_key);
+                        (target.storage_key, None)
                     }
                 };
                 sc.bump_schema_version();
@@ -8826,6 +9696,7 @@ impl Session {
                 } else {
                     false
                 };
+                sc.invalidate_cached_table_stats(&[stale_key.as_str()]);
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -8885,6 +9756,8 @@ impl Session {
                     store
                         .commit_overlay_owned(overlay)
                         .map_err(SqlError::from)?;
+                    cat.bump_schema_version();
+                    cat.bump_stats_version();
                 } else {
                     let (tables, dbs, default_db) =
                         cat.in_memory_parts_mut().expect("in-memory catalog");
@@ -8906,6 +9779,8 @@ impl Session {
                         .get_mut(&target.storage_key)
                         .expect("validated table")
                         .drop_index(idx_pos);
+                    cat.remove_in_memory_table_stats(&target.storage_key);
+                    cat.bump_schema_version();
                 }
                 Ok(QueryOutput::Exec {
                     matched_rows: 0,
@@ -8916,7 +9791,7 @@ impl Session {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
                 let schema_write = sc.schema_lock().write();
-                let maybe_ticket = {
+                let (stale_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
                     check_target_not_view(&cat, &stmt.table, session_db.as_deref())?;
@@ -8946,7 +9821,10 @@ impl Session {
                         store
                             .drop_index_in_tx(&mut overlay, &target.storage_key, idx_pos)
                             .map_err(SqlError::from)?;
-                        store.stage_commit(overlay).map_err(SqlError::from)?
+                        (
+                            target.storage_key,
+                            store.stage_commit(overlay).map_err(SqlError::from)?,
+                        )
                     } else {
                         let (tables, dbs, default_db) =
                             cat.in_memory_parts_mut().expect("in-memory catalog");
@@ -8968,7 +9846,8 @@ impl Session {
                             .get_mut(&target.storage_key)
                             .expect("validated table")
                             .drop_index(idx_pos);
-                        None
+                        cat.remove_in_memory_table_stats(&target.storage_key);
+                        (target.storage_key, None)
                     }
                 };
                 sc.bump_schema_version();
@@ -8978,6 +9857,7 @@ impl Session {
                 } else {
                     false
                 };
+                sc.invalidate_cached_table_stats(&[stale_key.as_str()]);
                 drop(schema_write);
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
@@ -9875,6 +10755,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
@@ -9980,6 +10861,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         let needs = self.multi_dml_virtual_schema_needs(
             &stmt.from,
@@ -10043,7 +10925,7 @@ impl Session {
                 Some(ActiveTxState::InMemory { tables, .. }) => {
                     let (_, views, dbs_set, default_db) =
                         cat.in_memory_all_parts().expect("in-memory catalog");
-                    let info_tables = build_in_memory_info_schema_opt(
+                    let info_tables = build_in_memory_info_schema_opt_with_stats(
                         needs.info,
                         tables,
                         Some(views),
@@ -10053,6 +10935,7 @@ impl Session {
                         Some(ctx),
                         Some(user_filter),
                         true,
+                        cat.in_memory_table_stats(),
                     );
                     let qs = QueryStore::InMemory {
                         tables,
@@ -10064,6 +10947,7 @@ impl Session {
                             info_tables.as_ref(),
                             Some(user_filter),
                         ),
+                        table_stats: None,
                     };
                     run(&qs)
                 }
@@ -10120,6 +11004,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         let needs = self.multi_dml_virtual_schema_needs(
             &stmt.from,
@@ -10182,7 +11067,7 @@ impl Session {
                 Some(ActiveTxState::InMemory { tables, .. }) => {
                     let (_, views, dbs_set, default_db) =
                         cat.in_memory_all_parts().expect("in-memory catalog");
-                    let info_tables = build_in_memory_info_schema_opt(
+                    let info_tables = build_in_memory_info_schema_opt_with_stats(
                         needs.info,
                         tables,
                         Some(views),
@@ -10192,6 +11077,7 @@ impl Session {
                         Some(ctx),
                         Some(user_filter),
                         true,
+                        cat.in_memory_table_stats(),
                     );
                     let qs = QueryStore::InMemory {
                         tables,
@@ -10203,6 +11089,7 @@ impl Session {
                             info_tables.as_ref(),
                             Some(user_filter),
                         ),
+                        table_stats: None,
                     };
                     run(&qs)
                 }
@@ -10451,6 +11338,7 @@ impl Session {
             dml_target_db: Some(meta.db_name.as_str()),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
 
         let mut target_cols = Vec::with_capacity(stmt.assignments.len());
@@ -10669,6 +11557,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
 
         // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
@@ -10770,6 +11659,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         let CatalogBackend::Owned(cat) = &mut self.catalog else {
             unreachable!();
@@ -10824,6 +11714,7 @@ impl Session {
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
+            spill_arena: None,
         };
         let res = match &mut self.active_tx.as_mut().expect("active tx").state {
             ActiveTxState::Persistent { overlay } => {
@@ -10933,12 +11824,39 @@ fn build_in_memory_info_schema_opt(
     user_filter: Option<UserTableFilter<'_>>,
     include_views: bool,
 ) -> Option<BTreeMap<String, Table>> {
+    build_in_memory_info_schema_opt_with_stats(
+        needs_info,
+        tables,
+        views,
+        databases,
+        db_collations,
+        default_db,
+        eval_ctx,
+        user_filter,
+        include_views,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_in_memory_info_schema_opt_with_stats(
+    needs_info: bool,
+    tables: &BTreeMap<String, Table>,
+    views: Option<&BTreeMap<String, ViewDef>>,
+    databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
+    default_db: Option<&str>,
+    eval_ctx: Option<EvalCtx<'_>>,
+    user_filter: Option<UserTableFilter<'_>>,
+    include_views: bool,
+    table_stats: Option<&BTreeMap<String, TableStats>>,
+) -> Option<BTreeMap<String, Table>> {
     if !(needs_info || user_filter.is_some_and(|uf| uf.needs_info)) {
         return None;
     }
     let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
     let mut dbs: Vec<String> = databases.iter().cloned().collect();
-    let mut infos = collect_in_memory_table_infos(tables, eff_default);
+    let mut infos = collect_in_memory_table_infos(tables, eff_default, table_stats);
     if let Some(uf) = user_filter {
         uf.filter_databases(&mut dbs);
         uf.filter_infos(&mut infos);
@@ -11054,9 +11972,9 @@ impl<'a> UserTableFilter<'a> {
         }
     }
 
-    fn filter_infos(&self, infos: &mut Vec<(String, TableSchema, u64, u64)>) {
+    fn filter_infos(&self, infos: &mut Vec<(String, TableSchema, u64, u64, Option<TableStats>)>) {
         if let (Some(store), Some(user)) = (self.account_store, self.user) {
-            infos.retain(|(db_name, schema, _, _)| {
+            infos.retain(|(db_name, schema, _, _, _)| {
                 store.has_any_table_privilege(user, self.host, db_name, &schema.name)
             });
         }
@@ -11100,16 +12018,23 @@ fn check_target_not_view(
 fn collect_in_memory_table_infos(
     tables: &BTreeMap<String, Table>,
     eff_default: &str,
-) -> Vec<(String, TableSchema, u64, u64)> {
+    table_stats: Option<&BTreeMap<String, TableStats>>,
+) -> Vec<(String, TableSchema, u64, u64, Option<TableStats>)> {
     tables
         .iter()
         .map(|(k, t)| {
             let (db, _) = split_storage_table_key(k, eff_default);
+            let stats = table_stats.and_then(|m| m.get(k)).cloned();
+            let row_count = stats
+                .as_ref()
+                .map(|s| s.row_count)
+                .unwrap_or_else(|| t.row_count() as u64);
             (
                 db.to_owned(),
                 t.schema.clone(),
-                t.row_count() as u64,
+                row_count,
                 t.next_auto_inc,
+                stats,
             )
         })
         .collect()
@@ -11160,6 +12085,7 @@ fn collect_in_memory_view_infos(
         default_db,
         snapshot: None,
         virtual_schemas,
+        table_stats: None,
     };
     list.into_iter()
         .map(|(vdb, v)| {
@@ -11229,10 +12155,12 @@ fn collect_persistent_view_infos(
         .collect()
 }
 
+type InfoSchemaTableEntry = (String, TableSchema, u64, u64, Option<TableStats>);
+
 fn collect_persistent_table_infos(
     store: &mut PersistentStore,
     overlay: Option<&TxOverlay>,
-) -> Result<Vec<(String, TableSchema, u64, u64)>, SqlError> {
+) -> Result<Vec<InfoSchemaTableEntry>, SqlError> {
     let eff_default = store.effective_default_db_in_tx(overlay).to_owned();
     let entries: Vec<(String, String, TableSchema, u64)> = match overlay {
         Some(ov) => ov
@@ -11255,10 +12183,15 @@ fn collect_persistent_table_infos(
     };
     let mut infos = Vec::with_capacity(entries.len());
     for (storage_key, db_name, schema, next_auto_inc) in entries {
-        let row_count = store
-            .table_entry_count_in_tx(overlay, &storage_key)
-            .map_err(SqlError::from)?;
-        infos.push((db_name, schema, row_count, next_auto_inc));
+        let stats = store.table_stats_in_tx(overlay, &storage_key).cloned();
+        let row_count = if let Some(ref ts) = stats {
+            ts.row_count
+        } else {
+            store
+                .table_entry_count_in_tx(overlay, &storage_key)
+                .map_err(SqlError::from)?
+        };
+        infos.push((db_name, schema, row_count, next_auto_inc, stats));
     }
     Ok(infos)
 }
@@ -11288,9 +12221,10 @@ fn with_catalog_query_store<R>(
         };
         f(&mut qs)
     } else {
+        let table_stats = cat.in_memory_table_stats().cloned();
         let (tables, views, dbs_set, default_db) =
             cat.in_memory_all_parts().expect("in-memory catalog");
-        let info_tables = build_in_memory_info_schema_opt(
+        let info_tables = build_in_memory_info_schema_opt_with_stats(
             needs_info_schema,
             tables,
             Some(views),
@@ -11300,6 +12234,7 @@ fn with_catalog_query_store<R>(
             eval_ctx,
             user_filter,
             true,
+            table_stats.as_ref(),
         );
         let mut qs = QueryStore::InMemory {
             tables,
@@ -11308,6 +12243,7 @@ fn with_catalog_query_store<R>(
             default_db,
             snapshot,
             virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+            table_stats: table_stats.as_ref(),
         };
         f(&mut qs)
     }
@@ -11923,6 +12859,39 @@ fn apply_sysvar_assignment(
             )?;
             Ok(())
         }
+        "sort_buffer_size" => {
+            cfg.sort_buffer_size = parse_u64_setting(
+                "sort_buffer_size",
+                val,
+                DEFAULT_SORT_BUFFER_SIZE as u64,
+                MIN_SORT_BUFFER_SIZE as u64,
+                MAX_SORT_BUFFER_SIZE as u64,
+                span,
+            )? as usize;
+            Ok(())
+        }
+        "tmp_table_size" => {
+            cfg.tmp_table_size = parse_u64_setting(
+                "tmp_table_size",
+                val,
+                DEFAULT_TMP_TABLE_SIZE as u64,
+                MIN_TMP_TABLE_SIZE as u64,
+                MAX_TMP_TABLE_SIZE as u64,
+                span,
+            )? as usize;
+            Ok(())
+        }
+        "max_heap_table_size" => {
+            cfg.max_heap_table_size = parse_u64_setting(
+                "max_heap_table_size",
+                val,
+                DEFAULT_TMP_TABLE_SIZE as u64,
+                MIN_TMP_TABLE_SIZE as u64,
+                MAX_TMP_TABLE_SIZE as u64,
+                span,
+            )? as usize;
+            Ok(())
+        }
         // Block O: `@@long_query_time` in seconds (fixed 6-decimal rendering), stored internally
         // as exact integer microseconds (`0..=31_536_000_000_000`). Negative/NaN/Inf/overflow -> 1232.
         "long_query_time" => {
@@ -12152,7 +13121,7 @@ fn make_virtual_table(
 fn build_information_schema_tables(
     databases: &[String],
     db_collations: &BTreeMap<String, Collation>,
-    table_infos: &[(String, TableSchema, u64, u64)],
+    table_infos: &[(String, TableSchema, u64, u64, Option<TableStats>)],
     view_infos: &[(String, ViewDef, Option<Vec<ColumnMeta>>)],
 ) -> BTreeMap<String, Table> {
     let mut out = BTreeMap::new();
@@ -12206,7 +13175,7 @@ fn build_information_schema_tables(
 
     // 2. TABLES
     let mut tables_rows = Vec::with_capacity(table_infos.len());
-    for (db_name, schema, row_count, next_auto_inc) in table_infos {
+    for (db_name, schema, row_count, next_auto_inc, _) in table_infos {
         let auto_inc_val = if schema.auto_increment_index().is_some() {
             Value::UInt((*next_auto_inc).max(1))
         } else {
@@ -12267,7 +13236,7 @@ fn build_information_schema_tables(
 
     // 3. COLUMNS
     let mut columns_rows = Vec::new();
-    for (db_name, schema, _, _) in table_infos {
+    for (db_name, schema, _, _, _) in table_infos {
         for (col_idx, col) in schema.columns.iter().enumerate() {
             let (char_max, char_octet) = match col.col_type {
                 ColumnType::Varchar(n) | ColumnType::Char(n) => {
@@ -12548,10 +13517,13 @@ fn build_information_schema_tables(
 
     // 4. STATISTICS
     let mut stats_rows = Vec::new();
-    for (db_name, schema, row_count, _) in table_infos {
-        let card = Value::BigInt(*row_count as i64);
+    for (db_name, schema, row_count, _, tbl_stats) in table_infos {
         for (seq, &col_idx) in schema.pk_cols().iter().enumerate() {
             let col = &schema.columns[col_idx];
+            let card = tbl_stats
+                .as_ref()
+                .and_then(|ts| ts.index_prefix_ndv("PRIMARY", seq + 1))
+                .unwrap_or(*row_count);
             stats_rows.push(vec![
                 Value::Text("def".to_owned()),
                 Value::Text(db_name.clone()),
@@ -12562,7 +13534,7 @@ fn build_information_schema_tables(
                 Value::BigInt((seq + 1) as i64),
                 Value::Text(col.name.clone()),
                 Value::Text("A".to_owned()),
-                card.clone(),
+                Value::BigInt(card as i64),
                 Value::Null,
                 Value::Null,
                 Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
@@ -12577,6 +13549,10 @@ fn build_information_schema_tables(
             let non_unique = Value::BigInt(i64::from(!idx.unique));
             for (seq, &col_idx) in idx.columns.iter().enumerate() {
                 let col = &schema.columns[col_idx];
+                let card = tbl_stats
+                    .as_ref()
+                    .and_then(|ts| ts.index_prefix_ndv(&idx.name, seq + 1))
+                    .unwrap_or(*row_count);
                 stats_rows.push(vec![
                     Value::Text("def".to_owned()),
                     Value::Text(db_name.clone()),
@@ -12587,7 +13563,7 @@ fn build_information_schema_tables(
                     Value::BigInt((seq + 1) as i64),
                     Value::Text(col.name.clone()),
                     Value::Text("A".to_owned()),
-                    card.clone(),
+                    Value::BigInt(card as i64),
                     Value::Null,
                     Value::Null,
                     Value::Text(if col.not_null { "" } else { "YES" }.to_owned()),
@@ -12630,7 +13606,7 @@ fn build_information_schema_tables(
 
     let visible_tables: HashSet<(String, String)> = table_infos
         .iter()
-        .map(|(db, s, _, _)| (db.to_ascii_lowercase(), s.name.to_ascii_lowercase()))
+        .map(|(db, s, _, _, _)| (db.to_ascii_lowercase(), s.name.to_ascii_lowercase()))
         .collect();
     let is_parent_visible = |parent_db: &str, ref_table: &str| {
         visible_tables.contains(&(
@@ -12641,7 +13617,7 @@ fn build_information_schema_tables(
 
     // 5. TABLE_CONSTRAINTS
     let mut tc_rows = Vec::new();
-    for (db_name, schema, _, _) in table_infos {
+    for (db_name, schema, _, _, _) in table_infos {
         if schema.has_pk() {
             tc_rows.push(vec![
                 Value::Text("def".to_owned()),
@@ -12712,7 +13688,7 @@ fn build_information_schema_tables(
 
     // 6. KEY_COLUMN_USAGE
     let mut kcu_rows = Vec::new();
-    for (db_name, schema, _, _) in table_infos {
+    for (db_name, schema, _, _, _) in table_infos {
         for (pos, &col_idx) in schema.pk_cols().iter().enumerate() {
             kcu_rows.push(vec![
                 Value::Text("def".to_owned()),
@@ -12799,7 +13775,7 @@ fn build_information_schema_tables(
 
     // 7. REFERENTIAL_CONSTRAINTS
     let mut rc_rows = Vec::new();
-    for (db_name, schema, _, _) in table_infos {
+    for (db_name, schema, _, _, _) in table_infos {
         for fk in &schema.foreign_keys {
             let parent_db = fk.ref_db.as_deref().unwrap_or(db_name.as_str());
             if !is_parent_visible(parent_db, &fk.ref_table) {
@@ -12807,16 +13783,16 @@ fn build_information_schema_tables(
             }
             let unique_constraint_name = table_infos
                 .iter()
-                .find(|(pdb, s, _, _)| {
+                .find(|(pdb, s, _, _, _)| {
                     pdb.eq_ignore_ascii_case(parent_db) && s.name == fk.ref_table
                 })
                 .or_else(|| {
-                    table_infos.iter().find(|(pdb, s, _, _)| {
+                    table_infos.iter().find(|(pdb, s, _, _, _)| {
                         pdb.eq_ignore_ascii_case(parent_db)
                             && s.name.eq_ignore_ascii_case(&fk.ref_table)
                     })
                 })
-                .and_then(|(_, parent, _, _)| {
+                .and_then(|(_, parent, _, _, _)| {
                     let pcol_idxs: Option<Vec<usize>> = fk
                         .ref_columns
                         .iter()
@@ -12914,7 +13890,7 @@ fn build_information_schema_tables(
 
     // 9. CHECK_CONSTRAINTS
     let mut chk_rows = Vec::new();
-    for (db_name, schema, _, _) in table_infos {
+    for (db_name, schema, _, _, _) in table_infos {
         for chk in &schema.check_constraints {
             chk_rows.push(vec![
                 Value::Text("def".to_owned()),
@@ -13953,7 +14929,7 @@ fn validate_create_table_local<'a>(
             };
             let canonical_sql = validate_check_constraint_expr(
                 &chk_name,
-                chk.expr_sql,
+                chk.expr_sql.as_ref(),
                 &schema,
                 ctx,
                 Some(col.name.name.as_ref()),
@@ -13978,7 +14954,7 @@ fn validate_create_table_local<'a>(
             None => allocate_auto_check_name(&schema.name, &schema.check_constraints),
         };
         let canonical_sql =
-            validate_check_constraint_expr(&chk_name, chk.expr_sql, &schema, ctx, None)?;
+            validate_check_constraint_expr(&chk_name, chk.expr_sql.as_ref(), &schema, ctx, None)?;
         schema.check_constraints.push(CheckConstraintDef {
             name: chk_name,
             expr_sql: canonical_sql,
@@ -14938,7 +15914,7 @@ pub(crate) fn plan_modify_or_change_column(
         };
         let canonical_sql = validate_check_constraint_expr(
             &chk_name,
-            chk.expr_sql,
+            chk.expr_sql.as_ref(),
             &new_schema,
             ctx,
             Some(&new_col_def.name),
@@ -15539,7 +16515,7 @@ fn exec_alter_table_action_persistent(
                         };
                         let canonical_sql = validate_check_constraint_expr(
                             &chk_name,
-                            chk.expr_sql,
+                            chk.expr_sql.as_ref(),
                             &tmp_schema,
                             ctx,
                             Some(&col_def.name),
@@ -15939,7 +16915,7 @@ fn exec_alter_table_action_persistent(
                 };
                 let canonical_sql = validate_check_constraint_expr(
                     &chk_name,
-                    chk_ast.expr_sql,
+                    chk_ast.expr_sql.as_ref(),
                     &schema,
                     ctx,
                     None,
@@ -16343,7 +17319,7 @@ fn exec_alter_table_action_in_memory(
                         };
                         let canonical_sql = validate_check_constraint_expr(
                             &chk_name,
-                            chk.expr_sql,
+                            chk.expr_sql.as_ref(),
                             &tmp_schema,
                             ctx,
                             Some(&col_def.name),
@@ -16809,7 +17785,7 @@ fn exec_alter_table_action_in_memory(
                 };
                 let canonical_sql = validate_check_constraint_expr(
                     &chk_name,
-                    chk_ast.expr_sql,
+                    chk_ast.expr_sql.as_ref(),
                     &schema,
                     ctx,
                     None,
@@ -19573,6 +20549,7 @@ fn exec_insert_in_memory(
                     default_db,
                     snapshot: None,
                     virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+                    table_stats: None,
                 };
                 let QueryOutput::Rows { columns, rows } =
                     execute_query_body(&mut qs, query, ctx, params)?
@@ -21781,6 +22758,7 @@ fn validate_dml_where_in_memory(
             default_db,
             snapshot: None,
             virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+            table_stats: None,
         };
         validate_single_table_where_with_store_and_alias(w, schema, alias, &qs, ctx, params)
     } else {
@@ -21862,6 +22840,7 @@ fn collect_dml_matches_in_memory(
                 default_db,
                 snapshot: None,
                 virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+                table_stats: None,
             };
             validate_single_table_where_with_store_and_alias(
                 w,
@@ -23906,6 +24885,7 @@ fn exec_insert_concurrent(
                         default_db: None,
                         snapshot: None,
                         virtual_schemas: make_virtual_schemas(None, user_filter),
+                        table_stats: None,
                     };
                     execute_query_body(&mut qs, query, ctx, params)?
                 } else {
@@ -27307,6 +28287,7 @@ fn exec_locking_select_on_tx(
             default_db: None,
             snapshot: None,
             virtual_schemas: make_virtual_schemas(None, user_filter),
+            table_stats: None,
         };
         return execute_select(&mut qs, stmt, ctx, params);
     }
@@ -30086,6 +31067,7 @@ fn exec_multi_update_in_memory(
             default_db,
             snapshot: None,
             virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+            table_stats: None,
         };
         let (scope, jrows) = eval_keyed_join_with_store(
             &mut qs,
@@ -30905,6 +31887,7 @@ fn exec_multi_delete_in_memory(
             default_db,
             snapshot: None,
             virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+            table_stats: None,
         };
         let (scope, jrows) = eval_keyed_join_with_store(
             &mut qs,

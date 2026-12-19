@@ -3,10 +3,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
+use crate::stats::TableStats;
 use crate::storage::format::{
     DecodedLocator, PAGE_SIZE, StorageError, Superblock, decode_secondary_index_key,
     encode_u64_key, next_prefix_key, pack_row_id,
@@ -346,6 +347,7 @@ pub fn is_empty_default_catalog_state(
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
     database_collations_empty: bool,
+    table_stats_empty: bool,
 ) -> bool {
     entries_empty
         && views_empty
@@ -354,6 +356,7 @@ pub fn is_empty_default_catalog_state(
         && databases.len() == 1
         && databases.contains(DEFAULT_DATABASE)
         && database_collations_empty
+        && table_stats_empty
 }
 
 /// Looks up `req_db` in `databases`, preferring an exact match and falling back to ASCII
@@ -1625,6 +1628,7 @@ enum CatalogInner {
         views: BTreeMap<String, ViewDef>,
         databases: BTreeSet<String>,
         database_collations: BTreeMap<String, Collation>,
+        table_stats: BTreeMap<String, TableStats>,
         default_db: Option<String>,
         databases_explicit: bool,
         next_table_id: u32,
@@ -1659,6 +1663,8 @@ impl<'a> Iterator for TableNamesIter<'a> {
 #[derive(Debug)]
 pub struct Catalog {
     inner: CatalogInner,
+    schema_version: u64,
+    stats_version: u64,
 }
 
 impl Default for Catalog {
@@ -1678,10 +1684,13 @@ impl Catalog {
                 views: BTreeMap::new(),
                 databases,
                 database_collations: BTreeMap::new(),
+                table_stats: BTreeMap::new(),
                 default_db: None,
                 databases_explicit: false,
                 next_table_id: 1,
             },
+            schema_version: 1,
+            stats_version: 1,
         }
     }
 
@@ -1726,6 +1735,82 @@ impl Catalog {
     pub fn from_persistent_store(store: PersistentStore) -> Self {
         Self {
             inner: CatalogInner::Persistent(Box::new(store)),
+            schema_version: 1,
+            stats_version: 1,
+        }
+    }
+
+    pub fn schema_version(&self) -> u64 {
+        self.schema_version
+    }
+
+    pub fn stats_version(&self) -> u64 {
+        self.stats_version
+    }
+
+    pub fn bump_schema_version(&mut self) {
+        self.schema_version = self.schema_version.saturating_add(1);
+    }
+
+    pub fn bump_stats_version(&mut self) {
+        self.stats_version = self.stats_version.saturating_add(1);
+    }
+
+    /// Returns a cloned snapshot of `TableStats` for canonical `table_key`, if analyzed.
+    pub fn table_stats(&self, table_key: &str) -> Option<TableStats> {
+        match &self.inner {
+            CatalogInner::InMemory { table_stats, .. } => table_stats.get(table_key).cloned(),
+            CatalogInner::Persistent(store) => store.table_stats_map().get(table_key).cloned(),
+        }
+    }
+
+    /// Returns a borrowed reference to all in-memory table stats (if in-memory).
+    pub fn in_memory_table_stats(&self) -> Option<&BTreeMap<String, TableStats>> {
+        match &self.inner {
+            CatalogInner::InMemory { table_stats, .. } => Some(table_stats),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    /// Stores `stats` for `table_key` in an in-memory catalog and bumps `stats_version`.
+    pub fn set_in_memory_table_stats(&mut self, table_key: String, stats: TableStats) {
+        if let CatalogInner::InMemory { table_stats, .. } = &mut self.inner {
+            table_stats.insert(table_key, stats);
+            self.stats_version = self.stats_version.saturating_add(1);
+        }
+    }
+
+    /// Removes stale `TableStats` for `table_key` from an in-memory catalog and bumps `stats_version`.
+    pub fn remove_in_memory_table_stats(&mut self, table_key: &str) {
+        if let CatalogInner::InMemory { table_stats, .. } = &mut self.inner
+            && table_stats.remove(table_key).is_some()
+        {
+            self.stats_version = self.stats_version.saturating_add(1);
+        }
+    }
+
+    /// Clears all `TableStats` from an in-memory catalog and bumps `stats_version`.
+    pub fn clear_in_memory_table_stats(&mut self) {
+        if let CatalogInner::InMemory { table_stats, .. } = &mut self.inner
+            && !table_stats.is_empty()
+        {
+            table_stats.clear();
+            self.stats_version = self.stats_version.saturating_add(1);
+        }
+    }
+
+    /// Collects a snapshot map of all persisted/in-memory `TableStats` wrapped in `Arc`.
+    pub fn all_table_stats_arc(&self) -> HashMap<String, Arc<TableStats>> {
+        match &self.inner {
+            CatalogInner::InMemory { table_stats, .. } => table_stats
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+                .collect(),
+            CatalogInner::Persistent(store) => store
+                .table_stats_map()
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+                .collect(),
         }
     }
 
@@ -2272,6 +2357,7 @@ impl Catalog {
             views,
             databases,
             database_collations,
+            table_stats,
             default_db,
             databases_explicit,
             ..
@@ -2305,9 +2391,13 @@ impl Catalog {
             .cloned()
             .collect();
         let mut dropped_tids = Vec::with_capacity(keys_to_drop.len());
+        let mut removed_stats = false;
         for k in keys_to_drop {
             if let Some(t) = tables.remove(&k) {
                 dropped_tids.push(t.table_id);
+            }
+            if table_stats.remove(&k).is_some() {
+                removed_stats = true;
             }
         }
         let view_keys_to_drop: Vec<String> = views
@@ -2325,6 +2415,10 @@ impl Catalog {
         databases.remove(&canonical_db);
         database_collations.remove(&canonical_db);
         *databases_explicit = true;
+        self.schema_version = self.schema_version.wrapping_add(1);
+        if removed_stats {
+            self.stats_version = self.stats_version.wrapping_add(1);
+        }
         Ok((Some(canonical_db), dropped_tids))
     }
 
@@ -2651,6 +2745,10 @@ pub struct SharedCatalog {
     mvcc: Arc<MvccVersionStore>,
     wal: Option<Arc<WalCoordinator>>,
     schema_version: Arc<AtomicU64>,
+    stats_version: Arc<AtomicU64>,
+    /// Leaf lock caching `Arc<TableStats>` per canonical storage key. Never acquire another lock
+    /// while holding this `RwLock`.
+    stats_cache: Arc<RwLock<HashMap<String, Arc<TableStats>>>>,
     auto_inc: Arc<Mutex<HashMap<u32, u128>>>,
     /// Block O: lock-free pager stats handle captured at open time (no `L2` needed to read).
     pager_stats: Option<Arc<crate::storage::pager::PagerStats>>,
@@ -2681,6 +2779,7 @@ impl SharedCatalog {
     }
 
     pub fn from_catalog(catalog: Catalog) -> Self {
+        let initial_stats = catalog.all_table_stats_arc();
         let (write_gate, wal, pager_stats, recovery_metrics, halted_flag, data_dir) =
             match catalog.persistent_store() {
                 Some(store) => (
@@ -2702,6 +2801,8 @@ impl SharedCatalog {
             mvcc: Arc::new(MvccVersionStore::new()),
             wal,
             schema_version: Arc::new(AtomicU64::new(1)),
+            stats_version: Arc::new(AtomicU64::new(1)),
+            stats_cache: Arc::new(RwLock::new(initial_stats)),
             auto_inc: Arc::new(Mutex::new(HashMap::new())),
             pager_stats,
             recovery_metrics,
@@ -2809,6 +2910,84 @@ impl SharedCatalog {
 
     pub fn bump_schema_version(&self) {
         self.schema_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn stats_version(&self) -> u64 {
+        self.stats_version.load(Ordering::Acquire)
+    }
+
+    pub fn bump_stats_version(&self) {
+        self.stats_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Reads cached `TableStats` for `table_key` via the leaf `stats_cache` lock.
+    pub fn cached_table_stats(&self, table_key: &str) -> Option<Arc<TableStats>> {
+        self.stats_cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(table_key)
+            .cloned()
+    }
+
+    /// Updates or removes one entry in `stats_cache` (leaf lock) and bumps `stats_version`.
+    pub fn set_cached_table_stats(&self, table_key: &str, stats: Option<Arc<TableStats>>) {
+        let mut cache = self
+            .stats_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        match stats {
+            Some(s) => {
+                cache.insert(table_key.to_owned(), s);
+            }
+            None => {
+                cache.remove(table_key);
+            }
+        }
+        drop(cache);
+        self.bump_stats_version();
+    }
+
+    /// Invalidates cached `TableStats` for `table_keys` (leaf lock) and bumps `stats_version`
+    /// if any key was present.
+    pub fn invalidate_cached_table_stats(&self, table_keys: &[&str]) {
+        let mut removed = false;
+        let mut cache = self
+            .stats_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for &k in table_keys {
+            if cache.remove(k).is_some() {
+                removed = true;
+            }
+        }
+        drop(cache);
+        if removed {
+            self.bump_stats_version();
+        }
+    }
+
+    /// Replaces the entire `stats_cache` snapshot (leaf lock) and bumps `stats_version`.
+    pub fn replace_stats_cache(&self, map: HashMap<String, Arc<TableStats>>) {
+        let mut cache = self
+            .stats_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *cache = map;
+        drop(cache);
+        self.bump_stats_version();
+    }
+
+    /// Clears `stats_cache` (leaf lock) and bumps `stats_version`.
+    pub fn clear_stats_cache(&self) {
+        let mut cache = self
+            .stats_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !cache.is_empty() {
+            cache.clear();
+            drop(cache);
+            self.bump_stats_version();
+        }
     }
 
     pub fn checkpoint_gate(&self) -> &Arc<SchemaLock> {

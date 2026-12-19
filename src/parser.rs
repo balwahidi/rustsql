@@ -370,6 +370,8 @@ impl<'a> Parser<'a> {
             // Block N1: `LOAD DATA [LOW_PRIORITY | CONCURRENT] [LOCAL] INFILE ...` and `RESET PERSIST`.
             TokenKind::Word(w) if w.eq_ignore_ascii_case("LOAD") => self.parse_load_data(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("RESET") => self.parse_reset_persist(),
+            // Block Q2: table statistics refresh (`ANALYZE [NO_WRITE_TO_BINLOG | LOCAL] TABLE ...`).
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("ANALYZE") => self.parse_analyze_table(),
             // Block T: LOCK / UNLOCK TABLES and comment-only / empty input handling.
             TokenKind::Word(w) if w.eq_ignore_ascii_case("LOCK") => self.parse_lock_tables(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("UNLOCK") => self.parse_unlock_tables(),
@@ -637,7 +639,7 @@ impl<'a> Parser<'a> {
             name,
             columns,
             query,
-            definition_sql,
+            definition_sql: Cow::Borrowed(definition_sql),
             span: start_span,
         })
     }
@@ -1085,7 +1087,7 @@ impl<'a> Parser<'a> {
         let _ = self.consume_kw("ENFORCED")?;
         Ok(CheckConstraintAst {
             name,
-            expr_sql,
+            expr_sql: Cow::Borrowed(expr_sql),
             expr,
             span: start_span,
         })
@@ -1224,7 +1226,7 @@ impl<'a> Parser<'a> {
                         };
                         (
                             Expr {
-                                kind: ExprKind::DecLit(raw),
+                                kind: ExprKind::DecLit(Cow::Borrowed(raw)),
                                 span: tok.span,
                             },
                             tok.span,
@@ -1271,7 +1273,7 @@ impl<'a> Parser<'a> {
                         };
                         (
                             Expr {
-                                kind: ExprKind::DecLit(raw),
+                                kind: ExprKind::DecLit(Cow::Borrowed(raw)),
                                 span: tok.span,
                             },
                             tok.span,
@@ -1311,7 +1313,7 @@ impl<'a> Parser<'a> {
                     unreachable!();
                 };
                 Ok(Expr {
-                    kind: ExprKind::DecLit(raw),
+                    kind: ExprKind::DecLit(Cow::Borrowed(raw)),
                     span: tok.span,
                 })
             }
@@ -1775,7 +1777,7 @@ impl<'a> Parser<'a> {
                                 projection.push(SelectProjectionItem::Expr {
                                     expr,
                                     alias,
-                                    raw_text,
+                                    raw_text: Cow::Borrowed(raw_text),
                                 });
                             }
                         } else {
@@ -1800,7 +1802,7 @@ impl<'a> Parser<'a> {
                             projection.push(SelectProjectionItem::Expr {
                                 expr,
                                 alias,
-                                raw_text,
+                                raw_text: Cow::Borrowed(raw_text),
                             });
                         }
                     }
@@ -1813,7 +1815,7 @@ impl<'a> Parser<'a> {
                     projection.push(SelectProjectionItem::Expr {
                         expr,
                         alias,
-                        raw_text,
+                        raw_text: Cow::Borrowed(raw_text),
                     });
                 }
             }
@@ -4443,6 +4445,23 @@ impl<'a> Parser<'a> {
         })))
     }
 
+    fn parse_analyze_table(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("ANALYZE")?;
+        let local = if self.is_kw("LOCAL") || self.is_kw("NO_WRITE_TO_BINLOG") {
+            self.advance()?;
+            true
+        } else {
+            false
+        };
+        self.expect_kw("TABLE")?;
+        let mut tables = vec![self.parse_qualified_table()?];
+        while matches!(self.current.kind, TokenKind::Comma) {
+            self.advance()?;
+            tables.push(self.parse_qualified_table()?);
+        }
+        Ok(Statement::AnalyzeTable { tables, local })
+    }
+
     fn parse_use(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("USE")?;
         let db = self.parse_ident()?;
@@ -5288,7 +5307,7 @@ impl<'a> Parser<'a> {
             let span = Span::new(lhs.span.start, rhs.span.end, lhs.span.line, lhs.span.column);
             let extracted = Expr {
                 kind: ExprKind::FuncCall {
-                    name: "JSON_EXTRACT",
+                    name: Cow::Borrowed("JSON_EXTRACT"),
                     args: vec![lhs, rhs],
                 },
                 span,
@@ -5296,7 +5315,7 @@ impl<'a> Parser<'a> {
             lhs = if unquote {
                 Expr {
                     kind: ExprKind::FuncCall {
-                        name: "JSON_UNQUOTE",
+                        name: Cow::Borrowed("JSON_UNQUOTE"),
                         args: vec![extracted],
                     },
                     span: Span::new(span.start, span.end, op_tok.span.line, op_tok.span.column),
@@ -5463,7 +5482,10 @@ impl<'a> Parser<'a> {
                 end = close.span.end;
             }
             return Ok(Expr {
-                kind: ExprKind::FuncCall { name, args },
+                kind: ExprKind::FuncCall {
+                    name: Cow::Borrowed(name),
+                    args,
+                },
                 span: Span::new(tok.span.start, end, tok.span.line, tok.span.column),
             });
         }
@@ -5929,7 +5951,10 @@ impl<'a> Parser<'a> {
                 let args = args_res?;
                 let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
                 return Ok(Expr {
-                    kind: ExprKind::FuncCall { name: fname, args },
+                    kind: ExprKind::FuncCall {
+                        name: Cow::Borrowed(fname),
+                        args,
+                    },
                     span: Span::new(
                         fn_tok.span.start,
                         close.span.end,
@@ -6001,7 +6026,7 @@ impl<'a> Parser<'a> {
                     unreachable!();
                 };
                 Ok(Expr {
-                    kind: ExprKind::DecLit(raw),
+                    kind: ExprKind::DecLit(Cow::Borrowed(raw)),
                     span: tok.span,
                 })
             }
@@ -6105,7 +6130,7 @@ impl<'a> Parser<'a> {
                     Ok(Expr {
                         kind: ExprKind::SysVar {
                             scope: Some(scope),
-                            name,
+                            name: Cow::Borrowed(name),
                         },
                         span,
                     })
@@ -6119,7 +6144,7 @@ impl<'a> Parser<'a> {
                     Ok(Expr {
                         kind: ExprKind::SysVar {
                             scope: None,
-                            name: first,
+                            name: Cow::Borrowed(first),
                         },
                         span,
                     })
@@ -6980,7 +7005,7 @@ mod stack_and_ast_tests {
         let extract = |idx: usize| match &sel.projection[idx] {
             SelectProjectionItem::Expr { expr, .. } => match &expr.kind {
                 ExprKind::FuncCall { name, args } => {
-                    (*name, args.len(), args.first().map(|e| &e.kind))
+                    (name.clone(), args.len(), args.first().map(|e| &e.kind))
                 }
                 other => panic!("unexpected expr {other:?}"),
             },

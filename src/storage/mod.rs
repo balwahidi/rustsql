@@ -35,6 +35,7 @@ pub use crate::storage::wal::{
 };
 
 use crate::collation::Collation;
+use crate::stats::{TableStats, decode_table_stats_section, encode_table_stats_section};
 use crate::storage::btree::{BTree, BTreeStats};
 use crate::storage::format::{
     DecodedLocator, INVALID_PAGE_ID, MAX_KEY_BYTES, PAGE_HEADER_SIZE, PAGE_SIZE, PageHeader,
@@ -69,7 +70,8 @@ const CATALOG_FORMAT_VERSION_V4: u32 = 4;
 const CATALOG_FORMAT_VERSION_V5: u32 = 5;
 const CATALOG_FORMAT_VERSION_V6: u32 = 6;
 const CATALOG_FORMAT_VERSION_V7: u32 = 7;
-const CATALOG_FORMAT_VERSION: u32 = 8;
+const CATALOG_FORMAT_VERSION_V8: u32 = 8;
+const CATALOG_FORMAT_VERSION: u32 = 9;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -516,6 +518,7 @@ struct StagedTx {
     views: Option<Arc<BTreeMap<String, ViewDef>>>,
     databases: Option<Arc<BTreeSet<String>>>,
     database_collations: Option<Arc<BTreeMap<String, Collation>>>,
+    table_stats: Option<Arc<BTreeMap<String, TableStats>>>,
     default_db: Option<Option<String>>,
     databases_explicit: Option<bool>,
     pending_drop_roots: Option<Vec<u32>>,
@@ -543,6 +546,7 @@ pub struct PersistentStore {
     views: Arc<BTreeMap<String, ViewDef>>,
     databases: Arc<BTreeSet<String>>,
     database_collations: Arc<BTreeMap<String, Collation>>,
+    table_stats: Arc<BTreeMap<String, TableStats>>,
     default_db: Option<String>,
     databases_explicit: bool,
     pending_drop_roots: Vec<u32>,
@@ -964,6 +968,7 @@ impl PersistentStore {
             views: Arc::new(decoded.views),
             databases: Arc::new(decoded.databases),
             database_collations: Arc::new(decoded.database_collations),
+            table_stats: Arc::new(decoded.table_stats),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
             pending_drop_roots: decoded.pending_drop_roots,
@@ -1030,6 +1035,7 @@ impl PersistentStore {
             views: Arc::new(decoded.views),
             databases: Arc::new(decoded.databases),
             database_collations: Arc::new(decoded.database_collations),
+            table_stats: Arc::new(decoded.table_stats),
             default_db: decoded.default_db,
             databases_explicit: decoded.databases_explicit,
             pending_drop_roots: decoded.pending_drop_roots,
@@ -1343,6 +1349,50 @@ impl PersistentStore {
         &self.database_collations
     }
 
+    fn latest_table_stats_for_writer(&self) -> &Arc<BTreeMap<String, TableStats>> {
+        for tx in self.staged.iter().rev() {
+            if let Some(ref map) = tx.table_stats {
+                return map;
+            }
+        }
+        &self.table_stats
+    }
+
+    /// Returns a snapshot reference to all persisted `table_stats` keyed by canonical storage key.
+    pub fn table_stats_map(&self) -> &BTreeMap<String, TableStats> {
+        &self.table_stats
+    }
+
+    /// Looks up persisted `TableStats` for `table_key` inside optional `overlay`.
+    pub fn table_stats_in_tx<'a>(
+        &'a self,
+        overlay: Option<&'a TxOverlay>,
+        table_key: &str,
+    ) -> Option<&'a TableStats> {
+        match overlay {
+            Some(ov) => ov.staged_table_stats.get(table_key),
+            None => self.table_stats.get(table_key),
+        }
+    }
+
+    /// Persists `stats` for `table_key` inside `overlay` (verifying the table still exists).
+    pub fn set_table_stats_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        table_key: &str,
+        stats: TableStats,
+    ) -> Result<(), StorageError> {
+        if !overlay.staged_entries.contains_key(table_key) {
+            return Err(StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_key}'"),
+            });
+        }
+        Arc::make_mut(&mut overlay.staged_table_stats).insert(table_key.to_owned(), stats);
+        overlay.catalog_dirty = true;
+        self.persist_catalog_in_tx(overlay)
+    }
+
     /// Returns the default collation for `db` (`Collation::Utf8mb4Bin` if unspecified).
     pub fn database_collation(&self, db: &str) -> Collation {
         let key = resolve_database_in_set(&self.databases, db).unwrap_or(db);
@@ -1435,6 +1485,7 @@ impl PersistentStore {
             Arc::clone(self.latest_views_for_writer()),
             Arc::clone(self.latest_databases_for_writer()),
             Arc::clone(self.latest_database_collations_for_writer()),
+            Arc::clone(self.latest_table_stats_for_writer()),
             self.latest_default_db_for_writer(),
             self.latest_databases_explicit_for_writer(),
             self.latest_pending_drops_for_writer().to_vec(),
@@ -3016,11 +3067,13 @@ impl PersistentStore {
             .collect();
         let mut dropped_tids = Vec::with_capacity(keys_to_drop.len());
         let entries_mut = Arc::make_mut(&mut overlay.staged_entries);
+        let stats_mut = Arc::make_mut(&mut overlay.staged_table_stats);
         for key in keys_to_drop {
             if let Some(entry) = entries_mut.remove(&key) {
                 Self::push_table_roots(&mut overlay.staged_pending_drops, &entry);
                 dropped_tids.push(entry.table_id);
             }
+            stats_mut.remove(&key);
         }
         let view_keys_to_drop: Vec<String> = overlay
             .staged_views
@@ -3178,6 +3231,7 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
         Self::push_table_roots(&mut overlay.staged_pending_drops, &entry);
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(entry.table_id)
@@ -3230,6 +3284,7 @@ impl PersistentStore {
             e.next_row_id = 1;
             e.next_auto_inc = 1;
         }
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(old_entry.table_id)
@@ -3360,6 +3415,7 @@ impl PersistentStore {
         if let Some(e) = Arc::make_mut(&mut overlay.staged_entries).get_mut(table_name) {
             e.schema.indexes.push(index);
         }
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3385,6 +3441,7 @@ impl PersistentStore {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             BTree::drop_tree(&mut op, idx_root)?;
         }
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3472,6 +3529,7 @@ impl PersistentStore {
             e.root_page_id = root;
             e.schema = new_schema;
         }
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(affected)
@@ -3590,6 +3648,7 @@ impl PersistentStore {
             e.root_page_id = root;
             e.schema = new_schema;
         }
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(affected)
@@ -3674,6 +3733,9 @@ impl PersistentStore {
                 }
             }
         }
+        let stats_mut = Arc::make_mut(&mut overlay.staged_table_stats);
+        stats_mut.remove(old_key);
+        stats_mut.remove(new_key);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3693,6 +3755,7 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
         entry.schema.foreign_keys.push(fk);
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3712,6 +3775,7 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
         entry.schema.foreign_keys.remove(fk_pos);
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3731,6 +3795,7 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
         entry.schema.check_constraints.push(check);
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3750,6 +3815,7 @@ impl PersistentStore {
                 reason: format!("missing catalog entry for table '{table_name}'"),
             })?;
         entry.schema.check_constraints.remove(chk_pos);
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3797,6 +3863,7 @@ impl PersistentStore {
                 }
             }
         }
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_key);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
@@ -3933,6 +4000,7 @@ impl PersistentStore {
                 }
             }
         }
+        Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(affected)
@@ -4009,6 +4077,11 @@ impl PersistentStore {
                     reason: format!("missing catalog object '{old_key}' during RENAME TABLE"),
                 });
             }
+        }
+        let stats_mut = Arc::make_mut(&mut overlay.staged_table_stats);
+        for (old_key, new_key) in renames {
+            stats_mut.remove(old_key);
+            stats_mut.remove(new_key);
         }
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
@@ -4464,6 +4537,7 @@ impl PersistentStore {
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
             overlay.staged_database_collations.is_empty(),
+            overlay.staged_table_stats.is_empty(),
         );
         if is_default_clean {
             return Ok(());
@@ -4477,6 +4551,7 @@ impl PersistentStore {
         dbs.clear();
         dbs.insert(DEFAULT_DATABASE.to_owned());
         Arc::make_mut(&mut overlay.staged_database_collations).clear();
+        Arc::make_mut(&mut overlay.staged_table_stats).clear();
         overlay.staged_default_db = None;
         overlay.staged_databases_explicit = false;
         overlay.catalog_dirty = true;
@@ -4501,6 +4576,7 @@ impl PersistentStore {
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
             overlay.staged_database_collations.is_empty(),
+            overlay.staged_table_stats.is_empty(),
         ) {
             INVALID_PAGE_ID
         } else {
@@ -4512,6 +4588,7 @@ impl PersistentStore {
                 &overlay.staged_databases,
                 &overlay.staged_database_collations,
                 overlay.staged_databases_explicit,
+                &overlay.staged_table_stats,
             )?;
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             write_catalog_pages(&mut op, &payload)?
@@ -4616,6 +4693,7 @@ impl PersistentStore {
             database_collations: overlay
                 .catalog_dirty
                 .then_some(overlay.staged_database_collations),
+            table_stats: overlay.catalog_dirty.then_some(overlay.staged_table_stats),
             default_db: overlay.catalog_dirty.then_some(overlay.staged_default_db),
             databases_explicit: overlay
                 .catalog_dirty
@@ -4658,6 +4736,9 @@ impl PersistentStore {
                     }
                     if let Some(new_colls) = tx.database_collations {
                         self.database_collations = new_colls;
+                    }
+                    if let Some(new_stats) = tx.table_stats {
+                        self.table_stats = new_stats;
                     }
                     if let Some(new_default_db) = tx.default_db {
                         self.default_db = new_default_db;
@@ -5646,6 +5727,7 @@ struct DecodedCatalog {
     pending_drop_roots: Vec<u32>,
     databases: BTreeSet<String>,
     database_collations: BTreeMap<String, Collation>,
+    table_stats: BTreeMap<String, TableStats>,
     default_db: Option<String>,
     databases_explicit: bool,
 }
@@ -5660,12 +5742,14 @@ impl DecodedCatalog {
             pending_drop_roots: Vec::new(),
             databases,
             database_collations: BTreeMap::new(),
+            table_stats: BTreeMap::new(),
             default_db: None,
             databases_explicit: false,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_catalog(
     entries: &BTreeMap<String, CatalogEntry>,
     pending_drop_roots: &[u32],
@@ -5674,6 +5758,7 @@ fn encode_catalog(
     databases: &BTreeSet<String>,
     database_collations: &BTreeMap<String, Collation>,
     databases_explicit: bool,
+    table_stats: &BTreeMap<String, TableStats>,
 ) -> Result<Vec<u8>, StorageError> {
     let mut out = Vec::with_capacity(
         256 + pending_drop_roots.len() * 4 + databases.len() * 16 + views.len() * 64,
@@ -5996,6 +6081,9 @@ fn encode_catalog(
         out.extend_from_slice(&coll.wire_id().to_le_bytes());
     }
 
+    // Catalog v9+: persisted per-table optimizer statistics (outside `TableSchema`).
+    encode_table_stats_section(&mut out, table_stats)?;
+
     Ok(out)
 }
 
@@ -6278,7 +6366,8 @@ fn decode_catalog(
             } else {
                 temporal_fsp
             };
-            let (collation, zerofill, display_width, enum_values) = if ver >= CATALOG_FORMAT_VERSION
+            let (collation, zerofill, display_width, enum_values) = if ver
+                >= CATALOG_FORMAT_VERSION_V8
             {
                 let cid_b = read_exact_slice(&mut pos, 2)?;
                 let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
@@ -6732,7 +6821,7 @@ fn decode_catalog(
             }
         }
 
-        let default_collation = if ver >= CATALOG_FORMAT_VERSION {
+        let default_collation = if ver >= CATALOG_FORMAT_VERSION_V8 {
             let cid_b = read_exact_slice(&mut pos, 2)?;
             let cid = u16::from_le_bytes([cid_b[0], cid_b[1]]);
             Collation::from_wire_id(cid).ok_or_else(|| {
@@ -6939,7 +7028,7 @@ fn decode_catalog(
     }
 
     let mut database_collations = BTreeMap::new();
-    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+    if ver >= CATALOG_FORMAT_VERSION_V8 && pos < bytes.len() {
         let dc_count_b = read_exact_slice(&mut pos, 4)?;
         let dc_count =
             u32::from_le_bytes([dc_count_b[0], dc_count_b[1], dc_count_b[2], dc_count_b[3]])
@@ -6993,6 +7082,13 @@ fn decode_catalog(
         }
     }
 
+    let mut table_stats = BTreeMap::new();
+    if ver >= CATALOG_FORMAT_VERSION && pos < bytes.len() {
+        let mut decoded_stats = decode_table_stats_section(bytes, &mut pos, catalog_root)?;
+        decoded_stats.retain(|k, _| entries.contains_key(k));
+        table_stats = decoded_stats;
+    }
+
     if pos != bytes.len() {
         return Err(corrupt(format!(
             "trailing {} bytes in catalog payload",
@@ -7005,6 +7101,7 @@ fn decode_catalog(
         pending_drop_roots,
         databases,
         database_collations,
+        table_stats,
         default_db,
         databases_explicit,
     })
@@ -7499,8 +7596,17 @@ mod tests {
             &default_dbs,
             &BTreeMap::new(),
             true,
+            &BTreeMap::new(),
         )
         .expect("encode v7");
+        // V8 has the same column and table metadata as V9, without the trailing
+        // four-byte count for an empty statistics section.
+        let mut v8 = encoded_v7[..encoded_v7.len() - 4].to_vec();
+        v8[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V8.to_le_bytes());
+        let decoded_v8 = decode_catalog(&v8, 8, 1).expect("upgrade V8 catalog");
+        assert_eq!(decoded_v8.entries, v5_entries);
+        assert!(decoded_v8.table_stats.is_empty());
+
         let decoded_v7 = decode_catalog(&encoded_v7, 8, 1).expect("v7 catalog decodes cleanly");
         assert_eq!(decoded_v7.entries, v5_entries);
         let orders_dec = &decoded_v7.entries["orders"].schema;
@@ -7671,6 +7777,7 @@ mod tests {
             &default_dbs,
             &BTreeMap::new(),
             true,
+            &BTreeMap::new(),
         )
         .expect("encode v7 pending");
         let decoded_v7_p =
@@ -7690,6 +7797,7 @@ mod tests {
             &default_dbs,
             &BTreeMap::new(),
             true,
+            &BTreeMap::new(),
         )
         .expect("encode v7 only pending");
         let decoded_empty =
@@ -8281,6 +8389,7 @@ mod tests {
                     store.databases.as_ref(),
                     store.database_collations.as_ref(),
                     store.databases_explicit,
+                    store.table_stats.as_ref(),
                 )
                 .expect("encode catalog")
                 .len();
@@ -8454,6 +8563,7 @@ mod tests {
             &dbs,
             &BTreeMap::new(),
             true,
+            &BTreeMap::new(),
         )
         .expect("encode legacy ts");
         let decoded =
@@ -8482,6 +8592,7 @@ mod tests {
             &dbs,
             &BTreeMap::new(),
             true,
+            &BTreeMap::new(),
         )
         .expect("encode legacy ps");
         let decoded = decode_catalog(&encoded, 16, 1)
@@ -8500,6 +8611,7 @@ mod tests {
             &bad_dbs,
             &BTreeMap::new(),
             true,
+            &BTreeMap::new(),
         )
         .expect("encode bad db");
         assert!(decode_catalog(&bad_encoded, 16, 1).is_err());

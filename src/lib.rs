@@ -23,6 +23,8 @@ pub mod regex;
 pub mod runtime_config;
 pub mod server;
 pub mod session;
+pub mod spill;
+pub mod stats;
 pub mod storage;
 pub mod types;
 
