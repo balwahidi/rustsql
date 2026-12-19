@@ -20,6 +20,7 @@ pub mod parser;
 pub mod perf_schema;
 pub mod protocol;
 pub mod regex;
+pub mod replication;
 pub mod runtime_config;
 pub mod server;
 pub mod session;
@@ -39,7 +40,8 @@ pub use admin::{
     export_logical_sql_from_dir, hot_backup_shared_catalog, import_logical_sql, integrity_check,
     open_locked_readonly_catalog, open_readonly_catalog, parse_pitr_timestamp_utc, preview_alter,
     preview_alter_data_dir, prune_wal_archive_dir, redact_secrets, restore_backup,
-    restore_backup_pitr, status_report, verify_backup, verify_foreign_keys, verify_wal_archive_dir,
+    restore_backup_pitr, seed_replica_from_backup, status_report, verify_backup,
+    verify_foreign_keys, verify_wal_archive_dir,
 };
 pub use auth::{
     AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Account, AccountStore, AuthenticatedUser, CancelGuard,
@@ -72,6 +74,12 @@ pub use protocol::{
     SERVER_STATUS_IN_TRANS, ServerTelemetry, TelemetrySnapshot, capability_names,
     compute_caching_sha2_scramble,
 };
+pub use replication::{
+    ConnectedReplicaInfo, DEFAULT_MAX_REPLICAS, PromoteReport, REPL_MAGIC, REPL_PROTO_VERSION,
+    ReplErrorCode, ReplicaConfig, ReplicaController, ReplicaRole, ReplicaStatusSnapshot,
+    ReplicationMetrics, ReplicationMetricsSnapshot, ReplicationServer,
+    load_tls_client_config_from_ca_pem, promote_replica_offline,
+};
 pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
 pub use session::{
     CatalogGuard, SERVER_VERSION, SERVER_VERSION_COMMENT, Session, SessionConfig, WarningEntry,
@@ -84,7 +92,10 @@ pub use storage::lock_mgr::{
 };
 pub use storage::mvcc::{DEFAULT_MAX_UNDO_BYTES, IsolationLevel, MvccMetrics, MvccVersionStore};
 pub use storage::pager::PagerMetrics;
-pub use storage::tx::{BackupEndFence, WalMetrics};
+pub use storage::tx::{
+    BackupEndFence, DEFAULT_WAL_KEEP_BYTES, MAX_REPL_CHUNK_BYTES, RetainedWalSegment, WalChunkRead,
+    WalMetrics,
+};
 pub use storage::wal::{
     ArchivePruneReport, ArchivedSegmentMeta, ArchivingWalStore, FaultDiskBackend, FaultPageStore,
     FaultWalStore, PitrRecoveryReport, PitrTarget, RecoveryReport, WalArchiveConfig,

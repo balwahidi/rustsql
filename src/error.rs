@@ -482,6 +482,18 @@ impl SqlError {
         )
     }
 
+    pub fn option_prevents_statement(option: &str) -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1290,
+            "HY000",
+            format!(
+                "The RustSQL server is running with the {option} option so it cannot execute this statement"
+            ),
+            None,
+        )
+    }
+
     pub fn unknown_database(db: &str, span: Option<Span>) -> Self {
         Self::new(
             ErrorCategory::UnknownDatabase,

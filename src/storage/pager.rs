@@ -888,6 +888,96 @@ impl Pager {
         Ok(())
     }
 
+    /// Writes dirty data pages (`page_id >= 1`) without modifying Page 0 or bumping
+    /// `superblock.generation`. Used by standbys relieving mid-generation dirty pressure
+    /// without disturbing the exact Page 0 base image for incoming `PageDelta(0)` frames.
+    pub fn flush_dirty_data_pages_only(&mut self) -> Result<(), StorageError> {
+        let mut dirty_slots: Vec<(u32, usize)> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                (entry.dirty && entry.page_id != 0).then_some((entry.page_id, idx))
+            })
+            .collect();
+        dirty_slots.sort_unstable_by_key(|(pid, _)| *pid);
+
+        for (pid, idx) in dirty_slots {
+            let entry = &mut self.frames[idx];
+            self.store.write_page(pid, &entry.data)?;
+            self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+            entry.dirty = false;
+            self.dirty_count -= 1;
+            self.stats
+                .dirty_pages
+                .store(self.dirty_count as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Flushes all dirty pages, forks a distinct 128-bit `timeline_id` onto Page 0 with
+    /// `generation += 1` and `checkpoint_lsn = checkpoint_lsn`, and issues `sync_all()`.
+    /// Returns `(old_timeline_id, new_timeline_id)`.
+    pub fn fork_timeline_and_checkpoint(
+        &mut self,
+        checkpoint_lsn: u64,
+    ) -> Result<([u8; 16], [u8; 16]), StorageError> {
+        let mut dirty_slots: Vec<(u32, usize)> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| entry.dirty.then_some((entry.page_id, idx)))
+            .collect();
+        dirty_slots.sort_unstable_by_key(|(pid, _)| *pid);
+
+        for (pid, idx) in dirty_slots {
+            let entry = &mut self.frames[idx];
+            self.store.write_page(pid, &entry.data)?;
+            self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+            entry.dirty = false;
+            self.dirty_count -= 1;
+            self.stats
+                .dirty_pages
+                .store(self.dirty_count as u64, Ordering::Relaxed);
+        }
+
+        let old_tid = self.superblock.timeline_id;
+        let prev_opt = (old_tid != [0u8; 16]).then_some(old_tid);
+        let new_tid = crate::storage::format::generate_distinct_timeline_id(prev_opt);
+        self.superblock.timeline_id = new_tid;
+        if checkpoint_lsn > self.superblock.checkpoint_lsn {
+            self.superblock.checkpoint_lsn = checkpoint_lsn;
+        }
+        self.superblock.generation = self.superblock.generation.saturating_add(1);
+        let page0 = self.superblock.encode_page();
+        self.store.write_page(0, &page0)?;
+        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+        self.superblock_dirty = false;
+        self.store.sync_all()?;
+        Ok((old_tid, new_tid))
+    }
+
+    /// Writes a pre-selected `new_timeline_id` onto Page 0 (with `generation += 1` and
+    /// `checkpoint_lsn = max(cur, checkpoint_lsn)`) and issues `sync_all()`.
+    /// Used by promotion after `rustsql.wal` has already been checkpointed and reset.
+    pub fn commit_timeline_fork(
+        &mut self,
+        new_timeline_id: [u8; 16],
+        checkpoint_lsn: u64,
+    ) -> Result<(), StorageError> {
+        self.superblock.timeline_id = new_timeline_id;
+        if checkpoint_lsn > self.superblock.checkpoint_lsn {
+            self.superblock.checkpoint_lsn = checkpoint_lsn;
+        }
+        self.superblock.generation = self.superblock.generation.saturating_add(1);
+        let page0 = self.superblock.encode_page();
+        self.store.write_page(0, &page0)?;
+        self.stats.disk_writes.fetch_add(1, Ordering::Relaxed);
+        self.superblock_dirty = false;
+        self.store.sync_all()?;
+        Ok(())
+    }
+
     /// Publishes an already WAL-synced transaction's dirty pages and updated Superblock into
     /// `Pager` frames. Every page image must already be stamped with `commit_lsn` and CRC32.
     pub fn apply_committed_batch(

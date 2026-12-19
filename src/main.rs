@@ -14,9 +14,9 @@ use rustsql::{
     QueryOutput, ServerConfig, Session, SessionConfig, SqlError, backup_data_dir_with_wal_archive,
     check_import_sql, disable_wal_archiving, doctor_report_with_backup,
     export_logical_sql_from_dir, import_logical_sql, integrity_check, open_locked_readonly_catalog,
-    parse_pitr_timestamp_utc, parse_statement, preview_alter_data_dir, prune_wal_archive_dir,
-    restore_backup, restore_backup_pitr, split_statements, status_report, verify_backup,
-    verify_wal_archive_dir,
+    parse_pitr_timestamp_utc, parse_statement, preview_alter_data_dir, promote_replica_offline,
+    prune_wal_archive_dir, restore_backup, restore_backup_pitr, seed_replica_from_backup,
+    split_statements, status_report, verify_backup, verify_wal_archive_dir,
 };
 
 enum CliCommand {
@@ -75,6 +75,13 @@ enum CliCommand {
         data_dir: PathBuf,
         clear_conflicting_grants: bool,
     },
+    ReplicaInit {
+        backup_dir: PathBuf,
+        target_dir: PathBuf,
+    },
+    ReplicaPromote {
+        data_dir: PathBuf,
+    },
 }
 
 fn print_root_help() {
@@ -94,7 +101,9 @@ fn print_root_help() {
            rustsql status --data-dir <DIR>\n  \
            rustsql doctor --data-dir <DIR> [--backup-dir <BACKUP_DIR>]\n  \
            rustsql migrate-preview --data-dir <DIR> --sql \"<ALTER SQL>\"\n  \
-           rustsql auth-upgrade --data-dir <DIR> [--clear-conflicting-grants]\n\n\
+           rustsql auth-upgrade --data-dir <DIR> [--clear-conflicting-grants]\n  \
+           rustsql replica-init --backup-dir <DIR> --target-dir <DIR>\n  \
+           rustsql replica-promote --data-dir <DIR>\n\n\
          Script Options:\n  \
            --data-dir <PATH>        Persist tables and catalog in <PATH> across runs\n  \
            --continue-on-error      Continue executing statements after errors\n  \
@@ -116,7 +125,13 @@ fn print_root_help() {
            --max-execution-time-ms <MS>  Default per-query execution timeout in milliseconds\n  \
            --metrics-port <PORT>    Loopback HTTP endpoint for /metrics, /healthz, /readyz (omitted = disabled)\n  \
            --slow-query-log <PATH>  JSONL slow-query log file (rotates at 64 MiB)\n  \
-           --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)"
+           --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)\n  \
+           --replication-port <PORT>   Loopback replication listener port (0 for ephemeral)\n  \
+           --max-replicas <N>          Max concurrent replicas (default: 16)\n  \
+           --wal-keep-bytes <BYTES>    In-memory WAL segment retention cap (default: 64 MiB when replication enabled)\n  \
+           --replica-of <HOST:PORT>    Start as async standby replicating from primary (password via RUSTSQL_REPLICA_PASSWORD or RUSTSQL_PASSWORD)\n  \
+           --replica-user <USER>       Replication user for --replica-of (defaults to --user)\n  \
+           --replica-tls-ca <PATH>     PEM CA certificate for TLS verification to --replica-of"
     );
 }
 
@@ -142,6 +157,13 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut metrics_port: Option<u16> = None;
     let mut slow_query_log: Option<PathBuf> = None;
     let mut long_query_time_ms: Option<u64> = None;
+    // Block R3:
+    let mut replication_port: Option<u16> = None;
+    let mut max_replicas: Option<usize> = None;
+    let mut wal_keep_bytes: Option<u64> = None;
+    let mut replica_of: Option<String> = None;
+    let mut replica_user: Option<String> = None;
+    let mut replica_tls_ca: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -152,6 +174,11 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
         } else if flag_matches(arg, "--password") || flag_matches(arg, "-p") {
             return Err(
                 "Password must be supplied via the RUSTSQL_PASSWORD environment variable, not command-line arguments"
+                    .to_owned(),
+            );
+        } else if flag_matches(arg, "--replica-password") {
+            return Err(
+                "Replication password must be supplied via RUSTSQL_REPLICA_PASSWORD (or RUSTSQL_PASSWORD) environment variable, not command-line arguments"
                     .to_owned(),
             );
         } else if flag_matches(arg, "--port") {
@@ -223,6 +250,26 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                 ));
             }
             long_query_time_ms = Some(parsed);
+        } else if flag_matches(arg, "--replication-port") {
+            replication_port = Some(parse_flag_num(args, &mut i, "--replication-port")?);
+        } else if flag_matches(arg, "--max-replicas") {
+            let parsed: usize = parse_flag_num(args, &mut i, "--max-replicas")?;
+            if parsed == 0 {
+                return Err("--max-replicas must be at least 1".to_owned());
+            }
+            max_replicas = Some(parsed);
+        } else if flag_matches(arg, "--wal-keep-bytes") {
+            wal_keep_bytes = Some(parse_flag_num(args, &mut i, "--wal-keep-bytes")?);
+        } else if flag_matches(arg, "--replica-of") {
+            replica_of = Some(take_flag_value(args, &mut i, "--replica-of")?.to_owned());
+        } else if flag_matches(arg, "--replica-user") {
+            replica_user = Some(take_raw_flag_value(args, &mut i, "--replica-user")?.to_owned());
+        } else if flag_matches(arg, "--replica-tls-ca") {
+            replica_tls_ca = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--replica-tls-ca",
+            )?));
         } else {
             return Err(format!("Unknown serve option: {arg}"));
         }
@@ -286,6 +333,40 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     }
     if let Some(ms) = long_query_time_ms {
         config = config.with_long_query_time_ms(ms);
+    }
+    // Block R3:
+    if let Some(rport) = replication_port {
+        config = config.with_replication_port(rport);
+    }
+    if let Some(mr) = max_replicas {
+        config = config.with_max_replicas(mr);
+    }
+    if let Some(keep) = wal_keep_bytes {
+        config = config.with_wal_keep_bytes(keep);
+    }
+    if let Some(primary) = replica_of {
+        if config.wal_archive_dir.is_some() {
+            return Err(
+                "--wal-archive-dir cannot be combined with --replica-of on a standby".to_owned(),
+            );
+        }
+        let r_user = replica_user.unwrap_or_else(|| config.user.clone());
+        let r_pw = match env::var("RUSTSQL_REPLICA_PASSWORD") {
+            Ok(pw) => pw,
+            Err(_) => env::var("RUSTSQL_PASSWORD").unwrap_or_default(),
+        };
+        if r_pw.is_empty() {
+            return Err(
+                "RUSTSQL_REPLICA_PASSWORD (or RUSTSQL_PASSWORD) must be non-empty when --replica-of is set"
+                    .to_owned(),
+            );
+        }
+        config = config.with_replica_of(primary, r_user, r_pw);
+        if let Some(ca) = replica_tls_ca {
+            config = config.with_replica_tls_ca(ca);
+        }
+    } else if replica_user.is_some() || replica_tls_ca.is_some() {
+        return Err("--replica-user and --replica-tls-ca require --replica-of".to_owned());
     }
     Ok(CliCommand::Serve(config))
 }
@@ -747,6 +828,42 @@ fn parse_auth_upgrade_args(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
+fn parse_replica_init_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut target_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-h" | "--help") {
+            print_root_help();
+            return Ok(CliCommand::Help);
+        } else if flag_matches(arg, "--backup-dir") {
+            backup_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--backup-dir",
+            )?));
+        } else if flag_matches(arg, "--target-dir") {
+            target_dir = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--target-dir",
+            )?));
+        } else {
+            return Err(format!("Unknown replica-init option: {arg}"));
+        }
+        i += 1;
+    }
+    let backup_dir =
+        backup_dir.ok_or_else(|| "Missing required option --backup-dir <DIR>".to_owned())?;
+    let target_dir =
+        target_dir.ok_or_else(|| "Missing required option --target-dir <DIR>".to_owned())?;
+    Ok(CliCommand::ReplicaInit {
+        backup_dir,
+        target_dir,
+    })
+}
+
 fn parse_args() -> Result<CliCommand, String> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -774,6 +891,15 @@ fn parse_args() -> Result<CliCommand, String> {
         Some("doctor") => return parse_doctor_args(&args[1..]),
         Some("migrate-preview") => return parse_migrate_preview_args(&args[1..]),
         Some("auth-upgrade") => return parse_auth_upgrade_args(&args[1..]),
+        Some("replica-init") => return parse_replica_init_args(&args[1..]),
+        Some("replica-promote") => {
+            return Ok(
+                match parse_single_data_dir_args(&args[1..], "replica-promote")? {
+                    Some(data_dir) => CliCommand::ReplicaPromote { data_dir },
+                    None => CliCommand::Help,
+                },
+            );
+        }
         _ => {}
     }
 
@@ -882,6 +1008,10 @@ fn run_serve(config: ServerConfig) -> ExitCode {
         use std::fmt::Write as _;
         let _ = write!(ready_line, ",\"metrics_port\":{}", maddr.port());
     }
+    if let Some(rport) = server.replication_port() {
+        use std::fmt::Write as _;
+        let _ = write!(ready_line, ",\"replication_port\":{rport}");
+    }
     ready_line.push('}');
     let stdout = io::stdout();
     let mut handle = stdout.lock();
@@ -973,7 +1103,12 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::BackupDatabase { .. }
         | Statement::LoadData(_)
         | Statement::ResetPersist { .. }
-        | Statement::AnalyzeTable { .. } => false,
+        | Statement::AnalyzeTable { .. }
+        | Statement::ShowReplicaStatus
+        | Statement::ShowReplicas
+        | Statement::StartReplica
+        | Statement::StopReplica
+        | Statement::PromoteReplica => false,
     }
 }
 
@@ -1280,6 +1415,43 @@ fn main() -> ExitCode {
             drop(catalog);
             exit_code
         }
+        CliCommand::ReplicaInit {
+            backup_dir,
+            target_dir,
+        } => match seed_replica_from_backup(&backup_dir, &target_dir) {
+            Ok(report) => {
+                println!(
+                    "Replica initialized from '{}' into '{}' ({} files, {} tables, {} rows; timeline preserved).",
+                    report.backup_dir.display(),
+                    report.target_dir.display(),
+                    report.files_verified,
+                    report.tables_verified,
+                    report.total_rows
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: replica-init failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::ReplicaPromote { data_dir } => match promote_replica_offline(&data_dir) {
+            Ok(report) => {
+                println!(
+                    "Promoted replica '{}': old_timeline={} new_timeline={} promoted_lsn={} new_wal_generation={}",
+                    data_dir.display(),
+                    report.old_timeline_id,
+                    report.new_timeline_id,
+                    report.promoted_lsn,
+                    report.new_wal_generation
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: replica-promote failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
         CliCommand::Script {
             continue_on_error,
             config,

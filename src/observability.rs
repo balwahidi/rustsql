@@ -246,8 +246,36 @@ pub fn classify_sql_statement(sql: &str) -> StatementKind {
         || word.eq_ignore_ascii_case("rename")
     {
         StatementKind::Ddl
-    } else if word.eq_ignore_ascii_case("begin") || word.eq_ignore_ascii_case("start") {
+    } else if word.eq_ignore_ascii_case("begin") {
         StatementKind::TxBegin
+    } else if word.eq_ignore_ascii_case("start") {
+        let mut p2 = pos;
+        while p2 < bytes.len() && bytes[p2].is_ascii_whitespace() {
+            p2 += 1;
+        }
+        let s2 = p2;
+        while p2 < bytes.len() && (bytes[p2].is_ascii_alphanumeric() || bytes[p2] == b'_') {
+            p2 += 1;
+        }
+        if sql[s2..p2].eq_ignore_ascii_case("replica") {
+            StatementKind::Admin
+        } else {
+            StatementKind::TxBegin
+        }
+    } else if word.eq_ignore_ascii_case("stop") || word.eq_ignore_ascii_case("promote") {
+        let mut p2 = pos;
+        while p2 < bytes.len() && bytes[p2].is_ascii_whitespace() {
+            p2 += 1;
+        }
+        let s2 = p2;
+        while p2 < bytes.len() && (bytes[p2].is_ascii_alphanumeric() || bytes[p2] == b'_') {
+            p2 += 1;
+        }
+        if sql[s2..p2].eq_ignore_ascii_case("replica") {
+            StatementKind::Admin
+        } else {
+            StatementKind::Other
+        }
     } else if word.eq_ignore_ascii_case("commit") {
         StatementKind::TxCommit
     } else if word.eq_ignore_ascii_case("rollback") {
@@ -1345,6 +1373,7 @@ impl ObservabilityRegistry {
         let pg = catalog.pager_metrics().unwrap_or_default();
         let w = catalog.wal_metrics().unwrap_or_default();
         let r = catalog.recovery_metrics().unwrap_or_default();
+        let rep = catalog.replication_metrics_snapshot();
         let m = catalog.mvcc_store_metrics();
         let l = catalog.lock_metrics();
         let halted = catalog.is_halted();
@@ -1461,6 +1490,16 @@ impl ObservabilityRegistry {
             g "recovery_replayed_pages", "Pages replayed during crash recovery.", r.replayed_pages;
             g "recovery_replayed_txs", "Transactions replayed during crash recovery.", r.replayed_txs;
             g "recovery_truncated_tail_bytes", "Truncated incomplete WAL tail bytes.", r.truncated_tail_bytes;
+            g "replication_applied_lsn", "Highest WAL LSN durably applied on this replica.", rep.applied_lsn;
+            c "replication_bytes_received_total", "Replication protocol bytes received.", rep.bytes_received_total;
+            c "replication_bytes_sent_total", "Replication protocol bytes sent.", rep.bytes_sent_total;
+            g "replication_connected", "1 when this standby is connected to a primary.", u64::from(rep.connected);
+            g "replication_connected_replicas", "Number of replicas currently streaming from this primary.", rep.connected_replicas;
+            g "replication_is_replica", "1 when this server is running as an unpromoted replica.", u64::from(rep.is_replica);
+            g "replication_lag_lsn", "LSN lag between primary/received and applied position.", rep.lag_lsn;
+            g "replication_lag_seconds", "Replication apply lag in seconds.", rep.lag_us as f64 / 1e6;
+            g "replication_received_lsn", "Highest WAL LSN received from the primary.", rep.received_lsn;
+            c "replication_reconnects_total", "Standby reconnect attempts to the primary.", rep.reconnects_total;
             c "slow_log_write_errors_total", "Slow-query log write failures (non-fatal).", s.slow_log_write_errors;
             c "slow_queries_total", "Queries exceeding long_query_time.", s.slow_queries_total;
             c "spill_bytes_total", "Bytes written to temporary spill files.", s.spill_bytes_total;
@@ -1497,6 +1536,7 @@ impl ObservabilityRegistry {
         let pager = catalog.pager_metrics().unwrap_or_default();
         let wal = catalog.wal_metrics().unwrap_or_default();
         let recovery = catalog.recovery_metrics().unwrap_or_default();
+        let rep = catalog.replication_metrics_snapshot();
         let mvcc = catalog.mvcc_store_metrics();
         let locks = catalog.lock_metrics();
 
@@ -1546,6 +1586,22 @@ impl ObservabilityRegistry {
         push("Rustsql_mvcc_undo_bytes", mvcc.retained_undo_bytes as u64);
         push("Rustsql_pager_evictions", pager.evictions);
         push("Rustsql_recovery_duration_ms", recovery.duration_us / 1000);
+        push("Rustsql_replication_applied_lsn", rep.applied_lsn);
+        push(
+            "Rustsql_replication_bytes_received",
+            rep.bytes_received_total,
+        );
+        push("Rustsql_replication_bytes_sent", rep.bytes_sent_total);
+        push("Rustsql_replication_connected", u64::from(rep.connected));
+        push(
+            "Rustsql_replication_connected_replicas",
+            rep.connected_replicas,
+        );
+        push("Rustsql_replication_is_replica", u64::from(rep.is_replica));
+        push("Rustsql_replication_lag_lsn", rep.lag_lsn);
+        push("Rustsql_replication_lag_ms", rep.lag_us / 1000);
+        push("Rustsql_replication_received_lsn", rep.received_lsn);
+        push("Rustsql_replication_reconnects", rep.reconnects_total);
         push("Rustsql_wal_checkpoint_age_bytes", wal.checkpoint_age_bytes);
         push("Rustsql_wal_checkpoint_age_ms", wal.checkpoint_age_ms);
         push("Rustsql_wal_checkpoints", wal.checkpoints);

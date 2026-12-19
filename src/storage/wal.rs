@@ -534,7 +534,7 @@ pub fn encode_checkpoint_with_timeline_frame(
     }
 }
 
-fn parse_commit_timed_payload(
+pub(crate) fn parse_commit_timed_payload(
     payload: &[u8],
     offset: usize,
 ) -> Result<(i64, Option<[u8; 16]>), StorageError> {
@@ -556,7 +556,7 @@ fn parse_commit_timed_payload(
     Ok((ts, Some(tid)))
 }
 
-fn parse_checkpoint_payload(
+pub(crate) fn parse_checkpoint_payload(
     payload: &[u8],
     offset: usize,
 ) -> Result<(u64, Option<[u8; 16]>), StorageError> {
@@ -1037,6 +1037,56 @@ fn try_parse_frame(wal: &[u8], pos: usize, wal_generation: u64) -> FrameParse {
         payload_len,
         total_len,
     })
+}
+
+/// Public metadata for one verified WAL frame scanned by replication seek/receive logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalFrameRef {
+    pub lsn: u64,
+    pub tx_id: u64,
+    pub kind: WalFrameKind,
+    pub page_id: u32,
+    pub payload_start: usize,
+    pub payload_len: usize,
+    pub total_len: usize,
+}
+
+/// Outcome of scanning one frame at `pos` inside a generation-salted WAL byte slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalFrameScan {
+    Valid(WalFrameRef),
+    EndOfWal,
+    Truncated,
+    Corrupt(String),
+}
+
+/// Scans and verifies one WAL frame at byte offset `pos` using `try_parse_frame`.
+pub fn scan_wal_frame(wal: &[u8], pos: usize, wal_generation: u64) -> WalFrameScan {
+    match try_parse_frame(wal, pos, wal_generation) {
+        FrameParse::Valid(f) => WalFrameScan::Valid(WalFrameRef {
+            lsn: f.lsn,
+            tx_id: f.tx_id,
+            kind: f.kind,
+            page_id: f.page_id,
+            payload_start: f.payload_start,
+            payload_len: f.payload_len,
+            total_len: f.total_len,
+        }),
+        FrameParse::ZeroTail => WalFrameScan::EndOfWal,
+        FrameParse::Truncated => WalFrameScan::Truncated,
+        FrameParse::CrcMismatch {
+            page_id,
+            expected,
+            actual,
+            kind,
+            tx_id,
+            ..
+        } => WalFrameScan::Corrupt(format!(
+            "WAL frame CRC mismatch for {:?} tx={tx_id} page={page_id}: expected 0x{expected:08x}, got 0x{actual:08x}",
+            kind
+        )),
+        FrameParse::InvalidHeader(msg) => WalFrameScan::Corrupt(msg),
+    }
 }
 
 /// Lookahead scan for any valid subsequent WAL frame (proving damage at `pos` is interior).

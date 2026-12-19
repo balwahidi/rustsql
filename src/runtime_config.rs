@@ -59,6 +59,8 @@ pub enum DynamicGlobalValue {
     CteMaxRecursionDepth(u32),
     LocalInfile(bool),
     MaxAllowedPacket(usize),
+    ReadOnly(bool),
+    SuperReadOnly(bool),
 }
 
 impl DynamicGlobalValue {
@@ -72,6 +74,8 @@ impl DynamicGlobalValue {
             Self::CteMaxRecursionDepth(_) => "cte_max_recursion_depth",
             Self::LocalInfile(_) => "local_infile",
             Self::MaxAllowedPacket(_) => "max_allowed_packet",
+            Self::ReadOnly(_) => "read_only",
+            Self::SuperReadOnly(_) => "super_read_only",
         }
     }
 
@@ -86,6 +90,7 @@ impl DynamicGlobalValue {
             Self::CteMaxRecursionDepth(d) => d.to_string(),
             Self::LocalInfile(b) => if b { "ON" } else { "OFF" }.to_owned(),
             Self::MaxAllowedPacket(n) => n.to_string(),
+            Self::ReadOnly(b) | Self::SuperReadOnly(b) => if b { "ON" } else { "OFF" }.to_owned(),
         }
     }
 
@@ -153,6 +158,20 @@ impl DynamicGlobalValue {
                 }
                 Ok(Self::MaxAllowedPacket(n))
             }
+            "read_only" => match raw {
+                "ON" => Ok(Self::ReadOnly(true)),
+                "OFF" => Ok(Self::ReadOnly(false)),
+                _ => Err(format!(
+                    "invalid persisted read_only value '{raw}' (expected 'ON' or 'OFF')"
+                )),
+            },
+            "super_read_only" => match raw {
+                "ON" => Ok(Self::SuperReadOnly(true)),
+                "OFF" => Ok(Self::SuperReadOnly(false)),
+                _ => Err(format!(
+                    "invalid persisted super_read_only value '{raw}' (expected 'ON' or 'OFF')"
+                )),
+            },
             other => Err(format!(
                 "variable '{other}' in {AUTO_CNF_FILE} is unknown or not persistable"
             )),
@@ -183,6 +202,8 @@ pub struct RuntimeConfigSnapshot {
     pub cte_max_recursion_depth: u32,
     pub local_infile: bool,
     pub max_allowed_packet: usize,
+    pub read_only: bool,
+    pub super_read_only: bool,
 }
 
 #[derive(Debug)]
@@ -194,6 +215,11 @@ struct RuntimeConfigInner {
     cte_max_recursion_depth: AtomicU32,
     local_infile: AtomicBool,
     max_allowed_packet: AtomicUsize,
+    read_only: AtomicBool,
+    super_read_only: AtomicBool,
+    /// Block R3: true while server is an active unpromoted standby (forbids clearing `read_only`
+    /// or `super_read_only` until `PROMOTE REPLICA` completes).
+    standby_locked: AtomicBool,
     max_load_data_bytes: usize,
     secure_file_priv: Option<PathBuf>,
     auto_cnf_dir: Option<PathBuf>,
@@ -224,6 +250,9 @@ impl RuntimeConfig {
                 cte_max_recursion_depth: AtomicU32::new(DEFAULT_CTE_MAX_RECURSION_DEPTH),
                 local_infile: AtomicBool::new(false),
                 max_allowed_packet: AtomicUsize::new(crate::protocol::DEFAULT_MAX_PACKET_BYTES),
+                read_only: AtomicBool::new(false),
+                super_read_only: AtomicBool::new(false),
+                standby_locked: AtomicBool::new(false),
                 max_load_data_bytes: DEFAULT_MAX_LOAD_DATA_BYTES,
                 secure_file_priv: None,
                 auto_cnf_dir: None,
@@ -265,6 +294,9 @@ impl RuntimeConfig {
             cte_max_recursion_depth: AtomicU32::new(DEFAULT_CTE_MAX_RECURSION_DEPTH),
             local_infile: AtomicBool::new(config.local_infile),
             max_allowed_packet: AtomicUsize::new(config.max_packet_bytes),
+            read_only: AtomicBool::new(config.replica_of.is_some()),
+            super_read_only: AtomicBool::new(config.replica_of.is_some()),
+            standby_locked: AtomicBool::new(config.replica_of.is_some()),
             max_load_data_bytes: DEFAULT_MAX_LOAD_DATA_BYTES,
             secure_file_priv,
             auto_cnf_dir: config.data_dir.clone(),
@@ -284,6 +316,10 @@ impl RuntimeConfig {
             if !loaded.is_empty() {
                 cfg.lock_persisted().vars = loaded;
             }
+        }
+        // Active standbys MUST always start locked read-only regardless of `rustsql.auto.cnf`.
+        if config.replica_of.is_some() {
+            cfg.enforce_standby_read_only();
         }
         Ok(cfg)
     }
@@ -309,7 +345,66 @@ impl RuntimeConfig {
             cte_max_recursion_depth: self.inner.cte_max_recursion_depth.load(Ordering::Acquire),
             local_infile: self.inner.local_infile.load(Ordering::Acquire),
             max_allowed_packet: self.inner.max_allowed_packet.load(Ordering::Acquire),
+            read_only: self.inner.read_only.load(Ordering::Acquire),
+            super_read_only: self.inner.super_read_only.load(Ordering::Acquire),
         }
+    }
+
+    #[inline]
+    pub fn read_only(&self) -> bool {
+        self.inner.read_only.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn super_read_only(&self) -> bool {
+        self.inner.super_read_only.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_standby_locked(&self) -> bool {
+        self.inner.standby_locked.load(Ordering::Acquire)
+    }
+
+    /// Locks this instance as an unpromoted standby (`super_read_only = ON`, `read_only = ON`).
+    pub fn enforce_standby_read_only(&self) {
+        let _guard = self.lock_persisted();
+        self.inner.standby_locked.store(true, Ordering::Release);
+        self.inner.read_only.store(true, Ordering::Release);
+        self.inner.super_read_only.store(true, Ordering::Release);
+    }
+
+    /// Unlocks a promoted standby, clears both `super_read_only` and `read_only`, and removes any
+    /// persisted `read_only`/`super_read_only` entries from `rustsql.auto.cnf` so the promoted
+    /// server stays writable across restarts.
+    pub fn clear_for_promotion(&self) -> Result<(), SqlError> {
+        let mut store = self.lock_persisted();
+        if let Some(dir) = self.inner.auto_cnf_dir.as_deref() {
+            remove_persisted_read_only(dir, &mut store.vars)?;
+        }
+        self.inner.standby_locked.store(false, Ordering::Release);
+        self.inner.super_read_only.store(false, Ordering::Release);
+        self.inner.read_only.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn check_standby_lock(&self, values: &[DynamicGlobalValue]) -> Result<(), SqlError> {
+        if self.inner.standby_locked.load(Ordering::Acquire) {
+            for &val in values {
+                if matches!(
+                    val,
+                    DynamicGlobalValue::ReadOnly(false) | DynamicGlobalValue::SuperReadOnly(false)
+                ) {
+                    return Err(SqlError::new(
+                        crate::error::ErrorCategory::Unsupported,
+                        1290,
+                        "HY000",
+                        "Cannot disable read_only or super_read_only on an unpromoted standby; run PROMOTE REPLICA instead",
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -404,6 +499,20 @@ impl RuntimeConfig {
             DynamicGlobalValue::MaxAllowedPacket(n) => {
                 self.inner.max_allowed_packet.store(n, Ordering::Release);
             }
+            DynamicGlobalValue::ReadOnly(b) => {
+                self.inner.read_only.store(b, Ordering::Release);
+                if !b {
+                    // Coupling: turning `read_only = OFF` clears `super_read_only = OFF`.
+                    self.inner.super_read_only.store(false, Ordering::Release);
+                }
+            }
+            DynamicGlobalValue::SuperReadOnly(b) => {
+                if b {
+                    // Coupling: turning `super_read_only = ON` forces `read_only = ON`.
+                    self.inner.read_only.store(true, Ordering::Release);
+                }
+                self.inner.super_read_only.store(b, Ordering::Release);
+            }
         }
     }
 
@@ -415,6 +524,18 @@ impl RuntimeConfig {
     ) {
         let _guard = self.lock_persisted();
         self.publish_globals(values, obs);
+    }
+
+    /// Fallible variant enforcing the standby read-only lock before mutating atomics.
+    pub fn try_apply_global_batch(
+        &self,
+        values: &[DynamicGlobalValue],
+        obs: Option<&ObservabilityRegistry>,
+    ) -> Result<(), SqlError> {
+        let _guard = self.lock_persisted();
+        self.check_standby_lock(values)?;
+        self.publish_globals(values, obs);
+        Ok(())
     }
 
     fn publish_globals(&self, values: &[DynamicGlobalValue], obs: Option<&ObservabilityRegistry>) {
@@ -459,6 +580,8 @@ impl RuntimeConfig {
         };
         let now_us = current_utc_datetime_us_precise();
         let mut store = self.lock_persisted();
+        self.check_standby_lock(values)?;
+        self.check_standby_lock(globals)?;
         let mut next = store.vars.clone();
         for &val in values {
             let value = val.to_display_string();
@@ -472,6 +595,25 @@ impl RuntimeConfig {
                     set_user: set_user.to_owned(),
                 },
             );
+            // Mirror read_only / super_read_only coupling into rustsql.auto.cnf so restart state
+            // matches runtime semantics (and read_only=OFF cannot be overridden by a stale
+            // super_read_only=ON entry loaded later in ASCII order).
+            match val {
+                DynamicGlobalValue::ReadOnly(false) => {
+                    next.remove("super_read_only");
+                }
+                DynamicGlobalValue::SuperReadOnly(true) => {
+                    next.insert(
+                        "read_only".to_owned(),
+                        PersistedVarEntry {
+                            value: "ON".to_owned(),
+                            set_time_us: now_us,
+                            set_user: set_user.to_owned(),
+                        },
+                    );
+                }
+                _ => {}
+            }
         }
         write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
         store.vars = next;
@@ -497,9 +639,19 @@ impl RuntimeConfig {
             ));
         };
         let mut store = self.lock_persisted();
+        let standby_locked = self.inner.standby_locked.load(Ordering::Acquire);
         match var_name {
             Some(raw_name) => {
                 let lower = raw_name.to_ascii_lowercase();
+                if standby_locked && matches!(lower.as_str(), "read_only" | "super_read_only") {
+                    return Err(SqlError::new(
+                        crate::error::ErrorCategory::Unsupported,
+                        1290,
+                        "HY000",
+                        "Cannot reset persisted read_only or super_read_only on an unpromoted standby; run PROMOTE REPLICA instead",
+                        span,
+                    ));
+                }
                 if !store.vars.contains_key(&lower) {
                     if if_exists {
                         return Ok(());
@@ -513,6 +665,18 @@ impl RuntimeConfig {
                 Ok(())
             }
             None => {
+                if standby_locked
+                    && (store.vars.contains_key("read_only")
+                        || store.vars.contains_key("super_read_only"))
+                {
+                    return Err(SqlError::new(
+                        crate::error::ErrorCategory::Unsupported,
+                        1290,
+                        "HY000",
+                        "Cannot reset persisted read_only or super_read_only on an unpromoted standby; run PROMOTE REPLICA instead",
+                        span,
+                    ));
+                }
                 let next = BTreeMap::new();
                 write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
                 store.vars = next;
@@ -561,7 +725,20 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn open_regular_readonly_nofollow(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular_readonly_nofollow(path: &Path) -> io::Result<File> {
+    let sym_meta = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&sym_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink or reparse point '{}'", path.display()),
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -571,7 +748,7 @@ fn open_regular_readonly_nofollow(path: &Path) -> io::Result<File> {
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("'{}' is not a regular file", path.display()),
@@ -714,6 +891,36 @@ fn write_auto_cnf(
                 ))
             })?;
         return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Validated settings from before the fork. The caller holds the data-directory lock
+/// and publishes this change only after syncing the new timeline.
+pub(crate) struct OfflinePromotionSettings(BTreeMap<String, PersistedVarEntry>);
+
+impl OfflinePromotionSettings {
+    pub(crate) fn load(dir: &Path) -> Result<Self, SqlError> {
+        load_auto_cnf(dir)
+            .map(Self)
+            .map_err(|err| SqlError::storage(err.to_string()))
+    }
+
+    pub(crate) fn publish(mut self, dir: &Path) -> Result<(), SqlError> {
+        remove_persisted_read_only(dir, &mut self.0)
+    }
+}
+
+fn remove_persisted_read_only(
+    dir: &Path,
+    vars: &mut BTreeMap<String, PersistedVarEntry>,
+) -> Result<(), SqlError> {
+    if vars.contains_key("read_only") || vars.contains_key("super_read_only") {
+        let mut next = vars.clone();
+        next.remove("read_only");
+        next.remove("super_read_only");
+        write_auto_cnf(dir, vars, &next, sync_dir_best_effort)?;
+        *vars = next;
     }
     Ok(())
 }
@@ -912,6 +1119,48 @@ fn parse_decimal_seconds_us(raw: &str) -> Result<u64, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_promotion_stages_settings_without_removing_the_write_fence() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql-promotion-settings-{}-{}",
+            std::process::id(),
+            current_utc_datetime_us_precise()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let vars = BTreeMap::from([
+            (
+                "super_read_only".to_owned(),
+                PersistedVarEntry {
+                    value: "ON".to_owned(),
+                    set_time_us: 1,
+                    set_user: "admin".to_owned(),
+                },
+            ),
+            (
+                "max_connections".to_owned(),
+                PersistedVarEntry {
+                    value: "15".to_owned(),
+                    set_time_us: 1,
+                    set_user: "admin".to_owned(),
+                },
+            ),
+        ]);
+        write_auto_cnf(&dir, &BTreeMap::new(), &vars, sync_dir_best_effort).unwrap();
+        {
+            // Model interruption between configuration validation and a durable fork.
+            let _pending = OfflinePromotionSettings::load(&dir).unwrap();
+        }
+        assert_eq!(load_auto_cnf(&dir).unwrap(), vars);
+        OfflinePromotionSettings::load(&dir)
+            .unwrap()
+            .publish(&dir)
+            .unwrap();
+        let remaining = load_auto_cnf(&dir).unwrap();
+        assert!(!remaining.contains_key("super_read_only"));
+        assert_eq!(remaining["max_connections"], vars["max_connections"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn auto_cnf_round_trip_and_tamper_rejection() {

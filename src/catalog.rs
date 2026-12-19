@@ -2843,6 +2843,8 @@ pub struct SharedCatalog {
     data_dir: Option<PathBuf>,
     /// Block R2: top-level mutex (`L_backup`) serializing overlapping online hot backups.
     hot_backup_lock: Arc<Mutex<()>>,
+    /// Block R3: lock-free replication metrics handle (never acquires `L2` on read).
+    replication_metrics: Arc<crate::replication::ReplicationMetrics>,
 }
 
 impl Default for SharedCatalog {
@@ -2892,6 +2894,7 @@ impl SharedCatalog {
             halted_flag,
             data_dir,
             hot_backup_lock: Arc::new(Mutex::new(())),
+            replication_metrics: Arc::new(crate::replication::ReplicationMetrics::new()),
         }
     }
 
@@ -2975,6 +2978,15 @@ impl SharedCatalog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.remove(&table_id);
+    }
+
+    /// Block R3: clears all cached in-memory `AUTO_INCREMENT` high-water marks (used after
+    /// replicated catalog reload and promotion so promoted primary recomputes from durable state).
+    pub fn clear_auto_inc(&self) {
+        self.auto_inc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Catalog> {
@@ -3205,6 +3217,16 @@ impl SharedCatalog {
         self.recovery_metrics.as_deref().copied()
     }
 
+    /// Block R3: shared lock-free replication metrics handle. Never takes `L2`.
+    pub fn replication_metrics(&self) -> Arc<crate::replication::ReplicationMetrics> {
+        Arc::clone(&self.replication_metrics)
+    }
+
+    /// Block R3: point-in-time lock-free replication metrics snapshot. Never takes `L2`.
+    pub fn replication_metrics_snapshot(&self) -> crate::replication::ReplicationMetricsSnapshot {
+        self.replication_metrics.snapshot()
+    }
+
     /// Block O: lock-free halt check for `/readyz`; never takes `L2` or `L3`.
     /// Returns `true` if the store or WAL has fault-halted.
     pub fn is_halted(&self) -> bool {
@@ -3343,7 +3365,31 @@ impl SharedCatalog {
             return Ok(());
         }
 
-        if let Err(err) = wal.record_checkpoint_and_recycle(synced_lsn) {
+        let prep = match wal.append_checkpoint_frame_and_sync(synced_lsn) {
+            Ok(prep) => prep,
+            Err(err) => {
+                let mut cat = self.lock();
+                if let Some(store) = cat.persistent_store_mut() {
+                    store.mark_halted(err.to_string());
+                }
+                return Err(err);
+            }
+        };
+        // Persist `cp_frame_lsn` onto Page 0 BEFORE recycling `rustsql.wal` so restarts while the
+        // new WAL generation is empty never reuse `cp_frame_lsn`.
+        {
+            let mut cat = self.lock();
+            if let Some(store) = cat.persistent_store_mut()
+                && let Err(err) = store.checkpoint_flush_replicated(prep.cp_frame_lsn)
+            {
+                let reason = err.to_string();
+                store.mark_halted(reason.clone());
+                drop(cat);
+                wal.complete_halt(Vec::new(), reason);
+                return Err(err);
+            }
+        }
+        if let Err(err) = wal.finish_checkpoint_recycle(prep) {
             let mut cat = self.lock();
             if let Some(store) = cat.persistent_store_mut() {
                 store.mark_halted(err.to_string());

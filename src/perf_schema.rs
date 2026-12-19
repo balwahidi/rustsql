@@ -188,6 +188,7 @@ pub struct StorageStatusSnapshot {
     pub pager: Option<PagerMetrics>,
     pub wal: Option<WalMetrics>,
     pub recovery: Option<RecoveryMetrics>,
+    pub replication: crate::replication::ReplicationMetricsSnapshot,
     pub mvcc: MvccMetrics,
     pub locks: LockManagerMetrics,
     pub halted: bool,
@@ -200,6 +201,7 @@ pub fn collect_storage_status_owned(catalog: &Catalog) -> StorageStatusSnapshot 
             pager: Some(store.pager_metrics()),
             wal: Some(store.wal_coordinator().metrics()),
             recovery: Some(store.recovery_metrics()),
+            replication: crate::replication::ReplicationMetricsSnapshot::default(),
             mvcc: MvccMetrics::default(),
             locks: LockManagerMetrics::default(),
             halted: store.is_halted(),
@@ -214,6 +216,7 @@ pub fn collect_storage_status_shared(sc: &SharedCatalog) -> StorageStatusSnapsho
         pager: sc.pager_metrics(),
         wal: sc.wal_metrics(),
         recovery: sc.recovery_metrics(),
+        replication: sc.replication_metrics_snapshot(),
         mvcc: sc.mvcc_store_metrics(),
         locks: sc.lock_metrics(),
         halted: sc.is_halted(),
@@ -288,6 +291,7 @@ pub fn status_rows_for_session(
     let pager = storage.pager.unwrap_or_default();
     let wal = storage.wal.unwrap_or_default();
     let recovery = storage.recovery.unwrap_or_default();
+    let rep = storage.replication;
     let mvcc = storage.mvcc;
     let locks = storage.locks;
     let uptime = obs.map_or_else(
@@ -299,7 +303,7 @@ pub fn status_rows_for_session(
     if let Some((_, val)) = rows.iter_mut().find(|(k, _)| *k == "Uptime") {
         *val = uptime.to_string();
     }
-    let extra: [(&'static str, u64); 19] = [
+    let extra: [(&'static str, u64); 29] = [
         ("Innodb_buffer_pool_pages_data", pager.cached_pages),
         ("Innodb_buffer_pool_pages_dirty", pager.dirty_pages),
         (
@@ -322,6 +326,22 @@ pub fn status_rows_for_session(
         ("Rustsql_mvcc_undo_bytes", mvcc.retained_undo_bytes as u64),
         ("Rustsql_pager_evictions", pager.evictions),
         ("Rustsql_recovery_duration_ms", recovery.duration_us / 1_000),
+        ("Rustsql_replication_applied_lsn", rep.applied_lsn),
+        (
+            "Rustsql_replication_bytes_received",
+            rep.bytes_received_total,
+        ),
+        ("Rustsql_replication_bytes_sent", rep.bytes_sent_total),
+        ("Rustsql_replication_connected", u64::from(rep.connected)),
+        (
+            "Rustsql_replication_connected_replicas",
+            rep.connected_replicas,
+        ),
+        ("Rustsql_replication_is_replica", u64::from(rep.is_replica)),
+        ("Rustsql_replication_lag_lsn", rep.lag_lsn),
+        ("Rustsql_replication_lag_ms", rep.lag_us / 1_000),
+        ("Rustsql_replication_received_lsn", rep.received_lsn),
+        ("Rustsql_replication_reconnects", rep.reconnects_total),
         ("Rustsql_wal_checkpoint_age_bytes", wal.checkpoint_age_bytes),
         ("Rustsql_wal_checkpoint_age_ms", wal.checkpoint_age_ms),
         ("Rustsql_wal_checkpoints", wal.checkpoints),
@@ -714,6 +734,30 @@ fn storage_metric_rows(snap: &StorageStatusSnapshot) -> Vec<Vec<Value>> {
         "halted",
         if snap.halted { "1" } else { "0" }.to_owned(),
         "bool",
+    );
+
+    let rep = snap.replication;
+    push_u64_metrics(
+        &mut rows,
+        "replication",
+        &[
+            ("is_replica", u64::from(rep.is_replica), "bool"),
+            ("connected", u64::from(rep.connected), "bool"),
+            ("connected_replicas", rep.connected_replicas, "count"),
+            ("received_lsn", rep.received_lsn, "count"),
+            ("applied_lsn", rep.applied_lsn, "count"),
+            ("lag_lsn", rep.lag_lsn, "count"),
+            ("bytes_sent", rep.bytes_sent_total, "bytes"),
+            ("bytes_received", rep.bytes_received_total, "bytes"),
+            ("reconnects", rep.reconnects_total, "count"),
+        ],
+    );
+    push_str_metric(
+        &mut rows,
+        "replication",
+        "lag_seconds",
+        format_us_seconds(rep.lag_us),
+        "seconds",
     );
 
     rows

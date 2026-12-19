@@ -65,6 +65,21 @@ pub struct ServerConfig {
     // `--secure-file-priv <DIR>` directory (`None` disables server-side `LOAD DATA INFILE`).
     pub local_infile: bool,
     pub secure_file_priv: Option<PathBuf>,
+    // Block R3: Async WAL-streaming replication settings.
+    /// Optional loopback replication listener port (`None` = disabled, `Some(0)` = ephemeral).
+    pub replication_port: Option<u16>,
+    /// Maximum concurrent replicas connected to this primary.
+    pub max_replicas: usize,
+    /// In-memory completed WAL segment retention cap (`None` = 64 MiB when replication enabled, 0 otherwise).
+    pub wal_keep_bytes: Option<u64>,
+    /// Optional primary replication endpoint (`host:port`) turning this server into a standby.
+    pub replica_of: Option<String>,
+    /// Replication username for connecting to `--replica-of`.
+    pub replica_user: Option<String>,
+    /// Replication password (loaded only from env var, never CLI args).
+    replica_password: Option<String>,
+    /// Optional PEM CA certificate path enabling TLS verification to `--replica-of`.
+    pub replica_tls_ca: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -91,6 +106,16 @@ impl fmt::Debug for ServerConfig {
             .field("backup_base_dir", &self.backup_base_dir)
             .field("local_infile", &self.local_infile)
             .field("secure_file_priv", &self.secure_file_priv)
+            .field("replication_port", &self.replication_port)
+            .field("max_replicas", &self.max_replicas)
+            .field("wal_keep_bytes", &self.wal_keep_bytes)
+            .field("replica_of", &self.replica_of)
+            .field("replica_user", &self.replica_user)
+            .field(
+                "replica_password",
+                &self.replica_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("replica_tls_ca", &self.replica_tls_ca)
             .finish()
     }
 }
@@ -123,6 +148,13 @@ impl ServerConfig {
             backup_base_dir: None,
             local_infile: false,
             secure_file_priv: None,
+            replication_port: None,
+            max_replicas: crate::replication::DEFAULT_MAX_REPLICAS,
+            wal_keep_bytes: None,
+            replica_of: None,
+            replica_user: None,
+            replica_password: None,
+            replica_tls_ca: None,
         }
     }
 
@@ -206,6 +238,48 @@ impl ServerConfig {
         self.secure_file_priv = Some(dir.into());
         self
     }
+
+    /// Block R3: enables the loopback primary replication listener on `127.0.0.1:<port>`.
+    pub fn with_replication_port(mut self, port: u16) -> Self {
+        self.replication_port = Some(port);
+        self
+    }
+
+    /// Block R3: sets the maximum concurrent connected replicas on the primary.
+    pub fn with_max_replicas(mut self, max_replicas: usize) -> Self {
+        self.max_replicas = max_replicas;
+        self
+    }
+
+    /// Block R3: sets the bounded in-memory completed WAL segment retention cap.
+    pub fn with_wal_keep_bytes(mut self, bytes: u64) -> Self {
+        self.wal_keep_bytes = Some(bytes);
+        self
+    }
+
+    /// Block R3: configures this server as an async standby replicating from `primary_addr`.
+    pub fn with_replica_of(
+        mut self,
+        primary_addr: impl Into<String>,
+        user: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        self.replica_of = Some(primary_addr.into());
+        self.replica_user = Some(user.into());
+        self.replica_password = Some(password.into());
+        self
+    }
+
+    /// Block R3: configures PEM CA bundle verification for TLS replication to `--replica-of`.
+    pub fn with_replica_tls_ca(mut self, path: impl Into<PathBuf>) -> Self {
+        self.replica_tls_ca = Some(path.into());
+        self
+    }
+
+    /// Block R3: returns the configured replication password if set.
+    pub fn replica_password(&self) -> Option<&str> {
+        self.replica_password.as_deref()
+    }
 }
 
 struct ActiveConnGuard {
@@ -251,6 +325,9 @@ pub struct LoopbackServer {
     backup_base_dir: Option<PathBuf>,
     /// Block N1: lock-free runtime config and `rustsql.auto.cnf` persistence.
     runtime_config: crate::runtime_config::RuntimeConfig,
+    /// Block R3: replica lifecycle controller + optional primary replication listener.
+    replica_controller: Arc<crate::replication::ReplicaController>,
+    replication_server: Option<Arc<crate::replication::ReplicationServer>>,
 }
 
 impl LoopbackServer {
@@ -286,12 +363,41 @@ impl LoopbackServer {
             )
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
         }
+        // Block R3: refuse `--wal-archive-dir` on a standby at startup (avoid timeline mixing).
+        if config.replica_of.is_some() && config.wal_archive_dir.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--wal-archive-dir cannot be used on a standby replica (--replica-of)",
+            ));
+        }
+        if config.replica_of.is_some() && config.data_dir.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--replica-of requires --data-dir",
+            ));
+        }
+        if config.replication_port.is_some() && config.data_dir.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--replication-port requires --data-dir",
+            ));
+        }
+        let standby_mode = config.replica_of.is_some();
+        let wal_keep_bytes = config.wal_keep_bytes.unwrap_or_else(|| {
+            if config.replication_port.is_some() {
+                crate::storage::tx::DEFAULT_WAL_KEEP_BYTES
+            } else {
+                0
+            }
+        });
         let catalog = match &config.data_dir {
             Some(dir) => SharedCatalog::from_catalog(
                 Catalog::open_with_config(
                     dir,
                     PersistentStoreConfig {
                         wal_archive_dir: config.wal_archive_dir.clone(),
+                        standby_mode,
+                        wal_keep_bytes,
                         ..PersistentStoreConfig::default()
                     },
                 )
@@ -365,8 +471,27 @@ impl LoopbackServer {
             backup_base_dir.as_deref(),
         )?;
 
+        let standby_mode = config.replica_of.is_some();
+        {
+            let cat = catalog.lock();
+            let store = cat.persistent_store();
+            if standby_mode != store.is_some_and(|s| s.is_standby())
+                || (config.replication_port.is_some() && (standby_mode || store.is_none()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "replication requires a compatible persistent catalog, with no cascading standby",
+                ));
+            }
+        }
+        if standby_mode && effective_wal_archive_dir.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--wal-archive-dir cannot be used on a standby replica (--replica-of)",
+            ));
+        }
         catalog
-            .ensure_startup_database(&config.database, true)
+            .ensure_startup_database(&config.database, !standby_mode)
             .map_err(|err| io::Error::other(err.to_string()))?;
         let accounts = match &config.data_dir {
             Some(dir) => {
@@ -380,7 +505,21 @@ impl LoopbackServer {
                     store.ensure_bootstrap_admin(&config.user, &config.password)?;
                     store
                 } else {
-                    AccountStore::open_or_init(auth_path, &config.user, &config.password)?
+                    let store =
+                        AccountStore::open_or_init(auth_path, &config.user, &config.password)?;
+                    if standby_mode {
+                        store
+                            .grant(
+                                &config.user,
+                                None,
+                                None,
+                                None,
+                                crate::auth::Privilege::SUPER,
+                                None,
+                            )
+                            .map_err(|err| io::Error::other(err.message))?;
+                    }
+                    store
                 }
             }
             None => AccountStore::new_in_memory(&config.user, &config.password)
@@ -437,6 +576,53 @@ impl LoopbackServer {
             None => None,
         };
 
+        // Block R3: configure primary replication listener (if requested) and replica controller.
+        let replication_server = match config.replication_port {
+            Some(rport) => {
+                if let Some(wal) = catalog.wal_coordinator() {
+                    let keep = config
+                        .wal_keep_bytes
+                        .unwrap_or(crate::storage::tx::DEFAULT_WAL_KEEP_BYTES);
+                    wal.set_wal_keep_bytes(keep);
+                }
+                Some(Arc::new(crate::replication::ReplicationServer::bind(
+                    rport,
+                    config.max_replicas,
+                    catalog.clone(),
+                    accounts.clone(),
+                    tls_config.clone(),
+                    Arc::clone(&shutdown),
+                )?))
+            }
+            None => None,
+        };
+        let replica_controller = match &config.replica_of {
+            Some(primary_addr) => {
+                let rep_user = config
+                    .replica_user
+                    .clone()
+                    .unwrap_or_else(|| config.user.clone());
+                let rep_pw = config
+                    .replica_password
+                    .clone()
+                    .unwrap_or_else(|| config.password.clone());
+                let mut rcfg =
+                    crate::replication::ReplicaConfig::new(primary_addr.clone(), rep_user, rep_pw);
+                if let Some(ref ca) = config.replica_tls_ca {
+                    rcfg = rcfg.with_tls_ca(ca.clone());
+                }
+                crate::replication::ReplicaController::standby(
+                    rcfg,
+                    catalog.clone(),
+                    runtime_config.clone(),
+                )
+            }
+            None => crate::replication::ReplicaController::primary(
+                catalog.clone(),
+                runtime_config.clone(),
+            ),
+        };
+
         let accept_catalog = catalog.clone();
         let accept_telemetry = telemetry.clone();
         let accept_accounts = accounts.clone();
@@ -447,6 +633,8 @@ impl LoopbackServer {
         let accept_observability = observability.clone();
         let accept_backup_base_dir = backup_base_dir.clone();
         let accept_runtime_config = runtime_config.clone();
+        let accept_replica_ctrl = Arc::clone(&replica_controller);
+        let accept_repl_server = replication_server.clone();
         let database_for_loop = config.database.clone();
         let read_timeout = config.read_timeout;
         let write_timeout = config.write_timeout;
@@ -513,6 +701,8 @@ impl LoopbackServer {
                         observability: accept_observability.clone(),
                         backup_base_dir: accept_backup_base_dir.clone(),
                         runtime_config: accept_runtime_config.clone(),
+                        replica_controller: Some(Arc::clone(&accept_replica_ctrl)),
+                        replication_server: accept_repl_server.clone(),
                     };
 
                     let spawn_res = thread::Builder::new()
@@ -530,7 +720,7 @@ impl LoopbackServer {
                 }
             })?;
 
-        Ok(Self {
+        let server = Self {
             local_addr,
             database: config.database,
             catalog,
@@ -545,7 +735,16 @@ impl LoopbackServer {
             metrics_server,
             backup_base_dir,
             runtime_config,
-        })
+            replica_controller,
+            replication_server,
+        };
+        if standby_mode {
+            server
+                .replica_controller
+                .start()
+                .map_err(|e| io::Error::other(e.message))?;
+        }
+        Ok(server)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -600,6 +799,28 @@ impl LoopbackServer {
         &self.runtime_config
     }
 
+    /// Block R3: bound primary replication listener address (`None` when disabled).
+    pub fn replication_addr(&self) -> Option<SocketAddr> {
+        self.replication_server.as_ref().map(|r| r.local_addr())
+    }
+
+    /// Block R3: replication listener port (`None` when disabled).
+    pub fn replication_port(&self) -> Option<u16> {
+        self.replication_server.as_ref().map(|r| r.port())
+    }
+
+    /// Block R3: standby/primary replica lifecycle controller.
+    pub fn replica_controller(&self) -> &Arc<crate::replication::ReplicaController> {
+        &self.replica_controller
+    }
+
+    /// Block R3: connected replicas streaming from this primary.
+    pub fn connected_replicas(&self) -> Vec<crate::replication::ConnectedReplicaInfo> {
+        self.replication_server
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.connected_replicas())
+    }
+
     /// Block R2: takes a non-blocking online hot backup of this live server's database into
     /// `output_dir` (compatible with `verify_backup`, `restore_backup`, and `restore_backup_pitr`).
     pub fn hot_backup(&self, output_dir: &Path) -> Result<HotBackupReport, SqlError> {
@@ -619,8 +840,12 @@ impl LoopbackServer {
         // observes `shutting_down: true`, then shut down the metrics HTTP server and wake
         // the blocking MySQL `TcpListener::accept()` call cleanly.
         let first = !self.shutdown.swap(true, Ordering::AcqRel);
+        self.replica_controller.stop();
         if let Some(mut m) = self.metrics_server.take() {
             m.shutdown();
+        }
+        if let Some(ref r) = self.replication_server {
+            r.shutdown();
         }
         if first {
             let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(250));

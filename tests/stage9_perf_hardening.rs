@@ -626,6 +626,7 @@ fn randomized_5000_op_fuzz_and_mixed_load_with_delta_wal_and_reopens() {
         max_tx_dirty_pages: 1024,
         checkpoint_wal_bytes: 512 * 1024, // Mix auto-checkpoints with explicit checkpoints & crashes
         wal_archive_dir: None,
+        ..PersistentStoreConfig::default()
     };
 
     let mut rng = XorShift64::new(0x57A9_E900_D317_A009);
