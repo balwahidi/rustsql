@@ -450,6 +450,8 @@ pub struct ViewDef {
     pub definition_sql: String,
     /// Optional explicit output column names from `CREATE VIEW v (c1, c2) AS ...`.
     pub columns: Vec<String>,
+    /// Optional `WITH [LOCAL | CASCADED] CHECK OPTION` clause (Catalog V10+).
+    pub check_option: crate::ast::ViewCheckOption,
 }
 
 impl ViewDef {
@@ -457,9 +459,14 @@ impl ViewDef {
         fn quote_ident(name: &str) -> String {
             format!("`{}`", name.replace('`', "``"))
         }
+        let check_suffix = match self.check_option {
+            crate::ast::ViewCheckOption::None => "",
+            crate::ast::ViewCheckOption::Local => " WITH LOCAL CHECK OPTION",
+            crate::ast::ViewCheckOption::Cascaded => " WITH CASCADED CHECK OPTION",
+        };
         if self.columns.is_empty() {
             format!(
-                "CREATE VIEW {} AS {}",
+                "CREATE VIEW {} AS {}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )
@@ -471,7 +478,7 @@ impl ViewDef {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "CREATE VIEW {} ({cols}) AS {}",
+                "CREATE VIEW {} ({cols}) AS {}{check_suffix}",
                 quote_ident(&self.name),
                 self.definition_sql
             )

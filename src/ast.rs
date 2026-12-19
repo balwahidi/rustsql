@@ -412,20 +412,29 @@ pub struct CteDef<'a> {
     pub span: Span,
 }
 
-/// One right-hand branch of a `UNION` / `UNION ALL` query.
+/// Set operator kind connecting branches of a compound query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpKind {
+    Union,
+    Intersect,
+    Except,
+}
+
+/// One right-hand branch of a `UNION` / `INTERSECT` / `EXCEPT` query.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnionBranch<'a> {
+pub struct SetOpBranch<'a> {
+    pub op: SetOpKind,
     pub all: bool,
-    pub select: SelectStmt<'a>,
+    pub body: QueryBody<'a>,
     pub span: Span,
 }
 
-/// Compound `SELECT ... UNION [ALL|DISTINCT] SELECT ... [ORDER BY ...] [LIMIT ...]` query.
+/// Compound `SELECT ... (UNION | INTERSECT | EXCEPT) [ALL|DISTINCT] SELECT ... [ORDER BY ...] [LIMIT ...]` query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetOpQuery<'a> {
     pub ctes: Vec<CteDef<'a>>,
-    pub first: SelectStmt<'a>,
-    pub branches: Vec<UnionBranch<'a>>,
+    pub first: Box<QueryBody<'a>>,
+    pub branches: Vec<SetOpBranch<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
     pub limit: Option<LimitClause>,
 }
@@ -466,6 +475,8 @@ pub struct JoinClause<'a> {
     pub table: TableRef<'a>,
     pub on: Option<Expr<'a>>,
     pub is_comma: bool,
+    pub natural: bool,
+    pub using_cols: Vec<Ident<'a>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +637,14 @@ pub struct SelectStmt<'a> {
     pub lock: Option<SelectLockClause>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewCheckOption {
+    #[default]
+    None,
+    Local,
+    Cascaded,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateViewStmt<'a> {
     pub or_replace: bool,
@@ -633,6 +652,7 @@ pub struct CreateViewStmt<'a> {
     pub columns: Vec<Ident<'a>>,
     pub query: QueryBody<'a>,
     pub definition_sql: Cow<'a, str>,
+    pub check_option: ViewCheckOption,
     pub span: Span,
 }
 
@@ -888,27 +908,36 @@ pub enum WindowFrameUnit {
     Range,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowFrameBound {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowFrameOffset<'a> {
+    Expr(Box<Expr<'a>>),
+    Interval {
+        amount: Box<Expr<'a>>,
+        unit: IntervalUnit,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowFrameBound<'a> {
     UnboundedPreceding,
-    Preceding(usize),
+    Preceding(WindowFrameOffset<'a>),
     CurrentRow,
-    Following(usize),
+    Following(WindowFrameOffset<'a>),
     UnboundedFollowing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowFrame {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowFrame<'a> {
     pub unit: WindowFrameUnit,
-    pub start: WindowFrameBound,
-    pub end: WindowFrameBound,
+    pub start: WindowFrameBound<'a>,
+    pub end: WindowFrameBound<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowSpec<'a> {
     pub partition_by: Vec<Expr<'a>>,
     pub order_by: Vec<OrderByItem<'a>>,
-    pub frame: Option<WindowFrame>,
+    pub frame: Option<WindowFrame<'a>>,
 }
 
 /// Temporal interval unit for `DATE_ADD`, `DATE_SUB`, and `expr +/- INTERVAL n unit`.
@@ -923,6 +952,12 @@ pub enum IntervalUnit {
     Month,
     Quarter,
     Year,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubqueryQuantifier {
+    Any,
+    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1042,6 +1077,12 @@ pub enum ExprKind<'a> {
         expr: Box<Expr<'a>>,
         query: Box<QueryBody<'a>>,
         negated: bool,
+    },
+    QuantifiedSubquery {
+        op: BinaryOp,
+        quantifier: SubqueryQuantifier,
+        expr: Box<Expr<'a>>,
+        query: Box<QueryBody<'a>>,
     },
     // Stage 7:
     CurrentUser,
@@ -1223,11 +1264,12 @@ impl CteDef<'_> {
     }
 }
 
-impl UnionBranch<'_> {
-    pub fn into_owned(self) -> UnionBranch<'static> {
-        UnionBranch {
+impl SetOpBranch<'_> {
+    pub fn into_owned(self) -> SetOpBranch<'static> {
+        SetOpBranch {
+            op: self.op,
             all: self.all,
-            select: self.select.into_owned(),
+            body: self.body.into_owned(),
             span: self.span,
         }
     }
@@ -1237,11 +1279,11 @@ impl SetOpQuery<'_> {
     pub fn into_owned(self) -> SetOpQuery<'static> {
         SetOpQuery {
             ctes: self.ctes.into_iter().map(CteDef::into_owned).collect(),
-            first: self.first.into_owned(),
+            first: Box::new(self.first.into_owned()),
             branches: self
                 .branches
                 .into_iter()
-                .map(UnionBranch::into_owned)
+                .map(SetOpBranch::into_owned)
                 .collect(),
             order_by: self
                 .order_by
@@ -1269,6 +1311,8 @@ impl JoinClause<'_> {
             table: self.table.into_owned(),
             on: self.on.map(Expr::into_owned),
             is_comma: self.is_comma,
+            natural: self.natural,
+            using_cols: self.using_cols.into_iter().map(Ident::into_owned).collect(),
         }
     }
 }
@@ -1316,6 +1360,7 @@ impl CreateViewStmt<'_> {
             columns: self.columns.into_iter().map(Ident::into_owned).collect(),
             query: self.query.into_owned(),
             definition_sql: cow_into_owned(self.definition_sql),
+            check_option: self.check_option,
             span: self.span,
         }
     }
@@ -1629,6 +1674,54 @@ impl MultiDeleteStmt<'_> {
     }
 }
 
+impl WindowFrameOffset<'_> {
+    pub fn into_owned(self) -> WindowFrameOffset<'static> {
+        match self {
+            Self::Expr(e) => WindowFrameOffset::Expr(Box::new(e.into_owned())),
+            Self::Interval { amount, unit } => WindowFrameOffset::Interval {
+                amount: Box::new(amount.into_owned()),
+                unit,
+            },
+        }
+    }
+}
+
+impl<'a> WindowFrameBound<'a> {
+    pub fn offset_expr(&self) -> Option<&Expr<'a>> {
+        match self {
+            Self::Preceding(WindowFrameOffset::Expr(e))
+            | Self::Following(WindowFrameOffset::Expr(e))
+            | Self::Preceding(WindowFrameOffset::Interval { amount: e, .. })
+            | Self::Following(WindowFrameOffset::Interval { amount: e, .. }) => Some(e),
+            Self::UnboundedPreceding | Self::CurrentRow | Self::UnboundedFollowing => None,
+        }
+    }
+
+    pub fn into_owned(self) -> WindowFrameBound<'static> {
+        match self {
+            Self::UnboundedPreceding => WindowFrameBound::UnboundedPreceding,
+            Self::Preceding(off) => WindowFrameBound::Preceding(off.into_owned()),
+            Self::CurrentRow => WindowFrameBound::CurrentRow,
+            Self::Following(off) => WindowFrameBound::Following(off.into_owned()),
+            Self::UnboundedFollowing => WindowFrameBound::UnboundedFollowing,
+        }
+    }
+}
+
+impl<'a> WindowFrame<'a> {
+    pub fn offset_exprs(&self) -> [Option<&Expr<'a>>; 2] {
+        [self.start.offset_expr(), self.end.offset_expr()]
+    }
+
+    pub fn into_owned(self) -> WindowFrame<'static> {
+        WindowFrame {
+            unit: self.unit,
+            start: self.start.into_owned(),
+            end: self.end.into_owned(),
+        }
+    }
+}
+
 impl WindowSpec<'_> {
     pub fn into_owned(self) -> WindowSpec<'static> {
         WindowSpec {
@@ -1642,7 +1735,7 @@ impl WindowSpec<'_> {
                 .into_iter()
                 .map(OrderByItem::into_owned)
                 .collect(),
-            frame: self.frame,
+            frame: self.frame.map(WindowFrame::into_owned),
         }
     }
 }
@@ -1818,6 +1911,17 @@ impl ExprKind<'_> {
                 expr: Box::new(expr.into_owned()),
                 query: Box::new(query.into_owned()),
                 negated,
+            },
+            Self::QuantifiedSubquery {
+                op,
+                quantifier,
+                expr,
+                query,
+            } => ExprKind::QuantifiedSubquery {
+                op,
+                quantifier,
+                expr: Box::new(expr.into_owned()),
+                query: Box::new(query.into_owned()),
             },
             Self::CurrentUser => ExprKind::CurrentUser,
             Self::ConnectionId => ExprKind::ConnectionId,
