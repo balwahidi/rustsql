@@ -802,60 +802,65 @@ impl<'a> Parser<'a> {
             return Ok(TriggerStmt::Set(items));
         }
         if self.consume_kw("IF")? {
-            let mut branches = Vec::new();
-            let cond = self.parse_expr()?;
-            self.expect_kw("THEN")?;
-            let mut stmts = Vec::new();
-            while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
-                if matches!(self.current.kind, TokenKind::Eof) {
-                    return Err(self.unexpected_token("END IF"));
-                }
-                stmts.push(self.parse_trigger_stmt()?);
-                self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
-            }
-            if stmts.is_empty() {
-                return Err(self.unexpected_token("statement inside IF branch"));
-            }
-            branches.push((cond, stmts));
-            while self.consume_kw("ELSEIF")? {
-                let ec = self.parse_expr()?;
+            self.enter_nesting(sp)?;
+            let res = (|| {
+                let mut branches = Vec::new();
+                let cond = self.parse_expr()?;
                 self.expect_kw("THEN")?;
-                let mut estmts = Vec::new();
+                let mut stmts = Vec::new();
                 while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
                     if matches!(self.current.kind, TokenKind::Eof) {
                         return Err(self.unexpected_token("END IF"));
                     }
-                    estmts.push(self.parse_trigger_stmt()?);
+                    stmts.push(self.parse_trigger_stmt()?);
                     self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
                 }
-                if estmts.is_empty() {
-                    return Err(self.unexpected_token("statement inside ELSEIF branch"));
+                if stmts.is_empty() {
+                    return Err(self.unexpected_token("statement inside IF branch"));
                 }
-                branches.push((ec, estmts));
-            }
-            let else_body = if self.consume_kw("ELSE")? {
-                let mut estmts = Vec::new();
-                while !self.is_kw("END") {
-                    if matches!(self.current.kind, TokenKind::Eof) {
-                        return Err(self.unexpected_token("END IF"));
+                branches.push((cond, stmts));
+                while self.consume_kw("ELSEIF")? {
+                    let ec = self.parse_expr()?;
+                    self.expect_kw("THEN")?;
+                    let mut estmts = Vec::new();
+                    while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
+                        if matches!(self.current.kind, TokenKind::Eof) {
+                            return Err(self.unexpected_token("END IF"));
+                        }
+                        estmts.push(self.parse_trigger_stmt()?);
+                        self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
                     }
-                    estmts.push(self.parse_trigger_stmt()?);
-                    self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+                    if estmts.is_empty() {
+                        return Err(self.unexpected_token("statement inside ELSEIF branch"));
+                    }
+                    branches.push((ec, estmts));
                 }
-                if estmts.is_empty() {
-                    return Err(self.unexpected_token("statement inside ELSE branch"));
-                }
-                estmts
-            } else {
-                Vec::new()
-            };
-            self.expect_kw("END")?;
-            self.expect_kw("IF")?;
-            return Ok(TriggerStmt::If {
-                branches,
-                else_body,
-                span: sp,
-            });
+                let else_body = if self.consume_kw("ELSE")? {
+                    let mut estmts = Vec::new();
+                    while !self.is_kw("END") {
+                        if matches!(self.current.kind, TokenKind::Eof) {
+                            return Err(self.unexpected_token("END IF"));
+                        }
+                        estmts.push(self.parse_trigger_stmt()?);
+                        self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+                    }
+                    if estmts.is_empty() {
+                        return Err(self.unexpected_token("statement inside ELSE branch"));
+                    }
+                    estmts
+                } else {
+                    Vec::new()
+                };
+                self.expect_kw("END")?;
+                self.expect_kw("IF")?;
+                Ok(TriggerStmt::If {
+                    branches,
+                    else_body,
+                    span: sp,
+                })
+            })();
+            self.leave_nesting();
+            return res;
         }
         if self.consume_kw("SIGNAL")? {
             self.expect_kw("SQLSTATE")?;
@@ -4752,7 +4757,7 @@ impl<'a> Parser<'a> {
             Ok(Statement::ShowTableStatus { database, like })
         } else {
             Err(SqlError::unsupported(
-                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW TABLES, SHOW TABLE STATUS, SHOW DATABASES, SHOW COLUMNS, SHOW INDEXES, SHOW GRANTS, SHOW VARIABLES, SHOW STATUS",
+                "Unsupported SHOW statement; supported: SHOW WARNINGS, SHOW CREATE TABLE, SHOW CREATE VIEW, SHOW CREATE TRIGGER, SHOW TABLES, SHOW TABLE STATUS, SHOW TRIGGERS, SHOW DATABASES, SHOW COLUMNS, SHOW INDEXES, SHOW GRANTS, SHOW VARIABLES, SHOW STATUS",
                 Some(self.current.span),
             ))
         }

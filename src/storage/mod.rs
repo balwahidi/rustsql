@@ -7522,12 +7522,23 @@ fn decode_catalog_ext_tlvs(
                             "catalog trigger has empty name, table_name, or body_sql".to_owned(),
                         ));
                     }
+                    if name.contains(TABLE_KEY_SEP) || table_name.contains(TABLE_KEY_SEP) {
+                        return Err(corrupt(format!(
+                            "catalog trigger '{name}' or table '{table_name}' contains key separator"
+                        )));
+                    }
                     if action_order == 0 {
                         return Err(corrupt(format!(
                             "catalog trigger '{name}' has invalid action_order 0"
                         )));
                     }
                     let (tdb, _) = split_storage_table_key(&skey, eff_default);
+                    let expected_skey = encode_storage_table_key(tdb, &name, eff_default);
+                    if skey != expected_skey {
+                        return Err(corrupt(format!(
+                            "catalog trigger storage key '{skey}' does not match canonical key '{expected_skey}'"
+                        )));
+                    }
                     let tdb_ci = tdb.to_ascii_lowercase();
                     if !seen_names.insert((tdb_ci.clone(), name.to_ascii_lowercase())) {
                         return Err(corrupt(format!("duplicate catalog trigger '{tdb}.{name}'")));
@@ -9652,6 +9663,39 @@ mod tests {
                 )
                 .is_err()
             );
+            // Round 1 (#17): skey mismatch, non-canonical default_db prefix, and TABLE_KEY_SEP rejected.
+            assert!(matches!(
+                decode_catalog(
+                    &make_trig_tlv("wrong_key", "t1", "orders", 0, 0, 1, "SET @x=1"),
+                    8,
+                    1
+                ),
+                Err(StorageError::CorruptPage { .. })
+            ));
+            assert!(matches!(
+                decode_catalog(
+                    &make_trig_tlv("default\0t1", "t1", "orders", 0, 0, 1, "SET @x=1"),
+                    8,
+                    1
+                ),
+                Err(StorageError::CorruptPage { .. })
+            ));
+            assert!(matches!(
+                decode_catalog(
+                    &make_trig_tlv("t\x00a", "t\x00a", "orders", 0, 0, 1, "SET @x=1"),
+                    8,
+                    1
+                ),
+                Err(StorageError::CorruptPage { .. })
+            ));
+            assert!(matches!(
+                decode_catalog(
+                    &make_trig_tlv("t1", "t1", "ord\x00ers", 0, 0, 1, "SET @x=1"),
+                    8,
+                    1
+                ),
+                Err(StorageError::CorruptPage { .. })
+            ));
 
             // Unknown TLV tag fails closed.
             let mut bad_tag = v10.clone();

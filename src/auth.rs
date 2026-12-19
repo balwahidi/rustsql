@@ -122,7 +122,7 @@ impl Privilege {
         if core.is_empty() && !has_super && !has_trigger {
             return "USAGE".to_owned();
         }
-        if core == Self::ALL {
+        if core == Self::ALL && has_trigger {
             return if has_super {
                 "ALL PRIVILEGES, SUPER".to_owned()
             } else {
@@ -193,15 +193,7 @@ fn account_has_privilege(
     table: Option<&str>,
     required: Privilege,
 ) -> bool {
-    let eff = acct.effective_privs(db, table);
-    if eff.contains(required) {
-        return true;
-    }
-    if required == Privilege::TRIGGER {
-        return acct.global_privs.contains(Privilege::SUPER)
-            || acct.global_privs.contains(Privilege::ALL_WITH_GRANT);
-    }
-    false
+    acct.effective_privs(db, table).contains(required)
 }
 
 /// Computes MySQL `caching_sha2_password` stage2 hash `SHA256(SHA256(password))`.
@@ -430,13 +422,13 @@ pub struct AccountStore {
 }
 
 impl AccountStore {
-    /// Creates an in-memory `AccountStore` seeded with the bootstrap admin (`ALL | GRANT_OPTION`).
+    /// Creates an in-memory `AccountStore` seeded with the bootstrap admin (`ALL | TRIGGER | GRANT_OPTION`).
     pub fn new_in_memory(bootstrap_user: &str, bootstrap_password: &str) -> Result<Self, String> {
         let admin = Account::new(
             bootstrap_user,
             DEFAULT_ACCOUNT_HOST,
             bootstrap_password,
-            Privilege::ALL_WITH_GRANT,
+            Privilege::ALL_WITH_GRANT | Privilege::TRIGGER,
         )?;
         let mut accounts = BTreeMap::new();
         accounts.insert((admin.username.clone(), admin.host.clone()), admin);
@@ -466,7 +458,7 @@ impl AccountStore {
     }
 
     /// Opens an existing `<data_dir>/rustsql.auth` file or initializes a new one seeded with the
-    /// configured bootstrap admin account (`ALL | GRANT_OPTION`).
+    /// configured bootstrap admin account (`ALL | TRIGGER | GRANT_OPTION`).
     pub fn open_or_init(
         path: impl Into<PathBuf>,
         bootstrap_user: &str,
@@ -477,7 +469,7 @@ impl AccountStore {
             bootstrap_user,
             DEFAULT_ACCOUNT_HOST,
             bootstrap_password,
-            Privilege::ALL_WITH_GRANT,
+            Privilege::ALL_WITH_GRANT | Privilege::TRIGGER,
         )
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
 
@@ -519,7 +511,7 @@ impl AccountStore {
             bootstrap_user,
             DEFAULT_ACCOUNT_HOST,
             bootstrap_password,
-            Privilege::ALL_WITH_GRANT,
+            Privilege::ALL_WITH_GRANT | Privilege::TRIGGER,
         )
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
         let mut guard = self
@@ -816,6 +808,26 @@ impl AccountStore {
         guard
             .accounts
             .contains_key(&(username.to_owned(), host.to_owned()))
+    }
+
+    /// Returns true if `(username, host)` holds `required` on at least one table in `db`.
+    pub fn has_privilege_on_any_table_in_db(
+        &self,
+        username: &str,
+        host: &str,
+        db: &str,
+        required: Privilege,
+    ) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        guard.accounts.get(&key).is_some_and(|a| {
+            a.table_privs
+                .iter()
+                .any(|((tdb, _), p)| tdb.eq_ignore_ascii_case(db) && p.contains(required))
+        })
     }
 
     /// Only the configured bootstrap account can delegate SUPER before it has been granted.
@@ -2713,5 +2725,55 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trigger_privilege_revoke_and_format_grant_list() {
+        let store = AccountStore::new_in_memory("root", "Root#1234").unwrap();
+        assert!(store.has_privilege("root", DEFAULT_ACCOUNT_HOST, None, None, Privilege::TRIGGER));
+        assert_eq!(
+            (Privilege::ALL_WITH_GRANT | Privilege::TRIGGER).format_grant_list(),
+            "ALL PRIVILEGES"
+        );
+        assert_eq!(
+            (Privilege::ALL_WITH_GRANT | Privilege::TRIGGER | Privilege::SUPER).format_grant_list(),
+            "ALL PRIVILEGES, SUPER"
+        );
+        // Removing TRIGGER from ALL stops printing "ALL PRIVILEGES".
+        let without_trig = Privilege::ALL.format_grant_list();
+        assert!(
+            !without_trig.contains("ALL PRIVILEGES"),
+            "unexpected ALL PRIVILEGES: {without_trig}"
+        );
+        assert!(
+            !without_trig.contains("TRIGGER"),
+            "unexpected TRIGGER: {without_trig}"
+        );
+        // SUPER and ALL_WITH_GRANT without TRIGGER bit do not implicitly grant TRIGGER.
+        store
+            .create_user("sup", Some("%"), "Pass#1234", false, None, None)
+            .unwrap();
+        store
+            .grant(
+                "sup",
+                Some("%"),
+                None,
+                None,
+                Privilege::ALL_WITH_GRANT | Privilege::SUPER,
+                None,
+            )
+            .unwrap();
+        assert!(!store.has_privilege("sup", "%", None, None, Privilege::TRIGGER));
+        // Grant ALL via SQL PrivilegeKind::All includes TRIGGER; revoking TRIGGER clears it cleanly.
+        let all_kind = Privilege::from_kinds(&[PrivilegeKind::All], true);
+        assert!(all_kind.contains(Privilege::TRIGGER));
+        store
+            .grant("sup", Some("%"), None, None, all_kind, None)
+            .unwrap();
+        assert!(store.has_privilege("sup", "%", None, None, Privilege::TRIGGER));
+        store
+            .revoke("sup", Some("%"), None, None, Privilege::TRIGGER, None)
+            .unwrap();
+        assert!(!store.has_privilege("sup", "%", None, None, Privilege::TRIGGER));
     }
 }

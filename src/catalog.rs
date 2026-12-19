@@ -691,7 +691,7 @@ impl TriggerDef {
     /// Formats `(user, host)` into canonical single-quoted `'user'@'host'` form.
     pub fn format_definer(user: &str, host: &str) -> String {
         fn esc(s: &str) -> String {
-            s.replace('\'', "''")
+            s.replace('\\', "\\\\").replace('\'', "''")
         }
         format!("'{}'@'{}'", esc(user), esc(host))
     }
@@ -703,7 +703,10 @@ impl TriggerDef {
             let mut out = String::new();
             let mut chars = rest.char_indices();
             while let Some((idx, ch)) = chars.next() {
-                if ch == '\'' {
+                if ch == '\\' {
+                    let (_, next_ch) = chars.next()?;
+                    out.push(next_ch);
+                } else if ch == '\'' {
                     if let Some((_, '\'')) = chars.clone().next() {
                         out.push('\'');
                         let _ = chars.next();
@@ -718,7 +721,8 @@ impl TriggerDef {
         }
         if let Some((u, after_u)) = read_quoted(definer)
             && let Some(after_at) = after_u.strip_prefix('@')
-            && let Some((h, _)) = read_quoted(after_at)
+            && let Some((h, after_h)) = read_quoted(after_at)
+            && after_h.is_empty()
         {
             return (u, h);
         }
@@ -736,8 +740,13 @@ impl TriggerDef {
         fn quote_ident(name: &str) -> String {
             format!("`{}`", name.replace('`', "``"))
         }
+        let body_sep = if sql_ends_with_line_comment(&self.body_sql) {
+            "\n"
+        } else {
+            ""
+        };
         format!(
-            "CREATE DEFINER={} TRIGGER {} {} {} ON {} FOR EACH ROW {}",
+            "CREATE DEFINER={} TRIGGER {} {} {} ON {} FOR EACH ROW {}{body_sep}",
             self.definer,
             quote_ident(&self.name),
             self.timing.as_sql_str(),

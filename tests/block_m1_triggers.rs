@@ -1278,3 +1278,741 @@ fn m1_load_data_update_indexes_and_indirect_1442() {
     );
     assert_err_code(&mut s, "INSERT INTO m1 VALUES (1)", 1442);
 }
+
+#[test]
+fn m1_r1_explicit_begin_tx_all_backends() {
+    for_all_backends("r1_begin_tx", |s, _| {
+        exec_ok(
+            s,
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL, w INT NOT NULL DEFAULT 0)",
+        );
+        exec_ok(s, "CREATE TABLE u (id INT PRIMARY KEY, v INT NOT NULL)");
+        exec_ok(
+            s,
+            "CREATE TABLE log (seq INT PRIMARY KEY AUTO_INCREMENT, tag VARCHAR(32))",
+        );
+        exec_ok(s, "INSERT INTO t VALUES (1, 10, 0), (2, 20, 0)");
+        exec_ok(s, "INSERT INTO u VALUES (1, 100), (2, 200)");
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_t BEFORE INSERT ON t FOR EACH ROW SET NEW.w = NEW.v + 1",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER bu_t BEFORE UPDATE ON t FOR EACH ROW SET NEW.w = NEW.v + 2",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER ad_t AFTER DELETE ON t FOR EACH ROW INSERT INTO log (tag) VALUES (CONCAT('d:', OLD.id))",
+        );
+
+        // Explicit BEGIN followed by READ then every trigger DML path, then ROLLBACK restores ReadOnly.
+        exec_ok(s, "BEGIN");
+        let _ = query_rows(s, "SELECT * FROM t");
+        exec_ok(s, "INSERT INTO t (id, v) VALUES (3, 30)");
+        exec_ok(s, "UPDATE t SET v = 11 WHERE id = 1");
+        exec_ok(s, "REPLACE INTO t (id, v) VALUES (2, 22)");
+        exec_ok(
+            s,
+            "INSERT INTO t (id, v) VALUES (3, 33) ON DUPLICATE KEY UPDATE v = 33",
+        );
+        exec_ok(
+            s,
+            "UPDATE t JOIN u ON t.id = u.id SET t.v = u.v WHERE t.id = 1",
+        );
+        exec_ok(s, "DELETE t FROM t JOIN u ON t.id = u.id WHERE t.id = 2");
+        exec_ok(s, "DELETE FROM t WHERE id = 3");
+        exec_ok(s, "ROLLBACK");
+
+        assert_eq!(
+            query_rows(s, "SELECT id, v, w FROM t ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(10), Value::Int(0)],
+                vec![Value::Int(2), Value::Int(20), Value::Int(0)],
+            ]
+        );
+        assert!(query_rows(s, "SELECT * FROM log").is_empty());
+
+        // Same sequence with COMMIT persists cleanly (incl. WAL writer registration on SharedCatalog).
+        exec_ok(s, "BEGIN");
+        exec_ok(s, "UPDATE t SET v = 99 WHERE id = 1");
+        exec_ok(s, "DELETE FROM t WHERE id = 2");
+        exec_ok(s, "COMMIT");
+        assert_eq!(
+            query_rows(s, "SELECT id, v, w FROM t ORDER BY id"),
+            vec![vec![Value::Int(1), Value::Int(99), Value::Int(101)]]
+        );
+        assert_eq!(
+            query_rows(s, "SELECT tag FROM log"),
+            vec![vec![Value::Text("d:2".to_owned())]]
+        );
+
+        // Explicit BEGIN + read-only + failing SIGNAL trigger reverts cleanly to ReadOnly.
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_fail BEFORE INSERT ON t FOR EACH ROW
+             BEGIN
+               IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'neg'; END IF;
+             END",
+        );
+        exec_ok(s, "BEGIN");
+        let _ = query_rows(s, "SELECT * FROM t");
+        assert_err_code(s, "INSERT INTO t (id, v) VALUES (9, -1)", 1644);
+        exec_ok(s, "ROLLBACK");
+        assert_eq!(query_rows(s, "SELECT id FROM t"), vec![vec![Value::Int(1)]]);
+    });
+}
+
+#[test]
+fn m1_r1_subquery_and_view_privileges_and_definer_restore() {
+    let dir = TempDirGuard::new("r1_privs");
+    let acct = AccountStore::new_in_memory("root", "Root#1234").unwrap();
+    let sc = SharedCatalog::open(dir.path()).unwrap();
+    let mut root = Session::with_shared_catalog(
+        SessionConfig {
+            current_user: Some("root".to_owned()),
+            current_host: "127.0.0.1".to_owned(),
+            ..SessionConfig::default()
+        },
+        sc.clone(),
+    )
+    .with_account_store(acct.clone());
+
+    exec_ok(&mut root, "CREATE DATABASE app");
+    exec_ok(&mut root, "USE app");
+    exec_ok(&mut root, "CREATE TABLE secret (id INT PRIMARY KEY, s INT)");
+    exec_ok(&mut root, "INSERT INTO secret VALUES (1, 42)");
+    exec_ok(
+        &mut root,
+        "CREATE TABLE items (id INT PRIMARY KEY, v INT NOT NULL)",
+    );
+    exec_ok(&mut root, "INSERT INTO items VALUES (1, 10)");
+    exec_ok(
+        &mut root,
+        "CREATE VIEW v_items AS SELECT id, v FROM items WHERE v >= 0 WITH CHECK OPTION",
+    );
+
+    exec_ok(&mut root, "CREATE USER 'low'@'%' IDENTIFIED BY 'Pass#1234'");
+    exec_ok(
+        &mut root,
+        "GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON app.items TO 'low'@'%'",
+    );
+    exec_ok(
+        &mut root,
+        "CREATE USER 'vonly'@'%' IDENTIFIED BY 'Pass#1234'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON app.v_items TO 'vonly'@'%'",
+    );
+    exec_ok(
+        &mut root,
+        "CREATE USER 'tbl_trig'@'%' IDENTIFIED BY 'Pass#1234'",
+    );
+    exec_ok(&mut root, "GRANT TRIGGER ON app.items TO 'tbl_trig'@'%'");
+
+    let mut low = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("low".to_owned()),
+            current_host: "%".to_owned(),
+            ..SessionConfig::default()
+        },
+        sc.clone(),
+    )
+    .with_account_store(acct.clone());
+    let mut vonly = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("vonly".to_owned()),
+            current_host: "%".to_owned(),
+            ..SessionConfig::default()
+        },
+        sc.clone(),
+    )
+    .with_account_store(acct.clone());
+    let mut tbl_trig = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("tbl_trig".to_owned()),
+            current_host: "%".to_owned(),
+            ..SessionConfig::default()
+        },
+        sc.clone(),
+    )
+    .with_account_store(acct.clone());
+
+    // #19a: Table-level TRIGGER holder can run DROP TRIGGER IF EXISTS app.missing without 1142.
+    exec_ok(&mut tbl_trig, "DROP TRIGGER IF EXISTS app.no_such_trig");
+
+    // #2: Trigger SET NEW.col / SET @x / IF / SIGNAL MESSAGE_TEXT / SIGNAL MYSQL_ERRNO subqueries denied 1142!
+    for (name, body) in [
+        (
+            "t_set_new",
+            "SET NEW.v = (SELECT s FROM app.secret LIMIT 1)",
+        ),
+        ("t_set_var", "SET @x = (SELECT s FROM app.secret LIMIT 1)"),
+        (
+            "t_if",
+            "IF (SELECT s FROM app.secret LIMIT 1) > 0 THEN SET NEW.v = 1; END IF",
+        ),
+        (
+            "t_sig_msg",
+            "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = (SELECT s FROM app.secret LIMIT 1)",
+        ),
+        (
+            "t_sig_err",
+            "SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = (SELECT s FROM app.secret LIMIT 1)",
+        ),
+    ] {
+        exec_ok(
+            &mut low,
+            &format!("CREATE TRIGGER {name} BEFORE INSERT ON items FOR EACH ROW BEGIN {body}; END"),
+        );
+        // Invoking as SUPER/root still executes under DEFINER 'low'@'%' -> 1142!
+        assert_err_code(&mut root, "INSERT INTO app.items VALUES (99, 1)", 1142);
+        assert_eq!(
+            query_scalar(&mut root, "SELECT CURRENT_USER()"),
+            Value::Text("root@127.0.0.1".to_owned())
+        );
+        exec_ok(&mut low, &format!("DROP TRIGGER {name}"));
+    }
+
+    // #3: View-only user denied 1142 on INSERT/UPDATE/DELETE when base table has a trigger.
+    exec_ok(
+        &mut root,
+        "CREATE TRIGGER bi_items BEFORE INSERT ON app.items FOR EACH ROW SET NEW.v = NEW.v",
+    );
+    exec_ok(
+        &mut root,
+        "CREATE TRIGGER bu_items BEFORE UPDATE ON app.items FOR EACH ROW SET NEW.v = NEW.v",
+    );
+    exec_ok(
+        &mut root,
+        "CREATE TRIGGER bd_items BEFORE DELETE ON app.items FOR EACH ROW SET @d = OLD.id",
+    );
+    assert_err_code(&mut vonly, "INSERT INTO v_items VALUES (2, 5)", 1142);
+    assert_err_code(&mut vonly, "UPDATE v_items SET v = 20 WHERE id = 1", 1142);
+    assert_err_code(&mut vonly, "DELETE FROM v_items WHERE id = 1", 1142);
+
+    // #13: GRANT ALL PRIVILEGES includes TRIGGER; REVOKE TRIGGER removes it and stops printing ALL PRIVILEGES.
+    exec_ok(
+        &mut root,
+        "CREATE USER 'allu'@'%' IDENTIFIED BY 'Pass#1234'",
+    );
+    exec_ok(
+        &mut root,
+        "GRANT ALL PRIVILEGES ON *.* TO 'allu'@'%' WITH GRANT OPTION",
+    );
+    exec_ok(&mut root, "GRANT SUPER ON *.* TO 'allu'@'%'");
+    let before = format!("{:?}", query_rows(&mut root, "SHOW GRANTS FOR 'allu'@'%'"));
+    assert!(before.contains("ALL PRIVILEGES"), "{before}");
+    exec_ok(&mut root, "REVOKE TRIGGER ON *.* FROM 'allu'@'%'");
+    let after = format!("{:?}", query_rows(&mut root, "SHOW GRANTS FOR 'allu'@'%'"));
+    assert!(!after.contains("ALL PRIVILEGES"), "{after}");
+    assert!(!after.contains("TRIGGER"), "{after}");
+    let mut allu = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("app".to_owned()),
+            current_user: Some("allu".to_owned()),
+            current_host: "%".to_owned(),
+            ..SessionConfig::default()
+        },
+        sc,
+    )
+    .with_account_store(acct);
+    assert_err_code(
+        &mut allu,
+        "CREATE TRIGGER t_denied BEFORE INSERT ON items FOR EACH ROW SET NEW.v = 1",
+        1142,
+    );
+}
+
+#[test]
+fn m1_r1_ignore_upsert_warnings_auto_inc_and_load_data() {
+    let dir = TempDirGuard::new("r1_ign_upsert_ld");
+    let priv_dir = dir.path().join("secure_files");
+    fs::create_dir_all(&priv_dir).unwrap();
+    fs::write(priv_dir.join("ig.csv"), "1,dup\n2,ok\n").unwrap();
+    let mut server_cfg = ServerConfig::new(0, "root", "Root#1234", "default");
+    server_cfg.secure_file_priv = Some(priv_dir);
+    let rt = RuntimeConfig::from_server_config(&server_cfg, None, None).unwrap();
+    let mut s = Session::new().with_runtime_config(rt);
+
+    exec_ok(&mut s, "CREATE TABLE p (id INT PRIMARY KEY)");
+    exec_ok(&mut s, "INSERT INTO p VALUES (1), (2)");
+    exec_ok(
+        &mut s,
+        "CREATE TABLE t (
+            id INT PRIMARY KEY AUTO_INCREMENT,
+            u INT UNIQUE NOT NULL,
+            pid INT NOT NULL,
+            v INT NOT NULL CHECK (v >= 0),
+            FOREIGN KEY (pid) REFERENCES p(id)
+        )",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE ev (seq INT PRIMARY KEY AUTO_INCREMENT, tag VARCHAR(32))",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TRIGGER ai_t AFTER INSERT ON t FOR EACH ROW INSERT INTO ev (tag) VALUES (CONCAT('ai:', NEW.u))",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TRIGGER au_t AFTER UPDATE ON t FOR EACH ROW INSERT INTO ev (tag) VALUES (CONCAT('au:', NEW.u))",
+    );
+
+    // #6: Multi-row AUTO_INCREMENT records FIRST generated id in LAST_INSERT_ID().
+    exec_ok(
+        &mut s,
+        "INSERT INTO t (u, pid, v) VALUES (10, 1, 1), (20, 1, 2), (30, 1, 3)",
+    );
+    assert_eq!(s.last_insert_id(), 1);
+    assert_eq!(
+        query_scalar(&mut s, "SELECT LAST_INSERT_ID()"),
+        Value::BigInt(1)
+    );
+
+    // #5: INSERT IGNORE ... ON DUPLICATE KEY UPDATE handles 1062 (UPDATE branch), 1452 & 3819 (INSERT & UPDATE branches)
+    // without firing AFTER triggers for ignored rows!
+    exec_ok(&mut s, "DELETE FROM ev");
+    // UPDATE branch hits 1062 (u=20 already exists), 1452 (pid=99), 3819 (v=-5).
+    exec_ok(
+        &mut s,
+        "INSERT IGNORE INTO t (id, u, pid, v) VALUES (1, 10, 1, 1) ON DUPLICATE KEY UPDATE u = 20",
+    );
+    assert_eq!(query_rows(&mut s, "SHOW WARNINGS").len(), 1);
+    exec_ok(
+        &mut s,
+        "INSERT IGNORE INTO t (id, u, pid, v) VALUES (1, 10, 1, 1) ON DUPLICATE KEY UPDATE pid = 99",
+    );
+    assert_eq!(query_rows(&mut s, "SHOW WARNINGS").len(), 1);
+    exec_ok(
+        &mut s,
+        "INSERT IGNORE INTO t (id, u, pid, v) VALUES (1, 10, 1, 1) ON DUPLICATE KEY UPDATE v = -5",
+    );
+    assert_eq!(query_rows(&mut s, "SHOW WARNINGS").len(), 1);
+    // INSERT branch inside ON DUPLICATE KEY UPDATE hits 3819 (v=-1) and 1452 (pid=99).
+    exec_ok(
+        &mut s,
+        "INSERT IGNORE INTO t (id, u, pid, v) VALUES (99, 99, 1, -1) ON DUPLICATE KEY UPDATE v = 1",
+    );
+    assert_eq!(query_rows(&mut s, "SHOW WARNINGS").len(), 1);
+    assert!(query_rows(&mut s, "SELECT * FROM ev").is_empty());
+
+    // L2: ON DUPLICATE KEY UPDATE left-to-right visibility.
+    exec_ok(
+        &mut s,
+        "CREATE TABLE lr (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL)",
+    );
+    exec_ok(&mut s, "INSERT INTO lr VALUES (1, 1, 1)");
+    exec_ok(
+        &mut s,
+        "CREATE TRIGGER bu_lr BEFORE UPDATE ON lr FOR EACH ROW SET @seen_b = NEW.b",
+    );
+    exec_ok(
+        &mut s,
+        "INSERT INTO lr VALUES (1, 0, 0) ON DUPLICATE KEY UPDATE a = 10, b = a + 5",
+    );
+    assert_eq!(
+        query_rows(&mut s, "SELECT a, b FROM lr WHERE id = 1"),
+        vec![vec![Value::Int(10), Value::Int(15)]]
+    );
+
+    // #5: SIGNAL inside BEFORE UPDATE with MYSQL_ERRNO = 1062 must NEVER be swallowed by INSERT IGNORE!
+    exec_ok(
+        &mut s,
+        "CREATE TRIGGER bu_sig1062 BEFORE UPDATE ON t FOR EACH ROW SIGNAL SQLSTATE '23000' SET MYSQL_ERRNO = 1062, MESSAGE_TEXT = 'boom'",
+    );
+    assert_err_code(
+        &mut s,
+        "INSERT IGNORE INTO t (id, u, pid, v) VALUES (1, 10, 1, 1) ON DUPLICATE KEY UPDATE v = 5",
+        1062,
+    );
+    exec_ok(&mut s, "DROP TRIGGER bu_sig1062");
+
+    // #6: LOAD DATA IGNORE SHOW WARNINGS matches `Warnings: N` in last_info!
+    exec_ok(
+        &mut s,
+        "CREATE TABLE ldt (id INT PRIMARY KEY, name VARCHAR(32))",
+    );
+    exec_ok(&mut s, "INSERT INTO ldt VALUES (1, 'existing')");
+    exec_ok(
+        &mut s,
+        "CREATE TRIGGER bi_ldt BEFORE INSERT ON ldt FOR EACH ROW SET NEW.name = UPPER(NEW.name)",
+    );
+    exec_ok(
+        &mut s,
+        "LOAD DATA INFILE 'ig.csv' IGNORE INTO TABLE ldt FIELDS TERMINATED BY ','",
+    );
+    let info = s.last_info().expect("last_info").to_owned();
+    let warn_rows = query_rows(&mut s, "SHOW WARNINGS");
+    assert!(
+        info.contains(&format!("Warnings: {}", warn_rows.len())),
+        "{info} vs {warn_rows:?}"
+    );
+    assert_eq!(warn_rows.len(), 1, "{warn_rows:?}");
+}
+
+#[test]
+fn m1_r1_view_checks_omitted_1364_nested_upsert_signal_and_defaults() {
+    for_all_backends("r1_misc", |s, _| {
+        // #7: WITH CHECK OPTION runs AFTER AUTO_INCREMENT allocation and supports subquery predicates.
+        exec_ok(s, "CREATE TABLE allowed (id INT PRIMARY KEY)");
+        exec_ok(s, "INSERT INTO allowed VALUES (1), (2), (5)");
+        exec_ok(
+            s,
+            "CREATE TABLE items (id INT PRIMARY KEY AUTO_INCREMENT, v INT NOT NULL)",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_items BEFORE INSERT ON items FOR EACH ROW
+             BEGIN
+               IF NEW.v = 99 THEN SET NEW.v = 5; END IF;
+               IF NEW.v = 88 THEN SET NEW.v = -1; END IF;
+             END",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER bu_items BEFORE UPDATE ON items FOR EACH ROW SET NEW.v = NEW.v",
+        );
+        exec_ok(
+            s,
+            "CREATE VIEW v_ai AS SELECT id, v FROM items WHERE id > 0 AND v > 0 WITH CHECK OPTION",
+        );
+        exec_ok(
+            s,
+            "CREATE VIEW v_subq AS SELECT id, v FROM items WHERE v IN (SELECT id FROM allowed) WITH CHECK OPTION",
+        );
+        exec_ok(s, "INSERT INTO v_ai (v) VALUES (10)");
+        exec_ok(s, "INSERT INTO v_ai (v) VALUES (99)");
+        assert_err_code(s, "INSERT INTO v_ai (v) VALUES (88)", 1369);
+        exec_ok(s, "INSERT INTO v_subq (v) VALUES (1)");
+        assert_err_code(s, "INSERT INTO v_subq (v) VALUES (7)", 1369);
+        exec_ok(s, "UPDATE v_subq SET v = 2 WHERE v = 1");
+        assert_err_code(s, "UPDATE v_subq SET v = 7 WHERE v = 2", 1369);
+
+        // M2: Omitted NOT NULL no-default column left unset by BEFORE INSERT -> 1364; set -> OK; set NULL -> 1048.
+        exec_ok(
+            s,
+            "CREATE TABLE req (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL)",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_req BEFORE INSERT ON req FOR EACH ROW
+             BEGIN
+               IF NEW.id = 1 THEN SET NEW.name = 'filled'; END IF;
+               IF NEW.id = 3 THEN SET NEW.name = NULL; END IF;
+             END",
+        );
+        exec_ok(s, "INSERT INTO req (id) VALUES (1)");
+        assert_err_code(s, "INSERT INTO req (id) VALUES (2)", 1364);
+        assert_err_code(s, "INSERT INTO req (id) VALUES (3)", 1048);
+
+        // M3: Nested trigger INSERT ... ON DUPLICATE KEY UPDATE referencing outer NEW.col.
+        exec_ok(s, "CREATE TABLE src (id INT PRIMARY KEY, v INT)");
+        exec_ok(s, "CREATE TABLE dst (id INT PRIMARY KEY, v INT)");
+        exec_ok(s, "INSERT INTO dst VALUES (1, 10)");
+        exec_ok(
+            s,
+            "CREATE TRIGGER ai_src AFTER INSERT ON src FOR EACH ROW
+             INSERT INTO dst VALUES (NEW.id, NEW.v) ON DUPLICATE KEY UPDATE v = v + NEW.v",
+        );
+        exec_ok(s, "INSERT INTO src VALUES (1, 7)");
+        assert_eq!(
+            query_scalar(s, "SELECT v FROM dst WHERE id = 1"),
+            Value::Int(17)
+        );
+
+        // M5: UPDATE ... SET ai_col = DEFAULT works (does not emit 1364).
+        exec_ok(
+            s,
+            "CREATE TABLE ai_u (id INT PRIMARY KEY AUTO_INCREMENT, v INT)",
+        );
+        exec_ok(s, "INSERT INTO ai_u VALUES (5, 10)");
+        exec_ok(
+            s,
+            "CREATE TRIGGER bu_ai_u BEFORE UPDATE ON ai_u FOR EACH ROW SET @u = 1",
+        );
+        exec_ok(s, "UPDATE ai_u SET id = DEFAULT WHERE id = 5");
+        assert_eq!(query_scalar(s, "SELECT id FROM ai_u"), Value::Int(0));
+
+        // L1: ORDER BY bad_col LIMIT 0 -> 1054 on trigger UPDATE/DELETE.
+        assert_err_code(s, "UPDATE ai_u SET v = 1 ORDER BY bad_col LIMIT 0", 1054);
+        exec_ok(
+            s,
+            "CREATE TRIGGER bd_ai_u BEFORE DELETE ON ai_u FOR EACH ROW SET @d = 1",
+        );
+        assert_err_code(s, "DELETE FROM ai_u ORDER BY bad_col LIMIT 0", 1054);
+
+        // M1: Generated column error inside BEFORE INSERT probe propagates (not swallowed).
+        exec_ok(
+            s,
+            "CREATE TABLE gt (id INT PRIMARY KEY, a INT NOT NULL, b TINYINT AS (a + 1000) STORED)",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_gt BEFORE INSERT ON gt FOR EACH ROW SET NEW.a = NEW.a",
+        );
+        assert_err_code(s, "REPLACE INTO gt (id, a) VALUES (1, 5)", 1264);
+
+        // UPDATE changing PK + FULLTEXT + REPLACE firing BEFORE/AFTER DELETE + FULLTEXT.
+        exec_ok(
+            s,
+            "CREATE TABLE ftx (id INT PRIMARY KEY, body VARCHAR(64), FULLTEXT KEY ft (body))",
+        );
+        exec_ok(s, "CREATE TABLE ftx_log (tag VARCHAR(32))");
+        exec_ok(
+            s,
+            "CREATE TRIGGER bu_ftx BEFORE UPDATE ON ftx FOR EACH ROW SET NEW.body = CONCAT(NEW.body, ' nova')",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER bd_ftx BEFORE DELETE ON ftx FOR EACH ROW INSERT INTO ftx_log VALUES (CONCAT('bd:', OLD.id))",
+        );
+        exec_ok(
+            s,
+            "CREATE TRIGGER ad_ftx AFTER DELETE ON ftx FOR EACH ROW INSERT INTO ftx_log VALUES (CONCAT('ad:', OLD.id))",
+        );
+        exec_ok(s, "INSERT INTO ftx VALUES (1, 'star')");
+        exec_ok(s, "UPDATE ftx SET id = 2, body = 'moon' WHERE id = 1");
+        assert_eq!(
+            query_scalar(s, "SELECT id FROM ftx WHERE MATCH(body) AGAINST('nova')"),
+            Value::Int(2)
+        );
+        exec_ok(s, "REPLACE INTO ftx VALUES (2, 'comet')");
+        assert_eq!(
+            query_rows(s, "SELECT tag FROM ftx_log"),
+            vec![
+                vec![Value::Text("bd:2".to_owned())],
+                vec![Value::Text("ad:2".to_owned())],
+            ]
+        );
+        assert_eq!(
+            query_scalar(
+                s,
+                "SELECT COUNT(*) FROM ftx WHERE MATCH(body) AGAINST('nova')"
+            ),
+            Value::BigInt(0)
+        );
+        assert_eq!(
+            query_scalar(
+                s,
+                "SELECT COUNT(*) FROM ftx WHERE MATCH(body) AGAINST('comet')"
+            ),
+            Value::BigInt(1)
+        );
+
+        // #16: SIGNAL '01...' warning (1642) continues; '02...' default errno 1643; MESSAGE_TEXT NULL/>128 -> 1647.
+        exec_ok(s, "CREATE TABLE sigt (id INT PRIMARY KEY, v INT)");
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_sig_warn BEFORE INSERT ON sigt FOR EACH ROW
+             BEGIN
+               SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = 'heads up';
+               SET NEW.v = NEW.v + 1;
+             END",
+        );
+        exec_ok(s, "INSERT INTO sigt VALUES (1, 10)");
+        let ws = query_rows(s, "SHOW WARNINGS");
+        assert_eq!(ws.len(), 1, "{ws:?}");
+        assert_eq!(ws[0][1], Value::Int(1642));
+        assert_eq!(
+            query_scalar(s, "SELECT v FROM sigt WHERE id = 1"),
+            Value::Int(11)
+        );
+        exec_ok(s, "DROP TRIGGER bi_sig_warn");
+
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_sig_nf BEFORE INSERT ON sigt FOR EACH ROW SIGNAL SQLSTATE '02000'",
+        );
+        assert_err_code(s, "INSERT INTO sigt VALUES (2, 1)", 1643);
+        exec_ok(s, "DROP TRIGGER bi_sig_nf");
+
+        exec_ok(
+            s,
+            "CREATE TRIGGER bi_sig_null BEFORE INSERT ON sigt FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NULL",
+        );
+        assert_err_code(s, "INSERT INTO sigt VALUES (3, 1)", 1647);
+        exec_ok(s, "DROP TRIGGER bi_sig_null");
+
+        let long_msg = "x".repeat(129);
+        exec_ok(
+            s,
+            &format!(
+                "CREATE TRIGGER bi_sig_long BEFORE INSERT ON sigt FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{long_msg}'"
+            ),
+        );
+        assert_err_code(s, "INSERT INTO sigt VALUES (4, 1)", 1647);
+        exec_ok(s, "DROP TRIGGER bi_sig_long");
+
+        // M4: Static validation rejects invalid NEW/OLD inside CTE, derived table, join ON, ORDER BY.
+        assert_err_code(
+            s,
+            "CREATE TRIGGER t_bad_cte BEFORE INSERT ON sigt FOR EACH ROW
+             INSERT INTO sigt WITH c AS (SELECT OLD.id) SELECT * FROM c",
+            1363,
+        );
+        assert_err_code(
+            s,
+            "CREATE TRIGGER t_bad_drv BEFORE INSERT ON sigt FOR EACH ROW
+             INSERT INTO sigt SELECT * FROM (SELECT OLD.id) d",
+            1363,
+        );
+        assert_err_code(
+            s,
+            "CREATE TRIGGER t_bad_on BEFORE INSERT ON sigt FOR EACH ROW
+             UPDATE sigt a JOIN sigt b ON a.id = OLD.id SET a.v = 1",
+            1363,
+        );
+        assert_err_code(
+            s,
+            "CREATE TRIGGER t_bad_ord BEFORE INSERT ON sigt FOR EACH ROW
+             DELETE FROM sigt ORDER BY OLD.id LIMIT 1",
+            1363,
+        );
+    });
+}
+
+#[test]
+fn m1_r1_chained_rename_nesting_definer_escape_and_repeatable_read() {
+    // #12: Chained cross-DB RENAME TABLE db1.t1 TO db1.tmp, db1.tmp TO db2.t1 -> 1435 with no orphans.
+    for_all_backends("r1_chained_rename", |s, _| {
+        exec_ok(s, "CREATE DATABASE db1");
+        exec_ok(s, "CREATE DATABASE db2");
+        exec_ok(s, "CREATE TABLE db1.t1 (id INT PRIMARY KEY, v INT)");
+        exec_ok(
+            s,
+            "CREATE TRIGGER db1.bi_t1 BEFORE INSERT ON db1.t1 FOR EACH ROW SET NEW.v = NEW.v + 1",
+        );
+        assert_err_code(s, "RENAME TABLE db1.t1 TO db1.tmp, db1.tmp TO db2.t1", 1435);
+        assert_eq!(
+            query_scalar(
+                s,
+                "SELECT EVENT_OBJECT_TABLE FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_NAME = 'bi_t1'"
+            ),
+            Value::Text("t1".to_owned())
+        );
+        exec_ok(s, "INSERT INTO db1.t1 VALUES (1, 10)");
+        assert_eq!(
+            query_scalar(s, "SELECT v FROM db1.t1 WHERE id = 1"),
+            Value::Int(11)
+        );
+    });
+
+    // #15: Deeply nested IF hits max_nesting cleanly (no stack overflow).
+    let mut s = Session::new();
+    exec_ok(&mut s, "CREATE TABLE nt (id INT PRIMARY KEY)");
+    let mut deep = String::from("SET @x = 1;");
+    for _ in 0..80 {
+        deep = format!("IF 1 THEN {deep} END IF;");
+    }
+    let err = s
+        .execute_one(&format!(
+            "CREATE TRIGGER t_deep BEFORE INSERT ON nt FOR EACH ROW BEGIN {deep} END"
+        ))
+        .unwrap_err();
+    assert_eq!(err.errno, 1064, "unexpected error: {err:?}");
+    assert_eq!(
+        err.category,
+        rustsql::error::ErrorCategory::LimitExceeded,
+        "unexpected error: {err:?}"
+    );
+
+    // #18: TriggerDef backslash definer round-trip + trailing garbage rejected + line-comment newline guard.
+    let fmt = rustsql::catalog::TriggerDef::format_definer("foo\\", "127.0.0.1");
+    assert_eq!(fmt, "'foo\\\\'@'127.0.0.1'");
+    assert_eq!(
+        rustsql::catalog::TriggerDef::parse_definer(&fmt),
+        ("foo\\".to_owned(), "127.0.0.1".to_owned())
+    );
+    let fmt_both = rustsql::catalog::TriggerDef::format_definer("a\\'b", "%");
+    assert_eq!(
+        rustsql::catalog::TriggerDef::parse_definer(&fmt_both),
+        ("a\\'b".to_owned(), "%".to_owned())
+    );
+    let tdef = rustsql::catalog::TriggerDef {
+        name: "t_cmt".to_owned(),
+        table_name: "nt".to_owned(),
+        timing: rustsql::ast::TriggerTiming::Before,
+        event: rustsql::ast::TriggerEvent::Insert,
+        action_order: 1,
+        body_sql: "SET @x = 1 -- trailing".to_owned(),
+        definer: fmt,
+        sql_mode: String::new(),
+        created_utc_us: 0,
+        character_set_client: "utf8mb4".to_owned(),
+        collation_connection: "utf8mb4_bin".to_owned(),
+        database_collation: "utf8mb4_bin".to_owned(),
+    };
+    let ddl = tdef.render_create_trigger_ddl();
+    assert!(ddl.ends_with('\n'), "missing trailing newline: {ddl:?}");
+
+    // #4: REPEATABLE READ snapshot visibility inside trigger subquery on SharedCatalog.
+    let sc = SharedCatalog::new();
+    let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    let mut s2 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    exec_ok(&mut s1, "CREATE TABLE cfg (id INT PRIMARY KEY, v INT)");
+    exec_ok(&mut s1, "INSERT INTO cfg VALUES (1, 100)");
+    exec_ok(&mut s1, "CREATE TABLE out_t (id INT PRIMARY KEY, v INT)");
+    exec_ok(
+        &mut s1,
+        "CREATE TRIGGER bi_out BEFORE INSERT ON out_t FOR EACH ROW SET NEW.v = (SELECT v FROM cfg WHERE id = 1)",
+    );
+    exec_ok(&mut s1, "BEGIN");
+    // Pin REPEATABLE READ snapshot at cfg.v = 100.
+    assert_eq!(
+        query_scalar(&mut s1, "SELECT v FROM cfg WHERE id = 1"),
+        Value::Int(100)
+    );
+    // s2 commits cfg.v = 999.
+    exec_ok(&mut s2, "UPDATE cfg SET v = 999 WHERE id = 1");
+    // Trigger subquery in s1 must still see snapshot value 100!
+    exec_ok(&mut s1, "INSERT INTO out_t (id, v) VALUES (1, 0)");
+    exec_ok(&mut s1, "COMMIT");
+    assert_eq!(
+        query_scalar(&mut s2, "SELECT v FROM out_t WHERE id = 1"),
+        Value::Int(100)
+    );
+
+    // #4: Concurrent multi-table UPDATE with trigger acquires PrimaryRow locks and prevents lost update.
+    exec_ok(&mut s1, "CREATE TABLE ma (id INT PRIMARY KEY, v INT)");
+    exec_ok(&mut s1, "CREATE TABLE mb (id INT PRIMARY KEY)");
+    exec_ok(
+        &mut s1,
+        "CREATE TABLE mlog (id INT PRIMARY KEY AUTO_INCREMENT, old_v INT, new_v INT)",
+    );
+    exec_ok(&mut s1, "INSERT INTO ma VALUES (1, 0)");
+    exec_ok(&mut s1, "INSERT INTO mb VALUES (1)");
+    exec_ok(
+        &mut s1,
+        "CREATE TRIGGER au_ma AFTER UPDATE ON ma FOR EACH ROW INSERT INTO mlog (old_v, new_v) VALUES (OLD.v, NEW.v)",
+    );
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let sc_c = sc.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut sx = Session::with_shared_catalog(SessionConfig::default(), sc_c);
+            for _ in 0..10 {
+                exec_ok(
+                    &mut sx,
+                    "UPDATE ma JOIN mb ON ma.id = mb.id SET ma.v = ma.v + 1 WHERE ma.id = 1",
+                );
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(
+        query_scalar(&mut s1, "SELECT v FROM ma WHERE id = 1"),
+        Value::Int(40)
+    );
+    assert_eq!(
+        query_scalar(&mut s1, "SELECT COUNT(*) FROM mlog"),
+        Value::BigInt(40)
+    );
+}

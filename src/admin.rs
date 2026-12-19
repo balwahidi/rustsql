@@ -7507,7 +7507,7 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
         return;
     }
 
-    // Detect CREATE/DROP/ALTER TRIGGER | PROCEDURE | FUNCTION | EVENT (and ALTER VIEW).
+    // Detect ALTER TRIGGER, CREATE/DROP/ALTER PROCEDURE | FUNCTION | EVENT (and ALTER VIEW).
     if matches!(first, "CREATE" | "DROP" | "ALTER") {
         let mut paren_depth = 0usize;
         for tok in tokens.iter().skip(1) {
