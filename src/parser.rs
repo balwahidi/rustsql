@@ -361,6 +361,8 @@ impl<'a> Parser<'a> {
             TokenKind::Word(w) if w.eq_ignore_ascii_case("GRANT") => self.parse_grant(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("REVOKE") => self.parse_revoke(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("KILL") => self.parse_kill(),
+            // Block R2: online hot backup (`BACKUP DATABASE TO '<dir>'`; contextual keyword).
+            TokenKind::Word(w) if w.eq_ignore_ascii_case("BACKUP") => self.parse_backup(),
             // Block T: LOCK / UNLOCK TABLES and comment-only / empty input handling.
             TokenKind::Word(w) if w.eq_ignore_ascii_case("LOCK") => self.parse_lock_tables(),
             TokenKind::Word(w) if w.eq_ignore_ascii_case("UNLOCK") => self.parse_unlock_tables(),
@@ -3480,6 +3482,21 @@ impl<'a> Parser<'a> {
                 span,
             })
         }
+    }
+
+    fn parse_backup(&mut self) -> Result<Statement<'a>, SqlError> {
+        self.expect_kw("BACKUP")?;
+        self.expect_kw("DATABASE")?;
+        self.expect_kw("TO")?;
+        let tok = self.expect_kind("backup directory string literal", |k| {
+            matches!(k, TokenKind::StrLit(_))
+        })?;
+        let TokenKind::StrLit(dir) = tok.kind else {
+            unreachable!();
+        };
+        Ok(Statement::BackupDatabase {
+            output_dir: dir.into_owned(),
+        })
     }
 
     fn parse_use(&mut self) -> Result<Statement<'a>, SqlError> {

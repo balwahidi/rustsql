@@ -1,14 +1,14 @@
 use std::collections::btree_map::Keys;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Span, SqlError};
 use crate::storage::format::{
-    DecodedLocator, StorageError, decode_secondary_index_key, encode_u64_key, next_prefix_key,
-    pack_row_id,
+    DecodedLocator, PAGE_SIZE, StorageError, Superblock, decode_secondary_index_key,
+    encode_u64_key, next_prefix_key, pack_row_id,
 };
 use crate::storage::lock_mgr::{
     ActiveLockSnapshot, LockManagerMetrics, LockWaitSnapshot, RowLockManager, SchemaLock,
@@ -17,7 +17,7 @@ use crate::storage::mvcc::{
     BeforeImage, MvccMetrics, MvccVersionStore, RowMutation, TxWriteBuffer,
 };
 use crate::storage::tx::{
-    StagedCommitTicket, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
+    BackupEndFence, StagedCommitTicket, WalCoordinator, WalMetrics, WalPublishAction, WriteGate,
 };
 use crate::storage::{
     CatalogEntry, KeyedRow, PersistentStore, PersistentStoreConfig, StoreStats, TableLayoutMode,
@@ -2386,8 +2386,8 @@ pub struct ConcurrencyMetrics {
 
 /// Thread-safe handle to a shared `Catalog` (in-memory or persistent) across concurrent sessions.
 ///
-/// Obeys the strict Stage 6 global lock hierarchy:
-/// `L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> L2 (inner) -> L2.5 (mvcc) / L3 (wal::state) -> L4 (wal::io standalone)`.
+/// Obeys the strict Stage 6 + Block R2 global lock hierarchy:
+/// `L_backup (hot_backup_lock) -> L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> L2 (inner) -> L2.5 (mvcc) / L3 (wal::state) -> L4 (wal::io; BackupWalTap::inner is a leaf under L4)`.
 #[derive(Debug, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,
@@ -2405,6 +2405,10 @@ pub struct SharedCatalog {
     recovery_metrics: Option<Arc<crate::storage::RecoveryMetrics>>,
     /// Block O: lock-free WAL/store halt mirror for `/readyz` (no `L2` needed to read).
     halted_flag: Option<Arc<AtomicBool>>,
+    /// Block R2: cached persistent data directory path (`None` for in-memory catalogs).
+    data_dir: Option<PathBuf>,
+    /// Block R2: top-level mutex (`L_backup`) serializing overlapping online hot backups.
+    hot_backup_lock: Arc<Mutex<()>>,
 }
 
 impl Default for SharedCatalog {
@@ -2424,7 +2428,7 @@ impl SharedCatalog {
     }
 
     pub fn from_catalog(catalog: Catalog) -> Self {
-        let (write_gate, wal, pager_stats, recovery_metrics, halted_flag) =
+        let (write_gate, wal, pager_stats, recovery_metrics, halted_flag, data_dir) =
             match catalog.persistent_store() {
                 Some(store) => (
                     store.write_gate(),
@@ -2432,8 +2436,9 @@ impl SharedCatalog {
                     Some(store.pager_stats_handle()),
                     Some(store.recovery_metrics_handle()),
                     Some(store.halted_flag_handle()),
+                    store.data_dir().map(Path::to_path_buf),
                 ),
-                None => (Arc::new(WriteGate::new()), None, None, None, None),
+                None => (Arc::new(WriteGate::new()), None, None, None, None, None),
             };
         Self {
             inner: Arc::new(Mutex::new(catalog)),
@@ -2448,6 +2453,8 @@ impl SharedCatalog {
             pager_stats,
             recovery_metrics,
             halted_flag,
+            data_dir,
+            hot_backup_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -2566,6 +2573,90 @@ impl SharedCatalog {
 
     pub fn wal_coordinator(&self) -> Option<&Arc<WalCoordinator>> {
         self.wal.as_ref()
+    }
+
+    /// Block R2 alias for [`Self::wal_coordinator`].
+    pub fn wal(&self) -> Option<&Arc<WalCoordinator>> {
+        self.wal.as_ref()
+    }
+
+    /// Block R2: cached data directory path (`None` for in-memory catalogs).
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    /// Block R2: effective WAL archive directory bound to this persistent store, if any.
+    pub fn wal_archive_dir(&self) -> Option<PathBuf> {
+        self.lock()
+            .effective_wal_archive_dir()
+            .map(Path::to_path_buf)
+    }
+
+    /// Returns `true` if dropped/truncated B+ tree roots are currently queued for reclamation.
+    #[doc(hidden)]
+    pub fn has_pending_drops(&self) -> bool {
+        self.lock()
+            .persistent_store()
+            .is_some_and(PersistentStore::has_pending_drops)
+    }
+
+    /// Block R2: top-level mutex (`L_backup`) serializing overlapping online hot backups.
+    pub fn hot_backup_lock(&self) -> &Mutex<()> {
+        &self.hot_backup_lock
+    }
+
+    /// Block R2 Phase 1: captures a clean untorn Page 0 snapshot and effective WAL archive path
+    /// under a brief `L2` acquisition (zero disk I/O).
+    #[allow(clippy::type_complexity)]
+    pub fn backup_start_snapshot(
+        &self,
+    ) -> Result<(Superblock, Box<[u8; PAGE_SIZE]>, Option<PathBuf>), StorageError> {
+        let cat = self.lock();
+        let store = cat.persistent_store().ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "online hot backup requires a persistent data directory",
+            ))
+        })?;
+        if store.is_halted() {
+            return Err(StorageError::WalHalted(
+                self.wal
+                    .as_ref()
+                    .and_then(|w| w.halted_reason())
+                    .unwrap_or_else(|| "storage engine halted".to_owned()),
+            ));
+        }
+        let (sb, page0) = store.superblock_snapshot_page0();
+        let arch = store.effective_wal_archive_dir().map(Path::to_path_buf);
+        Ok((sb, page0, arch))
+    }
+
+    /// Block R2 Phase 3: atomically resets FPI tracking under `L2` and captures the end-of-backup
+    /// WAL fence under `L3` (strict `L2 -> L3` order, zero disk I/O).
+    pub fn backup_end_fence(&self) -> Result<BackupEndFence, StorageError> {
+        let mut cat = self.lock();
+        let store = cat.persistent_store_mut().ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "online hot backup requires a persistent data directory",
+            ))
+        })?;
+        if store.is_halted() {
+            return Err(StorageError::WalHalted(
+                self.wal
+                    .as_ref()
+                    .and_then(|w| w.halted_reason())
+                    .unwrap_or_else(|| "storage engine halted".to_owned()),
+            ));
+        }
+        store.force_fpi_barrier();
+        let wal = self.wal.as_ref().ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "online hot backup requires a WAL coordinator",
+            ))
+        })?;
+        wal.backup_end_fence()
     }
 
     pub fn wal_metrics(&self) -> Option<WalMetrics> {

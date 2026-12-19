@@ -266,6 +266,7 @@ pub fn classify_sql_statement(sql: &str) -> StatementKind {
         || word.eq_ignore_ascii_case("analyze")
         || word.eq_ignore_ascii_case("check")
         || word.eq_ignore_ascii_case("flush")
+        || word.eq_ignore_ascii_case("backup")
         || word.eq_ignore_ascii_case("use")
     {
         StatementKind::Admin

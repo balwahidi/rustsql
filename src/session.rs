@@ -1202,6 +1202,8 @@ pub struct Session {
     // Block O: per-session status counters and the optional server-wide registry.
     session_counters: SessionStatusCounters,
     observability: Option<crate::observability::ObservabilityRegistry>,
+    // Block R2: optional base directory confining SQL `BACKUP DATABASE TO '<dir>'`.
+    backup_base_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Session {
@@ -1239,6 +1241,7 @@ impl Session {
             locked_tables: Vec::new(),
             session_counters: SessionStatusCounters::default(),
             observability: None,
+            backup_base_dir: None,
         }
     }
 
@@ -1274,6 +1277,7 @@ impl Session {
             locked_tables: Vec::new(),
             session_counters: SessionStatusCounters::default(),
             observability: None,
+            backup_base_dir: None,
         }
     }
 
@@ -1334,6 +1338,7 @@ impl Session {
             locked_tables: Vec::new(),
             session_counters: SessionStatusCounters::default(),
             observability: None,
+            backup_base_dir: None,
         }
     }
 
@@ -1350,6 +1355,12 @@ impl Session {
 
     pub fn with_cancel_registry(mut self, registry: CancelRegistry) -> Self {
         self.cancel_registry = Some(registry);
+        self
+    }
+
+    /// Block R2: confines SQL `BACKUP DATABASE TO '<dir>'` destinations under `dir`.
+    pub fn with_backup_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.backup_base_dir = Some(dir);
         self
     }
 
@@ -2896,6 +2907,15 @@ impl Session {
                 }
                 Ok(())
             }
+            Statement::CreateUser { user: account, .. }
+            | Statement::AlterUser { user: account, .. }
+            | Statement::DropUser { user: account, .. }
+                if store.protected_account(&account.username, account.host.as_deref())
+                    && !store.has_super(user, host)
+                    && !store.is_bootstrap(user, host) =>
+            {
+                Err(SqlError::super_privilege_required(None))
+            }
             Statement::CreateUser { .. } => store.check_privilege(
                 user,
                 host,
@@ -2915,7 +2935,15 @@ impl Session {
             Statement::DropUser { .. } => {
                 store.check_privilege(user, host, None, None, Privilege::GRANT_OPTION, "DROP USER")
             }
-            Statement::Grant { target, .. } => {
+            Statement::Grant {
+                target, privileges, ..
+            } => {
+                if privileges.contains(&PrivilegeKind::Super)
+                    && !store.has_super(user, host)
+                    && !store.is_bootstrap(user, host)
+                {
+                    return Err(SqlError::super_privilege_required(None));
+                }
                 if target.database.is_none() && target.table.is_some() && db.is_none() {
                     return Err(SqlError::no_database_selected(Some(target.span)));
                 }
@@ -2982,6 +3010,12 @@ impl Session {
                 let mut refs = Vec::new();
                 collect_expr_table_refs(connection_id, &mut refs);
                 check_select_refs(&refs)
+            }
+            Statement::BackupDatabase { .. } => {
+                if !store.has_super(user, host) {
+                    return Err(SqlError::super_privilege_required(None));
+                }
+                Ok(())
             }
             Statement::Set(_)
             | Statement::ShowWarnings
@@ -3493,6 +3527,7 @@ impl Session {
                 Ok(Vec::new())
             }
             Statement::ShowProcesslist { .. } => Ok(show_processlist_columns()),
+            Statement::BackupDatabase { .. } => Ok(backup_database_columns()),
             Statement::ShowWarnings => Ok(vec![
                 ColumnMeta::new("Level", "", ColumnType::Varchar(7), true, false),
                 ColumnMeta::new("Code", "", ColumnType::Int, true, false),
@@ -4203,6 +4238,7 @@ impl Session {
                 connection_id,
                 span,
             } => self.exec_kill(connection_id, *span, params, true),
+            Statement::BackupDatabase { output_dir } => self.exec_backup_database(output_dir),
         };
 
         if let Err(err) = &result {
@@ -5143,6 +5179,70 @@ impl Session {
             (Some(store), Some(user)) => store.has_super_or_admin(user, &self.config.current_host),
             _ => true,
         }
+    }
+
+    fn caller_has_super(&self) -> bool {
+        match (&self.account_store, self.config.current_user.as_deref()) {
+            (Some(store), Some(user)) => store.has_super(user, &self.config.current_host),
+            _ => true,
+        }
+    }
+
+    /// Executes `BACKUP DATABASE TO '<dir>'`.
+    ///
+    /// Note: `u64` report fields (`backup_lsn`, `wal_generation`, `total_rows`, `replayed_txs`,
+    /// `duration_ms`) saturate at `i64::MAX` to preserve `std::mem::size_of::<Value>() == 32`.
+    fn exec_backup_database(&mut self, output_dir: &str) -> Result<QueryOutput, SqlError> {
+        if !self.caller_has_super() {
+            return Err(SqlError::super_privilege_required(None));
+        }
+        if self.active_tx.is_some() {
+            return Err(SqlError::new(
+                crate::error::ErrorCategory::Unsupported,
+                1314,
+                "HY000",
+                "BACKUP DATABASE is not allowed inside a transaction",
+                None,
+            ));
+        }
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return Err(SqlError::new(
+                crate::error::ErrorCategory::Unsupported,
+                1235,
+                "HY000",
+                "BACKUP DATABASE requires a shared persistent server catalog",
+                None,
+            ));
+        };
+        let report = crate::admin::hot_backup_with_deadline(
+            sc,
+            self.account_store.as_ref(),
+            output_dir,
+            self.backup_base_dir.as_deref(),
+            self.cancel_flag.as_deref(),
+            self.compute_deadline(),
+        )?;
+        let row = vec![
+            Value::Text(report.output_dir.to_string_lossy().into_owned()),
+            report.manifest.backup_lsn.map_or(Value::Null, |v| {
+                Value::BigInt(v.min(i64::MAX as u64) as i64)
+            }),
+            report.manifest.wal_generation.map_or(Value::Null, |v| {
+                Value::BigInt(v.min(i64::MAX as u64) as i64)
+            }),
+            report.manifest.timeline_id.map_or(Value::Null, Value::Text),
+            report
+                .manifest
+                .backup_ts_us
+                .map_or(Value::Null, Value::BigInt),
+            Value::BigInt(report.manifest.total_rows.min(i64::MAX as u64) as i64),
+            Value::BigInt(report.replayed_txs.min(i64::MAX as u64) as i64),
+            Value::BigInt(report.duration_ms.min(i64::MAX as u64) as i64),
+        ];
+        Ok(QueryOutput::Rows {
+            columns: backup_database_columns(),
+            rows: vec![row],
+        })
     }
 
     fn exec_show_processlist(&self, full: bool) -> QueryOutput {
@@ -10024,6 +10124,19 @@ fn show_processlist_columns() -> Vec<ColumnMeta> {
         ColumnMeta::new("Time", "", ColumnType::Int, true, false),
         ColumnMeta::new("State", "", ColumnType::Varchar(64), false, false),
         ColumnMeta::new("Info", "", ColumnType::Text, false, false),
+    ]
+}
+
+fn backup_database_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta::new("backup_dir", "", ColumnType::Varchar(512), true, false),
+        ColumnMeta::new("backup_lsn", "", ColumnType::BigInt, false, false),
+        ColumnMeta::new("wal_generation", "", ColumnType::BigInt, false, false),
+        ColumnMeta::new("timeline_id", "", ColumnType::Varchar(32), false, false),
+        ColumnMeta::new("backup_ts_us", "", ColumnType::BigInt, false, false),
+        ColumnMeta::new("total_rows", "", ColumnType::BigInt, true, false),
+        ColumnMeta::new("replayed_txs", "", ColumnType::BigInt, true, false),
+        ColumnMeta::new("duration_ms", "", ColumnType::BigInt, true, false),
     ]
 }
 

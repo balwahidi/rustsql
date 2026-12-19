@@ -112,6 +112,33 @@ rustsql check   --data-dir ./mydb-restored
 
 Verify row counts and key application invariants against `./mydb-restored` before pointing `rustsql serve --data-dir ./mydb-restored` at it and archiving the previous directory.
 
+### Online Hot Backups (Live Server, Non-Blocking DML Copy)
+
+While `rustsql serve` is actively serving concurrent reads, writes, DDL, and checkpoints, sessions holding global `Privilege::SUPER` (strictly — `GRANT OPTION` alone is insufficient) can capture a crash-consistent physical snapshot without stopping the server:
+
+```sh
+# Start server with backup directory confinement (optional but recommended; requires --data-dir)
+rustsql serve --port 3306 --user root --database app \
+  --data-dir ./mydb --wal-archive-dir ./wal-archive --backup-dir ./backups
+```
+
+```sql
+BACKUP DATABASE TO 'mydb-hot-20261219';
+```
+
+Returns a single-row report (`backup_dir`, `backup_lsn`, `wal_generation`, `timeline_id`, `backup_ts_us`, `total_rows`, `replayed_txs`, `duration_ms`; `u64` columns saturate at `i64::MAX`).
+
+- **Protocol:** Serialized by top-level `hot_backup_lock` (`L_backup`) without holding `checkpoint_gate`. Captures a live WAL spool tap (`L4`) before taking an untorn Page 0 snapshot (`L2`), fuzzy-copies `rustsql.db` with zero live locks so normal DML commits proceed unblocked during the Phase 2 DB copy, snapshots `rustsql.auth` directly from memory when `accounts: Some(persistent_store)` is supplied (avoiding Windows sharing-violation races; `accounts: None` copies `rustsql.auth` from disk with `0o600` on Unix without widening permissions, and passing a non-persistent `AccountStore` when `rustsql.auth` exists fails closed), triggers an FPI barrier + strictly monotonic `backup_ts_us` end fence (`L2 -> L3`, advancing `last_commit_ts_us` by +1 µs), waits for `end_lsn` durability, replays spooled WAL offline to `end_lsn`, verifies integrity/FKs/digests strictly read-only (any queued `pending_drop_roots` reclamation runs solely in the in-memory overlay, leaving `rustsql.db` and the 32-byte `rustsql.wal` untouched), writes a `BackupManifest` v3 (`verified: false`), and publishes via a single directory `rename` for new targets or marker-guarded (`.rustsql-restore-in-progress`) multi-file publish for pre-existing empty directories.
+- **Checkpoint Recycle Window:** If a checkpoint recycles a WAL segment while a hot backup tap is active, the completed segment is spooled to the backup before truncation (single-pass read when `wal_archive_dir` is enabled). Destination spool I/O errors fail closed for that backup only and never halt live checkpoints; live WAL read faults propagate and halt the checkpoint.
+- **Seamless PITR Chaining:** Hot backups emit the exact `backup_lsn`, `wal_generation`, `backup_ts_us`, and `timeline_id` anchors required by `rustsql restore --backup-dir ... --wal-archive ...` (and `--live-wal`), and reset FPI tracking at `end_lsn` so post-backup WAL frames always start with fresh full-page images. Because `last_commit_ts_us` advances to `backup_ts_us.saturating_add(1)`, post-backup commits have `commit_ts_us > backup_ts_us`.
+- **Safety Guarantees:**
+  - Rejected without global `SUPER` (`1227 / 42000`), inside an explicit transaction (`1314 / HY000`), or on in-memory/non-shared catalogs (`1235 / HY000`).
+  - Validates `--backup-dir` at startup (requires `--data-dir`, rejects empty/whitespace/NUL, symlinks, regular files, and overlap with `--data-dir` or persisted `rustsql.archive.json` / `--wal-archive-dir`).
+  - Refuses paths overlapping `--data-dir` or effective `wal_archive_dir` (including persisted `rustsql.archive.json`), non-empty targets, empty/whitespace/NUL paths, trailing spaces/dots, non-prefix `:`, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), `output_dir == backup_base_dir`, rooted/drive-relative relative paths, `..` traversal, and target or intermediate symlinks (re-checked before staging and before publish).
+  - Restricts staging, spool, `rustsql.lock`, `rustsql.db`, `rustsql.auth`, and manifest outputs to `0o700` / `0o600` on Unix.
+  - Supports `KILL QUERY` / `cancel` checks across lock wait, DB copy, auth snapshot, sync fence wait, WAL replay, read-only verification, and chunked SHA-256 hashing.
+  - Always verify with `rustsql verify --backup-dir <path>` before relying on a backup as a recovery point.
+
 ---
 
 ## 5. Logical Export / Import & Migration Safety (`dump` / `import`)

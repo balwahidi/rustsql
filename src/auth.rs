@@ -395,6 +395,7 @@ impl fmt::Display for LegacyTableGrantConflict {
 
 #[derive(Debug)]
 struct AccountStoreInner {
+    bootstrap_user: Option<String>,
     accounts: BTreeMap<(String, String), Account>,
     persist_path: Option<PathBuf>,
     format_version: u32,
@@ -419,6 +420,7 @@ impl AccountStore {
         accounts.insert((admin.username.clone(), admin.host.clone()), admin);
         Ok(Self {
             inner: Arc::new(Mutex::new(AccountStoreInner {
+                bootstrap_user: Some(bootstrap_user.to_owned()),
                 accounts,
                 persist_path: None,
                 format_version: AUTH_FILE_VERSION,
@@ -433,6 +435,7 @@ impl AccountStore {
         let (accounts, format_version) = decode_accounts(&bytes)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(AccountStoreInner {
+                bootstrap_user: None,
                 accounts,
                 persist_path: Some(path),
                 format_version,
@@ -476,6 +479,7 @@ impl AccountStore {
 
         Ok(Self {
             inner: Arc::new(Mutex::new(AccountStoreInner {
+                bootstrap_user: Some(bootstrap_user.to_owned()),
                 accounts,
                 persist_path: Some(path),
                 format_version,
@@ -500,6 +504,7 @@ impl AccountStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.bootstrap_user = Some(bootstrap_user.to_owned());
         let key = (admin.username.clone(), admin.host.clone());
         if let std::collections::btree_map::Entry::Vacant(e) = guard.accounts.entry(key) {
             e.insert(admin);
@@ -778,6 +783,59 @@ impl AccountStore {
             .accounts
             .get(&key)
             .is_some_and(|a| a.effective_privs(db, table).contains(required))
+    }
+
+    /// Only the configured bootstrap account can delegate SUPER before it has been granted.
+    pub(crate) fn is_bootstrap(&self, user: &str, host: &str) -> bool {
+        host == DEFAULT_ACCOUNT_HOST
+            && self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bootstrap_user
+                .as_deref()
+                == Some(user)
+    }
+
+    pub(crate) fn protected_account(&self, username: &str, host: Option<&str>) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Self::find_account_key(&guard.accounts, username, host).unwrap_or_else(|| {
+            (
+                username.to_owned(),
+                host.unwrap_or(DEFAULT_ACCOUNT_HOST).to_owned(),
+            )
+        });
+        (guard.bootstrap_user.as_deref() == Some(username) && key.1 == DEFAULT_ACCOUNT_HOST)
+            || guard
+                .accounts
+                .get(&key)
+                .is_some_and(|a| a.global_privs.contains(Privilege::SUPER))
+    }
+
+    pub(crate) fn persistent_path(&self) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .persist_path
+            .clone()
+    }
+
+    /// Returns true if the exact `(username, host)` account holds global `Privilege::SUPER`
+    /// (NOT merely `GRANT_OPTION`). Never falls back to another host's account if the connection's
+    /// account was dropped.
+    pub fn has_super(&self, username: &str, host: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        guard
+            .accounts
+            .get(&key)
+            .is_some_and(|a| a.global_privs.contains(Privilege::SUPER))
     }
 
     /// Returns true if the exact `(username, host)` account holds global administrative/SUPER
@@ -1121,6 +1179,27 @@ impl AccountStore {
                 })?;
         }
         Ok(())
+    }
+
+    /// Encodes the current persisted `rustsql.auth` payload directly from memory without doing
+    /// disk I/O under the mutex, avoiding Windows sharing-violation races with concurrent
+    /// `CREATE USER` / `GRANT` atomic renames during online hot backups.
+    ///
+    /// Returns `Ok(None)` for pure in-memory account stores (`persist_path.is_none()`).
+    pub fn snapshot_encoded_bytes(
+        &self,
+    ) -> Result<Option<Vec<u8>>, crate::storage::format::StorageError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.persist_path.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(encode_accounts_versioned(
+            &guard.accounts,
+            guard.format_version,
+        )))
     }
 }
 

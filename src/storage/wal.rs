@@ -611,6 +611,22 @@ pub trait WalStore: Send {
 
     /// Recycles the WAL to a fresh 32-byte header and syncs metadata durably.
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError>;
+
+    /// Returns `true` if `reset_with_wal_observer` buffers the completed WAL once and invokes
+    /// its observer callback before truncating (single-pass optimization for `ArchivingWalStore`).
+    fn observes_wal_on_reset(&self) -> bool {
+        false
+    }
+
+    /// Recycles the WAL to a fresh 32-byte header, optionally passing the validated completed WAL
+    /// bytes once to `on_complete_wal` after any internal archiving succeeds and before truncation.
+    fn reset_with_wal_observer(
+        &mut self,
+        header: &[u8; WAL_HEADER_SIZE],
+        _on_complete_wal: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), StorageError> {
+        self.reset(header)
+    }
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
@@ -4536,13 +4552,26 @@ impl WalStore for ArchivingWalStore {
     }
 
     fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+        self.reset_with_wal_observer(header, &mut |_| {})
+    }
+
+    fn observes_wal_on_reset(&self) -> bool {
+        true
+    }
+
+    fn reset_with_wal_observer(
+        &mut self,
+        header: &[u8; WAL_HEADER_SIZE],
+        on_complete_wal: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), StorageError> {
         let cur_len = self.inner.len()?;
         if cur_len > WAL_HEADER_SIZE as u64 {
             let wal_bytes = self.inner.read_all()?;
-            // Only archive if the WAL contains at least one valid frame beyond the 32-byte header.
+            // Only archive/observe if the WAL contains at least one valid frame beyond the 32-byte header.
             let summary = inspect_wal_bytes(&wal_bytes)?;
             if summary.valid_bytes > WAL_HEADER_SIZE {
                 archive_wal_bytes_with_summary(&self.config.archive_dir, &wal_bytes, &summary)?;
+                on_complete_wal(&wal_bytes[..summary.valid_bytes]);
             }
         }
         // ONLY AFTER archival is durably synced on disk do we truncate/recycle the live WAL!

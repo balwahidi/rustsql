@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -760,6 +763,12 @@ struct GroupState {
     next_tx_id: u64,
     next_ticket_id: u64,
     synced_lsn: u64,
+    /// Incremented whenever `AbortDiskFull` rolls back `next_lsn` so waiting hot-backup fences
+    /// fail closed instead of blocking forever or capturing a rolled-back LSN.
+    abort_epoch: u64,
+    /// Target `new_gen` while `record_checkpoint_and_recycle` is between L3 release and L3
+    /// re-acquire so a concurrent `backup_end_fence()` reports the post-checkpoint generation.
+    pending_checkpoint_new_gen: Option<u64>,
     wal_len: u64,
     uncheckpointed_page_frames: u64,
     flushing: bool,
@@ -774,6 +783,205 @@ struct GroupState {
     first_uncheckpointed_at: Option<Instant>,
     completed_tickets: HashMap<u64, Result<CommitResult, StorageError>>,
     metrics: WalMetrics,
+}
+
+/// Logical end-of-backup fence captured atomically under `L2 -> L3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupEndFence {
+    /// Highest assigned LSN included in this hot backup (inclusive).
+    pub end_lsn: u64,
+    /// Active WAL generation corresponding to `end_lsn` (and `rustsql.wal` header in the backup).
+    pub end_wal_gen: u64,
+    /// `GroupState::abort_epoch` observed when `end_lsn` was fenced.
+    pub abort_epoch: u64,
+    /// Monotonic UTC microsecond timestamp strictly bounding commits `<= end_lsn` from above
+    /// (`commit_ts_us <= backup_ts_us`) and future commits `> end_lsn` from below
+    /// (`commit_ts_us > backup_ts_us`, saturating at `i64::MAX`).
+    pub backup_ts_us: i64,
+}
+
+/// Spooled WAL segments captured by a registered [`BackupWalTapGuard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedBackupWal {
+    /// Spooled segments sorted by ascending `wal_generation`.
+    pub segments: Vec<(u64, PathBuf)>,
+    /// Live active WAL generation observed when the tap was unregistered.
+    pub active_wal_gen: u64,
+}
+
+#[derive(Debug, Default)]
+struct BackupWalTapState {
+    spooled_segments: Vec<(u64, PathBuf)>,
+    error: Option<String>,
+}
+
+/// Live WAL capture tap registered during Block R2 online hot backups.
+///
+/// Lock order: `inner` is a leaf mutex ONLY ever locked while holding `L4` (`WalCoordinator::io`)
+/// or after the tap has been removed from `WalIoState::backup_taps`.
+struct BackupWalTap {
+    id: u64,
+    spool_dir: PathBuf,
+    inner: Mutex<BackupWalTapState>,
+}
+
+/// RAII guard removing a registered [`BackupWalTap`] on error, cancel, or panic.
+pub struct BackupWalTapGuard {
+    wal: Option<Arc<WalCoordinator>>,
+    tap: Arc<BackupWalTap>,
+}
+
+impl fmt::Debug for BackupWalTapGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupWalTapGuard")
+            .field("id", &self.tap.id)
+            .field("active", &self.wal.is_some())
+            .finish()
+    }
+}
+
+impl Drop for BackupWalTapGuard {
+    fn drop(&mut self) {
+        if let Some(wal) = self.wal.take() {
+            let mut io = wal.io.lock().unwrap_or_else(PoisonError::into_inner);
+            io.backup_taps.retain(|t| t.id != self.tap.id);
+        }
+    }
+}
+
+struct WalIoState {
+    store: Box<dyn WalStore>,
+    next_tap_id: u64,
+    backup_taps: Vec<Arc<BackupWalTap>>,
+}
+
+const WAL_SPOOL_CHUNK_BYTES: usize = 256 * 1024;
+
+enum SpoolError {
+    /// Read failure on the live WAL store itself (must fail and halt the checkpoint).
+    LiveWal(StorageError),
+    /// Write/sync failure on the backup spool destination (isolated per backup tap).
+    SpoolTarget(String),
+}
+
+fn spool_wal_store_to_file(store: &mut dyn WalStore, dst_path: &Path) -> Result<u64, SpoolError> {
+    let cur_len = store.len().map_err(SpoolError::LiveWal)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(dst_path).map_err(|e| {
+        SpoolError::SpoolTarget(format!(
+            "failed to create spool file '{}': {e}",
+            dst_path.display()
+        ))
+    })?;
+    let mut buf = vec![0u8; WAL_SPOOL_CHUNK_BYTES];
+    let mut offset = 0u64;
+    let res: Result<(), SpoolError> = (|| {
+        while offset < cur_len {
+            let chunk = (cur_len - offset).min(buf.len() as u64) as usize;
+            store
+                .read_at(offset, &mut buf[..chunk])
+                .map_err(SpoolError::LiveWal)?;
+            file.write_all(&buf[..chunk]).map_err(|e| {
+                SpoolError::SpoolTarget(format!("spool write '{}' failed: {e}", dst_path.display()))
+            })?;
+            offset += chunk as u64;
+        }
+        file.sync_all().map_err(|e| {
+            SpoolError::SpoolTarget(format!("spool sync '{}' failed: {e}", dst_path.display()))
+        })?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = res {
+        let _ = fs::remove_file(dst_path);
+        return Err(err);
+    }
+    Ok(cur_len)
+}
+
+fn spool_bytes_to_file(wal_bytes: &[u8], dst_path: &Path) -> Result<u64, String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(dst_path)
+        .map_err(|e| format!("failed to create spool file '{}': {e}", dst_path.display()))?;
+    let res: Result<(), String> = (|| {
+        file.write_all(wal_bytes)
+            .map_err(|e| format!("spool write '{}' failed: {e}", dst_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("spool sync '{}' failed: {e}", dst_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = res {
+        let _ = fs::remove_file(dst_path);
+        return Err(err);
+    }
+    Ok(wal_bytes.len() as u64)
+}
+
+fn spool_bytes_to_taps(
+    backup_taps: &[Arc<BackupWalTap>],
+    wal_gen: u64,
+    seg_name: &str,
+    wal_bytes: &[u8],
+) {
+    for tap in backup_taps {
+        let mut tap_st = tap.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if tap_st.error.is_some() || tap_st.spooled_segments.iter().any(|(g, _)| *g == wal_gen) {
+            continue;
+        }
+        let dst_path = tap.spool_dir.join(seg_name);
+        match spool_bytes_to_file(wal_bytes, &dst_path) {
+            Ok(_) => tap_st.spooled_segments.push((wal_gen, dst_path)),
+            Err(err) => tap_st.error = Some(err),
+        }
+    }
+}
+
+fn spool_store_to_taps(
+    store: &mut dyn WalStore,
+    backup_taps: &[Arc<BackupWalTap>],
+    wal_gen: u64,
+    seg_name: &str,
+) -> Result<(), StorageError> {
+    for tap in backup_taps {
+        let mut tap_st = tap.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if tap_st.error.is_some() || tap_st.spooled_segments.iter().any(|(g, _)| *g == wal_gen) {
+            continue;
+        }
+        let dst_path = tap.spool_dir.join(seg_name);
+        match spool_wal_store_to_file(store, &dst_path) {
+            Ok(_) => tap_st.spooled_segments.push((wal_gen, dst_path)),
+            Err(SpoolError::SpoolTarget(err)) => tap_st.error = Some(err),
+            Err(SpoolError::LiveWal(err)) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn read_wal_header_gen(store: &mut dyn WalStore) -> Result<u64, StorageError> {
+    let len = store.len()?;
+    if len < WAL_HEADER_SIZE as u64 {
+        return Err(StorageError::TruncatedFile {
+            actual_bytes: len,
+            expected_min_bytes: WAL_HEADER_SIZE as u64,
+        });
+    }
+    let mut hdr_buf = [0u8; WAL_HEADER_SIZE];
+    store.read_at(0, &mut hdr_buf)?;
+    Ok(WalHeader::decode_and_verify(&hdr_buf)?.wal_generation)
 }
 
 /// Handle returned by `PersistentStore::stage_commit`, carrying the RAII active-committer guard
@@ -826,7 +1034,8 @@ enum WalIoOutcome {
 pub struct WalCoordinator {
     state: Mutex<GroupState>,
     cvar: Condvar,
-    io: Mutex<Box<dyn WalStore>>,
+    /// Level 4 mutex protecting WAL I/O and active hot-backup spool taps (never nested with L3).
+    io: Mutex<WalIoState>,
     write_gate: Arc<WriteGate>,
     in_flight_committers: AtomicUsize,
     active_tx_writers: AtomicUsize,
@@ -877,6 +1086,8 @@ impl WalCoordinator {
                 next_tx_id,
                 next_ticket_id: 1,
                 synced_lsn,
+                abort_epoch: 0,
+                pending_checkpoint_new_gen: None,
                 wal_len,
                 uncheckpointed_page_frames: 0,
                 flushing: false,
@@ -895,7 +1106,11 @@ impl WalCoordinator {
                 metrics,
             }),
             cvar: Condvar::new(),
-            io: Mutex::new(wal_store),
+            io: Mutex::new(WalIoState {
+                store: wal_store,
+                next_tap_id: 1,
+                backup_taps: Vec::new(),
+            }),
             write_gate,
             in_flight_committers: AtomicUsize::new(0),
             active_tx_writers: AtomicUsize::new(0),
@@ -1140,6 +1355,8 @@ impl WalCoordinator {
     pub fn complete_disk_full_abort(&self, ticket_ids: Vec<u64>, reason: String) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.next_lsn = st.synced_lsn + 1;
+        st.abort_epoch = st.abort_epoch.wrapping_add(1);
+        st.pending_checkpoint_new_gen = None;
         for tid in ticket_ids {
             st.completed_tickets
                 .insert(tid, Err(StorageError::DiskFull(reason.clone())));
@@ -1160,6 +1377,7 @@ impl WalCoordinator {
     pub fn complete_halt(&self, ticket_ids: Vec<u64>, reason: String) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.halted_error = Some(reason.clone());
+        st.pending_checkpoint_new_gen = None;
         self.halted.store(true, Ordering::Release);
         for tid in ticket_ids {
             st.completed_tickets
@@ -1307,7 +1525,8 @@ impl WalCoordinator {
                 // WAL append + sync_data under L4 ONLY (zero catalog/writer locks held!).
                 let io_start = Instant::now();
                 let io_outcome = {
-                    let mut wal = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+                    let wal = io.store.as_mut();
                     match wal.len() {
                         Err(e) => WalIoOutcome::Uncertain(e.to_string()),
                         Ok(pre_len) => match wal.append(&combined) {
@@ -1468,6 +1687,7 @@ impl WalCoordinator {
                 .ok_or_else(|| StorageError::CorruptWal("WAL generation overflow".to_owned()))?;
             let lsn = st.next_lsn;
             st.next_lsn += 1;
+            st.pending_checkpoint_new_gen = Some(new_gen);
             (st.wal_generation, new_gen, lsn, st.timeline_id)
         };
 
@@ -1483,10 +1703,39 @@ impl WalCoordinator {
 
         let io_start = Instant::now();
         let recycle = {
-            let mut wal = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-            wal.append(&cp_bytes)
-                .and_then(|_| wal.sync_data())
-                .and_then(|()| wal.reset(&new_header))
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            let append_sync = io
+                .store
+                .append(&cp_bytes)
+                .and_then(|_| io.store.sync_data());
+            match append_sync {
+                Err(err) => Err(err),
+                Ok(()) => {
+                    // Block R2: spool the complete synced WAL generation to every registered hot
+                    // backup tap BEFORE recycling.
+                    // - When `wal_archive_dir` is enabled (`observes_wal_on_reset()`), the WAL is
+                    //   read once, archived, and spooled from the same buffer before truncation.
+                    // - Isolation invariant: `SpoolTarget` errors are recorded solely on the
+                    //   failing tap and NEVER fail or halt this checkpoint, while `LiveWal` read
+                    //   faults propagate into the checkpoint error/halt path.
+                    let WalIoState {
+                        store, backup_taps, ..
+                    } = &mut *io;
+                    if backup_taps.is_empty() {
+                        store.reset(&new_header)
+                    } else {
+                        let seg_name = format!("wal-{wal_gen:020}.wal");
+                        if store.observes_wal_on_reset() {
+                            store.reset_with_wal_observer(&new_header, &mut |wal_bytes| {
+                                spool_bytes_to_taps(backup_taps, wal_gen, &seg_name, wal_bytes);
+                            })
+                        } else {
+                            spool_store_to_taps(store.as_mut(), backup_taps, wal_gen, &seg_name)
+                                .and_then(|()| store.reset(&new_header))
+                        }
+                    }
+                }
+            }
         };
         if let Err(err) = recycle {
             // Release L4 before halting. The checkpoint may be durable or partially archived.
@@ -1497,6 +1746,7 @@ impl WalCoordinator {
 
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.wal_generation = new_gen;
+        st.pending_checkpoint_new_gen = None;
         st.synced_lsn = cp_frame_lsn;
         st.wal_len = WAL_HEADER_SIZE as u64;
         st.uncheckpointed_page_frames = 0;
@@ -1506,7 +1756,174 @@ impl WalCoordinator {
         st.metrics.total_sync_us = st.metrics.total_sync_us.saturating_add(raw_io_us);
         st.metrics.wal_bytes_written += cp_bytes.len() as u64;
         st.metrics.checkpoints += 1;
+        self.cvar.notify_all();
         Ok(())
+    }
+
+    /// Registers a live hot-backup WAL capture tap under `L4` (never nested with `L3`) and returns
+    /// `(guard, start_wal_gen)`. Dropping `guard` automatically unregisters the tap.
+    pub fn register_backup_tap(
+        self: &Arc<Self>,
+        spool_dir: PathBuf,
+    ) -> Result<(BackupWalTapGuard, u64), StorageError> {
+        if let Some(reason) = self.halted_reason() {
+            return Err(StorageError::WalHalted(reason));
+        }
+        let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+        let start_wal_gen = read_wal_header_gen(io.store.as_mut())?;
+        let tap_id = io.next_tap_id;
+        io.next_tap_id = io.next_tap_id.wrapping_add(1);
+        let tap = Arc::new(BackupWalTap {
+            id: tap_id,
+            spool_dir,
+            inner: Mutex::new(BackupWalTapState::default()),
+        });
+        io.backup_taps.push(Arc::clone(&tap));
+        Ok((
+            BackupWalTapGuard {
+                wal: Some(Arc::clone(self)),
+                tap,
+            },
+            start_wal_gen,
+        ))
+    }
+
+    /// Captures the end-of-backup LSN/generation/timestamp fence under `L3`.
+    ///
+    /// Called by `SharedCatalog::backup_end_fence()` while holding `L2` (strict `L2 -> L3` order)
+    /// right after `PersistentStore::force_fpi_barrier()`.
+    pub fn backup_end_fence(&self) -> Result<BackupEndFence, StorageError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref halted) = st.halted_error {
+            return Err(StorageError::WalHalted(halted.clone()));
+        }
+        let end_lsn = st.next_lsn.saturating_sub(1);
+        // If `record_checkpoint_and_recycle` is between releasing L3 and updating wal_generation,
+        // `end_lsn` is its in-flight checkpoint frame; wait_for_synced_lsn(end_lsn) will wait
+        // until the recycle finishes and `wal_generation == new_gen`.
+        let end_wal_gen = st.pending_checkpoint_new_gen.unwrap_or(st.wal_generation);
+        let backup_ts_us = crate::types::current_utc_datetime_us_precise()
+            .max(st.last_commit_ts_us.unwrap_or(i64::MIN));
+        // Advance monotonic floor by +1 us so every post-backup commit (`lsn > end_lsn`) has
+        // `commit_ts_us > backup_ts_us`, making `TargetTimeUs(backup_ts_us, true)` exact.
+        st.last_commit_ts_us = Some(backup_ts_us.saturating_add(1));
+        Ok(BackupEndFence {
+            end_lsn,
+            end_wal_gen,
+            abort_epoch: st.abort_epoch,
+            backup_ts_us,
+        })
+    }
+
+    /// Blocks until `synced_lsn >= target_lsn`, failing closed immediately on WAL halt,
+    /// `AbortDiskFull` (`abort_epoch` change), or cancellation.
+    pub fn wait_for_synced_lsn(
+        &self,
+        target_lsn: u64,
+        expected_abort_epoch: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), StorageError> {
+        self.wait_for_backup_fence(target_lsn, expected_abort_epoch, || {
+            cancel.is_some_and(|f| f.load(Ordering::Acquire))
+        })
+    }
+
+    pub(crate) fn wait_for_backup_fence(
+        &self,
+        target_lsn: u64,
+        expected_abort_epoch: u64,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<(), StorageError> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(ref halted) = st.halted_error {
+                return Err(StorageError::WalHalted(halted.clone()));
+            }
+            if st.abort_epoch != expected_abort_epoch {
+                return Err(StorageError::DiskFull(
+                    "WAL batch aborted while hot backup waited for sync fence".to_owned(),
+                ));
+            }
+            if interrupted() {
+                return Err(StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "hot backup cancelled",
+                )));
+            }
+            if st.synced_lsn >= target_lsn {
+                return Ok(());
+            }
+            (st, _) = self
+                .cvar
+                .wait_timeout(st, Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Atomically unregisters `guard` under `L4`, fails closed if any checkpoint spool failed,
+    /// copies the active live WAL tail if non-empty and not yet spooled, and returns the sorted
+    /// generation list.
+    pub fn capture_active_wal_and_unregister(
+        &self,
+        mut guard: BackupWalTapGuard,
+        spool_dir: &Path,
+    ) -> Result<CapturedBackupWal, StorageError> {
+        let (mut segments, active_wal_gen, tail) = {
+            let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+            // Disarm RAII Drop and remove tap under L4.
+            guard.wal = None;
+            io.backup_taps.retain(|t| t.id != guard.tap.id);
+
+            let (spooled, tap_err) = {
+                let mut tap_st = guard
+                    .tap
+                    .inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (
+                    std::mem::take(&mut tap_st.spooled_segments),
+                    tap_st.error.take(),
+                )
+            };
+            if let Some(err) = tap_err {
+                return Err(StorageError::Io(std::io::Error::other(format!(
+                    "hot backup WAL spool failed: {err}"
+                ))));
+            }
+
+            let active_wal_gen = read_wal_header_gen(io.store.as_mut())?;
+            // Freeze the generation under L4. A checkpoint may recycle it as soon as we
+            // release the mutex. Destination writes and syncs belong outside the live lock.
+            let tail = if io.store.len()? > WAL_HEADER_SIZE as u64
+                && !spooled.iter().any(|(g, _)| *g == active_wal_gen)
+            {
+                Some(io.store.read_all()?)
+            } else {
+                None
+            };
+            (spooled, active_wal_gen, tail)
+        };
+        if let Some(bytes) = tail {
+            let live_path = spool_dir.join(format!("wal-{active_wal_gen:020}.live.wal"));
+            spool_bytes_to_file(&bytes, &live_path)
+                .map_err(|msg| StorageError::Io(std::io::Error::other(msg)))?;
+            segments.push((active_wal_gen, live_path));
+        }
+        segments.sort_by_key(|(g, _)| *g);
+        Ok(CapturedBackupWal {
+            segments,
+            active_wal_gen,
+        })
+    }
+
+    /// Returns the number of currently registered live hot-backup WAL capture taps.
+    #[doc(hidden)]
+    pub fn active_backup_tap_count(&self) -> usize {
+        self.io
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .backup_taps
+            .len()
     }
 }
 
@@ -1642,7 +2059,7 @@ mod tests {
 
         let wal_bytes = {
             let mut io = wal.io.lock().unwrap();
-            io.read_all().unwrap()
+            io.store.read_all().unwrap()
         };
         let summary = crate::storage::wal::inspect_wal_bytes(&wal_bytes).unwrap();
         assert_eq!(summary.first_commit_ts_us, Some(future_floor));
@@ -1653,5 +2070,183 @@ mod tests {
             .record_checkpoint_and_recycle(enq.commit_lsn)
             .expect_err("u64::MAX generation recycle must fail");
         assert!(err.to_string().contains("WAL generation overflow"), "{err}");
+    }
+
+    struct FailReadWalStore {
+        inner: MemWalStore,
+        fail_read: Arc<AtomicBool>,
+    }
+
+    impl WalStore for FailReadWalStore {
+        fn len(&self) -> Result<u64, StorageError> {
+            self.inner.len()
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+            if self.fail_read.load(Ordering::Acquire) {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "injected live WAL read fault",
+                )));
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn append(&mut self, bytes: &[u8]) -> Result<u64, StorageError> {
+            self.inner.append(bytes)
+        }
+        fn sync_data(&mut self) -> Result<(), StorageError> {
+            self.inner.sync_data()
+        }
+        fn sync_all(&mut self) -> Result<(), StorageError> {
+            self.inner.sync_all()
+        }
+        fn truncate(&mut self, new_len: u64) -> Result<(), StorageError> {
+            self.inner.truncate(new_len)
+        }
+        fn reset(&mut self, header: &[u8; WAL_HEADER_SIZE]) -> Result<(), StorageError> {
+            self.inner.reset(header)
+        }
+    }
+
+    #[test]
+    fn spool_error_distinguishes_live_wal_fault_from_target_error_and_cleans_taps() {
+        let base = std::env::temp_dir().join(format!(
+            "rustsql_tx_spool_unit_{}_{}",
+            std::process::id(),
+            crate::types::current_utc_datetime_us_precise()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let bad_spool = base.join("file_not_dir");
+        fs::write(&bad_spool, b"x").unwrap();
+        let good_spool = base.join("good_spool");
+        fs::create_dir_all(&good_spool).unwrap();
+
+        let mut mem = MemWalStore::new();
+        mem.reset(&WalHeader::new(1).encode()).unwrap();
+        let fail_read = Arc::new(AtomicBool::new(false));
+        let store = FailReadWalStore {
+            inner: mem,
+            fail_read: Arc::clone(&fail_read),
+        };
+        let wal = Arc::new(WalCoordinator::new(
+            Box::new(store),
+            Arc::new(WriteGate::new()),
+            1,
+            1,
+            1,
+            0,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        ));
+
+        // 1. SpoolTarget error isolates to failing tap; live WAL is NOT halted; healthy tap succeeds.
+        let mut p = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::BTreeLeaf, 1).encode(p.as_mut());
+        let enq = wal
+            .enqueue_commit(vec![(1, p)], None, None, |_| None)
+            .unwrap();
+        wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
+
+        let (bad_guard, _) = wal.register_backup_tap(bad_spool.clone()).unwrap();
+        let (good_guard, _) = wal.register_backup_tap(good_spool.clone()).unwrap();
+        assert_eq!(wal.active_backup_tap_count(), 2);
+
+        wal.record_checkpoint_and_recycle(enq.commit_lsn).unwrap();
+        assert!(!wal.is_halted());
+        let good_cap = wal
+            .capture_active_wal_and_unregister(good_guard, &good_spool)
+            .expect("healthy tap must succeed");
+        assert_eq!(good_cap.segments.len(), 1);
+        let bad_err = wal
+            .capture_active_wal_and_unregister(bad_guard, &bad_spool)
+            .expect_err("failing tap must fail closed");
+        assert!(bad_err.to_string().contains("spool failed"), "{bad_err}");
+        assert_eq!(wal.active_backup_tap_count(), 0);
+
+        // 2. Dropping a BackupWalTapGuard unregisters immediately.
+        let (drop_guard, _) = wal.register_backup_tap(good_spool.clone()).unwrap();
+        assert_eq!(wal.active_backup_tap_count(), 1);
+        drop(drop_guard);
+        assert_eq!(wal.active_backup_tap_count(), 0);
+
+        // 3. LiveWal read fault during checkpoint spool MUST propagate and halt the WAL!
+        let mut p2 = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::BTreeLeaf, 1).encode(p2.as_mut());
+        let enq2 = wal
+            .enqueue_commit(vec![(1, p2)], None, None, |_| None)
+            .unwrap();
+        wal.wait_or_lead(enq2.ticket, |_| Ok(false)).unwrap();
+
+        let (live_fault_guard, _) = wal.register_backup_tap(good_spool.clone()).unwrap();
+        fail_read.store(true, Ordering::Release);
+        let err = wal
+            .record_checkpoint_and_recycle(enq2.commit_lsn)
+            .expect_err("live WAL read fault must fail checkpoint");
+        assert!(
+            err.to_string().contains("injected live WAL read fault"),
+            "{err}"
+        );
+        assert!(wal.is_halted());
+        drop(live_fault_guard);
+        assert_eq!(wal.active_backup_tap_count(), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_end_fence_strict_ts_pending_checkpoint_gen_and_abort_epoch() {
+        let mut mem = MemWalStore::new();
+        mem.reset(&WalHeader::new(4).encode()).unwrap();
+        let wal = Arc::new(WalCoordinator::new(
+            Box::new(mem),
+            Arc::new(WriteGate::new()),
+            4,
+            10,
+            1,
+            9,
+            WAL_HEADER_SIZE as u64,
+            DEFAULT_CHECKPOINT_WAL_BYTES,
+        ));
+
+        // Simulate mid-checkpoint state where L3 was released with `pending_checkpoint_new_gen`.
+        {
+            let mut st = wal.state.lock().unwrap();
+            st.pending_checkpoint_new_gen = Some(5);
+        }
+        let fence = wal.backup_end_fence().unwrap();
+        assert_eq!(fence.end_wal_gen, 5);
+        assert_eq!(fence.end_lsn, 9);
+        assert_eq!(fence.abort_epoch, 0);
+
+        // Next commit timestamp MUST be strictly > fence.backup_ts_us (even in the same microsecond).
+        let mut p = Box::new([0u8; PAGE_SIZE]);
+        PageHeader::new(PageType::BTreeLeaf, 1).encode(p.as_mut());
+        let enq = wal
+            .enqueue_commit(vec![(1, p)], None, None, |_| None)
+            .unwrap();
+        wal.wait_or_lead(enq.ticket, |_| Ok(false)).unwrap();
+        let wal_bytes = {
+            let mut io = wal.io.lock().unwrap();
+            io.store.read_all().unwrap()
+        };
+        let summary = crate::storage::wal::inspect_wal_bytes(&wal_bytes).unwrap();
+        assert!(
+            summary.first_commit_ts_us.unwrap() > fence.backup_ts_us,
+            "expected post-fence commit ts > {}, got {:?}",
+            fence.backup_ts_us,
+            summary.first_commit_ts_us
+        );
+
+        // AbortDiskFull increments abort_epoch and clears pending_checkpoint_new_gen; waiters fail closed.
+        let waiter_wal = Arc::clone(&wal);
+        let waiter = std::thread::spawn(move || {
+            waiter_wal.wait_for_synced_lsn(fence.end_lsn + 50, fence.abort_epoch, None)
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        wal.complete_disk_full_abort(Vec::new(), "enospc".to_owned());
+        let wait_err = waiter.join().unwrap().expect_err("abort must wake waiter");
+        assert!(matches!(wait_err, StorageError::DiskFull(_)), "{wait_err}");
+        let st = wal.state.lock().unwrap();
+        assert_eq!(st.abort_epoch, 1);
+        assert_eq!(st.pending_checkpoint_new_gen, None);
     }
 }
