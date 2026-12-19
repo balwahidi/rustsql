@@ -1438,6 +1438,21 @@ fn verify_fk_inner(
             if let Some((dir, cancel)) = hot
                 && missing_col.is_none()
             {
+                // Forward references created while FK checks were off can bypass DDL
+                // validation. Index keys omit type tags (e.g. INT 0 and DATE epoch).
+                if fk.columns.len() != pcol_indices.len()
+                    || fk.columns.iter().zip(&pcol_indices).any(|(&c, &p)| {
+                        !crate::session::fk_column_types_compatible(
+                            child_schema.columns[c].col_type,
+                            parent_schema.columns[p].col_type,
+                        )
+                    })
+                {
+                    return Err(SqlError::storage(format!(
+                        "hot backup failed foreign key integrity check: {child_display}.{} has incompatible column types",
+                        fk.name
+                    )));
+                }
                 let store = catalog
                     .persistent_store_mut()
                     .ok_or_else(|| SqlError::storage("expected persistent backup"))?;

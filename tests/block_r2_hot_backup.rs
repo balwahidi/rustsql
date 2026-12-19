@@ -1868,3 +1868,29 @@ fn hot_backup_rejects_replaced_root_and_preserves_readonly_auth() {
     assert!(server.hot_backup(Path::new("redirect")).is_err());
     assert!(!moved.join("redirect").exists());
 }
+
+#[test]
+fn hot_backup_rejects_incompatible_forward_fk_even_with_identical_index_bytes() {
+    let root = TempDirGuard::new("incompatible_fk");
+    let data = root.path().join("data");
+    let backup = root.path().join("snapshot");
+    let server =
+        LoopbackServer::bind(ServerConfig::new(0, "admin", "secret", "app").with_data_dir(&data))
+            .unwrap();
+    let mut s = new_shared_session(server.catalog(), "app", None, "admin");
+    exec_ok(&mut s, "SET foreign_key_checks = 0");
+    exec_ok(
+        &mut s,
+        "CREATE TABLE child (id INT PRIMARY KEY, p INT, FOREIGN KEY(p) REFERENCES parent(id))",
+    );
+    exec_ok(&mut s, "CREATE TABLE parent (id DATE PRIMARY KEY)");
+    // DATE encodes Unix epoch day zero just like INT 0.
+    exec_ok(&mut s, "INSERT INTO parent VALUES ('1970-01-01')");
+    exec_ok(&mut s, "INSERT INTO child VALUES (1,0)");
+    exec_ok(&mut s, "SET foreign_key_checks = 1");
+    let err = server
+        .hot_backup(&backup)
+        .expect_err("foreign key type mismatch");
+    assert!(err.message.contains("foreign key"), "{err}");
+    assert!(!backup.exists());
+}
