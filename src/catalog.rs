@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use crate::collation::Collation;
 use crate::error::{Span, SqlError};
+use crate::fulltext;
 use crate::stats::TableStats;
 use crate::storage::format::{
     DecodedLocator, PAGE_SIZE, StorageError, Superblock, decode_secondary_index_key,
@@ -1136,6 +1137,64 @@ pub type TableUpdateOp = (Vec<u8>, Vec<Value>, Vec<Value>, bool);
 
 type PkInsertOp = (Vec<u8>, Vec<Value>, Option<[u8; 8]>);
 
+/// In-memory storage tree for a secondary index (B-tree or FULLTEXT inverted index).
+#[derive(Debug, Clone)]
+pub enum InMemIndexTree {
+    BTree(BTreeMap<Vec<u8>, ()>),
+    Fulltext(BTreeMap<Vec<u8>, Vec<u8>>),
+}
+
+impl InMemIndexTree {
+    #[inline]
+    pub fn new_for_def(def: &IndexDef) -> Self {
+        if def.is_fulltext() {
+            Self::Fulltext(BTreeMap::new())
+        } else {
+            Self::BTree(BTreeMap::new())
+        }
+    }
+
+    #[inline]
+    pub fn as_btree(&self) -> Option<&BTreeMap<Vec<u8>, ()>> {
+        match self {
+            Self::BTree(m) => Some(m),
+            Self::Fulltext(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_btree_mut(&mut self) -> Option<&mut BTreeMap<Vec<u8>, ()>> {
+        match self {
+            Self::BTree(m) => Some(m),
+            Self::Fulltext(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_fulltext(&self) -> Option<&BTreeMap<Vec<u8>, Vec<u8>>> {
+        match self {
+            Self::Fulltext(m) => Some(m),
+            Self::BTree(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_fulltext_mut(&mut self) -> Option<&mut BTreeMap<Vec<u8>, Vec<u8>>> {
+        match self {
+            Self::Fulltext(m) => Some(m),
+            Self::BTree(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::BTree(m) => m.clear(),
+            Self::Fulltext(m) => m.clear(),
+        }
+    }
+}
+
 /// Primary storage representation for an in-memory table, mirroring the exact E05 hybrid
 /// Clustered vs RowID + PK-map layout used by `PersistentStore`.
 #[derive(Debug, Clone)]
@@ -1151,8 +1210,8 @@ pub struct Table {
     pub next_row_id: u64,
     /// Next `AUTO_INCREMENT` value for tables with an `AUTO_INCREMENT` column.
     pub next_auto_inc: u64,
-    /// Secondary/unique index trees parallel to `schema.indexes`.
-    pub secondary_indexes: Vec<BTreeMap<Vec<u8>, ()>>,
+    /// Secondary/unique/fulltext index trees parallel to `schema.indexes`.
+    pub secondary_indexes: Vec<InMemIndexTree>,
 }
 
 impl Table {
@@ -1171,7 +1230,11 @@ impl Table {
         } else {
             None
         };
-        let secondary_indexes = vec![BTreeMap::new(); schema.indexes.len()];
+        let secondary_indexes = schema
+            .indexes
+            .iter()
+            .map(InMemIndexTree::new_for_def)
+            .collect();
         Self {
             table_id,
             schema,
@@ -1182,6 +1245,69 @@ impl Table {
             next_auto_inc: next_auto_inc.max(1),
             secondary_indexes,
         }
+    }
+
+    /// Evaluates a `FULLTEXT` index query against this in-memory table (optionally reconciled
+    /// against an MVCC / local-write delta overlay), returning `(locator, visible_row, score)`.
+    pub fn eval_fulltext(
+        &self,
+        idx_pos: usize,
+        query: &str,
+        mode: crate::ast::FulltextMode,
+        mvcc_overlay: Option<&fulltext::FtMvccOverlay<'_>>,
+    ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
+        let Some(idx) = self.schema.indexes.get(idx_pos) else {
+            return Err(StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!(
+                    "missing FULLTEXT index pos {idx_pos} on '{}'",
+                    self.schema.name
+                ),
+            });
+        };
+        let Some(ft_map) = self
+            .secondary_indexes
+            .get(idx_pos)
+            .and_then(InMemIndexTree::as_fulltext)
+        else {
+            return Err(StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("index '{}' is not FULLTEXT", idx.name),
+            });
+        };
+        let mut reader = fulltext::BTreeMapFtReader(ft_map);
+        let rows = &self.rows;
+        let fetch_row =
+            |_: &mut fulltext::BTreeMapFtReader<'_>, loc: &[u8]| Ok(rows.get(loc).cloned());
+        let scores = match mode {
+            crate::ast::FulltextMode::NaturalLanguage => {
+                fulltext::eval_natural_language(&mut reader, mvcc_overlay, query)?
+            }
+            crate::ast::FulltextMode::NaturalLanguageQueryExpansion
+            | crate::ast::FulltextMode::QueryExpansion => {
+                fulltext::eval_query_expansion(&mut reader, mvcc_overlay, idx, query, fetch_row)?
+            }
+            crate::ast::FulltextMode::Boolean => {
+                fulltext::eval_boolean_mode(&mut reader, mvcc_overlay, idx, query, fetch_row)?
+            }
+        };
+        let mut out = Vec::with_capacity(scores.len());
+        for (loc, score) in scores {
+            if score <= 0.0 {
+                continue;
+            }
+            let row_opt = if let Some(ov) = mvcc_overlay
+                && let Some(e) = ov.delta.get(&loc)
+            {
+                e.as_ref().map(|(r, _)| r.clone())
+            } else {
+                rows.get(&loc).cloned()
+            };
+            if let Some(row) = row_opt {
+                out.push((loc, row, score));
+            }
+        }
+        Ok(out)
     }
 
     pub fn row_count(&self) -> usize {
@@ -1309,7 +1435,9 @@ impl Table {
             return Ok(Vec::new());
         }
         let idx_def = &self.schema.indexes[idx_pos];
-        let tree = &self.secondary_indexes[idx_pos];
+        let Some(tree) = self.secondary_indexes[idx_pos].as_btree() else {
+            return Ok(Vec::new());
+        };
         let clustered_pk_col = if self.layout_mode == TableLayoutMode::Clustered {
             self.schema.pk_index.map(|c| &self.schema.columns[c])
         } else {
@@ -1356,7 +1484,7 @@ impl Table {
             Some(k) => Bound::Excluded(k),
             None => Bound::Unbounded,
         };
-        let tree = &self.secondary_indexes[idx_pos];
+        let tree = self.secondary_indexes[idx_pos].as_btree()?;
         tree.range::<[u8], _>((lo, hi))
             .next()
             .map(|(k, ())| k[prefix.len()..].to_vec())
@@ -1376,8 +1504,8 @@ impl Table {
             None => Bound::Unbounded,
         };
         let Some((sec_key, ())) = self.secondary_indexes[idx_pos]
-            .range::<[u8], _>((lo, hi))
-            .next()
+            .as_btree()
+            .and_then(|t| t.range::<[u8], _>((lo, hi)).next())
         else {
             return Ok(None);
         };
@@ -1472,7 +1600,9 @@ impl Table {
             return Ok(Vec::new());
         }
         let idx_def = &self.schema.indexes[idx_pos];
-        let tree = &self.secondary_indexes[idx_pos];
+        let Some(tree) = self.secondary_indexes[idx_pos].as_btree() else {
+            return Ok(Vec::new());
+        };
         let clustered_pk_col = if self.layout_mode == TableLayoutMode::Clustered {
             self.schema.pk_index.map(|c| &self.schema.columns[c])
         } else {
@@ -1539,19 +1669,23 @@ impl Table {
             sec_keys.push(sec_key);
         }
 
-        match self.layout_mode {
+        let primary_locator = match self.layout_mode {
             TableLayoutMode::Clustered => {
                 let pk = maybe_pk.expect("clustered table has PK");
-                self.rows.insert(pk, row);
+                let loc = pk.clone();
+                self.rows.insert(pk, row.clone());
+                loc
             }
             TableLayoutMode::RowId => {
                 let rid_bytes = encode_u64_key(row_id.expect("row_id allocated"));
                 if let (Some(map), Some(pk)) = (&mut self.pk_map, maybe_pk) {
                     map.insert(pk, rid_bytes);
                 }
-                self.rows.insert(rid_bytes.to_vec(), row);
+                let loc = rid_bytes.to_vec();
+                self.rows.insert(loc.clone(), row.clone());
+                loc
             }
-        }
+        };
         for ((idx, tree), key) in self
             .schema
             .indexes
@@ -1559,8 +1693,13 @@ impl Table {
             .zip(self.secondary_indexes.iter_mut())
             .zip(sec_keys)
         {
-            if !idx.is_fulltext() {
-                tree.insert(key, ());
+            match tree {
+                InMemIndexTree::BTree(m) => {
+                    m.insert(key, ());
+                }
+                InMemIndexTree::Fulltext(m) => {
+                    fulltext::insert_doc(m, idx, &primary_locator, &row)?;
+                }
             }
         }
         if let Some(val) = observed_auto_inc {
@@ -1574,6 +1713,10 @@ impl Table {
         // Compute all old and new secondary index keys first.
         let mut idx_deletes: Vec<Vec<Vec<u8>>> = vec![Vec::new(); self.schema.indexes.len()];
         let mut idx_inserts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); self.schema.indexes.len()];
+        let mut ft_deletes: Vec<Vec<(Vec<u8>, Vec<Value>)>> =
+            vec![Vec::new(); self.schema.indexes.len()];
+        let mut ft_inserts: Vec<Vec<(Vec<u8>, Vec<Value>)>> =
+            vec![Vec::new(); self.schema.indexes.len()];
         let mut pk_deletes: Vec<Vec<u8>> = Vec::new();
         let mut pk_inserts: Vec<PkInsertOp> = Vec::new();
         let ai_col = self.schema.auto_increment_index();
@@ -1595,8 +1738,19 @@ impl Table {
             } else {
                 None
             };
+            let new_primary_key = if self.layout_mode == TableLayoutMode::Clustered {
+                encode_raw_pk(&self.schema, &new_row)?.expect("clustered PK")
+            } else {
+                old_primary_key.clone()
+            };
             for (i, idx) in self.schema.indexes.iter().enumerate() {
                 if idx.is_fulltext() {
+                    if old_primary_key != new_primary_key
+                        || !fulltext::fulltext_cols_equal(idx, &old_row, &new_row)
+                    {
+                        ft_deletes[i].push((old_primary_key.clone(), old_row.clone()));
+                        ft_inserts[i].push((new_primary_key.clone(), new_row.clone()));
+                    }
                     continue;
                 }
                 let (old_sk, _, _) = build_secondary_index_key_for_def(
@@ -1620,11 +1774,10 @@ impl Table {
             }
             match self.layout_mode {
                 TableLayoutMode::Clustered => {
-                    let new_pk = encode_raw_pk(&self.schema, &new_row)?.expect("clustered PK");
-                    if new_pk != old_primary_key {
+                    if new_primary_key != old_primary_key {
                         pk_deletes.push(old_primary_key);
                     }
-                    pk_inserts.push((new_pk, new_row, None));
+                    pk_inserts.push((new_primary_key, new_row, None));
                 }
                 TableLayoutMode::RowId => {
                     let mut rid_arr = [0u8; 8];
@@ -1666,11 +1819,24 @@ impl Table {
         }
 
         for (i, tree) in self.secondary_indexes.iter_mut().enumerate() {
-            for old_k in &idx_deletes[i] {
-                tree.remove(old_k);
-            }
-            for new_k in &idx_inserts[i] {
-                tree.insert(new_k.clone(), ());
+            match tree {
+                InMemIndexTree::BTree(m) => {
+                    for old_k in &idx_deletes[i] {
+                        m.remove(old_k);
+                    }
+                    for new_k in &idx_inserts[i] {
+                        m.insert(new_k.clone(), ());
+                    }
+                }
+                InMemIndexTree::Fulltext(m) => {
+                    let idx_def = &self.schema.indexes[i];
+                    for (old_loc, old_row) in &ft_deletes[i] {
+                        fulltext::delete_doc(m, idx_def, old_loc, old_row)?;
+                    }
+                    for (new_loc, new_row) in &ft_inserts[i] {
+                        fulltext::insert_doc(m, idx_def, new_loc, new_row)?;
+                    }
+                }
             }
         }
         if let Some(val) = max_observed_auto_inc {
@@ -1689,6 +1855,9 @@ impl Table {
             };
             for (i, idx) in self.schema.indexes.iter().enumerate() {
                 if idx.is_fulltext() {
+                    if let InMemIndexTree::Fulltext(m) = &mut self.secondary_indexes[i] {
+                        fulltext::delete_doc(m, idx, primary_key, old_row)?;
+                    }
                     continue;
                 }
                 let (sk, _, _) = build_secondary_index_key_for_def(
@@ -1698,7 +1867,9 @@ impl Table {
                     old_row,
                     row_id,
                 )?;
-                self.secondary_indexes[i].remove(&sk);
+                if let InMemIndexTree::BTree(m) = &mut self.secondary_indexes[i] {
+                    m.remove(&sk);
+                }
             }
             if let Some(ref mut map) = self.pk_map
                 && let Some(old_pk) = encode_raw_pk(&self.schema, old_row)?
@@ -1710,10 +1881,16 @@ impl Table {
         Ok(())
     }
 
-    /// Builds and attaches a new secondary/unique index on existing rows.
+    /// Builds and attaches a new secondary/unique/fulltext index on existing rows.
     pub fn add_index(&mut self, index: IndexDef) -> Result<(), StorageError> {
-        let mut tree = BTreeMap::new();
-        if !index.is_fulltext() {
+        let tree = if index.is_fulltext() {
+            let mut m = BTreeMap::new();
+            for (primary_key, row) in &self.rows {
+                fulltext::insert_doc(&mut m, &index, primary_key, row)?;
+            }
+            InMemIndexTree::Fulltext(m)
+        } else {
+            let mut m = BTreeMap::new();
             for (primary_key, row) in &self.rows {
                 let row_id = if self.layout_mode == TableLayoutMode::RowId {
                     Some(crate::storage::format::decode_u64_key(primary_key)?)
@@ -1727,9 +1904,10 @@ impl Table {
                     row,
                     row_id,
                 )?;
-                tree.insert(sk, ());
+                m.insert(sk, ());
             }
-        }
+            InMemIndexTree::BTree(m)
+        };
         self.schema.indexes.push(index);
         self.secondary_indexes.push(tree);
         Ok(())
@@ -1793,7 +1971,7 @@ impl Table {
                 )?;
                 tree.insert(sk, ());
             }
-            Some((idx, tree))
+            Some((idx, InMemIndexTree::BTree(tree)))
         } else {
             None
         };
@@ -1815,14 +1993,8 @@ impl Table {
     /// trees using a reusable scratch row, then commits the column removal in place on success.
     pub fn drop_column(&mut self, col_idx: usize) -> Result<(), StorageError> {
         enum IndexPlan {
-            Keep {
-                old_pos: usize,
-                def: IndexDef,
-            },
-            Rebuilt {
-                def: IndexDef,
-                tree: BTreeMap<Vec<u8>, ()>,
-            },
+            Keep { old_pos: usize, def: IndexDef },
+            Rebuilt { def: IndexDef, tree: InMemIndexTree },
         }
 
         let mut new_schema = self.schema.clone();
@@ -1881,8 +2053,20 @@ impl Table {
                 }
                 idx.sync_columns_from_key_parts();
                 if !idx.key_parts.is_empty() {
-                    let mut tree = BTreeMap::new();
-                    if !idx.is_fulltext() {
+                    let tree = if idx.is_fulltext() {
+                        let mut m = BTreeMap::new();
+                        for (primary_key, row) in &self.rows {
+                            scratch_row.clear();
+                            for (i, val) in row.iter().enumerate() {
+                                if i != col_idx {
+                                    scratch_row.push(val.clone());
+                                }
+                            }
+                            fulltext::insert_doc(&mut m, &idx, primary_key, &scratch_row)?;
+                        }
+                        InMemIndexTree::Fulltext(m)
+                    } else {
+                        let mut m = BTreeMap::new();
                         for (primary_key, row) in &self.rows {
                             let row_id = if self.layout_mode == TableLayoutMode::RowId {
                                 Some(crate::storage::format::decode_u64_key(primary_key)?)
@@ -1902,9 +2086,10 @@ impl Table {
                                 &scratch_row,
                                 row_id,
                             )?;
-                            tree.insert(sk, ());
+                            m.insert(sk, ());
                         }
-                    }
+                        InMemIndexTree::BTree(m)
+                    };
                     plans.push(IndexPlan::Rebuilt { def: idx, tree });
                 }
             }
@@ -1914,9 +2099,9 @@ impl Table {
         for row in self.rows.values_mut() {
             row.remove(col_idx);
         }
-        let mut old_trees: Vec<Option<BTreeMap<Vec<u8>, ()>>> =
+        let mut old_trees: Vec<Option<InMemIndexTree>> =
             self.secondary_indexes.drain(..).map(Some).collect();
-        let mut new_trees: Vec<BTreeMap<Vec<u8>, ()>> = Vec::with_capacity(plans.len());
+        let mut new_trees: Vec<InMemIndexTree> = Vec::with_capacity(plans.len());
         for plan in plans {
             match plan {
                 IndexPlan::Keep { old_pos, def } => {
@@ -1981,8 +2166,17 @@ impl Table {
             }
         }
         for tree in &self.secondary_indexes {
-            for k in tree.keys() {
-                total += 32 + k.capacity();
+            match tree {
+                InMemIndexTree::BTree(m) => {
+                    for k in m.keys() {
+                        total += 32 + k.capacity();
+                    }
+                }
+                InMemIndexTree::Fulltext(m) => {
+                    for (k, v) in m {
+                        total += 32 + k.capacity() + v.capacity();
+                    }
+                }
             }
         }
         total

@@ -7507,20 +7507,13 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
         }
     }
 
-    // Scan remaining tokens inside statement for FULLTEXT, SPATIAL, PARTITION, and ENGINE=<...>.
+    // Scan remaining tokens inside statement for SPATIAL, PARTITION, and ENGINE=<...>.
     for idx in 0..tokens.len() {
         let tok = &tokens[idx];
         if tok.is_symbol {
             continue;
         }
         match tok.word.as_str() {
-            "FULLTEXT" => {
-                out.push(UnsupportedClause {
-                    line: tok.line,
-                    clause: "FULLTEXT".to_owned(),
-                    detail: "FULLTEXT indexes/search are not supported".to_owned(),
-                });
-            }
             "SPATIAL" => {
                 out.push(UnsupportedClause {
                     line: tok.line,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::ast::SortDirection;
+use crate::ast::{FulltextMode, SortDirection};
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
     GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, TABLE_KEY_SEP,
@@ -21,6 +21,7 @@ use crate::catalog::{
     is_reserved_database_name, resolve_database_in_set, resolve_table_key_in_map,
     split_storage_table_key,
 };
+use crate::fulltext::{self, FtKvReader, FtMvccOverlay, PersistentFtKv};
 pub use crate::storage::format::{
     format_timeline_id_hex, generate_distinct_timeline_id, generate_timeline_id,
     parse_timeline_id_hex,
@@ -3148,6 +3149,150 @@ impl PersistentStore {
             .map(|(k, _)| k[prefix.len()..].to_vec()))
     }
 
+    /// Looks up the 8-byte `RowId` key for a wide-PK `RowId` table's `raw_pk` (if present).
+    pub fn lookup_pk_map_row_id(
+        &mut self,
+        table_name: &str,
+        tx_overlay: Option<&TxOverlay>,
+        raw_pk: &[u8],
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let Some(entry) = self.get_entry_in_tx(tx_overlay, table_name) else {
+            return Ok(None);
+        };
+        if entry.pk_index_root_page == INVALID_PAGE_ID {
+            return Ok(None);
+        }
+        let pk_map_root = entry.pk_index_root_page;
+        match tx_overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                BTree::get(&mut reader, pk_map_root, raw_pk)
+            }
+            None => BTree::get(&mut self.pager, pk_map_root, raw_pk),
+        }
+    }
+
+    /// Evaluates a `FULLTEXT` index query against committed storage (optionally layered with a
+    /// `TxOverlay` for non-concurrent explicit transactions and/or an MVCC delta overlay),
+    /// returning `(locator, visible_row, score)`.
+    pub fn eval_fulltext_committed(
+        &mut self,
+        table_name: &str,
+        tx_overlay: Option<&TxOverlay>,
+        idx_pos: usize,
+        query: &str,
+        mode: FulltextMode,
+        mvcc_overlay: Option<&FtMvccOverlay<'_>>,
+    ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
+        struct DualFtKv<'a, P: PageAccess + ?Sized> {
+            pager: &'a mut P,
+            ft_root: u32,
+            primary_root: u32,
+            schema: &'a TableSchema,
+        }
+        impl<P: PageAccess + ?Sized> FtKvReader for DualFtKv<'_, P> {
+            fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
+                BTree::get(self.pager, self.ft_root, key)
+            }
+            fn visit_range<F>(
+                &mut self,
+                start: Option<&[u8]>,
+                start_inc: bool,
+                end: Option<&[u8]>,
+                end_inc: bool,
+                visitor: F,
+            ) -> Result<(), StorageError>
+            where
+                F: FnMut(&[u8], &[u8]) -> Result<bool, StorageError>,
+            {
+                BTree::visit_range(
+                    self.pager,
+                    self.ft_root,
+                    start,
+                    start_inc,
+                    end,
+                    end_inc,
+                    visitor,
+                )
+            }
+        }
+        fn fetch_row<P: PageAccess + ?Sized>(
+            kv: &mut DualFtKv<'_, P>,
+            loc: &[u8],
+        ) -> Result<Option<Vec<Value>>, StorageError> {
+            let Some(bytes) = BTree::get(kv.pager, kv.primary_root, loc)? else {
+                return Ok(None);
+            };
+            Ok(Some(decode_row_for_schema(&bytes, kv.schema)?))
+        }
+        fn run_on_pager<P: PageAccess + ?Sized>(
+            pager: &mut P,
+            entry: &CatalogEntry,
+            idx: &IndexDef,
+            query: &str,
+            mode: FulltextMode,
+            mvcc_overlay: Option<&FtMvccOverlay<'_>>,
+        ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
+            let mut kv = DualFtKv {
+                pager,
+                ft_root: idx.root_page_id,
+                primary_root: entry.root_page_id,
+                schema: &entry.schema,
+            };
+            let scores = match mode {
+                FulltextMode::NaturalLanguage => {
+                    fulltext::eval_natural_language(&mut kv, mvcc_overlay, query)?
+                }
+                FulltextMode::NaturalLanguageQueryExpansion | FulltextMode::QueryExpansion => {
+                    fulltext::eval_query_expansion(&mut kv, mvcc_overlay, idx, query, fetch_row)?
+                }
+                FulltextMode::Boolean => {
+                    fulltext::eval_boolean_mode(&mut kv, mvcc_overlay, idx, query, fetch_row)?
+                }
+            };
+            let mut out = Vec::with_capacity(scores.len());
+            for (loc, score) in scores {
+                if score <= 0.0 {
+                    continue;
+                }
+                let row_opt = if let Some(ov) = mvcc_overlay
+                    && let Some(e) = ov.delta.get(&loc)
+                {
+                    e.as_ref().map(|(r, _)| r.clone())
+                } else {
+                    fetch_row(&mut kv, &loc)?
+                };
+                if let Some(row) = row_opt {
+                    out.push((loc, row, score));
+                }
+            }
+            Ok(out)
+        }
+
+        let entry = self
+            .get_entry_in_tx(tx_overlay, table_name)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing catalog entry for table '{table_name}'"),
+            })?
+            .clone();
+        let idx = entry
+            .schema
+            .indexes
+            .get(idx_pos)
+            .ok_or_else(|| StorageError::CorruptPage {
+                page_id: 0,
+                reason: format!("missing FULLTEXT index pos {idx_pos} on '{table_name}'"),
+            })?;
+        match tx_overlay {
+            Some(ov) => {
+                let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
+                run_on_pager(&mut reader, &entry, idx, query, mode, mvcc_overlay)
+            }
+            None => run_on_pager(&mut self.pager, &entry, idx, query, mode, mvcc_overlay),
+        }
+    }
+
     /// Computes exact live row count for a table (used by `EXPLAIN` row estimates).
     pub fn table_entry_count_in_tx(
         &mut self,
@@ -3618,8 +3763,25 @@ impl PersistentStore {
             BTree::scan_all(&mut reader, entry.root_page_id)?
         };
 
-        let mut sec_keys = Vec::with_capacity(raw_primary.len());
-        if !index.is_fulltext() {
+        let idx_root = if index.is_fulltext() {
+            let mut decoded_rows: Vec<(Vec<u8>, Vec<Value>)> =
+                Vec::with_capacity(raw_primary.len());
+            for (primary_key, val_bytes) in raw_primary {
+                let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
+                decoded_rows.push((primary_key, row));
+            }
+            let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
+            let root = BTree::create(&mut op)?;
+            let mut ft = PersistentFtKv {
+                pager: &mut op,
+                root,
+            };
+            for (primary_key, row) in &decoded_rows {
+                fulltext::insert_doc(&mut ft, &index, primary_key, row)?;
+            }
+            ft.root
+        } else {
+            let mut sec_keys = Vec::with_capacity(raw_primary.len());
             for (primary_key, val_bytes) in raw_primary {
                 let row = decode_row_for_schema(&val_bytes, &entry.schema)?;
                 let row_id = if entry.layout_mode == TableLayoutMode::RowId {
@@ -3636,9 +3798,6 @@ impl PersistentStore {
                 )?;
                 sec_keys.push(sk);
             }
-        }
-
-        let idx_root = {
             let mut op = OverlayPager::new(&mut self.pager, &self.staged_pages, overlay);
             let mut root = BTree::create(&mut op)?;
             for sk in sec_keys {
@@ -3866,8 +4025,18 @@ impl PersistentStore {
                     }
                     idx.sync_columns_from_key_parts();
                     if !idx.key_parts.is_empty() {
-                        let mut new_idx_root = BTree::create(&mut op)?;
-                        if !idx.is_fulltext() {
+                        let new_idx_root = BTree::create(&mut op)?;
+                        let new_idx_root = if idx.is_fulltext() {
+                            let mut ft = PersistentFtKv {
+                                pager: &mut op,
+                                root: new_idx_root,
+                            };
+                            for (primary_key, row) in &rewritten_rows {
+                                fulltext::insert_doc(&mut ft, &idx, primary_key, row)?;
+                            }
+                            ft.root
+                        } else {
+                            let mut cur = new_idx_root;
                             for (primary_key, row) in &rewritten_rows {
                                 let row_id = if entry.layout_mode == TableLayoutMode::RowId {
                                     Some(decode_u64_key(primary_key)?)
@@ -3881,11 +4050,11 @@ impl PersistentStore {
                                     row,
                                     row_id,
                                 )?;
-                                let (next_ir, _) =
-                                    BTree::insert(&mut op, new_idx_root, &sk, &[], false)?;
-                                new_idx_root = next_ir;
+                                let (next_ir, _) = BTree::insert(&mut op, cur, &sk, &[], false)?;
+                                cur = next_ir;
                             }
-                        }
+                            cur
+                        };
                         idx.root_page_id = new_idx_root;
                         kept_indexes.push(idx);
                     }
@@ -4192,12 +4361,12 @@ impl PersistentStore {
                 }
                 let maybe_pk = encode_raw_pk(&new_schema, row)?;
                 let encoded = encode_row_bytes_for_schema(&new_schema, row);
-                let row_id = match new_layout {
+                let (primary_key_written, row_id) = match new_layout {
                     TableLayoutMode::Clustered => {
                         let pk = maybe_pk.as_deref().expect("clustered table has PK");
                         let (nr, _) = BTree::insert(&mut op, new_root, pk, &encoded, false)?;
                         new_root = nr;
-                        None
+                        (pk.to_vec(), None)
                     }
                     TableLayoutMode::RowId => {
                         let rid = pack_row_id(1, next_row_id);
@@ -4213,11 +4382,17 @@ impl PersistentStore {
                                 BTree::insert(&mut op, new_pk_map, pk, &rid_bytes, false)?;
                             new_pk_map = npm;
                         }
-                        Some(rid)
+                        (rid_bytes.to_vec(), Some(rid))
                     }
                 };
                 for (i, idx) in new_schema.indexes.iter().enumerate() {
                     if idx.is_fulltext() {
+                        let mut ft = PersistentFtKv {
+                            pager: &mut op,
+                            root: idx_roots[i],
+                        };
+                        fulltext::insert_doc(&mut ft, idx, &primary_key_written, row)?;
+                        idx_roots[i] = ft.root;
                         continue;
                     }
                     let (sk, _, _) = build_secondary_index_key_for_def(
@@ -4533,6 +4708,12 @@ impl PersistentStore {
 
                 for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
                     if idx_def.is_fulltext() {
+                        let mut ft = PersistentFtKv {
+                            pager: &mut op,
+                            root: idx_roots[i],
+                        };
+                        fulltext::insert_doc(&mut ft, idx_def, &primary_key, &row)?;
+                        idx_roots[i] = ft.root;
                         continue;
                     }
                     let (sec_key, _, _) = build_secondary_index_key_for_def(
@@ -4601,6 +4782,10 @@ impl PersistentStore {
 
         let mut idx_deletes: Vec<Vec<Vec<u8>>> = vec![Vec::new(); entry.schema.indexes.len()];
         let mut idx_inserts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); entry.schema.indexes.len()];
+        let mut ft_deletes: Vec<Vec<(Vec<u8>, Vec<Value>)>> =
+            vec![Vec::new(); entry.schema.indexes.len()];
+        let mut ft_inserts: Vec<Vec<(Vec<u8>, Vec<Value>)>> =
+            vec![Vec::new(); entry.schema.indexes.len()];
         let mut primary_deletes: Vec<Vec<u8>> = Vec::new();
         let mut primary_upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut pk_map_deletes: Vec<Vec<u8>> = Vec::new();
@@ -4621,8 +4806,22 @@ impl PersistentStore {
             } else {
                 None
             };
+            let new_primary_key = match entry.layout_mode {
+                TableLayoutMode::Clustered => encode_raw_pk(&entry.schema, &u.new_row)?
+                    .ok_or_else(|| StorageError::CorruptPage {
+                        page_id: 0,
+                        reason: "clustered table missing PK during update".to_owned(),
+                    })?,
+                TableLayoutMode::RowId => u.old_primary_key.clone(),
+            };
             for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
                 if idx_def.is_fulltext() {
+                    if u.old_primary_key != new_primary_key
+                        || !fulltext::fulltext_cols_equal(idx_def, &u.old_row, &u.new_row)
+                    {
+                        ft_deletes[i].push((u.old_primary_key.clone(), u.old_row.clone()));
+                        ft_inserts[i].push((new_primary_key.clone(), u.new_row.clone()));
+                    }
                     continue;
                 }
                 let (old_sk, _, _) = build_secondary_index_key_for_def(
@@ -4647,16 +4846,10 @@ impl PersistentStore {
             let encoded_new = encode_row_bytes_for_schema(&entry.schema, &u.new_row);
             match entry.layout_mode {
                 TableLayoutMode::Clustered => {
-                    let new_pk = encode_raw_pk(&entry.schema, &u.new_row)?.ok_or_else(|| {
-                        StorageError::CorruptPage {
-                            page_id: 0,
-                            reason: "clustered table missing PK during update".to_owned(),
-                        }
-                    })?;
-                    if new_pk != u.old_primary_key {
+                    if new_primary_key != u.old_primary_key {
                         primary_deletes.push(u.old_primary_key);
                     }
-                    primary_upserts.push((new_pk, encoded_new));
+                    primary_upserts.push((new_primary_key, encoded_new));
                 }
                 TableLayoutMode::RowId => {
                     // E05 stable RowID: update primary row at same RowID; update PK map only if PK changed!
@@ -4695,6 +4888,23 @@ impl PersistentStore {
                 }
             }
             for i in 0..idx_roots.len() {
+                let idx_def = &entry.schema.indexes[i];
+                if idx_def.is_fulltext() {
+                    if !ft_deletes[i].is_empty() || !ft_inserts[i].is_empty() {
+                        let mut ft = PersistentFtKv {
+                            pager: &mut op,
+                            root: idx_roots[i],
+                        };
+                        for (old_loc, old_row) in &ft_deletes[i] {
+                            fulltext::delete_doc(&mut ft, idx_def, old_loc, old_row)?;
+                        }
+                        for (new_loc, new_row) in &ft_inserts[i] {
+                            fulltext::insert_doc(&mut ft, idx_def, new_loc, new_row)?;
+                        }
+                        idx_roots[i] = ft.root;
+                    }
+                    continue;
+                }
                 for old_sk in &idx_deletes[i] {
                     let (new_ir, _) = BTree::delete(&mut op, idx_roots[i], old_sk)?;
                     idx_roots[i] = new_ir;
@@ -4765,6 +4975,12 @@ impl PersistentStore {
                 };
                 for (i, idx_def) in entry.schema.indexes.iter().enumerate() {
                     if idx_def.is_fulltext() {
+                        let mut ft = PersistentFtKv {
+                            pager: &mut op,
+                            root: idx_roots[i],
+                        };
+                        fulltext::delete_doc(&mut ft, idx_def, primary_key, old_row)?;
+                        idx_roots[i] = ft.root;
                         continue;
                     }
                     let (old_sk, _, _) = build_secondary_index_key_for_def(
@@ -5463,7 +5679,13 @@ impl PersistentStore {
                         });
                     }
                 }
-                if istats.entry_count != primary_count {
+                if idx.is_fulltext() {
+                    let mut ft = PersistentFtKv {
+                        pager: &mut self.pager,
+                        root: idx.root_page_id,
+                    };
+                    fulltext::verify_fulltext_index_invariants(&mut ft, &idx.name, primary_count)?;
+                } else if istats.entry_count != primary_count {
                     return Err(StorageError::CorruptPage {
                         page_id: idx.root_page_id,
                         reason: format!(

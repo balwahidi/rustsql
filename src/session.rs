@@ -391,6 +391,9 @@ fn collect_expr_table_refs_scoped<'a>(
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
+        ExprKind::MatchAgainst { query, .. } => {
+            collect_expr_table_refs_scoped(query, active_ctes, out);
+        }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -553,6 +556,7 @@ fn expr_has_window_or_distinct_agg(expr: &Expr<'_>) -> bool {
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. }
         | ExprKind::DefaultVal => false,
+        ExprKind::MatchAgainst { query, .. } => expr_has_window_or_distinct_agg(query),
         ExprKind::UserVar(_) | ExprKind::AssignUserVar { .. } => true,
         ExprKind::Window { .. } => true,
         ExprKind::Aggregate { distinct: true, .. } => true,
@@ -7309,7 +7313,11 @@ impl Session {
                     Value::Text(idx.name.clone()),
                     Value::BigInt((seq + 1) as i64),
                     col_name,
-                    Value::Text("A".to_owned()),
+                    if idx.is_fulltext() {
+                        Value::Null
+                    } else {
+                        Value::Text("A".to_owned())
+                    },
                     cardinality,
                     sub_part,
                     Value::Null,
@@ -14048,6 +14056,7 @@ fn expr_has_agg_or_window(expr: &Expr<'_>) -> bool {
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
+        ExprKind::MatchAgainst { query, .. } => expr_has_agg_or_window(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -14157,6 +14166,7 @@ fn collect_expr_subquery_table_refs<'a>(
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
+        ExprKind::MatchAgainst { query, .. } => collect_expr_subquery_table_refs(query, out),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -14372,6 +14382,15 @@ fn expr_references_any_qual(expr: &Expr<'_>, quals: &[String]) -> bool {
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
+        ExprKind::MatchAgainst { columns, query, .. } => {
+            columns.iter().any(|c| {
+                c.table.as_ref().is_some_and(|t| {
+                    quals
+                        .iter()
+                        .any(|q| q.eq_ignore_ascii_case(t.name.as_ref()))
+                })
+            }) || expr_references_any_qual(query, quals)
+        }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -14826,6 +14845,15 @@ fn rewrite_expr_for_view_ctx(
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => expr.kind,
+        ExprKind::MatchAgainst {
+            columns,
+            query,
+            mode,
+        } => ExprKind::MatchAgainst {
+            columns,
+            query: Box::new(rw(*query)?),
+            mode,
+        },
         ExprKind::UnaryPos(e) => ExprKind::UnaryPos(Box::new(rw(*e)?)),
         ExprKind::UnaryNeg(e) => ExprKind::UnaryNeg(Box::new(rw(*e)?)),
         ExprKind::UnaryBinary(e) => ExprKind::UnaryBinary(Box::new(rw(*e)?)),
@@ -17680,7 +17708,11 @@ fn build_information_schema_tables(
                     Value::Text(idx.name.clone()),
                     Value::BigInt((seq + 1) as i64),
                     col_name,
-                    Value::Text("A".to_owned()),
+                    if idx.is_fulltext() {
+                        Value::Null
+                    } else {
+                        Value::Text("A".to_owned())
+                    },
                     Value::BigInt(card as i64),
                     sub_part,
                     Value::Null,
@@ -18433,6 +18465,16 @@ fn validate_index_key_parts(
                             Some(ident.span),
                         ));
                     }
+                    if col_def
+                        .generated
+                        .as_ref()
+                        .is_some_and(|g| g.storage == GeneratedStorage::Virtual)
+                    {
+                        return Err(SqlError::generated_col_unsupported(
+                            "FULLTEXT index on virtual generated column",
+                            Some(ident.span),
+                        ));
+                    }
                     if prefix_len.is_some() {
                         return Err(SqlError::wrong_sub_part_key(Some(ident.span)));
                     }
@@ -18491,8 +18533,9 @@ fn validate_index_key_parts(
             } => {
                 first_span.get_or_insert(*span);
                 if kind == IndexKind::Fulltext {
-                    return Err(SqlError::unsupported(
-                        "Functional key parts are not supported in FULLTEXT indexes",
+                    return Err(SqlError::incorrect_usage(
+                        "FULLTEXT",
+                        "functional key part",
                         Some(*span),
                     ));
                 }
@@ -24655,6 +24698,9 @@ fn expr_references_proposed_col(
         | ExprKind::Exists { .. }
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId => false,
+        ExprKind::MatchAgainst { query, .. } => {
+            expr_references_proposed_col(query, schema, row_alias, col_idx)
+        }
         ExprKind::Column {
             schema: col_schema,
             table,
@@ -33797,6 +33843,7 @@ fn expr_contains_agg_or_window(expr: &Expr<'_>) -> bool {
         | ExprKind::Exists { .. }
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId => false,
+        ExprKind::MatchAgainst { query, .. } => expr_contains_agg_or_window(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -34934,6 +34981,7 @@ fn find_any_lock_in_expr(expr: &Expr<'_>) -> Option<SelectLockClause> {
         | ExprKind::UserVar(_)
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId => None,
+        ExprKind::MatchAgainst { query, .. } => find_any_lock_in_expr(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)

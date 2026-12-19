@@ -10,6 +10,7 @@ pub mod collation;
 pub mod error;
 pub mod exec;
 pub mod explain;
+pub mod fulltext;
 pub mod hash_join;
 pub mod json;
 pub mod lexer;

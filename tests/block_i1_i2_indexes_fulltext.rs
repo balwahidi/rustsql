@@ -11,8 +11,8 @@ use rustsql::storage::format::{
 };
 use rustsql::storage::wal::{WAL_HEADER_SIZE, WAL_VERSION};
 use rustsql::{
-    QueryOutput, ServerConfig, Session, Value, compute_table_digests, export_logical_sql,
-    import_logical_sql,
+    QueryOutput, ServerConfig, Session, SessionConfig, Value, compute_table_digests,
+    export_logical_sql, import_logical_sql,
 };
 
 const DB_FILE_NAME: &str = "rustsql.db";
@@ -965,4 +965,707 @@ fn catalog_v10_to_v11_upgrade_preserves_data() {
         let desc = query_rows(&mut s, "SHOW FULL COLUMNS FROM modern_v11");
         assert_eq!(val_to_string(&desc[2][8]), "twice");
     }
+}
+
+// ============================================================================
+// Block I2: FULLTEXT Inverted Indexes & MATCH ... AGAINST
+// ============================================================================
+
+fn run_fulltext_core_suite(s: &mut Session, label: &str) {
+    // Contextual keywords remain usable as unquoted identifiers.
+    exec_ok(
+        s,
+        "CREATE TABLE ctx_kw (id INT PRIMARY KEY, against INT, language INT, mode INT, boolean INT, expansion INT)",
+    );
+    exec_ok(s, "DROP TABLE ctx_kw");
+
+    exec_ok(
+        s,
+        "CREATE TABLE articles (
+            id INT PRIMARY KEY,
+            title VARCHAR(200),
+            body TEXT,
+            cat VARCHAR(32),
+            FULLTEXT KEY ft_tb (title, body)
+        )",
+    );
+    exec_ok(
+        s,
+        "INSERT INTO articles (id, title, body) VALUES
+            (1, 'Rust Database', 'fast storage engine with rust transactions and rust indexes'),
+            (2, 'Cooking Pasta', 'boil water add the tomato sauce with basil'),
+            (3, 'Rust Search', 'fulltext inverted index for fast search queries'),
+            (4, 'Database Theory', 'relational algebra and transaction isolation'),
+            (5, 'Null Doc', NULL),
+            (6, 'the and for', 'is it to be or in on')",
+    );
+
+    // 1. NATURAL LANGUAGE MODE BM25 ranking + order-insensitive column match.
+    let rows = query_rows(
+        s,
+        "SELECT id, MATCH(body, title) AGAINST('rust') AS score
+         FROM articles
+         WHERE MATCH(title, body) AGAINST('rust')
+         ORDER BY score DESC",
+    );
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|r| match r[0] {
+            Value::Int(i) => i64::from(i),
+            _ => panic!("expected int id in {label}"),
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec![1, 3],
+        "{label}: rust should rank doc 1 above doc 3"
+    );
+    let s1 = match rows[0][1] {
+        Value::Float(f) => f,
+        _ => panic!("expected float score in {label}"),
+    };
+    let s3 = match rows[1][1] {
+        Value::Float(f) => f,
+        _ => panic!("expected float score in {label}"),
+    };
+    assert!(
+        s1 > s3 && s3 > 0.0,
+        "{label}: expected s1 ({s1}) > s3 ({s3}) > 0"
+    );
+
+    // 2. Stopwords & short tokens (< 3 chars) produce 0 matches.
+    let sw = query_rows(
+        s,
+        "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('the to is a of')",
+    );
+    assert!(
+        sw.is_empty(),
+        "{label}: stopword-only query must match 0 rows"
+    );
+
+    // 3. NULL query returns NULL (falsy in WHERE).
+    assert_eq!(
+        query_scalar(
+            s,
+            "SELECT MATCH(title, body) AGAINST(NULL) FROM articles WHERE id = 1"
+        ),
+        Value::Null,
+        "{label}"
+    );
+    assert!(
+        query_rows(
+            s,
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST(NULL)"
+        )
+        .is_empty(),
+        "{label}"
+    );
+
+    // 4. Prepared statement parameter (`AGAINST (?)`).
+    let prep_rows = match s
+        .execute_with_params(
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST (?) ORDER BY id",
+            &[Value::Text("inverted".to_owned())],
+        )
+        .unwrap()
+    {
+        QueryOutput::Rows { rows, .. } => rows,
+        QueryOutput::Exec { .. } => panic!("expected Rows"),
+    };
+    assert_eq!(prep_rows, vec![vec![Value::Int(3)]], "{label}");
+    let prep_null = match s
+        .execute_with_params(
+            "SELECT MATCH(title, body) AGAINST (?) FROM articles WHERE id = 1",
+            &[Value::Null],
+        )
+        .unwrap()
+    {
+        QueryOutput::Rows { rows, .. } => rows,
+        QueryOutput::Exec { .. } => panic!("expected Rows"),
+    };
+    assert_eq!(prep_null, vec![vec![Value::Null]], "{label}");
+
+    // 5. QUERY EXPANSION finds doc 4 ("transaction"/"database") from doc 1's pass-1 terms!
+    let qe_rows = query_rows(
+        s,
+        "SELECT id FROM articles
+         WHERE MATCH(title, body) AGAINST('rust' IN NATURAL LANGUAGE MODE WITH QUERY EXPANSION)
+         ORDER BY id",
+    );
+    let qe_ids: Vec<i64> = qe_rows
+        .iter()
+        .map(|r| match r[0] {
+            Value::Int(i) => i64::from(i),
+            _ => panic!("expected int"),
+        })
+        .collect();
+    assert!(
+        qe_ids.contains(&1) && qe_ids.contains(&3) && qe_ids.contains(&4),
+        "{label}: qe_ids={qe_ids:?}"
+    );
+    assert!(
+        !qe_ids.contains(&2),
+        "{label}: cooking doc must not match QE"
+    );
+
+    // 6. BOOLEAN MODE: +word, -word, word*, "exact phrase" (no cross-column match!), +"phrase", -"phrase", prohibited-only.
+    let bm_req = query_rows(
+        s,
+        "SELECT id FROM articles
+         WHERE MATCH(title, body) AGAINST('+rust -inverted' IN BOOLEAN MODE)
+         ORDER BY id",
+    );
+    assert_eq!(bm_req, vec![vec![Value::Int(1)]], "{label}");
+
+    let bm_wild = query_rows(
+        s,
+        "SELECT id FROM articles
+         WHERE MATCH(title, body) AGAINST('+transact*' IN BOOLEAN MODE)
+         ORDER BY id",
+    );
+    assert_eq!(
+        bm_wild,
+        vec![vec![Value::Int(1)], vec![Value::Int(4)]],
+        "{label}"
+    );
+
+    // Cross-column phrase check: doc 1 has title='Rust Database', body='fast storage...'
+    // -> `"database fast"` spans title->body and MUST NOT match doc 1!
+    let bm_cross = query_rows(
+        s,
+        "SELECT id FROM articles
+         WHERE MATCH(title, body) AGAINST('\"database fast\"' IN BOOLEAN MODE)",
+    );
+    assert!(
+        bm_cross.is_empty(),
+        "{label}: cross-column phrase must not match: {bm_cross:?}"
+    );
+
+    let bm_phrase = query_rows(
+        s,
+        "SELECT id FROM articles
+         WHERE MATCH(title, body) AGAINST('+\"storage engine\"' IN BOOLEAN MODE)",
+    );
+    assert_eq!(bm_phrase, vec![vec![Value::Int(1)]], "{label}");
+
+    let bm_neg_phrase = query_rows(
+        s,
+        "SELECT id FROM articles
+         WHERE MATCH(title, body) AGAINST('+fast -\"storage engine\"' IN BOOLEAN MODE)",
+    );
+    assert_eq!(bm_neg_phrase, vec![vec![Value::Int(3)]], "{label}");
+
+    let bm_only_neg = query_rows(
+        s,
+        "SELECT id FROM articles
+         WHERE MATCH(title, body) AGAINST('-rust' IN BOOLEAN MODE)",
+    );
+    assert!(
+        bm_only_neg.is_empty(),
+        "{label}: prohibited-only query must return empty"
+    );
+
+    // 7. EXPLAIN reports type='fulltext', key='ft_tb', possible_keys contains 'ft_tb'.
+    let exp_trad = query_rows(
+        s,
+        "EXPLAIN SELECT id FROM articles WHERE MATCH(title, body) AGAINST('rust')",
+    );
+    assert_eq!(
+        val_to_string(&exp_trad[0][3]),
+        "fulltext",
+        "{label}: {exp_trad:?}"
+    );
+    assert!(
+        val_to_string(&exp_trad[0][4]).contains("ft_tb"),
+        "{label}: {exp_trad:?}"
+    );
+    assert_eq!(
+        val_to_string(&exp_trad[0][5]),
+        "ft_tb",
+        "{label}: {exp_trad:?}"
+    );
+
+    let exp_tree = explain_text(
+        s,
+        "EXPLAIN FORMAT=TREE SELECT id FROM articles WHERE MATCH(title, body) AGAINST('rust' IN BOOLEAN MODE)",
+    );
+    assert!(
+        exp_tree.contains("Fulltext index search") && exp_tree.contains("ft_tb"),
+        "{label}: {exp_tree}"
+    );
+
+    let exp_json = explain_text(
+        s,
+        "EXPLAIN FORMAT=JSON SELECT id FROM articles WHERE MATCH(title, body) AGAINST('rust')",
+    );
+    assert!(
+        exp_json.contains("\"access_type\": \"fulltext\"") && exp_json.contains("ft_tb"),
+        "{label}: {exp_json}"
+    );
+
+    // 8. JOINs, CTEs, subqueries.
+    exec_ok(
+        s,
+        "CREATE TABLE authors (id INT PRIMARY KEY, name VARCHAR(64))",
+    );
+    exec_ok(s, "INSERT INTO authors VALUES (1, 'Alice'), (3, 'Bob')");
+    let joined = query_rows(
+        s,
+        "SELECT a.name FROM articles d JOIN authors a ON d.id = a.id
+         WHERE MATCH(d.title, d.body) AGAINST('rust')
+         ORDER BY a.name",
+    );
+    assert_eq!(
+        joined,
+        vec![
+            vec![Value::Text("Alice".to_owned())],
+            vec![Value::Text("Bob".to_owned())]
+        ],
+        "{label}"
+    );
+    let cte = query_rows(
+        s,
+        "WITH hits AS (SELECT id FROM articles WHERE MATCH(title, body) AGAINST('inverted'))
+         SELECT id FROM hits",
+    );
+    assert_eq!(cte, vec![vec![Value::Int(3)]], "{label}");
+
+    // 9. Incremental DML: UPDATE (indexed col, non-indexed col, PK change), REPLACE, UPSERT, DELETE.
+    exec_ok(s, "UPDATE articles SET cat = 'tech' WHERE id = 1"); // non-indexed no-op
+    exec_ok(
+        s,
+        "UPDATE articles SET body = 'completely different astronomy galaxy' WHERE id = 3",
+    );
+    let after_upd = query_rows(
+        s,
+        "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('galaxy')",
+    );
+    assert_eq!(after_upd, vec![vec![Value::Int(3)]], "{label}");
+    let old_gone = query_rows(
+        s,
+        "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('inverted')",
+    );
+    assert!(old_gone.is_empty(), "{label}");
+
+    // PK update on clustered table updates locator cleanly.
+    exec_ok(s, "UPDATE articles SET id = 30 WHERE id = 3");
+    assert_eq!(
+        query_rows(
+            s,
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('galaxy')"
+        ),
+        vec![vec![Value::Int(30)]],
+        "{label}"
+    );
+
+    exec_ok(
+        s,
+        "REPLACE INTO articles VALUES (30, 'Replaced', 'quantum mechanics waves', 'sci')",
+    );
+    assert!(
+        query_rows(
+            s,
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('galaxy')"
+        )
+        .is_empty(),
+        "{label}"
+    );
+    assert_eq!(
+        query_rows(
+            s,
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('quantum')"
+        ),
+        vec![vec![Value::Int(30)]],
+        "{label}"
+    );
+
+    exec_ok(
+        s,
+        "INSERT INTO articles VALUES (30, 'Upsert', 'volcano magma lava', 'geo')
+         ON DUPLICATE KEY UPDATE title = 'Upsert', body = 'volcano magma lava'",
+    );
+    assert!(
+        query_rows(
+            s,
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('quantum')"
+        )
+        .is_empty(),
+        "{label}"
+    );
+    assert_eq!(
+        query_rows(
+            s,
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('volcano')"
+        ),
+        vec![vec![Value::Int(30)]],
+        "{label}"
+    );
+
+    exec_ok(s, "DELETE FROM articles WHERE id = 30");
+    assert!(
+        query_rows(
+            s,
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('volcano')"
+        )
+        .is_empty(),
+        "{label}"
+    );
+
+    // 10. Verify ANALYZE TABLE skips FULLTEXT cleanly, and metadata shows Index_type='FULLTEXT', Collation=NULL.
+    let _ = query_rows(s, "ANALYZE TABLE articles");
+    let show_idx = query_rows(s, "SHOW INDEXES FROM articles");
+    let ft_idx_rows: Vec<&Vec<Value>> = show_idx
+        .iter()
+        .filter(|r| val_to_string(&r[2]) == "ft_tb")
+        .collect();
+    assert_eq!(ft_idx_rows.len(), 2, "{label}: {show_idx:?}");
+    for r in ft_idx_rows {
+        assert_eq!(r[5], Value::Null, "{label}: Collation must be NULL: {r:?}");
+        assert_eq!(
+            val_to_string(&r[10]),
+            "FULLTEXT",
+            "{label}: Index_type: {r:?}"
+        );
+    }
+    let is_stats = query_rows(
+        s,
+        "SELECT INDEX_TYPE, COLLATION FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_NAME = 'articles' AND INDEX_NAME = 'ft_tb'",
+    );
+    assert_eq!(is_stats.len(), 2, "{label}");
+    for r in is_stats {
+        assert_eq!(r[0], Value::Text("FULLTEXT".to_owned()), "{label}");
+        assert_eq!(r[1], Value::Null, "{label}");
+    }
+    let create_ddl = val_to_string(&query_rows(s, "SHOW CREATE TABLE articles")[0][1]);
+    assert!(
+        create_ddl.contains("FULLTEXT KEY `ft_tb`"),
+        "{label}: {create_ddl}"
+    );
+
+    // 11. Single-row table BM25 score strictly > 0.
+    exec_ok(s, "CREATE TABLE solo (id INT PRIMARY KEY, body TEXT)");
+    exec_ok(
+        s,
+        "INSERT INTO solo VALUES (1, 'singleton rustacean document')",
+    );
+    // Create FULLTEXT index on an already-populated table!
+    exec_ok(s, "CREATE FULLTEXT INDEX ft_solo ON solo (body)");
+    let solo_score = query_scalar(
+        s,
+        "SELECT MATCH(body) AGAINST('rustacean') FROM solo WHERE id = 1",
+    );
+    match solo_score {
+        Value::Float(f) => assert!(f > 0.0, "{label}: single-row score must be > 0, got {f}"),
+        other => panic!("{label}: expected Float score, got {other:?}"),
+    }
+
+    // 12. ALTER TABLE ADD FULLTEXT, TRUNCATE, DROP INDEX.
+    exec_ok(
+        s,
+        "CREATE TABLE alt_ft (id INT PRIMARY KEY, note VARCHAR(100))",
+    );
+    exec_ok(
+        s,
+        "INSERT INTO alt_ft VALUES (1, 'hello nebula'), (2, 'hello galaxy')",
+    );
+    exec_ok(s, "ALTER TABLE alt_ft ADD FULLTEXT KEY ft_note (note)");
+    assert_eq!(
+        query_rows(
+            s,
+            "SELECT id FROM alt_ft WHERE MATCH(note) AGAINST('nebula')"
+        ),
+        vec![vec![Value::Int(1)]],
+        "{label}"
+    );
+    exec_ok(s, "TRUNCATE TABLE alt_ft");
+    assert!(
+        query_rows(
+            s,
+            "SELECT id FROM alt_ft WHERE MATCH(note) AGAINST('nebula')"
+        )
+        .is_empty(),
+        "{label}"
+    );
+    exec_ok(s, "DROP INDEX ft_note ON alt_ft");
+    assert_err_code(
+        s,
+        "SELECT id FROM alt_ft WHERE MATCH(note) AGAINST('nebula')",
+        1191,
+    );
+
+    // 13. Verify integrity on persistent catalogs.
+    let _ = s
+        .with_catalog_mut(|c| c.verify_integrity().map_err(rustsql::SqlError::from))
+        .unwrap();
+
+    // Clean up for potential re-run or dump checks.
+    exec_ok(s, "DROP TABLE authors");
+    exec_ok(s, "DROP TABLE alt_ft");
+}
+
+#[test]
+fn fulltext_all_four_backends() {
+    // Backend 1: InMemory
+    let mut mem = Session::new();
+    run_fulltext_core_suite(&mut mem, "in_memory");
+
+    // Backend 2: Persistent (+ reopen)
+    let dir_p = TempDirGuard::new("ft_persistent");
+    {
+        let mut p = Session::open(dir_p.path()).unwrap();
+        run_fulltext_core_suite(&mut p, "persistent");
+        p.flush().unwrap();
+        let stats = p
+            .with_catalog_mut(|c| c.verify_integrity().map_err(rustsql::SqlError::from))
+            .unwrap()
+            .expect("persistent stats");
+        assert!(stats.index_stats["articles"].contains_key("ft_tb"));
+    }
+    {
+        let mut p2 = Session::open(dir_p.path()).unwrap();
+        assert_eq!(
+            query_rows(
+                &mut p2,
+                "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('rust')"
+            ),
+            vec![vec![Value::Int(1)]],
+            "reopened persistent FULLTEXT search"
+        );
+        let _ = p2
+            .with_catalog_mut(|c| c.verify_integrity().map_err(rustsql::SqlError::from))
+            .unwrap();
+    }
+
+    // Backend 3: Concurrent InMemory
+    let sc_mem = rustsql::SharedCatalog::new();
+    let mut cm = Session::with_shared_catalog(SessionConfig::default(), sc_mem);
+    run_fulltext_core_suite(&mut cm, "concurrent_in_memory");
+
+    // Backend 4: Concurrent Persistent
+    let dir_cp = TempDirGuard::new("ft_concurrent_persistent");
+    let sc_p = rustsql::SharedCatalog::open(dir_cp.path()).unwrap();
+    let mut cp = Session::with_shared_catalog(SessionConfig::default(), sc_p.clone());
+    run_fulltext_core_suite(&mut cp, "concurrent_persistent");
+    cp.flush().unwrap();
+    drop(cp);
+    drop(sc_p);
+    let mut cp_reopen = Session::open(dir_cp.path()).unwrap();
+    assert_eq!(
+        query_rows(
+            &mut cp_reopen,
+            "SELECT id FROM articles WHERE MATCH(title, body) AGAINST('rust')"
+        ),
+        vec![vec![Value::Int(1)]],
+        "reopened concurrent persistent FULLTEXT search"
+    );
+}
+
+#[test]
+fn fulltext_errors_and_restrictions() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE t (
+            id INT PRIMARY KEY,
+            title VARCHAR(64),
+            body TEXT,
+            bin_col VARBINARY(64),
+            blob_col BLOB,
+            vgen VARCHAR(64) AS (UPPER(title)) VIRTUAL,
+            sgen VARCHAR(64) AS (UPPER(title)) STORED,
+            FULLTEXT KEY ft_tb (title, body)
+        )",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE other (id INT PRIMARY KEY, note TEXT, FULLTEXT (note))",
+    );
+    exec_ok(&mut s, "CREATE VIEW v_t AS SELECT id, title, body FROM t");
+
+    // 1191: subset, cross-table, view, missing index.
+    assert_err_code(
+        &mut s,
+        "SELECT id FROM t WHERE MATCH(title) AGAINST('x')",
+        1191,
+    );
+    assert_err_code(
+        &mut s,
+        "SELECT t.id FROM t JOIN other ON t.id = other.id WHERE MATCH(t.title, other.note) AGAINST('x')",
+        1191,
+    );
+    assert_err_code(
+        &mut s,
+        "SELECT id FROM v_t WHERE MATCH(title, body) AGAINST('x')",
+        1191,
+    );
+    assert_err_code(&mut s, "SELECT MATCH(title, body) AGAINST('x')", 1191);
+
+    // 1283: non-string columns.
+    assert_err_code(&mut s, "CREATE FULLTEXT INDEX ft_id ON t (id)", 1283);
+    assert_err_code(&mut s, "CREATE FULLTEXT INDEX ft_bin ON t (bin_col)", 1283);
+    assert_err_code(
+        &mut s,
+        "CREATE FULLTEXT INDEX ft_blob ON t (blob_col)",
+        1283,
+    );
+
+    // 3106: VIRTUAL generated column rejected in FULLTEXT; STORED allowed.
+    assert_err_code(&mut s, "CREATE FULLTEXT INDEX ft_vgen ON t (vgen)", 3106);
+    exec_ok(&mut s, "CREATE FULLTEXT INDEX ft_sgen ON t (sgen)");
+    exec_ok(
+        &mut s,
+        "INSERT INTO t (id, title, body) VALUES (1, 'hello', 'world')",
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT id FROM t WHERE MATCH(sgen) AGAINST('hello')"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+
+    // 1221: UNIQUE FULLTEXT, FULLTEXT UNIQUE, functional key part on FULLTEXT.
+    assert_err_code(
+        &mut s,
+        "CREATE UNIQUE FULLTEXT INDEX bad1 ON t (body)",
+        1221,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE FULLTEXT UNIQUE INDEX bad2 ON t (body)",
+        1221,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad3 (id INT PRIMARY KEY, body TEXT, UNIQUE FULLTEXT (body))",
+        1221,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE FULLTEXT INDEX bad4 ON t ((LOWER(body)))",
+        1221,
+    );
+
+    // 1089: prefix length rejected on FULLTEXT.
+    assert_err_code(&mut s, "CREATE FULLTEXT INDEX bad5 ON t (body(10))", 1089);
+
+    // MATCH disallowed in generated columns (3102), functional indexes (3758), CHECK (3814).
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE gbad (id INT PRIMARY KEY, body TEXT, FULLTEXT (body), s DOUBLE AS (MATCH(body) AGAINST('x')) STORED)",
+        3102,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE INDEX fbad ON t ((MATCH(title, body) AGAINST('x')))",
+        3758,
+    );
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE cbad (id INT PRIMARY KEY, body TEXT, CHECK (MATCH(body) AGAINST('x') > 0))",
+        3814,
+    );
+
+    // View (1347) and virtual schema (1044) rejected for CREATE FULLTEXT INDEX.
+    assert_err_code(&mut s, "CREATE FULLTEXT INDEX bad_v ON v_t (title)", 1347);
+    assert_err_code(
+        &mut s,
+        "CREATE FULLTEXT INDEX bad_is ON information_schema.tables (table_name)",
+        1044,
+    );
+
+    // super_read_only (1290) blocks even SUPER; read_only alone allows SUPER in MySQL 8.4.
+    exec_ok(&mut s, "SET GLOBAL super_read_only = 1");
+    assert_err_code(&mut s, "CREATE FULLTEXT INDEX bad_ro ON other (note)", 1290);
+    exec_ok(&mut s, "SET GLOBAL super_read_only = 0");
+    exec_ok(&mut s, "SET GLOBAL read_only = 0");
+}
+
+#[test]
+fn fulltext_mvcc_snapshot_isolation_and_dump_roundtrip() {
+    let dir = TempDirGuard::new("ft_mvcc");
+    let sc = rustsql::SharedCatalog::open(dir.path()).unwrap();
+    let mut writer = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    let mut reader = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+
+    exec_ok(
+        &mut writer,
+        "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT, FULLTEXT KEY ft_b (body))",
+    );
+    exec_ok(
+        &mut writer,
+        "INSERT INTO docs VALUES (1, 'alpha beta'), (2, 'gamma delta')",
+    );
+
+    // Reader takes REPEATABLE READ snapshot.
+    exec_ok(&mut reader, "BEGIN");
+    assert_eq!(
+        query_rows(
+            &mut reader,
+            "SELECT id FROM docs WHERE MATCH(body) AGAINST('alpha')"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+
+    // Writer inserts doc 3 and deletes doc 1 (uncommitted).
+    exec_ok(&mut writer, "BEGIN");
+    exec_ok(&mut writer, "INSERT INTO docs VALUES (3, 'alpha omega')");
+    exec_ok(&mut writer, "DELETE FROM docs WHERE id = 1");
+
+    // Writer sees its own uncommitted changes immediately!
+    assert_eq!(
+        query_rows(
+            &mut writer,
+            "SELECT id FROM docs WHERE MATCH(body) AGAINST('alpha')"
+        ),
+        vec![vec![Value::Int(3)]]
+    );
+    // Reader MUST NOT see writer's uncommitted insert or delete!
+    assert_eq!(
+        query_rows(
+            &mut reader,
+            "SELECT id FROM docs WHERE MATCH(body) AGAINST('alpha')"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+
+    // Even after writer COMMITs, reader's existing snapshot stays isolated!
+    exec_ok(&mut writer, "COMMIT");
+    assert_eq!(
+        query_rows(
+            &mut reader,
+            "SELECT id FROM docs WHERE MATCH(body) AGAINST('alpha')"
+        ),
+        vec![vec![Value::Int(1)]]
+    );
+    exec_ok(&mut reader, "COMMIT");
+    // After reader starts fresh read, it sees committed state (doc 3 only).
+    assert_eq!(
+        query_rows(
+            &mut reader,
+            "SELECT id FROM docs WHERE MATCH(body) AGAINST('alpha')"
+        ),
+        vec![vec![Value::Int(3)]]
+    );
+
+    // Logical dump/import round-trip preserves FULLTEXT index & identical digests.
+    let dump_sql = writer.with_catalog_mut(export_logical_sql).unwrap();
+    assert!(
+        dump_sql.contains("CREATE FULLTEXT INDEX"),
+        "dump={dump_sql}"
+    );
+    let pre_digests = writer.with_catalog_mut(compute_table_digests).unwrap();
+    let dir2 = TempDirGuard::new("ft_dump_dst");
+    let mut dst = Session::open(dir2.path()).unwrap();
+    import_logical_sql(&mut dst, &dump_sql).unwrap();
+    let post_digests = dst.with_catalog_mut(compute_table_digests).unwrap();
+    assert_eq!(pre_digests, post_digests);
+    assert_eq!(
+        query_rows(
+            &mut dst,
+            "SELECT id FROM docs WHERE MATCH(body) AGAINST('omega')"
+        ),
+        vec![vec![Value::Int(3)]]
+    );
 }

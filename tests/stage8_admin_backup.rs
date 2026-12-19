@@ -831,7 +831,7 @@ fn logical_dump_import_roundtrip_and_unsupported_clause_rejection() {
 CREATE TABLE should_not_exist (id INT PRIMARY KEY);\n\
 /*!50003 SET @OLD_SQL_MODE=@@SQL_MODE */;\n\
 LOCK TABLES `should_not_exist` WRITE;\n\
-CREATE TABLE legacy (id INT PRIMARY KEY, body VARCHAR(64), FULLTEXT KEY ft_body (body)) ENGINE=MyISAM;\n\
+CREATE TABLE legacy (id INT PRIMARY KEY, body VARCHAR(64), SPATIAL KEY sp_body (body)) ENGINE=MyISAM;\n\
 CREATE TRIGGER trg_audit AFTER INSERT ON should_not_exist FOR EACH ROW INSERT INTO legacy VALUES (1, 'x');\n\
 ALTER VIEW v_legacy AS SELECT id FROM legacy;\n\
 CREATE PROCEDURE sp_noop() BEGIN END;\n\
@@ -848,7 +848,7 @@ CREATE TABLE geo (id INT PRIMARY KEY, g VARCHAR(16), SPATIAL INDEX sp_g (g)) PAR
         .collect();
     assert!(clauses.contains(&("/*!...*/", 2)), "clauses={clauses:?}");
     assert!(clauses.contains(&("LOCK TABLES", 3)), "clauses={clauses:?}");
-    assert!(clauses.contains(&("FULLTEXT", 4)), "clauses={clauses:?}");
+    assert!(clauses.contains(&("SPATIAL", 4)), "clauses={clauses:?}");
     assert!(
         clauses.contains(&("ENGINE=MyISAM", 4)),
         "clauses={clauses:?}"

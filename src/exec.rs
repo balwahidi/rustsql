@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use crate::ast::{
-    AggFunc, BinaryOp, CastType, CteDef, ExplainFormat, ExplainOptions, Expr, ExprKind, Ident,
-    IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody, SelectProjectionItem, SelectStmt,
-    SetOpKind, SetOpQuery, SortDirection, SubqueryQuantifier, SysVarScope, TableRef, TableSource,
-    WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc,
+    AggFunc, BinaryOp, CastType, ColumnRefAst, CteDef, ExplainFormat, ExplainOptions, Expr,
+    ExprKind, FulltextMode, Ident, IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody,
+    SelectProjectionItem, SelectStmt, SetOpKind, SetOpQuery, SortDirection, SubqueryQuantifier,
+    SysVarScope, TableRef, TableSource, WindowFrame, WindowFrameBound, WindowFrameOffset,
+    WindowFrameUnit, WindowFunc,
 };
 use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, IndexKeyPart, Table, TableSchema, ViewDef,
@@ -24,6 +25,7 @@ use crate::explain::{
     JoinExecTelemetry, OpTiming, PlanNode, QueryExecTelemetry, duration_ms, render_explain_json,
     render_explain_tree,
 };
+use crate::fulltext::{self, FtMvccOverlay};
 use crate::hash_join::{
     HashJoinDomain, HashJoinTable, hash_join_domain_with_collations, should_use_top_k,
     top_k_sort_in_place,
@@ -1429,6 +1431,121 @@ impl<'a> QueryStore<'a> {
         self.full_scan_projected(name, None, None, None)
     }
 
+    pub(crate) fn eval_fulltext_for_table(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        query: &str,
+        mode: FulltextMode,
+    ) -> Result<Vec<fulltext::FulltextHit>, SqlError> {
+        let change_flags = self.snapshot_change_flags(name)?;
+        if let Some((table_id, has_local, has_hist, snap)) = change_flags
+            && (has_local || has_hist)
+            && let Some((_, schema, layout_mode, _)) = self.snapshot_table_meta(name)?
+        {
+            let needs_pk_rekey = schema.has_pk() && layout_mode == TableLayoutMode::RowId;
+            let mut raw_delta: BTreeMap<Vec<u8>, Option<Vec<Value>>> = BTreeMap::new();
+            let mut push_entry = |k: Vec<u8>, val: Option<Vec<Value>>| -> Result<(), SqlError> {
+                let loc = if needs_pk_rekey {
+                    let mapped = match self {
+                        Self::Persistent { store, overlay, .. } => store
+                            .lookup_pk_map_row_id(name, *overlay, &k)
+                            .map_err(SqlError::from)?,
+                        Self::InMemory { tables, .. } => tables
+                            .get(name)
+                            .and_then(|t| t.pk_map.as_ref())
+                            .and_then(|m| m.get(&k))
+                            .map(|r| r.to_vec()),
+                    };
+                    mapped.unwrap_or_else(|| {
+                        let mut synth = Vec::with_capacity(1 + k.len());
+                        synth.push(0xFF);
+                        synth.extend_from_slice(&k);
+                        synth
+                    })
+                } else {
+                    k
+                };
+                raw_delta.insert(loc, val);
+                Ok(())
+            };
+            if has_hist {
+                for (k, opt_row) in snap.mvcc.historical_table_delta(table_id, snap.snap_seq) {
+                    push_entry(k, opt_row)?;
+                }
+            }
+            if has_local
+                && let Some(wb) = snap.write_buf
+                && let Some(muts) = wb.table_mutations(table_id)
+            {
+                for (k, m) in muts {
+                    match m {
+                        RowMutation::Upsert { row, .. } => {
+                            push_entry(k.clone(), Some(row.clone()))?;
+                        }
+                        RowMutation::Delete => {
+                            push_entry(k.clone(), None)?;
+                        }
+                    }
+                }
+            }
+            let idx_ref = &schema.indexes[idx_pos];
+            let ov = FtMvccOverlay::from_raw_delta(idx_ref, raw_delta);
+            return match self {
+                Self::Persistent { store, overlay, .. } => store
+                    .eval_fulltext_committed(name, *overlay, idx_pos, query, mode, Some(&ov))
+                    .map_err(SqlError::from),
+                Self::InMemory { tables, .. } => {
+                    let tbl = tables
+                        .get(name)
+                        .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                    tbl.eval_fulltext(idx_pos, query, mode, Some(&ov))
+                        .map_err(SqlError::from)
+                }
+            };
+        }
+        match self {
+            Self::Persistent { store, overlay, .. } => store
+                .eval_fulltext_committed(name, *overlay, idx_pos, query, mode, None)
+                .map_err(SqlError::from),
+            Self::InMemory { tables, .. } => {
+                let tbl = tables
+                    .get(name)
+                    .ok_or_else(|| SqlError::unknown_table(name, None))?;
+                tbl.eval_fulltext(idx_pos, query, mode, None)
+                    .map_err(SqlError::from)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fulltext_scan_projected(
+        &mut self,
+        name: &str,
+        idx_pos: usize,
+        query: &str,
+        mode: FulltextMode,
+        _needed_mask: Option<u64>,
+        filter: Option<RowColFilter>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>, SqlError> {
+        let mut matched = self.eval_fulltext_for_table(name, idx_pos, query, mode)?;
+        matched.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let mut out = Vec::with_capacity(matched.len());
+        for (_, row, _) in matched {
+            if !row_matches_col_filter(&row, filter) {
+                continue;
+            }
+            out.push(row);
+            if let Some(lim) = limit
+                && out.len() >= lim
+            {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     fn full_scan_projected(
         &mut self,
         name: &str,
@@ -2638,6 +2755,13 @@ enum CachedSubquery {
     Scalar(Value),
     Exists(bool),
     InSet(CachedInSet),
+    Fulltext {
+        table_idx: usize,
+        idx_pos: usize,
+        mode: FulltextMode,
+        query_str: String,
+        scores_by_doc: HashMap<Vec<Option<String>>, f64>,
+    },
 }
 
 /// Mutable execution context threaded into expression evaluation for subquery execution and
@@ -6089,6 +6213,7 @@ pub fn expr_has_subquery(expr: &Expr<'_>) -> bool {
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
+        ExprKind::MatchAgainst { .. } => true,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -6176,6 +6301,7 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
+        ExprKind::MatchAgainst { query, .. } => expr_has_any_column(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -6250,6 +6376,7 @@ fn expr_has_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
+        ExprKind::MatchAgainst { query, .. } => expr_has_aggregate(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -6331,6 +6458,7 @@ fn expr_has_window(expr: &Expr<'_>) -> bool {
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
+        ExprKind::MatchAgainst { query, .. } => expr_has_window(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -6417,6 +6545,7 @@ fn expr_has_distinct_aggregate(expr: &Expr<'_>) -> bool {
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
+        ExprKind::MatchAgainst { query, .. } => expr_has_distinct_aggregate(query),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -6558,6 +6687,7 @@ fn expr_has_user_var_assign(expr: &Expr<'_>) -> bool {
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
+        ExprKind::MatchAgainst { query, .. } => expr_has_user_var_assign(query),
         ExprKind::ScalarSubquery(q) | ExprKind::Exists { query: q, .. } => {
             query_body_has_user_var_assign(q)
         }
@@ -6853,6 +6983,17 @@ fn format_expr_brief(expr: &Expr<'_>, scope: Option<&QueryScope>) -> String {
         ExprKind::CurrentUser => "current_user()".to_owned(),
         ExprKind::ConnectionId => "connection_id()".to_owned(),
         ExprKind::DefaultVal => "DEFAULT".to_owned(),
+        ExprKind::MatchAgainst { columns, query, .. } => {
+            let cols = columns
+                .iter()
+                .map(|c| c.column.name.as_ref())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "match ({cols}) against ({})",
+                format_expr_brief(query, scope)
+            )
+        }
     }
 }
 
@@ -7030,6 +7171,48 @@ fn collect_expr_outer_table_refs_best_effort(
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
+        ExprKind::MatchAgainst { columns, query, .. } => {
+            for col_ref in columns {
+                if col_ref.schema.is_none()
+                    && let Some(ref t) = col_ref.table
+                    && local_aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(t.name.as_ref()))
+                {
+                    continue;
+                }
+                if let Ok(resolved) = scope.resolve_column_or_coalesced(
+                    col_ref.schema.as_ref(),
+                    col_ref.table.as_ref(),
+                    &col_ref.column,
+                    "where clause",
+                ) {
+                    match resolved {
+                        ResolvedCol::Physical {
+                            table_idx,
+                            local_idx,
+                            ..
+                        } => {
+                            out_tables.insert(table_idx);
+                            out_cols.push((table_idx, local_idx));
+                        }
+                        ResolvedCol::Coalesced(cc_idx) => {
+                            for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                                out_tables.insert(ti);
+                                out_cols.push((ti, li));
+                            }
+                        }
+                    }
+                }
+            }
+            collect_expr_outer_table_refs_best_effort(
+                query,
+                scope,
+                local_aliases,
+                out_tables,
+                out_cols,
+            );
+        }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -7357,6 +7540,32 @@ fn collect_expr_table_refs(
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => Ok(()),
+        ExprKind::MatchAgainst { columns, query, .. } => {
+            for col_ref in columns {
+                match scope.resolve_column_or_coalesced(
+                    col_ref.schema.as_ref(),
+                    col_ref.table.as_ref(),
+                    &col_ref.column,
+                    "MATCH clause",
+                )? {
+                    ResolvedCol::Physical {
+                        table_idx,
+                        local_idx,
+                        ..
+                    } => {
+                        out_tables.insert(table_idx);
+                        out_cols.push((table_idx, local_idx));
+                    }
+                    ResolvedCol::Coalesced(cc_idx) => {
+                        for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                            out_tables.insert(ti);
+                            out_cols.push((ti, li));
+                        }
+                    }
+                }
+            }
+            collect_expr_table_refs(query, scope, out_tables, out_cols)
+        }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -7881,6 +8090,24 @@ fn validate_expr_full(
             "DEFAULT is only valid in INSERT VALUES or UPDATE SET",
             Some(expr.span),
         )),
+        ExprKind::MatchAgainst { columns, query, .. } => {
+            let _ = resolve_match_against_target(columns, scope, expr.span, context)?;
+            validate_expr_full(
+                query,
+                scope,
+                aliases,
+                store,
+                outer,
+                ctes,
+                ctx,
+                params,
+                context,
+                allow_aggregates,
+                allow_windows,
+                upsert_ctx,
+                depth,
+            )
+        }
         ExprKind::DecLit(raw) => {
             DecimalVal::parse_str(raw).map_err(|msg| {
                 SqlError::scalar_out_of_range(
@@ -9170,6 +9397,7 @@ fn infer_expr_type(
             "DEFAULT is only valid in INSERT VALUES or UPDATE SET",
             Some(expr.span),
         )),
+        ExprKind::MatchAgainst { .. } => Ok((ColumnType::Double, true)),
         ExprKind::Placeholder(idx) => {
             let val = params
                 .get(*idx)
@@ -12365,6 +12593,9 @@ fn collect_uncorrelated_in_expr(
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
+        ExprKind::MatchAgainst { query, .. } => {
+            collect_uncorrelated_in_expr(query, store, ctes, ctx, params, depth, out);
+        }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -15441,6 +15672,102 @@ fn eval_expr_with_upsert<'a>(
             "DEFAULT is only valid in INSERT VALUES or UPDATE SET",
             Some(expr.span),
         )),
+        ExprKind::MatchAgainst {
+            columns,
+            query,
+            mode,
+        } => {
+            let Some(scope_ref) = scope else {
+                return Err(SqlError::no_fulltext_index(Some(expr.span)));
+            };
+            let (table_idx, col_indices, idx_pos) =
+                resolve_match_against_target(columns, Some(scope_ref), expr.span, context)?;
+            let q_val = eval_expr_with_upsert(
+                query,
+                scope,
+                src,
+                aliases,
+                ctx,
+                params,
+                context,
+                upsert,
+                subq.as_deref_mut(),
+            )?;
+            if matches!(q_val, EvalValue::Null) {
+                return Ok(EvalValue::Null);
+            }
+            let query_str = match q_val.to_sql_value(query.span)? {
+                Value::Text(s) => s,
+                Value::Null => return Ok(EvalValue::Null),
+                other => other.to_string(),
+            };
+            let Some(sq) = subq else {
+                return Err(SqlError::unsupported(
+                    "MATCH ... AGAINST requires query execution context",
+                    Some(expr.span),
+                ));
+            };
+            let bt = &scope_ref.tables[table_idx];
+            let cache_key = (expr.span.start, expr.span.end);
+            let cache_hit = matches!(
+                sq.cache.get(&cache_key),
+                Some(CachedSubquery::Fulltext {
+                    table_idx: ct,
+                    idx_pos: ci,
+                    mode: cm,
+                    query_str: cq,
+                    ..
+                }) if *ct == table_idx && *ci == idx_pos && *cm == *mode && cq == &query_str
+            );
+            if !cache_hit {
+                let matched =
+                    sq.store
+                        .eval_fulltext_for_table(&bt.table_name, idx_pos, &query_str, *mode)?;
+                let mut scores_by_doc: HashMap<Vec<Option<String>>, f64> =
+                    HashMap::with_capacity(matched.len());
+                for (_, row, score) in matched {
+                    let key = col_indices
+                        .iter()
+                        .map(|&c| match row.get(c) {
+                            Some(Value::Text(s)) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    scores_by_doc.insert(key, score);
+                }
+                sq.cache.insert(
+                    cache_key,
+                    CachedSubquery::Fulltext {
+                        table_idx,
+                        idx_pos,
+                        mode: *mode,
+                        query_str: query_str.clone(),
+                        scores_by_doc,
+                    },
+                );
+            }
+            let Some(CachedSubquery::Fulltext { scores_by_doc, .. }) = sq.cache.get(&cache_key)
+            else {
+                unreachable!();
+            };
+            let doc_key: Vec<Option<String>> = col_indices
+                .iter()
+                .map(|&c| {
+                    let global = bt.col_offset + c;
+                    let val = match src.base() {
+                        BaseEvalSource::Row(r) => r.get(global),
+                        BaseEvalSource::Group(g) => g.first().and_then(|r| r.get(global)),
+                        BaseEvalSource::None => None,
+                    };
+                    match val {
+                        Some(Value::Text(s)) => Some(s.clone()),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let score = scores_by_doc.get(&doc_key).copied().unwrap_or(0.0);
+            Ok(EvalValue::Float(score))
+        }
         ExprKind::Placeholder(idx) => {
             let val = params
                 .get(*idx)
@@ -16954,7 +17281,120 @@ enum AccessMethod {
         idx_pos: usize,
     },
     CoveringPkScan,
+    Fulltext {
+        idx_pos: usize,
+        query: String,
+        mode: FulltextMode,
+    },
     FullScan,
+}
+
+fn resolve_match_against_target(
+    columns: &[ColumnRefAst<'_>],
+    scope: Option<&QueryScope>,
+    span: Span,
+    context: &str,
+) -> Result<(usize, Vec<usize>, usize), SqlError> {
+    let Some(scope) = scope else {
+        return Err(SqlError::no_fulltext_index(Some(span)));
+    };
+    if columns.is_empty() {
+        return Err(SqlError::no_fulltext_index(Some(span)));
+    }
+    let mut target_table_idx: Option<usize> = None;
+    let mut col_indices: Vec<usize> = Vec::with_capacity(columns.len());
+    for col_ref in columns {
+        let resolved = scope.resolve_column_or_coalesced(
+            col_ref.schema.as_ref(),
+            col_ref.table.as_ref(),
+            &col_ref.column,
+            context,
+        )?;
+        let ResolvedCol::Physical {
+            table_idx,
+            local_idx,
+            ..
+        } = resolved
+        else {
+            return Err(SqlError::no_fulltext_index(Some(span)));
+        };
+        match target_table_idx {
+            None => target_table_idx = Some(table_idx),
+            Some(prev) if prev != table_idx => {
+                return Err(SqlError::no_fulltext_index(Some(span)));
+            }
+            _ => {}
+        }
+        col_indices.push(local_idx);
+    }
+    let table_idx = target_table_idx.ok_or_else(|| SqlError::no_fulltext_index(Some(span)))?;
+    let bt = &scope.tables[table_idx];
+    if !bt.is_user_table() {
+        return Err(SqlError::no_fulltext_index(Some(span)));
+    }
+    let idx_pos = fulltext::find_matching_fulltext_index(&bt.schema, &col_indices)
+        .ok_or_else(|| SqlError::no_fulltext_index(Some(span)))?;
+    Ok((table_idx, col_indices, idx_pos))
+}
+
+fn extract_const_fulltext_query(expr: &Expr<'_>, params: &[Value]) -> Option<String> {
+    match &expr.kind {
+        ExprKind::StrLit(s) => Some(s.as_ref().to_owned()),
+        ExprKind::Placeholder(i) => match params.get(*i)? {
+            Value::Text(s) => Some(s.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_zero_numeric_expr(expr: &Expr<'_>) -> bool {
+    match &expr.kind {
+        ExprKind::IntLit(0) => true,
+        ExprKind::DecLit(s) => s.parse::<f64>().is_ok_and(|v| v == 0.0),
+        _ => false,
+    }
+}
+
+fn extract_fulltext_access(
+    expr: &Expr<'_>,
+    scope: &QueryScope,
+    table_idx: usize,
+    params: &[Value],
+) -> Option<(usize, String, FulltextMode)> {
+    match &expr.kind {
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => extract_fulltext_access(left, scope, table_idx, params)
+            .or_else(|| extract_fulltext_access(right, scope, table_idx, params)),
+        ExprKind::MatchAgainst {
+            columns,
+            query,
+            mode,
+        } => {
+            let (ti, _, idx_pos) =
+                resolve_match_against_target(columns, Some(scope), expr.span, "where clause")
+                    .ok()?;
+            if ti != table_idx {
+                return None;
+            }
+            let q = extract_const_fulltext_query(query, params)?;
+            Some((idx_pos, q, *mode))
+        }
+        ExprKind::Binary {
+            op: BinaryOp::Gt,
+            left,
+            right,
+        } if is_zero_numeric_expr(right) => extract_fulltext_access(left, scope, table_idx, params),
+        ExprKind::Binary {
+            op: BinaryOp::Lt,
+            left,
+            right,
+        } if is_zero_numeric_expr(left) => extract_fulltext_access(right, scope, table_idx, params),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -19076,6 +19516,27 @@ fn plan_base_table_at(
         }
     }
 
+    // 1b. Check for top-level MATCH(...) AGAINST(...) matching a FULLTEXT index on this table.
+    if let Some(w) = where_expr
+        && let Some((idx_pos, ft_query, ft_mode)) =
+            extract_fulltext_access(w, scope, table_idx, params)
+    {
+        let idx_name = bt.schema.indexes[idx_pos].name.clone();
+        possible_keys.push(idx_name);
+        let est = (total_rows_f * 0.1).max(1.0);
+        consider_cost(
+            1,
+            500,
+            est * 1.1 + INDEX_SCAN_OVERHEAD,
+            est,
+            AccessMethod::Fulltext {
+                idx_pos,
+                query: ft_query,
+                mode: ft_mode,
+            },
+        );
+    }
+
     // 2. Evaluate all secondary, unique, prefix, and functional indexes.
     for (idx_pos, idx) in bt.schema.indexes.iter().enumerate() {
         if idx.is_fulltext() {
@@ -19949,6 +20410,7 @@ fn expr_references_cte(expr: &Expr<'_>, target: &str) -> bool {
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
+        ExprKind::MatchAgainst { query, .. } => expr_references_cte(query, target),
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -22986,6 +23448,32 @@ fn record_expr_deps_with_aliases(
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => {}
+        ExprKind::MatchAgainst { columns, query, .. } => {
+            for col_ref in columns {
+                if let Ok(resolved) = scope.resolve_column_or_coalesced(
+                    col_ref.schema.as_ref(),
+                    col_ref.table.as_ref(),
+                    &col_ref.column,
+                    "MATCH clause",
+                ) {
+                    match resolved {
+                        ResolvedCol::Physical {
+                            table_idx: t_idx,
+                            local_idx,
+                            ..
+                        } => {
+                            needed[t_idx].insert(local_idx);
+                        }
+                        ResolvedCol::Coalesced(cc_idx) => {
+                            for &(ti, li) in &scope.coalesced_cols[cc_idx].phys_locs {
+                                needed[ti].insert(li);
+                            }
+                        }
+                    }
+                }
+            }
+            record_expr_deps_with_aliases(query, scope, aliases, needed);
+        }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -29542,6 +30030,9 @@ fn collect_window_exprs<'a>(
         | ExprKind::Exists { .. }
         | ExprKind::Aggregate { .. }
         | ExprKind::GroupConcat { .. } => {}
+        ExprKind::MatchAgainst { query, .. } => {
+            collect_window_exprs(query, use_aliases, seen, out);
+        }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -36270,6 +36761,19 @@ fn execute_base_access(
             filter,
             limit,
         ),
+        AccessMethod::Fulltext {
+            idx_pos,
+            query,
+            mode,
+        } => store.fulltext_scan_projected(
+            &bt.table_name,
+            *idx_pos,
+            query,
+            *mode,
+            needed_mask,
+            filter,
+            limit,
+        ),
         AccessMethod::FullScan => {
             store.full_scan_projected(&bt.table_name, needed_mask, filter, limit)
         }
@@ -36617,6 +37121,21 @@ fn explain_select_rows(
                     Value::Text(klen.to_string()),
                     Value::Null,
                     Value::BigInt(total_base as i64),
+                    ex,
+                )
+            }
+            AccessMethod::Fulltext { idx_pos, .. } => {
+                let idx = &base_bt.schema.indexes[*idx_pos];
+                let mut ex = Vec::new();
+                if plan.base.has_where {
+                    ex.push("Using where");
+                }
+                (
+                    "fulltext",
+                    Value::Text(idx.name.clone()),
+                    Value::Null,
+                    Value::Null,
+                    Value::BigInt((total_base as f64 * 0.1).max(1.0) as i64),
                     ex,
                 )
             }
@@ -37797,6 +38316,20 @@ fn build_select_plan_tree(
             )
             .with_extra(ex)
         }
+        AccessMethod::Fulltext { idx_pos, .. } => {
+            let idx = &base_bt.schema.indexes[*idx_pos];
+            let mut ex = Vec::new();
+            if plan.base.has_where {
+                ex.push("Using where".to_owned());
+            }
+            PlanNode::new(
+                format!("Fulltext index search on {base_alias} using {}", idx.name),
+                (total_base * 0.1).max(1.0),
+                total_base,
+            )
+            .with_table_meta(base_alias.clone(), "fulltext", Some(idx.name.clone()), None)
+            .with_extra(ex)
+        }
         AccessMethod::FullScan => {
             let mut ex = Vec::new();
             if plan.base.has_where {
@@ -38827,7 +39360,8 @@ fn check_expr_disallowed_constructs(
         | ExprKind::Aggregate { .. }
         | ExprKind::GroupConcat { .. }
         | ExprKind::Window { .. }
-        | ExprKind::DefaultVal => Err(SqlError::check_constraint_disallowed(
+        | ExprKind::DefaultVal
+        | ExprKind::MatchAgainst { .. } => Err(SqlError::check_constraint_disallowed(
             constraint_name,
             "expression",
             Some(expr.span),
@@ -39063,7 +39597,10 @@ pub(crate) fn validate_deterministic_expr(
             | ExprKind::Aggregate { .. }
             | ExprKind::GroupConcat { .. }
             | ExprKind::Window { .. }
-            | ExprKind::DefaultVal => Err(ctx_kind.disallowed("disallowed expression", expr.span)),
+            | ExprKind::DefaultVal
+            | ExprKind::MatchAgainst { .. } => {
+                Err(ctx_kind.disallowed("disallowed expression", expr.span))
+            }
             ExprKind::Column {
                 schema: q_schema,
                 table,
@@ -41123,6 +41660,12 @@ fn expr_references_column(expr: &Expr<'_>, col_name: &str) -> bool {
         | ExprKind::DefaultVal
         | ExprKind::ScalarSubquery(_)
         | ExprKind::Exists { .. } => false,
+        ExprKind::MatchAgainst { columns, query, .. } => {
+            columns
+                .iter()
+                .any(|c| c.column.name.eq_ignore_ascii_case(col_name))
+                || expr_references_column(query, col_name)
+        }
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -41655,6 +42198,21 @@ fn describe_base_access_traditional(
                 ex,
             )
         }
+        AccessMethod::Fulltext { idx_pos, .. } => {
+            let idx = &base_bt.schema.indexes[*idx_pos];
+            let mut ex = Vec::new();
+            if base_plan.has_where {
+                ex.push("Using where");
+            }
+            (
+                "fulltext",
+                Value::Text(idx.name.clone()),
+                Value::Null,
+                Value::Null,
+                Value::BigInt((total_base as f64 * 0.1).max(1.0) as i64),
+                ex,
+            )
+        }
         AccessMethod::FullScan => {
             let mut ex = Vec::new();
             if base_plan.has_where {
@@ -41869,6 +42427,20 @@ fn build_base_access_plan_node(
                 Some("PRIMARY".to_owned()),
                 Some(klen.to_string()),
             )
+            .with_extra(ex)
+        }
+        AccessMethod::Fulltext { idx_pos, .. } => {
+            let idx = &base_bt.schema.indexes[*idx_pos];
+            let mut ex = Vec::new();
+            if base_plan.has_where {
+                ex.push("Using where".to_owned());
+            }
+            PlanNode::new(
+                format!("Fulltext index search on {base_alias} using {}", idx.name),
+                (total_base * 0.1).max(1.0),
+                total_base,
+            )
+            .with_table_meta(base_alias.clone(), "fulltext", Some(idx.name.clone()), None)
             .with_extra(ex)
         }
         AccessMethod::FullScan => {

@@ -2,17 +2,17 @@ use std::borrow::Cow;
 
 use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
-    ColumnDefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt,
-    DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, GeneratedColAst,
-    GrantTarget, Ident, IndexKeyPartAst, InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt,
-    IntervalUnit, JoinClause, JoinType, LimitClause, LimitParam, LoadDataDuplicateMode,
-    LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
-    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetAssignment, SetAssignmentTarget, SetAssignmentValue,
-    SetOpBranch, SetOpKind, SetOpQuery, SetScope, SetStmt, SortDirection, Statement,
-    SubqueryQuantifier, SysVarScope, TableIndexAst, TableLockItem, TableRef, TableSource,
-    UpdateStmt, UserSpec, ViewCheckOption, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnit, WindowFunc, WindowSpec,
+    ColumnDefAst, ColumnRefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef,
+    DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst,
+    FulltextMode, GeneratedColAst, GrantTarget, Ident, IndexKeyPartAst, InlineForeignKeyAst,
+    InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause, JoinType, LimitClause,
+    LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
+    MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
+    SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
+    SetAssignment, SetAssignmentTarget, SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery,
+    SetScope, SetStmt, SortDirection, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
+    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec, ViewCheckOption, WindowFrame,
+    WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::{GeneratedStorage, IndexKind, OnDeleteAction};
 use crate::collation::Collation;
@@ -575,14 +575,14 @@ impl<'a> Parser<'a> {
             };
             self.parse_create_view_body(or_replace, start_span)
                 .map(|v| Statement::CreateView(Box::new(v)))
-        } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") {
+        } else if self.is_kw("UNIQUE") || self.is_kw("FULLTEXT") || self.is_kw("INDEX") {
             self.parse_create_index_body().map(Statement::CreateIndex)
         } else if self.is_kw("USER") {
             // Stage 7:
             self.parse_create_user_body()
         } else {
             Err(self.unexpected_token(
-                "DATABASE, SCHEMA, TABLE, VIEW, OR REPLACE VIEW, UNIQUE, INDEX, or USER",
+                "DATABASE, SCHEMA, TABLE, VIEW, OR REPLACE VIEW, UNIQUE, FULLTEXT, INDEX, or USER",
             ))
         }
     }
@@ -872,7 +872,14 @@ impl<'a> Parser<'a> {
                     let chk = self.parse_check_constraint(cname, start_span)?;
                     AlterTableAction::AddCheck(chk)
                 } else if self.is_kw("UNIQUE") {
-                    let _ = self.advance()?;
+                    let span = self.advance()?.span;
+                    if self.is_kw("FULLTEXT") {
+                        return Err(SqlError::incorrect_usage(
+                            "UNIQUE",
+                            "FULLTEXT",
+                            Some(self.current.span),
+                        ));
+                    }
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
                     let key_parts = self.parse_index_key_parts_parens()?;
                     AlterTableAction::AddIndex {
@@ -880,8 +887,14 @@ impl<'a> Parser<'a> {
                         key_parts,
                         unique: true,
                         kind: IndexKind::BTree,
-                        span: start_span,
+                        span,
                     }
+                } else if self.is_kw("FULLTEXT") {
+                    return Err(SqlError::incorrect_usage(
+                        "CONSTRAINT",
+                        "FULLTEXT",
+                        Some(self.current.span),
+                    ));
                 } else {
                     return Err(self.unexpected_token("FOREIGN KEY, CHECK, or UNIQUE"));
                 }
@@ -893,10 +906,29 @@ impl<'a> Parser<'a> {
                 let start_span = self.current.span;
                 let chk = self.parse_check_constraint(None, start_span)?;
                 AlterTableAction::AddCheck(chk)
-            } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") || self.is_kw("KEY") {
+            } else if self.is_kw("UNIQUE")
+                || self.is_kw("FULLTEXT")
+                || self.is_kw("INDEX")
+                || self.is_kw("KEY")
+            {
                 let start_span = self.current.span;
                 let unique = self.consume_kw("UNIQUE")?;
-                if unique {
+                let fulltext = self.consume_kw("FULLTEXT")?;
+                if unique && fulltext {
+                    return Err(SqlError::incorrect_usage(
+                        "UNIQUE",
+                        "FULLTEXT",
+                        Some(start_span),
+                    ));
+                }
+                if fulltext && self.is_kw("UNIQUE") {
+                    return Err(SqlError::incorrect_usage(
+                        "FULLTEXT",
+                        "UNIQUE",
+                        Some(self.current.span),
+                    ));
+                }
+                if unique || fulltext {
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
                 } else {
                     self.advance()?; // INDEX or KEY
@@ -912,7 +944,11 @@ impl<'a> Parser<'a> {
                     name,
                     key_parts,
                     unique,
-                    kind: IndexKind::BTree,
+                    kind: if fulltext {
+                        IndexKind::Fulltext
+                    } else {
+                        IndexKind::BTree
+                    },
                     span: start_span,
                 }
             } else {
@@ -1385,7 +1421,23 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_create_index_body(&mut self) -> Result<CreateIndexStmt<'a>, SqlError> {
+        let start_span = self.current.span;
         let unique = self.consume_kw("UNIQUE")?;
+        let fulltext = self.consume_kw("FULLTEXT")?;
+        if unique && fulltext {
+            return Err(SqlError::incorrect_usage(
+                "UNIQUE",
+                "FULLTEXT",
+                Some(start_span),
+            ));
+        }
+        if fulltext && self.is_kw("UNIQUE") {
+            return Err(SqlError::incorrect_usage(
+                "FULLTEXT",
+                "UNIQUE",
+                Some(self.current.span),
+            ));
+        }
         self.expect_kw("INDEX")?;
         let name = self.parse_ident()?;
         self.expect_kw("ON")?;
@@ -1396,7 +1448,11 @@ impl<'a> Parser<'a> {
             table,
             key_parts,
             unique,
-            kind: IndexKind::BTree,
+            kind: if fulltext {
+                IndexKind::Fulltext
+            } else {
+                IndexKind::BTree
+            },
         })
     }
 
@@ -2457,6 +2513,13 @@ impl<'a> Parser<'a> {
                     table_pk = pk_cols;
                 } else if self.is_kw("UNIQUE") {
                     let start_span = self.advance()?.span;
+                    if self.is_kw("FULLTEXT") {
+                        return Err(SqlError::incorrect_usage(
+                            "UNIQUE",
+                            "FULLTEXT",
+                            Some(self.current.span),
+                        ));
+                    }
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
                     let key_parts = self.parse_index_key_parts_parens()?;
                     table_indexes.push(TableIndexAst {
@@ -2466,6 +2529,12 @@ impl<'a> Parser<'a> {
                         kind: IndexKind::BTree,
                         span: start_span,
                     });
+                } else if self.is_kw("FULLTEXT") {
+                    return Err(SqlError::incorrect_usage(
+                        "CONSTRAINT",
+                        "FULLTEXT",
+                        Some(self.current.span),
+                    ));
                 } else {
                     return Err(self.unexpected_token("FOREIGN KEY, CHECK, PRIMARY KEY, or UNIQUE"));
                 }
@@ -2482,10 +2551,29 @@ impl<'a> Parser<'a> {
                     return Err(SqlError::multiple_primary_keys(Some(span)));
                 }
                 table_pk = pk_cols;
-            } else if self.is_kw("UNIQUE") || self.is_kw("INDEX") || self.is_kw("KEY") {
+            } else if self.is_kw("UNIQUE")
+                || self.is_kw("FULLTEXT")
+                || self.is_kw("INDEX")
+                || self.is_kw("KEY")
+            {
                 let start_span = self.current.span;
                 let unique = self.consume_kw("UNIQUE")?;
-                if unique {
+                let fulltext = self.consume_kw("FULLTEXT")?;
+                if unique && fulltext {
+                    return Err(SqlError::incorrect_usage(
+                        "UNIQUE",
+                        "FULLTEXT",
+                        Some(start_span),
+                    ));
+                }
+                if fulltext && self.is_kw("UNIQUE") {
+                    return Err(SqlError::incorrect_usage(
+                        "FULLTEXT",
+                        "UNIQUE",
+                        Some(self.current.span),
+                    ));
+                }
+                if unique || fulltext {
                     let _ = self.consume_kw("INDEX")? || self.consume_kw("KEY")?;
                 } else {
                     self.advance()?; // INDEX or KEY
@@ -2501,7 +2589,11 @@ impl<'a> Parser<'a> {
                     name,
                     key_parts,
                     unique,
-                    kind: IndexKind::BTree,
+                    kind: if fulltext {
+                        IndexKind::Fulltext
+                    } else {
+                        IndexKind::BTree
+                    },
                     span: start_span,
                 });
             } else {
@@ -5796,6 +5888,97 @@ impl<'a> Parser<'a> {
             return Ok(Expr {
                 kind: ExprKind::BoolLit(false),
                 span: tok.span,
+            });
+        }
+        // MATCH (c1, c2, ...) AGAINST (<expr> [IN NATURAL LANGUAGE MODE [WITH QUERY EXPANSION] | IN BOOLEAN MODE | WITH QUERY EXPANSION])
+        if self.is_kw("MATCH") {
+            let match_tok = self.advance()?;
+            self.enter_nesting(match_tok.span)?;
+            let parsed: Result<
+                (Vec<ColumnRefAst<'a>>, Box<Expr<'a>>, FulltextMode, Span),
+                SqlError,
+            > = (|| {
+                self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+                let mut columns = Vec::with_capacity(2);
+                loop {
+                    let first = self.parse_ident()?;
+                    let col_ref = if matches!(self.current.kind, TokenKind::Dot) {
+                        self.advance()?;
+                        let second = self.parse_ident()?;
+                        if matches!(self.current.kind, TokenKind::Dot) {
+                            self.advance()?;
+                            let third = self.parse_ident()?;
+                            ColumnRefAst {
+                                schema: Some(first),
+                                table: Some(second),
+                                column: third,
+                            }
+                        } else {
+                            ColumnRefAst {
+                                schema: None,
+                                table: Some(first),
+                                column: second,
+                            }
+                        }
+                    } else {
+                        ColumnRefAst {
+                            schema: None,
+                            table: None,
+                            column: first,
+                        }
+                    };
+                    columns.push(col_ref);
+                    if matches!(self.current.kind, TokenKind::Comma) {
+                        self.advance()?;
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                self.expect_kw("AGAINST")?;
+                self.expect_kind("'('", |k| matches!(k, TokenKind::LParen))?;
+                let query = Box::new(self.parse_additive()?);
+                let mode = if self.consume_kw("IN")? {
+                    if self.consume_kw("NATURAL")? {
+                        self.expect_kw("LANGUAGE")?;
+                        self.expect_kw("MODE")?;
+                        if self.consume_kw("WITH")? {
+                            self.expect_kw("QUERY")?;
+                            self.expect_kw("EXPANSION")?;
+                            FulltextMode::NaturalLanguageQueryExpansion
+                        } else {
+                            FulltextMode::NaturalLanguage
+                        }
+                    } else if self.consume_kw("BOOLEAN")? {
+                        self.expect_kw("MODE")?;
+                        FulltextMode::Boolean
+                    } else {
+                        return Err(self.unexpected_token("NATURAL LANGUAGE MODE or BOOLEAN MODE"));
+                    }
+                } else if self.consume_kw("WITH")? {
+                    self.expect_kw("QUERY")?;
+                    self.expect_kw("EXPANSION")?;
+                    FulltextMode::QueryExpansion
+                } else {
+                    FulltextMode::NaturalLanguage
+                };
+                let close = self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+                Ok((columns, query, mode, close.span))
+            })();
+            self.leave_nesting();
+            let (columns, query, mode, close_span) = parsed?;
+            return Ok(Expr {
+                kind: ExprKind::MatchAgainst {
+                    columns,
+                    query,
+                    mode,
+                },
+                span: Span::new(
+                    match_tok.span.start,
+                    close_span.end,
+                    match_tok.span.line,
+                    match_tok.span.column,
+                ),
             });
         }
         // CASE [operand] WHEN cond THEN res ... [ELSE default] END

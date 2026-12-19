@@ -998,6 +998,23 @@ pub struct Expr<'a> {
     pub span: Span,
 }
 
+/// Search modifier for `MATCH(...) AGAINST(... <mode>)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FulltextMode {
+    NaturalLanguage,
+    NaturalLanguageQueryExpansion,
+    Boolean,
+    QueryExpansion,
+}
+
+/// Qualified or unqualified column reference (`[schema.][table.]column`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRefAst<'a> {
+    pub schema: Option<Ident<'a>>,
+    pub table: Option<Ident<'a>>,
+    pub column: Ident<'a>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprKind<'a> {
     NullLit,
@@ -1121,6 +1138,12 @@ pub enum ExprKind<'a> {
     ConnectionId,
     // Block T: SQL `DEFAULT` keyword in INSERT VALUES / UPDATE SET / ON DUPLICATE KEY UPDATE.
     DefaultVal,
+    // Block I2: `MATCH (col1, ...) AGAINST (expr [modifier])`.
+    MatchAgainst {
+        columns: Vec<ColumnRefAst<'a>>,
+        query: Box<Expr<'a>>,
+        mode: FulltextMode,
+    },
 }
 
 #[inline]
@@ -1829,6 +1852,16 @@ impl Expr<'_> {
     }
 }
 
+impl ColumnRefAst<'_> {
+    pub fn into_owned(self) -> ColumnRefAst<'static> {
+        ColumnRefAst {
+            schema: self.schema.map(Ident::into_owned),
+            table: self.table.map(Ident::into_owned),
+            column: self.column.into_owned(),
+        }
+    }
+}
+
 impl ExprKind<'_> {
     pub fn into_owned(self) -> ExprKind<'static> {
         match self {
@@ -2006,6 +2039,15 @@ impl ExprKind<'_> {
             Self::CurrentUser => ExprKind::CurrentUser,
             Self::ConnectionId => ExprKind::ConnectionId,
             Self::DefaultVal => ExprKind::DefaultVal,
+            Self::MatchAgainst {
+                columns,
+                query,
+                mode,
+            } => ExprKind::MatchAgainst {
+                columns: columns.into_iter().map(ColumnRefAst::into_owned).collect(),
+                query: Box::new(query.into_owned()),
+                mode,
+            },
         }
     }
 }
