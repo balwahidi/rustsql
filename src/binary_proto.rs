@@ -324,7 +324,13 @@ pub fn decode_stmt_execute_full(
 
     let mut pos = 9usize;
     let null_bitmap_len = num_params.div_ceil(8);
-    if pos + null_bitmap_len + 1 > body.len() {
+    let after_bitmap = pos
+        .checked_add(null_bitmap_len)
+        .and_then(|p| p.checked_add(1))
+        .ok_or_else(|| {
+            SqlError::invalid_stmt_args("COM_STMT_EXECUTE NULL bitmap length overflow")
+        })?;
+    if after_bitmap > body.len() {
         return Err(SqlError::invalid_stmt_args(
             "Truncated COM_STMT_EXECUTE NULL bitmap or new_params_bind_flag",
         ));
@@ -340,7 +346,10 @@ pub fn decode_stmt_execute_full(
             let needed = num_params
                 .checked_mul(2)
                 .ok_or_else(|| SqlError::invalid_stmt_args("Parameter count overflow"))?;
-            if pos + needed > body.len() {
+            let types_end = pos.checked_add(needed).ok_or_else(|| {
+                SqlError::invalid_stmt_args("COM_STMT_EXECUTE parameter type section overflow")
+            })?;
+            if types_end > body.len() {
                 return Err(SqlError::invalid_stmt_args(
                     "Truncated COM_STMT_EXECUTE parameter type declarations",
                 ));

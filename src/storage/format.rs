@@ -3110,9 +3110,17 @@ pub fn scan_raw_row_spans(
                         col.name
                     )));
                 }
-                let end = pos + 9;
+                let end = pos
+                    .checked_add(9)
+                    .ok_or_else(|| corrupt("offset overflow reading BIT".to_owned()))?;
                 if end > bytes.len() {
                     return Err(corrupt(format!("truncated BIT at column {idx}")));
+                }
+                let width = bytes[pos];
+                if width == 0 || width > 64 {
+                    return Err(corrupt(format!(
+                        "invalid BIT width {width} at column {idx} (expected 1..=64)"
+                    )));
                 }
                 let s = pos;
                 pos = end;
@@ -3422,6 +3430,11 @@ pub fn encode_raw_row_text_cells(
             }
             VALUE_TAG_BIT => {
                 let width = slice[0];
+                if width == 0 || width > 64 {
+                    return Err(corrupt(format!(
+                        "invalid BIT width {width} at column {col_idx} (expected 1..=64)"
+                    )));
+                }
                 let value = u64::from_le_bytes(slice[1..9].try_into().expect("8 bytes"));
                 let be = bit_to_be_bytes(value, width);
                 write_mysql_lenenc_bytes(dst, &be);
@@ -4183,5 +4196,47 @@ mod tests {
         let page0 = sb.encode_page();
         let (decoded, _) = Superblock::decode_without_size_check(&page0).unwrap();
         assert_eq!(decoded.timeline_id, tid_a);
+    }
+
+    #[test]
+    fn scan_raw_row_spans_rejects_corrupt_bit_width() {
+        let cols = [ColumnDef {
+            name: "b".to_owned(),
+            col_type: ColumnType::Bit(8),
+            temporal_fsp: 0,
+            not_null: false,
+            primary_key: false,
+            auto_increment: false,
+            default_current_timestamp: false,
+            default_current_timestamp_fsp: 0,
+            collation: crate::collation::Collation::Binary,
+            zerofill: false,
+            display_width: None,
+            enum_values: Vec::new(),
+        }];
+        for bad_width in [0u8, 65u8] {
+            let mut raw = Vec::with_capacity(13);
+            raw.push(ROW_FORMAT_VERSION);
+            raw.extend_from_slice(&1u16.to_le_bytes());
+            raw.push(VALUE_TAG_BIT);
+            raw.push(bad_width);
+            raw.extend_from_slice(&42u64.to_le_bytes());
+            let mut spans = vec![(0u8, 0usize, 0usize)];
+            let err = scan_raw_row_spans(&raw, &cols, 1, &mut spans)
+                .expect_err("corrupt BIT width must fail");
+            assert!(
+                err.to_string().contains("invalid BIT width"),
+                "unexpected error for width {bad_width}: {err}"
+            );
+
+            let valid_spans = [(VALUE_TAG_BIT, 4usize, 13usize)];
+            let mut dst = Vec::new();
+            let err2 = encode_raw_row_text_cells(&raw, &cols, &valid_spans, &[0], &mut dst)
+                .expect_err("corrupt BIT width in text encoding must fail");
+            assert!(
+                err2.to_string().contains("invalid BIT width"),
+                "unexpected encode error for width {bad_width}: {err2}"
+            );
+        }
     }
 }

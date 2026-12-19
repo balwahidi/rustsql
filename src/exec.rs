@@ -1940,19 +1940,26 @@ fn schema_from_column_metas(
         col_defs.push(ColumnDef {
             name: col.name.clone(),
             col_type: col.col_type,
-            temporal_fsp: 0,
+            temporal_fsp: if matches!(
+                col.col_type,
+                ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+            ) {
+                col.decimals.min(6)
+            } else {
+                0
+            },
             not_null: col.not_null,
             primary_key: false,
             auto_increment: false,
             default_current_timestamp: false,
             default_current_timestamp_fsp: 0,
             collation: if col.col_type.is_text_like() {
-                Collation::Utf8mb4Bin
+                Collation::from_wire_id(col.collation_id).unwrap_or(Collation::Utf8mb4Bin)
             } else {
                 Collation::Binary
             },
-            zerofill: false,
-            display_width: None,
+            zerofill: col.zerofill,
+            display_width: col.display_width,
             enum_values: Vec::new(),
         });
     }
@@ -2020,7 +2027,7 @@ enum OuterScope<'a> {
     Ctx(&'a OuterCtx<'a>),
 }
 
-impl OuterScope<'_> {
+impl<'a> OuterScope<'a> {
     fn resolve_column_type(
         &self,
         schema: Option<&Ident<'_>>,
@@ -2028,7 +2035,19 @@ impl OuterScope<'_> {
         column: &Ident<'_>,
         context: &str,
     ) -> Result<Option<(ColumnType, bool)>, SqlError> {
-        let (sc, next): (&QueryScope, Option<OuterScope<'_>>) = match *self {
+        Ok(self
+            .resolve_column_meta(schema, table, column, context)?
+            .map(|(_, col, not_null)| (col.col_type, not_null)))
+    }
+
+    fn resolve_column_meta(
+        &self,
+        schema: Option<&Ident<'_>>,
+        table: Option<&Ident<'_>>,
+        column: &Ident<'_>,
+        context: &str,
+    ) -> Result<Option<(&'a BoundTable, &'a ColumnDef, bool)>, SqlError> {
+        let (sc, next): (&'a QueryScope, Option<OuterScope<'a>>) = match *self {
             Self::Scope { scope, parent } => (scope, parent.copied()),
             Self::Ctx(c) => (c.scope, c.parent.map(Self::Ctx)),
         };
@@ -2036,11 +2055,11 @@ impl OuterScope<'_> {
             Ok((t_idx, local_idx, _)) => {
                 let bt = &sc.tables[t_idx];
                 let col = &bt.schema.columns[local_idx];
-                Ok(Some((col.col_type, col.not_null && !bt.nullable_from_join)))
+                Ok(Some((bt, col, col.not_null && !bt.nullable_from_join)))
             }
             Err(e) if e.errno == 1052 => Err(e),
             Err(_) => match next {
-                Some(p) => p.resolve_column_type(schema, table, column, context),
+                Some(p) => p.resolve_column_meta(schema, table, column, context),
                 None => Ok(None),
             },
         }
@@ -7960,7 +7979,10 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
         t.is_integer()
             || matches!(
                 t,
-                ColumnType::Decimal { .. } | ColumnType::Float | ColumnType::Double
+                ColumnType::Year
+                    | ColumnType::Decimal { .. }
+                    | ColumnType::Float
+                    | ColumnType::Double
             )
     });
     if all_numeric {
@@ -7995,6 +8017,7 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
                     ColumnType::Int | ColumnType::IntUnsigned => (10, 0),
                     ColumnType::BigInt => (19, 0),
                     ColumnType::BigIntUnsigned => (20, 0),
+                    ColumnType::Year => (4, 0),
                     _ => (1, 0),
                 };
                 max_int = max_int.max(int_d);
@@ -8023,6 +8046,7 @@ fn merge_column_types(types: &[ColumnType]) -> ColumnType {
                 ColumnType::MediumIntUnsigned => max_unsigned_bits = max_unsigned_bits.max(24),
                 ColumnType::IntUnsigned => max_unsigned_bits = max_unsigned_bits.max(32),
                 ColumnType::BigIntUnsigned => max_unsigned_bits = max_unsigned_bits.max(64),
+                ColumnType::Year => max_unsigned_bits = max_unsigned_bits.max(16),
                 _ => {}
             }
         }
@@ -9344,10 +9368,27 @@ fn infer_expr_collation(
     }
 }
 
+fn is_ascii_decimal_str(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let Some((int_part, frac_part)) = s.split_once('.') else {
+        return false;
+    };
+    !frac_part.is_empty()
+        && (int_part.is_empty() || int_part.bytes().all(|b| b.is_ascii_digit()))
+        && frac_part.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn infer_expr_temporal_fsp(
     expr: &Expr<'_>,
     scope: Option<&QueryScope>,
     aliases: Option<&AliasMap<'_>>,
+    store: Option<&QueryStore<'_>>,
+    outer: Option<&OuterScope<'_>>,
+    ctes: Option<&CteScope>,
+    ctx: Option<EvalCtx<'_>>,
+    params: &[Value],
+    depth: usize,
 ) -> u8 {
     match &expr.kind {
         ExprKind::Cast {
@@ -9355,13 +9396,15 @@ fn infer_expr_temporal_fsp(
             ..
         } => (*fsp).min(6),
         ExprKind::StrLit(s) => {
-            if let Some((_, frac)) = s.split_once('.') {
-                let digits = frac
-                    .bytes()
+            if (parse_time_str(s).is_ok()
+                || parse_datetime_str(s).is_ok()
+                || is_ascii_decimal_str(s))
+                && let Some((_, frac)) = s.split_once('.')
+            {
+                frac.bytes()
                     .take_while(|b| b.is_ascii_digit())
                     .count()
-                    .min(6);
-                digits as u8
+                    .min(6) as u8
             } else {
                 0
             }
@@ -9380,7 +9423,9 @@ fn infer_expr_temporal_fsp(
                 && let Some(idx) = am.find_index(column.name.as_ref())
             {
                 return match am.items[idx].kind {
-                    ExpandedSelectKind::Expr(e) => infer_expr_temporal_fsp(e, scope, None),
+                    ExpandedSelectKind::Expr(e) => infer_expr_temporal_fsp(
+                        e, scope, None, store, outer, ctes, ctx, params, depth,
+                    ),
                     ExpandedSelectKind::ColumnGlobal(g_idx) => scope
                         .and_then(|sc| find_col_def_by_global(sc, g_idx))
                         .filter(|(_, c)| {
@@ -9406,23 +9451,55 @@ fn infer_expr_temporal_fsp(
             }
             0
         }
+        ExprKind::ScalarSubquery(query) => {
+            if let (Some(st), Some(ev_ctx)) = (store, ctx)
+                && depth < ev_ctx.config.max_nesting
+            {
+                let child_outer = scope.map(|sc| OuterScope::Scope {
+                    scope: sc,
+                    parent: outer,
+                });
+                let eff_outer = child_outer.as_ref().or(outer);
+                if let Ok(cols) =
+                    infer_query_body_columns(st, query, ev_ctx, params, eff_outer, ctes, depth + 1)
+                    && cols.len() == 1
+                    && matches!(
+                        cols[0].meta.col_type,
+                        ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                    )
+                {
+                    return cols[0].meta.decimals.min(6);
+                }
+            }
+            0
+        }
         ExprKind::FuncCall { name, args } => {
             let upper = name.to_ascii_uppercase();
             match upper.as_str() {
                 "CURTIME" | "CURRENT_TIME" => match args.first().map(|a| &a.kind) {
-                    Some(ExprKind::IntLit(n)) => (*n).min(6) as u8,
+                    Some(ExprKind::IntLit(n)) => (*n).clamp(0, 6) as u8,
                     _ => 0,
                 },
-                "TIME" | "SEC_TO_TIME" => args
-                    .first()
-                    .map_or(0, |a| infer_expr_temporal_fsp(a, scope, aliases)),
+                "TIME" | "SEC_TO_TIME" => args.first().map_or(0, |a| {
+                    infer_expr_temporal_fsp(
+                        a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                    )
+                }),
                 "TIMEDIFF" | "ADDTIME" | "SUBTIME" | "COALESCE" | "IFNULL" | "NULLIF" => args
                     .iter()
-                    .map(|a| infer_expr_temporal_fsp(a, scope, aliases))
+                    .map(|a| {
+                        infer_expr_temporal_fsp(
+                            a, scope, aliases, store, outer, ctes, ctx, params, depth,
+                        )
+                    })
                     .max()
                     .unwrap_or(0),
-                "IF" if args.len() == 3 => infer_expr_temporal_fsp(&args[1], scope, aliases)
-                    .max(infer_expr_temporal_fsp(&args[2], scope, aliases)),
+                "IF" if args.len() == 3 => infer_expr_temporal_fsp(
+                    &args[1], scope, aliases, store, outer, ctes, ctx, params, depth,
+                )
+                .max(infer_expr_temporal_fsp(
+                    &args[2], scope, aliases, store, outer, ctes, ctx, params, depth,
+                )),
                 _ => 0,
             }
         }
@@ -9433,10 +9510,14 @@ fn infer_expr_temporal_fsp(
         } => {
             let mut max_fsp = 0u8;
             for (_, then_e) in when_clauses {
-                max_fsp = max_fsp.max(infer_expr_temporal_fsp(then_e, scope, aliases));
+                max_fsp = max_fsp.max(infer_expr_temporal_fsp(
+                    then_e, scope, aliases, store, outer, ctes, ctx, params, depth,
+                ));
             }
             if let Some(e) = else_expr {
-                max_fsp = max_fsp.max(infer_expr_temporal_fsp(e, scope, aliases));
+                max_fsp = max_fsp.max(infer_expr_temporal_fsp(
+                    e, scope, aliases, store, outer, ctes, ctx, params, depth,
+                ));
             }
             max_fsp
         }
@@ -9444,9 +9525,9 @@ fn infer_expr_temporal_fsp(
             func: AggFunc::Min | AggFunc::Max,
             args,
             ..
-        } => args
-            .first()
-            .map_or(0, |a| infer_expr_temporal_fsp(a, scope, aliases)),
+        } => args.first().map_or(0, |a| {
+            infer_expr_temporal_fsp(a, scope, aliases, store, outer, ctes, ctx, params, depth)
+        }),
         _ => 0,
     }
 }
@@ -11545,12 +11626,19 @@ fn eval_bool_with_upsert(
                 )?),
                 None => None,
             };
-            if matches!(esc_val, Some(EvalValue::Null)) {
-                return Ok(TriBool::Unknown);
-            }
             let is_binary_operand =
                 matches!(val, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_))
                     || matches!(pat, EvalValue::Bytes(_) | EvalValue::RawStringBytes(_));
+            let resolved_coll = if !is_binary_operand {
+                let c_t = infer_expr_collation(target, scope, aliases, ctx)?;
+                let c_p = infer_expr_collation(pattern, scope, aliases, ctx)?;
+                Some(resolve_binary_collation(c_t, c_p, Some(expr.span))?.collation)
+            } else {
+                None
+            };
+            if matches!(esc_val, Some(EvalValue::Null)) {
+                return Ok(TriBool::Unknown);
+            }
             let matched = if is_binary_operand {
                 let esc_byte = match esc_val {
                     None => Some(b'\\'),
@@ -11601,9 +11689,7 @@ fn eval_bool_with_upsert(
                         }
                     }
                 };
-                let c_t = infer_expr_collation(target, scope, aliases, ctx)?;
-                let c_p = infer_expr_collation(pattern, scope, aliases, ctx)?;
-                let coll = resolve_binary_collation(c_t, c_p, Some(expr.span))?.collation;
+                let coll = resolved_coll.expect("non-binary operand resolved collation");
                 if matches!(val, EvalValue::Null) || matches!(pat, EvalValue::Null) {
                     return Ok(TriBool::Unknown);
                 }
@@ -13023,14 +13109,18 @@ fn eval_scalar_func<'a>(
                 (EvalValue::DateTime(a), EvalValue::DateTime(b)) => a.saturating_sub(*b),
                 (EvalValue::Time(a), EvalValue::Time(b)) => a.saturating_sub(*b),
                 (EvalValue::Text(a), EvalValue::Text(b)) => {
-                    if let (Ok(da), Ok(db)) = (parse_datetime_str(a), parse_datetime_str(b)) {
-                        da.saturating_sub(db)
-                    } else if let (Some(ta), Some(tb)) =
-                        (eval_to_time_us_opt(&v1), eval_to_time_us_opt(&v2))
-                    {
-                        ta.saturating_sub(tb)
-                    } else {
-                        return Ok(EvalValue::Null);
+                    match (parse_datetime_str(a), parse_datetime_str(b)) {
+                        (Ok(da), Ok(db)) => da.saturating_sub(db),
+                        (Ok(_), Err(_)) | (Err(_), Ok(_)) => return Ok(EvalValue::Null),
+                        (Err(_), Err(_)) => {
+                            if let (Some(ta), Some(tb)) =
+                                (eval_to_time_us_opt(&v1), eval_to_time_us_opt(&v2))
+                            {
+                                ta.saturating_sub(tb)
+                            } else {
+                                return Ok(EvalValue::Null);
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -19766,8 +19856,11 @@ fn expand_select_projection<'a>(
                             if let Some(c) = Collation::from_wire_id(cols[0].meta.collation_id) {
                                 meta = meta.with_collation(c);
                             }
-                        } else if cols[0].meta.col_type == ColumnType::Time {
-                            meta = meta.with_decimals(cols[0].meta.decimals);
+                        } else if matches!(
+                            cols[0].meta.col_type,
+                            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                        ) {
+                            meta = meta.with_decimals(cols[0].meta.decimals.min(6));
                         }
                         (
                             meta,
@@ -19830,7 +19923,7 @@ fn expand_select_projection<'a>(
                                         dc,
                                     )
                                 } else if let Some(out_sc) = outer
-                                    && let Some((col_type, not_null)) = out_sc.resolve_column_type(
+                                    && let Some((bt, col, not_null)) = out_sc.resolve_column_meta(
                                         schema.as_deref(),
                                         table.as_ref(),
                                         column,
@@ -19841,13 +19934,14 @@ fn expand_select_projection<'a>(
                                         || column.name.as_ref().to_owned(),
                                         |a| a.name.as_ref().to_owned(),
                                     );
-                                    let meta = ColumnMeta::new(
+                                    let meta = col_def_to_meta(
+                                        col,
                                         out_name.clone(),
-                                        "",
-                                        col_type,
+                                        bt.alias.clone(),
                                         not_null,
                                         false,
-                                    );
+                                    )
+                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
                                     let dc = default_derived_for_meta(&meta, false);
                                     (meta, out_name, ExpandedSelectKind::Expr(expr), false, dc)
                                 } else {
@@ -19910,9 +20004,24 @@ fn expand_select_projection<'a>(
                                     }
                                     d
                                 };
-                                if col_type == ColumnType::Time {
-                                    meta = meta
-                                        .with_decimals(infer_expr_temporal_fsp(expr, scope, None));
+                                if matches!(
+                                    col_type,
+                                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                                ) {
+                                    meta = meta.with_decimals(
+                                        infer_expr_temporal_fsp(
+                                            expr,
+                                            scope,
+                                            None,
+                                            store,
+                                            outer,
+                                            ctes,
+                                            Some(ctx),
+                                            params,
+                                            depth,
+                                        )
+                                        .min(6),
+                                    );
                                 }
                                 (
                                     meta,
@@ -20641,7 +20750,7 @@ fn infer_select_columns(
                             let dc = default_derived_for_meta(&m, false);
                             (m, false, dc)
                         } else if let Some(out_sc) = outer
-                            && let Some((col_type, not_null)) = out_sc.resolve_column_type(
+                            && let Some((bt, col, not_null)) = out_sc.resolve_column_meta(
                                 schema.as_deref(),
                                 table.as_ref(),
                                 column,
@@ -20652,7 +20761,9 @@ fn infer_select_columns(
                                 || column.name.as_ref().to_owned(),
                                 |a| a.name.as_ref().to_owned(),
                             );
-                            let m = ColumnMeta::new(out_name, "", col_type, not_null, false);
+                            let m =
+                                col_def_to_meta(col, out_name, bt.alias.clone(), not_null, false)
+                                    .with_schema(bt.db_name.as_deref().unwrap_or(""));
                             let dc = default_derived_for_meta(&m, false);
                             (m, false, dc)
                         } else {
@@ -20750,9 +20861,24 @@ fn infer_select_columns(
                             }
                             d
                         };
-                        if col_type == ColumnType::Time {
-                            meta =
-                                meta.with_decimals(infer_expr_temporal_fsp(expr, scope_ref, None));
+                        if matches!(
+                            col_type,
+                            ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                        ) {
+                            meta = meta.with_decimals(
+                                infer_expr_temporal_fsp(
+                                    expr,
+                                    scope_ref,
+                                    None,
+                                    Some(store),
+                                    outer,
+                                    active_ctes,
+                                    Some(ctx),
+                                    params,
+                                    depth,
+                                )
+                                .min(6),
+                            );
                         }
                         (meta, is_untyped_null, derived_collation)
                     }
@@ -21642,17 +21768,27 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
     match target {
         ColumnType::BigInt => match val {
             Value::TinyInt(v) => Value::BigInt(i64::from(v)),
+            Value::SmallInt(v) => Value::BigInt(i64::from(v)),
             Value::Int(v) => Value::BigInt(i64::from(v)),
+            Value::UInt(v) => i64::try_from(v).map_or(val, Value::BigInt),
+            Value::Year(y) => Value::BigInt(i64::from(y)),
             other => other,
         },
         ColumnType::Int => match val {
             Value::TinyInt(v) => Value::Int(i32::from(v)),
+            Value::SmallInt(v) => Value::Int(i32::from(v)),
+            Value::UInt(v) => i32::try_from(v).map_or(val, Value::Int),
+            Value::Year(y) => Value::Int(i32::from(y)),
             other => other,
         },
         ColumnType::Double => match val {
             Value::TinyInt(v) => Value::float(f64::from(v)),
+            Value::SmallInt(v) => Value::float(f64::from(v)),
             Value::Int(v) => Value::float(f64::from(v)),
             Value::BigInt(v) => Value::float(v as f64),
+            Value::UInt(v) => Value::float(v as f64),
+            Value::Float32(v) => Value::float(f64::from(v)),
+            Value::Year(y) => Value::float(f64::from(y)),
             Value::Decimal(d) => Value::float(d.to_f64()),
             other => other,
         },
@@ -21660,10 +21796,19 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
             Value::TinyInt(v) => DecimalVal::from_i128(i128::from(v))
                 .rescale(precision, scale)
                 .map_or(val, Value::Decimal),
+            Value::SmallInt(v) => DecimalVal::from_i128(i128::from(v))
+                .rescale(precision, scale)
+                .map_or(val, Value::Decimal),
             Value::Int(v) => DecimalVal::from_i128(i128::from(v))
                 .rescale(precision, scale)
                 .map_or(val, Value::Decimal),
             Value::BigInt(v) => DecimalVal::from_i128(i128::from(v))
+                .rescale(precision, scale)
+                .map_or(val, Value::Decimal),
+            Value::UInt(v) => DecimalVal::from_i128(i128::from(v))
+                .rescale(precision, scale)
+                .map_or(val, Value::Decimal),
+            Value::Year(y) => DecimalVal::from_i128(i128::from(y))
                 .rescale(precision, scale)
                 .map_or(val, Value::Decimal),
             Value::Decimal(d) => d.rescale(precision, scale).map_or(val, Value::Decimal),
@@ -21686,15 +21831,19 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
             Value::SmallInt(v) if v >= 0 => Value::UInt(v as u64),
             Value::Int(v) if v >= 0 => Value::UInt(v as u64),
             Value::BigInt(v) if v >= 0 => Value::UInt(v as u64),
+            Value::Year(y) => Value::UInt(u64::from(y)),
             other => other,
         },
         ColumnType::SmallInt => match val {
             Value::TinyInt(v) => Value::SmallInt(i16::from(v)),
+            Value::Year(y) => i16::try_from(y).map_or(val, Value::SmallInt),
             other => other,
         },
         ColumnType::MediumInt => match val {
             Value::TinyInt(v) => Value::Int(i32::from(v)),
             Value::SmallInt(v) => Value::Int(i32::from(v)),
+            Value::UInt(v) => i32::try_from(v).map_or(val, Value::Int),
+            Value::Year(y) => Value::Int(i32::from(y)),
             other => other,
         },
         ColumnType::Float => match val {
@@ -21704,6 +21853,7 @@ fn coerce_union_value(val: Value, target: ColumnType) -> Value {
             Value::Int(v) => Value::Float32(v as f32),
             Value::BigInt(v) => Value::Float32(v as f32),
             Value::UInt(u) => Value::Float32(u as f32),
+            Value::Year(y) => Value::Float32(f32::from(y)),
             other => other,
         },
         ColumnType::Time
@@ -22030,8 +22180,20 @@ fn execute_union_inner(
                 .order_by
                 .iter()
                 .map(|o| {
-                    let c = infer_expr_collation(&o.expr, Some(&union_scope), None, ctx)
-                        .map_or(Collation::Utf8mb4Bin, |d| d.collation);
+                    let c = if let ExprKind::IntLit(n) = o.expr.kind
+                        && n >= 1
+                        && let Some(meta) = output_cols.get((n as usize) - 1)
+                    {
+                        if meta.col_type.is_text_like() {
+                            Collation::from_wire_id(meta.collation_id)
+                                .unwrap_or(Collation::Utf8mb4Bin)
+                        } else {
+                            Collation::Binary
+                        }
+                    } else {
+                        infer_expr_collation(&o.expr, Some(&union_scope), None, ctx)
+                            .map_or(Collation::Utf8mb4Bin, |d| d.collation)
+                    };
                     (o.direction, c)
                 })
                 .collect();

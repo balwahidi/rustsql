@@ -889,14 +889,18 @@ pub fn parse_handshake_response_with_ssl(
     let username = read_nul_string(payload, &mut pos).map_err(map_malformed)?;
 
     let auth_response = if (client_capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0 {
-        let len = read_lenenc_int(payload, &mut pos).map_err(map_malformed)? as usize;
-        if pos + len > payload.len() {
+        let len = usize::try_from(read_lenenc_int(payload, &mut pos).map_err(map_malformed)?)
+            .map_err(|_| map_malformed("auth response length overflow".to_owned()))?;
+        let end_pos = pos
+            .checked_add(len)
+            .ok_or_else(|| map_malformed("auth response length overflow".to_owned()))?;
+        if end_pos > payload.len() {
             return Err(map_malformed(
                 "truncated length-encoded auth response".to_owned(),
             ));
         }
-        let bytes = payload[pos..pos + len].to_vec();
-        pos += len;
+        let bytes = payload[pos..end_pos].to_vec();
+        pos = end_pos;
         bytes
     } else if (client_capabilities & CLIENT_SECURE_CONNECTION) != 0 {
         let len = *payload
@@ -904,11 +908,14 @@ pub fn parse_handshake_response_with_ssl(
             .ok_or_else(|| map_malformed("missing auth response length byte".to_owned()))?
             as usize;
         pos += 1;
-        if pos + len > payload.len() {
+        let end_pos = pos
+            .checked_add(len)
+            .ok_or_else(|| map_malformed("auth response length overflow".to_owned()))?;
+        if end_pos > payload.len() {
             return Err(map_malformed("truncated auth response".to_owned()));
         }
-        let bytes = payload[pos..pos + len].to_vec();
-        pos += len;
+        let bytes = payload[pos..end_pos].to_vec();
+        pos = end_pos;
         bytes
     } else {
         read_nul_bytes(payload, &mut pos)
@@ -937,25 +944,36 @@ pub fn parse_handshake_response_with_ssl(
 
     let mut connect_attrs = Vec::new();
     if (client_capabilities & CLIENT_CONNECT_ATTRS) != 0 && pos < payload.len() {
-        let total_len = read_lenenc_int(payload, &mut pos).map_err(map_malformed)? as usize;
-        if pos + total_len > payload.len() {
+        let total_len = usize::try_from(read_lenenc_int(payload, &mut pos).map_err(map_malformed)?)
+            .map_err(|_| map_malformed("connect_attrs length overflow".to_owned()))?;
+        let end = pos
+            .checked_add(total_len)
+            .ok_or_else(|| map_malformed("connect_attrs length overflow".to_owned()))?;
+        if end > payload.len() {
             return Err(map_malformed("truncated connect_attrs section".to_owned()));
         }
-        let end = pos + total_len;
         while pos < end {
-            let k_len = read_lenenc_int(payload, &mut pos).map_err(map_malformed)? as usize;
-            if pos + k_len > end {
+            let k_len = usize::try_from(read_lenenc_int(payload, &mut pos).map_err(map_malformed)?)
+                .map_err(|_| map_malformed("connect_attrs key length overflow".to_owned()))?;
+            let k_end = pos
+                .checked_add(k_len)
+                .ok_or_else(|| map_malformed("connect_attrs key length overflow".to_owned()))?;
+            if k_end > end {
                 return Err(map_malformed("truncated connect_attrs key".to_owned()));
             }
-            let key = String::from_utf8_lossy(&payload[pos..pos + k_len]).into_owned();
-            pos += k_len;
+            let key = String::from_utf8_lossy(&payload[pos..k_end]).into_owned();
+            pos = k_end;
 
-            let v_len = read_lenenc_int(payload, &mut pos).map_err(map_malformed)? as usize;
-            if pos + v_len > end {
+            let v_len = usize::try_from(read_lenenc_int(payload, &mut pos).map_err(map_malformed)?)
+                .map_err(|_| map_malformed("connect_attrs value length overflow".to_owned()))?;
+            let v_end = pos
+                .checked_add(v_len)
+                .ok_or_else(|| map_malformed("connect_attrs value length overflow".to_owned()))?;
+            if v_end > end {
                 return Err(map_malformed("truncated connect_attrs value".to_owned()));
             }
-            let val = String::from_utf8_lossy(&payload[pos..pos + v_len]).into_owned();
-            pos += v_len;
+            let val = String::from_utf8_lossy(&payload[pos..v_end]).into_owned();
+            pos = v_end;
             connect_attrs.push((key, val));
         }
     }

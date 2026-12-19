@@ -11275,6 +11275,18 @@ fn build_information_schema_tables(
                 } else {
                     (Value::Null, Value::Null)
                 };
+                let col_type_str = match col.col_type {
+                    ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+                        if col.decimals.min(6) > 0 =>
+                    {
+                        format!(
+                            "{}({})",
+                            format_mysql_data_type(col.col_type),
+                            col.decimals.min(6)
+                        )
+                    }
+                    _ => format_mysql_column_type(col.col_type),
+                };
                 columns_rows.push(vec![
                     Value::Text("def".to_owned()),
                     Value::Text(view_db.clone()),
@@ -11291,7 +11303,7 @@ fn build_information_schema_tables(
                     dt_prec,
                     charset,
                     collation,
-                    Value::Text(format_mysql_column_type(col.col_type)),
+                    Value::Text(col_type_str),
                     Value::Text(String::new()),
                     Value::Text(String::new()),
                     Value::Text("select,insert,update,references".to_owned()),
@@ -17746,18 +17758,30 @@ const fn max_auto_inc_for_col(col: &ColumnDef) -> u64 {
     }
 }
 
+fn auto_inc_exhausted_err(col: &ColumnDef, row_num: usize) -> SqlError {
+    if col.col_type == ColumnType::BigIntUnsigned {
+        SqlError::auto_inc_read_failed(None)
+    } else {
+        SqlError::out_of_range(&col.name, row_num)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_pending_auto_inc_local(
     schema: &TableSchema,
     layout_mode: TableLayoutMode,
     ai_idx: usize,
-    next_ai: u64,
+    next_ai: u128,
     row_num: usize,
     proposed_row: &mut [Value],
     auto_generated_id: &mut Option<u64>,
     maybe_pk: &mut Option<Vec<u8>>,
 ) -> Result<(), SqlError> {
-    let id = next_ai.max(1);
+    let id_wide = next_ai.max(1);
+    if id_wide > u128::from(u64::MAX) {
+        return Err(SqlError::auto_inc_read_failed(None));
+    }
+    let id = id_wide as u64;
     proposed_row[ai_idx] = auto_inc_id_to_value(id, &schema.columns[ai_idx], row_num)?;
     *auto_generated_id = Some(id);
     *maybe_pk = encode_raw_pk(schema, proposed_row).map_err(SqlError::from)?;
@@ -18076,7 +18100,14 @@ fn stage_one_insert_row<'a>(
             } else {
                 let val = coerce_for_column(eval_val, col, row_num, strict_mode)?;
                 if !ctx.config.no_auto_value_on_zero
-                    && matches!(val, Value::TinyInt(0) | Value::Int(0) | Value::BigInt(0))
+                    && matches!(
+                        val,
+                        Value::TinyInt(0)
+                            | Value::SmallInt(0)
+                            | Value::Int(0)
+                            | Value::BigInt(0)
+                            | Value::UInt(0)
+                    )
                 {
                     if defer_auto_inc {
                         pending_auto_inc = true;
@@ -18595,11 +18626,12 @@ fn exec_insert_ignore_in_memory(
     target_db: &str,
     schema: &TableSchema,
     layout_mode: TableLayoutMode,
-    mut next_ai: u64,
+    next_ai: u64,
     eff_default: &str,
     ctx: EvalCtx<'_>,
     staged: Vec<StagedInsertEntry>,
 ) -> Result<InsertOutcome, SqlError> {
+    let mut next_ai = u128::from(next_ai);
     let mut inserted = 0u64;
     let mut first_auto_id: Option<u64> = None;
     let mut last_explicit_ai: u64 = 0;
@@ -18681,6 +18713,9 @@ fn exec_insert_ignore_in_memory(
                 && let Some(pk_bytes) = maybe_pk.as_ref()
                 && table.contains_pk(pk_bytes)
             {
+                if auto_generated_id == Some(u64::MAX) {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
                 dup_err = Some(SqlError::duplicate_primary_key(
                     &schema.name,
                     &format_index_tuple_display(&proposed_row, schema.pk_cols()),
@@ -18695,6 +18730,11 @@ fn exec_insert_ignore_in_memory(
                         encode_index_prefix(&proposed_row, &schema.columns, &idx.columns)
                             .map_err(SqlError::from)?;
                     if !has_null && table.unique_prefix_locator(i, &prefix).is_some() {
+                        if auto_generated_id == Some(u64::MAX)
+                            && ai_col.is_some_and(|c| idx.columns.contains(&c))
+                        {
+                            return Err(SqlError::auto_inc_read_failed(None));
+                        }
                         dup_err = Some(SqlError::duplicate_key(
                             &schema.name,
                             &idx.name,
@@ -18741,10 +18781,10 @@ fn exec_insert_ignore_in_memory(
             .map_err(SqlError::from)?;
         if let Some(id) = auto_generated_id {
             first_auto_id.get_or_insert(id);
-            next_ai = next_ai.max(id.saturating_add(1));
+            next_ai = next_ai.max(u128::from(id) + 1);
         } else if let Some(v) = explicit_ai {
             last_explicit_ai = v;
-            next_ai = next_ai.max(v.saturating_add(1));
+            next_ai = next_ai.max(u128::from(v) + 1);
         }
         inserted += 1;
     }
@@ -18797,6 +18837,9 @@ fn exec_insert_replace_in_memory(
                 && let Some((primary_key, existing_row)) = table.get_keyed_by_pk(pk_bytes)
                 && seen_keys.insert(primary_key.clone())
             {
+                if auto_generated_id == Some(u64::MAX) {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
                 conflicts.push((primary_key, existing_row));
             }
             for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -18811,6 +18854,11 @@ fn exec_insert_replace_in_memory(
                         .unique_prefix_canonical_key(idx_pos, &prefix)
                         .map_err(SqlError::from)?
                 {
+                    if auto_generated_id == Some(u64::MAX)
+                        && ai_col.is_some_and(|c| idx.columns.contains(&c))
+                    {
+                        return Err(SqlError::auto_inc_read_failed(None));
+                    }
                     let keyed = if schema.has_pk() {
                         table.get_keyed_by_pk(&ck)
                     } else {
@@ -18902,7 +18950,7 @@ fn exec_insert_upsert_in_memory(
     target_db: &str,
     schema: &TableSchema,
     layout_mode: TableLayoutMode,
-    mut next_ai: u64,
+    next_ai: u64,
     eff_default: &str,
     ctx: EvalCtx<'_>,
     strict_mode: bool,
@@ -18916,6 +18964,7 @@ fn exec_insert_upsert_in_memory(
     let mut matched = 0u64;
     let mut changed = 0u64;
     let mut affected_rows = 0u64;
+    let mut next_ai = u128::from(next_ai);
     let mut first_auto_id: Option<u64> = None;
     let mut last_explicit_ai: u64 = 0;
     let mut warnings: Vec<WarningEntry> = Vec::new();
@@ -19008,10 +19057,29 @@ fn exec_insert_upsert_in_memory(
                     ai_in_pk,
                     &|idx| idx.columns.contains(&ai_idx),
                 )?;
+                if found.is_some() && auto_generated_id == Some(u64::MAX) {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
             }
             found
         } else {
-            probe_conflict(tables, maybe_pk.as_deref(), &proposed_row, true, &|_| true)?
+            let found =
+                probe_conflict(tables, maybe_pk.as_deref(), &proposed_row, true, &|_| true)?;
+            if found.is_some() && auto_generated_id == Some(u64::MAX) {
+                let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
+                let ai_conflict = probe_conflict(
+                    tables,
+                    maybe_pk.as_deref(),
+                    &proposed_row,
+                    ai_in_pk,
+                    &|idx| idx.columns.contains(&ai_idx),
+                )?
+                .is_some();
+                if ai_conflict {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
+            }
+            found
         };
 
         match conflict {
@@ -19055,10 +19123,10 @@ fn exec_insert_upsert_in_memory(
                     .map_err(SqlError::from)?;
                 if let Some(id) = auto_generated_id {
                     first_auto_id.get_or_insert(id);
-                    next_ai = next_ai.max(id.saturating_add(1));
+                    next_ai = next_ai.max(u128::from(id) + 1);
                 } else if let Some(v) = explicit_ai {
                     last_explicit_ai = v;
-                    next_ai = next_ai.max(v.saturating_add(1));
+                    next_ai = next_ai.max(u128::from(v) + 1);
                 }
                 inserted += 1;
                 affected_rows += 1;
@@ -19138,7 +19206,7 @@ fn exec_insert_upsert_in_memory(
                     && let Some(v) = prep.new_row.get(ai_idx).and_then(Value::as_u64)
                     && v > 0
                 {
-                    next_ai = next_ai.max(v.saturating_add(1));
+                    next_ai = next_ai.max(u128::from(v) + 1);
                 }
                 if let Some(self_casc) = fk_plan.cascaded_updates.remove(storage_key) {
                     let ops: Vec<crate::catalog::TableUpdateOp> = self_casc
@@ -19472,10 +19540,11 @@ fn exec_insert_ignore_persistent(
     target_db: &str,
     schema: &TableSchema,
     layout_mode: TableLayoutMode,
-    mut next_ai: u64,
+    next_ai: u64,
     ctx: EvalCtx<'_>,
     staged: Vec<StagedInsertEntry>,
 ) -> Result<InsertOutcome, SqlError> {
+    let mut next_ai = u128::from(next_ai);
     let mut inserted = 0u64;
     let mut first_auto_id: Option<u64> = None;
     let mut last_explicit_ai: u64 = 0;
@@ -19561,6 +19630,9 @@ fn exec_insert_ignore_persistent(
                 .contains_key_in_tx(Some(&*overlay), storage_key, pk_bytes)
                 .map_err(SqlError::from)?
         {
+            if auto_generated_id == Some(u64::MAX) {
+                return Err(SqlError::auto_inc_read_failed(None));
+            }
             dup_err = Some(SqlError::duplicate_primary_key(
                 &schema.name,
                 &format_index_tuple_display(&proposed_row, schema.pk_cols()),
@@ -19580,6 +19652,11 @@ fn exec_insert_ignore_persistent(
                         .map_err(SqlError::from)?
                         .is_some()
                 {
+                    if auto_generated_id == Some(u64::MAX)
+                        && ai_col.is_some_and(|c| idx.columns.contains(&c))
+                    {
+                        return Err(SqlError::auto_inc_read_failed(None));
+                    }
                     dup_err = Some(SqlError::duplicate_key(
                         &schema.name,
                         &idx.name,
@@ -19623,10 +19700,10 @@ fn exec_insert_ignore_persistent(
             .map_err(SqlError::from)?;
         if let Some(id) = auto_generated_id {
             first_auto_id.get_or_insert(id);
-            next_ai = next_ai.max(id.saturating_add(1));
+            next_ai = next_ai.max(u128::from(id) + 1);
         } else if let Some(v) = explicit_ai {
             last_explicit_ai = v;
-            next_ai = next_ai.max(v.saturating_add(1));
+            next_ai = next_ai.max(u128::from(v) + 1);
         }
         inserted += 1;
     }
@@ -19681,6 +19758,9 @@ fn exec_insert_replace_persistent(
                 .map_err(SqlError::from)?
             && seen_keys.insert(primary_key.clone())
         {
+            if auto_generated_id == Some(u64::MAX) {
+                return Err(SqlError::auto_inc_read_failed(None));
+            }
             conflicts.push((primary_key, existing_row));
         }
         for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -19695,6 +19775,11 @@ fn exec_insert_replace_persistent(
                     .unique_prefix_locator_in_tx(Some(&*overlay), storage_key, idx_pos, &prefix)
                     .map_err(SqlError::from)?
             {
+                if auto_generated_id == Some(u64::MAX)
+                    && ai_col.is_some_and(|c| idx.columns.contains(&c))
+                {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
                 let hi = next_prefix_key(&prefix);
                 let mut rows = store
                     .scan_secondary_index_limit_in_tx(
@@ -19800,7 +19885,7 @@ fn exec_insert_upsert_persistent(
     target_db: &str,
     schema: &TableSchema,
     layout_mode: TableLayoutMode,
-    mut next_ai: u64,
+    next_ai: u64,
     ctx: EvalCtx<'_>,
     strict_mode: bool,
     stmt: &InsertStmt<'_>,
@@ -19808,6 +19893,7 @@ fn exec_insert_upsert_persistent(
     target_cols: &[usize],
     staged: Vec<StagedInsertEntry>,
 ) -> Result<InsertOutcome, SqlError> {
+    let mut next_ai = u128::from(next_ai);
     let is_ignore = stmt.mode == InsertMode::Ignore;
     let mut inserted = 0u64;
     let mut matched = 0u64;
@@ -19928,17 +20014,36 @@ fn exec_insert_upsert_persistent(
                     ai_in_pk,
                     &|idx| idx.columns.contains(&ai_idx),
                 )?;
+                if found.is_some() && auto_generated_id == Some(u64::MAX) {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
             }
             found
         } else {
-            probe_conflict(
+            let found = probe_conflict(
                 store,
                 &*overlay,
                 maybe_pk.as_deref(),
                 &proposed_row,
                 true,
                 &|_| true,
-            )?
+            )?;
+            if found.is_some() && auto_generated_id == Some(u64::MAX) {
+                let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
+                let ai_conflict = probe_conflict(
+                    store,
+                    &*overlay,
+                    maybe_pk.as_deref(),
+                    &proposed_row,
+                    ai_in_pk,
+                    &|idx| idx.columns.contains(&ai_idx),
+                )?
+                .is_some();
+                if ai_conflict {
+                    return Err(SqlError::auto_inc_read_failed(None));
+                }
+            }
+            found
         };
 
         match conflict {
@@ -19980,10 +20085,10 @@ fn exec_insert_upsert_persistent(
                     .map_err(SqlError::from)?;
                 if let Some(id) = auto_generated_id {
                     first_auto_id.get_or_insert(id);
-                    next_ai = next_ai.max(id.saturating_add(1));
+                    next_ai = next_ai.max(u128::from(id) + 1);
                 } else if let Some(v) = explicit_ai {
                     last_explicit_ai = v;
-                    next_ai = next_ai.max(v.saturating_add(1));
+                    next_ai = next_ai.max(u128::from(v) + 1);
                 }
                 inserted += 1;
                 affected_rows += 1;
@@ -20062,7 +20167,7 @@ fn exec_insert_upsert_persistent(
                     && let Some(v) = prep.new_row.get(ai_idx).and_then(Value::as_u64)
                     && v > 0
                 {
-                    next_ai = next_ai.max(v.saturating_add(1));
+                    next_ai = next_ai.max(u128::from(v) + 1);
                 }
                 if let Some(self_casc) = fk_plan.cascaded_updates.remove(storage_key) {
                     let ops: Vec<RowUpdateOp> = self_casc
@@ -21897,7 +22002,7 @@ fn allocate_and_lock_auto_inc_concurrent_row(
     loop {
         let new_id = sc
             .try_reserve_auto_inc(table_id, floor, 1, max_ai)
-            .ok_or_else(|| SqlError::out_of_range(&col.name, row_num))?;
+            .ok_or_else(|| auto_inc_exhausted_err(col, row_num))?;
         proposed_row[ai_idx] = auto_inc_id_to_value(new_id, col, row_num)?;
         *auto_generated_id = Some(new_id);
         *maybe_pk = encode_raw_pk(schema, proposed_row).map_err(SqlError::from)?;
@@ -21913,7 +22018,10 @@ fn allocate_and_lock_auto_inc_concurrent_row(
         if !intra_dup {
             break;
         }
-        floor = new_id.saturating_add(1);
+        if new_id == u64::MAX {
+            return Err(auto_inc_exhausted_err(col, row_num));
+        }
+        floor = new_id + 1;
     }
     let ai_in_pk = schema.pk_cols().contains(&ai_idx);
     let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(1u64);
@@ -21980,6 +22088,7 @@ fn exec_insert_ignore_concurrent(
     let mut first_auto_id: Option<u64> = None;
     let mut last_explicit_ai: u64 = 0;
     let mut max_explicit_ai: u64 = 0;
+    let mut u64_max_seen = false;
     let mut warnings: Vec<WarningEntry> = Vec::new();
     let ai_col = schema.auto_increment_index();
     let ai_in_pk = ai_col.is_some_and(|c| schema.pk_cols().contains(&c));
@@ -22132,6 +22241,9 @@ fn exec_insert_ignore_concurrent(
                     {
                         IgnoreProbe::RetryAutoInc(old_id)
                     } else if pk_dup {
+                        if auto_generated_id == Some(u64::MAX) {
+                            return Err(SqlError::auto_inc_read_failed(None));
+                        }
                         IgnoreProbe::SkipWithWarning(SqlError::duplicate_primary_key(
                             &schema.name,
                             &format_index_tuple_display(&proposed_row, schema.pk_cols()),
@@ -22157,6 +22269,11 @@ fn exec_insert_ignore_concurrent(
                                     &empty_excl,
                                 )?
                             {
+                                if auto_generated_id == Some(u64::MAX)
+                                    && ai_col.is_some_and(|c| idx.columns.contains(&c))
+                                {
+                                    return Err(SqlError::auto_inc_read_failed(None));
+                                }
                                 dup_err = Some(SqlError::duplicate_key(
                                     &schema.name,
                                     &idx.name,
@@ -22204,6 +22321,10 @@ fn exec_insert_ignore_concurrent(
             match probe {
                 IgnoreProbe::MaterializeAutoInc => {
                     let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
+                    if u64_max_seen && schema.columns[ai_idx].col_type == ColumnType::BigIntUnsigned
+                    {
+                        return Err(SqlError::auto_inc_read_failed(None));
+                    }
                     allocate_and_lock_auto_inc_concurrent_row(
                         tx,
                         sc,
@@ -22222,6 +22343,9 @@ fn exec_insert_ignore_concurrent(
                     pending_auto_inc = false;
                 }
                 IgnoreProbe::RetryAutoInc(old_id) => {
+                    if old_id == u64::MAX {
+                        return Err(SqlError::auto_inc_read_failed(None));
+                    }
                     let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
                     allocate_and_lock_auto_inc_concurrent_row(
                         tx,
@@ -22230,7 +22354,7 @@ fn exec_insert_ignore_concurrent(
                         schema,
                         layout_mode,
                         ai_idx,
-                        old_id.saturating_add(1),
+                        old_id + 1,
                         row_num,
                         &mut proposed_row,
                         &mut auto_generated_id,
@@ -22262,10 +22386,16 @@ fn exec_insert_ignore_concurrent(
                     }
                     if let Some(id) = auto_generated_id {
                         first_auto_id.get_or_insert(id);
+                        if id == u64::MAX {
+                            u64_max_seen = true;
+                        }
                         local_ai_floor = local_ai_floor.max(id.saturating_add(1));
                     } else if let Some(v) = explicit_ai {
                         last_explicit_ai = v;
                         max_explicit_ai = max_explicit_ai.max(v);
+                        if v == u64::MAX {
+                            u64_max_seen = true;
+                        }
                         local_ai_floor = local_ai_floor.max(v.saturating_add(1));
                     }
                     inserted += 1;
@@ -22368,6 +22498,9 @@ fn exec_insert_replace_concurrent(
                     {
                         retry_ai = Some(old_id);
                     } else if seen_cks.insert(pk_bytes.clone()) {
+                        if auto_generated_id == Some(u64::MAX) {
+                            return Err(SqlError::auto_inc_read_failed(None));
+                        }
                         conflict_cks.push(pk_bytes.clone());
                     }
                 }
@@ -22395,6 +22528,11 @@ fn exec_insert_replace_concurrent(
                             )?
                             && seen_cks.insert(owner_ck.clone())
                         {
+                            if auto_generated_id == Some(u64::MAX)
+                                && ai_col.is_some_and(|c| idx.columns.contains(&c))
+                            {
+                                return Err(SqlError::auto_inc_read_failed(None));
+                            }
                             conflict_cks.push(owner_ck);
                         }
                     }
@@ -22521,6 +22659,9 @@ fn exec_insert_replace_concurrent(
 
             match probe {
                 ReplaceProbe::RetryAutoInc(old_id) => {
+                    if old_id == u64::MAX {
+                        return Err(SqlError::auto_inc_read_failed(None));
+                    }
                     let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
                     allocate_and_lock_auto_inc_concurrent_row(
                         tx,
@@ -22529,7 +22670,7 @@ fn exec_insert_replace_concurrent(
                         schema,
                         layout_mode,
                         ai_idx,
-                        old_id.saturating_add(1),
+                        old_id + 1,
                         row_num,
                         &mut proposed_row,
                         &mut auto_generated_id,
@@ -22714,6 +22855,7 @@ fn exec_insert_concurrent(
     let ai_in_pk = ai_col.is_some_and(|c| schema.pk_cols().contains(&c));
     let local_auto_inc_floor = std::cell::Cell::new(auto_inc_floor);
     let max_explicit_auto_inc = std::cell::Cell::new(0u64);
+    let u64_max_used = std::cell::Cell::new(false);
     let mut staged = stage_and_validate_insert_rows(
         &schema,
         layout_mode,
@@ -22726,15 +22868,26 @@ fn exec_insert_concurrent(
         |row_num| {
             let ai_idx = ai_col.expect("alloc_auto_inc implies ai_col");
             let col = &schema.columns[ai_idx];
-            sc.try_reserve_auto_inc(
-                table_id,
-                local_auto_inc_floor.get(),
-                1,
-                max_auto_inc_for_col(col),
-            )
-            .ok_or_else(|| SqlError::out_of_range(&col.name, row_num))
+            if u64_max_used.get() && col.col_type == ColumnType::BigIntUnsigned {
+                return Err(SqlError::auto_inc_read_failed(None));
+            }
+            let id = sc
+                .try_reserve_auto_inc(
+                    table_id,
+                    local_auto_inc_floor.get(),
+                    1,
+                    max_auto_inc_for_col(col),
+                )
+                .ok_or_else(|| auto_inc_exhausted_err(col, row_num))?;
+            if id == u64::MAX {
+                u64_max_used.set(true);
+            }
+            Ok(id)
         },
         |val| {
+            if val == u64::MAX {
+                u64_max_used.set(true);
+            }
             max_explicit_auto_inc.set(max_explicit_auto_inc.get().max(val));
             local_auto_inc_floor.set(local_auto_inc_floor.get().max(val.saturating_add(1)));
         },
@@ -22850,6 +23003,9 @@ fn exec_insert_concurrent(
                             retry_row_idx = Some((row_idx, old_id));
                             break;
                         }
+                        if entry.auto_generated_id == Some(u64::MAX) {
+                            return Err(SqlError::auto_inc_read_failed(None));
+                        }
                         return Err(SqlError::duplicate_primary_key(
                             &schema.name,
                             &format_index_tuple_display(&entry.row, schema.pk_cols()),
@@ -22874,6 +23030,9 @@ fn exec_insert_concurrent(
                                 &empty_excl,
                             )?
                         {
+                            if entry.auto_generated_id == Some(u64::MAX) {
+                                return Err(SqlError::auto_inc_read_failed(None));
+                            }
                             return Err(SqlError::duplicate_key(
                                 &schema.name,
                                 &idx.name,
@@ -22912,14 +23071,17 @@ fn exec_insert_concurrent(
             let Some((row_idx, old_id)) = retry_row_idx else {
                 break;
             };
+            if old_id == u64::MAX {
+                return Err(SqlError::auto_inc_read_failed(None));
+            }
             let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
             let col = &schema.columns[ai_idx];
             let max_ai = max_auto_inc_for_col(col);
-            let mut floor = old_id.saturating_add(1);
+            let mut floor = old_id + 1;
             let new_pk_bytes = loop {
                 let new_id = sc
                     .try_reserve_auto_inc(table_id, floor, 1, max_ai)
-                    .ok_or_else(|| SqlError::out_of_range(&col.name, row_idx + 1))?;
+                    .ok_or_else(|| auto_inc_exhausted_err(col, row_idx + 1))?;
                 let new_val = auto_inc_id_to_value(new_id, col, row_idx + 1)?;
                 staged[row_idx].row[ai_idx] = new_val;
                 staged[row_idx].auto_generated_id = Some(new_id);
@@ -22938,7 +23100,10 @@ fn exec_insert_concurrent(
                     staged[row_idx].raw_pk = new_pk.clone();
                     break new_pk;
                 }
-                floor = new_id.saturating_add(1);
+                if new_id == u64::MAX {
+                    return Err(auto_inc_exhausted_err(col, row_idx + 1));
+                }
+                floor = new_id + 1;
             };
             if let Some(pk) = new_pk_bytes {
                 acquire_tx_lock(
@@ -23007,6 +23172,7 @@ fn exec_insert_concurrent(
     let mut last_explicit_ai: u64 = 0;
     let mut upsert_max_explicit_ai: u64 = 0;
     let mut local_ai_floor = auto_inc_floor;
+    let mut u64_max_seen = false;
     let mut warnings: Vec<WarningEntry> = Vec::new();
 
     let mut staged_iter = staged.into_iter();
@@ -23192,6 +23358,8 @@ fn exec_insert_concurrent(
                         && let Some(old_id) = auto_generated_id
                     {
                         ProbeResult::RetryAutoInc(old_id)
+                    } else if via_pk && pk_written_by_self && auto_generated_id == Some(u64::MAX) {
+                        return Err(SqlError::auto_inc_read_failed(None));
                     } else {
                         if found_ck.is_none() {
                             for (idx_pos, idx) in schema.indexes.iter().enumerate() {
@@ -23216,6 +23384,11 @@ fn exec_insert_concurrent(
                                         &empty_excl,
                                     )?
                                 {
+                                    if auto_generated_id == Some(u64::MAX)
+                                        && ai_col.is_some_and(|c| idx.columns.contains(&c))
+                                    {
+                                        return Err(SqlError::auto_inc_read_failed(None));
+                                    }
                                     found_ck = Some(owner_ck);
                                     break;
                                 }
@@ -23291,6 +23464,10 @@ fn exec_insert_concurrent(
             match probe {
                 ProbeResult::MaterializeAutoInc => {
                     let ai_idx = ai_col.expect("pending_auto_inc implies ai_col");
+                    if u64_max_seen && schema.columns[ai_idx].col_type == ColumnType::BigIntUnsigned
+                    {
+                        return Err(SqlError::auto_inc_read_failed(None));
+                    }
                     allocate_and_lock_auto_inc_concurrent_row(
                         tx,
                         sc,
@@ -23310,6 +23487,9 @@ fn exec_insert_concurrent(
                     continue;
                 }
                 ProbeResult::RetryAutoInc(old_id) => {
+                    if old_id == u64::MAX {
+                        return Err(SqlError::auto_inc_read_failed(None));
+                    }
                     let ai_idx = ai_col.expect("auto_generated_id implies ai_col");
                     allocate_and_lock_auto_inc_concurrent_row(
                         tx,
@@ -23318,7 +23498,7 @@ fn exec_insert_concurrent(
                         &schema,
                         layout_mode,
                         ai_idx,
-                        old_id.saturating_add(1),
+                        old_id + 1,
                         row_num,
                         &mut proposed_row,
                         &mut auto_generated_id,
@@ -23351,10 +23531,16 @@ fn exec_insert_concurrent(
                     }
                     if let Some(id) = auto_generated_id {
                         first_auto_id.get_or_insert(id);
+                        if id == u64::MAX {
+                            u64_max_seen = true;
+                        }
                         local_ai_floor = local_ai_floor.max(id.saturating_add(1));
                     } else if let Some(v) = explicit_ai {
                         last_explicit_ai = v;
                         upsert_max_explicit_ai = upsert_max_explicit_ai.max(v);
+                        if v == u64::MAX {
+                            u64_max_seen = true;
+                        }
                         local_ai_floor = local_ai_floor.max(v.saturating_add(1));
                     }
                     inserted += 1;

@@ -24,12 +24,13 @@ use rustsql::storage::format::{
 };
 use rustsql::storage::wal::{WAL_HEADER_SIZE, WAL_VERSION};
 use rustsql::{
-    ALL_COLLATIONS, Catalog, Coercibility, Collation, DerivedCollation, LoopbackServer,
-    MYSQL_TYPE_BIT, MYSQL_TYPE_ENUM, MYSQL_TYPE_FLOAT, MYSQL_TYPE_INT24, MYSQL_TYPE_LONG,
-    MYSQL_TYPE_LONGLONG, MYSQL_TYPE_SET, MYSQL_TYPE_SHORT, MYSQL_TYPE_TIME, MYSQL_TYPE_TINY,
-    MYSQL_TYPE_VAR_STRING, MYSQL_TYPE_YEAR, QueryOutput, ServerConfig, Session, Value,
-    backup_data_dir, compute_table_digests, export_logical_sql, import_logical_sql,
-    resolve_binary_collation, restore_backup, verify_foreign_keys,
+    ALL_COLLATIONS, Catalog, Coercibility, Collation, ColumnType, DecimalVal, DerivedCollation,
+    LoopbackServer, MYSQL_TYPE_BIT, MYSQL_TYPE_ENUM, MYSQL_TYPE_FLOAT, MYSQL_TYPE_INT24,
+    MYSQL_TYPE_LONG, MYSQL_TYPE_LONGLONG, MYSQL_TYPE_SET, MYSQL_TYPE_SHORT, MYSQL_TYPE_TIME,
+    MYSQL_TYPE_TINY, MYSQL_TYPE_VAR_STRING, MYSQL_TYPE_YEAR, QueryOutput, ServerConfig, Session,
+    SessionConfig, SharedCatalog, Value, backup_data_dir, compute_table_digests,
+    export_logical_sql, import_logical_sql, resolve_binary_collation, restore_backup,
+    verify_foreign_keys,
 };
 
 const DB_FILE_NAME: &str = "rustsql.db";
@@ -2212,4 +2213,289 @@ fn round1_c4_c11_and_all_new_types_wire_roundtrip() {
     assert_eq!(brows[0][8].as_deref(), Some("med"));
     assert_eq!(brows[0][9].as_deref(), Some("r,x"));
     assert_eq!(brows[0][10].as_deref(), Some("hi"));
+}
+
+#[test]
+fn round2_b_h1_concurrent_and_local_auto_inc_exhaustion_and_zero_trigger() {
+    // 1. Concurrent (SharedCatalog) BIGINT UNSIGNED AUTO_INCREMENT at u64::MAX -> 1467 (no loop!)
+    let dir = TempDirGuard::new("r2_ai_conc");
+    let sc = SharedCatalog::open(dir.path()).unwrap();
+    let mut s1 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    let mut s2 = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    exec_ok(
+        &mut s1,
+        "CREATE TABLE ai_max (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT)",
+    );
+    exec_ok(
+        &mut s1,
+        "INSERT INTO ai_max VALUES (18446744073709551615, 1)",
+    );
+    assert_err_code(&mut s2, "INSERT INTO ai_max (v) VALUES (2)", 1467);
+    assert_err_code(&mut s2, "INSERT IGNORE INTO ai_max (v) VALUES (3)", 1467);
+    assert_err_code(&mut s2, "REPLACE INTO ai_max (v) VALUES (4)", 1467);
+    assert_err_code(
+        &mut s2,
+        "INSERT INTO ai_max (v) VALUES (5) ON DUPLICATE KEY UPDATE v = 6",
+        1467,
+    );
+    // Intra-batch explicit u64::MAX followed by NULL must also fail with 1467
+    exec_ok(
+        &mut s1,
+        "CREATE TABLE ai_batch (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT)",
+    );
+    assert_err_code(
+        &mut s1,
+        "INSERT INTO ai_batch VALUES (18446744073709551615, 1), (NULL, 2)",
+        1467,
+    );
+    assert_err_code(
+        &mut s1,
+        "INSERT IGNORE INTO ai_batch VALUES (18446744073709551615, 1), (NULL, 2)",
+        1467,
+    );
+    assert_err_code(
+        &mut s1,
+        "INSERT INTO ai_batch VALUES (18446744073709551615, 1), (NULL, 2) ON DUPLICATE KEY UPDATE v = 9",
+        1467,
+    );
+    // Pre-existing u64::MAX reopened from disk (empty SharedCatalog auto_inc map) hits RetryAutoInc(u64::MAX) -> 1467
+    drop(s1);
+    drop(s2);
+    drop(sc);
+    let sc_reopen = SharedCatalog::open(dir.path()).unwrap();
+    let mut sr = Session::with_shared_catalog(SessionConfig::default(), sc_reopen);
+    assert_err_code(&mut sr, "INSERT INTO ai_max (v) VALUES (10)", 1467);
+    assert_err_code(&mut sr, "INSERT IGNORE INTO ai_max (v) VALUES (11)", 1467);
+    assert_err_code(&mut sr, "REPLACE INTO ai_max (v) VALUES (12)", 1467);
+    assert_err_code(
+        &mut sr,
+        "INSERT INTO ai_max (v) VALUES (13) ON DUPLICATE KEY UPDATE v = 14",
+        1467,
+    );
+
+    // 2. Local (in-memory & persistent) IGNORE/REPLACE/UPSERT with pre-existing u64::MAX -> 1467
+    //    AND inserting 0 into SMALLINT and INT UNSIGNED AUTO_INCREMENT generates ID >= 1
+    for persistent in [false, true] {
+        let ldir = TempDirGuard::new(if persistent { "r2_ai_lp" } else { "r2_ai_lm" });
+        let mut s = if persistent {
+            Session::open(ldir.path()).unwrap()
+        } else {
+            Session::new()
+        };
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ai_u (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT)",
+        );
+        exec_ok(&mut s, "INSERT INTO ai_u VALUES (18446744073709551615, 1)");
+        assert_err_code(&mut s, "INSERT IGNORE INTO ai_u (v) VALUES (2)", 1467);
+        assert_err_code(&mut s, "REPLACE INTO ai_u (v) VALUES (3)", 1467);
+        assert_err_code(
+            &mut s,
+            "INSERT INTO ai_u (v) VALUES (4) ON DUPLICATE KEY UPDATE v = 5",
+            1467,
+        );
+
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ai_s (id SMALLINT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(8))",
+        );
+        exec_ok(&mut s, "INSERT INTO ai_s VALUES (0, 'a'), (0, 'b')");
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, v FROM ai_s ORDER BY id"),
+            vec![
+                vec![Value::SmallInt(1), Value::Text("a".to_owned())],
+                vec![Value::SmallInt(2), Value::Text("b".to_owned())],
+            ]
+        );
+
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ai_iu (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v VARCHAR(8))",
+        );
+        exec_ok(&mut s, "INSERT INTO ai_iu VALUES (0, 'x'), (0, 'y')");
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, v FROM ai_iu ORDER BY id"),
+            vec![
+                vec![Value::UInt(1), Value::Text("x".to_owned())],
+                vec![Value::UInt(2), Value::Text("y".to_owned())],
+            ]
+        );
+    }
+}
+
+#[test]
+fn round2_b_h2_m3_m4_m5_l7_l8_and_a_l1_regressions() {
+    let mut s = Session::new();
+
+    // [R2B-H2]: UNION ... ORDER BY col & ORDER BY 1 under utf8mb4_0900_ai_ci,
+    // plus CTE and derived table preserving utf8mb4_0900_ai_ci and TIME(3) FSP
+    exec_ok(
+        &mut s,
+        "CREATE TABLE u_ci (k VARCHAR(16) COLLATE utf8mb4_0900_ai_ci, t3 TIME(3), t0 TIME)",
+    );
+    exec_ok(
+        &mut s,
+        "INSERT INTO u_ci VALUES ('b', '01:02:03.456', '01:02:03'), ('A', '04:05:06.789', '04:05:06'), ('é', '00:00:01.005', '00:00:01')",
+    );
+    let expected_order = vec![
+        vec![Value::Text("A".to_owned())],
+        vec![Value::Text("b".to_owned())],
+        vec![Value::Text("é".to_owned())],
+    ];
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT k FROM u_ci UNION SELECT k FROM u_ci ORDER BY k"
+        ),
+        expected_order
+    );
+    assert_eq!(
+        query_rows(
+            &mut s,
+            "SELECT k FROM u_ci UNION SELECT k FROM u_ci ORDER BY 1"
+        ),
+        expected_order
+    );
+    // CTE preserves utf8mb4_0900_ai_ci collation and TIME(3) FSP
+    let QueryOutput::Rows {
+        columns: cte_cols,
+        rows: cte_rows,
+    } = s
+        .execute_one("WITH c AS (SELECT k, t3 FROM u_ci) SELECT k, t3 FROM c WHERE k = 'a'")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        cte_cols[0].collation_id,
+        Collation::Utf8mb40900AiCi.wire_id()
+    );
+    assert_eq!(cte_cols[1].decimals, 3);
+    assert_eq!(cte_rows.len(), 1);
+    assert_eq!(cte_rows[0][0], Value::Text("A".to_owned()));
+
+    // Derived table preserves utf8mb4_0900_ai_ci collation and TIME(3) FSP
+    let QueryOutput::Rows {
+        columns: dt_cols,
+        rows: dt_rows,
+    } = s
+        .execute_one("SELECT k, t3 FROM (SELECT k, t3 FROM u_ci) d WHERE k = 'e'")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        dt_cols[0].collation_id,
+        Collation::Utf8mb40900AiCi.wire_id()
+    );
+    assert_eq!(dt_cols[1].decimals, 3);
+    assert_eq!(dt_rows.len(), 1);
+    assert_eq!(dt_rows[0][0], Value::Text("é".to_owned()));
+
+    // [R2B-M3]: Outer-scope column ref preserves collation, table, and TIME(3) FSP
+    let QueryOutput::Rows {
+        columns: out_cols, ..
+    } = s
+        .execute_one("SELECT (SELECT k), (SELECT t3) FROM u_ci WHERE k = 'A'")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        out_cols[0].collation_id,
+        Collation::Utf8mb40900AiCi.wire_id()
+    );
+    assert_eq!(out_cols[1].decimals, 3);
+
+    // [R2B-M3]: YEAR UNION INT & BIGINT UNSIGNED UNION BIGINT
+    exec_ok(&mut s, "CREATE TABLE y_t (y YEAR)");
+    exec_ok(&mut s, "INSERT INTO y_t VALUES (2026)");
+    exec_ok(&mut s, "CREATE TABLE i_t (i INT)");
+    exec_ok(&mut s, "INSERT INTO i_t VALUES (-5)");
+    let QueryOutput::Rows {
+        columns: yi_cols,
+        rows: yi_rows,
+    } = s
+        .execute_one("SELECT y FROM y_t UNION ALL SELECT i FROM i_t")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(yi_cols[0].col_type, ColumnType::Int);
+    assert_eq!(yi_rows, vec![vec![Value::Int(2026)], vec![Value::Int(-5)]]);
+
+    exec_ok(&mut s, "CREATE TABLE bu_t (u BIGINT UNSIGNED)");
+    exec_ok(&mut s, "INSERT INTO bu_t VALUES (18446744073709551615)");
+    exec_ok(&mut s, "CREATE TABLE bs_t (b BIGINT)");
+    exec_ok(&mut s, "INSERT INTO bs_t VALUES (-7)");
+    let QueryOutput::Rows {
+        columns: bubs_cols,
+        rows: bubs_rows,
+    } = s
+        .execute_one("SELECT u FROM bu_t UNION ALL SELECT b FROM bs_t")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(
+        bubs_cols[0].col_type,
+        ColumnType::Decimal {
+            precision: 20,
+            scale: 0
+        }
+    );
+    assert_eq!(
+        bubs_rows,
+        vec![
+            vec![Value::Decimal(DecimalVal::new(u64::MAX as i128, 0))],
+            vec![Value::Decimal(DecimalVal::new(-7, 0))],
+        ]
+    );
+
+    // [R2B-M4]: CURTIME(-1) no wrap (errors cleanly with 1064), scalar subquery TIME(3) FSP,
+    // and non-time dotted string does not inflate FSP to 6
+    assert_err_code(&mut s, "SELECT CURTIME(-1)", 1064);
+    let QueryOutput::Rows {
+        columns: sub_cols, ..
+    } = s
+        .execute_one("SELECT COALESCE((SELECT t3 FROM u_ci WHERE k = 'A'), NULL), COALESCE((SELECT t3 FROM u_ci WHERE k = 'A'), CAST('00:00:00' AS TIME)), TIMEDIFF(t0, 'abc.123456'), COALESCE(t0, 'abc.123456') FROM u_ci WHERE k = 'A'")
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(sub_cols[0].decimals, 3);
+    assert_eq!(sub_cols[1].decimals, 3);
+    assert_eq!(sub_cols[2].decimals, 0);
+    assert_eq!(sub_cols[3].decimals, 0);
+
+    // [R2B-M5]: TIMEDIFF mixed datetime + time text strings returns NULL
+    assert_eq!(
+        query_rows(&mut s, "SELECT TIMEDIFF('2024-01-01 12:00:00', '01:00:00')"),
+        vec![vec![Value::Null]]
+    );
+
+    // [R2B-L7]: LIKE collation mixing check fires before ESCAPE NULL early return
+    assert_err_code(
+        &mut s,
+        "SELECT 'a' COLLATE utf8mb4_0900_ai_ci LIKE 'b' COLLATE utf8mb4_bin ESCAPE NULL",
+        1267,
+    );
+
+    // [R2B-L8]: View INFORMATION_SCHEMA.COLUMNS reports time(3)
+    exec_ok(&mut s, "CREATE VIEW v_t3 AS SELECT t3 FROM u_ci");
+    let vcols = query_rows(
+        &mut s,
+        "SELECT COLUMN_TYPE, DATETIME_PRECISION FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'v_t3'",
+    );
+    assert_eq!(
+        vcols,
+        vec![vec![Value::Text("time(3)".to_owned()), Value::BigInt(3)]]
+    );
+
+    // [R2A-L1]: CHAR(0) CHARACTER SET binary rejected cleanly
+    assert_err_code(
+        &mut s,
+        "CREATE TABLE bad_cb (c CHAR(0) CHARACTER SET binary)",
+        1064,
+    );
 }

@@ -16,8 +16,9 @@ use crate::ast::SortDirection;
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef, OnDeleteAction,
     TABLE_KEY_SEP, TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
-    is_empty_default_catalog_state, is_information_schema_name, is_reserved_database_name,
-    resolve_database_in_set, resolve_table_key_in_map, split_storage_table_key,
+    is_empty_default_catalog_state, is_information_schema_name, is_performance_schema_name,
+    is_reserved_database_name, resolve_database_in_set, resolve_table_key_in_map,
+    split_storage_table_key,
 };
 pub use crate::storage::format::{
     format_timeline_id_hex, generate_distinct_timeline_id, generate_timeline_id,
@@ -6917,7 +6918,7 @@ fn decode_catalog(
             u32::from_le_bytes([dc_count_b[0], dc_count_b[1], dc_count_b[2], dc_count_b[3]])
                 as usize;
         let remaining = bytes.len() - pos;
-        if dc_count > remaining / 4 {
+        if dc_count > remaining / 5 {
             return Err(corrupt(format!(
                 "catalog database collation count {dc_count} exceeds remaining {remaining} bytes"
             )));
@@ -6939,7 +6940,10 @@ fn decode_catalog(
                     ))
                 })?
                 .to_owned();
-            if db_name.contains(TABLE_KEY_SEP) || is_information_schema_name(&db_name) {
+            if db_name.contains(TABLE_KEY_SEP)
+                || is_information_schema_name(&db_name)
+                || is_performance_schema_name(&db_name)
+            {
                 return Err(corrupt(format!(
                     "invalid database name '{db_name}' in collation map"
                 )));

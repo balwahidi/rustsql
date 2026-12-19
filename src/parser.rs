@@ -2537,6 +2537,12 @@ impl<'a> Parser<'a> {
         }
         if col_charset.as_ref().map(|(s, _)| s.as_str()) == Some("binary") {
             col_type = match col_type {
+                ColumnType::Char(0) => {
+                    return Err(SqlError::syntax(
+                        "Invalid BINARY length 0; expected 1..=255",
+                        col_charset.as_ref().map(|(_, sp)| *sp),
+                    ));
+                }
                 ColumnType::Char(n) => ColumnType::Binary(n),
                 ColumnType::Varchar(n) => ColumnType::VarBinary(n),
                 ColumnType::Text => ColumnType::Blob,

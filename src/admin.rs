@@ -1537,6 +1537,13 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
                         b.extend_from_slice(&sk);
                         b
                     }
+                    Value::Enum { label, .. } | Value::Set { label, .. } => {
+                        let sk = coll.sort_key(label);
+                        let mut b = Vec::with_capacity(1 + sk.len());
+                        b.push(4u8);
+                        b.extend_from_slice(&sk);
+                        b
+                    }
                     other => {
                         let mut h = Sha256::new();
                         hash_value(&mut h, other);

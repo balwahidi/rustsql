@@ -2654,7 +2654,7 @@ pub struct SharedCatalog {
     mvcc: Arc<MvccVersionStore>,
     wal: Option<Arc<WalCoordinator>>,
     schema_version: Arc<AtomicU64>,
-    auto_inc: Arc<Mutex<HashMap<u32, u64>>>,
+    auto_inc: Arc<Mutex<HashMap<u32, u128>>>,
     /// Block O: lock-free pager stats handle captured at open time (no `L2` needed to read).
     pager_stats: Option<Arc<crate::storage::pager::PagerStats>>,
     /// Block O: immutable recovery telemetry captured at open time.
@@ -2715,9 +2715,9 @@ impl SharedCatalog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(table_id).or_insert(1);
-        let start = (*entry).max(floor.max(1));
-        *entry = start.saturating_add(count);
-        start
+        let start = (*entry).max(u128::from(floor.max(1)));
+        *entry = start.saturating_add(u128::from(count));
+        start.min(u128::from(u64::MAX)) as u64
     }
 
     /// Atomically reserves `count` consecutive `AUTO_INCREMENT` IDs for `table_id`, ensuring the
@@ -2736,16 +2736,16 @@ impl SharedCatalog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(table_id).or_insert(1);
-        let start = (*entry).max(floor.max(1));
+        let start = (*entry).max(u128::from(floor.max(1)));
         if count == 0 {
-            return Some(start);
+            return u64::try_from(start).ok();
         }
-        let end = start.checked_add(count - 1)?;
-        if end > max_allowed {
+        let end = start.checked_add(u128::from(count - 1))?;
+        if end > u128::from(max_allowed) {
             return None;
         }
-        *entry = end.saturating_add(1);
-        Some(start)
+        *entry = end + 1;
+        Some(start as u64)
     }
 
     /// Returns the currently tracked in-memory `AUTO_INCREMENT` high-water mark for `table_id`
@@ -2755,7 +2755,10 @@ impl SharedCatalog {
             .auto_inc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(&table_id).copied().unwrap_or(1)
+        map.get(&table_id)
+            .copied()
+            .unwrap_or(1)
+            .min(u128::from(u64::MAX)) as u64
     }
 
     /// Advances the tracked `AUTO_INCREMENT` high-water mark for `table_id` past `val`.
@@ -2765,7 +2768,7 @@ impl SharedCatalog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(table_id).or_insert(1);
-        *entry = (*entry).max(val.saturating_add(1));
+        *entry = (*entry).max(u128::from(val) + 1);
     }
 
     /// Resets the tracked `AUTO_INCREMENT` counter for `table_id` back to 1 (used by `TRUNCATE TABLE`).
