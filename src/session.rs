@@ -1604,6 +1604,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
@@ -3931,6 +3932,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -4108,6 +4110,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: Some(target_db),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -5065,6 +5068,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -5730,6 +5734,7 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &self.active_string_wire_params,
                 user_vars: Some(&self.user_vars),
+                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: Collation::Utf8mb4Bin,
@@ -6739,6 +6744,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -7207,6 +7213,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -7391,6 +7398,7 @@ impl Session {
                 active_views: &[],
                 string_wire_params: &[],
                 user_vars: Some(&self.user_vars),
+                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
@@ -8065,6 +8073,7 @@ impl Session {
                 active_views: &active_views,
                 string_wire_params: &[],
                 user_vars: None,
+                file_byte_vars: None,
                 dml_target_db: None,
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: cat.database_collation(&target.db),
@@ -8565,6 +8574,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -9392,8 +9402,10 @@ impl Session {
             let mut warnings: Vec<WarningEntry> = Vec::new();
             let mut decoded_bytes: usize = 0;
             let num_insert_cols = plan.insert_col_indices.len();
+            let file_byte_vars = RefCell::new(HashSet::new());
             let mut ctx = self.make_eval_ctx();
             ctx.dml_target_db = Some(&plan.target_db);
+            ctx.file_byte_vars = Some(&file_byte_vars);
             let now_utc_us = ctx.now_utc_us;
             let defaults_only = plan.set_slots.is_empty()
                 && plan
@@ -9481,7 +9493,11 @@ impl Session {
                                 row_vals[*col_slot] = load_field_for_column(val, col)?;
                             }
                             LoadDataSlot::UserVar(var_key) => {
-                                self.user_vars.borrow_mut().insert(var_key.clone(), val);
+                                let is_raw = matches!(val, Value::Bytes(_));
+                                ctx.set_user_var(var_key, val);
+                                if is_raw {
+                                    file_byte_vars.borrow_mut().insert(var_key.clone());
+                                }
                             }
                         }
                     }
@@ -9541,17 +9557,13 @@ impl Session {
                                     ctx,
                                     &[],
                                     "field list",
-                                )?
-                                .to_sql_value(assign.value.span)?;
-                                // A direct file variable still contains raw bytes. SQL
-                                // expressions (including hex literals) keep SQL coercion.
-                                if matches!(&assign.value.kind, ExprKind::UserVar(name)
-                                    if plan.target_slots.iter().any(|slot| matches!(slot,
-                                    LoadDataSlot::UserVar(key) if key.eq_ignore_ascii_case(name))))
-                                {
-                                    load_field_for_column(result, col)?
+                                )?;
+                                let is_raw = matches!(result, EvalValue::RawStringBytes(_));
+                                let value = result.to_sql_value(assign.value.span)?;
+                                if is_raw {
+                                    load_field_for_column(value, col)?
                                 } else {
-                                    result
+                                    value
                                 }
                             };
                             row[col_idx] = load_expression_value(
@@ -9859,6 +9871,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -9963,6 +9976,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -10102,6 +10116,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -10432,6 +10447,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: Some(meta.db_name.as_str()),
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -10649,6 +10665,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -10749,6 +10766,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
@@ -10802,6 +10820,7 @@ impl Session {
             active_views: &[],
             string_wire_params: &self.active_string_wire_params,
             user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
             dml_target_db: None,
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),

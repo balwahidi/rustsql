@@ -69,6 +69,8 @@ pub struct EvalCtx<'a> {
     pub string_wire_params: &'a [bool],
     // Block B6: session-scoped `@var` map (keys normalized to lowercase).
     pub user_vars: Option<&'a RefCell<HashMap<String, Value>>>,
+    /// Variables containing raw bytes from the current LOAD DATA statement.
+    pub file_byte_vars: Option<&'a RefCell<HashSet<String>>>,
     /// Optional target database of the active single-table DML statement (for `db.table.col`).
     pub dml_target_db: Option<&'a str>,
     /// Live session database override for `DATABASE()` / `SCHEMA()` during prepared statement
@@ -110,7 +112,11 @@ impl EvalCtx<'_> {
 
     pub fn set_user_var(&self, name: &str, val: Value) {
         if let Some(vars) = self.user_vars {
-            vars.borrow_mut().insert(name.to_ascii_lowercase(), val);
+            let key = name.to_ascii_lowercase();
+            if let Some(file_vars) = self.file_byte_vars {
+                file_vars.borrow_mut().remove(&key);
+            }
+            vars.borrow_mut().insert(key, val);
         }
     }
 }
@@ -1508,9 +1514,8 @@ pub enum EvalValue<'a> {
     Text(Cow<'a, str>),
     Json(Cow<'a, str>),
     Bytes(Cow<'a, [u8]>),
-    /// Non-UTF-8 raw bytes received from a MySQL string wire parameter (`MYSQL_TYPE_VAR_STRING` /
-    /// `STRING` / `VARCHAR`): accepted by binary columns (`BLOB`/`VARBINARY`/`BINARY`), but NOT
-    /// coerced as big-endian integers into numeric columns (`Finding #7`).
+    /// Bytes from a string wire parameter or a binary LOAD DATA field.
+    /// These are accepted by binary columns and aren't SQL hexadecimal numbers.
     RawStringBytes(Cow<'a, [u8]>),
 }
 
@@ -14159,6 +14164,13 @@ fn eval_expr_with_upsert<'a>(
         }
         ExprKind::UserVar(name) => {
             let v = ctx.get_user_var(name.as_ref());
+            if ctx
+                .file_byte_vars
+                .is_some_and(|vars| vars.borrow().contains(&name.to_ascii_lowercase()))
+                && let Value::Bytes(bytes) = v
+            {
+                return Ok(EvalValue::RawStringBytes(Cow::Owned(bytes.into_vec())));
+            }
             Ok(value_to_eval(&v).into_owned())
         }
         ExprKind::AssignUserVar { name, value } => {
@@ -14167,6 +14179,11 @@ fn eval_expr_with_upsert<'a>(
             )?;
             let sql_val = ev.to_sql_value(expr.span)?;
             ctx.set_user_var(name.as_ref(), sql_val);
+            if matches!(ev, EvalValue::RawStringBytes(_))
+                && let Some(vars) = ctx.file_byte_vars
+            {
+                vars.borrow_mut().insert(name.to_ascii_lowercase());
+            }
             Ok(ev.into_owned())
         }
         // Stage 7:
