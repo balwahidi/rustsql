@@ -564,9 +564,11 @@ pub fn format_storage_key_for_stats(storage_key: &str) -> String {
 
 /// Returns `true` when the catalog state matches a completely empty default catalog (so
 /// persistent storage can omit catalog pages and keep `catalog_pages == 0`).
+#[allow(clippy::too_many_arguments)]
 pub fn is_empty_default_catalog_state(
     entries_empty: bool,
     views_empty: bool,
+    triggers_empty: bool,
     pending_drops_empty: bool,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
@@ -575,6 +577,7 @@ pub fn is_empty_default_catalog_state(
 ) -> bool {
     entries_empty
         && views_empty
+        && triggers_empty
         && pending_drops_empty
         && default_db.is_none()
         && databases.len() == 1
@@ -664,6 +667,257 @@ pub struct CheckConstraintDef {
     pub name: String,
     /// Raw SQL predicate expression validated on DDL and evaluated on DML.
     pub expr_sql: String,
+}
+
+/// Definition of a SQL `TRIGGER` persisted in Catalog V12+ (`CATALOG_EXT_TRIGGERS = 0x0010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerDef {
+    pub name: String,
+    pub table_name: String,
+    pub timing: crate::ast::TriggerTiming,
+    pub event: crate::ast::TriggerEvent,
+    pub action_order: u32,
+    pub body_sql: String,
+    /// Canonical `'user'@'host'` definer string.
+    pub definer: String,
+    pub sql_mode: String,
+    pub created_utc_us: i64,
+    pub character_set_client: String,
+    pub collation_connection: String,
+    pub database_collation: String,
+}
+
+impl TriggerDef {
+    /// Formats `(user, host)` into canonical single-quoted `'user'@'host'` form.
+    pub fn format_definer(user: &str, host: &str) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('\'', "''")
+        }
+        format!("'{}'@'{}'", esc(user), esc(host))
+    }
+
+    /// Parses canonical `'user'@'host'` back into `(user, host)`.
+    pub fn parse_definer(definer: &str) -> (String, String) {
+        fn read_quoted(s: &str) -> Option<(String, &str)> {
+            let rest = s.strip_prefix('\'')?;
+            let mut out = String::new();
+            let mut chars = rest.char_indices();
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '\'' {
+                    if let Some((_, '\'')) = chars.clone().next() {
+                        out.push('\'');
+                        let _ = chars.next();
+                    } else {
+                        return Some((out, &rest[idx + 1..]));
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            None
+        }
+        if let Some((u, after_u)) = read_quoted(definer)
+            && let Some(after_at) = after_u.strip_prefix('@')
+            && let Some((h, _)) = read_quoted(after_at)
+        {
+            return (u, h);
+        }
+        if let Some((u, h)) = definer.split_once('@') {
+            return (
+                u.trim_matches('\'').trim_matches('`').to_owned(),
+                h.trim_matches('\'').trim_matches('`').to_owned(),
+            );
+        }
+        (definer.to_owned(), "127.0.0.1".to_owned())
+    }
+
+    /// Renders canonical `CREATE DEFINER=... TRIGGER ...` DDL.
+    pub fn render_create_trigger_ddl(&self) -> String {
+        fn quote_ident(name: &str) -> String {
+            format!("`{}`", name.replace('`', "``"))
+        }
+        format!(
+            "CREATE DEFINER={} TRIGGER {} {} {} ON {} FOR EACH ROW {}",
+            self.definer,
+            quote_ident(&self.name),
+            self.timing.as_sql_str(),
+            self.event.as_sql_str(),
+            quote_ident(&self.table_name),
+            self.body_sql,
+        )
+    }
+}
+
+/// Resolves a trigger storage key in `map` within `db` using ASCII case-insensitive matching.
+pub fn resolve_trigger_key_in_map<'a>(
+    map: &'a BTreeMap<String, TriggerDef>,
+    db: &str,
+    name: &str,
+    effective_default_db: &str,
+) -> Option<&'a str> {
+    if let Some(exact) = resolve_table_key_in_map(map, db, name, effective_default_db) {
+        return Some(exact);
+    }
+    map.iter()
+        .find(|(k, t)| {
+            let (k_db, _) = split_storage_table_key(k, effective_default_db);
+            k_db.eq_ignore_ascii_case(db) && t.name.eq_ignore_ascii_case(name)
+        })
+        .map(|(k, _)| k.as_str())
+}
+
+/// Inserts a trigger into `triggers` with dense `1..=N` `action_order` placement honoring
+/// optional `FOLLOWS` / `PRECEDES`. Returns `false` if `if_not_exists` skipped insertion.
+pub fn insert_trigger_in_map(
+    triggers: &mut BTreeMap<String, TriggerDef>,
+    canonical_db: &str,
+    eff_default: &str,
+    mut trig: TriggerDef,
+    order: Option<(bool /* is_follows */, &str /* other_name */)>,
+    if_not_exists: bool,
+    span: Option<Span>,
+) -> Result<bool, SqlError> {
+    if resolve_trigger_key_in_map(triggers, canonical_db, &trig.name, eff_default).is_some() {
+        if if_not_exists {
+            return Ok(false);
+        }
+        return Err(SqlError::trigger_already_exists(span));
+    }
+    let mut group: Vec<(String, u32)> = triggers
+        .iter()
+        .filter(|(k, t)| {
+            let (k_db, _) = split_storage_table_key(k, eff_default);
+            k_db.eq_ignore_ascii_case(canonical_db)
+                && t.table_name == trig.table_name
+                && t.timing == trig.timing
+                && t.event == trig.event
+        })
+        .map(|(k, t)| (k.clone(), t.action_order))
+        .collect();
+    group.sort_by_key(|(k, ord)| (*ord, k.clone()));
+
+    let storage_key = encode_storage_table_key(canonical_db, &trig.name, eff_default);
+    let insert_pos = match order {
+        None => group.len(),
+        Some((is_follows, other_name)) => {
+            let Some(idx) = group.iter().position(|(k, _)| {
+                triggers
+                    .get(k)
+                    .is_some_and(|t| t.name.eq_ignore_ascii_case(other_name))
+            }) else {
+                return Err(SqlError::referenced_trigger_does_not_exist(
+                    other_name, span,
+                ));
+            };
+            if is_follows { idx + 1 } else { idx }
+        }
+    };
+    trig.action_order = (insert_pos + 1) as u32;
+    triggers.insert(storage_key.clone(), trig);
+    group.insert(insert_pos, (storage_key, 0));
+    for (idx, (k, _)) in group.into_iter().enumerate() {
+        if let Some(t) = triggers.get_mut(&k) {
+            t.action_order = (idx + 1) as u32;
+        }
+    }
+    Ok(true)
+}
+
+/// Removes a trigger from `triggers` and densely renumbers surviving sibling triggers `1..=N`.
+pub fn drop_trigger_in_map(
+    triggers: &mut BTreeMap<String, TriggerDef>,
+    canonical_db: &str,
+    eff_default: &str,
+    name: &str,
+) -> Option<TriggerDef> {
+    let key = resolve_trigger_key_in_map(triggers, canonical_db, name, eff_default)?.to_owned();
+    let removed = triggers.remove(&key)?;
+    renumber_trigger_group_in_map(
+        triggers,
+        canonical_db,
+        eff_default,
+        &removed.table_name,
+        removed.timing,
+        removed.event,
+    );
+    Some(removed)
+}
+
+/// Densely renumbers `(db, table, timing, event)` triggers `1..=N`.
+pub fn renumber_trigger_group_in_map(
+    triggers: &mut BTreeMap<String, TriggerDef>,
+    canonical_db: &str,
+    eff_default: &str,
+    table_name: &str,
+    timing: crate::ast::TriggerTiming,
+    event: crate::ast::TriggerEvent,
+) {
+    let mut group: Vec<(String, u32)> = triggers
+        .iter()
+        .filter(|(k, t)| {
+            let (k_db, _) = split_storage_table_key(k, eff_default);
+            k_db.eq_ignore_ascii_case(canonical_db)
+                && t.table_name == table_name
+                && t.timing == timing
+                && t.event == event
+        })
+        .map(|(k, t)| (k.clone(), t.action_order))
+        .collect();
+    group.sort_by_key(|(k, ord)| (*ord, k.clone()));
+    for (idx, (k, _)) in group.into_iter().enumerate() {
+        if let Some(t) = triggers.get_mut(&k) {
+            t.action_order = (idx + 1) as u32;
+        }
+    }
+}
+
+/// Drops all triggers attached to `(canonical_db, table_name)`.
+pub fn drop_table_triggers_in_map(
+    triggers: &mut BTreeMap<String, TriggerDef>,
+    canonical_db: &str,
+    eff_default: &str,
+    table_name: &str,
+) {
+    let drop_keys: Vec<String> = triggers
+        .iter()
+        .filter(|(k, t)| {
+            let (k_db, _) = split_storage_table_key(k, eff_default);
+            k_db.eq_ignore_ascii_case(canonical_db) && t.table_name == table_name
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in drop_keys {
+        triggers.remove(&k);
+    }
+}
+
+/// Checks whether any trigger is attached to `(canonical_db, table_name)`.
+pub fn table_has_triggers_in_map(
+    triggers: &BTreeMap<String, TriggerDef>,
+    canonical_db: &str,
+    eff_default: &str,
+    table_name: &str,
+) -> bool {
+    triggers.iter().any(|(k, t)| {
+        let (k_db, _) = split_storage_table_key(k, eff_default);
+        k_db.eq_ignore_ascii_case(canonical_db) && t.table_name == table_name
+    })
+}
+
+/// Updates `table_name` for all triggers attached to `(canonical_db, old_table_name)` (same-DB rename).
+pub fn rename_table_triggers_in_map(
+    triggers: &mut BTreeMap<String, TriggerDef>,
+    canonical_db: &str,
+    eff_default: &str,
+    old_table_name: &str,
+    new_table_name: &str,
+) {
+    for (k, t) in triggers.iter_mut() {
+        let (k_db, _) = split_storage_table_key(k, eff_default);
+        if k_db.eq_ignore_ascii_case(canonical_db) && t.table_name == old_table_name {
+            t.table_name = new_table_name.to_owned();
+        }
+    }
 }
 
 /// Definition of a SQL `VIEW` persisted in the catalog.
@@ -2217,6 +2471,7 @@ enum CatalogInner {
     InMemory {
         tables: BTreeMap<String, Table>,
         views: BTreeMap<String, ViewDef>,
+        triggers: BTreeMap<String, TriggerDef>,
         databases: BTreeSet<String>,
         database_collations: BTreeMap<String, Collation>,
         table_stats: BTreeMap<String, TableStats>,
@@ -2273,6 +2528,7 @@ impl Catalog {
             inner: CatalogInner::InMemory {
                 tables: BTreeMap::new(),
                 views: BTreeMap::new(),
+                triggers: BTreeMap::new(),
                 databases,
                 database_collations: BTreeMap::new(),
                 table_stats: BTreeMap::new(),
@@ -2457,6 +2713,166 @@ impl Catalog {
         }
     }
 
+    pub fn in_memory_triggers(&self) -> Option<&BTreeMap<String, TriggerDef>> {
+        match &self.inner {
+            CatalogInner::InMemory { triggers, .. } => Some(triggers),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    pub fn in_memory_triggers_mut(&mut self) -> Option<&mut BTreeMap<String, TriggerDef>> {
+        match &mut self.inner {
+            CatalogInner::InMemory { triggers, .. } => Some(triggers),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    pub fn triggers_entries_cloned(&self) -> Vec<(String, TriggerDef)> {
+        match &self.inner {
+            CatalogInner::InMemory { triggers, .. } => triggers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            CatalogInner::Persistent(store) => store
+                .triggers()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    pub fn get_trigger_in_db(&self, db: &str, name: &str) -> Option<&TriggerDef> {
+        let canonical_db = resolve_database_in_set(self.databases_set(), db)?;
+        let eff_default = self.effective_default_db();
+        match &self.inner {
+            CatalogInner::InMemory { triggers, .. } => {
+                let key = resolve_trigger_key_in_map(triggers, canonical_db, name, eff_default)?;
+                triggers.get(key)
+            }
+            CatalogInner::Persistent(store) => store.get_trigger_in_db(canonical_db, name),
+        }
+    }
+
+    pub fn table_triggers_ordered(&self, db: &str, table_name: &str) -> Vec<TriggerDef> {
+        let eff_default = self.effective_default_db();
+        let map = match &self.inner {
+            CatalogInner::InMemory { triggers, .. } => triggers,
+            CatalogInner::Persistent(store) => store.triggers(),
+        };
+        let mut out: Vec<TriggerDef> = map
+            .iter()
+            .filter(|(k, t)| {
+                let (k_db, _) = split_storage_table_key(k, eff_default);
+                k_db.eq_ignore_ascii_case(db) && t.table_name == table_name
+            })
+            .map(|(_, t)| t.clone())
+            .collect();
+        out.sort_by_key(|t| {
+            (
+                t.timing as u8,
+                t.event as u8,
+                t.action_order,
+                t.name.clone(),
+            )
+        });
+        out
+    }
+
+    pub fn table_has_triggers(&self, db: &str, table_name: &str) -> bool {
+        let eff_default = self.effective_default_db();
+        match &self.inner {
+            CatalogInner::InMemory { triggers, .. } => {
+                table_has_triggers_in_map(triggers, db, eff_default, table_name)
+            }
+            CatalogInner::Persistent(store) => {
+                table_has_triggers_in_map(store.triggers(), db, eff_default, table_name)
+            }
+        }
+    }
+
+    pub fn create_trigger_in_db(
+        &mut self,
+        db: &str,
+        trig: TriggerDef,
+        order: Option<(bool, &str)>,
+        if_not_exists: bool,
+        span: Option<Span>,
+    ) -> Result<bool, SqlError> {
+        let canonical_db = self
+            .resolve_database(db)
+            .ok_or_else(|| SqlError::unknown_database(db, span))?;
+        let eff_default = self.effective_default_db().to_owned();
+        match &mut self.inner {
+            CatalogInner::InMemory {
+                triggers,
+                databases_explicit,
+                ..
+            } => {
+                let inserted = insert_trigger_in_map(
+                    triggers,
+                    &canonical_db,
+                    &eff_default,
+                    trig,
+                    order,
+                    if_not_exists,
+                    span,
+                )?;
+                if inserted {
+                    *databases_explicit = true;
+                }
+                Ok(inserted)
+            }
+            CatalogInner::Persistent(store) => {
+                let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                let inserted = store.create_trigger_in_db_in_tx(
+                    &mut overlay,
+                    &canonical_db,
+                    trig,
+                    order,
+                    if_not_exists,
+                    span,
+                )?;
+                if inserted {
+                    store
+                        .commit_overlay_owned(overlay)
+                        .map_err(SqlError::from)?;
+                }
+                Ok(inserted)
+            }
+        }
+    }
+
+    pub fn drop_trigger_in_db(
+        &mut self,
+        db: &str,
+        name: &str,
+    ) -> Result<Option<TriggerDef>, SqlError> {
+        let Some(canonical_db) = self.resolve_database(db) else {
+            return Ok(None);
+        };
+        let eff_default = self.effective_default_db().to_owned();
+        match &mut self.inner {
+            CatalogInner::InMemory { triggers, .. } => Ok(drop_trigger_in_map(
+                triggers,
+                &canonical_db,
+                &eff_default,
+                name,
+            )),
+            CatalogInner::Persistent(store) => {
+                let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                let removed = store
+                    .drop_trigger_in_db_in_tx(&mut overlay, &canonical_db, name)
+                    .map_err(SqlError::from)?;
+                if removed.is_some() {
+                    store
+                        .commit_overlay_owned(overlay)
+                        .map_err(SqlError::from)?;
+                }
+                Ok(removed)
+            }
+        }
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn in_memory_parts(
         &self,
@@ -2536,6 +2952,50 @@ impl Catalog {
     pub fn in_memory_tables_and_views_mut(&mut self) -> Option<InMemoryTablesAndViewsMut<'_>> {
         match &mut self.inner {
             CatalogInner::InMemory { tables, views, .. } => Some((tables, views)),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn in_memory_parts_with_triggers_mut(
+        &mut self,
+    ) -> Option<(
+        &mut BTreeMap<String, Table>,
+        &mut BTreeMap<String, TriggerDef>,
+        &BTreeSet<String>,
+        Option<&str>,
+    )> {
+        match &mut self.inner {
+            CatalogInner::InMemory {
+                tables,
+                triggers,
+                databases,
+                default_db,
+                ..
+            } => Some((tables, triggers, databases, default_db.as_deref())),
+            CatalogInner::Persistent(_) => None,
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn in_memory_all_parts_with_triggers_mut(
+        &mut self,
+    ) -> Option<(
+        &mut BTreeMap<String, Table>,
+        &BTreeMap<String, ViewDef>,
+        &mut BTreeMap<String, TriggerDef>,
+        &BTreeSet<String>,
+        Option<&str>,
+    )> {
+        match &mut self.inner {
+            CatalogInner::InMemory {
+                tables,
+                views,
+                triggers,
+                databases,
+                default_db,
+                ..
+            } => Some((tables, views, triggers, databases, default_db.as_deref())),
             CatalogInner::Persistent(_) => None,
         }
     }
@@ -2703,6 +3163,7 @@ impl Catalog {
             CatalogInner::InMemory {
                 tables,
                 views,
+                triggers,
                 databases,
                 default_db,
                 databases_explicit,
@@ -2710,6 +3171,7 @@ impl Catalog {
             } => {
                 tables.clear();
                 views.clear();
+                triggers.clear();
                 databases.clear();
                 databases.insert(DEFAULT_DATABASE.to_owned());
                 *default_db = None;
@@ -2946,6 +3408,7 @@ impl Catalog {
         let CatalogInner::InMemory {
             tables,
             views,
+            triggers,
             databases,
             database_collations,
             table_stats,
@@ -3002,6 +3465,18 @@ impl Catalog {
             .collect();
         for vk in view_keys_to_drop {
             views.remove(&vk);
+        }
+        let trig_keys_to_drop: Vec<String> = triggers
+            .keys()
+            .filter(|k| {
+                split_storage_table_key(k, eff_default)
+                    .0
+                    .eq_ignore_ascii_case(&canonical_db)
+            })
+            .cloned()
+            .collect();
+        for tk in trig_keys_to_drop {
+            triggers.remove(&tk);
         }
         databases.remove(&canonical_db);
         database_collations.remove(&canonical_db);

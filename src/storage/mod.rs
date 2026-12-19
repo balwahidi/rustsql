@@ -12,15 +12,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::ast::{FulltextMode, SortDirection};
+use crate::ast::{FulltextMode, SortDirection, TriggerEvent, TriggerTiming};
 use crate::catalog::{
     CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
     GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, TABLE_KEY_SEP,
-    TableSchema, ViewDef, encode_storage_table_key, format_storage_key_for_stats,
+    TableSchema, TriggerDef, ViewDef, drop_table_triggers_in_map, drop_trigger_in_map,
+    encode_storage_table_key, format_storage_key_for_stats, insert_trigger_in_map,
     is_empty_default_catalog_state, is_information_schema_name, is_performance_schema_name,
-    is_reserved_database_name, resolve_database_in_set, resolve_table_key_in_map,
-    split_storage_table_key,
+    is_reserved_database_name, rename_table_triggers_in_map, resolve_database_in_set,
+    resolve_table_key_in_map, resolve_trigger_key_in_map, split_storage_table_key,
+    table_has_triggers_in_map,
 };
+use crate::error::{Span, SqlError};
 use crate::fulltext::{self, FtKvReader, FtMvccOverlay, PersistentFtKv};
 pub use crate::storage::format::{
     format_timeline_id_hex, generate_distinct_timeline_id, generate_timeline_id,
@@ -77,12 +80,13 @@ const CATALOG_FORMAT_VERSION_V8: u32 = 8;
 const CATALOG_FORMAT_VERSION_V9: u32 = 9;
 const CATALOG_FORMAT_VERSION_V10: u32 = 10;
 const CATALOG_FORMAT_VERSION_V11: u32 = 11;
-const CATALOG_FORMAT_VERSION: u32 = CATALOG_FORMAT_VERSION_V11;
-/// Catalog V11 extensible TLV trailer section tags.
-/// Reserved for Block M1: `CATALOG_EXT_TRIGGERS = 0x0010`.
+const CATALOG_FORMAT_VERSION_V12: u32 = 12;
+const CATALOG_FORMAT_VERSION: u32 = CATALOG_FORMAT_VERSION_V12;
+/// Catalog V11/V12 extensible TLV trailer section tags.
 const CATALOG_EXT_GENERATED_COLUMNS: u16 = 0x0001;
 const CATALOG_EXT_INDEX_METADATA: u16 = 0x0002;
 const CATALOG_EXT_COLUMN_COMMENTS: u16 = 0x0004;
+const CATALOG_EXT_TRIGGERS: u16 = 0x0010;
 const CATALOG_PAGE_CAPACITY: usize = PAGE_SIZE - PAGE_HEADER_SIZE;
 const COL_TYPE_INT: u8 = 1;
 const COL_TYPE_BIGINT: u8 = 2;
@@ -720,6 +724,7 @@ struct StagedTx {
     superblock: Option<Superblock>,
     entries: Option<Arc<BTreeMap<String, CatalogEntry>>>,
     views: Option<Arc<BTreeMap<String, ViewDef>>>,
+    triggers: Option<Arc<BTreeMap<String, TriggerDef>>>,
     databases: Option<Arc<BTreeSet<String>>>,
     database_collations: Option<Arc<BTreeMap<String, Collation>>>,
     table_stats: Option<Arc<BTreeMap<String, TableStats>>>,
@@ -748,6 +753,7 @@ pub struct PersistentStore {
     pager: Pager,
     entries: Arc<BTreeMap<String, CatalogEntry>>,
     views: Arc<BTreeMap<String, ViewDef>>,
+    triggers: Arc<BTreeMap<String, TriggerDef>>,
     databases: Arc<BTreeSet<String>>,
     database_collations: Arc<BTreeMap<String, Collation>>,
     table_stats: Arc<BTreeMap<String, TableStats>>,
@@ -1192,6 +1198,7 @@ impl PersistentStore {
             pager,
             entries: Arc::new(decoded.entries),
             views: Arc::new(decoded.views),
+            triggers: Arc::new(decoded.triggers),
             databases: Arc::new(decoded.databases),
             database_collations: Arc::new(decoded.database_collations),
             table_stats: Arc::new(decoded.table_stats),
@@ -1261,6 +1268,7 @@ impl PersistentStore {
             pager,
             entries: Arc::new(decoded.entries),
             views: Arc::new(decoded.views),
+            triggers: Arc::new(decoded.triggers),
             databases: Arc::new(decoded.databases),
             database_collations: Arc::new(decoded.database_collations),
             table_stats: Arc::new(decoded.table_stats),
@@ -1454,6 +1462,47 @@ impl PersistentStore {
         self.views.as_ref()
     }
 
+    pub fn triggers(&self) -> &BTreeMap<String, TriggerDef> {
+        self.triggers.as_ref()
+    }
+
+    pub fn triggers_in_tx<'a>(
+        &'a self,
+        overlay: Option<&'a TxOverlay>,
+    ) -> &'a BTreeMap<String, TriggerDef> {
+        match overlay {
+            Some(ov) => ov.staged_triggers.as_ref(),
+            None => self.triggers.as_ref(),
+        }
+    }
+
+    pub fn get_trigger_in_db(&self, db: &str, name: &str) -> Option<&TriggerDef> {
+        let canonical_db = resolve_database_in_set(&self.databases, db)?;
+        let key = resolve_trigger_key_in_map(
+            self.triggers.as_ref(),
+            canonical_db,
+            name,
+            self.effective_default_db(),
+        )?;
+        self.triggers.get(key)
+    }
+
+    pub fn get_trigger_in_db_in_tx<'a>(
+        &'a self,
+        overlay: Option<&'a TxOverlay>,
+        db: &str,
+        name: &str,
+    ) -> Option<&'a TriggerDef> {
+        let (map, dbs) = match overlay {
+            Some(ov) => (ov.staged_triggers.as_ref(), &ov.staged_databases),
+            None => (self.triggers.as_ref(), &self.databases),
+        };
+        let canonical_db = resolve_database_in_set(dbs, db)?;
+        let eff = self.effective_default_db_in_tx(overlay);
+        let key = resolve_trigger_key_in_map(map, canonical_db, name, eff)?;
+        map.get(key)
+    }
+
     pub fn get_view(&self, name: &str) -> Option<&ViewDef> {
         self.get_view_in_db(self.effective_default_db(), name)
     }
@@ -1558,6 +1607,15 @@ impl PersistentStore {
             }
         }
         &self.views
+    }
+
+    fn latest_triggers_for_writer(&self) -> &Arc<BTreeMap<String, TriggerDef>> {
+        for tx in self.staged.iter().rev() {
+            if let Some(ref triggers) = tx.triggers {
+                return triggers;
+            }
+        }
+        &self.triggers
     }
 
     fn latest_databases_for_writer(&self) -> &Arc<BTreeSet<String>> {
@@ -1712,6 +1770,7 @@ impl PersistentStore {
             self.latest_superblock_for_writer(),
             Arc::clone(self.latest_entries_for_writer()),
             Arc::clone(self.latest_views_for_writer()),
+            Arc::clone(self.latest_triggers_for_writer()),
             Arc::clone(self.latest_databases_for_writer()),
             Arc::clone(self.latest_database_collations_for_writer()),
             Arc::clone(self.latest_table_stats_for_writer()),
@@ -3520,6 +3579,22 @@ impl PersistentStore {
                 views_mut.remove(&vk);
             }
         }
+        let trig_keys_to_drop: Vec<String> = overlay
+            .staged_triggers
+            .keys()
+            .filter(|k| {
+                split_storage_table_key(k, &eff_default)
+                    .0
+                    .eq_ignore_ascii_case(canonical_db)
+            })
+            .cloned()
+            .collect();
+        if !trig_keys_to_drop.is_empty() {
+            let trigs_mut = Arc::make_mut(&mut overlay.staged_triggers);
+            for tk in trig_keys_to_drop {
+                trigs_mut.remove(&tk);
+            }
+        }
         Arc::make_mut(&mut overlay.staged_databases).remove(canonical_db);
         Arc::make_mut(&mut overlay.staged_database_collations).remove(canonical_db);
         overlay.staged_databases_explicit = true;
@@ -3667,6 +3742,22 @@ impl PersistentStore {
             })?;
         Self::push_table_roots(&mut overlay.staged_pending_drops, &entry);
         Arc::make_mut(&mut overlay.staged_table_stats).remove(table_name);
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        let (tdb, tdisp) = split_storage_table_key(table_name, &eff_default);
+        let tdb = tdb.to_owned();
+        let tdisp = tdisp.to_owned();
+        if table_has_triggers_in_map(&overlay.staged_triggers, &tdb, &eff_default, &tdisp) {
+            drop_table_triggers_in_map(
+                Arc::make_mut(&mut overlay.staged_triggers),
+                &tdb,
+                &eff_default,
+                &tdisp,
+            );
+        }
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(entry.table_id)
@@ -4196,6 +4287,17 @@ impl PersistentStore {
         // If moving across databases, adjust outgoing FKs on the moved table so their parent
         // database resolution remains exact before updating incoming FKs across all tables.
         if !old_db.eq_ignore_ascii_case(&new_db) {
+            if table_has_triggers_in_map(
+                &overlay.staged_triggers,
+                &old_db,
+                &eff_default,
+                &old_display,
+            ) {
+                return Err(StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: "Trigger in wrong schema".to_owned(),
+                });
+            }
             for fk in &mut entry.schema.foreign_keys {
                 let parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
                 if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
@@ -4208,6 +4310,19 @@ impl PersistentStore {
                     fk.ref_db = Some(parent_db.to_owned());
                 }
             }
+        } else if table_has_triggers_in_map(
+            &overlay.staged_triggers,
+            &old_db,
+            &eff_default,
+            &old_display,
+        ) {
+            rename_table_triggers_in_map(
+                Arc::make_mut(&mut overlay.staged_triggers),
+                &old_db,
+                &eff_default,
+                &old_display,
+                new_display_name,
+            );
         }
         entries_mut.insert(new_key.to_owned(), entry);
         for (child_key, e) in entries_mut.iter_mut() {
@@ -4579,6 +4694,17 @@ impl PersistentStore {
                     }
                 }
                 if !old_db.eq_ignore_ascii_case(&new_db) {
+                    if table_has_triggers_in_map(
+                        &overlay.staged_triggers,
+                        &old_db,
+                        &eff_default,
+                        &old_display,
+                    ) {
+                        return Err(StorageError::CorruptPage {
+                            page_id: 0,
+                            reason: "Trigger in wrong schema".to_owned(),
+                        });
+                    }
                     for fk in &mut entry.schema.foreign_keys {
                         let parent_db = fk.ref_db.as_deref().unwrap_or(&old_db);
                         if parent_db.eq_ignore_ascii_case(&old_db) && fk.ref_table == old_display {
@@ -4590,6 +4716,19 @@ impl PersistentStore {
                             fk.ref_db = Some(parent_db.to_owned());
                         }
                     }
+                } else if table_has_triggers_in_map(
+                    &overlay.staged_triggers,
+                    &old_db,
+                    &eff_default,
+                    &old_display,
+                ) {
+                    rename_table_triggers_in_map(
+                        Arc::make_mut(&mut overlay.staged_triggers),
+                        &old_db,
+                        &eff_default,
+                        &old_display,
+                        &new_display,
+                    );
                 }
                 entries_mut.insert(new_key.clone(), entry);
                 for (child_key, e) in entries_mut.iter_mut() {
@@ -4712,6 +4851,70 @@ impl PersistentStore {
         overlay.catalog_dirty = true;
         self.persist_catalog_in_tx(overlay)?;
         Ok(())
+    }
+
+    /// Creates a SQL `TRIGGER` definition in `db` inside `overlay`.
+    pub fn create_trigger_in_db_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        db: &str,
+        trig: TriggerDef,
+        order: Option<(bool, &str)>,
+        if_not_exists: bool,
+        span: Option<Span>,
+    ) -> Result<bool, SqlError> {
+        let canonical_db = resolve_database_in_set(&overlay.staged_databases, db)
+            .unwrap_or(db)
+            .to_owned();
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        let inserted = insert_trigger_in_map(
+            Arc::make_mut(&mut overlay.staged_triggers),
+            &canonical_db,
+            &eff_default,
+            trig,
+            order,
+            if_not_exists,
+            span,
+        )?;
+        if inserted {
+            overlay.staged_databases_explicit = true;
+            overlay.catalog_dirty = true;
+            self.persist_catalog_in_tx(overlay)
+                .map_err(SqlError::from)?;
+        }
+        Ok(inserted)
+    }
+
+    /// Drops a SQL `TRIGGER` definition in `db` inside `overlay`, densely renumbering siblings.
+    pub fn drop_trigger_in_db_in_tx(
+        &mut self,
+        overlay: &mut TxOverlay,
+        db: &str,
+        name: &str,
+    ) -> Result<Option<TriggerDef>, StorageError> {
+        let canonical_db = resolve_database_in_set(&overlay.staged_databases, db)
+            .unwrap_or(db)
+            .to_owned();
+        let eff_default = overlay
+            .staged_default_db
+            .as_deref()
+            .unwrap_or(DEFAULT_DATABASE)
+            .to_owned();
+        let removed = drop_trigger_in_map(
+            Arc::make_mut(&mut overlay.staged_triggers),
+            &canonical_db,
+            &eff_default,
+            name,
+        );
+        if removed.is_some() {
+            overlay.catalog_dirty = true;
+            self.persist_catalog_in_tx(overlay)?;
+        }
+        Ok(removed)
     }
 
     /// Inserts pre-validated rows exclusively inside `overlay`, atomically updating the primary
@@ -5124,6 +5327,7 @@ impl PersistentStore {
         let is_default_clean = is_empty_default_catalog_state(
             overlay.staged_entries.is_empty(),
             overlay.staged_views.is_empty(),
+            overlay.staged_triggers.is_empty(),
             overlay.staged_pending_drops.is_empty(),
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
@@ -5138,6 +5342,7 @@ impl PersistentStore {
         }
         Arc::make_mut(&mut overlay.staged_entries).clear();
         Arc::make_mut(&mut overlay.staged_views).clear();
+        Arc::make_mut(&mut overlay.staged_triggers).clear();
         let dbs = Arc::make_mut(&mut overlay.staged_databases);
         dbs.clear();
         dbs.insert(DEFAULT_DATABASE.to_owned());
@@ -5163,6 +5368,7 @@ impl PersistentStore {
         let new_head = if is_empty_default_catalog_state(
             overlay.staged_entries.is_empty(),
             overlay.staged_views.is_empty(),
+            overlay.staged_triggers.is_empty(),
             overlay.staged_pending_drops.is_empty(),
             overlay.staged_default_db.as_deref(),
             &overlay.staged_databases,
@@ -5175,6 +5381,7 @@ impl PersistentStore {
                 &overlay.staged_entries,
                 &overlay.staged_pending_drops,
                 &overlay.staged_views,
+                &overlay.staged_triggers,
                 overlay.staged_default_db.as_deref(),
                 &overlay.staged_databases,
                 &overlay.staged_database_collations,
@@ -5276,6 +5483,7 @@ impl PersistentStore {
                 .then_some(overlay.staged_superblock),
             entries: overlay.catalog_dirty.then_some(overlay.staged_entries),
             views: overlay.catalog_dirty.then_some(overlay.staged_views),
+            triggers: overlay.catalog_dirty.then_some(overlay.staged_triggers),
             databases: overlay.catalog_dirty.then_some(overlay.staged_databases),
             database_collations: overlay
                 .catalog_dirty
@@ -5317,6 +5525,9 @@ impl PersistentStore {
                     }
                     if let Some(new_views) = tx.views {
                         self.views = new_views;
+                    }
+                    if let Some(new_triggers) = tx.triggers {
+                        self.triggers = new_triggers;
                     }
                     if let Some(new_dbs) = tx.databases {
                         self.databases = new_dbs;
@@ -5395,7 +5606,7 @@ impl PersistentStore {
         Ok(())
     }
 
-    /// Flushes committed dirty pages + Superblock to `rustsql.db` (`PageStore::sync_all()` — Sync #1).
+    /// Flushes committed dirty pages + Superblock to `rustsql.db` (`PageStore::sync_all()` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Sync #1).
     /// Returns `Ok(true)` if a checkpoint occurred and the caller should record the WAL `Checkpoint`
     /// frame + recycle WAL (Sync #2), or `Ok(false)` if the store was already clean.
     pub(crate) fn is_standby(&self) -> bool {
@@ -5483,6 +5694,7 @@ impl PersistentStore {
             };
             self.entries = Arc::new(decoded.entries);
             self.views = Arc::new(decoded.views);
+            self.triggers = Arc::new(decoded.triggers);
             self.databases = Arc::new(decoded.databases);
             self.database_collations = Arc::new(decoded.database_collations);
             self.table_stats = Arc::new(decoded.table_stats);
@@ -6466,6 +6678,7 @@ fn scan_secondary_with_pager<P: PageAccess + ?Sized>(
 struct DecodedCatalog {
     entries: BTreeMap<String, CatalogEntry>,
     views: BTreeMap<String, ViewDef>,
+    triggers: BTreeMap<String, TriggerDef>,
     pending_drop_roots: Vec<u32>,
     databases: BTreeSet<String>,
     database_collations: BTreeMap<String, Collation>,
@@ -6481,6 +6694,7 @@ impl DecodedCatalog {
         Self {
             entries: BTreeMap::new(),
             views: BTreeMap::new(),
+            triggers: BTreeMap::new(),
             pending_drop_roots: Vec::new(),
             databases,
             database_collations: BTreeMap::new(),
@@ -6655,6 +6869,7 @@ fn decode_col_type_v8(
 fn encode_catalog_ext_tlvs(
     out: &mut Vec<u8>,
     entries: &BTreeMap<String, CatalogEntry>,
+    triggers: &BTreeMap<String, TriggerDef>,
 ) -> Result<(), StorageError> {
     let mut sections: Vec<(u16, Vec<u8>)> = Vec::new();
 
@@ -6806,6 +7021,44 @@ fn encode_catalog_ext_tlvs(
         sections.push((CATALOG_EXT_COLUMN_COMMENTS, buf));
     }
 
+    // 0x0010: triggers (sparse, omitted when empty so empty V12 catalogs have ext_section_count = 0)
+    if !triggers.is_empty() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(triggers.len() as u32).to_le_bytes());
+        for (skey, trig) in triggers {
+            fn push_str16(buf: &mut Vec<u8>, s: &str, what: &str) -> Result<(), StorageError> {
+                let b = s.as_bytes();
+                let len = u16::try_from(b.len()).map_err(|_| StorageError::CorruptPage {
+                    page_id: 0,
+                    reason: format!("trigger {what} length {} exceeds u16::MAX", b.len()),
+                })?;
+                buf.extend_from_slice(&len.to_le_bytes());
+                buf.extend_from_slice(b);
+                Ok(())
+            }
+            push_str16(&mut buf, skey, "storage key")?;
+            push_str16(&mut buf, &trig.name, "name")?;
+            push_str16(&mut buf, &trig.table_name, "table_name")?;
+            buf.push(trig.timing as u8);
+            buf.push(trig.event as u8);
+            buf.extend_from_slice(&trig.action_order.to_le_bytes());
+            let bb = trig.body_sql.as_bytes();
+            let blen = u32::try_from(bb.len()).map_err(|_| StorageError::CorruptPage {
+                page_id: 0,
+                reason: "trigger body_sql length exceeds u32::MAX".to_owned(),
+            })?;
+            buf.extend_from_slice(&blen.to_le_bytes());
+            buf.extend_from_slice(bb);
+            push_str16(&mut buf, &trig.definer, "definer")?;
+            push_str16(&mut buf, &trig.sql_mode, "sql_mode")?;
+            buf.extend_from_slice(&trig.created_utc_us.to_le_bytes());
+            push_str16(&mut buf, &trig.character_set_client, "character_set_client")?;
+            push_str16(&mut buf, &trig.collation_connection, "collation_connection")?;
+            push_str16(&mut buf, &trig.database_collation, "database_collation")?;
+        }
+        sections.push((CATALOG_EXT_TRIGGERS, buf));
+    }
+
     out.extend_from_slice(&(sections.len() as u32).to_le_bytes());
     for (tag, payload) in sections {
         out.extend_from_slice(&tag.to_le_bytes());
@@ -6823,6 +7076,9 @@ fn decode_catalog_ext_tlvs(
     bytes: &[u8],
     pos: &mut usize,
     entries: &mut BTreeMap<String, CatalogEntry>,
+    triggers: &mut BTreeMap<String, TriggerDef>,
+    ver: u32,
+    default_db: Option<&str>,
     catalog_root: u32,
 ) -> Result<(), StorageError> {
     let corrupt = |reason: String| StorageError::CorruptPage {
@@ -7193,6 +7449,130 @@ fn decode_catalog_ext_tlvs(
                     col.comment = Some(comment);
                 }
             }
+            CATALOG_EXT_TRIGGERS if ver >= CATALOG_FORMAT_VERSION_V12 => {
+                let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
+                let cnt_b = read_from!(payload, &mut tp, 4)?;
+                let cnt = u32::from_le_bytes([cnt_b[0], cnt_b[1], cnt_b[2], cnt_b[3]]) as usize;
+                // Minimum record size: 7 * 2B len + 2B timing/event + 4B order + 4B body_len + 8B created = 32B.
+                if cnt > (payload.len() - tp) / 32 {
+                    return Err(corrupt(format!(
+                        "catalog trigger count {cnt} exceeds TLV payload size"
+                    )));
+                }
+                let mut seen_names: HashSet<(String, String)> = HashSet::with_capacity(cnt);
+                let mut seen_orders: HashSet<(String, String, u8, u8, u32)> =
+                    HashSet::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let read_str16 = |tp: &mut usize, what: &str| -> Result<String, StorageError> {
+                        let lb = read_from!(payload, tp, 2)?;
+                        let l = u16::from_le_bytes([lb[0], lb[1]]) as usize;
+                        let sb = read_from!(payload, tp, l)?;
+                        std::str::from_utf8(sb)
+                            .map(str::to_owned)
+                            .map_err(|e| corrupt(format!("invalid UTF-8 trigger {what}: {e}")))
+                    };
+                    let skey = read_str16(&mut tp, "storage key")?;
+                    let name = read_str16(&mut tp, "name")?;
+                    let table_name = read_str16(&mut tp, "table_name")?;
+                    let timing_b = read_from!(payload, &mut tp, 1)?[0];
+                    let timing = match timing_b {
+                        0 => TriggerTiming::Before,
+                        1 => TriggerTiming::After,
+                        other => {
+                            return Err(corrupt(format!(
+                                "invalid trigger timing tag {other} for '{name}'"
+                            )));
+                        }
+                    };
+                    let event_b = read_from!(payload, &mut tp, 1)?[0];
+                    let event = match event_b {
+                        0 => TriggerEvent::Insert,
+                        1 => TriggerEvent::Update,
+                        2 => TriggerEvent::Delete,
+                        other => {
+                            return Err(corrupt(format!(
+                                "invalid trigger event tag {other} for '{name}'"
+                            )));
+                        }
+                    };
+                    let ord_b = read_from!(payload, &mut tp, 4)?;
+                    let action_order = u32::from_le_bytes([ord_b[0], ord_b[1], ord_b[2], ord_b[3]]);
+                    let body_len_b = read_from!(payload, &mut tp, 4)?;
+                    let body_len = u32::from_le_bytes([
+                        body_len_b[0],
+                        body_len_b[1],
+                        body_len_b[2],
+                        body_len_b[3],
+                    ]) as usize;
+                    let body_bytes = read_from!(payload, &mut tp, body_len)?;
+                    let body_sql = std::str::from_utf8(body_bytes)
+                        .map(str::to_owned)
+                        .map_err(|e| corrupt(format!("invalid UTF-8 trigger body_sql: {e}")))?;
+                    let definer = read_str16(&mut tp, "definer")?;
+                    let sql_mode = read_str16(&mut tp, "sql_mode")?;
+                    let cr_b = read_from!(payload, &mut tp, 8)?;
+                    let created_utc_us = i64::from_le_bytes([
+                        cr_b[0], cr_b[1], cr_b[2], cr_b[3], cr_b[4], cr_b[5], cr_b[6], cr_b[7],
+                    ]);
+                    let character_set_client = read_str16(&mut tp, "character_set_client")?;
+                    let collation_connection = read_str16(&mut tp, "collation_connection")?;
+                    let database_collation = read_str16(&mut tp, "database_collation")?;
+                    if name.is_empty() || table_name.is_empty() || body_sql.trim().is_empty() {
+                        return Err(corrupt(
+                            "catalog trigger has empty name, table_name, or body_sql".to_owned(),
+                        ));
+                    }
+                    if action_order == 0 {
+                        return Err(corrupt(format!(
+                            "catalog trigger '{name}' has invalid action_order 0"
+                        )));
+                    }
+                    let (tdb, _) = split_storage_table_key(&skey, eff_default);
+                    let tdb_ci = tdb.to_ascii_lowercase();
+                    if !seen_names.insert((tdb_ci.clone(), name.to_ascii_lowercase())) {
+                        return Err(corrupt(format!("duplicate catalog trigger '{tdb}.{name}'")));
+                    }
+                    let table_key = encode_storage_table_key(tdb, &table_name, eff_default);
+                    if !entries.contains_key(&table_key) {
+                        return Err(corrupt(format!(
+                            "catalog trigger '{tdb}.{name}' references unknown table '{table_name}'"
+                        )));
+                    }
+                    if !seen_orders.insert((
+                        tdb_ci,
+                        table_name.clone(),
+                        timing_b,
+                        event_b,
+                        action_order,
+                    )) {
+                        return Err(corrupt(format!(
+                            "duplicate catalog trigger action_order {action_order} on '{tdb}.{table_name}'"
+                        )));
+                    }
+                    if triggers.contains_key(&skey) {
+                        return Err(corrupt(format!(
+                            "duplicate catalog trigger storage key '{skey}'"
+                        )));
+                    }
+                    triggers.insert(
+                        skey,
+                        TriggerDef {
+                            name,
+                            table_name,
+                            timing,
+                            event,
+                            action_order,
+                            body_sql,
+                            definer,
+                            sql_mode,
+                            created_utc_us,
+                            character_set_client,
+                            collation_connection,
+                            database_collation,
+                        },
+                    );
+                }
+            }
             other => {
                 return Err(corrupt(format!(
                     "unknown catalog TLV section tag 0x{other:04x}"
@@ -7247,6 +7627,7 @@ fn encode_catalog(
     entries: &BTreeMap<String, CatalogEntry>,
     pending_drop_roots: &[u32],
     views: &BTreeMap<String, ViewDef>,
+    triggers: &BTreeMap<String, TriggerDef>,
     default_db: Option<&str>,
     databases: &BTreeSet<String>,
     database_collations: &BTreeMap<String, Collation>,
@@ -7571,8 +7952,8 @@ fn encode_catalog(
         out.push(tag);
     }
 
-    // Catalog v11+: extensible TLV section directory (generated cols, non-plain index meta, comments).
-    encode_catalog_ext_tlvs(&mut out, entries)?;
+    // Catalog v11/v12+: extensible TLV section directory (generated cols, non-plain index meta, comments, triggers).
+    encode_catalog_ext_tlvs(&mut out, entries, triggers)?;
 
     Ok(out)
 }
@@ -8515,8 +8896,17 @@ fn decode_catalog(
         }
     }
 
+    let mut triggers = BTreeMap::new();
     if ver >= CATALOG_FORMAT_VERSION_V11 {
-        decode_catalog_ext_tlvs(bytes, &mut pos, &mut entries, catalog_root)?;
+        decode_catalog_ext_tlvs(
+            bytes,
+            &mut pos,
+            &mut entries,
+            &mut triggers,
+            ver,
+            default_db.as_deref(),
+            catalog_root,
+        )?;
     }
 
     validate_catalog_post_tlvs(&entries, catalog_root)?;
@@ -8530,6 +8920,7 @@ fn decode_catalog(
     Ok(DecodedCatalog {
         entries,
         views,
+        triggers,
         pending_drop_roots,
         databases,
         database_collations,
@@ -9050,6 +9441,7 @@ mod tests {
             &v5_entries,
             &[],
             &v7_views,
+            &BTreeMap::new(),
             None,
             &default_dbs,
             &BTreeMap::new(),
@@ -9057,11 +9449,18 @@ mod tests {
             &BTreeMap::new(),
         )
         .expect("encode v7");
-        // Verify V10 -> V11 upgrade preserves empty generated columns, index metadata, and comments.
+        // Verify V11 -> V12 upgrade preserves empty triggers.
+        let mut v11 = encoded_v7.clone();
+        v11[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V11.to_le_bytes());
+        let decoded_v11 = decode_catalog(&v11, 8, 1).expect("upgrade V11 catalog");
+        assert_eq!(decoded_v11.entries, v5_entries);
+        assert!(decoded_v11.triggers.is_empty());
+        // Verify V10 -> V12 upgrade preserves empty generated columns, index metadata, comments, and triggers.
         let mut v10 = encoded_v7[..encoded_v7.len() - 4].to_vec();
         v10[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V10.to_le_bytes());
         let decoded_v10 = decode_catalog(&v10, 8, 1).expect("upgrade V10 catalog");
         assert_eq!(decoded_v10.entries, v5_entries);
+        assert!(decoded_v10.triggers.is_empty());
         // Verify V9 -> V11 upgrade cleanly preserves empty check_option defaults.
         let mut v9 = encoded_v7[..encoded_v7.len() - 8].to_vec();
         v9[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V9.to_le_bytes());
@@ -9134,6 +9533,7 @@ mod tests {
                 &tlv_entries,
                 &[],
                 &v7_views,
+                &BTreeMap::new(),
                 None,
                 &default_dbs,
                 &BTreeMap::new(),
@@ -9143,6 +9543,115 @@ mod tests {
             .expect("encode v11 tlv");
             let dec = decode_catalog(&enc, 8, 1).expect("decode v11 tlv");
             assert_eq!(dec.entries, tlv_entries);
+
+            // V12 0x0010 trigger TLV round-trip and V11 rejection of 0x0010 tag.
+            let mut trigs = BTreeMap::new();
+            trigs.insert(
+                "trg_ord_ins".to_owned(),
+                TriggerDef {
+                    name: "trg_ord_ins".to_owned(),
+                    table_name: "orders".to_owned(),
+                    timing: TriggerTiming::Before,
+                    event: TriggerEvent::Insert,
+                    action_order: 1,
+                    body_sql: "SET NEW.id = NEW.id + 0".to_owned(),
+                    definer: "'root'@'127.0.0.1'".to_owned(),
+                    sql_mode: "STRICT_TRANS_TABLES".to_owned(),
+                    created_utc_us: 1_700_000_000_000_000,
+                    character_set_client: "utf8mb4".to_owned(),
+                    collation_connection: "utf8mb4_bin".to_owned(),
+                    database_collation: "utf8mb4_bin".to_owned(),
+                },
+            );
+            let enc_v12 = encode_catalog(
+                &tlv_entries,
+                &[],
+                &v7_views,
+                &trigs,
+                None,
+                &default_dbs,
+                &BTreeMap::new(),
+                true,
+                &BTreeMap::new(),
+            )
+            .expect("encode v12 trigger tlv");
+            let dec_v12 = decode_catalog(&enc_v12, 8, 1).expect("decode v12 trigger tlv");
+            assert_eq!(dec_v12.triggers, trigs);
+            let mut v11_with_0010 = enc_v12.clone();
+            v11_with_0010[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V11.to_le_bytes());
+            assert!(
+                decode_catalog(&v11_with_0010, 8, 1)
+                    .err()
+                    .expect("v11 must reject 0x0010")
+                    .to_string()
+                    .contains("unknown catalog TLV section tag")
+            );
+            // Corrupt 0x0010: unknown table, action_order=0, empty body, duplicate CI name.
+            let make_trig_tlv =
+                |skey: &str, name: &str, tbl: &str, timing: u8, evt: u8, ord: u32, body: &str| {
+                    let mut buf = v10.clone();
+                    buf[..4].copy_from_slice(&CATALOG_FORMAT_VERSION_V12.to_le_bytes());
+                    let mut p = Vec::new();
+                    p.extend_from_slice(&1u32.to_le_bytes());
+                    for s in [skey, name, tbl] {
+                        p.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                        p.extend_from_slice(s.as_bytes());
+                    }
+                    p.push(timing);
+                    p.push(evt);
+                    p.extend_from_slice(&ord.to_le_bytes());
+                    p.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                    p.extend_from_slice(body.as_bytes());
+                    for s in ["'root'@'127.0.0.1'", ""] {
+                        p.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                        p.extend_from_slice(s.as_bytes());
+                    }
+                    p.extend_from_slice(&0i64.to_le_bytes());
+                    for s in ["utf8mb4", "utf8mb4_bin", "utf8mb4_bin"] {
+                        p.extend_from_slice(&(s.len() as u16).to_le_bytes());
+                        p.extend_from_slice(s.as_bytes());
+                    }
+                    buf.extend_from_slice(&1u32.to_le_bytes());
+                    buf.extend_from_slice(&CATALOG_EXT_TRIGGERS.to_le_bytes());
+                    buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(&p);
+                    buf
+                };
+            assert!(
+                decode_catalog(
+                    &make_trig_tlv("t1", "t1", "missing_tbl", 0, 0, 1, "SET @x=1"),
+                    8,
+                    1
+                )
+                .is_err()
+            );
+            assert!(
+                decode_catalog(
+                    &make_trig_tlv("t1", "t1", "orders", 0, 0, 0, "SET @x=1"),
+                    8,
+                    1
+                )
+                .is_err()
+            );
+            assert!(
+                decode_catalog(&make_trig_tlv("t1", "t1", "orders", 0, 0, 1, "   "), 8, 1).is_err()
+            );
+            assert!(
+                decode_catalog(
+                    &make_trig_tlv("t1", "t1", "orders", 2, 0, 1, "SET @x=1"),
+                    8,
+                    1
+                )
+                .is_err()
+            );
+            assert!(
+                decode_catalog(
+                    &make_trig_tlv("t1", "t1", "orders", 0, 3, 1, "SET @x=1"),
+                    8,
+                    1
+                )
+                .is_err()
+            );
 
             // Unknown TLV tag fails closed.
             let mut bad_tag = v10.clone();
@@ -9210,6 +9719,7 @@ mod tests {
                 &zero_idx_entries,
                 &[],
                 &v7_views,
+                &BTreeMap::new(),
                 None,
                 &default_dbs,
                 &BTreeMap::new(),
@@ -9247,6 +9757,7 @@ mod tests {
                 &v5_entries,
                 &[],
                 &v10_views,
+                &BTreeMap::new(),
                 None,
                 &default_dbs,
                 &BTreeMap::new(),
@@ -9467,6 +9978,7 @@ mod tests {
             &v5_entries,
             &[6, 7],
             &v7_views,
+            &BTreeMap::new(),
             Some("appdb"),
             &default_dbs,
             &BTreeMap::new(),
@@ -9487,6 +9999,7 @@ mod tests {
             &empty_entries,
             &[2, 5],
             &empty_views,
+            &BTreeMap::new(),
             None,
             &default_dbs,
             &BTreeMap::new(),
@@ -10087,6 +10600,7 @@ mod tests {
                     store.entries.as_ref(),
                     &store.pending_drop_roots,
                     store.views.as_ref(),
+                    store.triggers.as_ref(),
                     store.default_db.as_deref(),
                     store.databases.as_ref(),
                     store.database_collations.as_ref(),
@@ -10271,6 +10785,7 @@ mod tests {
             &entries,
             &[],
             &BTreeMap::new(),
+            &BTreeMap::new(),
             Some("test"),
             &dbs,
             &BTreeMap::new(),
@@ -10300,6 +10815,7 @@ mod tests {
             &entries,
             &[],
             &BTreeMap::new(),
+            &BTreeMap::new(),
             Some("app"),
             &dbs,
             &BTreeMap::new(),
@@ -10318,6 +10834,7 @@ mod tests {
         let bad_encoded = encode_catalog(
             &entries,
             &[],
+            &BTreeMap::new(),
             &BTreeMap::new(),
             Some("app"),
             &bad_dbs,
@@ -10588,7 +11105,17 @@ mod tests {
         );
         let oom_buf = encode_idx_tlv("t", 0, IndexKind::BTree as u8, u16::MAX, &[]);
         let mut pos = 0;
-        let err = decode_catalog_ext_tlvs(&oom_buf, &mut pos, &mut entries, 1).unwrap_err();
+        let mut trigs_tmp = BTreeMap::new();
+        let err = decode_catalog_ext_tlvs(
+            &oom_buf,
+            &mut pos,
+            &mut entries,
+            &mut trigs_tmp,
+            CATALOG_FORMAT_VERSION_V12,
+            None,
+            1,
+        )
+        .unwrap_err();
         assert!(matches!(err, StorageError::CorruptPage { .. }), "{err:?}");
 
         // 2. TLV 0x0001 rejects empty expr, auto_increment, default_current_timestamp, default val, PK+Virtual.
@@ -10614,7 +11141,17 @@ mod tests {
             map.insert("t".to_owned(), ent);
             let buf = encode_gen_tlv("t", 1, skind, expr);
             let mut pos = 0;
-            let err = decode_catalog_ext_tlvs(&buf, &mut pos, &mut map, 1).unwrap_err();
+            let mut trigs_tmp = BTreeMap::new();
+            let err = decode_catalog_ext_tlvs(
+                &buf,
+                &mut pos,
+                &mut map,
+                &mut trigs_tmp,
+                CATALOG_FORMAT_VERSION_V12,
+                None,
+                1,
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, StorageError::CorruptPage { .. }),
                 "case {bad_case}: {err:?}"
@@ -10627,7 +11164,17 @@ mod tests {
             map.insert("t".to_owned(), entry);
             let buf = encode_idx_tlv("t", 0, kind as u8, 1, part);
             let mut pos = 0;
-            let err = decode_catalog_ext_tlvs(&buf, &mut pos, &mut map, 1).unwrap_err();
+            let mut trigs_tmp = BTreeMap::new();
+            let err = decode_catalog_ext_tlvs(
+                &buf,
+                &mut pos,
+                &mut map,
+                &mut trigs_tmp,
+                CATALOG_FORMAT_VERSION_V12,
+                None,
+                1,
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, StorageError::CorruptPage { .. }),
                 "{label}: {err:?}"
@@ -10716,7 +11263,17 @@ mod tests {
             );
             let buf = encode_idx_tlv("t", 0, IndexKind::Fulltext as u8, 1, &col_part(2, 0));
             let mut pos = 0;
-            decode_catalog_ext_tlvs(&buf, &mut pos, &mut map, 1).unwrap();
+            let mut trigs_tmp = BTreeMap::new();
+            decode_catalog_ext_tlvs(
+                &buf,
+                &mut pos,
+                &mut map,
+                &mut trigs_tmp,
+                CATALOG_FORMAT_VERSION_V12,
+                None,
+                1,
+            )
+            .unwrap();
             let err = validate_catalog_post_tlvs(&map, 1).unwrap_err();
             assert!(
                 matches!(err, StorageError::CorruptPage { .. }),
@@ -10779,6 +11336,7 @@ mod tests {
             let mut payload = encode_catalog(
                 &entries,
                 &[],
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 None,
                 &BTreeSet::new(),

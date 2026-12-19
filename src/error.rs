@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 /// Source byte offset and 1-based line/column span for a token or diagnostic.
@@ -50,7 +51,7 @@ pub enum ErrorCategory {
 pub struct SqlError {
     pub category: ErrorCategory,
     pub errno: u16,
-    pub sqlstate: &'static str,
+    pub sqlstate: Cow<'static, str>,
     pub message: String,
     pub span: Option<Span>,
 }
@@ -66,7 +67,7 @@ impl SqlError {
         Self {
             category,
             errno,
-            sqlstate,
+            sqlstate: Cow::Borrowed(sqlstate),
             message: message.into(),
             span,
         }
@@ -1500,6 +1501,146 @@ impl SqlError {
             "HY000",
             format!(
                 "Column '{column}' has a functional index dependency ('{index_name}') and cannot be dropped or renamed."
+            ),
+            span,
+        )
+    }
+
+    pub fn sql_error_with_state(
+        errno: u16,
+        sqlstate: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+        span: Option<Span>,
+    ) -> Self {
+        Self {
+            category: ErrorCategory::Constraint,
+            errno,
+            sqlstate: sqlstate.into(),
+            message: message.into(),
+            span,
+        }
+    }
+
+    pub fn trigger_already_exists(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1359,
+            "HY000",
+            "Trigger already exists",
+            span,
+        )
+    }
+
+    pub fn trigger_does_not_exist(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownTable,
+            1360,
+            "HY000",
+            "Trigger does not exist",
+            span,
+        )
+    }
+
+    pub fn trigger_update_row_disallowed(which: &str, is_after: bool, span: Option<Span>) -> Self {
+        let msg = if is_after {
+            format!("Updating of {which} row is not allowed in after trigger")
+        } else {
+            format!("Updating of {which} row is not allowed in trigger")
+        };
+        Self::new(ErrorCategory::Syntax, 1362, "HY000", msg, span)
+    }
+
+    pub fn trigger_no_row(which: &str, event: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1363,
+            "HY000",
+            format!("There is no {which} row in on {event} trigger"),
+            span,
+        )
+    }
+
+    pub fn commit_not_allowed_in_trigger(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1422,
+            "HY000",
+            "Explicit or implicit commit is not allowed in stored function or trigger.",
+            span,
+        )
+    }
+
+    pub fn trigger_wrong_schema(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1435,
+            "HY000",
+            "Trigger in wrong schema",
+            span,
+        )
+    }
+
+    pub fn cant_update_used_table_in_trigger(table: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Constraint,
+            1442,
+            "HY000",
+            format!(
+                "Can't update table '{table}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger."
+            ),
+            span,
+        )
+    }
+
+    pub fn definer_does_not_exist(user: &str, host: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1449,
+            "HY000",
+            format!("The user specified as a definer ('{user}'@'{host}') does not exist"),
+            span,
+        )
+    }
+
+    pub fn referenced_trigger_does_not_exist(other: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::UnknownTable,
+            3045,
+            "HY000",
+            format!(
+                "Referenced trigger '{other}' for the given action time and event type does not exist."
+            ),
+            span,
+        )
+    }
+
+    pub fn bad_sqlstate(state: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Syntax,
+            1407,
+            "42000",
+            format!("Bad SQLSTATE: '{state}'"),
+            span,
+        )
+    }
+
+    pub fn signal_bad_condition_item_range(item: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::RangeOverflow,
+            1647,
+            "HY000",
+            format!("Value out of range for condition information item '{item}'"),
+            span,
+        )
+    }
+
+    pub fn specific_access_denied(priv_name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1227,
+            "42000",
+            format!(
+                "Access denied; you need (at least one of) the {priv_name} privilege(s) for this operation"
             ),
             span,
         )

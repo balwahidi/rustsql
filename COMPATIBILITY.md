@@ -98,6 +98,7 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 | `CHECK (<expr>) [ENFORCED]` constraints | **Passing** | Inline column-level and table-level `CHECK` constraints enforced on `INSERT`, `UPDATE`, `REPLACE`, and `ALTER TABLE` (`3819 / HY000`); `NOT ENFORCED` is explicitly rejected (`1235 / 42000`). |
 | `FOREIGN KEY (<cols>) REFERENCES <parent>(<cols>)` | **Passing** | Single-column and composite FKs with `ON DELETE` and `ON UPDATE` actions: `RESTRICT`, `CASCADE`, `NO ACTION`, and `SET NULL` (enforces child `1452 / 23000` and parent `1451 / 23000`; respects `SET foreign_key_checks = 0`). |
 | `CREATE [OR REPLACE] VIEW <name> [(cols)] AS <query> [WITH [LOCAL \| CASCADED] CHECK OPTION]` & `DROP VIEW` | **Passing** | Single-table updatable views (and nested chains) support `INSERT`, `IGNORE`, `REPLACE`, `ON DUPLICATE KEY UPDATE`, `UPDATE`, `DELETE`, prepared statements, and `WITH [LOCAL \| CASCADED] CHECK OPTION` persisted in Catalog V10 (`1368`/`1369`/`1348`/`1471`/`1423`; non-updatable views fail DML with `1288 / HY000`). Wildcards frozen at definition time; `SHOW CREATE VIEW` and `INFORMATION_SCHEMA.VIEWS.{CHECK_OPTION, IS_UPDATABLE}` reflect live updatability and check options. Explicit TEMPTABLE views stay read-only. Authenticated DML through a view requires matching base-table permissions. |
+| `CREATE [DEFINER = ...] TRIGGER [IF NOT EXISTS]`, `DROP TRIGGER [IF EXISTS]`, `SHOW [CREATE] TRIGGER[S]` | **Passing** | Row-level (`FOR EACH ROW`) `BEFORE`/`AFTER` `INSERT`/`UPDATE`/`DELETE` triggers persisted in Catalog V12 TLV `0x0010` (`FOLLOWS`/`PRECEDES` dense ordering, compound `BEGIN ... END`, `IF`/`ELSEIF`/`ELSE`, `SET NEW.col`/`@var`, `SIGNAL SQLSTATE`, nested DML under stored `DEFINER`). Integrates with generated columns (`VIRTUAL`/`STORED`; `3105` on direct write) and `FULLTEXT`/prefix/functional indexes; atomic multi-table rollback on trigger error; `1442` self-mutation guard (incl. via views & multi-table DML); `Privilege::TRIGGER` (bit `10`); `INFORMATION_SCHEMA.TRIGGERS` (22 columns, privilege-filtered). `ALTER TRIGGER` is unsupported. |
 
 ### DML
 
@@ -256,13 +257,21 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1351` | `HY000` | View's `SELECT` contains a variable or parameter |
 | `1353` | `HY000` | View, derived table, or CTE column-list count mismatch |
 | `1356` | `HY000` | View references invalid table(s) or column(s) |
+| `1359` | `HY000` | Trigger already exists |
+| `1360` | `HY000` | Trigger does not exist |
+| `1362` | `HY000` | Updating of `OLD` row (or `NEW` row in `AFTER` trigger) is not allowed in trigger |
+| `1363` | `HY000` | There is no `OLD` row in `ON INSERT` trigger (or `NEW` row in `ON DELETE` trigger) |
 | `1364` | `HY000` | Required `NOT NULL` field has no default value |
 | `1366` | `HY000` | Type mismatch / coercion error |
 | `1368` | `HY000` | `CHECK OPTION on non-updatable view` |
 | `1369` | `HY000` | `CHECK OPTION failed` (`FALSE` or `NULL` predicate on view `INSERT` / `UPDATE`) |
 | `1396` | `HY000` | Account operation (`CREATE`/`ALTER`/`DROP USER`) failed |
 | `1406` | `22001` | `Data too long for column` (`VARCHAR(N)` / `TEXT` / `VARBINARY(N)` / `BINARY(N)` overflow) |
+| `1422` | `HY000` | Explicit or implicit commit is not allowed in stored function or trigger |
 | `1423` | `HY000` | `Field of view '<db>.<v>' underlying table doesn't have a default value` |
+| `1435` | `HY000` | Trigger in wrong schema (also cross-DB rename of table with triggers) |
+| `1442` | `HY000` | Can't update table in stored function/trigger because it is already used by the invoking statement |
+| `1449` | `HY000` | The user specified as a definer does not exist |
 | `1451` | `23000` | Cannot delete or update a parent row (`FOREIGN KEY` constraint) |
 | `1452` | `23000` | Cannot add or update a child row (`FOREIGN KEY` constraint) |
 | `1461` | `42000` | `max_prepared_stmt_count` exceeded (`256` per connection) |
@@ -270,6 +279,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1471` | `HY000` | `The target table <v> of the INSERT is not insertable-into` |
 | `1553` | `HY000` | Cannot drop index needed in a foreign key constraint |
 | `1582` | `42000` | Incorrect parameter count in the call to native function |
+| `1644` | `45000` | Unhandled user-defined exception condition (`SIGNAL SQLSTATE`; custom `MYSQL_ERRNO` supported) |
 | `1690` | `22003` | `BIGINT UNSIGNED value is out of range` (unsigned integer arithmetic underflow/overflow) |
 | `1701` | `42000` | Cannot `TRUNCATE` a table referenced in a foreign key constraint |
 | `1791` | `HY000` | Unknown `EXPLAIN` format name |
@@ -278,6 +288,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1824` | `HY000` | Foreign key referenced parent table missing |
 | `1828` / `1829` | `HY000` | Cannot drop column needed in a foreign key constraint |
 | `1830` | `HY000` | Column cannot be `NOT NULL` when needed in a `SET NULL` foreign key |
+| `3045` | `HY000` | Referenced trigger for `FOLLOWS`/`PRECEDES` does not exist |
 | `3140` | `22032` | Invalid JSON text in column value |
 | `3141` | `22032` | Invalid JSON text in argument to JSON function |
 | `3143` | `42000` | Invalid JSON path expression |
@@ -327,7 +338,7 @@ The following MySQL 8.4 features are **currently unsupported** and fail explicit
 - **Concurrency, Isolation & Locking:** No InnoDB next-key or gap locking on index ranges; no `SERIALIZABLE` or `READ UNCOMMITTED` isolation levels; no cross-session table-level blocking locks (`LOCK TABLES` is session-level compatibility only).
 - **SQL Surface (Remaining Gaps):** No `FULL OUTER JOIN`; no multi-table updatable views; no `NOT ENFORCED` `CHECK` constraints; no `SET GLOBAL TRANSACTION`.
 - **Non-Strict `sql_mode` & Direct `mysqldump` Export:** Disabling `STRICT_ALL_TABLES` (including `SET @@SQL_MODE=''` and `NO_AUTO_VALUE_ON_ZERO` without `STRICT_ALL_TABLES`) is intentionally rejected (`1231 / 42000`), which blocks direct export via Oracle `mysqldump`. Use `rustsql dump` and `rustsql import` for logical SQL backup and migration.
-- **Programmability & Schema Objects:** No stored procedures, stored functions, triggers, scheduled events, materialized views, or partitioned tables. (`VIRTUAL` and `STORED` generated columns are supported.)
+- **Programmability & Schema Objects:** No stored procedures, stored functions, scheduled events, materialized views, partitioned tables, or `ALTER TRIGGER`. (Row-level triggers with `DEFINER`, `FOLLOWS`/`PRECEDES`, `IF`/`ELSEIF`/`ELSE`, `SIGNAL`, and `VIRTUAL`/`STORED` generated columns are supported; see `docs/BLOCK_M1_TRIGGERS_PLAN.md`.)
 - **Specialized Indexes:** No spatial (`SPATIAL` / GIS) or hash indexes. (Prefix-length `col(N)` / `BLOB(N)`, functional/expression `((expr))`, and `FULLTEXT` inverted indexes with BM25/query-expansion/boolean search are supported.)
 - **Replication & Distributed Systems:** Asynchronous WAL-streaming read replicas (`RSQLREP1` v1) are supported (see below). No MySQL binary log (`binlog`), GTID replication, clustering, or distributed (`XA`) transactions.
 - **Storage Engines & Upstream Files:** No MyISAM, MEMORY, or direct opening of upstream MySQL `datadir` / `.ibd` / `ibdata1` files. Migration from MySQL is **logical SQL only** (`rustsql dump` / `rustsql import`).

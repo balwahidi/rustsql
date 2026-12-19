@@ -2,17 +2,18 @@ use std::borrow::Cow;
 
 use crate::ast::{
     AggFunc, AlterTableAction, AlterTableStmt, Assignment, BinaryOp, CastType, CheckConstraintAst,
-    ColumnDefAst, ColumnRefAst, CreateIndexStmt, CreateTableStmt, CreateViewStmt, CteDef,
-    DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst,
-    FulltextMode, GeneratedColAst, GrantTarget, Ident, IndexKeyPartAst, InlineForeignKeyAst,
-    InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause, JoinType, LimitClause,
-    LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
+    ColumnDefAst, ColumnRefAst, CreateIndexStmt, CreateTableStmt, CreateTriggerStmt,
+    CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat, ExplainOptions, Expr,
+    ExprKind, ForeignKeyAst, FulltextMode, GeneratedColAst, GrantTarget, Ident, IndexKeyPartAst,
+    InlineForeignKeyAst, InsertMode, InsertSource, InsertStmt, IntervalUnit, JoinClause, JoinType,
+    LimitClause, LimitParam, LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt,
     MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody,
     SelectLockClause, SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt,
     SetAssignment, SetAssignmentTarget, SetAssignmentValue, SetOpBranch, SetOpKind, SetOpQuery,
     SetScope, SetStmt, SortDirection, Statement, SubqueryQuantifier, SysVarScope, TableIndexAst,
-    TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec, ViewCheckOption, WindowFrame,
-    WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
+    TableLockItem, TableRef, TableSource, TriggerDefiner, TriggerEvent, TriggerOrder,
+    TriggerSetTarget, TriggerStmt, TriggerTiming, UpdateStmt, UserSpec, ViewCheckOption,
+    WindowFrame, WindowFrameBound, WindowFrameOffset, WindowFrameUnit, WindowFunc, WindowSpec,
 };
 use crate::catalog::{GeneratedStorage, IndexKind, OnDeleteAction};
 use crate::collation::Collation;
@@ -88,6 +89,22 @@ pub fn parse_expr_standalone<'a>(
 }
 
 /// Parses a standalone SQL query body (`SELECT` / `WITH` / `UNION`) for persisted `VIEW` expansion.
+/// Parses a standalone trigger body (either a single statement or `BEGIN ... END`) into owned AST.
+pub fn parse_trigger_body_standalone(
+    body_sql: &str,
+    config: &SessionConfig,
+) -> Result<Vec<TriggerStmt<'static>>, SqlError> {
+    let mut parser = Parser::new(body_sql, config)?;
+    let (stmts, _) = parser.parse_trigger_body()?;
+    if matches!(parser.current.kind, TokenKind::Semicolon) {
+        parser.advance()?;
+    }
+    if !matches!(parser.current.kind, TokenKind::Eof) {
+        return Err(parser.unexpected_token("end of trigger body"));
+    }
+    Ok(stmts.into_iter().map(TriggerStmt::into_owned).collect())
+}
+
 pub fn parse_query_body_standalone<'a>(
     sql: &'a str,
     config: &SessionConfig,
@@ -561,9 +578,22 @@ impl<'a> Parser<'a> {
         } else if self.is_kw("TABLE") {
             self.parse_create_table_body()
                 .map(|s| Statement::CreateTable(Box::new(s)))
+        } else if self.is_kw("TRIGGER") {
+            self.parse_create_trigger_body(None, start_span)
+                .map(|t| Statement::CreateTrigger(Box::new(t)))
+        } else if self.is_kw("DEFINER") {
+            let definer = self.parse_optional_definer()?;
+            if self.is_kw("TRIGGER") {
+                self.parse_create_trigger_body(definer, start_span)
+                    .map(|t| Statement::CreateTrigger(Box::new(t)))
+            } else if self.is_kw("SQL") || self.is_kw("VIEW") {
+                self.parse_create_view_body(false, start_span)
+                    .map(|v| Statement::CreateView(Box::new(v)))
+            } else {
+                Err(self.unexpected_token("TRIGGER or VIEW"))
+            }
         } else if self.is_kw("OR")
             || self.is_kw("ALGORITHM")
-            || self.is_kw("DEFINER")
             || self.is_kw("SQL")
             || self.is_kw("VIEW")
         {
@@ -582,9 +612,329 @@ impl<'a> Parser<'a> {
             self.parse_create_user_body()
         } else {
             Err(self.unexpected_token(
-                "DATABASE, SCHEMA, TABLE, VIEW, OR REPLACE VIEW, UNIQUE, FULLTEXT, INDEX, or USER",
+                "DATABASE, SCHEMA, TABLE, VIEW, OR REPLACE VIEW, TRIGGER, UNIQUE, FULLTEXT, INDEX, or USER",
             ))
         }
+    }
+
+    fn parse_optional_definer(&mut self) -> Result<Option<TriggerDefiner<'a>>, SqlError> {
+        if !self.consume_kw("DEFINER")? {
+            return Ok(None);
+        }
+        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+        if self.consume_kw("CURRENT_USER")? {
+            if matches!(self.current.kind, TokenKind::LParen) {
+                self.advance()?;
+                self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
+            }
+            Ok(Some(TriggerDefiner::CurrentUser))
+        } else {
+            let user = self.parse_user_spec()?;
+            Ok(Some(TriggerDefiner::User(user)))
+        }
+    }
+
+    fn parse_create_trigger_body(
+        &mut self,
+        definer: Option<TriggerDefiner<'a>>,
+        start_span: Span,
+    ) -> Result<CreateTriggerStmt<'a>, SqlError> {
+        self.expect_kw("TRIGGER")?;
+        let if_not_exists = if self.consume_kw("IF")? {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            true
+        } else {
+            false
+        };
+        let name = self.parse_qualified_table()?;
+        let timing = if self.consume_kw("BEFORE")? {
+            TriggerTiming::Before
+        } else if self.consume_kw("AFTER")? {
+            TriggerTiming::After
+        } else {
+            return Err(self.unexpected_token("BEFORE or AFTER"));
+        };
+        let event = if self.consume_kw("INSERT")? {
+            TriggerEvent::Insert
+        } else if self.consume_kw("UPDATE")? {
+            TriggerEvent::Update
+        } else if self.consume_kw("DELETE")? {
+            TriggerEvent::Delete
+        } else {
+            return Err(self.unexpected_token("INSERT, UPDATE, or DELETE"));
+        };
+        self.expect_kw("ON")?;
+        let table = self.parse_qualified_table()?;
+        self.expect_kw("FOR")?;
+        self.expect_kw("EACH")?;
+        self.expect_kw("ROW")?;
+        let order = if self.consume_kw("FOLLOWS")? {
+            Some(TriggerOrder::Follows(self.parse_ident()?))
+        } else if self.consume_kw("PRECEDES")? {
+            Some(TriggerOrder::Precedes(self.parse_ident()?))
+        } else {
+            None
+        };
+        let (body, body_sql) = self.parse_trigger_body()?;
+        Ok(CreateTriggerStmt {
+            definer,
+            if_not_exists,
+            name,
+            timing,
+            event,
+            table,
+            order,
+            body,
+            body_sql: Cow::Borrowed(body_sql),
+            span: start_span,
+        })
+    }
+
+    fn parse_trigger_body(&mut self) -> Result<(Vec<TriggerStmt<'a>>, &'a str), SqlError> {
+        let body_start = self.current.span.start;
+        let started_in_exec_comment = self.lexer.in_exec_comment();
+        let stmts = if self.is_kw("BEGIN") && !matches!(self.peek()?.kind, TokenKind::Semicolon) {
+            self.advance()?;
+            let mut body = Vec::new();
+            while !self.is_kw("END") {
+                if matches!(self.current.kind, TokenKind::Eof) {
+                    return Err(self.unexpected_token("END"));
+                }
+                let s = self.parse_trigger_stmt()?;
+                body.push(s);
+                self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+            }
+            self.expect_kw("END")?;
+            body
+        } else {
+            vec![self.parse_trigger_stmt()?]
+        };
+        let body_end = if started_in_exec_comment {
+            self.last_token_end
+        } else {
+            self.last_token_end.max(body_start)
+        };
+        let src = self.lexer.source();
+        let body_sql = src
+            .get(body_start..body_end)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        Ok((stmts, body_sql))
+    }
+
+    fn parse_trigger_stmt(&mut self) -> Result<TriggerStmt<'a>, SqlError> {
+        let sp = self.current.span;
+        if self.is_kw("CREATE")
+            || self.is_kw("DROP")
+            || self.is_kw("ALTER")
+            || self.is_kw("TRUNCATE")
+            || self.is_kw("RENAME")
+            || self.is_kw("BEGIN")
+            || self.is_kw("START")
+            || self.is_kw("COMMIT")
+            || self.is_kw("ROLLBACK")
+            || self.is_kw("SAVEPOINT")
+            || self.is_kw("RELEASE")
+            || self.is_kw("LOCK")
+            || self.is_kw("UNLOCK")
+            || self.is_kw("USE")
+        {
+            return Err(SqlError::commit_not_allowed_in_trigger(Some(sp)));
+        }
+        if self.consume_kw("SET")? {
+            if self.is_kw("GLOBAL")
+                || self.is_kw("SESSION")
+                || self.is_kw("LOCAL")
+                || self.is_kw("TRANSACTION")
+                || matches!(self.current.kind, TokenKind::AtAt)
+            {
+                return Err(SqlError::commit_not_allowed_in_trigger(Some(sp)));
+            }
+            let mut items = Vec::new();
+            loop {
+                let item_sp = self.current.span;
+                if matches!(self.current.kind, TokenKind::At) {
+                    let (name, _) = self.parse_user_var_name()?;
+                    self.expect_kind("'=' or ':='", |k| {
+                        matches!(k, TokenKind::Eq | TokenKind::ColonEq)
+                    })?;
+                    let value = self.parse_expr()?;
+                    items.push(TriggerSetTarget::UserVar {
+                        name,
+                        value,
+                        span: item_sp,
+                    });
+                } else if self.consume_kw("NEW")? {
+                    self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
+                    let column = self.parse_ident()?;
+                    self.expect_kind("'=' or ':='", |k| {
+                        matches!(k, TokenKind::Eq | TokenKind::ColonEq)
+                    })?;
+                    let value = self.parse_expr()?;
+                    items.push(TriggerSetTarget::New {
+                        column,
+                        value,
+                        span: item_sp,
+                    });
+                } else if self.consume_kw("OLD")? {
+                    self.expect_kind("'.'", |k| matches!(k, TokenKind::Dot))?;
+                    let column = self.parse_ident()?;
+                    self.expect_kind("'=' or ':='", |k| {
+                        matches!(k, TokenKind::Eq | TokenKind::ColonEq)
+                    })?;
+                    let _ = self.parse_expr()?;
+                    items.push(TriggerSetTarget::Old {
+                        column,
+                        span: item_sp,
+                    });
+                } else {
+                    return Err(SqlError::commit_not_allowed_in_trigger(Some(item_sp)));
+                }
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                } else {
+                    break;
+                }
+            }
+            return Ok(TriggerStmt::Set(items));
+        }
+        if self.consume_kw("IF")? {
+            let mut branches = Vec::new();
+            let cond = self.parse_expr()?;
+            self.expect_kw("THEN")?;
+            let mut stmts = Vec::new();
+            while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
+                if matches!(self.current.kind, TokenKind::Eof) {
+                    return Err(self.unexpected_token("END IF"));
+                }
+                stmts.push(self.parse_trigger_stmt()?);
+                self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+            }
+            if stmts.is_empty() {
+                return Err(self.unexpected_token("statement inside IF branch"));
+            }
+            branches.push((cond, stmts));
+            while self.consume_kw("ELSEIF")? {
+                let ec = self.parse_expr()?;
+                self.expect_kw("THEN")?;
+                let mut estmts = Vec::new();
+                while !self.is_kw("ELSEIF") && !self.is_kw("ELSE") && !self.is_kw("END") {
+                    if matches!(self.current.kind, TokenKind::Eof) {
+                        return Err(self.unexpected_token("END IF"));
+                    }
+                    estmts.push(self.parse_trigger_stmt()?);
+                    self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+                }
+                if estmts.is_empty() {
+                    return Err(self.unexpected_token("statement inside ELSEIF branch"));
+                }
+                branches.push((ec, estmts));
+            }
+            let else_body = if self.consume_kw("ELSE")? {
+                let mut estmts = Vec::new();
+                while !self.is_kw("END") {
+                    if matches!(self.current.kind, TokenKind::Eof) {
+                        return Err(self.unexpected_token("END IF"));
+                    }
+                    estmts.push(self.parse_trigger_stmt()?);
+                    self.expect_kind("';'", |k| matches!(k, TokenKind::Semicolon))?;
+                }
+                if estmts.is_empty() {
+                    return Err(self.unexpected_token("statement inside ELSE branch"));
+                }
+                estmts
+            } else {
+                Vec::new()
+            };
+            self.expect_kw("END")?;
+            self.expect_kw("IF")?;
+            return Ok(TriggerStmt::If {
+                branches,
+                else_body,
+                span: sp,
+            });
+        }
+        if self.consume_kw("SIGNAL")? {
+            self.expect_kw("SQLSTATE")?;
+            let _ = self.consume_kw("VALUE")?;
+            let state_tok = self.advance()?;
+            let raw_state = match state_tok.kind {
+                TokenKind::StrLit(s) => s.into_owned(),
+                _ => {
+                    return Err(SqlError::syntax(
+                        "Expected 5-character SQLSTATE string literal",
+                        Some(state_tok.span),
+                    ));
+                }
+            };
+            let upper = raw_state.to_ascii_uppercase();
+            if upper.len() != 5
+                || !upper.bytes().all(|b| b.is_ascii_alphanumeric())
+                || upper.starts_with("00")
+            {
+                return Err(SqlError::bad_sqlstate(&raw_state, Some(state_tok.span)));
+            }
+            let mut message_text = None;
+            let mut mysql_errno = None;
+            if self.consume_kw("SET")? {
+                loop {
+                    if self.consume_kw("MESSAGE_TEXT")? {
+                        if message_text.is_some() {
+                            return Err(SqlError::syntax(
+                                "Duplicate condition information item 'MESSAGE_TEXT'",
+                                Some(self.current.span),
+                            ));
+                        }
+                        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+                        message_text = Some(self.parse_expr()?);
+                    } else if self.consume_kw("MYSQL_ERRNO")? {
+                        if mysql_errno.is_some() {
+                            return Err(SqlError::syntax(
+                                "Duplicate condition information item 'MYSQL_ERRNO'",
+                                Some(self.current.span),
+                            ));
+                        }
+                        self.expect_kind("'='", |k| matches!(k, TokenKind::Eq))?;
+                        mysql_errno = Some(self.parse_expr()?);
+                    } else {
+                        return Err(self.unexpected_token("MESSAGE_TEXT or MYSQL_ERRNO"));
+                    }
+                    if matches!(self.current.kind, TokenKind::Comma) {
+                        self.advance()?;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            return Ok(TriggerStmt::Signal {
+                sqlstate: Cow::Owned(upper),
+                message_text,
+                mysql_errno,
+                span: sp,
+            });
+        }
+        if self.is_kw("INSERT") {
+            return Ok(TriggerStmt::Dml(Box::new(Statement::Insert(Box::new(
+                self.parse_insert(InsertMode::Normal)?,
+            )))));
+        }
+        if self.is_kw("REPLACE") {
+            return Ok(TriggerStmt::Dml(Box::new(Statement::Insert(Box::new(
+                self.parse_insert(InsertMode::Replace)?,
+            )))));
+        }
+        if self.is_kw("UPDATE") {
+            return Ok(TriggerStmt::Dml(Box::new(self.parse_update()?)));
+        }
+        if self.is_kw("DELETE") {
+            return Ok(TriggerStmt::Dml(Box::new(self.parse_delete()?)));
+        }
+        Err(self.unexpected_token(
+            "trigger body statement (SET, IF, SIGNAL, INSERT, REPLACE, UPDATE, or DELETE)",
+        ))
     }
 
     fn parse_create_view_body(
@@ -738,6 +1088,16 @@ impl<'a> Parser<'a> {
                 }
             }
             return Ok(Statement::DropView { if_exists, views });
+        }
+        if self.consume_kw("TRIGGER")? {
+            let if_exists = if self.consume_kw("IF")? {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.parse_qualified_table()?;
+            return Ok(Statement::DropTrigger { if_exists, name });
         }
         // Stage 7:
         if self.is_kw("USER") {
@@ -4249,6 +4609,9 @@ impl<'a> Parser<'a> {
             if self.consume_kw("VIEW")? {
                 let view = self.parse_qualified_table()?;
                 Ok(Statement::ShowCreateView(view))
+            } else if self.consume_kw("TRIGGER")? {
+                let trigger = self.parse_qualified_table()?;
+                Ok(Statement::ShowCreateTrigger(trigger))
             } else if self.consume_kw("DATABASE")? || self.consume_kw("SCHEMA")? {
                 let db = self.parse_ident()?;
                 Ok(Statement::ShowCreateDatabase(db))
@@ -4257,6 +4620,22 @@ impl<'a> Parser<'a> {
                 let table = self.parse_qualified_table()?;
                 Ok(Statement::ShowCreateTable(table))
             }
+        } else if self.consume_kw("TRIGGERS")? {
+            let database = if self.consume_kw("FROM")? || self.consume_kw("IN")? {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            let (like, where_clause) = if self.consume_kw("WHERE")? {
+                (None, Some(self.parse_expr()?))
+            } else {
+                (self.parse_optional_like_pattern()?, None)
+            };
+            Ok(Statement::ShowTriggers {
+                database,
+                like,
+                where_clause: where_clause.map(Box::new),
+            })
         } else if self.consume_kw("COLLATION")? {
             let like = self.parse_optional_like_pattern()?;
             Ok(Statement::ShowCollation { like })
@@ -4524,6 +4903,8 @@ impl<'a> Parser<'a> {
                 PrivilegeKind::Usage
             } else if self.consume_kw("SUPER")? {
                 PrivilegeKind::Super
+            } else if self.consume_kw("TRIGGER")? {
+                PrivilegeKind::Trigger
             } else if self.consume_kw("GRANT")? {
                 self.expect_kw("OPTION")?;
                 PrivilegeKind::GrantOption

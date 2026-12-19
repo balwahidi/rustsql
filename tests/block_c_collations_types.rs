@@ -1383,7 +1383,7 @@ fn legacy_v7_catalog_upgrade_preserves_utf8mb4_bin_and_digests() {
         let mut hdr = PageHeader::decode(&cat_page, cat_pid).unwrap();
         let old_len = hdr.aux0 as usize;
         let payload = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 11);
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 12);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // ext_tlv_sections = 0
         // Strip V11 trailing empty ext_tlv_sections count (4B) -> V10 payload.
         let v10_len = old_len - 4;

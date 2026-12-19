@@ -664,7 +664,7 @@ impl LoopbackServer {
                         accept_telemetry.record_rejected_limit();
                         accept_observability.record_connection_rejected();
                         let err = SqlError::too_many_connections();
-                        let pkt = encode_err_packet(err.errno, err.sqlstate, &err.message);
+                        let pkt = encode_err_packet(err.errno, &err.sqlstate, &err.message);
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         if write_packet(&mut stream, 0, &pkt).is_ok() {
                             accept_observability.record_bytes_out((pkt.len() + 4) as u64);

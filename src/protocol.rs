@@ -1800,7 +1800,7 @@ fn handle_com_query(
                 connection_id,
             );
             write_packet_in_place(out_buf, next_seq, |buf| {
-                encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
             });
             break;
         }
@@ -1826,7 +1826,7 @@ fn handle_com_query(
                 connection_id,
             );
             write_packet_in_place(out_buf, next_seq, |buf| {
-                encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
             });
             break;
         }
@@ -1923,7 +1923,7 @@ fn handle_com_query(
                                 conn,
                                 next_seq,
                                 err.errno,
-                                err.sqlstate,
+                                &err.sqlstate,
                                 &err.message,
                                 observability,
                             );
@@ -1962,7 +1962,7 @@ fn handle_com_query(
                                         conn,
                                         pkt_seq.wrapping_add(1),
                                         err.errno,
-                                        err.sqlstate,
+                                        &err.sqlstate,
                                         &err.message,
                                         observability,
                                     );
@@ -2010,7 +2010,7 @@ fn handle_com_query(
                                         conn,
                                         next_seq,
                                         err.errno,
-                                        err.sqlstate,
+                                        &err.sqlstate,
                                         &err.message,
                                         observability,
                                     );
@@ -2058,7 +2058,7 @@ fn handle_com_query(
                                     conn,
                                     seq.wrapping_add(1),
                                     err.errno,
-                                    err.sqlstate,
+                                    &err.sqlstate,
                                     &err.message,
                                     observability,
                                 );
@@ -2228,7 +2228,7 @@ fn handle_com_query(
             }
             Err(err) => {
                 write_packet_in_place(out_buf, next_seq, |buf| {
-                    encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                    encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
                 });
                 break;
             }
@@ -2305,7 +2305,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 &mut conn,
                 seq.wrapping_add(1),
                 err.errno,
-                err.sqlstate,
+                &err.sqlstate,
                 &err.message,
                 &ctx.observability,
             );
@@ -2444,7 +2444,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         &mut conn,
                         seq.wrapping_add(1),
                         err.errno,
-                        err.sqlstate,
+                        &err.sqlstate,
                         &err.message,
                         &ctx.observability,
                     );
@@ -2563,7 +2563,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         &mut conn,
                         seq.wrapping_add(1),
                         err.errno,
-                        err.sqlstate,
+                        &err.sqlstate,
                         &err.message,
                         &ctx.observability,
                     );
@@ -2599,7 +2599,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
             &mut conn,
             last_seq.wrapping_add(1),
             err.errno,
-            err.sqlstate,
+            &err.sqlstate,
             &err.message,
             &ctx.observability,
         );
@@ -2644,7 +2644,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     &mut conn,
                     next_seq,
                     err.errno,
-                    err.sqlstate,
+                    &err.sqlstate,
                     &err.message,
                     &ctx.observability,
                 );
@@ -2682,7 +2682,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 &mut conn,
                 next_seq,
                 err.errno,
-                err.sqlstate,
+                &err.sqlstate,
                 &err.message,
                 &ctx.observability,
             );
@@ -2710,7 +2710,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                 &mut conn,
                 next_seq,
                 err.errno,
-                err.sqlstate,
+                &err.sqlstate,
                 &err.message,
                 &ctx.observability,
             );
@@ -2815,7 +2815,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         &mut conn,
                         seq.wrapping_add(1),
                         err.errno,
-                        err.sqlstate,
+                        &err.sqlstate,
                         &err.message,
                         &ctx.observability,
                     );
@@ -2902,7 +2902,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                     encode_err_packet_into(
                                         buf,
                                         err.errno,
-                                        err.sqlstate,
+                                        &err.sqlstate,
                                         &err.message,
                                     );
                                 });
@@ -3006,7 +3006,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             let err =
                                 SqlError::max_prepared_stmts_exceeded(DEFAULT_MAX_PREPARED_STMTS);
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
-                                encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                                encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
                             });
                             Ok(())
                         } else {
@@ -3047,7 +3047,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                                 encode_err_packet_into(
                                                     buf,
                                                     err.errno,
-                                                    err.sqlstate,
+                                                    &err.sqlstate,
                                                     &err.message,
                                                 );
                                             });
@@ -3062,7 +3062,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                                         encode_err_packet_into(
                                             buf,
                                             err.errno,
-                                            err.sqlstate,
+                                            &err.sqlstate,
                                             &err.message,
                                         );
                                     });
@@ -3166,7 +3166,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                         }
                         Err(err) => {
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
-                                encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                                encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
                             });
                             Ok(())
                         }
@@ -3176,7 +3176,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     ctx.observability.record_command_error();
                     session.record_session_error();
                     write_packet_in_place(&mut out_buf, reply_seq, |buf| {
-                        encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                        encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
                     });
                     Ok(())
                 }
@@ -3201,7 +3201,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                     session.record_session_error();
                     let err = SqlError::invalid_stmt_args("Truncated COM_STMT_RESET packet");
                     write_packet_in_place(&mut out_buf, reply_seq, |buf| {
-                        encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                        encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
                     });
                 } else {
                     let stmt_id = u32::from_le_bytes(body[0..4].try_into().expect("4 bytes"));
@@ -3216,7 +3216,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
                             ctx.observability.record_command_error();
                             session.record_session_error();
                             write_packet_in_place(&mut out_buf, reply_seq, |buf| {
-                                encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
+                                encode_err_packet_into(buf, err.errno, &err.sqlstate, &err.message);
                             });
                         }
                     }

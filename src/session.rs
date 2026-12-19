@@ -11,30 +11,32 @@ use std::time::{Duration, Instant};
 
 use crate::ast::{
     AlterTableAction, AlterTableStmt, Assignment, ColumnDefAst, ColumnRefAst, CreateIndexStmt,
-    CreateTableStmt, CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt, ExplainFormat,
-    ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident, IndexKeyPartAst, InsertMode,
-    InsertSource, InsertStmt, JoinClause, JoinType, LoadDataDuplicateMode, LoadDataStmt,
-    LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem,
-    PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
-    SelectProjectionItem, SelectStmt, SetAssignmentTarget, SetAssignmentValue, SetOpQuery,
-    SetScope, SetStmt, Statement, TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
-    ViewCheckOption, WindowFrameOffset,
+    CreateTableStmt, CreateTriggerStmt, CreateViewStmt, CteDef, DeleteStmt, DropIndexStmt,
+    ExplainFormat, ExplainOptions, Expr, ExprKind, ForeignKeyAst, GrantTarget, Ident,
+    IndexKeyPartAst, InsertMode, InsertSource, InsertStmt, JoinClause, JoinType,
+    LoadDataDuplicateMode, LoadDataStmt, LoadDataTarget, MultiDeleteStmt, MultiDeleteTarget,
+    MultiUpdateStmt, OrderByItem, PrivilegeKind, QualifiedTable, QueryBody, SelectLockClause,
+    SelectLockMode, SelectLockWait, SelectProjectionItem, SelectStmt, SetAssignmentTarget,
+    SetAssignmentValue, SetOpQuery, SetScope, SetStmt, Statement, TableLockItem, TableRef,
+    TableSource, TriggerDefiner, TriggerEvent, TriggerOrder, TriggerSetTarget, TriggerStmt,
+    TriggerTiming, UpdateStmt, UserSpec, ViewCheckOption, WindowFrameOffset,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
 use crate::catalog::{
     Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, GeneratedColDef,
     GeneratedStorage, IndexDef, IndexKeyPart, IndexKind, OnDeleteAction, SharedCatalog, Table,
-    TableSchema, ViewDef, encode_storage_table_key, is_reserved_database_name,
-    resolve_database_in_set, resolve_table_key_ci_in_map, resolve_table_key_in_map,
-    split_storage_table_key, validate_database_name, validate_drop_database_fk_safety,
+    TableSchema, TriggerDef, ViewDef, drop_table_triggers_in_map, encode_storage_table_key,
+    is_reserved_database_name, rename_table_triggers_in_map, resolve_database_in_set,
+    resolve_table_key_ci_in_map, resolve_table_key_in_map, split_storage_table_key,
+    table_has_triggers_in_map, validate_database_name, validate_drop_database_fk_safety,
     validate_table_name,
 };
 use crate::collation::{ALL_COLLATIONS, Collation};
 use crate::error::{ErrorCategory, Span, SqlError};
 use crate::exec::{
     BoundTableSource, CachedSelectTemplate, DeterministicExprContext, DmlSubqueryCache, EvalCtx,
-    EvalValue, QueryScope, QueryStore, SnapshotReadCtx, VirtualSchemas,
+    EvalValue, QueryScope, QueryStore, SnapshotReadCtx, TriggerRowCtx, VirtualSchemas,
     canonicalize_check_constraint_sql, check_constraint_references_column, classify_param_shapes,
     coerce_for_column, compute_generated_columns, eval_check_constraints,
     eval_keyed_join_with_store, eval_multi_table_expr_with_cache, eval_scalar_expr_with_store,
@@ -55,6 +57,7 @@ use crate::exec::{
 };
 use crate::parser::{
     parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
+    parse_trigger_body_standalone,
 };
 pub use crate::perf_schema::SessionStatusCounters;
 use crate::spill::{
@@ -1047,6 +1050,56 @@ fn fk_targets_table_in_catalog(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct TableTriggers {
+    before_insert: Vec<TriggerDef>,
+    after_insert: Vec<TriggerDef>,
+    before_update: Vec<TriggerDef>,
+    after_update: Vec<TriggerDef>,
+    before_delete: Vec<TriggerDef>,
+    after_delete: Vec<TriggerDef>,
+}
+
+impl TableTriggers {
+    fn from_ordered(list: Vec<TriggerDef>) -> Self {
+        let mut out = Self::default();
+        for t in list {
+            match (t.timing, t.event) {
+                (TriggerTiming::Before, TriggerEvent::Insert) => out.before_insert.push(t),
+                (TriggerTiming::After, TriggerEvent::Insert) => out.after_insert.push(t),
+                (TriggerTiming::Before, TriggerEvent::Update) => out.before_update.push(t),
+                (TriggerTiming::After, TriggerEvent::Update) => out.after_update.push(t),
+                (TriggerTiming::Before, TriggerEvent::Delete) => out.before_delete.push(t),
+                (TriggerTiming::After, TriggerEvent::Delete) => out.after_delete.push(t),
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn has_insert(&self) -> bool {
+        !self.before_insert.is_empty() || !self.after_insert.is_empty()
+    }
+
+    #[inline]
+    fn has_update(&self) -> bool {
+        !self.before_update.is_empty() || !self.after_update.is_empty()
+    }
+
+    #[inline]
+    fn has_delete(&self) -> bool {
+        !self.before_delete.is_empty() || !self.after_delete.is_empty()
+    }
+}
+
+#[derive(Debug, Default)]
+struct TriggerExecStack {
+    active_tables: Vec<(String, String)>,
+    depth: usize,
+}
+
+const MAX_TRIGGER_DEPTH: usize = 16;
+
 #[derive(Debug, Clone)]
 struct CachedTableMeta {
     db_name: String,
@@ -1056,6 +1109,7 @@ struct CachedTableMeta {
     layout_mode: TableLayoutMode,
     has_referencing_fks: bool,
     next_auto_inc_floor: u64,
+    triggers: Arc<TableTriggers>,
 }
 
 #[derive(Debug, Default)]
@@ -1120,6 +1174,9 @@ impl SessionSchemaCache {
                 })?;
                 let has_referencing_fks =
                     catalog_has_referencing_fks(&cat, &canonical_db, &e.schema.name);
+                let triggers = Arc::new(TableTriggers::from_ordered(
+                    cat.table_triggers_ordered(&canonical_db, &e.schema.name),
+                ));
                 CachedTableMeta {
                     db_name: canonical_db,
                     storage_key,
@@ -1128,6 +1185,7 @@ impl SessionSchemaCache {
                     layout_mode: e.layout_mode,
                     has_referencing_fks,
                     next_auto_inc_floor: e.next_auto_inc,
+                    triggers,
                 }
             } else {
                 let tbl = cat
@@ -1147,6 +1205,9 @@ impl SessionSchemaCache {
                     })?;
                 let has_referencing_fks =
                     catalog_has_referencing_fks(&cat, &canonical_db, &tbl.schema.name);
+                let triggers = Arc::new(TableTriggers::from_ordered(
+                    cat.table_triggers_ordered(&canonical_db, &tbl.schema.name),
+                ));
                 CachedTableMeta {
                     db_name: canonical_db,
                     storage_key,
@@ -1155,6 +1216,7 @@ impl SessionSchemaCache {
                     layout_mode: tbl.layout_mode,
                     has_referencing_fks,
                     next_auto_inc_floor: tbl.next_auto_inc,
+                    triggers,
                 }
             }
         };
@@ -1356,6 +1418,9 @@ pub struct Session {
     replication_server: Option<Arc<crate::replication::ReplicationServer>>,
     // Block Q2: bounded per-session prepared-statement plan cache (capacity 256).
     plan_cache: PreparedPlanCache,
+    // Block M1: active trigger recursion stack and `NEW`/`OLD` pseudo-row context.
+    trigger_stack: TriggerExecStack,
+    active_trigger_ctx: Option<TriggerRowCtx>,
 }
 
 const MAX_PREPARED_PLAN_CACHE_ENTRIES: usize = 256;
@@ -1463,6 +1528,8 @@ impl Session {
             replica_controller: None,
             replication_server: None,
             plan_cache: PreparedPlanCache::default(),
+            trigger_stack: TriggerExecStack::default(),
+            active_trigger_ctx: None,
         }
     }
 
@@ -1505,6 +1572,8 @@ impl Session {
             replica_controller: None,
             replication_server: None,
             plan_cache: PreparedPlanCache::default(),
+            trigger_stack: TriggerExecStack::default(),
+            active_trigger_ctx: None,
         }
     }
 
@@ -1572,6 +1641,8 @@ impl Session {
             replica_controller: None,
             replication_server: None,
             plan_cache: PreparedPlanCache::default(),
+            trigger_stack: TriggerExecStack::default(),
+            active_trigger_ctx: None,
         }
     }
 
@@ -1827,6 +1898,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: db_coll,
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         }
     }
 
@@ -2017,6 +2089,8 @@ impl Session {
             | Statement::RenameTables(_)
             | Statement::CreateView(_)
             | Statement::DropView { .. }
+            | Statement::CreateTrigger(_)
+            | Statement::DropTrigger { .. }
             | Statement::CreateIndex(_)
             | Statement::DropIndex(_)
             | Statement::AnalyzeTable { .. }
@@ -3411,6 +3485,96 @@ impl Session {
                     "SHOW CREATE VIEW",
                 )
             }
+            Statement::CreateTrigger(ct) => {
+                let trig_db = check_target_db(&ct.name, db, user, host, false)?;
+                let tbl_db = check_target_db(&ct.table, db, user, host, false)?;
+                if !trig_db.eq_ignore_ascii_case(tbl_db) {
+                    return Err(SqlError::trigger_wrong_schema(Some(ct.span)));
+                }
+                store.check_privilege(
+                    user,
+                    host,
+                    Some(tbl_db),
+                    Some(ct.table.table_name()),
+                    Privilege::TRIGGER,
+                    "CREATE TRIGGER",
+                )?;
+                if let Some(TriggerDefiner::User(spec)) = &ct.definer {
+                    let def_host = spec.host.as_deref().unwrap_or(DEFAULT_ACCOUNT_HOST);
+                    if (spec.username.as_ref() != user || def_host != host)
+                        && !store.has_super(user, host)
+                    {
+                        return Err(SqlError::specific_access_denied(
+                            "SUPER or SET_USER_ID",
+                            Some(spec.span),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Statement::DropTrigger { name, .. } => {
+                let tdb = check_target_db(name, db, user, host, false)?;
+                let maybe_tbl = self.with_catalog(|cat| {
+                    cat.get_trigger_in_db(tdb, name.table_name())
+                        .map(|t| t.table_name.clone())
+                });
+                store.check_privilege(
+                    user,
+                    host,
+                    Some(tdb),
+                    maybe_tbl.as_deref(),
+                    Privilege::TRIGGER,
+                    "DROP TRIGGER",
+                )
+            }
+            Statement::ShowCreateTrigger(target) => {
+                let tdb = check_target_db(target, db, user, host, true)?;
+                if crate::catalog::is_performance_schema_name(tdb) {
+                    if !caller_is_admin {
+                        return Err(SqlError::db_access_denied(
+                            user,
+                            host,
+                            "performance_schema",
+                            Some(target.span()),
+                        ));
+                    }
+                    return Ok(());
+                }
+                if is_reserved_database_name(tdb) {
+                    return Ok(());
+                }
+                let maybe_tbl = self.with_catalog(|cat| {
+                    cat.get_trigger_in_db(tdb, target.table_name())
+                        .map(|t| t.table_name.clone())
+                });
+                if let Some(tbl_name) = maybe_tbl {
+                    store.check_privilege(
+                        user,
+                        host,
+                        Some(tdb),
+                        Some(&tbl_name),
+                        Privilege::TRIGGER,
+                        "SHOW CREATE TRIGGER",
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            Statement::ShowTriggers { database, .. } => {
+                let eff = database.as_ref().map(|d| d.name.as_ref()).or(db);
+                if let Some(d) = eff
+                    && crate::catalog::is_performance_schema_name(d)
+                    && !caller_is_admin
+                {
+                    return Err(SqlError::db_access_denied(
+                        user,
+                        host,
+                        "performance_schema",
+                        database.as_ref().map(|i| i.span),
+                    ));
+                }
+                Ok(())
+            }
             Statement::CreateIndex(ci) => {
                 let tdb = check_target_db(&ci.table, db, user, host, false)?;
                 store.check_privilege(
@@ -3778,7 +3942,7 @@ impl Session {
                     Some(target.span()),
                 ));
             }
-            let vtables = build_information_schema_tables(&[], &BTreeMap::new(), &[], &[]);
+            let vtables = build_information_schema_tables(&[], &BTreeMap::new(), &[], &[], &[]);
             if let Some(tbl) = vtables
                 .values()
                 .find(|t| t.schema.name.eq_ignore_ascii_case(target.table_name()))
@@ -4407,6 +4571,32 @@ impl Session {
                     Err(self.lookup_table_schema(target, false).unwrap_err())
                 }
             }
+            Statement::CreateTrigger(_) | Statement::DropTrigger { .. } => Err(SqlError::new(
+                ErrorCategory::Unsupported,
+                1295,
+                "HY000",
+                "This command is not supported in the prepared statement protocol yet",
+                None,
+            )),
+            Statement::ShowTriggers { database, .. } => {
+                let (req_db, db_span) = match database {
+                    Some(ident) => (ident.name.as_ref(), Some(ident.span)),
+                    None => match self.config.database.as_deref() {
+                        Some(d) => (d, None),
+                        None => return Err(SqlError::no_database_selected(None)),
+                    },
+                };
+                if !is_reserved_database_name(req_db)
+                    && !self.with_catalog(|cat| cat.resolve_database(req_db).is_some())
+                {
+                    return Err(SqlError::unknown_database(req_db, db_span));
+                }
+                Ok(show_triggers_columns())
+            }
+            Statement::ShowCreateTrigger(target) => {
+                let _ = self.resolve_trigger_def_qualified(target)?;
+                Ok(show_create_trigger_columns())
+            }
             Statement::ShowCreateView(target) => {
                 if self.lookup_view_def_qualified(target)?.is_some() {
                     Ok(vec![
@@ -4590,14 +4780,17 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
+        let info_triggers = self.info_triggers_if_needed(needs.info);
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
             &self.config,
             needs.info,
             perf_tables.as_ref(),
             perf_schema_denied,
-        );
+        )
+        .with_info_triggers(info_triggers.as_deref());
         let run_validate = |qs: &QueryStore<'_>| -> Result<Vec<ColumnMeta>, SqlError> {
             match query {
                 QueryRef::Select(s) => validate_select_and_columns(qs, s, ctx, num_params),
@@ -4773,18 +4966,21 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         let needs = self.expr_virtual_schema_needs(w);
         let perf_schema_denied = !self.caller_is_super_or_admin();
         let perf_tables = (needs.perf && !perf_schema_denied)
             .then(crate::perf_schema::build_performance_schema_empty_tables);
+        let info_triggers = self.info_triggers_if_needed(needs.info);
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
             &self.config,
             needs.info,
             perf_tables.as_ref(),
             perf_schema_denied,
-        );
+        )
+        .with_info_triggers(info_triggers.as_deref());
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -4927,18 +5123,21 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         let needs = self.expr_virtual_schema_needs(w);
         let perf_schema_denied = !self.caller_is_super_or_admin();
         let perf_tables = (needs.perf && !perf_schema_denied)
             .then(crate::perf_schema::build_performance_schema_empty_tables);
+        let info_triggers = self.info_triggers_if_needed(needs.info);
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
             &self.config,
             needs.info,
             perf_tables.as_ref(),
             perf_schema_denied,
-        );
+        )
+        .with_info_triggers(info_triggers.as_deref());
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -5115,7 +5314,19 @@ impl Session {
             Statement::RenameTables(pairs) => self.exec_rename_tables_stmt(pairs),
             Statement::CreateView(cv) => self.exec_create_view_stmt(cv),
             Statement::DropView { if_exists, views } => self.exec_drop_view_stmt(*if_exists, views),
+            Statement::CreateTrigger(ct) => self.exec_create_trigger_stmt(ct),
+            Statement::DropTrigger { if_exists, name } => {
+                self.exec_drop_trigger_stmt(*if_exists, name)
+            }
             Statement::ShowCreateView(ident) => self.exec_show_create_view(ident),
+            Statement::ShowCreateTrigger(ident) => self.exec_show_create_trigger(ident),
+            Statement::ShowTriggers {
+                database,
+                like,
+                where_clause,
+            } => {
+                self.exec_show_triggers(database.as_ref(), like.as_deref(), where_clause.as_deref())
+            }
             Statement::ShowCreateDatabase(ident) => self.exec_show_create_database(ident),
             Statement::ShowCollation { like } => Ok(self.exec_show_collation(like.as_deref())),
             Statement::ShowCharset { like } => Ok(self.exec_show_charset(like.as_deref())),
@@ -5991,6 +6202,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         if !expr_has_subquery(expr) {
             return eval_scalar_expr_with_store(expr, None, ctx, params, context);
@@ -5999,13 +6211,15 @@ impl Session {
         let perf_schema_denied = !self.caller_is_super_or_admin();
         let perf_tables =
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
+        let info_triggers = self.info_triggers_if_needed(needs.info);
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
             &self.config,
             needs.info,
             perf_tables.as_ref(),
             perf_schema_denied,
-        );
+        )
+        .with_info_triggers(info_triggers.as_deref());
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -6813,6 +7027,7 @@ impl Session {
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: Collation::Utf8mb4Bin,
                 spill_arena: None,
+                trigger_rows: self.active_trigger_ctx.as_ref(),
             };
             eval_scalar_expr_with_store(conn_id_expr, None, ctx, params, "field list")?
         } else {
@@ -7908,18 +8123,21 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         let needs = self.view_def_virtual_schema_needs(view_db, view);
         let perf_schema_denied = !self.caller_is_super_or_admin();
         let perf_tables = (needs.perf && !perf_schema_denied)
             .then(crate::perf_schema::build_performance_schema_empty_tables);
+        let info_triggers = self.info_triggers_if_needed(needs.info);
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
             &self.config,
             needs.info,
             perf_tables.as_ref(),
             perf_schema_denied,
-        );
+        )
+        .with_info_triggers(info_triggers.as_deref());
         match &mut self.catalog {
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
@@ -8661,14 +8879,17 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: Some(&spill_arena),
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
+        let info_triggers = self.info_triggers_if_needed(needs.info);
         let user_filter = UserTableFilter::new(
             self.account_store.as_ref(),
             &self.config,
             needs.info,
             perf_tables.as_ref(),
             perf_schema_denied,
-        );
+        )
+        .with_info_triggers(info_triggers.as_deref());
         let run = |qs: &mut QueryStore<'_>| -> Result<(QueryOutput, Option<CachedSelectTemplate>), SqlError> {
             match query {
                 QueryRef::Select(s) => {
@@ -8866,6 +9087,7 @@ impl Session {
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: db_coll,
                 spill_arena: None,
+                trigger_rows: self.active_trigger_ctx.as_ref(),
             };
             validate_create_table_local(stmt, db_coll, ctx)?
         };
@@ -9151,8 +9373,9 @@ impl Session {
                         cat.bump_stats_version();
                     }
                 } else {
-                    let (mem_tables, dbs, default_db) =
-                        cat.in_memory_parts_mut().expect("in-memory catalog");
+                    let (mem_tables, mem_triggers, dbs, default_db) = cat
+                        .in_memory_parts_with_triggers_mut()
+                        .expect("in-memory catalog");
                     let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
                     let all_schemas: Vec<(String, TableSchema)> = mem_tables
                         .iter()
@@ -9171,6 +9394,8 @@ impl Session {
                     )?;
                     for key in &to_drop {
                         mem_tables.remove(key);
+                        let (tdb, tdisp) = split_storage_table_key(key, eff_default);
+                        drop_table_triggers_in_map(mem_triggers, tdb, eff_default, tdisp);
                     }
                     for key in &to_drop {
                         cat.remove_in_memory_table_stats(key);
@@ -9226,8 +9451,9 @@ impl Session {
                             (tids, to_drop, ticket)
                         }
                     } else {
-                        let (mem_tables, dbs, default_db) =
-                            cat.in_memory_parts_mut().expect("in-memory catalog");
+                        let (mem_tables, mem_triggers, dbs, default_db) = cat
+                            .in_memory_parts_with_triggers_mut()
+                            .expect("in-memory catalog");
                         let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
                         let all_schemas: Vec<(String, TableSchema)> = mem_tables
                             .iter()
@@ -9249,6 +9475,8 @@ impl Session {
                             if let Some(tbl) = mem_tables.remove(key) {
                                 tids.push(tbl.table_id);
                             }
+                            let (tdb, tdisp) = split_storage_table_key(key, eff_default);
+                            drop_table_triggers_in_map(mem_triggers, tdb, eff_default, tdisp);
                         }
                         for key in &to_drop {
                             cat.remove_in_memory_table_stats(key);
@@ -9562,6 +9790,7 @@ impl Session {
                 live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
                 database_collation: cat.database_collation(&target.db),
                 spill_arena: None,
+                trigger_rows: self.active_trigger_ctx.as_ref(),
             };
             let (cols, frozen_sql) = with_catalog_query_store(
                 cat,
@@ -9888,6 +10117,11 @@ impl Session {
                 }
                 working_tables.remove(pos);
                 working_tables.push(new_key.clone());
+                if !old_t.db.eq_ignore_ascii_case(&new_t.db)
+                    && cat.table_has_triggers(&old_t.db, old_qt.table_name())
+                {
+                    return Err(SqlError::trigger_wrong_schema(Some(old_qt.span())));
+                }
                 resolved.push((old_key, new_key));
             }
             Ok(resolved)
@@ -9895,6 +10129,7 @@ impl Session {
 
         let apply_in_memory_renames =
             |tables: &mut BTreeMap<String, Table>,
+             triggers: &mut BTreeMap<String, TriggerDef>,
              eff_default: &str,
              resolved: &[(String, String)]| {
                 for (old_key, new_key) in resolved {
@@ -9958,6 +10193,17 @@ impl Session {
                         }
                     }
                     tables.insert(new_key.clone(), tbl);
+                    if old_db.eq_ignore_ascii_case(&new_db)
+                        && table_has_triggers_in_map(triggers, &old_db, eff_default, &old_display)
+                    {
+                        rename_table_triggers_in_map(
+                            triggers,
+                            &old_db,
+                            eff_default,
+                            &old_display,
+                            &new_display,
+                        );
+                    }
                     for (child_key, t) in tables.iter_mut() {
                         if child_key == new_key && !old_db.eq_ignore_ascii_case(&new_db) {
                             continue;
@@ -9999,8 +10245,10 @@ impl Session {
                     cat.bump_schema_version();
                     cat.bump_stats_version();
                 } else {
-                    let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
-                    apply_in_memory_renames(tables, &eff_default, &resolved);
+                    let (tables, triggers, _, _) = cat
+                        .in_memory_parts_with_triggers_mut()
+                        .expect("in-memory catalog");
+                    apply_in_memory_renames(tables, triggers, &eff_default, &resolved);
                     for (old_k, new_k) in &resolved {
                         cat.remove_in_memory_table_stats(old_k);
                         cat.remove_in_memory_table_stats(new_k);
@@ -10028,8 +10276,10 @@ impl Session {
                             .map_err(SqlError::from)?;
                         (stale, store.stage_commit(overlay).map_err(SqlError::from)?)
                     } else {
-                        let tables = cat.in_memory_tables_mut().expect("in-memory catalog");
-                        apply_in_memory_renames(tables, &eff_default, &resolved);
+                        let (tables, triggers, _, _) = cat
+                            .in_memory_parts_with_triggers_mut()
+                            .expect("in-memory catalog");
+                        apply_in_memory_renames(tables, triggers, &eff_default, &resolved);
                         for k in &stale {
                             cat.remove_in_memory_table_stats(k);
                         }
@@ -10120,6 +10370,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
 
         let session_db = self.config.database.clone();
@@ -10150,12 +10401,14 @@ impl Session {
                     cat.bump_stats_version();
                     (affected, final_key)
                 } else {
-                    let (tables, views, databases, default_db) =
-                        cat.in_memory_all_parts_mut().expect("in-memory catalog");
+                    let (tables, views, triggers, databases, default_db) = cat
+                        .in_memory_all_parts_with_triggers_mut()
+                        .expect("in-memory catalog");
                     let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
                     let res = exec_alter_table_in_memory(
                         tables,
-                        Some(&*views),
+                        Some(views),
+                        Some(triggers),
                         databases,
                         eff_default,
                         stmt,
@@ -10213,12 +10466,14 @@ impl Session {
                         let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
                         (affected, old_key, final_key, ai_sync, ticket)
                     } else {
-                        let (tables, views, databases, default_db) =
-                            cat.in_memory_all_parts_mut().expect("in-memory catalog");
+                        let (tables, views, triggers, databases, default_db) = cat
+                            .in_memory_all_parts_with_triggers_mut()
+                            .expect("in-memory catalog");
                         let eff_default = default_db.unwrap_or(DEFAULT_DATABASE);
                         let (affected, final_key) = exec_alter_table_in_memory(
                             tables,
-                            Some(&*views),
+                            Some(views),
+                            Some(triggers),
                             databases,
                             eff_default,
                             stmt,
@@ -10615,6 +10870,31 @@ impl Session {
         params: &[Value],
         pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
     ) -> Result<InsertOutcome, SqlError> {
+        self.exec_insert_outcome_inner(stmt, params, pre_materialized, false)
+    }
+
+    fn exec_insert_outcome_inner(
+        &mut self,
+        stmt: &InsertStmt<'_>,
+        params: &[Value],
+        pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
+        skip_triggers: bool,
+    ) -> Result<InsertOutcome, SqlError> {
+        if !skip_triggers
+            && let Some(resolved) = self.resolve_dml_target_and_triggers(&stmt.table)?
+        {
+            self.check_trigger_table_not_active(
+                &resolved.db,
+                &resolved.schema.name,
+                Some(stmt.table.span()),
+            )?;
+            let needs_trigs = resolved.triggers.has_insert()
+                || (stmt.mode == InsertMode::Replace && resolved.triggers.has_delete())
+                || (!stmt.on_duplicate.is_empty() && resolved.triggers.has_update());
+            if needs_trigs {
+                return self.exec_insert_with_triggers(stmt, params, pre_materialized, resolved);
+            }
+        }
         let strict_mode = self.config.strict_mode;
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
@@ -10648,6 +10928,7 @@ impl Session {
             needs_info: needs.info,
             perf_tables: perf_tables.as_ref(),
             perf_schema_denied,
+            info_triggers: None,
         };
 
         let in_mem_db_colls = if needs.info && matches!(self.catalog, CatalogBackend::Owned(_)) {
@@ -11330,6 +11611,16 @@ impl Session {
         stmt: &UpdateStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        if let Some(resolved) = self.resolve_dml_target_and_triggers(&stmt.table)? {
+            self.check_trigger_table_not_active(
+                &resolved.db,
+                &resolved.schema.name,
+                Some(stmt.table.span()),
+            )?;
+            if resolved.triggers.has_update() {
+                return self.exec_update_with_triggers(stmt, params, resolved);
+            }
+        }
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
@@ -11355,6 +11646,7 @@ impl Session {
             needs_info: needs.info,
             perf_tables: perf_tables.as_ref(),
             perf_schema_denied,
+            info_triggers: None,
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             if self.active_tx.is_none()
@@ -11441,6 +11733,16 @@ impl Session {
         stmt: &DeleteStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        if let Some(resolved) = self.resolve_dml_target_and_triggers(&stmt.table)? {
+            self.check_trigger_table_not_active(
+                &resolved.db,
+                &resolved.schema.name,
+                Some(stmt.table.span()),
+            )?;
+            if resolved.triggers.has_delete() {
+                return self.exec_delete_with_triggers(stmt, params, resolved);
+            }
+        }
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
@@ -11475,6 +11777,7 @@ impl Session {
             needs_info: needs.info,
             perf_tables: perf_tables.as_ref(),
             perf_schema_denied,
+            info_triggers: None,
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
@@ -11558,6 +11861,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         let user_filter = UserTableFilter {
             account_store: self.account_store.as_ref(),
@@ -11566,6 +11870,7 @@ impl Session {
             needs_info: needs.info,
             perf_tables: perf_tables.as_ref(),
             perf_schema_denied,
+            info_triggers: None,
         };
 
         // Autocommit locking SELECT: temporary ConcurrentTx acquires locks for the duration of
@@ -11664,6 +11969,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         let needs = self.multi_dml_virtual_schema_needs(
             &stmt.from,
@@ -11807,6 +12113,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         let needs = self.multi_dml_virtual_schema_needs(
             &stmt.from,
@@ -11933,6 +12240,9 @@ impl Session {
         stmt: &MultiUpdateStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        if self.multi_dml_needs_trigger_path(&stmt.from, &stmt.joins, true) {
+            return self.exec_multi_update_with_triggers(stmt, params);
+        }
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
@@ -11952,6 +12262,7 @@ impl Session {
             needs_info: needs.info,
             perf_tables: perf_tables.as_ref(),
             perf_schema_denied,
+            info_triggers: None,
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
@@ -12008,6 +12319,9 @@ impl Session {
         stmt: &MultiDeleteStmt<'_>,
         params: &[Value],
     ) -> Result<QueryOutput, SqlError> {
+        if self.multi_dml_needs_trigger_path(&stmt.from, &stmt.joins, false) {
+            return self.exec_multi_delete_with_triggers(stmt, params);
+        }
         let acct = self.account_store.clone();
         let cur_user = self.config.current_user.clone();
         let cur_host = self.config.current_host.clone();
@@ -12027,6 +12341,7 @@ impl Session {
             needs_info: needs.info,
             perf_tables: perf_tables.as_ref(),
             perf_schema_denied,
+            info_triggers: None,
         };
         if matches!(self.catalog, CatalogBackend::Shared(_)) {
             return self.exec_shared_dml(|tx, sc, schema_cache, ctx| {
@@ -12129,6 +12444,7 @@ impl Session {
             || meta.has_referencing_fks
             || !meta.schema.check_constraints.is_empty()
             || meta.schema.has_generated_column()
+            || meta.triggers.has_update()
         {
             return Ok(None);
         }
@@ -12149,6 +12465,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
 
         let mut target_cols = Vec::with_capacity(stmt.assignments.len());
@@ -12371,6 +12688,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
 
         // Single-statement autocommit transaction on SharedCatalog: lock rows -> buffer -> commit + ELR!
@@ -12473,6 +12791,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         let CatalogBackend::Owned(cat) = &mut self.catalog else {
             unreachable!();
@@ -12528,6 +12847,7 @@ impl Session {
             live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
             database_collation: self.active_database_collation(),
             spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
         };
         let res = match &mut self.active_tx.as_mut().expect("active tx").state {
             ActiveTxState::Persistent { overlay } => {
@@ -12604,6 +12924,8 @@ pub(crate) struct UserTableFilter<'a> {
     perf_tables: Option<&'a BTreeMap<String, Table>>,
     /// Fail-closed `performance_schema` denial flag (`!caller_is_super_or_admin()`).
     perf_schema_denied: bool,
+    /// Block M1: optional snapshot of `(db_name, TriggerDef)` entries for `INFORMATION_SCHEMA.TRIGGERS`.
+    info_triggers: Option<&'a [(String, TriggerDef)]>,
 }
 
 #[inline]
@@ -12695,10 +13017,21 @@ fn build_in_memory_info_schema_opt_with_stats(
     } else {
         Vec::new()
     };
+    let mut trigger_infos: Vec<(String, TriggerDef)> = user_filter
+        .and_then(|uf| uf.info_triggers)
+        .map(|ts| ts.to_vec())
+        .unwrap_or_default();
+    if let Some(uf) = user_filter {
+        uf.filter_triggers(&mut trigger_infos);
+    }
     let empty_colls = BTreeMap::new();
     let eff_colls = db_collations.unwrap_or(&empty_colls);
     Some(build_information_schema_tables(
-        &dbs, eff_colls, &infos, &v_infos,
+        &dbs,
+        eff_colls,
+        &infos,
+        &v_infos,
+        &trigger_infos,
     ))
 }
 
@@ -12752,12 +13085,30 @@ fn build_persistent_info_schema_opt(
         }
         vs.into_iter().map(|(vdb, v)| (vdb, v, None)).collect()
     };
+    let eff_default_t = store.effective_default_db_in_tx(overlay).to_owned();
+    let mut trigger_infos: Vec<(String, TriggerDef)> = store
+        .triggers_in_tx(overlay)
+        .iter()
+        .map(|(k, t)| {
+            (
+                split_storage_table_key(k, &eff_default_t).0.to_owned(),
+                t.clone(),
+            )
+        })
+        .collect();
+    if let Some(uf) = user_filter {
+        uf.filter_triggers(&mut trigger_infos);
+    }
     let db_colls = match overlay {
         Some(ov) => ov.staged_database_collations.as_ref(),
         None => store.database_collations_map(),
     };
     Ok(Some(build_information_schema_tables(
-        &dbs, db_colls, &infos, &v_infos,
+        &dbs,
+        db_colls,
+        &infos,
+        &v_infos,
+        &trigger_infos,
     )))
 }
 
@@ -12776,6 +13127,26 @@ impl<'a> UserTableFilter<'a> {
             needs_info,
             perf_tables,
             perf_schema_denied,
+            info_triggers: None,
+        }
+    }
+
+    fn with_info_triggers(mut self, info_triggers: Option<&'a [(String, TriggerDef)]>) -> Self {
+        self.info_triggers = info_triggers;
+        self
+    }
+
+    fn filter_triggers(&self, triggers: &mut Vec<(String, TriggerDef)>) {
+        if let (Some(store), Some(user)) = (self.account_store, self.user) {
+            triggers.retain(|(tdb, t)| {
+                store.has_privilege(
+                    user,
+                    self.host,
+                    Some(tdb),
+                    Some(&t.table_name),
+                    Privilege::TRIGGER,
+                )
+            });
         }
     }
 
@@ -16440,6 +16811,7 @@ fn bind_view_filter_correlations(
         live_database: None,
         database_collation: base_schema.default_collation,
         spill_arena: None,
+        trigger_rows: None,
     };
     validate_single_table_where_collecting_outer_spans(expr, &schema, from_alias, &store, ctx, &[])
         .ok()
@@ -17374,6 +17746,7 @@ fn build_information_schema_tables(
     db_collations: &BTreeMap<String, Collation>,
     table_infos: &[(String, TableSchema, u64, u64, Option<TableStats>)],
     view_infos: &[(String, ViewDef, Option<Vec<ColumnMeta>>)],
+    trigger_infos: &[(String, TriggerDef)],
 ) -> BTreeMap<String, Table> {
     let mut out = BTreeMap::new();
 
@@ -18305,6 +18678,75 @@ fn build_information_schema_tables(
                 ("EXTRA", ColumnType::Varchar(256), false),
             ],
             Vec::new(),
+        ),
+    );
+
+    // 14. TRIGGERS (MySQL 8.4 22-column layout)
+    let mut trigger_rows: Vec<Vec<Value>> = Vec::with_capacity(trigger_infos.len());
+    let mut sorted_trigs: Vec<&(String, TriggerDef)> = trigger_infos.iter().collect();
+    sorted_trigs.sort_by(|(da, ta), (db, tb)| {
+        da.cmp(db)
+            .then_with(|| ta.table_name.cmp(&tb.table_name))
+            .then_with(|| (ta.timing as u8).cmp(&(tb.timing as u8)))
+            .then_with(|| (ta.event as u8).cmp(&(tb.event as u8)))
+            .then_with(|| ta.action_order.cmp(&tb.action_order))
+            .then_with(|| ta.name.cmp(&tb.name))
+    });
+    for (tdb, t) in sorted_trigs {
+        trigger_rows.push(vec![
+            Value::Text("def".to_owned()),
+            Value::Text(tdb.clone()),
+            Value::Text(t.name.clone()),
+            Value::Text(t.event.as_sql_str().to_owned()),
+            Value::Text("def".to_owned()),
+            Value::Text(tdb.clone()),
+            Value::Text(t.table_name.clone()),
+            Value::BigInt(i64::from(t.action_order)),
+            Value::Null,
+            Value::Text(t.body_sql.clone()),
+            Value::Text("ROW".to_owned()),
+            Value::Text(t.timing.as_sql_str().to_owned()),
+            Value::Null,
+            Value::Null,
+            Value::Text("OLD".to_owned()),
+            Value::Text("NEW".to_owned()),
+            Value::DateTime(t.created_utc_us),
+            Value::Text(t.sql_mode.clone()),
+            Value::Text(t.definer.clone()),
+            Value::Text(t.character_set_client.clone()),
+            Value::Text(t.collation_connection.clone()),
+            Value::Text(t.database_collation.clone()),
+        ]);
+    }
+    out.insert(
+        "TRIGGERS".to_owned(),
+        make_virtual_table(
+            "TRIGGERS",
+            &[
+                ("TRIGGER_CATALOG", ColumnType::Varchar(64), true),
+                ("TRIGGER_SCHEMA", ColumnType::Varchar(64), true),
+                ("TRIGGER_NAME", ColumnType::Varchar(64), true),
+                ("EVENT_MANIPULATION", ColumnType::Varchar(6), true),
+                ("EVENT_OBJECT_CATALOG", ColumnType::Varchar(64), true),
+                ("EVENT_OBJECT_SCHEMA", ColumnType::Varchar(64), true),
+                ("EVENT_OBJECT_TABLE", ColumnType::Varchar(64), true),
+                ("ACTION_ORDER", ColumnType::BigInt, true),
+                ("ACTION_CONDITION", ColumnType::Text, false),
+                ("ACTION_STATEMENT", ColumnType::Text, true),
+                ("ACTION_ORIENTATION", ColumnType::Varchar(3), true),
+                ("ACTION_TIMING", ColumnType::Varchar(6), true),
+                ("ACTION_REFERENCE_OLD_TABLE", ColumnType::Varchar(64), false),
+                ("ACTION_REFERENCE_NEW_TABLE", ColumnType::Varchar(64), false),
+                ("ACTION_REFERENCE_OLD_ROW", ColumnType::Varchar(3), true),
+                ("ACTION_REFERENCE_NEW_ROW", ColumnType::Varchar(3), true),
+                ("CREATED", ColumnType::DateTime, true),
+                ("SQL_MODE", ColumnType::Text, true),
+                ("DEFINER", ColumnType::Varchar(288), true),
+                ("CHARACTER_SET_CLIENT", ColumnType::Varchar(64), true),
+                ("COLLATION_CONNECTION", ColumnType::Varchar(64), true),
+                ("DATABASE_COLLATION", ColumnType::Varchar(64), true),
+            ],
+            trigger_rows,
         ),
     );
 
@@ -21583,6 +22025,16 @@ fn exec_alter_table_action_persistent(
                     }) {
                         return Err(SqlError::duplicate_table(new_name, Some(new_target.span())));
                     }
+                    if !new_db.eq_ignore_ascii_case(&target_db)
+                        && table_has_triggers_in_map(
+                            &overlay.staged_triggers,
+                            &target_db,
+                            &eff_default,
+                            &schema.name,
+                        )
+                    {
+                        return Err(SqlError::trigger_wrong_schema(Some(new_target.span())));
+                    }
                     store
                         .alter_table_rename_keyed_in_tx(overlay, &storage_key, &new_key, new_name)
                         .map_err(SqlError::from)?;
@@ -22067,6 +22519,7 @@ fn exec_alter_table_action_persistent(
 fn exec_alter_table_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
+    mut triggers: Option<&mut BTreeMap<String, TriggerDef>>,
     databases: &BTreeSet<String>,
     eff_default: &str,
     stmt: &AlterTableStmt<'_>,
@@ -22092,7 +22545,7 @@ fn exec_alter_table_in_memory(
         return Err(SqlError::unknown_table(table_name, Some(table_span)));
     }
     let snapshot = if stmt.actions.len() > 1 {
-        Some(tables.clone())
+        Some((tables.clone(), triggers.as_ref().map(|t| (**t).clone())))
     } else {
         None
     };
@@ -22101,6 +22554,7 @@ fn exec_alter_table_in_memory(
         match exec_alter_table_action_in_memory(
             tables,
             views,
+            triggers.as_deref_mut(),
             databases,
             eff_default,
             user,
@@ -22119,8 +22573,11 @@ fn exec_alter_table_in_memory(
                 storage_key = next_key;
             }
             Err(err) => {
-                if let Some(saved) = snapshot {
-                    *tables = saved;
+                if let Some((saved_tables, saved_trigs)) = snapshot {
+                    *tables = saved_tables;
+                    if let (Some(dst), Some(src)) = (triggers, saved_trigs) {
+                        *dst = src;
+                    }
                 }
                 return Err(err);
             }
@@ -22133,6 +22590,7 @@ fn exec_alter_table_in_memory(
 fn exec_alter_table_action_in_memory(
     tables: &mut BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
+    triggers: Option<&mut BTreeMap<String, TriggerDef>>,
     databases: &BTreeSet<String>,
     eff_default: &str,
     user: &str,
@@ -22510,6 +22968,12 @@ fn exec_alter_table_action_in_memory(
                     }) {
                         return Err(SqlError::duplicate_table(new_name, Some(new_target.span())));
                     }
+                    if !new_db.eq_ignore_ascii_case(&target_db)
+                        && let Some(ref trigs) = triggers
+                        && table_has_triggers_in_map(trigs, &target_db, eff_default, &schema.name)
+                    {
+                        return Err(SqlError::trigger_wrong_schema(Some(new_target.span())));
+                    }
                     let pre_rename_keys: Vec<String> = tables.keys().cloned().collect();
                     let mut tbl = tables.remove(&storage_key).expect("table exists");
                     tbl.schema.name = new_name.to_owned();
@@ -22556,6 +23020,18 @@ fn exec_alter_table_action_in_memory(
                         }
                     }
                     tables.insert(new_key.clone(), tbl);
+                    if new_db.eq_ignore_ascii_case(&target_db)
+                        && let Some(trigs) = triggers
+                        && table_has_triggers_in_map(trigs, &target_db, eff_default, &schema.name)
+                    {
+                        rename_table_triggers_in_map(
+                            trigs,
+                            &target_db,
+                            eff_default,
+                            &schema.name,
+                            new_name,
+                        );
+                    }
                     for (child_key, t) in tables.iter_mut() {
                         if child_key == &new_key && cross_db_move {
                             continue;
@@ -35877,6 +36353,67 @@ fn reject_unsupported_nested_locks(stmt: &Statement<'_>) -> Result<(), SqlError>
         }
         Statement::KillQuery { connection_id, .. }
         | Statement::KillConnection { connection_id, .. } => find_any_lock_in_expr(connection_id),
+        Statement::CreateTrigger(ct) => {
+            fn check_trigger_locks(
+                stmts: &[TriggerStmt<'_>],
+            ) -> Result<Option<SelectLockClause>, SqlError> {
+                for s in stmts {
+                    match s {
+                        TriggerStmt::Set(items) => {
+                            for it in items {
+                                match it {
+                                    TriggerSetTarget::New { value, .. }
+                                    | TriggerSetTarget::UserVar { value, .. } => {
+                                        if let Some(lk) = find_any_lock_in_expr(value) {
+                                            return Ok(Some(lk));
+                                        }
+                                    }
+                                    TriggerSetTarget::Old { .. } => {}
+                                }
+                            }
+                        }
+                        TriggerStmt::If {
+                            branches,
+                            else_body,
+                            ..
+                        } => {
+                            for (cond, body) in branches {
+                                if let Some(lk) = find_any_lock_in_expr(cond) {
+                                    return Ok(Some(lk));
+                                }
+                                if let Some(lk) = check_trigger_locks(body)? {
+                                    return Ok(Some(lk));
+                                }
+                            }
+                            if let Some(lk) = check_trigger_locks(else_body)? {
+                                return Ok(Some(lk));
+                            }
+                        }
+                        TriggerStmt::Signal {
+                            message_text,
+                            mysql_errno,
+                            ..
+                        } => {
+                            if let Some(e) = message_text
+                                && let Some(lk) = find_any_lock_in_expr(e)
+                            {
+                                return Ok(Some(lk));
+                            }
+                            if let Some(e) = mysql_errno
+                                && let Some(lk) = find_any_lock_in_expr(e)
+                            {
+                                return Ok(Some(lk));
+                            }
+                        }
+                        TriggerStmt::Dml(dml) => {
+                            reject_unsupported_nested_locks(dml)?;
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            check_trigger_locks(&ct.body)?
+        }
         _ => None,
     };
     if let Some(lk) = found {
@@ -38704,6 +39241,4454 @@ fn exec_multi_delete_concurrent(
         changed_rows: count,
         affected_rows: count,
     })
+}
+
+// ============================================================================
+// Block M1: Triggers DDL, Introspection, Atomic Execution & Row-by-Row DML
+// ============================================================================
+
+struct ResolvedDmlTriggerTarget {
+    db: String,
+    storage_key: String,
+    table_id: u32,
+    schema: Arc<TableSchema>,
+    layout_mode: TableLayoutMode,
+    triggers: Arc<TableTriggers>,
+    view_chain: Option<ResolvedViewChain>,
+}
+
+fn show_triggers_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta::new("Trigger", "", ColumnType::Varchar(64), true, false),
+        ColumnMeta::new("Event", "", ColumnType::Varchar(6), true, false),
+        ColumnMeta::new("Table", "", ColumnType::Varchar(64), true, false),
+        ColumnMeta::new("Statement", "", ColumnType::Text, true, false),
+        ColumnMeta::new("Timing", "", ColumnType::Varchar(6), true, false),
+        ColumnMeta::new("Created", "", ColumnType::DateTime, true, false),
+        ColumnMeta::new("sql_mode", "", ColumnType::Text, true, false),
+        ColumnMeta::new("Definer", "", ColumnType::Varchar(288), true, false),
+        ColumnMeta::new(
+            "character_set_client",
+            "",
+            ColumnType::Varchar(64),
+            true,
+            false,
+        ),
+        ColumnMeta::new(
+            "collation_connection",
+            "",
+            ColumnType::Varchar(64),
+            true,
+            false,
+        ),
+        ColumnMeta::new(
+            "Database Collation",
+            "",
+            ColumnType::Varchar(64),
+            true,
+            false,
+        ),
+    ]
+}
+
+fn show_create_trigger_columns() -> Vec<ColumnMeta> {
+    vec![
+        ColumnMeta::new("Trigger", "", ColumnType::Varchar(64), true, false),
+        ColumnMeta::new("sql_mode", "", ColumnType::Text, true, false),
+        ColumnMeta::new("SQL Original Statement", "", ColumnType::Text, true, false),
+        ColumnMeta::new(
+            "character_set_client",
+            "",
+            ColumnType::Varchar(64),
+            true,
+            false,
+        ),
+        ColumnMeta::new(
+            "collation_connection",
+            "",
+            ColumnType::Varchar(64),
+            true,
+            false,
+        ),
+        ColumnMeta::new(
+            "Database Collation",
+            "",
+            ColumnType::Varchar(64),
+            true,
+            false,
+        ),
+    ]
+}
+
+fn make_zero_int_for_col(col_type: ColumnType) -> Value {
+    match col_type {
+        ColumnType::TinyInt => Value::TinyInt(0),
+        ColumnType::SmallInt => Value::SmallInt(0),
+        ColumnType::MediumInt | ColumnType::Int => Value::Int(0),
+        ColumnType::BigInt => Value::BigInt(0),
+        ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => Value::UInt(0),
+        _ => Value::Int(0),
+    }
+}
+
+fn make_auto_inc_value_for_col(col_type: ColumnType, id: u64) -> Value {
+    match col_type {
+        ColumnType::TinyInt => Value::TinyInt(id as i8),
+        ColumnType::SmallInt => Value::SmallInt(id as i16),
+        ColumnType::MediumInt | ColumnType::Int => Value::Int(id as i32),
+        ColumnType::BigInt => Value::BigInt(id as i64),
+        ColumnType::TinyIntUnsigned
+        | ColumnType::SmallIntUnsigned
+        | ColumnType::MediumIntUnsigned
+        | ColumnType::IntUnsigned
+        | ColumnType::BigIntUnsigned => Value::UInt(id),
+        _ => Value::UInt(id),
+    }
+}
+
+fn value_is_zero_or_null(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::TinyInt(x) => *x == 0,
+        Value::SmallInt(x) => *x == 0,
+        Value::Int(x) => *x == 0,
+        Value::BigInt(x) => *x == 0,
+        Value::UInt(x) => *x == 0,
+        _ => false,
+    }
+}
+
+fn eval_val_to_value(ev: EvalValue<'_>) -> Value {
+    match ev {
+        EvalValue::Null => Value::Null,
+        EvalValue::Bool(b) => Value::TinyInt(i8::from(b)),
+        EvalValue::Int(n) => {
+            if let Ok(v) = i32::try_from(n) {
+                Value::Int(v)
+            } else if let Ok(v) = i64::try_from(n) {
+                Value::BigInt(v)
+            } else if let Ok(v) = u64::try_from(n) {
+                Value::UInt(v)
+            } else {
+                Value::Text(n.to_string())
+            }
+        }
+        EvalValue::UInt(u) => Value::UInt(u),
+        EvalValue::Float32(f) => Value::Float32(f),
+        EvalValue::Float(f) => Value::Float(f),
+        EvalValue::Decimal(d) => Value::Decimal(d),
+        EvalValue::Date(d) => Value::Date(d),
+        EvalValue::DateTime(us) => Value::DateTime(us),
+        EvalValue::Time(us) => Value::Time(us),
+        EvalValue::Year(y) => Value::Year(y),
+        EvalValue::Bit { value, width } => Value::Bit { value, width },
+        EvalValue::Enum { idx, label } => Value::Enum {
+            idx,
+            label: label.into_owned().into_boxed_str(),
+        },
+        EvalValue::Set { bits, label } => Value::Set {
+            bits,
+            label: label.into_owned().into_boxed_str(),
+        },
+        EvalValue::Text(s) => Value::Text(s.into_owned()),
+        EvalValue::Json(s) => Value::Json(s.into_owned().into_boxed_str()),
+        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
+            Value::Bytes(b.into_owned().into_boxed_slice())
+        }
+    }
+}
+
+fn value_to_eval_val(v: Value) -> EvalValue<'static> {
+    match v {
+        Value::Null => EvalValue::Null,
+        Value::TinyInt(n) => EvalValue::Int(i128::from(n)),
+        Value::SmallInt(n) => EvalValue::Int(i128::from(n)),
+        Value::Int(n) => EvalValue::Int(i128::from(n)),
+        Value::BigInt(n) => EvalValue::Int(i128::from(n)),
+        Value::UInt(u) => EvalValue::UInt(u),
+        Value::Float32(f) => EvalValue::Float32(f),
+        Value::Float(f) => EvalValue::Float(f),
+        Value::Decimal(d) => EvalValue::Decimal(d),
+        Value::Date(d) => EvalValue::Date(d),
+        Value::DateTime(us) => EvalValue::DateTime(us),
+        Value::Time(us) => EvalValue::Time(us),
+        Value::Year(y) => EvalValue::Year(y),
+        Value::Bit { value, width } => EvalValue::Bit { value, width },
+        Value::Enum { idx, label } => EvalValue::Enum {
+            idx,
+            label: Cow::Owned(label.into_string()),
+        },
+        Value::Set { bits, label } => EvalValue::Set {
+            bits,
+            label: Cow::Owned(label.into_string()),
+        },
+        Value::Text(s) => EvalValue::Text(Cow::Owned(s)),
+        Value::Json(s) => EvalValue::Json(Cow::Owned(s.into_string())),
+        Value::Bytes(b) => EvalValue::Bytes(Cow::Owned(b.into_vec())),
+    }
+}
+
+fn value_is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::TinyInt(n) => *n != 0,
+        Value::SmallInt(n) => *n != 0,
+        Value::Int(n) => *n != 0,
+        Value::BigInt(n) => *n != 0,
+        Value::UInt(u) => *u != 0,
+        Value::Float32(f) => *f != 0.0,
+        Value::Float(f) => *f != 0.0,
+        Value::Decimal(d) => d.unscaled() != 0,
+        Value::Date(d) => *d != 0,
+        Value::DateTime(us) => *us != 0,
+        Value::Time(us) => *us != 0,
+        Value::Year(y) => *y != 0,
+        Value::Bit { value, .. } => *value != 0,
+        Value::Enum { idx, .. } => *idx != 0,
+        Value::Set { bits, .. } => *bits != 0,
+        Value::Text(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Value::Json(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Value::Bytes(b) => std::str::from_utf8(b)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .is_some_and(|x| x != 0.0 && !x.is_nan()),
+    }
+}
+
+fn value_to_display_string(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_owned(),
+        Value::TinyInt(n) => n.to_string(),
+        Value::SmallInt(n) => n.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::BigInt(n) => n.to_string(),
+        Value::UInt(u) => u.to_string(),
+        Value::Float32(f) => f.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Decimal(d) => d.to_string(),
+        Value::Date(d) => crate::types::format_date(*d),
+        Value::DateTime(us) => crate::types::format_datetime(*us),
+        Value::Time(us) => crate::types::format_time(*us),
+        Value::Year(y) => format!("{y:04}"),
+        Value::Bit { value, .. } => value.to_string(),
+        Value::Enum { label, .. } | Value::Set { label, .. } => label.to_string(),
+        Value::Text(s) => s.clone(),
+        Value::Json(s) => s.to_string(),
+        Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+fn value_as_i128(v: &Value) -> Option<i128> {
+    match v {
+        Value::TinyInt(n) => Some(i128::from(*n)),
+        Value::SmallInt(n) => Some(i128::from(*n)),
+        Value::Int(n) => Some(i128::from(*n)),
+        Value::BigInt(n) => Some(i128::from(*n)),
+        Value::UInt(u) => Some(i128::from(*u)),
+        Value::Decimal(d) if d.scale() == 0 => Some(d.unscaled()),
+        Value::Text(s) => s.trim().parse::<i128>().ok(),
+        _ => None,
+    }
+}
+
+fn validate_trigger_expr_pseudo_rows(
+    expr: &Expr<'_>,
+    tr_ctx: &TriggerRowCtx,
+    context: &str,
+) -> Result<(), SqlError> {
+    fn visit(expr: &Expr<'_>, tr_ctx: &TriggerRowCtx, context: &str) -> Result<(), SqlError> {
+        match &expr.kind {
+            ExprKind::Column {
+                schema,
+                table: Some(t),
+                column,
+            } if schema.is_none() => {
+                let _ = tr_ctx.resolve_col_def(t, column, context)?;
+                Ok(())
+            }
+            ExprKind::UnaryPos(e)
+            | ExprKind::UnaryNeg(e)
+            | ExprKind::UnaryBinary(e)
+            | ExprKind::Not(e)
+            | ExprKind::Cast { expr: e, .. }
+            | ExprKind::ConvertUsing { expr: e, .. }
+            | ExprKind::Collate { expr: e, .. }
+            | ExprKind::IsNull { expr: e, .. }
+            | ExprKind::AssignUserVar { value: e, .. } => visit(e, tr_ctx, context),
+            ExprKind::Binary { left, right, .. } => {
+                visit(left, tr_ctx, context)?;
+                visit(right, tr_ctx, context)
+            }
+            ExprKind::Between {
+                expr: e, low, high, ..
+            } => {
+                visit(e, tr_ctx, context)?;
+                visit(low, tr_ctx, context)?;
+                visit(high, tr_ctx, context)
+            }
+            ExprKind::InList { expr: e, list, .. } => {
+                visit(e, tr_ctx, context)?;
+                for item in list {
+                    visit(item, tr_ctx, context)?;
+                }
+                Ok(())
+            }
+            ExprKind::Like {
+                expr: e,
+                pattern,
+                escape,
+                ..
+            } => {
+                visit(e, tr_ctx, context)?;
+                visit(pattern, tr_ctx, context)?;
+                if let Some(esc) = escape {
+                    visit(esc, tr_ctx, context)?;
+                }
+                Ok(())
+            }
+            ExprKind::Regexp {
+                expr: e, pattern, ..
+            } => {
+                visit(e, tr_ctx, context)?;
+                visit(pattern, tr_ctx, context)
+            }
+            ExprKind::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    visit(op, tr_ctx, context)?;
+                }
+                for (w, t) in when_clauses {
+                    visit(w, tr_ctx, context)?;
+                    visit(t, tr_ctx, context)?;
+                }
+                if let Some(el) = else_expr {
+                    visit(el, tr_ctx, context)?;
+                }
+                Ok(())
+            }
+            ExprKind::FuncCall { args, .. } => {
+                for a in args {
+                    visit(a, tr_ctx, context)?;
+                }
+                Ok(())
+            }
+            ExprKind::DateAddSub { base, amount, .. } => {
+                visit(base, tr_ctx, context)?;
+                visit(amount, tr_ctx, context)
+            }
+            ExprKind::MatchAgainst { query, .. } => visit(query, tr_ctx, context),
+            ExprKind::InSubquery { expr: e, query, .. } => {
+                visit(e, tr_ctx, context)?;
+                validate_trigger_query_pseudo_rows(query, tr_ctx)
+            }
+            ExprKind::QuantifiedSubquery { expr: e, query, .. } => {
+                visit(e, tr_ctx, context)?;
+                validate_trigger_query_pseudo_rows(query, tr_ctx)
+            }
+            ExprKind::Exists { query, .. } | ExprKind::ScalarSubquery(query) => {
+                validate_trigger_query_pseudo_rows(query, tr_ctx)
+            }
+            _ => Ok(()),
+        }
+    }
+    visit(expr, tr_ctx, context)
+}
+
+fn validate_trigger_query_pseudo_rows(
+    body: &QueryBody<'_>,
+    tr_ctx: &TriggerRowCtx,
+) -> Result<(), SqlError> {
+    match body {
+        QueryBody::Select(sel) => {
+            for p in &sel.projection {
+                if let SelectProjectionItem::Expr { expr, .. } = p {
+                    validate_trigger_expr_pseudo_rows(expr, tr_ctx, "field list")?;
+                }
+            }
+            if let Some(ref w) = sel.where_clause {
+                validate_trigger_expr_pseudo_rows(w, tr_ctx, "where clause")?;
+            }
+            for j in &sel.joins {
+                if let Some(ref on) = j.on {
+                    validate_trigger_expr_pseudo_rows(on, tr_ctx, "on clause")?;
+                }
+            }
+            if let Some(ref h) = sel.having {
+                validate_trigger_expr_pseudo_rows(h, tr_ctx, "having clause")?;
+            }
+            for g in &sel.group_by {
+                validate_trigger_expr_pseudo_rows(g, tr_ctx, "group statement")?;
+            }
+            for o in &sel.order_by {
+                validate_trigger_expr_pseudo_rows(&o.expr, tr_ctx, "order clause")?;
+            }
+            Ok(())
+        }
+        QueryBody::Union(u) => {
+            validate_trigger_query_pseudo_rows(&u.first, tr_ctx)?;
+            for b in &u.branches {
+                validate_trigger_query_pseudo_rows(&b.body, tr_ctx)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_trigger_body_static(
+    stmts: &[TriggerStmt<'_>],
+    tr_ctx: &TriggerRowCtx,
+    base_ctx: EvalCtx<'_>,
+) -> Result<(), SqlError> {
+    let ctx = EvalCtx {
+        trigger_rows: Some(tr_ctx),
+        ..base_ctx
+    };
+    for s in stmts {
+        match s {
+            TriggerStmt::Set(items) => {
+                for it in items {
+                    match it {
+                        TriggerSetTarget::Old { span, .. } => {
+                            if tr_ctx.event == TriggerEvent::Insert {
+                                return Err(SqlError::trigger_no_row("OLD", "INSERT", Some(*span)));
+                            }
+                            return Err(SqlError::trigger_update_row_disallowed(
+                                "OLD",
+                                false,
+                                Some(*span),
+                            ));
+                        }
+                        TriggerSetTarget::New {
+                            column,
+                            value,
+                            span,
+                        } => {
+                            if tr_ctx.event == TriggerEvent::Delete {
+                                return Err(SqlError::trigger_no_row("NEW", "DELETE", Some(*span)));
+                            }
+                            if tr_ctx.timing == TriggerTiming::After {
+                                return Err(SqlError::trigger_update_row_disallowed(
+                                    "NEW",
+                                    true,
+                                    Some(*span),
+                                ));
+                            }
+                            let (_, col_def) = tr_ctx
+                                .schema
+                                .find_column(column.name.as_ref())
+                                .ok_or_else(|| {
+                                    SqlError::unknown_column(
+                                        &format!("NEW.{}", column.name),
+                                        "field list",
+                                        Some(column.span),
+                                    )
+                                })?;
+                            if col_def.is_generated() {
+                                return Err(SqlError::generated_col_value_not_allowed(
+                                    &col_def.name,
+                                    &tr_ctx.schema.name,
+                                    Some(column.span),
+                                ));
+                            }
+                            validate_trigger_expr_pseudo_rows(value, tr_ctx, "field list")?;
+                            if !expr_has_subquery(value) {
+                                validate_single_table_expr(value, None, ctx, &[], "field list")?;
+                            }
+                        }
+                        TriggerSetTarget::UserVar { value, .. } => {
+                            validate_trigger_expr_pseudo_rows(value, tr_ctx, "trigger SET")?;
+                            if !expr_has_subquery(value) {
+                                validate_single_table_expr(value, None, ctx, &[], "trigger SET")?;
+                            }
+                        }
+                    }
+                }
+            }
+            TriggerStmt::If {
+                branches,
+                else_body,
+                ..
+            } => {
+                for (cond, body) in branches {
+                    validate_trigger_expr_pseudo_rows(cond, tr_ctx, "trigger IF")?;
+                    if !expr_has_subquery(cond) {
+                        validate_single_table_expr(cond, None, ctx, &[], "trigger IF")?;
+                    }
+                    validate_trigger_body_static(body, tr_ctx, base_ctx)?;
+                }
+                if !else_body.is_empty() {
+                    validate_trigger_body_static(else_body, tr_ctx, base_ctx)?;
+                }
+            }
+            TriggerStmt::Signal {
+                message_text,
+                mysql_errno,
+                ..
+            } => {
+                if let Some(m) = message_text {
+                    validate_trigger_expr_pseudo_rows(m, tr_ctx, "SIGNAL")?;
+                }
+                if let Some(e) = mysql_errno {
+                    validate_trigger_expr_pseudo_rows(e, tr_ctx, "SIGNAL")?;
+                }
+            }
+            TriggerStmt::Dml(dml) => match dml.as_ref() {
+                Statement::Insert(ins) => {
+                    match &ins.source {
+                        InsertSource::Values(rows) => {
+                            for row in rows {
+                                for e in row {
+                                    validate_trigger_expr_pseudo_rows(e, tr_ctx, "field list")?;
+                                }
+                            }
+                        }
+                        InsertSource::Query(q) => {
+                            validate_trigger_query_pseudo_rows(q, tr_ctx)?;
+                        }
+                    }
+                    for a in &ins.on_duplicate {
+                        validate_trigger_expr_pseudo_rows(&a.value, tr_ctx, "field list")?;
+                    }
+                }
+                Statement::Update(u) => {
+                    for a in &u.assignments {
+                        validate_trigger_expr_pseudo_rows(&a.value, tr_ctx, "field list")?;
+                    }
+                    if let Some(ref w) = u.where_clause {
+                        validate_trigger_expr_pseudo_rows(w, tr_ctx, "where clause")?;
+                    }
+                }
+                Statement::MultiUpdate(mu) => {
+                    for a in &mu.assignments {
+                        validate_trigger_expr_pseudo_rows(&a.value, tr_ctx, "field list")?;
+                    }
+                    if let Some(ref w) = mu.where_clause {
+                        validate_trigger_expr_pseudo_rows(w, tr_ctx, "where clause")?;
+                    }
+                }
+                Statement::Delete(d) => {
+                    if let Some(ref w) = d.where_clause {
+                        validate_trigger_expr_pseudo_rows(w, tr_ctx, "where clause")?;
+                    }
+                }
+                Statement::MultiDelete(md) => {
+                    if let Some(ref w) = md.where_clause {
+                        validate_trigger_expr_pseudo_rows(w, tr_ctx, "where clause")?;
+                    }
+                }
+                _ => {
+                    return Err(SqlError::commit_not_allowed_in_trigger(None));
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+impl Session {
+    fn info_triggers_if_needed(&self, needs_info: bool) -> Option<Vec<(String, TriggerDef)>> {
+        if !needs_info {
+            return None;
+        }
+        if let Some(ActiveTx {
+            state: ActiveTxState::Persistent { overlay },
+            ..
+        }) = self.active_tx.as_ref()
+        {
+            let eff_default = overlay
+                .staged_default_db
+                .as_deref()
+                .unwrap_or(DEFAULT_DATABASE);
+            return Some(
+                overlay
+                    .staged_triggers
+                    .iter()
+                    .map(|(k, t)| {
+                        (
+                            split_storage_table_key(k, eff_default).0.to_owned(),
+                            t.clone(),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        Some(self.with_catalog(|cat| {
+            let eff_default = cat.effective_default_db();
+            cat.triggers_entries_cloned()
+                .into_iter()
+                .map(|(k, t)| (split_storage_table_key(&k, eff_default).0.to_owned(), t))
+                .collect()
+        }))
+    }
+
+    fn resolve_trigger_def_qualified(
+        &self,
+        target: &QualifiedTable<'_>,
+    ) -> Result<(String, TriggerDef), SqlError> {
+        let req_db = target
+            .schema_name()
+            .or(self.config.database.as_deref())
+            .ok_or_else(|| SqlError::no_database_selected(Some(target.span())))?;
+        if is_reserved_database_name(req_db) {
+            return Err(SqlError::db_access_denied(
+                self.config.current_user.as_deref().unwrap_or("root"),
+                &self.config.current_host,
+                req_db,
+                Some(target.span()),
+            ));
+        }
+        self.with_catalog(|cat| {
+            let canonical_db = cat
+                .resolve_database(req_db)
+                .ok_or_else(|| SqlError::trigger_does_not_exist(Some(target.span())))?;
+            let trig = cat
+                .get_trigger_in_db(&canonical_db, target.table_name())
+                .cloned()
+                .ok_or_else(|| SqlError::trigger_does_not_exist(Some(target.span())))?;
+            Ok((canonical_db, trig))
+        })
+    }
+
+    fn check_trigger_table_not_active(
+        &self,
+        db: &str,
+        table_name: &str,
+        span: Option<Span>,
+    ) -> Result<(), SqlError> {
+        if self
+            .trigger_stack
+            .active_tables
+            .iter()
+            .any(|(d, t)| d.eq_ignore_ascii_case(db) && t == table_name)
+        {
+            return Err(SqlError::cant_update_used_table_in_trigger(
+                table_name, span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_dml_target_and_triggers(
+        &mut self,
+        target: &QualifiedTable<'_>,
+    ) -> Result<Option<ResolvedDmlTriggerTarget>, SqlError> {
+        let req_db = match target.schema_name().or(self.config.database.as_deref()) {
+            Some(d) => d,
+            None => return Ok(None),
+        };
+        if is_reserved_database_name(req_db) {
+            return Ok(None);
+        }
+        if let CatalogBackend::Shared(sc_ref) = &self.catalog {
+            let sc = sc_ref.clone();
+            match self.schema_cache.get_or_load(&sc, target, &self.config) {
+                Ok(meta) => {
+                    return Ok(Some(ResolvedDmlTriggerTarget {
+                        db: meta.db_name,
+                        storage_key: meta.storage_key,
+                        table_id: meta.table_id,
+                        schema: meta.schema,
+                        layout_mode: meta.layout_mode,
+                        triggers: meta.triggers,
+                        view_chain: None,
+                    }));
+                }
+                Err(e) if e.errno == 1288 => {
+                    let Some(chain) = resolve_view_chain_from_shared(&sc, target, &self.config)?
+                    else {
+                        return Ok(None);
+                    };
+                    let base_qt = QualifiedTable {
+                        schema: Some(Ident {
+                            name: Cow::Owned(chain.base_db.clone()),
+                            quoted: false,
+                            span: target.span(),
+                        }),
+                        table: Ident {
+                            name: Cow::Owned(chain.base_table_name.clone()),
+                            quoted: false,
+                            span: target.span(),
+                        },
+                    };
+                    let Ok(meta) = self.schema_cache.get_or_load(&sc, &base_qt, &self.config)
+                    else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(ResolvedDmlTriggerTarget {
+                        db: meta.db_name,
+                        storage_key: meta.storage_key,
+                        table_id: meta.table_id,
+                        schema: meta.schema,
+                        layout_mode: meta.layout_mode,
+                        triggers: meta.triggers,
+                        view_chain: Some(chain),
+                    }));
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        // Owned catalog (InMemory or Persistent)
+        let res = match &self.catalog {
+            CatalogBackend::Owned(cat) => {
+                let Some(canonical_db) = cat.resolve_database(req_db) else {
+                    return Ok(None);
+                };
+                let eff_default = cat.effective_default_db().to_owned();
+                let skey =
+                    encode_storage_table_key(&canonical_db, target.table_name(), &eff_default);
+                if let Some(store) = cat.persistent_store() {
+                    if let Some(e) = store.get_entry(&skey) {
+                        let triggers = Arc::new(TableTriggers::from_ordered(
+                            cat.table_triggers_ordered(&canonical_db, &e.schema.name),
+                        ));
+                        Some(ResolvedDmlTriggerTarget {
+                            db: canonical_db,
+                            storage_key: skey,
+                            table_id: e.table_id,
+                            schema: Arc::new(e.schema.clone()),
+                            layout_mode: e.layout_mode,
+                            triggers,
+                            view_chain: None,
+                        })
+                    } else if let Some(vdef) =
+                        store.get_view_in_db(&canonical_db, target.table_name())
+                    {
+                        resolve_view_chain_from_catalog(cat, &canonical_db, vdef, &self.config)
+                            .and_then(|chain| {
+                                let e = store.get_entry(&chain.base_storage_key)?;
+                                let triggers = Arc::new(TableTriggers::from_ordered(
+                                    cat.table_triggers_ordered(&chain.base_db, &e.schema.name),
+                                ));
+                                Some(ResolvedDmlTriggerTarget {
+                                    db: chain.base_db.clone(),
+                                    storage_key: chain.base_storage_key.clone(),
+                                    table_id: e.table_id,
+                                    schema: Arc::new(e.schema.clone()),
+                                    layout_mode: e.layout_mode,
+                                    triggers,
+                                    view_chain: Some(chain),
+                                })
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    let (tables, views, databases, default_db) =
+                        cat.in_memory_all_parts().expect("in-memory catalog");
+                    if let Some(t) = tables.get(&skey) {
+                        let triggers = Arc::new(TableTriggers::from_ordered(
+                            cat.table_triggers_ordered(&canonical_db, &t.schema.name),
+                        ));
+                        Some(ResolvedDmlTriggerTarget {
+                            db: canonical_db,
+                            storage_key: skey,
+                            table_id: t.table_id,
+                            schema: Arc::new(t.schema.clone()),
+                            layout_mode: t.layout_mode,
+                            triggers,
+                            view_chain: None,
+                        })
+                    } else if let Some(vdef) = resolve_table_key_ci_in_map(
+                        views,
+                        &canonical_db,
+                        target.table_name(),
+                        eff_default.as_str(),
+                    )
+                    .and_then(|k| views.get(k))
+                    {
+                        resolve_view_chain_from_maps(
+                            tables,
+                            views,
+                            databases,
+                            default_db.unwrap_or(DEFAULT_DATABASE),
+                            &canonical_db,
+                            vdef,
+                            &self.config,
+                        )
+                        .and_then(|chain| {
+                            let t = tables.get(&chain.base_storage_key)?;
+                            let triggers = Arc::new(TableTriggers::from_ordered(
+                                cat.table_triggers_ordered(&chain.base_db, &t.schema.name),
+                            ));
+                            Some(ResolvedDmlTriggerTarget {
+                                db: chain.base_db.clone(),
+                                storage_key: chain.base_storage_key.clone(),
+                                table_id: t.table_id,
+                                schema: Arc::new(t.schema.clone()),
+                                layout_mode: t.layout_mode,
+                                triggers,
+                                view_chain: Some(chain),
+                            })
+                        })
+                    } else {
+                        None
+                    }
+                }
+            }
+            CatalogBackend::Shared(_) => unreachable!(),
+        };
+        Ok(res)
+    }
+
+    fn multi_dml_needs_trigger_path(
+        &mut self,
+        from: &TableRef<'_>,
+        joins: &[JoinClause<'_>],
+        is_update: bool,
+    ) -> bool {
+        let check_active = !self.trigger_stack.active_tables.is_empty();
+        for tr in std::iter::once(from).chain(joins.iter().map(|j| &j.table)) {
+            if let TableSource::Named { schema, name } = &tr.source {
+                let qt = QualifiedTable {
+                    schema: schema.clone(),
+                    table: name.clone(),
+                };
+                if let Ok(Some(res)) = self.resolve_dml_target_and_triggers(&qt) {
+                    if check_active
+                        && self
+                            .trigger_stack
+                            .active_tables
+                            .iter()
+                            .any(|(d, t)| d.eq_ignore_ascii_case(&res.db) && t == &res.schema.name)
+                    {
+                        return true;
+                    }
+                    if is_update && res.triggers.has_update() {
+                        return true;
+                    }
+                    if !is_update && res.triggers.has_delete() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn exec_create_trigger_stmt(
+        &mut self,
+        ct: &CreateTriggerStmt<'_>,
+    ) -> Result<QueryOutput, SqlError> {
+        let session_db = self.config.database.clone();
+        let user = self
+            .config
+            .current_user
+            .as_deref()
+            .unwrap_or("root")
+            .to_owned();
+        let host = self.config.current_host.clone();
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+
+        let trig_name = ct.name.table_name().to_owned();
+        validate_table_name(&trig_name, Some(ct.name.span()))?;
+        let definer = match &ct.definer {
+            None | Some(TriggerDefiner::CurrentUser) => TriggerDef::format_definer(&user, &host),
+            Some(TriggerDefiner::User(spec)) => {
+                let dh = spec.host.as_deref().unwrap_or(DEFAULT_ACCOUNT_HOST);
+                TriggerDef::format_definer(spec.username.as_ref(), dh)
+            }
+        };
+        let sql_mode = if self.config.strict_mode {
+            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".to_owned()
+        } else {
+            "NO_ENGINE_SUBSTITUTION".to_owned()
+        };
+        let created_utc_us = current_utc_datetime_us_precise();
+        let collation_connection = self.config.collation_connection.clone();
+        let order_owned: Option<(bool, String)> = match &ct.order {
+            None => None,
+            Some(TriggerOrder::Follows(id)) => Some((true, id.name.as_ref().to_owned())),
+            Some(TriggerOrder::Precedes(id)) => Some((false, id.name.as_ref().to_owned())),
+        };
+        let base_ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline: self.compute_deadline(),
+            last_insert_id: self.last_insert_id,
+            now_utc_us: created_utc_us,
+            active_views: &[],
+            string_wire_params: &[],
+            user_vars: None,
+            file_byte_vars: None,
+            dml_target_db: None,
+            live_database: None,
+            database_collation: self.active_database_collation(),
+            spill_arena: None,
+            trigger_rows: None,
+        };
+
+        let validate_and_build = |cat: &Catalog| -> Result<(String, TriggerDef), SqlError> {
+            let trig_target = resolve_qualified_table_in_set(
+                &ct.name,
+                session_db.as_deref(),
+                cat.databases_set(),
+                cat.effective_default_db(),
+                &user,
+                &host,
+                false,
+            )?;
+            let tbl_target = resolve_qualified_table_in_set(
+                &ct.table,
+                session_db.as_deref(),
+                cat.databases_set(),
+                cat.effective_default_db(),
+                &user,
+                &host,
+                false,
+            )?;
+            if !trig_target.db.eq_ignore_ascii_case(&tbl_target.db) {
+                return Err(SqlError::trigger_wrong_schema(Some(ct.span)));
+            }
+            check_target_not_view(cat, &ct.table, session_db.as_deref())?;
+            let schema = cat
+                .get_schema(&tbl_target.storage_key)
+                .map_err(|_| SqlError::unknown_table(ct.table.table_name(), Some(ct.table.span())))?
+                .clone();
+            let tr_ctx = TriggerRowCtx {
+                schema: Arc::new(schema.clone()),
+                timing: ct.timing,
+                event: ct.event,
+                old_row: None,
+                new_row: None,
+            };
+            validate_trigger_body_static(
+                &ct.body,
+                &tr_ctx,
+                EvalCtx {
+                    dml_target_db: Some(&tbl_target.db),
+                    database_collation: cat.database_collation(&tbl_target.db),
+                    ..base_ctx
+                },
+            )?;
+            let db_coll = cat.database_collation(&tbl_target.db).name().to_owned();
+            let trig_def = TriggerDef {
+                name: trig_name.clone(),
+                table_name: schema.name.clone(),
+                timing: ct.timing,
+                event: ct.event,
+                action_order: 1,
+                body_sql: ct.body_sql.as_ref().to_owned(),
+                definer: definer.clone(),
+                sql_mode: sql_mode.clone(),
+                created_utc_us,
+                character_set_client: "utf8mb4".to_owned(),
+                collation_connection: collation_connection.clone(),
+                database_collation: db_coll,
+            };
+            Ok((tbl_target.db, trig_def))
+        };
+
+        let order_ref = order_owned.as_ref().map(|(f, s)| (*f, s.as_str()));
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                let (target_db, trig_def) = validate_and_build(cat)?;
+                let inserted = cat.create_trigger_in_db(
+                    &target_db,
+                    trig_def,
+                    order_ref,
+                    ct.if_not_exists,
+                    Some(ct.span),
+                )?;
+                if inserted {
+                    cat.bump_schema_version();
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let schema_write = sc.schema_lock().write();
+                let (inserted, maybe_ticket) = {
+                    let _cp_read = sc.checkpoint_gate().read();
+                    let mut cat = sc.lock();
+                    let (target_db, trig_def) = validate_and_build(&cat)?;
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        let ins = store.create_trigger_in_db_in_tx(
+                            &mut overlay,
+                            &target_db,
+                            trig_def,
+                            order_ref,
+                            ct.if_not_exists,
+                            Some(ct.span),
+                        )?;
+                        let ticket = if ins {
+                            store.stage_commit(overlay).map_err(SqlError::from)?
+                        } else {
+                            None
+                        };
+                        (ins, ticket)
+                    } else {
+                        let ins = cat.create_trigger_in_db(
+                            &target_db,
+                            trig_def,
+                            order_ref,
+                            ct.if_not_exists,
+                            Some(ct.span),
+                        )?;
+                        (ins, None)
+                    }
+                };
+                if inserted {
+                    sc.bump_schema_version();
+                }
+                let needs_cp = if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket_no_checkpoint(ticket)
+                        .map_err(SqlError::from)?
+                } else {
+                    false
+                };
+                drop(schema_write);
+                if needs_cp {
+                    sc.try_checkpoint().map_err(SqlError::from)?;
+                }
+            }
+        }
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_drop_trigger_stmt(
+        &mut self,
+        if_exists: bool,
+        name: &QualifiedTable<'_>,
+    ) -> Result<QueryOutput, SqlError> {
+        let session_db = self.config.database.clone();
+        let user = self
+            .config
+            .current_user
+            .as_deref()
+            .unwrap_or("root")
+            .to_owned();
+        let host = self.config.current_host.clone();
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+        let req_db = name
+            .schema_name()
+            .or(session_db.as_deref())
+            .ok_or_else(|| SqlError::no_database_selected(Some(name.span())))?;
+        if is_reserved_database_name(req_db) {
+            return Err(SqlError::db_access_denied(
+                &user,
+                &host,
+                req_db,
+                Some(name.span()),
+            ));
+        }
+
+        let removed = match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                let res = cat.drop_trigger_in_db(req_db, name.table_name())?;
+                if res.is_some() {
+                    cat.bump_schema_version();
+                }
+                res.is_some()
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let schema_write = sc.schema_lock().write();
+                let (was_removed, maybe_ticket) = {
+                    let _cp_read = sc.checkpoint_gate().read();
+                    let mut cat = sc.lock();
+                    if let Some(canonical_db) = cat.resolve_database(req_db) {
+                        if let Some(store) = cat.persistent_store_mut() {
+                            let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
+                            let r = store
+                                .drop_trigger_in_db_in_tx(
+                                    &mut overlay,
+                                    &canonical_db,
+                                    name.table_name(),
+                                )
+                                .map_err(SqlError::from)?;
+                            let ticket = if r.is_some() {
+                                store.stage_commit(overlay).map_err(SqlError::from)?
+                            } else {
+                                None
+                            };
+                            (r.is_some(), ticket)
+                        } else {
+                            let r = cat.drop_trigger_in_db(&canonical_db, name.table_name())?;
+                            (r.is_some(), None)
+                        }
+                    } else {
+                        (false, None)
+                    }
+                };
+                if was_removed {
+                    sc.bump_schema_version();
+                }
+                let needs_cp = if let Some(ticket) = maybe_ticket {
+                    sc.commit_staged_ticket_no_checkpoint(ticket)
+                        .map_err(SqlError::from)?
+                } else {
+                    false
+                };
+                drop(schema_write);
+                if needs_cp {
+                    sc.try_checkpoint().map_err(SqlError::from)?;
+                }
+                was_removed
+            }
+        };
+
+        if !removed && !if_exists {
+            return Err(SqlError::trigger_does_not_exist(Some(name.span())));
+        }
+        Ok(QueryOutput::Exec {
+            matched_rows: 0,
+            changed_rows: 0,
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_show_create_trigger(
+        &self,
+        target: &QualifiedTable<'_>,
+    ) -> Result<QueryOutput, SqlError> {
+        let (_, trig) = self.resolve_trigger_def_qualified(target)?;
+        let ddl = trig.render_create_trigger_ddl();
+        Ok(QueryOutput::Rows {
+            columns: show_create_trigger_columns(),
+            rows: vec![vec![
+                Value::Text(trig.name),
+                Value::Text(trig.sql_mode),
+                Value::Text(ddl),
+                Value::Text(trig.character_set_client),
+                Value::Text(trig.collation_connection),
+                Value::Text(trig.database_collation),
+            ]],
+        })
+    }
+
+    fn exec_show_triggers(
+        &self,
+        database: Option<&Ident<'_>>,
+        like: Option<&str>,
+        where_clause: Option<&Expr<'_>>,
+    ) -> Result<QueryOutput, SqlError> {
+        let (req_db, db_span) = match database {
+            Some(ident) => (ident.name.as_ref(), Some(ident.span)),
+            None => match self.config.database.as_deref() {
+                Some(d) => (d, None),
+                None => return Err(SqlError::no_database_selected(None)),
+            },
+        };
+        let columns = show_triggers_columns();
+        if is_reserved_database_name(req_db) {
+            return Ok(QueryOutput::Rows {
+                columns,
+                rows: Vec::new(),
+            });
+        }
+        let mut trigs: Vec<TriggerDef> = self.with_catalog(|cat| {
+            let Some(canonical_db) = cat.resolve_database(req_db) else {
+                return Err(SqlError::unknown_database(req_db, db_span));
+            };
+            let eff_default = cat.effective_default_db();
+            let mut list: Vec<TriggerDef> = cat
+                .triggers_entries_cloned()
+                .into_iter()
+                .filter(|(k, _)| {
+                    split_storage_table_key(k, eff_default)
+                        .0
+                        .eq_ignore_ascii_case(&canonical_db)
+                })
+                .map(|(_, t)| t)
+                .collect();
+            if let (Some(store), Some(user)) = (
+                self.account_store.as_ref(),
+                self.config.current_user.as_deref(),
+            ) {
+                list.retain(|t| {
+                    store.has_privilege(
+                        user,
+                        &self.config.current_host,
+                        Some(&canonical_db),
+                        Some(&t.table_name),
+                        Privilege::TRIGGER,
+                    )
+                });
+            }
+            list.sort_by(|a, b| {
+                a.table_name
+                    .cmp(&b.table_name)
+                    .then_with(|| (a.timing as u8).cmp(&(b.timing as u8)))
+                    .then_with(|| (a.event as u8).cmp(&(b.event as u8)))
+                    .then_with(|| a.action_order.cmp(&b.action_order))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            Ok(list)
+        })?;
+        if let Some(pat) = like {
+            trigs.retain(|t| sql_like_match(&t.table_name, pat, '\\'));
+        }
+        let mut rows: Vec<Vec<Value>> = trigs
+            .into_iter()
+            .map(|t| {
+                vec![
+                    Value::Text(t.name),
+                    Value::Text(t.event.as_sql_str().to_owned()),
+                    Value::Text(t.table_name),
+                    Value::Text(t.body_sql),
+                    Value::Text(t.timing.as_sql_str().to_owned()),
+                    Value::DateTime(t.created_utc_us),
+                    Value::Text(t.sql_mode),
+                    Value::Text(t.definer),
+                    Value::Text(t.character_set_client),
+                    Value::Text(t.collation_connection),
+                    Value::Text(t.database_collation),
+                ]
+            })
+            .collect();
+        if let Some(w) = where_clause {
+            let vtbl = make_virtual_table(
+                "TRIGGERS",
+                &[
+                    ("Trigger", ColumnType::Varchar(64), true),
+                    ("Event", ColumnType::Varchar(6), true),
+                    ("Table", ColumnType::Varchar(64), true),
+                    ("Statement", ColumnType::Text, true),
+                    ("Timing", ColumnType::Varchar(6), true),
+                    ("Created", ColumnType::DateTime, true),
+                    ("sql_mode", ColumnType::Text, true),
+                    ("Definer", ColumnType::Varchar(288), true),
+                    ("character_set_client", ColumnType::Varchar(64), true),
+                    ("collation_connection", ColumnType::Varchar(64), true),
+                    ("Database Collation", ColumnType::Varchar(64), true),
+                ],
+                Vec::new(),
+            );
+            let ctx = self.make_eval_ctx();
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                if eval_single_table_where_with_alias(w, &vtbl.schema, None, &row, ctx, &[])? {
+                    kept.push(row);
+                }
+            }
+            rows = kept;
+        }
+        Ok(QueryOutput::Rows { columns, rows })
+    }
+
+    fn run_in_trigger_atomic_boundary<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, SqlError>,
+    ) -> Result<R, SqlError> {
+        let prev_last_insert_id = self.last_insert_id;
+        let started_implicit = self.active_tx.is_none();
+        let saved_sp = if started_implicit {
+            let tx = match &mut self.catalog {
+                CatalogBackend::Owned(cat) => {
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let overlay = store.begin_overlay().map_err(SqlError::from)?;
+                        ActiveTx {
+                            state: ActiveTxState::Persistent {
+                                overlay: Box::new(overlay),
+                            },
+                            savepoints: Vec::new(),
+                        }
+                    } else {
+                        let tables = cat.in_memory_tables().expect("in-memory catalog").clone();
+                        ActiveTx {
+                            state: ActiveTxState::InMemory {
+                                tables,
+                                has_writes: false,
+                            },
+                            savepoints: Vec::new(),
+                        }
+                    }
+                }
+                CatalogBackend::Shared(sc) => {
+                    let mut tx = ActiveTx::concurrent(sc);
+                    if let ActiveTxState::Concurrent(ref mut ctx) = tx.state {
+                        ctx.ensure_schema_read(sc);
+                        ctx.mark_writer();
+                    }
+                    tx
+                }
+            };
+            self.active_tx = Some(tx);
+            None
+        } else {
+            Some(capture_savepoint_snapshot(
+                &self.active_tx.as_ref().expect("active tx").state,
+            ))
+        };
+
+        let res = f(self);
+        match res {
+            Ok(val) => {
+                if started_implicit {
+                    self.commit_active_tx()?;
+                }
+                Ok(val)
+            }
+            Err(err) => {
+                self.last_insert_id = prev_last_insert_id;
+                if started_implicit || err.category == ErrorCategory::Deadlock {
+                    self.active_tx = None;
+                } else if let Some(sp) = saved_sp
+                    && let Some(tx) = self.active_tx.as_mut()
+                {
+                    match sp {
+                        SavepointSnapshot::ReadOnly => tx.state = ActiveTxState::ReadOnly,
+                        SavepointSnapshot::InMemory { tables, has_writes } => {
+                            tx.state = ActiveTxState::InMemory { tables, has_writes };
+                        }
+                        SavepointSnapshot::Persistent(ov_sp) => {
+                            if let ActiveTxState::Persistent { ref mut overlay } = tx.state {
+                                overlay.restore_savepoint(&ov_sp);
+                            }
+                        }
+                        SavepointSnapshot::Concurrent(wb_sp) => {
+                            if let ActiveTxState::Concurrent(ref mut ctx) = tx.state {
+                                ctx.write_buf.restore_savepoint(&wb_sp);
+                            }
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fire_triggers(
+        &mut self,
+        target_db: &str,
+        triggers: &[TriggerDef],
+        schema: &Arc<TableSchema>,
+        timing: TriggerTiming,
+        event: TriggerEvent,
+        old_row: Option<Vec<Value>>,
+        mut new_row: Option<Vec<Value>>,
+    ) -> Result<Option<Vec<Value>>, SqlError> {
+        if triggers.is_empty() {
+            return Ok(new_row);
+        }
+        if self.trigger_stack.depth >= MAX_TRIGGER_DEPTH {
+            return Err(SqlError::limit_exceeded(
+                "Trigger recursion depth limit exceeded",
+                None,
+            ));
+        }
+
+        let prev_user = self.config.current_user.clone();
+        let prev_host = self.config.current_host.clone();
+        let prev_db = self.config.database.clone();
+        let prev_last_insert_id = self.last_insert_id;
+        let prev_trigger_ctx = self.active_trigger_ctx.take();
+        self.trigger_stack.depth += 1;
+
+        let res = (|| -> Result<Option<Vec<Value>>, SqlError> {
+            for trig in triggers {
+                if let Some(ref acct_store) = self.account_store {
+                    let (def_user, def_host) = TriggerDef::parse_definer(&trig.definer);
+                    if !acct_store.account_exists(&def_user, &def_host) {
+                        return Err(SqlError::definer_does_not_exist(&def_user, &def_host, None));
+                    }
+                    self.config.current_user = Some(def_user);
+                    self.config.current_host = def_host;
+                }
+                self.config.database = Some(target_db.to_owned());
+                let body = parse_trigger_body_standalone(&trig.body_sql, &self.config)?;
+                self.active_trigger_ctx = Some(TriggerRowCtx {
+                    schema: Arc::clone(schema),
+                    timing,
+                    event,
+                    old_row: old_row.clone(),
+                    new_row: new_row.take(),
+                });
+                self.exec_trigger_stmts(&body)?;
+                new_row = self.active_trigger_ctx.take().and_then(|c| c.new_row);
+            }
+            Ok(new_row)
+        })();
+
+        self.trigger_stack.depth -= 1;
+        self.config.current_user = prev_user;
+        self.config.current_host = prev_host;
+        self.config.database = prev_db;
+        self.last_insert_id = prev_last_insert_id;
+        self.active_trigger_ctx = prev_trigger_ctx;
+        res
+    }
+
+    fn exec_trigger_stmts(&mut self, stmts: &[TriggerStmt<'_>]) -> Result<(), SqlError> {
+        for s in stmts {
+            match s {
+                TriggerStmt::Set(items) => {
+                    for it in items {
+                        match it {
+                            TriggerSetTarget::Old { span, .. } => {
+                                let is_ins = self
+                                    .active_trigger_ctx
+                                    .as_ref()
+                                    .is_some_and(|c| c.event == TriggerEvent::Insert);
+                                return Err(if is_ins {
+                                    SqlError::trigger_no_row("OLD", "INSERT", Some(*span))
+                                } else {
+                                    SqlError::trigger_update_row_disallowed(
+                                        "OLD",
+                                        false,
+                                        Some(*span),
+                                    )
+                                });
+                            }
+                            TriggerSetTarget::UserVar { name, value, .. } => {
+                                let val = self.eval_trigger_scalar_expr(value, "trigger SET")?;
+                                self.user_vars
+                                    .borrow_mut()
+                                    .insert(name.to_ascii_lowercase(), val);
+                            }
+                            TriggerSetTarget::New {
+                                column,
+                                value,
+                                span,
+                            } => {
+                                let (timing, event, schema) = {
+                                    let c = self
+                                        .active_trigger_ctx
+                                        .as_ref()
+                                        .expect("active trigger ctx");
+                                    (c.timing, c.event, Arc::clone(&c.schema))
+                                };
+                                if event == TriggerEvent::Delete {
+                                    return Err(SqlError::trigger_no_row(
+                                        "NEW",
+                                        "DELETE",
+                                        Some(*span),
+                                    ));
+                                }
+                                if timing == TriggerTiming::After {
+                                    return Err(SqlError::trigger_update_row_disallowed(
+                                        "NEW",
+                                        true,
+                                        Some(*span),
+                                    ));
+                                }
+                                let (col_idx, col_def) =
+                                    schema.find_column(column.name.as_ref()).ok_or_else(|| {
+                                        SqlError::unknown_column(
+                                            &format!("NEW.{}", column.name),
+                                            "field list",
+                                            Some(column.span),
+                                        )
+                                    })?;
+                                if col_def.is_generated() {
+                                    return Err(SqlError::generated_col_value_not_allowed(
+                                        &col_def.name,
+                                        &schema.name,
+                                        Some(column.span),
+                                    ));
+                                }
+                                let raw = self.eval_trigger_scalar_expr(value, "field list")?;
+                                let coerced = coerce_for_column(
+                                    value_to_eval_val(raw),
+                                    col_def,
+                                    1,
+                                    self.config.strict_mode,
+                                )?;
+                                if let Some(ref mut c) = self.active_trigger_ctx
+                                    && let Some(ref mut nr) = c.new_row
+                                {
+                                    nr[col_idx] = coerced;
+                                }
+                            }
+                        }
+                    }
+                }
+                TriggerStmt::If {
+                    branches,
+                    else_body,
+                    ..
+                } => {
+                    let mut matched = false;
+                    for (cond, body) in branches {
+                        let val = self.eval_trigger_scalar_expr(cond, "trigger IF")?;
+                        if value_is_truthy(&val) {
+                            self.exec_trigger_stmts(body)?;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched && !else_body.is_empty() {
+                        self.exec_trigger_stmts(else_body)?;
+                    }
+                }
+                TriggerStmt::Signal {
+                    sqlstate,
+                    message_text,
+                    mysql_errno,
+                    span,
+                } => {
+                    let msg = match message_text {
+                        Some(e) => {
+                            let v = self.eval_trigger_scalar_expr(e, "SIGNAL")?;
+                            value_to_display_string(&v)
+                        }
+                        None => "Unhandled user-defined exception condition".to_owned(),
+                    };
+                    let errno = match mysql_errno {
+                        Some(e) => {
+                            let v = self.eval_trigger_scalar_expr(e, "SIGNAL")?;
+                            let n = value_as_i128(&v).ok_or_else(|| {
+                                SqlError::signal_bad_condition_item_range(
+                                    "MYSQL_ERRNO",
+                                    Some(e.span),
+                                )
+                            })?;
+                            if !(1..=65535).contains(&n) {
+                                return Err(SqlError::signal_bad_condition_item_range(
+                                    "MYSQL_ERRNO",
+                                    Some(e.span),
+                                ));
+                            }
+                            n as u16
+                        }
+                        None => 1644,
+                    };
+                    return Err(SqlError::sql_error_with_state(
+                        errno,
+                        Cow::Owned(sqlstate.as_ref().to_owned()),
+                        msg,
+                        Some(*span),
+                    ));
+                }
+                TriggerStmt::Dml(dml) => {
+                    self.check_stmt_privileges(dml)?;
+                    match dml.as_ref() {
+                        Statement::Insert(ins) => {
+                            let _ = self.exec_insert_outcome(ins, &[], None)?;
+                        }
+                        Statement::Update(u) => {
+                            let _ = self.exec_update_stmt(u, &[])?;
+                        }
+                        Statement::MultiUpdate(mu) => {
+                            let _ = self.exec_multi_update_stmt(mu, &[])?;
+                        }
+                        Statement::Delete(d) => {
+                            let _ = self.exec_delete_stmt(d, &[])?;
+                        }
+                        Statement::MultiDelete(md) => {
+                            let _ = self.exec_multi_delete_stmt(md, &[])?;
+                        }
+                        _ => return Err(SqlError::commit_not_allowed_in_trigger(None)),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_trigger_scalar_expr(
+        &mut self,
+        expr: &Expr<'_>,
+        context: &str,
+    ) -> Result<Value, SqlError> {
+        self.eval_expr_standalone(expr, &[], context)
+    }
+
+    fn build_initial_trigger_insert_row(
+        &mut self,
+        schema: &TableSchema,
+        target_indices: &[usize],
+        vals: Vec<Value>,
+    ) -> Result<Vec<Value>, SqlError> {
+        let ctx = self.make_eval_ctx();
+        let strict_mode = self.config.strict_mode;
+        let ai_col = schema.auto_increment_index();
+        let mut row = Vec::with_capacity(schema.columns.len());
+        for (cidx, col) in schema.columns.iter().enumerate() {
+            if col.is_generated() {
+                row.push(Value::Null);
+            } else if Some(cidx) == ai_col && !ctx.config.no_auto_value_on_zero {
+                row.push(make_zero_int_for_col(col.col_type));
+            } else if col.default_current_timestamp {
+                let ts = crate::types::truncate_datetime_us_to_fsp(
+                    ctx.now_utc_us,
+                    col.default_current_timestamp_fsp,
+                );
+                row.push(Value::DateTime(ts));
+            } else if let Some(Some(def_val)) = schema.column_defaults.get(cidx) {
+                row.push(def_val.clone());
+            } else {
+                row.push(Value::Null);
+            }
+        }
+        for (&cidx, raw_val) in target_indices.iter().zip(vals) {
+            let col = &schema.columns[cidx];
+            if col.is_generated() {
+                continue;
+            }
+            if matches!(raw_val, Value::Null) {
+                if Some(cidx) == ai_col && !ctx.config.no_auto_value_on_zero {
+                    row[cidx] = make_zero_int_for_col(col.col_type);
+                } else {
+                    row[cidx] = Value::Null;
+                }
+            } else {
+                let ev = value_to_eval_val(raw_val);
+                let coerced = coerce_for_column(ev, col, 1, strict_mode)?;
+                if Some(cidx) == ai_col
+                    && !ctx.config.no_auto_value_on_zero
+                    && value_is_zero_or_null(&coerced)
+                {
+                    row[cidx] = make_zero_int_for_col(col.col_type);
+                } else {
+                    row[cidx] = coerced;
+                }
+            }
+        }
+        Ok(row)
+    }
+
+    fn probe_insert_conflicts_in_active_tx(
+        &mut self,
+        storage_key: &str,
+        table_id: u32,
+        schema: &TableSchema,
+        candidate_row: &[Value],
+    ) -> Result<Vec<KeyedRow>, SqlError> {
+        let maybe_pk = encode_raw_pk(schema, candidate_row).map_err(SqlError::from)?;
+        let mut conflicts: Vec<KeyedRow> = Vec::new();
+        let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                if let Some(store) = cat.persistent_store_mut() {
+                    let ActiveTxState::Persistent { ref overlay } =
+                        self.active_tx.as_ref().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    if let Some(ref pk_bytes) = maybe_pk
+                        && let Some((ck, row)) = store
+                            .get_keyed_row_by_pk_in_tx(Some(overlay), storage_key, pk_bytes)
+                            .map_err(SqlError::from)?
+                        && seen_keys.insert(ck.clone())
+                    {
+                        conflicts.push((ck, row));
+                    }
+                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                        if !idx.unique {
+                            continue;
+                        }
+                        let (prefix, has_null) =
+                            encode_index_prefix_for_def(schema, idx, candidate_row)
+                                .map_err(SqlError::from)?;
+                        if !has_null
+                            && let Some(locator) = store
+                                .unique_prefix_locator_in_tx(
+                                    Some(overlay.as_ref()),
+                                    storage_key,
+                                    idx_pos,
+                                    &prefix,
+                                )
+                                .map_err(SqlError::from)?
+                        {
+                            let found = if schema.has_pk() {
+                                store
+                                    .get_keyed_row_by_pk_in_tx(
+                                        Some(overlay.as_ref()),
+                                        storage_key,
+                                        &locator,
+                                    )
+                                    .map_err(SqlError::from)?
+                            } else {
+                                store
+                                    .get_row_in_tx(Some(overlay.as_ref()), storage_key, &locator)
+                                    .map_err(SqlError::from)?
+                                    .map(|r| (locator, r))
+                            };
+                            if let Some((ck, r)) = found
+                                && seen_keys.insert(ck.clone())
+                            {
+                                conflicts.push((ck, r));
+                            }
+                        }
+                    }
+                } else {
+                    let ActiveTxState::InMemory { ref tables, .. } =
+                        self.active_tx.as_ref().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    let table = tables.get(storage_key).expect("validated table");
+                    if let Some(ref pk_bytes) = maybe_pk
+                        && let Some((ck, row)) = table.get_keyed_by_pk(pk_bytes)
+                        && seen_keys.insert(ck.clone())
+                    {
+                        conflicts.push((ck, row));
+                    }
+                    for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                        if !idx.unique {
+                            continue;
+                        }
+                        let (prefix, has_null) =
+                            encode_index_prefix_for_def(schema, idx, candidate_row)
+                                .map_err(SqlError::from)?;
+                        if !has_null
+                            && let Some(ck) = table
+                                .unique_prefix_canonical_key(idx_pos, &prefix)
+                                .map_err(SqlError::from)?
+                            && seen_keys.insert(ck.clone())
+                        {
+                            let keyed = if schema.has_pk() {
+                                table.get_keyed_by_pk(&ck)
+                            } else {
+                                table.rows.get(&ck).map(|r| (ck, r.clone()))
+                            };
+                            if let Some(kr) = keyed {
+                                conflicts.push(kr);
+                            }
+                        }
+                    }
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let ActiveTxState::Concurrent(ref mut tx) =
+                    self.active_tx.as_mut().expect("active tx").state
+                else {
+                    unreachable!();
+                };
+                let mut cat = sc.lock();
+                tx.observe_staged_epoch(&cat);
+                let lm = if let Some(st) = cat.persistent_store() {
+                    st.get_entry(storage_key).map(|e| e.layout_mode)
+                } else {
+                    cat.in_memory_tables()
+                        .and_then(|m| m.get(storage_key).map(|t| t.layout_mode))
+                }
+                .unwrap_or(TableLayoutMode::Clustered);
+                let all_rows = scan_latest_canonical_rows(
+                    &mut cat,
+                    storage_key,
+                    schema,
+                    lm,
+                    table_id,
+                    &tx.write_buf,
+                )?;
+                let by_ck: HashMap<Vec<u8>, Vec<Value>> = all_rows.into_iter().collect();
+                if let Some(ref pk_bytes) = maybe_pk
+                    && let Some(row) = by_ck.get(pk_bytes)
+                    && seen_keys.insert(pk_bytes.clone())
+                {
+                    conflicts.push((pk_bytes.clone(), row.clone()));
+                }
+                let empty_excl: HashSet<&[u8]> = HashSet::new();
+                for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                    if !idx.unique {
+                        continue;
+                    }
+                    let (prefix, has_null) =
+                        encode_index_prefix_for_def(schema, idx, candidate_row)
+                            .map_err(SqlError::from)?;
+                    if !has_null
+                        && let Some(ck) = find_unique_owner_in_concurrent_tx(
+                            &mut cat,
+                            tx,
+                            table_id,
+                            storage_key,
+                            schema,
+                            idx_pos,
+                            &prefix,
+                            &empty_excl,
+                        )?
+                        && seen_keys.insert(ck.clone())
+                        && let Some(row) = by_ck.get(&ck)
+                    {
+                        conflicts.push((ck, row.clone()));
+                    }
+                }
+            }
+        }
+        Ok(conflicts)
+    }
+
+    fn delete_single_row_in_active_tx(
+        &mut self,
+        storage_key: &str,
+        table_id: u32,
+        schema: &Arc<TableSchema>,
+        old_ck: Vec<u8>,
+        old_row: Vec<Value>,
+    ) -> Result<(), SqlError> {
+        let db_coll = self.active_database_collation();
+        let now_utc_us = current_utc_datetime_us_precise();
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+            last_insert_id: self.last_insert_id,
+            now_utc_us,
+            active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
+            user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
+            dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: db_coll,
+            spill_arena: None,
+            trigger_rows: None,
+        };
+        let matched = vec![(old_ck.clone(), old_row)];
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                let eff_default = cat.effective_default_db().to_owned();
+                if let Some(store) = cat.persistent_store_mut() {
+                    let ActiveTxState::Persistent { ref mut overlay } =
+                        self.active_tx.as_mut().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    let fk_plan = plan_delete_with_fks_persistent(
+                        store,
+                        &*overlay,
+                        storage_key,
+                        matched,
+                        ctx,
+                    )?;
+                    for (tbl_key, preps) in fk_plan.set_null_updates {
+                        let ops: Vec<RowUpdateOp> = preps
+                            .into_iter()
+                            .map(|u| RowUpdateOp {
+                                old_primary_key: u.old_primary_key,
+                                old_row: u.old_row,
+                                new_row: u.new_row,
+                                changed: u.changed,
+                            })
+                            .collect();
+                        store
+                            .apply_row_updates_in_tx(overlay, &tbl_key, ops)
+                            .map_err(SqlError::from)?;
+                    }
+                    for (tbl_key, rows) in fk_plan.deletes {
+                        store
+                            .delete_rows_in_tx(overlay, &tbl_key, &rows)
+                            .map_err(SqlError::from)?;
+                    }
+                } else {
+                    let ActiveTxState::InMemory {
+                        ref mut tables,
+                        ref mut has_writes,
+                    } = self.active_tx.as_mut().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    let fk_plan = plan_delete_with_fks_in_memory(
+                        tables,
+                        storage_key,
+                        matched,
+                        &eff_default,
+                        ctx,
+                    )?;
+                    for (tbl_key, preps) in fk_plan.set_null_updates {
+                        let ops: Vec<crate::catalog::TableUpdateOp> = preps
+                            .into_iter()
+                            .map(|u| (u.old_primary_key, u.old_row, u.new_row, u.changed))
+                            .collect();
+                        tables
+                            .get_mut(&tbl_key)
+                            .expect("validated table")
+                            .apply_updates(ops)
+                            .map_err(SqlError::from)?;
+                    }
+                    for (tbl_key, rows) in fk_plan.deletes {
+                        tables
+                            .get_mut(&tbl_key)
+                            .expect("validated table")
+                            .delete_rows(&rows)
+                            .map_err(SqlError::from)?;
+                    }
+                    *has_writes = true;
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let lock_timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
+                let ActiveTxState::Concurrent(ref mut tx) =
+                    self.active_tx.as_mut().expect("active tx").state
+                else {
+                    unreachable!();
+                };
+                if !is_synthetic_heap_key(&old_ck) {
+                    acquire_tx_lock(
+                        tx,
+                        &sc,
+                        LockKey::PrimaryRow {
+                            table_id,
+                            key: old_ck.clone(),
+                        },
+                        lock_timeout,
+                    )?;
+                }
+                let has_ref_fks = {
+                    let cat = sc.lock();
+                    catalog_has_referencing_fks(
+                        &cat,
+                        split_storage_table_key(storage_key, cat.effective_default_db()).0,
+                        &schema.name,
+                    )
+                };
+                if !has_ref_fks {
+                    tx.write_buf.record_delete(table_id, old_ck)?;
+                } else {
+                    let mut locked_extra: HashSet<(u32, Vec<u8>)> = HashSet::new();
+                    let final_plan = loop {
+                        let need_locks = {
+                            let mut cat = sc.lock();
+                            tx.observe_staged_epoch(&cat);
+                            let plan = plan_delete_with_fks_concurrent(
+                                &mut cat,
+                                tx,
+                                table_id,
+                                storage_key,
+                                matched.clone(),
+                                ctx,
+                            )?;
+                            let mut missing = Vec::new();
+                            for &(tid, ref ck) in &plan.deletes {
+                                if !is_synthetic_heap_key(ck)
+                                    && !(tid == table_id && *ck == old_ck)
+                                    && tx.write_buf.get_mutation(tid, ck).is_none()
+                                    && !locked_extra.contains(&(tid, ck.clone()))
+                                {
+                                    missing.push((tid, ck.clone()));
+                                }
+                            }
+                            for &(tid, ref ck, _) in &plan.set_null_updates {
+                                if !is_synthetic_heap_key(ck)
+                                    && !(tid == table_id && *ck == old_ck)
+                                    && tx.write_buf.get_mutation(tid, ck).is_none()
+                                    && !locked_extra.contains(&(tid, ck.clone()))
+                                {
+                                    missing.push((tid, ck.clone()));
+                                }
+                            }
+                            if missing.is_empty() {
+                                break plan;
+                            }
+                            missing.sort();
+                            missing.dedup();
+                            missing
+                        };
+                        for (ctid, ck) in need_locks {
+                            acquire_tx_lock(
+                                tx,
+                                &sc,
+                                LockKey::PrimaryRow {
+                                    table_id: ctid,
+                                    key: ck.clone(),
+                                },
+                                lock_timeout,
+                            )?;
+                            locked_extra.insert((ctid, ck));
+                        }
+                    };
+                    for (tid, ck, new_row) in final_plan.set_null_updates {
+                        let is_synth = is_synthetic_heap_key(&ck);
+                        tx.write_buf.record_upsert(tid, ck, new_row, is_synth)?;
+                    }
+                    for (tid, ck) in final_plan.deletes {
+                        tx.write_buf.record_delete(tid, ck)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_single_row_in_active_tx(
+        &mut self,
+        target_db: &str,
+        storage_key: &str,
+        table_id: u32,
+        schema: &Arc<TableSchema>,
+        layout_mode: TableLayoutMode,
+        old_ck: Vec<u8>,
+        old_row: Vec<Value>,
+        mut new_row: Vec<Value>,
+        view_checks: &[(String, String, Expr<'static>)],
+    ) -> Result<(bool, Vec<Value>), SqlError> {
+        let strict_mode = self.config.strict_mode;
+        if schema.has_generated_column() {
+            compute_generated_columns(schema, &mut new_row, strict_mode)?;
+        }
+        for (cidx, col) in schema.columns.iter().enumerate() {
+            if col.not_null && !col.is_generated() && matches!(new_row[cidx], Value::Null) {
+                return Err(SqlError::cannot_be_null(&col.name));
+            }
+        }
+        let db_coll = self.active_database_collation();
+        let now_utc_us = current_utc_datetime_us_precise();
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+            last_insert_id: self.last_insert_id,
+            now_utc_us,
+            active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
+            user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
+            dml_target_db: Some(target_db),
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: db_coll,
+            spill_arena: None,
+            trigger_rows: None,
+        };
+        if !schema.check_constraints.is_empty() {
+            eval_check_constraints(schema, &new_row, ctx, None)?;
+        }
+        if !view_checks.is_empty() {
+            eval_view_check_options(view_checks, schema, &new_row, ctx)?;
+        }
+        let changed = new_row != old_row;
+        if !changed {
+            return Ok((false, new_row));
+        }
+        let old_raw_pk = encode_raw_pk(schema, &old_row).map_err(SqlError::from)?;
+        let new_raw_pk = encode_raw_pk(schema, &new_row).map_err(SqlError::from)?;
+        let pk_changed = old_raw_pk != new_raw_pk;
+        let prep = PreparedUpdate {
+            old_primary_key: old_ck.clone(),
+            old_raw_pk,
+            new_raw_pk: new_raw_pk.clone(),
+            old_row: old_row.clone(),
+            new_row: new_row.clone(),
+            changed: true,
+        };
+        let prepared = vec![prep];
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                let eff_default = cat.effective_default_db().to_owned();
+                if let Some(store) = cat.persistent_store_mut() {
+                    let ActiveTxState::Persistent { ref mut overlay } =
+                        self.active_tx.as_mut().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    validate_persistent_update_constraints(
+                        store,
+                        overlay,
+                        storage_key,
+                        schema,
+                        &prepared,
+                        pk_changed,
+                        false,
+                    )?;
+                    let mut fk_plan = plan_update_with_fks_persistent(
+                        store,
+                        overlay,
+                        storage_key,
+                        schema,
+                        &prepared,
+                        ctx,
+                    )?;
+                    if let Some(self_casc) = fk_plan.cascaded_updates.remove(storage_key) {
+                        let ops = self_casc
+                            .into_iter()
+                            .map(|u| RowUpdateOp {
+                                old_primary_key: u.old_primary_key,
+                                old_row: u.old_row,
+                                new_row: u.new_row,
+                                changed: u.changed,
+                            })
+                            .collect();
+                        store
+                            .apply_row_updates_in_tx(overlay, storage_key, ops)
+                            .map_err(SqlError::from)?;
+                    } else {
+                        let ops = prepared
+                            .into_iter()
+                            .map(|u| RowUpdateOp {
+                                old_primary_key: u.old_primary_key,
+                                old_row: u.old_row,
+                                new_row: u.new_row,
+                                changed: u.changed,
+                            })
+                            .collect();
+                        store
+                            .apply_row_updates_in_tx(overlay, storage_key, ops)
+                            .map_err(SqlError::from)?;
+                    }
+                    for (child_key, preps) in fk_plan.cascaded_updates {
+                        let ops = preps
+                            .into_iter()
+                            .map(|u| RowUpdateOp {
+                                old_primary_key: u.old_primary_key,
+                                old_row: u.old_row,
+                                new_row: u.new_row,
+                                changed: u.changed,
+                            })
+                            .collect();
+                        store
+                            .apply_row_updates_in_tx(overlay, &child_key, ops)
+                            .map_err(SqlError::from)?;
+                    }
+                } else {
+                    let ActiveTxState::InMemory {
+                        ref mut tables,
+                        ref mut has_writes,
+                    } = self.active_tx.as_mut().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    {
+                        let table = tables.get(storage_key).expect("validated table");
+                        validate_in_memory_update_constraints(
+                            table, schema, &prepared, pk_changed, false,
+                        )?;
+                    }
+                    let mut fk_plan = plan_update_with_fks_in_memory(
+                        tables,
+                        storage_key,
+                        schema,
+                        &prepared,
+                        &eff_default,
+                        ctx,
+                    )?;
+                    if let Some(self_casc) = fk_plan.cascaded_updates.remove(storage_key) {
+                        let ops = self_casc
+                            .into_iter()
+                            .map(|u| (u.old_primary_key, u.old_row, u.new_row, u.changed))
+                            .collect();
+                        tables
+                            .get_mut(storage_key)
+                            .expect("validated table")
+                            .apply_updates(ops)
+                            .map_err(SqlError::from)?;
+                    } else {
+                        let ops = prepared
+                            .into_iter()
+                            .map(|u| (u.old_primary_key, u.old_row, u.new_row, u.changed))
+                            .collect();
+                        tables
+                            .get_mut(storage_key)
+                            .expect("validated table")
+                            .apply_updates(ops)
+                            .map_err(SqlError::from)?;
+                    }
+                    for (child_key, preps) in fk_plan.cascaded_updates {
+                        let ops = preps
+                            .into_iter()
+                            .map(|u| (u.old_primary_key, u.old_row, u.new_row, u.changed))
+                            .collect();
+                        tables
+                            .get_mut(&child_key)
+                            .expect("validated table")
+                            .apply_updates(ops)
+                            .map_err(SqlError::from)?;
+                    }
+                    *has_writes = true;
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let lock_timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
+                let new_ck = new_raw_pk.unwrap_or_else(|| old_ck.clone());
+                let pk_chg = new_ck != old_ck;
+                let dummy_rid = (layout_mode == TableLayoutMode::RowId).then_some(0u64);
+                let mut unique_changed = false;
+                for idx in &schema.indexes {
+                    if idx.is_fulltext() {
+                        continue;
+                    }
+                    let (_, new_prefix, new_null) = build_secondary_index_key_for_def(
+                        layout_mode,
+                        schema,
+                        idx,
+                        &new_row,
+                        dummy_rid,
+                    )
+                    .map_err(SqlError::from)?;
+                    if idx.unique {
+                        let (_, old_prefix, old_null) = build_secondary_index_key_for_def(
+                            layout_mode,
+                            schema,
+                            idx,
+                            &old_row,
+                            dummy_rid,
+                        )
+                        .map_err(SqlError::from)?;
+                        if new_null != old_null || new_prefix != old_prefix {
+                            unique_changed = true;
+                        }
+                    }
+                }
+                let conc_prep = vec![PreparedConcurrentUpdate {
+                    old_ck: old_ck.clone(),
+                    new_ck: new_ck.clone(),
+                    old_row: old_row.clone(),
+                    new_row: new_row.clone(),
+                    changed: true,
+                    pk_changed: pk_chg,
+                }];
+                let ActiveTxState::Concurrent(ref mut tx) =
+                    self.active_tx.as_mut().expect("active tx").state
+                else {
+                    unreachable!();
+                };
+                if !is_synthetic_heap_key(&old_ck) {
+                    acquire_tx_lock(
+                        tx,
+                        &sc,
+                        LockKey::PrimaryRow {
+                            table_id,
+                            key: old_ck.clone(),
+                        },
+                        lock_timeout,
+                    )?;
+                }
+                if pk_chg || unique_changed {
+                    if pk_chg {
+                        acquire_tx_lock(
+                            tx,
+                            &sc,
+                            LockKey::PrimaryRow {
+                                table_id,
+                                key: new_ck.clone(),
+                            },
+                            lock_timeout,
+                        )?;
+                    }
+                    if unique_changed {
+                        for (idx_pos, idx) in schema.indexes.iter().enumerate() {
+                            if !idx.unique {
+                                continue;
+                            }
+                            let (np, nn) = encode_index_prefix_for_def(schema, idx, &new_row)
+                                .map_err(SqlError::from)?;
+                            if !nn {
+                                acquire_tx_lock(
+                                    tx,
+                                    &sc,
+                                    LockKey::UniqueKey {
+                                        table_id,
+                                        index_id: idx_pos as u32,
+                                        key: np,
+                                    },
+                                    lock_timeout,
+                                )?;
+                            }
+                        }
+                    }
+                    let mut cat = sc.lock();
+                    tx.observe_staged_epoch(&cat);
+                    let empty_excl: HashSet<&[u8]> = HashSet::new();
+                    let items: Vec<SeqUpdateCheckItem<'_>> = conc_prep
+                        .iter()
+                        .map(|u| SeqUpdateCheckItem {
+                            old_pk: schema.has_pk().then_some(u.old_ck.as_slice()),
+                            new_pk: schema.has_pk().then_some(u.new_ck.as_slice()),
+                            old_row: u.old_row.as_slice(),
+                            new_row: u.new_row.as_slice(),
+                            changed: u.changed,
+                        })
+                        .collect();
+                    validate_update_constraints(
+                        schema,
+                        &items,
+                        pk_chg,
+                        unique_changed,
+                        false,
+                        |probe| match probe {
+                            UpdateKeyProbe::Pk(pk) => pk_exists_in_concurrent_tx(
+                                &mut cat,
+                                tx,
+                                table_id,
+                                storage_key,
+                                pk,
+                                &empty_excl,
+                            ),
+                            UpdateKeyProbe::Unique { idx_pos, prefix } => {
+                                unique_key_exists_in_concurrent_tx(
+                                    &mut cat,
+                                    tx,
+                                    table_id,
+                                    storage_key,
+                                    schema,
+                                    idx_pos,
+                                    prefix,
+                                    &empty_excl,
+                                )
+                            }
+                        },
+                    )?;
+                }
+                let has_ref_fks = {
+                    let cat = sc.lock();
+                    catalog_has_referencing_fks(&cat, target_db, &schema.name)
+                };
+                let mut fk_plan = ConcurrentUpdateFkPlan::default();
+                if !schema.foreign_keys.is_empty() || has_ref_fks {
+                    fk_plan = plan_and_lock_update_fks_concurrent(
+                        tx,
+                        &sc,
+                        storage_key,
+                        table_id,
+                        schema,
+                        layout_mode,
+                        &conc_prep,
+                        ctx,
+                        lock_timeout,
+                    )?;
+                }
+                if let Some(ai_col) = schema.auto_increment_index()
+                    && let Some(val) = new_row.get(ai_col).and_then(Value::as_u64)
+                    && val > 0
+                {
+                    sc.observe_auto_inc(table_id, val);
+                }
+                if let Some(self_casc) = fk_plan.cascaded_tables.remove(&table_id) {
+                    record_concurrent_updates_to_write_buf(tx, table_id, self_casc)?;
+                } else {
+                    record_concurrent_updates_to_write_buf(tx, table_id, conc_prep)?;
+                }
+                for (child_tid, child_preps) in fk_plan.cascaded_tables {
+                    record_concurrent_updates_to_write_buf(tx, child_tid, child_preps)?;
+                }
+            }
+        }
+        Ok((true, new_row))
+    }
+
+    fn insert_single_post_before_row(
+        &mut self,
+        target_db: &str,
+        storage_key: &str,
+        schema: &Arc<TableSchema>,
+        mut new_row: Vec<Value>,
+        view_checks: &[(String, String, Expr<'static>)],
+    ) -> Result<(InsertOutcome, Vec<Value>), SqlError> {
+        let mut non_gen_cols = Vec::new();
+        let mut non_gen_vals = Vec::new();
+        for (idx, col) in schema.columns.iter().enumerate() {
+            if !col.is_generated() {
+                non_gen_cols.push(Ident {
+                    name: Cow::Owned(col.name.clone()),
+                    quoted: false,
+                    span: Span::new(0, 0, 1, 1),
+                });
+                non_gen_vals.push(new_row[idx].clone());
+            }
+        }
+        if !view_checks.is_empty() {
+            let mut check_row = new_row.clone();
+            if schema.has_generated_column() {
+                compute_generated_columns(schema, &mut check_row, self.config.strict_mode)?;
+            }
+            let ctx = EvalCtx {
+                dml_target_db: Some(target_db),
+                trigger_rows: None,
+                ..self.make_eval_ctx()
+            };
+            eval_view_check_options(view_checks, schema, &check_row, ctx)?;
+        }
+        let synth = InsertStmt {
+            mode: InsertMode::Normal,
+            table: QualifiedTable {
+                schema: Some(Ident {
+                    name: Cow::Owned(target_db.to_owned()),
+                    quoted: false,
+                    span: Span::new(0, 0, 1, 1),
+                }),
+                table: Ident {
+                    name: Cow::Owned(schema.name.clone()),
+                    quoted: false,
+                    span: Span::new(0, 0, 1, 1),
+                },
+            },
+            columns: non_gen_cols,
+            source: InsertSource::Values(Vec::new()),
+            row_alias: None,
+            on_duplicate: Vec::new(),
+        };
+        let col_count = synth.columns.len();
+        let prev_ctx = self.active_trigger_ctx.take();
+        let _ = storage_key;
+        let outcome = self.exec_insert_outcome_inner(
+            &synth,
+            &[],
+            Some((col_count, vec![non_gen_vals])),
+            true,
+        );
+        self.active_trigger_ctx = prev_ctx;
+        let outcome = outcome?;
+        if let Some(ai_col) = schema.auto_increment_index()
+            && let Some(gen_id) = outcome.ids.first_auto_id
+        {
+            new_row[ai_col] = make_auto_inc_value_for_col(schema.columns[ai_col].col_type, gen_id);
+        }
+        if schema.has_generated_column() {
+            compute_generated_columns(schema, &mut new_row, self.config.strict_mode)?;
+        }
+        Ok((outcome, new_row))
+    }
+
+    fn exec_insert_with_triggers(
+        &mut self,
+        stmt: &InsertStmt<'_>,
+        params: &[Value],
+        pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
+        resolved: ResolvedDmlTriggerTarget,
+    ) -> Result<InsertOutcome, SqlError> {
+        let mut owned_stmt: Option<InsertStmt<'static>> = None;
+        let view_checks: Vec<(String, String, Expr<'static>)> =
+            if let Some(ref chain) = resolved.view_chain {
+                let rewritten = rewrite_insert_for_view(stmt, chain)?;
+                owned_stmt = Some(rewritten);
+                chain.view_checks.clone()
+            } else {
+                Vec::new()
+            };
+        let eff_stmt: &InsertStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+        let target_indices = resolve_insert_column_indices(&resolved.schema, eff_stmt)?;
+        let raw_rows: Vec<Vec<Value>> = if let Some((col_count, rows)) = pre_materialized {
+            if !rows.is_empty() && col_count != target_indices.len() {
+                return Err(SqlError::column_count_mismatch(1));
+            }
+            rows
+        } else {
+            match &eff_stmt.source {
+                InsertSource::Values(expr_rows) => {
+                    let mut out = Vec::with_capacity(expr_rows.len());
+                    for (r_idx, exprs) in expr_rows.iter().enumerate() {
+                        if exprs.len() != target_indices.len() {
+                            return Err(SqlError::column_count_mismatch(r_idx + 1));
+                        }
+                        let mut r = Vec::with_capacity(exprs.len());
+                        for (&cidx, e) in target_indices.iter().zip(exprs.iter()) {
+                            if resolved.schema.columns[cidx].is_generated()
+                                && !matches!(e.kind, ExprKind::DefaultVal)
+                            {
+                                return Err(SqlError::generated_col_value_not_allowed(
+                                    &resolved.schema.columns[cidx].name,
+                                    &resolved.schema.name,
+                                    Some(e.span),
+                                ));
+                            }
+                            if resolved.schema.columns[cidx].is_generated() {
+                                r.push(Value::Null);
+                            } else if matches!(e.kind, ExprKind::DefaultVal) {
+                                let ctx = self.make_eval_ctx();
+                                let ev =
+                                    resolve_insert_default_eval_value(&resolved.schema, cidx, ctx)?;
+                                r.push(eval_val_to_value(ev));
+                            } else {
+                                r.push(self.eval_expr_standalone(e, params, "field list")?);
+                            }
+                        }
+                        out.push(r);
+                    }
+                    out
+                }
+                InsertSource::Query(query) => {
+                    let QueryOutput::Rows { columns, rows } =
+                        self.exec_query_body_for_trigger(query, params)?
+                    else {
+                        unreachable!("QueryBody always returns Rows");
+                    };
+                    if !rows.is_empty() && columns.len() != target_indices.len() {
+                        return Err(SqlError::column_count_mismatch(1));
+                    }
+                    rows
+                }
+            }
+        };
+
+        if raw_rows.is_empty() {
+            return Ok(InsertOutcome {
+                output: QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                },
+                ids: InsertIds::default(),
+                warnings: Vec::new(),
+            });
+        }
+
+        if !eff_stmt.on_duplicate.is_empty() {
+            let ctx = EvalCtx {
+                dml_target_db: Some(&resolved.db),
+                ..self.make_eval_ctx()
+            };
+            let _ = validate_upsert_assignments(&resolved.schema, eff_stmt, ctx, params)?;
+        }
+
+        let db_ci = resolved.db.to_ascii_lowercase();
+        let tname = resolved.schema.name.clone();
+        let schema = Arc::clone(&resolved.schema);
+        let trigs = Arc::clone(&resolved.triggers);
+        let storage_key = resolved.storage_key.clone();
+        let target_db = resolved.db.clone();
+        let table_id = resolved.table_id;
+        let layout_mode = resolved.layout_mode;
+
+        self.run_in_trigger_atomic_boundary(|sess| {
+            sess.trigger_stack
+                .active_tables
+                .push((db_ci.clone(), tname.clone()));
+            let inner_res = (|| -> Result<InsertOutcome, SqlError> {
+                let mut affected_rows = 0u64;
+                let mut matched_rows = 0u64;
+                let mut changed_rows = 0u64;
+                let mut first_auto_id: Option<u64> = None;
+                let mut ok_insert_id = 0u64;
+                let mut warnings = Vec::new();
+                for vals in raw_rows {
+                    let mut new_row =
+                        sess.build_initial_trigger_insert_row(&schema, &target_indices, vals)?;
+                    if !trigs.before_insert.is_empty() {
+                        new_row = sess
+                            .fire_triggers(
+                                &target_db,
+                                &trigs.before_insert,
+                                &schema,
+                                TriggerTiming::Before,
+                                TriggerEvent::Insert,
+                                None,
+                                Some(new_row),
+                            )?
+                            .expect("INSERT trigger keeps new_row");
+                    }
+                    let mut probe_row = new_row.clone();
+                    if schema.has_generated_column() {
+                        let _ = compute_generated_columns(
+                            &schema,
+                            &mut probe_row,
+                            sess.config.strict_mode,
+                        );
+                    }
+                    if eff_stmt.mode == InsertMode::Replace {
+                        let conflicts = sess.probe_insert_conflicts_in_active_tx(
+                            &storage_key,
+                            table_id,
+                            &schema,
+                            &probe_row,
+                        )?;
+                        for (old_ck, old_row) in conflicts {
+                            if !trigs.before_delete.is_empty() {
+                                let _ = sess.fire_triggers(
+                                    &target_db,
+                                    &trigs.before_delete,
+                                    &schema,
+                                    TriggerTiming::Before,
+                                    TriggerEvent::Delete,
+                                    Some(old_row.clone()),
+                                    None,
+                                )?;
+                            }
+                            sess.delete_single_row_in_active_tx(
+                                &storage_key,
+                                table_id,
+                                &schema,
+                                old_ck,
+                                old_row.clone(),
+                            )?;
+                            affected_rows = affected_rows.saturating_add(1);
+                            if !trigs.after_delete.is_empty() {
+                                let _ = sess.fire_triggers(
+                                    &target_db,
+                                    &trigs.after_delete,
+                                    &schema,
+                                    TriggerTiming::After,
+                                    TriggerEvent::Delete,
+                                    Some(old_row),
+                                    None,
+                                )?;
+                            }
+                        }
+                        let (outcome, final_row) = sess.insert_single_post_before_row(
+                            &target_db,
+                            &storage_key,
+                            &schema,
+                            new_row,
+                            &view_checks,
+                        )?;
+                        if first_auto_id.is_none() {
+                            first_auto_id = outcome.ids.first_auto_id;
+                        }
+                        if outcome.ids.ok_insert_id > 0 {
+                            ok_insert_id = outcome.ids.ok_insert_id;
+                        }
+                        affected_rows = affected_rows.saturating_add(1);
+                        matched_rows = matched_rows.saturating_add(1);
+                        changed_rows = changed_rows.saturating_add(1);
+                        if !trigs.after_insert.is_empty() {
+                            let _ = sess.fire_triggers(
+                                &target_db,
+                                &trigs.after_insert,
+                                &schema,
+                                TriggerTiming::After,
+                                TriggerEvent::Insert,
+                                None,
+                                Some(final_row),
+                            )?;
+                        }
+                    } else if !eff_stmt.on_duplicate.is_empty() {
+                        let conflicts = sess.probe_insert_conflicts_in_active_tx(
+                            &storage_key,
+                            table_id,
+                            &schema,
+                            &probe_row,
+                        )?;
+                        if let Some((old_ck, old_row)) = conflicts.into_iter().next() {
+                            let mut upd_row = old_row.clone();
+                            let row_alias = eff_stmt.row_alias.as_ref().map(|a| a.name.as_ref());
+                            let u_ctx = EvalCtx {
+                                dml_target_db: Some(&target_db),
+                                trigger_rows: None,
+                                ..sess.make_eval_ctx()
+                            };
+                            for assign in &eff_stmt.on_duplicate {
+                                let (cidx, col_def) = schema
+                                    .find_column(assign.column.name.as_ref())
+                                    .ok_or_else(|| {
+                                        SqlError::unknown_column(
+                                            assign.column.name.as_ref(),
+                                            "field list",
+                                            Some(assign.column.span),
+                                        )
+                                    })?;
+                                let ev = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+                                    resolve_insert_default_eval_value(&schema, cidx, u_ctx)?
+                                } else {
+                                    eval_upsert_expr(
+                                        &assign.value,
+                                        &schema,
+                                        &old_row,
+                                        &probe_row,
+                                        row_alias,
+                                        u_ctx,
+                                        params,
+                                    )?
+                                };
+                                upd_row[cidx] =
+                                    coerce_for_column(ev, col_def, 1, sess.config.strict_mode)?;
+                            }
+                            if !trigs.before_update.is_empty() {
+                                upd_row = sess
+                                    .fire_triggers(
+                                        &target_db,
+                                        &trigs.before_update,
+                                        &schema,
+                                        TriggerTiming::Before,
+                                        TriggerEvent::Update,
+                                        Some(old_row.clone()),
+                                        Some(upd_row),
+                                    )?
+                                    .expect("UPDATE trigger keeps new_row");
+                            }
+                            let (chg, final_upd) = sess.update_single_row_in_active_tx(
+                                &target_db,
+                                &storage_key,
+                                table_id,
+                                &schema,
+                                layout_mode,
+                                old_ck,
+                                old_row.clone(),
+                                upd_row,
+                                &view_checks,
+                            )?;
+                            matched_rows = matched_rows.saturating_add(1);
+                            if chg {
+                                changed_rows = changed_rows.saturating_add(1);
+                                affected_rows = affected_rows.saturating_add(2);
+                            } else {
+                                affected_rows = affected_rows.saturating_add(1);
+                            }
+                            if !trigs.after_update.is_empty() {
+                                let _ = sess.fire_triggers(
+                                    &target_db,
+                                    &trigs.after_update,
+                                    &schema,
+                                    TriggerTiming::After,
+                                    TriggerEvent::Update,
+                                    Some(old_row),
+                                    Some(final_upd),
+                                )?;
+                            }
+                        } else {
+                            let (outcome, final_row) = sess.insert_single_post_before_row(
+                                &target_db,
+                                &storage_key,
+                                &schema,
+                                new_row,
+                                &view_checks,
+                            )?;
+                            if first_auto_id.is_none() {
+                                first_auto_id = outcome.ids.first_auto_id;
+                            }
+                            if outcome.ids.ok_insert_id > 0 {
+                                ok_insert_id = outcome.ids.ok_insert_id;
+                            }
+                            affected_rows = affected_rows.saturating_add(1);
+                            matched_rows = matched_rows.saturating_add(1);
+                            changed_rows = changed_rows.saturating_add(1);
+                            if !trigs.after_insert.is_empty() {
+                                let _ = sess.fire_triggers(
+                                    &target_db,
+                                    &trigs.after_insert,
+                                    &schema,
+                                    TriggerTiming::After,
+                                    TriggerEvent::Insert,
+                                    None,
+                                    Some(final_row),
+                                )?;
+                            }
+                        }
+                    } else if eff_stmt.mode == InsertMode::Ignore {
+                        let row_sp = capture_savepoint_snapshot(
+                            &sess.active_tx.as_ref().expect("active tx").state,
+                        );
+                        match sess.insert_single_post_before_row(
+                            &target_db,
+                            &storage_key,
+                            &schema,
+                            new_row,
+                            &view_checks,
+                        ) {
+                            Ok((outcome, final_row)) => {
+                                if first_auto_id.is_none() {
+                                    first_auto_id = outcome.ids.first_auto_id;
+                                }
+                                if outcome.ids.ok_insert_id > 0 {
+                                    ok_insert_id = outcome.ids.ok_insert_id;
+                                }
+                                affected_rows = affected_rows.saturating_add(1);
+                                matched_rows = matched_rows.saturating_add(1);
+                                changed_rows = changed_rows.saturating_add(1);
+                                if !trigs.after_insert.is_empty() {
+                                    let _ = sess.fire_triggers(
+                                        &target_db,
+                                        &trigs.after_insert,
+                                        &schema,
+                                        TriggerTiming::After,
+                                        TriggerEvent::Insert,
+                                        None,
+                                        Some(final_row),
+                                    )?;
+                                }
+                            }
+                            Err(e) if is_ignorable_dml_constraint(&e) => {
+                                sess.restore_savepoint_snapshot(row_sp);
+                                warnings.push(warning_from_error(e));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        let (outcome, final_row) = sess.insert_single_post_before_row(
+                            &target_db,
+                            &storage_key,
+                            &schema,
+                            new_row,
+                            &view_checks,
+                        )?;
+                        if first_auto_id.is_none() {
+                            first_auto_id = outcome.ids.first_auto_id;
+                        }
+                        if outcome.ids.ok_insert_id > 0 {
+                            ok_insert_id = outcome.ids.ok_insert_id;
+                        }
+                        affected_rows = affected_rows.saturating_add(1);
+                        matched_rows = matched_rows.saturating_add(1);
+                        changed_rows = changed_rows.saturating_add(1);
+                        if !trigs.after_insert.is_empty() {
+                            let _ = sess.fire_triggers(
+                                &target_db,
+                                &trigs.after_insert,
+                                &schema,
+                                TriggerTiming::After,
+                                TriggerEvent::Insert,
+                                None,
+                                Some(final_row),
+                            )?;
+                        }
+                    }
+                }
+                Ok(InsertOutcome {
+                    output: QueryOutput::Exec {
+                        matched_rows,
+                        changed_rows,
+                        affected_rows,
+                    },
+                    ids: InsertIds {
+                        first_auto_id,
+                        ok_insert_id,
+                    },
+                    warnings,
+                })
+            })();
+            sess.trigger_stack.active_tables.pop();
+            inner_res
+        })
+    }
+
+    fn restore_savepoint_snapshot(&mut self, sp: SavepointSnapshot) {
+        if let Some(tx) = self.active_tx.as_mut() {
+            match sp {
+                SavepointSnapshot::ReadOnly => tx.state = ActiveTxState::ReadOnly,
+                SavepointSnapshot::InMemory { tables, has_writes } => {
+                    tx.state = ActiveTxState::InMemory { tables, has_writes };
+                }
+                SavepointSnapshot::Persistent(ov_sp) => {
+                    if let ActiveTxState::Persistent { ref mut overlay } = tx.state {
+                        overlay.restore_savepoint(&ov_sp);
+                    }
+                }
+                SavepointSnapshot::Concurrent(wb_sp) => {
+                    if let ActiveTxState::Concurrent(ref mut ctx) = tx.state {
+                        ctx.write_buf.restore_savepoint(&wb_sp);
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_query_body_for_trigger(
+        &mut self,
+        query: &QueryBody<'_>,
+        params: &[Value],
+    ) -> Result<QueryOutput, SqlError> {
+        let needs = self.query_virtual_schema_needs(QueryRef::Body(query));
+        let perf_schema_denied = !self.caller_is_super_or_admin();
+        let perf_tables =
+            (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
+        let info_triggers = self.info_triggers_if_needed(needs.info);
+        let user_filter = UserTableFilter::new(
+            self.account_store.as_ref(),
+            &self.config,
+            needs.info,
+            perf_tables.as_ref(),
+            perf_schema_denied,
+        )
+        .with_info_triggers(info_triggers.as_deref());
+        let db_coll = self.active_database_collation();
+        let now_utc_us = current_utc_datetime_us_precise();
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+            last_insert_id: self.last_insert_id,
+            now_utc_us,
+            active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
+            user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
+            dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: db_coll,
+            spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
+        };
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                if let Some(store) = cat.persistent_store_mut() {
+                    let overlay = self.active_tx.as_ref().and_then(|t| match &t.state {
+                        ActiveTxState::Persistent { overlay } => Some(overlay.as_ref()),
+                        _ => None,
+                    });
+                    let info_tables = build_persistent_info_schema_opt(
+                        needs.info,
+                        store,
+                        overlay,
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                    )?;
+                    let mut qs = QueryStore::Persistent {
+                        store,
+                        overlay,
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                    };
+                    execute_query_body(&mut qs, query, ctx, params)
+                } else {
+                    let (_, views, databases, default_db) =
+                        cat.in_memory_all_parts().expect("in-memory catalog");
+                    let db_colls = cat.in_memory_database_collations();
+                    let tables = match self.active_tx.as_ref().map(|t| &t.state) {
+                        Some(ActiveTxState::InMemory { tables, .. }) => tables,
+                        _ => cat.in_memory_tables().expect("in-memory catalog"),
+                    };
+                    let info_tables = build_in_memory_info_schema_opt(
+                        needs.info,
+                        tables,
+                        Some(views),
+                        databases,
+                        db_colls,
+                        default_db,
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                    );
+                    let mut qs = QueryStore::InMemory {
+                        tables,
+                        views: Some(views),
+                        databases,
+                        default_db,
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                        table_stats: None,
+                    };
+                    execute_query_body(&mut qs, query, ctx, params)
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let mut cat = sc.lock();
+                let write_buf = self.active_tx.as_ref().and_then(|t| match &t.state {
+                    ActiveTxState::Concurrent(c) => Some(&c.write_buf),
+                    _ => None,
+                });
+                let snap = SnapshotReadCtx {
+                    mvcc: sc.mvcc(),
+                    snap_seq: sc.mvcc().visible_seq(),
+                    write_buf,
+                };
+                with_catalog_query_store(
+                    &mut cat,
+                    Some(snap),
+                    needs.info,
+                    Some(user_filter),
+                    Some(ctx),
+                    |qs| execute_query_body(qs, query, ctx, params),
+                )
+            }
+        }
+    }
+
+    fn eval_expr_standalone(
+        &mut self,
+        expr: &Expr<'_>,
+        params: &[Value],
+        context: &str,
+    ) -> Result<Value, SqlError> {
+        let ctx = self.make_eval_ctx();
+        if !expr_has_subquery(expr) {
+            return eval_single_table_expr_with_alias(expr, None, None, None, ctx, params, context)
+                .map(eval_val_to_value);
+        }
+        let needs = self.expr_virtual_schema_needs(expr);
+        let perf_schema_denied = !self.caller_is_super_or_admin();
+        let perf_tables =
+            (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
+        let info_triggers = self.info_triggers_if_needed(needs.info);
+        let user_filter = UserTableFilter::new(
+            self.account_store.as_ref(),
+            &self.config,
+            needs.info,
+            perf_tables.as_ref(),
+            perf_schema_denied,
+        )
+        .with_info_triggers(info_triggers.as_deref());
+        let db_coll = self.active_database_collation();
+        let now_utc_us = current_utc_datetime_us_precise();
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+            last_insert_id: self.last_insert_id,
+            now_utc_us,
+            active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
+            user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
+            dml_target_db: None,
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: db_coll,
+            spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
+        };
+        match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                if let Some(store) = cat.persistent_store_mut() {
+                    let overlay = self.active_tx.as_ref().and_then(|t| match &t.state {
+                        ActiveTxState::Persistent { overlay } => Some(overlay.as_ref()),
+                        _ => None,
+                    });
+                    let info_tables = build_persistent_info_schema_opt(
+                        needs.info,
+                        store,
+                        overlay,
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                    )?;
+                    let mut qs = QueryStore::Persistent {
+                        store,
+                        overlay,
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                    };
+                    eval_scalar_expr_with_store(expr, Some(&mut qs), ctx, params, context)
+                } else {
+                    let (_, views, databases, default_db) =
+                        cat.in_memory_all_parts().expect("in-memory catalog");
+                    let db_colls = cat.in_memory_database_collations();
+                    let tables = match self.active_tx.as_ref().map(|t| &t.state) {
+                        Some(ActiveTxState::InMemory { tables, .. }) => tables,
+                        _ => cat.in_memory_tables().expect("in-memory catalog"),
+                    };
+                    let info_tables = build_in_memory_info_schema_opt(
+                        needs.info,
+                        tables,
+                        Some(views),
+                        databases,
+                        db_colls,
+                        default_db,
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                    );
+                    let mut qs = QueryStore::InMemory {
+                        tables,
+                        views: Some(views),
+                        databases,
+                        default_db,
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                        table_stats: None,
+                    };
+                    eval_scalar_expr_with_store(expr, Some(&mut qs), ctx, params, context)
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let mut cat = sc.lock();
+                let write_buf = self.active_tx.as_ref().and_then(|t| match &t.state {
+                    ActiveTxState::Concurrent(c) => Some(&c.write_buf),
+                    _ => None,
+                });
+                let snap = SnapshotReadCtx {
+                    mvcc: sc.mvcc(),
+                    snap_seq: sc.mvcc().visible_seq(),
+                    write_buf,
+                };
+                with_catalog_query_store(
+                    &mut cat,
+                    Some(snap),
+                    needs.info,
+                    Some(user_filter),
+                    Some(ctx),
+                    |qs| eval_scalar_expr_with_store(expr, Some(qs), ctx, params, context),
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_single_table_matches_in_active_tx(
+        &mut self,
+        storage_key: &str,
+        table_id: u32,
+        target_db: &str,
+        schema: &Arc<TableSchema>,
+        layout_mode: TableLayoutMode,
+        table_display: &str,
+        table_span: Span,
+        alias: Option<&str>,
+        where_clause: Option<&Expr<'_>>,
+        order_by: &[OrderByItem<'_>],
+        resolved_limit: Option<usize>,
+        params: &[Value],
+    ) -> Result<Vec<KeyedRow>, SqlError> {
+        let db_coll = self.active_database_collation();
+        let now_utc_us = current_utc_datetime_us_precise();
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+            last_insert_id: self.last_insert_id,
+            now_utc_us,
+            active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
+            user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
+            dml_target_db: Some(target_db),
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: db_coll,
+            spill_arena: None,
+            trigger_rows: self.active_trigger_ctx.as_ref(),
+        };
+        let needs_info =
+            where_clause.is_some_and(|w| expr_references_info_schema(w, Some(target_db)));
+        let perf_schema_denied = !self.caller_is_super_or_admin();
+        let perf_tables = None;
+        let info_triggers = self.info_triggers_if_needed(needs_info);
+        let uf = UserTableFilter::new(
+            self.account_store.as_ref(),
+            &self.config,
+            needs_info,
+            perf_tables,
+            perf_schema_denied,
+        )
+        .with_info_triggers(info_triggers.as_deref());
+        let mut matched = match &mut self.catalog {
+            CatalogBackend::Owned(cat) => {
+                if let Some(store) = cat.persistent_store_mut() {
+                    let ActiveTxState::Persistent { ref overlay } =
+                        self.active_tx.as_ref().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    collect_dml_matches_persistent(
+                        store,
+                        Some(overlay),
+                        storage_key,
+                        schema,
+                        alias,
+                        where_clause,
+                        ctx,
+                        params,
+                        Some(uf),
+                    )?
+                } else {
+                    let (_, views, databases, default_db) =
+                        cat.in_memory_all_parts().expect("in-memory catalog");
+                    let db_colls = cat.in_memory_database_collations();
+                    let ActiveTxState::InMemory { ref tables, .. } =
+                        self.active_tx.as_ref().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    collect_dml_matches_in_memory(
+                        tables,
+                        Some(views),
+                        databases,
+                        db_colls,
+                        default_db,
+                        storage_key,
+                        table_display,
+                        table_span,
+                        alias,
+                        where_clause,
+                        ctx,
+                        params,
+                        Some(uf),
+                    )?
+                }
+            }
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let lock_timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
+                let has_subq = where_clause.is_some_and(expr_has_subquery);
+                let ActiveTxState::Concurrent(ref mut tx) =
+                    self.active_tx.as_mut().expect("active tx").state
+                else {
+                    unreachable!();
+                };
+                return select_and_lock_dml_rows_concurrent(
+                    tx,
+                    &sc,
+                    table_id,
+                    storage_key,
+                    schema,
+                    alias,
+                    layout_mode,
+                    where_clause,
+                    order_by,
+                    resolved_limit,
+                    has_subq,
+                    ctx,
+                    params,
+                    Some(uf),
+                    LockMode::Exclusive,
+                    lock_timeout,
+                );
+            }
+        };
+        sort_and_limit_dml_rows_with_alias(
+            &mut matched,
+            schema,
+            alias,
+            order_by,
+            resolved_limit,
+            ctx,
+            params,
+        )?;
+        Ok(matched)
+    }
+
+    fn exec_update_with_triggers(
+        &mut self,
+        stmt: &UpdateStmt<'_>,
+        params: &[Value],
+        resolved: ResolvedDmlTriggerTarget,
+    ) -> Result<QueryOutput, SqlError> {
+        let db_ci = resolved.db.to_ascii_lowercase();
+        let tname = resolved.schema.name.clone();
+        let schema = Arc::clone(&resolved.schema);
+        let trigs = Arc::clone(&resolved.triggers);
+        let storage_key = resolved.storage_key.clone();
+        let target_db = resolved.db.clone();
+        let table_id = resolved.table_id;
+        let layout_mode = resolved.layout_mode;
+
+        self.run_in_trigger_atomic_boundary(|sess| {
+            let mut owned_stmt: Option<UpdateStmt<'static>> = None;
+            let view_checks: Vec<(String, String, Expr<'static>)> =
+                if let Some(ref chain) = resolved.view_chain {
+                    let rewritten = rewrite_update_for_view(stmt, chain, None)?;
+                    owned_stmt = Some(rewritten);
+                    chain.view_checks.clone()
+                } else {
+                    Vec::new()
+                };
+            let eff_stmt: &UpdateStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+            let alias = eff_stmt.alias.as_ref().map(|a| a.name.as_ref());
+            let ctx = EvalCtx {
+                dml_target_db: Some(&target_db),
+                ..sess.make_eval_ctx()
+            };
+            for assign in &eff_stmt.assignments {
+                let idx = validate_single_update_assign_target(&schema, alias, assign)?;
+                if schema.columns[idx].is_generated()
+                    && !matches!(assign.value.kind, ExprKind::DefaultVal)
+                {
+                    return Err(SqlError::generated_col_value_not_allowed(
+                        &schema.columns[idx].name,
+                        &schema.name,
+                        Some(assign.value.span),
+                    ));
+                }
+                if !matches!(assign.value.kind, ExprKind::DefaultVal) {
+                    validate_single_table_expr_with_alias(
+                        &assign.value,
+                        Some(&schema),
+                        alias,
+                        ctx,
+                        params,
+                        "field list",
+                    )?;
+                }
+            }
+            let resolved_limit = eff_stmt.limit.map(|l| l.resolve(params)).transpose()?;
+            if resolved_limit == Some(0) {
+                return Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                });
+            }
+            let matched = sess.collect_single_table_matches_in_active_tx(
+                &storage_key,
+                table_id,
+                &target_db,
+                &schema,
+                layout_mode,
+                eff_stmt.table.table_name(),
+                eff_stmt.table.span(),
+                alias,
+                eff_stmt.where_clause.as_ref(),
+                &eff_stmt.order_by,
+                resolved_limit,
+                params,
+            )?;
+
+            sess.trigger_stack
+                .active_tables
+                .push((db_ci.clone(), tname.clone()));
+            let inner = (|| -> Result<QueryOutput, SqlError> {
+                let mut matched_rows = 0u64;
+                let mut changed_rows = 0u64;
+                for (old_ck, old_row) in matched {
+                    let mut new_row = old_row.clone();
+                    let row_ctx = EvalCtx {
+                        dml_target_db: Some(&target_db),
+                        ..sess.make_eval_ctx()
+                    };
+                    for assign in &eff_stmt.assignments {
+                        let (cidx, col_def) = schema
+                            .find_column(assign.column.name.as_ref())
+                            .expect("validated column");
+                        let ev = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+                            resolve_insert_default_eval_value(&schema, cidx, row_ctx)?
+                        } else {
+                            eval_single_table_expr_with_alias(
+                                &assign.value,
+                                Some(&schema),
+                                alias,
+                                Some(&new_row),
+                                row_ctx,
+                                params,
+                                "field list",
+                            )?
+                        };
+                        new_row[cidx] = coerce_for_column(ev, col_def, 1, sess.config.strict_mode)?;
+                    }
+                    if !trigs.before_update.is_empty() {
+                        new_row = sess
+                            .fire_triggers(
+                                &target_db,
+                                &trigs.before_update,
+                                &schema,
+                                TriggerTiming::Before,
+                                TriggerEvent::Update,
+                                Some(old_row.clone()),
+                                Some(new_row),
+                            )?
+                            .expect("UPDATE trigger keeps new_row");
+                    }
+                    let (chg, final_new) = sess.update_single_row_in_active_tx(
+                        &target_db,
+                        &storage_key,
+                        table_id,
+                        &schema,
+                        layout_mode,
+                        old_ck,
+                        old_row.clone(),
+                        new_row,
+                        &view_checks,
+                    )?;
+                    matched_rows = matched_rows.saturating_add(1);
+                    if chg {
+                        changed_rows = changed_rows.saturating_add(1);
+                    }
+                    if !trigs.after_update.is_empty() {
+                        let _ = sess.fire_triggers(
+                            &target_db,
+                            &trigs.after_update,
+                            &schema,
+                            TriggerTiming::After,
+                            TriggerEvent::Update,
+                            Some(old_row),
+                            Some(final_new),
+                        )?;
+                    }
+                }
+                let affected_rows = if sess.config.found_rows {
+                    matched_rows
+                } else {
+                    changed_rows
+                };
+                Ok(QueryOutput::Exec {
+                    matched_rows,
+                    changed_rows,
+                    affected_rows,
+                })
+            })();
+            sess.trigger_stack.active_tables.pop();
+            inner
+        })
+    }
+
+    fn exec_delete_with_triggers(
+        &mut self,
+        stmt: &DeleteStmt<'_>,
+        params: &[Value],
+        resolved: ResolvedDmlTriggerTarget,
+    ) -> Result<QueryOutput, SqlError> {
+        let db_ci = resolved.db.to_ascii_lowercase();
+        let tname = resolved.schema.name.clone();
+        let schema = Arc::clone(&resolved.schema);
+        let trigs = Arc::clone(&resolved.triggers);
+        let storage_key = resolved.storage_key.clone();
+        let target_db = resolved.db.clone();
+        let table_id = resolved.table_id;
+        let layout_mode = resolved.layout_mode;
+
+        self.run_in_trigger_atomic_boundary(|sess| {
+            let mut owned_stmt: Option<DeleteStmt<'static>> = None;
+            if let Some(ref chain) = resolved.view_chain {
+                let rewritten = rewrite_delete_for_view(stmt, chain, None)?;
+                owned_stmt = Some(rewritten);
+            }
+            let eff_stmt: &DeleteStmt<'_> = owned_stmt.as_ref().unwrap_or(stmt);
+            let resolved_limit = eff_stmt.limit.map(|l| l.resolve(params)).transpose()?;
+            if resolved_limit == Some(0) {
+                return Ok(QueryOutput::Exec {
+                    matched_rows: 0,
+                    changed_rows: 0,
+                    affected_rows: 0,
+                });
+            }
+            let matched = sess.collect_single_table_matches_in_active_tx(
+                &storage_key,
+                table_id,
+                &target_db,
+                &schema,
+                layout_mode,
+                eff_stmt.table.table_name(),
+                eff_stmt.table.span(),
+                None,
+                eff_stmt.where_clause.as_ref(),
+                &eff_stmt.order_by,
+                resolved_limit,
+                params,
+            )?;
+
+            sess.trigger_stack
+                .active_tables
+                .push((db_ci.clone(), tname.clone()));
+            let inner = (|| -> Result<QueryOutput, SqlError> {
+                let mut count = 0u64;
+                for (old_ck, old_row) in matched {
+                    if !trigs.before_delete.is_empty() {
+                        let _ = sess.fire_triggers(
+                            &target_db,
+                            &trigs.before_delete,
+                            &schema,
+                            TriggerTiming::Before,
+                            TriggerEvent::Delete,
+                            Some(old_row.clone()),
+                            None,
+                        )?;
+                    }
+                    sess.delete_single_row_in_active_tx(
+                        &storage_key,
+                        table_id,
+                        &schema,
+                        old_ck,
+                        old_row.clone(),
+                    )?;
+                    count = count.saturating_add(1);
+                    if !trigs.after_delete.is_empty() {
+                        let _ = sess.fire_triggers(
+                            &target_db,
+                            &trigs.after_delete,
+                            &schema,
+                            TriggerTiming::After,
+                            TriggerEvent::Delete,
+                            Some(old_row),
+                            None,
+                        )?;
+                    }
+                }
+                Ok(QueryOutput::Exec {
+                    matched_rows: count,
+                    changed_rows: count,
+                    affected_rows: count,
+                })
+            })();
+            sess.trigger_stack.active_tables.pop();
+            inner
+        })
+    }
+
+    fn exec_multi_update_with_triggers(
+        &mut self,
+        stmt: &MultiUpdateStmt<'_>,
+        params: &[Value],
+    ) -> Result<QueryOutput, SqlError> {
+        let needs = self.multi_dml_virtual_schema_needs(
+            &stmt.from,
+            &stmt.joins,
+            &stmt.assignments,
+            stmt.where_clause.as_ref(),
+        );
+
+        self.run_in_trigger_atomic_boundary(|sess| {
+            let perf_schema_denied = !sess.caller_is_super_or_admin();
+            let info_triggers = sess.info_triggers_if_needed(needs.info);
+            let db_coll = sess.active_database_collation();
+            let now_utc_us = current_utc_datetime_us_precise();
+            let deadline = sess.compute_deadline();
+            let uf = UserTableFilter::new(
+                sess.account_store.as_ref(),
+                &sess.config,
+                needs.info,
+                None,
+                perf_schema_denied,
+            )
+            .with_info_triggers(info_triggers.as_deref());
+            let ctx = EvalCtx {
+                config: &sess.config,
+                autocommit: sess.autocommit,
+                cancel_flag: sess.cancel_flag.as_deref(),
+                deadline,
+                last_insert_id: sess.last_insert_id,
+                now_utc_us,
+                active_views: &[],
+                string_wire_params: &sess.active_string_wire_params,
+                user_vars: Some(&sess.user_vars),
+                file_byte_vars: None,
+                dml_target_db: None,
+                live_database: sess.live_database_override.as_ref().map(|o| o.as_deref()),
+                database_collation: db_coll,
+                spill_arena: None,
+                trigger_rows: sess.active_trigger_ctx.as_ref(),
+            };
+            let (planned_rows, active_keys) = match &mut sess.catalog {
+                CatalogBackend::Owned(cat) => {
+                    let eff_default = cat.effective_default_db().to_owned();
+                    if let Some(store) = cat.persistent_store_mut() {
+                        let ActiveTxState::Persistent { ref overlay } =
+                            sess.active_tx.as_ref().expect("active tx").state
+                        else {
+                            unreachable!();
+                        };
+                        let info_tables = build_persistent_info_schema_opt(
+                            needs.info,
+                            store,
+                            Some(overlay),
+                            Some(ctx),
+                            Some(uf),
+                            true,
+                        )?;
+                        let mut slot_rows = Vec::with_capacity(1 + stmt.joins.len());
+                        for tr in
+                            std::iter::once(&stmt.from).chain(stmt.joins.iter().map(|j| &j.table))
+                        {
+                            let r = match &tr.source {
+                                TableSource::Named { schema, name } => resolve_named_slot_key(
+                                    schema.as_ref(),
+                                    name,
+                                    ctx.config.database.as_deref(),
+                                    &overlay.staged_databases,
+                                    &eff_default,
+                                )
+                                .and_then(|k| store.scan_rows_in_tx(Some(overlay), &k).ok()),
+                                _ => None,
+                            };
+                            slot_rows.push(r);
+                        }
+                        let mut qs = QueryStore::Persistent {
+                            store,
+                            overlay: Some(overlay),
+                            snapshot: None,
+                            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), Some(uf)),
+                        };
+                        let (scope, jrows) = eval_keyed_join_with_store(
+                            &mut qs,
+                            None,
+                            &stmt.from,
+                            &stmt.joins,
+                            stmt.where_clause.as_ref(),
+                            &slot_rows,
+                            ctx,
+                            params,
+                        )?;
+                        let targets = resolve_multi_update_targets(
+                            &scope,
+                            &stmt.assignments,
+                            &qs,
+                            ctx,
+                            params,
+                            Some(uf),
+                        )?;
+                        type OwnedMultiUpdateGroup = BTreeMap<
+                            (String, Vec<u8>),
+                            (
+                                String,
+                                Arc<TableSchema>,
+                                TableLayoutMode,
+                                Vec<Value>,
+                                Vec<Value>,
+                            ),
+                        >;
+                        let mut grouped: OwnedMultiUpdateGroup = BTreeMap::new();
+                        let mut keys = Vec::new();
+                        for &(slot_idx, _) in &targets {
+                            let bt = &scope.tables[slot_idx];
+                            let (tdb, _) = split_storage_table_key(&bt.table_name, &eff_default);
+                            keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
+                        }
+                        let mut sq_cache = DmlSubqueryCache::new();
+                        for jr in &jrows {
+                            for (assign_idx, &(slot_idx, col_idx)) in targets.iter().enumerate() {
+                                let Some(ref ck) = jr.keys[slot_idx] else {
+                                    continue;
+                                };
+                                let bt = &scope.tables[slot_idx];
+                                let (tdb, _) =
+                                    split_storage_table_key(&bt.table_name, &eff_default);
+                                let tdb = tdb.to_owned();
+                                let start = bt.col_offset;
+                                let end = start + bt.schema.columns.len();
+                                let entry = grouped
+                                    .entry((bt.table_name.clone(), ck.clone()))
+                                    .or_insert_with(|| {
+                                        keys.push((
+                                            tdb.to_ascii_lowercase(),
+                                            bt.schema.name.clone(),
+                                        ));
+                                        (
+                                            tdb.clone(),
+                                            Arc::new(bt.schema.clone()),
+                                            bt.layout_mode,
+                                            jr.row[start..end].to_vec(),
+                                            jr.row[start..end].to_vec(),
+                                        )
+                                    });
+                                let assign = &stmt.assignments[assign_idx];
+                                let ev = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+                                    resolve_insert_default_eval_value(&entry.1, col_idx, ctx)?
+                                } else {
+                                    eval_multi_table_expr_with_cache(
+                                        &mut qs,
+                                        &assign.value,
+                                        &scope,
+                                        &jr.row,
+                                        ctx,
+                                        params,
+                                        "field list",
+                                        &mut sq_cache,
+                                    )?
+                                };
+                                entry.4[col_idx] = coerce_for_column(
+                                    ev,
+                                    &entry.1.columns[col_idx],
+                                    1,
+                                    sess.config.strict_mode,
+                                )?;
+                            }
+                        }
+                        keys.sort();
+                        keys.dedup();
+                        let rows: Vec<_> = grouped
+                            .into_iter()
+                            .map(|((skey, ck), (tdb, schema, lm, old_r, new_r))| {
+                                (skey, 0u32, tdb, schema, lm, ck, old_r, new_r)
+                            })
+                            .collect();
+                        (rows, keys)
+                    } else {
+                        let (_, views, databases, default_db) =
+                            cat.in_memory_all_parts().expect("in-memory catalog");
+                        let db_colls = cat.in_memory_database_collations();
+                        let ActiveTxState::InMemory { ref tables, .. } =
+                            sess.active_tx.as_ref().expect("active tx").state
+                        else {
+                            unreachable!();
+                        };
+                        let info_tables = build_in_memory_info_schema_opt(
+                            needs.info,
+                            tables,
+                            Some(views),
+                            databases,
+                            db_colls,
+                            default_db,
+                            Some(ctx),
+                            Some(uf),
+                            true,
+                        );
+                        let mut slot_rows = Vec::with_capacity(1 + stmt.joins.len());
+                        for tr in
+                            std::iter::once(&stmt.from).chain(stmt.joins.iter().map(|j| &j.table))
+                        {
+                            let r = match &tr.source {
+                                TableSource::Named { schema, name } => resolve_named_slot_key(
+                                    schema.as_ref(),
+                                    name,
+                                    ctx.config.database.as_deref(),
+                                    databases,
+                                    &eff_default,
+                                )
+                                .and_then(|k| tables.get(&k).map(Table::scan_all_keyed)),
+                                _ => None,
+                            };
+                            slot_rows.push(r);
+                        }
+                        let mut qs = QueryStore::InMemory {
+                            tables,
+                            views: Some(views),
+                            databases,
+                            default_db,
+                            snapshot: None,
+                            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), Some(uf)),
+                            table_stats: None,
+                        };
+                        let (scope, jrows) = eval_keyed_join_with_store(
+                            &mut qs,
+                            None,
+                            &stmt.from,
+                            &stmt.joins,
+                            stmt.where_clause.as_ref(),
+                            &slot_rows,
+                            ctx,
+                            params,
+                        )?;
+                        let targets = resolve_multi_update_targets(
+                            &scope,
+                            &stmt.assignments,
+                            &qs,
+                            ctx,
+                            params,
+                            Some(uf),
+                        )?;
+                        type OwnedMultiUpdateGroup = BTreeMap<
+                            (String, Vec<u8>),
+                            (
+                                String,
+                                Arc<TableSchema>,
+                                TableLayoutMode,
+                                Vec<Value>,
+                                Vec<Value>,
+                            ),
+                        >;
+                        let mut grouped: OwnedMultiUpdateGroup = BTreeMap::new();
+                        let mut keys = Vec::new();
+                        for &(slot_idx, _) in &targets {
+                            let bt = &scope.tables[slot_idx];
+                            let (tdb, _) = split_storage_table_key(&bt.table_name, &eff_default);
+                            keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
+                        }
+                        let mut sq_cache = DmlSubqueryCache::new();
+                        for jr in &jrows {
+                            for (assign_idx, &(slot_idx, col_idx)) in targets.iter().enumerate() {
+                                let Some(ref ck) = jr.keys[slot_idx] else {
+                                    continue;
+                                };
+                                let bt = &scope.tables[slot_idx];
+                                let (tdb, _) =
+                                    split_storage_table_key(&bt.table_name, &eff_default);
+                                let tdb = tdb.to_owned();
+                                let start = bt.col_offset;
+                                let end = start + bt.schema.columns.len();
+                                let entry = grouped
+                                    .entry((bt.table_name.clone(), ck.clone()))
+                                    .or_insert_with(|| {
+                                        keys.push((
+                                            tdb.to_ascii_lowercase(),
+                                            bt.schema.name.clone(),
+                                        ));
+                                        (
+                                            tdb.clone(),
+                                            Arc::new(bt.schema.clone()),
+                                            bt.layout_mode,
+                                            jr.row[start..end].to_vec(),
+                                            jr.row[start..end].to_vec(),
+                                        )
+                                    });
+                                let assign = &stmt.assignments[assign_idx];
+                                let ev = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+                                    resolve_insert_default_eval_value(&entry.1, col_idx, ctx)?
+                                } else {
+                                    eval_multi_table_expr_with_cache(
+                                        &mut qs,
+                                        &assign.value,
+                                        &scope,
+                                        &jr.row,
+                                        ctx,
+                                        params,
+                                        "field list",
+                                        &mut sq_cache,
+                                    )?
+                                };
+                                entry.4[col_idx] = coerce_for_column(
+                                    ev,
+                                    &entry.1.columns[col_idx],
+                                    1,
+                                    sess.config.strict_mode,
+                                )?;
+                            }
+                        }
+                        keys.sort();
+                        keys.dedup();
+                        let rows: Vec<_> = grouped
+                            .into_iter()
+                            .map(|((skey, ck), (tdb, schema, lm, old_r, new_r))| {
+                                (skey, 0u32, tdb, schema, lm, ck, old_r, new_r)
+                            })
+                            .collect();
+                        (rows, keys)
+                    }
+                }
+                CatalogBackend::Shared(sc) => {
+                    let sc = sc.clone();
+                    let ActiveTxState::Concurrent(ref mut tx) =
+                        sess.active_tx.as_mut().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    let mut cat = sc.lock();
+                    tx.observe_staged_epoch(&cat);
+                    let eff_default = cat.effective_default_db().to_owned();
+                    let mut slot_rows = Vec::with_capacity(1 + stmt.joins.len());
+                    let mut slot_tids = Vec::with_capacity(1 + stmt.joins.len());
+                    for tr in std::iter::once(&stmt.from).chain(stmt.joins.iter().map(|j| &j.table))
+                    {
+                        match &tr.source {
+                            TableSource::Named { schema, name } => {
+                                if let Some(k) = resolve_named_slot_key(
+                                    schema.as_ref(),
+                                    name,
+                                    ctx.config.database.as_deref(),
+                                    cat.databases_set(),
+                                    &eff_default,
+                                ) {
+                                    let (tid, lm, sc_tbl) =
+                                        if let Some(st) = cat.persistent_store() {
+                                            st.get_entry(&k).map(|e| {
+                                                (e.table_id, e.layout_mode, e.schema.clone())
+                                            })
+                                        } else {
+                                            cat.in_memory_tables().and_then(|m| m.get(&k)).map(
+                                                |t| (t.table_id, t.layout_mode, t.schema.clone()),
+                                            )
+                                        }
+                                        .ok_or_else(
+                                            || {
+                                                SqlError::unknown_table(
+                                                    name.name.as_ref(),
+                                                    Some(name.span),
+                                                )
+                                            },
+                                        )?;
+                                    let rows = scan_latest_canonical_rows(
+                                        &mut cat,
+                                        &k,
+                                        &sc_tbl,
+                                        lm,
+                                        tid,
+                                        &tx.write_buf,
+                                    )?;
+                                    slot_rows.push(Some(rows));
+                                    slot_tids.push(Some(tid));
+                                } else {
+                                    slot_rows.push(None);
+                                    slot_tids.push(None);
+                                }
+                            }
+                            _ => {
+                                slot_rows.push(None);
+                                slot_tids.push(None);
+                            }
+                        }
+                    }
+                    let snap = SnapshotReadCtx {
+                        mvcc: sc.mvcc(),
+                        snap_seq: sc.mvcc().visible_seq(),
+                        write_buf: Some(&tx.write_buf),
+                    };
+                    with_catalog_query_store(
+                        &mut cat,
+                        Some(snap),
+                        needs.info,
+                        Some(uf),
+                        Some(ctx),
+                        |qs| {
+                            let (scope, jrows) = eval_keyed_join_with_store(
+                                qs,
+                                None,
+                                &stmt.from,
+                                &stmt.joins,
+                                stmt.where_clause.as_ref(),
+                                &slot_rows,
+                                ctx,
+                                params,
+                            )?;
+                            let targets = resolve_multi_update_targets(
+                                &scope,
+                                &stmt.assignments,
+                                qs,
+                                ctx,
+                                params,
+                                Some(uf),
+                            )?;
+                            type SharedMultiUpdateGroup = BTreeMap<
+                                (String, Vec<u8>),
+                                (
+                                    u32,
+                                    String,
+                                    Arc<TableSchema>,
+                                    TableLayoutMode,
+                                    Vec<Value>,
+                                    Vec<Value>,
+                                ),
+                            >;
+                            let mut grouped: SharedMultiUpdateGroup = BTreeMap::new();
+                            let mut keys = Vec::new();
+                            for &(slot_idx, _) in &targets {
+                                let bt = &scope.tables[slot_idx];
+                                let (tdb, _) =
+                                    split_storage_table_key(&bt.table_name, &eff_default);
+                                keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
+                            }
+                            let mut sq_cache = DmlSubqueryCache::new();
+                            for jr in &jrows {
+                                for (assign_idx, &(slot_idx, col_idx)) in targets.iter().enumerate()
+                                {
+                                    let Some(ref ck) = jr.keys[slot_idx] else {
+                                        continue;
+                                    };
+                                    let bt = &scope.tables[slot_idx];
+                                    let tid = slot_tids[slot_idx].unwrap_or(0);
+                                    let (tdb, _) =
+                                        split_storage_table_key(&bt.table_name, &eff_default);
+                                    let tdb = tdb.to_owned();
+                                    let start = bt.col_offset;
+                                    let end = start + bt.schema.columns.len();
+                                    let entry = grouped
+                                        .entry((bt.table_name.clone(), ck.clone()))
+                                        .or_insert_with(|| {
+                                            keys.push((
+                                                tdb.to_ascii_lowercase(),
+                                                bt.schema.name.clone(),
+                                            ));
+                                            (
+                                                tid,
+                                                tdb.clone(),
+                                                Arc::new(bt.schema.clone()),
+                                                bt.layout_mode,
+                                                jr.row[start..end].to_vec(),
+                                                jr.row[start..end].to_vec(),
+                                            )
+                                        });
+                                    let assign = &stmt.assignments[assign_idx];
+                                    let ev = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+                                        resolve_insert_default_eval_value(&entry.2, col_idx, ctx)?
+                                    } else {
+                                        eval_multi_table_expr_with_cache(
+                                            qs,
+                                            &assign.value,
+                                            &scope,
+                                            &jr.row,
+                                            ctx,
+                                            params,
+                                            "field list",
+                                            &mut sq_cache,
+                                        )?
+                                    };
+                                    entry.5[col_idx] = coerce_for_column(
+                                        ev,
+                                        &entry.2.columns[col_idx],
+                                        1,
+                                        sess.config.strict_mode,
+                                    )?;
+                                }
+                            }
+                            keys.sort();
+                            keys.dedup();
+                            let rows: Vec<_> = grouped
+                                .into_iter()
+                                .map(|((skey, ck), (tid, tdb, schema, lm, old_r, new_r))| {
+                                    (skey, tid, tdb, schema, lm, ck, old_r, new_r)
+                                })
+                                .collect();
+                            Ok((rows, keys))
+                        },
+                    )?
+                }
+            };
+
+            for (d, t) in &active_keys {
+                sess.check_trigger_table_not_active(d, t, None)?;
+            }
+            let saved_len = sess.trigger_stack.active_tables.len();
+            sess.trigger_stack.active_tables.extend(active_keys);
+            let inner = (|| -> Result<QueryOutput, SqlError> {
+                let mut matched_rows = 0u64;
+                let mut changed_rows = 0u64;
+                let mut trig_cache: HashMap<(String, String), Arc<TableTriggers>> = HashMap::new();
+                for (skey, tid, tdb, schema, lm, old_ck, old_row, mut new_row) in planned_rows {
+                    let trigs = trig_cache
+                        .entry((tdb.to_ascii_lowercase(), schema.name.clone()))
+                        .or_insert_with(|| {
+                            Arc::new(TableTriggers::from_ordered(sess.with_catalog(|cat| {
+                                cat.table_triggers_ordered(&tdb, &schema.name)
+                            })))
+                        })
+                        .clone();
+                    if !trigs.before_update.is_empty() {
+                        new_row = sess
+                            .fire_triggers(
+                                &tdb,
+                                &trigs.before_update,
+                                &schema,
+                                TriggerTiming::Before,
+                                TriggerEvent::Update,
+                                Some(old_row.clone()),
+                                Some(new_row),
+                            )?
+                            .expect("UPDATE trigger keeps new_row");
+                    }
+                    let (chg, final_new) = sess.update_single_row_in_active_tx(
+                        &tdb,
+                        &skey,
+                        tid,
+                        &schema,
+                        lm,
+                        old_ck,
+                        old_row.clone(),
+                        new_row,
+                        &[],
+                    )?;
+                    matched_rows = matched_rows.saturating_add(1);
+                    if chg {
+                        changed_rows = changed_rows.saturating_add(1);
+                    }
+                    if !trigs.after_update.is_empty() {
+                        let _ = sess.fire_triggers(
+                            &tdb,
+                            &trigs.after_update,
+                            &schema,
+                            TriggerTiming::After,
+                            TriggerEvent::Update,
+                            Some(old_row),
+                            Some(final_new),
+                        )?;
+                    }
+                }
+                let affected_rows = if sess.config.found_rows {
+                    matched_rows
+                } else {
+                    changed_rows
+                };
+                Ok(QueryOutput::Exec {
+                    matched_rows,
+                    changed_rows,
+                    affected_rows,
+                })
+            })();
+            sess.trigger_stack.active_tables.truncate(saved_len);
+            inner
+        })
+    }
+
+    fn exec_multi_delete_with_triggers(
+        &mut self,
+        stmt: &MultiDeleteStmt<'_>,
+        params: &[Value],
+    ) -> Result<QueryOutput, SqlError> {
+        let needs = self.multi_dml_virtual_schema_needs(
+            &stmt.from,
+            &stmt.joins,
+            &[],
+            stmt.where_clause.as_ref(),
+        );
+
+        self.run_in_trigger_atomic_boundary(|sess| {
+            let perf_schema_denied = !sess.caller_is_super_or_admin();
+            let info_triggers = sess.info_triggers_if_needed(needs.info);
+            let db_coll = sess.active_database_collation();
+            let now_utc_us = current_utc_datetime_us_precise();
+            let deadline = sess.compute_deadline();
+            let uf = UserTableFilter::new(
+                sess.account_store.as_ref(),
+                &sess.config,
+                needs.info,
+                None,
+                perf_schema_denied,
+            )
+            .with_info_triggers(info_triggers.as_deref());
+            let ctx = EvalCtx {
+                config: &sess.config,
+                autocommit: sess.autocommit,
+                cancel_flag: sess.cancel_flag.as_deref(),
+                deadline,
+                last_insert_id: sess.last_insert_id,
+                now_utc_us,
+                active_views: &[],
+                string_wire_params: &sess.active_string_wire_params,
+                user_vars: Some(&sess.user_vars),
+                file_byte_vars: None,
+                dml_target_db: None,
+                live_database: sess.live_database_override.as_ref().map(|o| o.as_deref()),
+                database_collation: db_coll,
+                spill_arena: None,
+                trigger_rows: sess.active_trigger_ctx.as_ref(),
+            };
+            let (planned_deletes, active_keys) = match &mut sess.catalog {
+                CatalogBackend::Owned(cat) => {
+                    let eff_default = cat.effective_default_db().to_owned();
+                    let (scope, jrows, target_slots) = if let Some(store) =
+                        cat.persistent_store_mut()
+                    {
+                        let ActiveTxState::Persistent { ref overlay } =
+                            sess.active_tx.as_ref().expect("active tx").state
+                        else {
+                            unreachable!();
+                        };
+                        let info_tables = build_persistent_info_schema_opt(
+                            needs.info,
+                            store,
+                            Some(overlay),
+                            Some(ctx),
+                            Some(uf),
+                            true,
+                        )?;
+                        let mut slot_rows = Vec::with_capacity(1 + stmt.joins.len());
+                        for tr in
+                            std::iter::once(&stmt.from).chain(stmt.joins.iter().map(|j| &j.table))
+                        {
+                            let r = match &tr.source {
+                                TableSource::Named { schema, name } => resolve_named_slot_key(
+                                    schema.as_ref(),
+                                    name,
+                                    ctx.config.database.as_deref(),
+                                    &overlay.staged_databases,
+                                    &eff_default,
+                                )
+                                .and_then(|k| store.scan_rows_in_tx(Some(overlay), &k).ok()),
+                                _ => None,
+                            };
+                            slot_rows.push(r);
+                        }
+                        let mut qs = QueryStore::Persistent {
+                            store,
+                            overlay: Some(overlay),
+                            snapshot: None,
+                            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), Some(uf)),
+                        };
+                        let (scope, jrows) = eval_keyed_join_with_store(
+                            &mut qs,
+                            None,
+                            &stmt.from,
+                            &stmt.joins,
+                            stmt.where_clause.as_ref(),
+                            &slot_rows,
+                            ctx,
+                            params,
+                        )?;
+                        let target_slots = resolve_multi_delete_targets(
+                            &scope,
+                            &stmt.from,
+                            &stmt.joins,
+                            &stmt.targets,
+                            ctx.config.database.as_deref(),
+                        )?;
+                        (scope, jrows, target_slots)
+                    } else {
+                        let (_, views, databases, default_db) =
+                            cat.in_memory_all_parts().expect("in-memory catalog");
+                        let db_colls = cat.in_memory_database_collations();
+                        let ActiveTxState::InMemory { ref tables, .. } =
+                            sess.active_tx.as_ref().expect("active tx").state
+                        else {
+                            unreachable!();
+                        };
+                        let info_tables = build_in_memory_info_schema_opt(
+                            needs.info,
+                            tables,
+                            Some(views),
+                            databases,
+                            db_colls,
+                            default_db,
+                            Some(ctx),
+                            Some(uf),
+                            true,
+                        );
+                        let mut slot_rows = Vec::with_capacity(1 + stmt.joins.len());
+                        for tr in
+                            std::iter::once(&stmt.from).chain(stmt.joins.iter().map(|j| &j.table))
+                        {
+                            let r = match &tr.source {
+                                TableSource::Named { schema, name } => resolve_named_slot_key(
+                                    schema.as_ref(),
+                                    name,
+                                    ctx.config.database.as_deref(),
+                                    databases,
+                                    &eff_default,
+                                )
+                                .and_then(|k| tables.get(&k).map(Table::scan_all_keyed)),
+                                _ => None,
+                            };
+                            slot_rows.push(r);
+                        }
+                        let mut qs = QueryStore::InMemory {
+                            tables,
+                            views: Some(views),
+                            databases,
+                            default_db,
+                            snapshot: None,
+                            virtual_schemas: make_virtual_schemas(info_tables.as_ref(), Some(uf)),
+                            table_stats: None,
+                        };
+                        let (scope, jrows) = eval_keyed_join_with_store(
+                            &mut qs,
+                            None,
+                            &stmt.from,
+                            &stmt.joins,
+                            stmt.where_clause.as_ref(),
+                            &slot_rows,
+                            ctx,
+                            params,
+                        )?;
+                        let target_slots = resolve_multi_delete_targets(
+                            &scope,
+                            &stmt.from,
+                            &stmt.joins,
+                            &stmt.targets,
+                            ctx.config.database.as_deref(),
+                        )?;
+                        (scope, jrows, target_slots)
+                    };
+                    let mut keys = Vec::new();
+                    for &slot_idx in &target_slots {
+                        let bt = &scope.tables[slot_idx];
+                        let (tdb, _) = split_storage_table_key(&bt.table_name, &eff_default);
+                        keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
+                    }
+                    type OwnedMultiDeleteGroup =
+                        BTreeMap<(String, Vec<u8>), (String, Arc<TableSchema>, Vec<Value>)>;
+                    let mut grouped: OwnedMultiDeleteGroup = BTreeMap::new();
+                    for jr in &jrows {
+                        for &slot_idx in &target_slots {
+                            let Some(ref ck) = jr.keys[slot_idx] else {
+                                continue;
+                            };
+                            let bt = &scope.tables[slot_idx];
+                            let (tdb, _) = split_storage_table_key(&bt.table_name, &eff_default);
+                            let tdb = tdb.to_owned();
+                            let start = bt.col_offset;
+                            let end = start + bt.schema.columns.len();
+                            grouped
+                                .entry((bt.table_name.clone(), ck.clone()))
+                                .or_insert_with(|| {
+                                    keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
+                                    (
+                                        tdb,
+                                        Arc::new(bt.schema.clone()),
+                                        jr.row[start..end].to_vec(),
+                                    )
+                                });
+                        }
+                    }
+                    keys.sort();
+                    keys.dedup();
+                    let rows: Vec<_> = grouped
+                        .into_iter()
+                        .map(|((skey, ck), (tdb, schema, old_r))| {
+                            (skey, 0u32, tdb, schema, ck, old_r)
+                        })
+                        .collect();
+                    (rows, keys)
+                }
+                CatalogBackend::Shared(sc) => {
+                    let sc = sc.clone();
+                    let ActiveTxState::Concurrent(ref mut tx) =
+                        sess.active_tx.as_mut().expect("active tx").state
+                    else {
+                        unreachable!();
+                    };
+                    let mut cat = sc.lock();
+                    tx.observe_staged_epoch(&cat);
+                    let eff_default = cat.effective_default_db().to_owned();
+                    let mut slot_rows = Vec::with_capacity(1 + stmt.joins.len());
+                    let mut slot_tids = Vec::with_capacity(1 + stmt.joins.len());
+                    for tr in std::iter::once(&stmt.from).chain(stmt.joins.iter().map(|j| &j.table))
+                    {
+                        match &tr.source {
+                            TableSource::Named { schema, name } => {
+                                if let Some(k) = resolve_named_slot_key(
+                                    schema.as_ref(),
+                                    name,
+                                    ctx.config.database.as_deref(),
+                                    cat.databases_set(),
+                                    &eff_default,
+                                ) {
+                                    let (tid, lm, sc_tbl) =
+                                        if let Some(st) = cat.persistent_store() {
+                                            st.get_entry(&k).map(|e| {
+                                                (e.table_id, e.layout_mode, e.schema.clone())
+                                            })
+                                        } else {
+                                            cat.in_memory_tables().and_then(|m| m.get(&k)).map(
+                                                |t| (t.table_id, t.layout_mode, t.schema.clone()),
+                                            )
+                                        }
+                                        .ok_or_else(
+                                            || {
+                                                SqlError::unknown_table(
+                                                    name.name.as_ref(),
+                                                    Some(name.span),
+                                                )
+                                            },
+                                        )?;
+                                    let rows = scan_latest_canonical_rows(
+                                        &mut cat,
+                                        &k,
+                                        &sc_tbl,
+                                        lm,
+                                        tid,
+                                        &tx.write_buf,
+                                    )?;
+                                    slot_rows.push(Some(rows));
+                                    slot_tids.push(Some(tid));
+                                } else {
+                                    slot_rows.push(None);
+                                    slot_tids.push(None);
+                                }
+                            }
+                            _ => {
+                                slot_rows.push(None);
+                                slot_tids.push(None);
+                            }
+                        }
+                    }
+                    let snap = SnapshotReadCtx {
+                        mvcc: sc.mvcc(),
+                        snap_seq: sc.mvcc().visible_seq(),
+                        write_buf: Some(&tx.write_buf),
+                    };
+                    let (scope, jrows, target_slots) = with_catalog_query_store(
+                        &mut cat,
+                        Some(snap),
+                        needs.info,
+                        Some(uf),
+                        Some(ctx),
+                        |qs| {
+                            let (scope, jrows) = eval_keyed_join_with_store(
+                                qs,
+                                None,
+                                &stmt.from,
+                                &stmt.joins,
+                                stmt.where_clause.as_ref(),
+                                &slot_rows,
+                                ctx,
+                                params,
+                            )?;
+                            let target_slots = resolve_multi_delete_targets(
+                                &scope,
+                                &stmt.from,
+                                &stmt.joins,
+                                &stmt.targets,
+                                ctx.config.database.as_deref(),
+                            )?;
+                            Ok((scope, jrows, target_slots))
+                        },
+                    )?;
+                    let mut keys = Vec::new();
+                    for &slot_idx in &target_slots {
+                        let bt = &scope.tables[slot_idx];
+                        let (tdb, _) = split_storage_table_key(&bt.table_name, &eff_default);
+                        keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
+                    }
+                    type SharedMultiDeleteGroup =
+                        BTreeMap<(String, Vec<u8>), (u32, String, Arc<TableSchema>, Vec<Value>)>;
+                    let mut grouped: SharedMultiDeleteGroup = BTreeMap::new();
+                    for jr in &jrows {
+                        for &slot_idx in &target_slots {
+                            let Some(ref ck) = jr.keys[slot_idx] else {
+                                continue;
+                            };
+                            let bt = &scope.tables[slot_idx];
+                            let tid = slot_tids[slot_idx].unwrap_or(0);
+                            let (tdb, _) = split_storage_table_key(&bt.table_name, &eff_default);
+                            let tdb = tdb.to_owned();
+                            let start = bt.col_offset;
+                            let end = start + bt.schema.columns.len();
+                            grouped
+                                .entry((bt.table_name.clone(), ck.clone()))
+                                .or_insert_with(|| {
+                                    keys.push((tdb.to_ascii_lowercase(), bt.schema.name.clone()));
+                                    (
+                                        tid,
+                                        tdb,
+                                        Arc::new(bt.schema.clone()),
+                                        jr.row[start..end].to_vec(),
+                                    )
+                                });
+                        }
+                    }
+                    keys.sort();
+                    keys.dedup();
+                    let rows: Vec<_> = grouped
+                        .into_iter()
+                        .map(|((skey, ck), (tid, tdb, schema, old_r))| {
+                            (skey, tid, tdb, schema, ck, old_r)
+                        })
+                        .collect();
+                    (rows, keys)
+                }
+            };
+
+            for (d, t) in &active_keys {
+                sess.check_trigger_table_not_active(d, t, None)?;
+            }
+            let saved_len = sess.trigger_stack.active_tables.len();
+            sess.trigger_stack.active_tables.extend(active_keys);
+            let inner = (|| -> Result<QueryOutput, SqlError> {
+                let mut count = 0u64;
+                let mut trig_cache: HashMap<(String, String), Arc<TableTriggers>> = HashMap::new();
+                for (skey, tid, tdb, schema, old_ck, old_row) in planned_deletes {
+                    let trigs = trig_cache
+                        .entry((tdb.to_ascii_lowercase(), schema.name.clone()))
+                        .or_insert_with(|| {
+                            Arc::new(TableTriggers::from_ordered(sess.with_catalog(|cat| {
+                                cat.table_triggers_ordered(&tdb, &schema.name)
+                            })))
+                        })
+                        .clone();
+                    if !trigs.before_delete.is_empty() {
+                        let _ = sess.fire_triggers(
+                            &tdb,
+                            &trigs.before_delete,
+                            &schema,
+                            TriggerTiming::Before,
+                            TriggerEvent::Delete,
+                            Some(old_row.clone()),
+                            None,
+                        )?;
+                    }
+                    sess.delete_single_row_in_active_tx(
+                        &skey,
+                        tid,
+                        &schema,
+                        old_ck,
+                        old_row.clone(),
+                    )?;
+                    count = count.saturating_add(1);
+                    if !trigs.after_delete.is_empty() {
+                        let _ = sess.fire_triggers(
+                            &tdb,
+                            &trigs.after_delete,
+                            &schema,
+                            TriggerTiming::After,
+                            TriggerEvent::Delete,
+                            Some(old_row),
+                            None,
+                        )?;
+                    }
+                }
+                Ok(QueryOutput::Exec {
+                    matched_rows: count,
+                    changed_rows: count,
+                    affected_rows: count,
+                })
+            })();
+            sess.trigger_stack.active_tables.truncate(saved_len);
+            inner
+        })
+    }
 }
 
 #[cfg(test)]

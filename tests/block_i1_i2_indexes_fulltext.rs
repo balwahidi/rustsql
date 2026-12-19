@@ -905,7 +905,7 @@ fn catalog_v10_to_v11_upgrade_preserves_data() {
         s.flush().unwrap();
     }
 
-    // Downgrade persisted catalog page from V11 -> authentic V10.
+    // Downgrade persisted catalog page from V12 -> authentic V10.
     {
         let db_path = dir.path().join(DB_FILE_NAME);
         let mut f = OpenOptions::new()
@@ -925,7 +925,7 @@ fn catalog_v10_to_v11_upgrade_preserves_data() {
         let mut hdr = PageHeader::decode(&cat_page, cat_pid).unwrap();
         let old_len = hdr.aux0 as usize;
         let payload = &cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
-        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 11);
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 12);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes());
 
         let v10_len = old_len - 4;

@@ -102,6 +102,11 @@ pub enum Statement<'a> {
         if_exists: bool,
         views: Vec<QualifiedTable<'a>>,
     },
+    CreateTrigger(Box<CreateTriggerStmt<'a>>),
+    DropTrigger {
+        if_exists: bool,
+        name: QualifiedTable<'a>,
+    },
     CreateIndex(CreateIndexStmt<'a>),
     DropIndex(DropIndexStmt<'a>),
     Insert(Box<InsertStmt<'a>>),
@@ -113,6 +118,12 @@ pub enum Statement<'a> {
     ShowWarnings,
     ShowCreateTable(QualifiedTable<'a>),
     ShowCreateView(QualifiedTable<'a>),
+    ShowCreateTrigger(QualifiedTable<'a>),
+    ShowTriggers {
+        database: Option<Ident<'a>>,
+        like: Option<Cow<'a, str>>,
+        where_clause: Option<Box<Expr<'a>>>,
+    },
     ShowCreateDatabase(Ident<'a>),
     ShowCollation {
         like: Option<Cow<'a, str>>,
@@ -257,6 +268,7 @@ pub enum PrivilegeKind {
     GrantOption,
     Usage,
     Super,
+    Trigger,
     All,
 }
 
@@ -660,6 +672,100 @@ pub struct CreateViewStmt<'a> {
     pub definition_sql: Cow<'a, str>,
     pub check_option: ViewCheckOption,
     pub temptable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    Before,
+    After,
+}
+
+impl TriggerTiming {
+    pub const fn as_sql_str(self) -> &'static str {
+        match self {
+            Self::Before => "BEFORE",
+            Self::After => "AFTER",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerEvent {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl TriggerEvent {
+    pub const fn as_sql_str(self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerOrder<'a> {
+    Follows(Ident<'a>),
+    Precedes(Ident<'a>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerDefiner<'a> {
+    CurrentUser,
+    User(UserSpec<'a>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerSetTarget<'a> {
+    New {
+        column: Ident<'a>,
+        value: Expr<'a>,
+        span: Span,
+    },
+    Old {
+        column: Ident<'a>,
+        span: Span,
+    },
+    UserVar {
+        name: Cow<'a, str>,
+        value: Expr<'a>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum TriggerStmt<'a> {
+    Set(Vec<TriggerSetTarget<'a>>),
+    If {
+        branches: Vec<(Expr<'a>, Vec<TriggerStmt<'a>>)>,
+        else_body: Vec<TriggerStmt<'a>>,
+        span: Span,
+    },
+    Signal {
+        sqlstate: Cow<'a, str>,
+        message_text: Option<Expr<'a>>,
+        mysql_errno: Option<Expr<'a>>,
+        span: Span,
+    },
+    Dml(Box<Statement<'a>>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateTriggerStmt<'a> {
+    pub definer: Option<TriggerDefiner<'a>>,
+    pub if_not_exists: bool,
+    pub name: QualifiedTable<'a>,
+    pub timing: TriggerTiming,
+    pub event: TriggerEvent,
+    pub table: QualifiedTable<'a>,
+    pub order: Option<TriggerOrder<'a>>,
+    pub body: Vec<TriggerStmt<'a>>,
+    pub body_sql: Cow<'a, str>,
     pub span: Span,
 }
 
@@ -1422,6 +1528,108 @@ impl CreateViewStmt<'_> {
     }
 }
 
+impl TriggerOrder<'_> {
+    pub fn into_owned(self) -> TriggerOrder<'static> {
+        match self {
+            Self::Follows(id) => TriggerOrder::Follows(id.into_owned()),
+            Self::Precedes(id) => TriggerOrder::Precedes(id.into_owned()),
+        }
+    }
+}
+
+impl TriggerDefiner<'_> {
+    pub fn into_owned(self) -> TriggerDefiner<'static> {
+        match self {
+            Self::CurrentUser => TriggerDefiner::CurrentUser,
+            Self::User(u) => TriggerDefiner::User(u.into_owned()),
+        }
+    }
+}
+
+impl TriggerSetTarget<'_> {
+    pub fn into_owned(self) -> TriggerSetTarget<'static> {
+        match self {
+            Self::New {
+                column,
+                value,
+                span,
+            } => TriggerSetTarget::New {
+                column: column.into_owned(),
+                value: value.into_owned(),
+                span,
+            },
+            Self::Old { column, span } => TriggerSetTarget::Old {
+                column: column.into_owned(),
+                span,
+            },
+            Self::UserVar { name, value, span } => TriggerSetTarget::UserVar {
+                name: cow_into_owned(name),
+                value: value.into_owned(),
+                span,
+            },
+        }
+    }
+}
+
+impl TriggerStmt<'_> {
+    pub fn into_owned(self) -> TriggerStmt<'static> {
+        match self {
+            Self::Set(items) => TriggerStmt::Set(
+                items
+                    .into_iter()
+                    .map(TriggerSetTarget::into_owned)
+                    .collect(),
+            ),
+            Self::If {
+                branches,
+                else_body,
+                span,
+            } => TriggerStmt::If {
+                branches: branches
+                    .into_iter()
+                    .map(|(cond, stmts)| {
+                        (
+                            cond.into_owned(),
+                            stmts.into_iter().map(TriggerStmt::into_owned).collect(),
+                        )
+                    })
+                    .collect(),
+                else_body: else_body.into_iter().map(TriggerStmt::into_owned).collect(),
+                span,
+            },
+            Self::Signal {
+                sqlstate,
+                message_text,
+                mysql_errno,
+                span,
+            } => TriggerStmt::Signal {
+                sqlstate: cow_into_owned(sqlstate),
+                message_text: message_text.map(Expr::into_owned),
+                mysql_errno: mysql_errno.map(Expr::into_owned),
+                span,
+            },
+            Self::Dml(stmt) => TriggerStmt::Dml(Box::new(stmt.into_owned())),
+        }
+    }
+}
+
+impl CreateTriggerStmt<'_> {
+    pub fn into_owned(self) -> CreateTriggerStmt<'static> {
+        CreateTriggerStmt {
+            definer: self.definer.map(TriggerDefiner::into_owned),
+            if_not_exists: self.if_not_exists,
+            name: self.name.into_owned(),
+            timing: self.timing,
+            event: self.event,
+            table: self.table.into_owned(),
+            order: self.order.map(TriggerOrder::into_owned),
+            body: self.body.into_iter().map(TriggerStmt::into_owned).collect(),
+            body_sql: cow_into_owned(self.body_sql),
+            span: self.span,
+        }
+    }
+}
+
 impl CheckConstraintAst<'_> {
     pub fn into_owned(self) -> CheckConstraintAst<'static> {
         CheckConstraintAst {
@@ -2098,6 +2306,11 @@ impl Statement<'_> {
                 if_exists,
                 views: views.into_iter().map(QualifiedTable::into_owned).collect(),
             },
+            Self::CreateTrigger(t) => Statement::CreateTrigger(Box::new(t.into_owned())),
+            Self::DropTrigger { if_exists, name } => Statement::DropTrigger {
+                if_exists,
+                name: name.into_owned(),
+            },
             Self::CreateIndex(i) => Statement::CreateIndex(i.into_owned()),
             Self::DropIndex(i) => Statement::DropIndex(i.into_owned()),
             Self::Insert(i) => Statement::Insert(Box::new(i.into_owned())),
@@ -2109,6 +2322,16 @@ impl Statement<'_> {
             Self::ShowWarnings => Statement::ShowWarnings,
             Self::ShowCreateTable(t) => Statement::ShowCreateTable(t.into_owned()),
             Self::ShowCreateView(t) => Statement::ShowCreateView(t.into_owned()),
+            Self::ShowCreateTrigger(t) => Statement::ShowCreateTrigger(t.into_owned()),
+            Self::ShowTriggers {
+                database,
+                like,
+                where_clause,
+            } => Statement::ShowTriggers {
+                database: database.map(Ident::into_owned),
+                like: opt_cow_into_owned(like),
+                where_clause: where_clause.map(|e| Box::new(e.into_owned())),
+            },
             Self::ShowCreateDatabase(d) => Statement::ShowCreateDatabase(d.into_owned()),
             Self::ShowCollation { like } => Statement::ShowCollation {
                 like: opt_cow_into_owned(like),

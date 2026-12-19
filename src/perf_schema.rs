@@ -33,6 +33,7 @@ pub const INFO_SCHEMA_TABLES: &[&str] = &[
     "STATISTICS",
     "TABLES",
     "TABLE_CONSTRAINTS",
+    "TRIGGERS",
     "VIEWS",
 ];
 
@@ -935,7 +936,7 @@ mod tests {
 
     #[test]
     fn canonical_table_lists_are_sorted_and_complete() {
-        assert_eq!(INFO_SCHEMA_TABLES.len(), 13);
+        assert_eq!(INFO_SCHEMA_TABLES.len(), 14);
         assert!(INFO_SCHEMA_TABLES.windows(2).all(|w| w[0] < w[1]));
 
         assert_eq!(PERF_SCHEMA_TABLES.len(), 7);

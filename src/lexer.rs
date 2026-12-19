@@ -1086,11 +1086,108 @@ fn take_next_statement_inner(
     no_backslash_escapes: bool,
     preserve_comment_only: bool,
 ) -> Option<(&str, &str)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HeaderState {
+        Start,
+        AfterCreate,
+        InTriggerHeader,
+        AfterFor,
+        AfterForEach,
+        AfterForEachRow,
+        NotTrigger,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockKind {
+        Begin,
+        If,
+        Case,
+    }
+    fn next_word_is_eq_ci(bytes: &[u8], start: usize, kw: &[u8]) -> bool {
+        let mut j = start;
+        let len = bytes.len();
+        while j < len {
+            let b = bytes[j];
+            if b.is_ascii_whitespace() {
+                j += 1;
+            } else if b == b'#' {
+                j += 1;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+            } else if b == b'-' && j + 1 < len && bytes[j + 1] == b'-' {
+                if bytes.get(j + 2).is_none_or(|&n| n <= 0x20) {
+                    j += 2;
+                    while j < len && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                } else {
+                    break;
+                }
+            } else if b == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                j += 2;
+                while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                    j += 1;
+                }
+                j = (j + 2).min(len);
+            } else {
+                break;
+            }
+        }
+        let end = j + kw.len();
+        if end > len {
+            return false;
+        }
+        if !bytes[j..end].eq_ignore_ascii_case(kw) {
+            return false;
+        }
+        bytes
+            .get(end)
+            .is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$'))
+    }
+    fn next_sig_byte(bytes: &[u8], start: usize) -> Option<u8> {
+        let mut j = start;
+        let len = bytes.len();
+        while j < len {
+            let b = bytes[j];
+            if b.is_ascii_whitespace() {
+                j += 1;
+            } else if b == b'#' {
+                j += 1;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+            } else if b == b'-' && j + 1 < len && bytes[j + 1] == b'-' {
+                if bytes.get(j + 2).is_none_or(|&n| n <= 0x20) {
+                    j += 2;
+                    while j < len && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                } else {
+                    return Some(b);
+                }
+            } else if b == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                j += 2;
+                while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                    j += 1;
+                }
+                j = (j + 2).min(len);
+            } else {
+                return Some(b);
+            }
+        }
+        None
+    }
+
     let bytes = remaining.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut has_content = false;
     let mut saw_comment = false;
+    let mut header_state = HeaderState::Start;
+    let mut saw_trigger_kw = false;
+    let mut blocks: Vec<BlockKind> = Vec::new();
+    let mut at_stmt_start = false;
+    let mut skip_next_if_after_end = false;
 
     while i < len {
         let b = bytes[i];
@@ -1099,6 +1196,11 @@ fn take_next_statement_inner(
                 i += 1;
             }
             b';' => {
+                if !blocks.is_empty() {
+                    at_stmt_start = true;
+                    i += 1;
+                    continue;
+                }
                 let stmt = if has_content || (preserve_comment_only && saw_comment) {
                     remaining[..i].trim()
                 } else {
@@ -1241,7 +1343,139 @@ fn take_next_statement_inner(
             }
             _ => {
                 has_content = true;
-                i += 1;
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let word_start = i;
+                    i += 1;
+                    while i < len
+                        && (bytes[i].is_ascii_alphanumeric()
+                            || bytes[i] == b'_'
+                            || bytes[i] == b'$')
+                    {
+                        i += 1;
+                    }
+                    let word = &bytes[word_start..i];
+                    if !blocks.is_empty() {
+                        if skip_next_if_after_end {
+                            skip_next_if_after_end = false;
+                            if word.eq_ignore_ascii_case(b"IF") {
+                                continue;
+                            }
+                        }
+                        if word.eq_ignore_ascii_case(b"END") {
+                            if next_word_is_eq_ci(bytes, i, b"IF") {
+                                skip_next_if_after_end = true;
+                                if let Some(pos) = blocks.iter().rposition(|&k| k == BlockKind::If)
+                                {
+                                    blocks.truncate(pos);
+                                }
+                                at_stmt_start = false;
+                            } else if let Some(top) = blocks.last().copied() {
+                                if top == BlockKind::Case || top == BlockKind::Begin {
+                                    blocks.pop();
+                                } else if let Some(pos) = blocks
+                                    .iter()
+                                    .rposition(|&k| k == BlockKind::Case || k == BlockKind::Begin)
+                                {
+                                    blocks.truncate(pos);
+                                }
+                                at_stmt_start = false;
+                            }
+                        } else if word.eq_ignore_ascii_case(b"CASE") {
+                            blocks.push(BlockKind::Case);
+                            at_stmt_start = false;
+                        } else if word.eq_ignore_ascii_case(b"BEGIN") {
+                            if at_stmt_start && next_sig_byte(bytes, i) != Some(b';') {
+                                blocks.push(BlockKind::Begin);
+                                at_stmt_start = true;
+                            } else {
+                                at_stmt_start = false;
+                            }
+                        } else if word.eq_ignore_ascii_case(b"IF") && at_stmt_start {
+                            blocks.push(BlockKind::If);
+                            at_stmt_start = false;
+                        } else if word.eq_ignore_ascii_case(b"THEN")
+                            || word.eq_ignore_ascii_case(b"ELSE")
+                        {
+                            if blocks.last() == Some(&BlockKind::If) {
+                                at_stmt_start = true;
+                            }
+                        } else {
+                            at_stmt_start = false;
+                        }
+                    } else {
+                        match header_state {
+                            HeaderState::Start => {
+                                if word.eq_ignore_ascii_case(b"CREATE") {
+                                    header_state = HeaderState::AfterCreate;
+                                } else {
+                                    header_state = HeaderState::NotTrigger;
+                                }
+                            }
+                            HeaderState::AfterCreate => {
+                                if word.eq_ignore_ascii_case(b"TRIGGER") {
+                                    saw_trigger_kw = true;
+                                    header_state = HeaderState::InTriggerHeader;
+                                } else if word.eq_ignore_ascii_case(b"DEFINER") {
+                                    header_state = HeaderState::InTriggerHeader;
+                                } else {
+                                    header_state = HeaderState::NotTrigger;
+                                }
+                            }
+                            HeaderState::InTriggerHeader => {
+                                if word.eq_ignore_ascii_case(b"TRIGGER") {
+                                    saw_trigger_kw = true;
+                                } else if !saw_trigger_kw
+                                    && (word.eq_ignore_ascii_case(b"VIEW")
+                                        || word.eq_ignore_ascii_case(b"TABLE")
+                                        || word.eq_ignore_ascii_case(b"INDEX")
+                                        || word.eq_ignore_ascii_case(b"DATABASE")
+                                        || word.eq_ignore_ascii_case(b"SCHEMA")
+                                        || word.eq_ignore_ascii_case(b"USER"))
+                                {
+                                    header_state = HeaderState::NotTrigger;
+                                } else if saw_trigger_kw && word.eq_ignore_ascii_case(b"FOR") {
+                                    header_state = HeaderState::AfterFor;
+                                }
+                            }
+                            HeaderState::AfterFor => {
+                                if word.eq_ignore_ascii_case(b"EACH") {
+                                    header_state = HeaderState::AfterForEach;
+                                } else {
+                                    header_state = HeaderState::InTriggerHeader;
+                                }
+                            }
+                            HeaderState::AfterForEach => {
+                                if word.eq_ignore_ascii_case(b"ROW") {
+                                    header_state = HeaderState::AfterForEachRow;
+                                } else {
+                                    header_state = HeaderState::InTriggerHeader;
+                                }
+                            }
+                            HeaderState::AfterForEachRow => {
+                                if word.eq_ignore_ascii_case(b"BEGIN") {
+                                    blocks.push(BlockKind::Begin);
+                                    at_stmt_start = true;
+                                } else if word.eq_ignore_ascii_case(b"FOLLOWS")
+                                    || word.eq_ignore_ascii_case(b"PRECEDES")
+                                {
+                                    // Stay in AfterForEachRow so `FOLLOWS other BEGIN ... END` works.
+                                } else if next_word_is_eq_ci(bytes, i, b"BEGIN") {
+                                    // Trigger name after FOLLOWS/PRECEDES followed by BEGIN.
+                                } else {
+                                    // Single-statement trigger body or still scanning trigger name.
+                                    header_state = HeaderState::NotTrigger;
+                                }
+                            }
+                            HeaderState::NotTrigger => {}
+                        }
+                    }
+                } else {
+                    if !blocks.is_empty() && b != b'(' {
+                        // Only wait for stmt start if still waiting; non-word tokens end stmt start.
+                        at_stmt_start = false;
+                    }
+                    i += 1;
+                }
             }
         }
     }

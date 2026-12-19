@@ -927,9 +927,9 @@ mod tests {
         let opts = default_opts();
         let err =
             for_each_load_data_row(b"a\tb\tc\n", &opts, None, 2, 100, |_, _| Ok(())).unwrap_err();
-        assert_eq!((err.errno, err.sqlstate), (1153, "42000"));
+        assert_eq!((err.errno, err.sqlstate.as_ref()), (1153, "42000"));
         let err =
             for_each_load_data_row(b"1\n2\n3\n", &opts, None, 10, 2, |_, _| Ok(())).unwrap_err();
-        assert_eq!((err.errno, err.sqlstate), (1153, "42000"));
+        assert_eq!((err.errno, err.sqlstate.as_ref()), (1153, "42000"));
     }
 }

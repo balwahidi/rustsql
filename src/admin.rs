@@ -1855,6 +1855,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             live_database: None,
             database_collation: catalog.database_collation(&sim_db),
             spill_arena: None,
+            trigger_rows: None,
         };
 
         let step: Result<MigrationPreview, SqlError> = match action {
@@ -7280,6 +7281,32 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
         }
     }
 
+    // Export triggers AFTER tables, rows, deferred FKs, and views, grouped by DB and ordered by
+    // (table_name, timing, event, action_order) so FOLLOWS/PRECEDES order is preserved identically.
+    let mut triggers: Vec<(String, crate::catalog::TriggerDef)> = catalog.triggers_entries_cloned();
+    if !triggers.is_empty() {
+        triggers.sort_by(|(ka, ta), (kb, tb)| {
+            let (dba, _) = split_storage_table_key(ka, &eff_default);
+            let (dbb, _) = split_storage_table_key(kb, &eff_default);
+            dba.cmp(dbb)
+                .then_with(|| ta.table_name.cmp(&tb.table_name))
+                .then_with(|| (ta.timing as u8).cmp(&(tb.timing as u8)))
+                .then_with(|| (ta.event as u8).cmp(&(tb.event as u8)))
+                .then_with(|| ta.action_order.cmp(&tb.action_order))
+                .then_with(|| ta.name.cmp(&tb.name))
+        });
+        for (tk, trig) in &triggers {
+            let (tdb, _) = split_storage_table_key(tk, &eff_default);
+            if is_multi_db && active_db.as_deref() != Some(tdb) {
+                let _ = writeln!(out, "\nUSE {};", quote_ident(tdb));
+                active_db = Some(tdb.to_owned());
+            }
+            out.push('\n');
+            out.push_str(&trig.render_create_trigger_ddl());
+            out.push_str(";\n");
+        }
+    }
+
     Ok(out)
 }
 
@@ -7494,7 +7521,18 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
             }
             if paren_depth == 0 {
                 match tok.word.as_str() {
-                    "TRIGGER" | "PROCEDURE" | "FUNCTION" | "EVENT" => {
+                    "TRIGGER" if first == "ALTER" => {
+                        out.push(UnsupportedClause {
+                            line: tok.line,
+                            clause: tok.word.clone(),
+                            detail: format!(
+                                "Stored object / DDL clause '{}' is not supported in RustSQL",
+                                tok.word
+                            ),
+                        });
+                        break;
+                    }
+                    "PROCEDURE" | "FUNCTION" | "EVENT" => {
                         out.push(UnsupportedClause {
                             line: tok.line,
                             clause: tok.word.clone(),

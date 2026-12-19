@@ -11,8 +11,8 @@ use crate::ast::{
     AggFunc, BinaryOp, CastType, ColumnRefAst, CteDef, ExplainFormat, ExplainOptions, Expr,
     ExprKind, FulltextMode, Ident, IntervalUnit, JoinClause, JoinType, OrderByItem, QueryBody,
     SelectProjectionItem, SelectStmt, SetOpKind, SetOpQuery, SortDirection, SubqueryQuantifier,
-    SysVarScope, TableRef, TableSource, WindowFrame, WindowFrameBound, WindowFrameOffset,
-    WindowFrameUnit, WindowFunc,
+    SysVarScope, TableRef, TableSource, TriggerEvent, TriggerTiming, WindowFrame, WindowFrameBound,
+    WindowFrameOffset, WindowFrameUnit, WindowFunc,
 };
 use crate::catalog::{
     ColumnDef, DEFAULT_DATABASE, IndexDef, IndexKeyPart, Table, TableSchema, ViewDef,
@@ -67,6 +67,76 @@ use crate::types::{
     truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
+/// Active trigger `NEW`/`OLD` row binding carried on `EvalCtx` during trigger validation and
+/// execution.
+#[derive(Debug, Clone)]
+pub struct TriggerRowCtx {
+    pub schema: Arc<TableSchema>,
+    pub timing: TriggerTiming,
+    pub event: TriggerEvent,
+    pub old_row: Option<Vec<Value>>,
+    pub new_row: Option<Vec<Value>>,
+}
+
+impl TriggerRowCtx {
+    /// Returns `Some(is_new)` when `table` names the pseudo-row `NEW` or `OLD`.
+    #[inline]
+    pub fn classify_pseudo_row(table: &Ident<'_>) -> Option<bool> {
+        if table.name.eq_ignore_ascii_case("NEW") {
+            Some(true)
+        } else if table.name.eq_ignore_ascii_case("OLD") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn resolve_col_def(
+        &self,
+        table: &Ident<'_>,
+        column: &Ident<'_>,
+        context: &str,
+    ) -> Result<Option<(usize, &ColumnDef)>, SqlError> {
+        let Some(is_new) = Self::classify_pseudo_row(table) else {
+            return Ok(None);
+        };
+        if is_new && self.event == TriggerEvent::Delete {
+            return Err(SqlError::trigger_no_row("NEW", "DELETE", Some(column.span)));
+        }
+        if !is_new && self.event == TriggerEvent::Insert {
+            return Err(SqlError::trigger_no_row("OLD", "INSERT", Some(column.span)));
+        }
+        let Some((idx, col)) = self.schema.find_column(column.name.as_ref()) else {
+            return Err(SqlError::unknown_column(
+                &format!("{}.{}", table.name, column.name),
+                context,
+                Some(column.span),
+            ));
+        };
+        Ok(Some((idx, col)))
+    }
+
+    pub fn resolve_value(
+        &self,
+        table: &Ident<'_>,
+        column: &Ident<'_>,
+        context: &str,
+    ) -> Result<Option<&Value>, SqlError> {
+        let Some(is_new) = Self::classify_pseudo_row(table) else {
+            return Ok(None);
+        };
+        let Some((idx, _)) = self.resolve_col_def(table, column, context)? else {
+            return Ok(None);
+        };
+        let row = if is_new {
+            self.new_row.as_deref()
+        } else {
+            self.old_row.as_deref()
+        };
+        Ok(row.and_then(|r| r.get(idx)))
+    }
+}
+
 /// Read-only execution context carrying session flags and session-scoped user variables.
 #[derive(Debug, Clone, Copy)]
 pub struct EvalCtx<'a> {
@@ -92,6 +162,8 @@ pub struct EvalCtx<'a> {
     pub database_collation: Collation,
     /// Block Q2: optional per-query bounded disk-spill arena (`None` disables spilling).
     pub spill_arena: Option<&'a SpillArena>,
+    /// Block M1: optional active trigger `NEW`/`OLD` pseudo-row binding.
+    pub trigger_rows: Option<&'a TriggerRowCtx>,
 }
 
 #[inline]
@@ -8236,6 +8308,13 @@ fn validate_expr_full(
                         {
                             return Ok(());
                         }
+                        if col_schema.is_none()
+                            && let Some(t_ident) = table
+                            && let Some(tr) = ctx.trigger_rows
+                            && tr.resolve_col_def(t_ident, column, context)?.is_some()
+                        {
+                            return Ok(());
+                        }
                         return Err(inner_err);
                     }
                 }
@@ -8244,6 +8323,13 @@ fn validate_expr_full(
                 && out
                     .resolve_column_type(col_schema.as_deref(), table.as_ref(), column, context)?
                     .is_some()
+            {
+                return Ok(());
+            }
+            if col_schema.is_none()
+                && let Some(t_ident) = table
+                && let Some(tr) = ctx.trigger_rows
+                && tr.resolve_col_def(t_ident, column, context)?.is_some()
             {
                 return Ok(());
             }
@@ -9500,6 +9586,14 @@ fn infer_expr_type(
                         {
                             return Ok(found);
                         }
+                        if schema.is_none()
+                            && let Some(t_ident) = table
+                            && let Some(tr) = ctx.trigger_rows
+                            && let Some((_, col)) =
+                                tr.resolve_col_def(t_ident, column, "field list")?
+                        {
+                            return Ok((col.col_type, col.not_null));
+                        }
                         return Err(inner_err);
                     }
                 }
@@ -9513,6 +9607,13 @@ fn infer_expr_type(
                 )?
             {
                 return Ok(found);
+            }
+            if schema.is_none()
+                && let Some(t_ident) = table
+                && let Some(tr) = ctx.trigger_rows
+                && let Some((_, col)) = tr.resolve_col_def(t_ident, column, "field list")?
+            {
+                return Ok((col.col_type, col.not_null));
             }
             let display = format_qualified_col(schema.as_deref(), table.as_ref(), column);
             Err(SqlError::unknown_column(
@@ -10514,6 +10615,12 @@ fn infer_expr_collation(
                         &sc.coalesced_cols[cc_idx],
                     )),
                 }
+            } else if schema.is_none()
+                && let Some(t_ident) = table
+                && let Some(tr) = ctx.trigger_rows
+                && let Ok(Some((_, col))) = tr.resolve_col_def(t_ident, column, "expression")
+            {
+                Ok(col_def_derived_collation(col))
             } else {
                 Ok(conn_coercible)
             }
@@ -15926,6 +16033,13 @@ fn eval_expr_with_upsert<'a>(
                                 OuterValLookup::NotFound => {}
                             }
                         }
+                        if schema.is_none()
+                            && let Some(t_ident) = table
+                            && let Some(tr) = ctx.trigger_rows
+                            && let Some(val) = tr.resolve_value(t_ident, column, context)?
+                        {
+                            return Ok(value_to_eval(val).into_owned());
+                        }
                         return Err(inner_err);
                     }
                 }
@@ -15936,6 +16050,13 @@ fn eval_expr_with_upsert<'a>(
                     OuterValLookup::FoundNull => return Ok(EvalValue::Null),
                     OuterValLookup::NotFound => {}
                 }
+            }
+            if schema.is_none()
+                && let Some(t_ident) = table
+                && let Some(tr) = ctx.trigger_rows
+                && let Some(val) = tr.resolve_value(t_ident, column, context)?
+            {
+                return Ok(value_to_eval(val).into_owned());
             }
             let display = format_qualified_col(schema.as_deref(), table.as_ref(), column);
             Err(SqlError::unknown_column(
@@ -41162,6 +41283,7 @@ fn eval_single_row_expr(
         live_database: None,
         database_collation: Collation::Utf8mb40900AiCi,
         spill_arena: None,
+        trigger_rows: None,
     };
     let scope = QueryScope::single_table(schema.clone(), TableLayoutMode::Clustered, false);
     let ev = eval_expr_inner(

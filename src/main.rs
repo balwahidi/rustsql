@@ -1052,6 +1052,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::ShowWarnings
         | Statement::ShowCreateTable(_)
         | Statement::ShowCreateView(_)
+        | Statement::ShowCreateTrigger(_)
+        | Statement::ShowTriggers { .. }
         | Statement::ShowCreateDatabase(_)
         | Statement::ShowCollation { .. }
         | Statement::ShowCharset { .. }
@@ -1076,6 +1078,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::RenameTables(_)
         | Statement::CreateView(_)
         | Statement::DropView { .. }
+        | Statement::CreateTrigger(_)
+        | Statement::DropTrigger { .. }
         | Statement::CreateIndex(_)
         | Statement::DropIndex(_)
         | Statement::Insert(_)

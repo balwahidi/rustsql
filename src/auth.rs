@@ -46,6 +46,8 @@ impl Privilege {
     pub const INDEX: Self = Self(1 << 7);
     pub const GRANT_OPTION: Self = Self(1 << 8);
     pub const SUPER: Self = Self(1 << 9);
+    // Bits 11 & 12 are reserved for PR #21 (REPLICATION_SLAVE, REPLICATION_CLIENT).
+    pub const TRIGGER: Self = Self(1 << 10);
 
     /// All 8 core data/DDL privileges (`SELECT` through `INDEX`).
     pub const ALL: Self = Self(
@@ -67,7 +69,7 @@ impl Privilege {
     }
 
     pub const fn from_bits(bits: u32) -> Self {
-        Self(bits & (Self::ALL_WITH_GRANT.0 | Self::SUPER.0))
+        Self(bits & (Self::ALL_WITH_GRANT.0 | Self::SUPER.0 | Self::TRIGGER.0))
     }
 
     pub const fn is_empty(self) -> bool {
@@ -102,7 +104,8 @@ impl Privilege {
                 PrivilegeKind::GrantOption => Self::GRANT_OPTION,
                 PrivilegeKind::Usage => Self::NONE,
                 PrivilegeKind::Super => Self::SUPER,
-                PrivilegeKind::All => Self::ALL,
+                PrivilegeKind::Trigger => Self::TRIGGER,
+                PrivilegeKind::All => Self::ALL | Self::TRIGGER,
             };
         }
         if with_grant_option {
@@ -115,7 +118,8 @@ impl Privilege {
     pub fn format_grant_list(self) -> String {
         let core = Self(self.0 & Self::ALL.0);
         let has_super = self.contains(Self::SUPER);
-        if core.is_empty() && !has_super {
+        let has_trigger = self.contains(Self::TRIGGER);
+        if core.is_empty() && !has_super && !has_trigger {
             return "USAGE".to_owned();
         }
         if core == Self::ALL {
@@ -134,6 +138,7 @@ impl Privilege {
             (Privilege::ALTER, "ALTER"),
             (Privilege::DROP, "DROP"),
             (Privilege::INDEX, "INDEX"),
+            (Privilege::TRIGGER, "TRIGGER"),
             (Privilege::SUPER, "SUPER"),
         ];
         let mut parts = Vec::new();
@@ -180,6 +185,23 @@ impl fmt::Debug for Privilege {
             }
         )
     }
+}
+
+fn account_has_privilege(
+    acct: &Account,
+    db: Option<&str>,
+    table: Option<&str>,
+    required: Privilege,
+) -> bool {
+    let eff = acct.effective_privs(db, table);
+    if eff.contains(required) {
+        return true;
+    }
+    if required == Privilege::TRIGGER {
+        return acct.global_privs.contains(Privilege::SUPER)
+            || acct.global_privs.contains(Privilege::ALL_WITH_GRANT);
+    }
+    false
 }
 
 /// Computes MySQL `caching_sha2_password` stage2 hash `SHA256(SHA256(password))`.
@@ -729,7 +751,7 @@ impl AccountStore {
             Self::find_account_key(&guard.accounts, username, None)
                 .and_then(|k| guard.accounts.get(&k))
         });
-        let allowed = acct.is_some_and(|a| a.effective_privs(db, table).contains(required));
+        let allowed = acct.is_some_and(|a| account_has_privilege(a, db, table, required));
         if allowed {
             Ok(())
         } else {
@@ -782,7 +804,18 @@ impl AccountStore {
         guard
             .accounts
             .get(&key)
-            .is_some_and(|a| a.effective_privs(db, table).contains(required))
+            .is_some_and(|a| account_has_privilege(a, db, table, required))
+    }
+
+    /// Returns true if the exact `(username, host)` account exists in this store.
+    pub fn account_exists(&self, username: &str, host: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .accounts
+            .contains_key(&(username.to_owned(), host.to_owned()))
     }
 
     /// Only the configured bootstrap account can delegate SUPER before it has been granted.
