@@ -605,10 +605,15 @@ fn truncated_bound_matches_prefix(val: &Value, bound: &Value, col_collation: Col
 
 /// Returns the estimated CDF `P(col <= val | col IS NOT NULL)` (or `<` if `!inclusive`)
 /// using equi-height histogram interpolation and min/max bounds.
+///
+/// When `val` matches a truncated `> MAX_STATS_VALUE_BYTES` boundary prefix, `conservative_high`
+/// widens the CDF upward (for upper-bound `<=`/`<` predicates) when `true`, and downward (for
+/// lower-bound `>=`/`>` predicates, which subtract `lo_cdf` from `hi_cdf`) when `false`.
 fn histogram_cdf(
     col_stats: &ColumnStats,
     val: &Value,
     inclusive: bool,
+    conservative_high: bool,
     col_collation: Collation,
 ) -> f64 {
     let bounds = &col_stats.histogram_bounds;
@@ -640,7 +645,7 @@ fn histogram_cdf(
         if let Some(b0) = bounds.first()
             && cmp_bound(b0).1
         {
-            return if inclusive { 1.0 } else { 0.0 };
+            return if conservative_high { 1.0 } else { 0.0 };
         }
         return 0.5;
     }
@@ -667,12 +672,17 @@ fn histogram_cdf(
                     break;
                 }
             }
-            return if !inclusive {
+            return if any_trunc {
+                // Truncated string/bytes prefix match: widen conservatively so in-range
+                // >64-byte values are never clipped on either upper (`<=`/`<`) or lower (`>`/`>=`)
+                // range bounds.
+                if conservative_high {
+                    ((last + 1).min(last_bound_idx) as f64) / num_buckets
+                } else {
+                    (first.saturating_sub(1) as f64) / num_buckets
+                }
+            } else if !inclusive {
                 (first as f64) / num_buckets
-            } else if any_trunc {
-                // Truncated string/bytes prefix match: conservatively include through the
-                // bucket following `last` (if any) so in-range >64-byte values are not clipped.
-                ((last + 1).min(last_bound_idx) as f64) / num_buckets
             } else if first == last {
                 (((last as f64) + 0.005) / num_buckets).min(1.0)
             } else {
@@ -687,9 +697,11 @@ fn histogram_cdf(
         i += 1;
     }
     // Check if `val` matched the final boundary `bounds[last_bound_idx]` only.
-    let (c_last, _) = cmp_bound(&bounds[last_bound_idx]);
+    let (c_last, last_trunc) = cmp_bound(&bounds[last_bound_idx]);
     if c_last == Ordering::Equal {
-        return if inclusive {
+        return if last_trunc && !conservative_high {
+            (last_bound_idx.saturating_sub(1) as f64) / num_buckets
+        } else if inclusive {
             1.0
         } else {
             (last_bound_idx as f64) / num_buckets
@@ -770,11 +782,11 @@ pub fn estimate_range_selectivity(
     }
 
     let lo_cdf = match low {
-        Some((lv, inc)) => histogram_cdf(col_stats, lv, !inc, col_collation),
+        Some((lv, inc)) => histogram_cdf(col_stats, lv, !inc, false, col_collation),
         None => 0.0,
     };
     let hi_cdf = match high {
-        Some((hv, inc)) => histogram_cdf(col_stats, hv, inc, col_collation),
+        Some((hv, inc)) => histogram_cdf(col_stats, hv, inc, true, col_collation),
         None => 1.0,
     };
     let bucket_frac = (hi_cdf - lo_cdf).max(0.0);
@@ -1583,6 +1595,54 @@ mod tests {
             Collation::Utf8mb4Bin,
         );
         assert!(s_gt_other <= 0.011, "expected floor, got {s_gt_other}");
+
+        // Truncated >64-byte prefix match on lower-bound `>` must stay conservative (not clip to floor).
+        let final_trunc_cs = ColumnStats {
+            ndv: 50,
+            null_count: 0,
+            min_val: Some(Value::Text("a".to_owned())),
+            max_val: Some(Value::Text(prefix.clone())),
+            mcv: Vec::new(),
+            histogram_bounds: vec![
+                Value::Text("a".to_owned()),
+                Value::Text("m".to_owned()),
+                Value::Text(prefix.clone()),
+            ],
+        };
+        let gt_final_trunc = estimate_range_selectivity(
+            &final_trunc_cs,
+            Some((&Value::Text(format!("{prefix}_050")), false)),
+            None,
+            100,
+            Collation::Utf8mb4Bin,
+        );
+        assert!(
+            gt_final_trunc >= 0.49,
+            "expected final truncated lower-bound `>` >= 0.49, got {gt_final_trunc}"
+        );
+        let dup_trunc_cs = ColumnStats {
+            ndv: 50,
+            null_count: 0,
+            min_val: Some(Value::Text("a".to_owned())),
+            max_val: Some(Value::Text(prefix.clone())),
+            mcv: Vec::new(),
+            histogram_bounds: vec![
+                Value::Text("a".to_owned()),
+                Value::Text(prefix.clone()),
+                Value::Text(prefix.clone()),
+            ],
+        };
+        let gt_dup_trunc = estimate_range_selectivity(
+            &dup_trunc_cs,
+            Some((&Value::Text(format!("{prefix}_050")), false)),
+            None,
+            100,
+            Collation::Utf8mb4Bin,
+        );
+        assert!(
+            gt_dup_trunc >= 0.49,
+            "expected duplicate truncated lower-bound `>` >= 0.49, got {gt_dup_trunc}"
+        );
 
         // SV_BIT with excess high bits for width < 64 must be rejected as corrupt.
         let mut buf = Vec::new();
