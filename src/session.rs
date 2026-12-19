@@ -2907,6 +2907,15 @@ impl Session {
                 }
                 Ok(())
             }
+            Statement::CreateUser { user: account, .. }
+            | Statement::AlterUser { user: account, .. }
+            | Statement::DropUser { user: account, .. }
+                if store.protected_account(&account.username, account.host.as_deref())
+                    && !store.has_super(user, host)
+                    && !store.is_bootstrap(user, host) =>
+            {
+                Err(SqlError::super_privilege_required(None))
+            }
             Statement::CreateUser { .. } => store.check_privilege(
                 user,
                 host,
@@ -2926,7 +2935,15 @@ impl Session {
             Statement::DropUser { .. } => {
                 store.check_privilege(user, host, None, None, Privilege::GRANT_OPTION, "DROP USER")
             }
-            Statement::Grant { target, .. } => {
+            Statement::Grant {
+                target, privileges, ..
+            } => {
+                if privileges.contains(&PrivilegeKind::Super)
+                    && !store.has_super(user, host)
+                    && !store.is_bootstrap(user, host)
+                {
+                    return Err(SqlError::super_privilege_required(None));
+                }
                 if target.database.is_none() && target.table.is_some() && db.is_none() {
                     return Err(SqlError::no_database_selected(Some(target.span)));
                 }
@@ -5197,12 +5214,13 @@ impl Session {
                 None,
             ));
         };
-        let report = crate::admin::hot_backup_shared_catalog(
+        let report = crate::admin::hot_backup_with_deadline(
             sc,
             self.account_store.as_ref(),
             output_dir,
             self.backup_base_dir.as_deref(),
             self.cancel_flag.as_deref(),
+            self.compute_deadline(),
         )?;
         let row = vec![
             Value::Text(report.output_dir.to_string_lossy().into_owned()),

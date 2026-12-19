@@ -235,6 +235,23 @@ impl LoopbackServer {
     /// Binds a `LoopbackServer`, opening a persistent `SharedCatalog` when `config.data_dir` is
     /// set or an empty in-memory `SharedCatalog` otherwise.
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
+        // Opening the store can persist a new archive binding. Reject invalid output roots first.
+        if let Some(base) = &config.backup_base_dir {
+            let mut archive = config.wal_archive_dir.clone();
+            if archive.is_none()
+                && let Some(data) = &config.data_dir
+            {
+                archive = crate::storage::load_persisted_wal_archive_config(data)
+                    .map_err(|err| io::Error::other(err.to_string()))?
+                    .map(|cfg| cfg.archive_dir);
+            }
+            crate::admin::validate_backup_base_dir(
+                base,
+                config.data_dir.as_deref(),
+                archive.as_deref(),
+            )
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.message))?;
+        }
         let catalog = match &config.data_dir {
             Some(dir) => SharedCatalog::from_catalog(
                 Catalog::open_with_config(
@@ -265,9 +282,6 @@ impl LoopbackServer {
                 "Database name must not be empty",
             ));
         }
-        catalog
-            .ensure_startup_database(&config.database, true)
-            .map_err(|err| io::Error::other(err.to_string()))?;
         if config.max_connections == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -296,6 +310,9 @@ impl LoopbackServer {
             None => None,
         };
 
+        catalog
+            .ensure_startup_database(&config.database, true)
+            .map_err(|err| io::Error::other(err.to_string()))?;
         let accounts = match &config.data_dir {
             Some(dir) => {
                 let auth_path = dir.join("rustsql.auth");

@@ -903,7 +903,29 @@ fn hot_backup_validation_privileges_cancel_digest_and_edge_cases() {
         assert_eq!(e_admin.sqlstate, "42000");
         assert_eq!(e_reader.message, e_ga.message);
     }
+    for sql in [
+        "GRANT SUPER ON *.* TO 'grant_admin'@'127.0.0.1'",
+        "GRANT SUPER ON *.* TO 'reader'@'127.0.0.1'",
+        "ALTER USER 'admin' IDENTIFIED BY 'changed'",
+        "DROP USER 'admin'",
+    ] {
+        assert_eq!(
+            grant_admin_s.execute_one(sql).unwrap_err().errno,
+            1227,
+            "{sql}"
+        );
+    }
     exec_ok(&mut admin_s, "GRANT SUPER ON *.* TO 'admin'@'127.0.0.1'");
+    {
+        let _busy = server.catalog().hot_backup_lock().lock().unwrap();
+        admin_s.config_mut().max_execution_time_ms = Some(1);
+        let err = admin_s
+            .execute_one("BACKUP DATABASE TO 'timeout'")
+            .unwrap_err();
+        assert_eq!(err.errno, 1317);
+        assert!(!bkp_base.join("timeout").exists());
+        admin_s.config_mut().max_execution_time_ms = None;
+    }
     assert!(server.accounts().has_super("admin", DEFAULT_ACCOUNT_HOST));
     exec_ok(
         &mut admin_s,
@@ -1175,6 +1197,14 @@ fn hot_backup_malformed_paths_startup_validation_archive_json_and_auth_modes() {
         .is_err(),
         "overlapping --data-dir --backup-dir must fail"
     );
+
+    let mut invalid = ServerConfig::new(0, "admin", "s3cr3t!", "app")
+        .with_data_dir(&data_dir)
+        .with_backup_dir(arch_dir.join("sub"));
+    invalid.wal_archive_dir = Some(arch_dir.clone());
+    assert!(LoopbackServer::bind(invalid).is_err());
+    assert!(!data_dir.exists());
+    assert!(!arch_dir.exists());
 
     // Seed data dir with persisted rustsql.archive.json.
     {
@@ -1754,4 +1784,87 @@ fn hot_backup_wire_com_query_and_prepared_binary_and_observability() {
         !slow_contents.contains("wire_text") && !slow_contents.contains("wire_bin"),
         "backup path literal leaked into slow log:\n{slow_contents}"
     );
+}
+
+#[test]
+fn hot_backup_spills_in_logical_order_and_checks_fk_tuples() {
+    let root = TempDirGuard::new("external_sort");
+    let data = root.path().join("data");
+    let backup = root.path().join("snapshot");
+    let server =
+        LoopbackServer::bind(ServerConfig::new(0, "admin", "secret", "app").with_data_dir(&data))
+            .unwrap();
+    let mut s = Session::with_shared_catalog(
+        SessionConfig {
+            database: Some("app".to_owned()),
+            max_sql_bytes: 512 * 1024,
+            ..SessionConfig::default()
+        },
+        server.catalog().clone(),
+    );
+    exec_ok(&mut s, "CREATE TABLE parent (id INT PRIMARY KEY)");
+    exec_ok(&mut s, "INSERT INTO parent VALUES (1),(2)");
+    exec_ok(
+        &mut s,
+        "CREATE TABLE child (v INT, id INT PRIMARY KEY, p INT, note TEXT, FOREIGN KEY(p) REFERENCES parent(id))",
+    );
+    let note = "q".repeat(6000);
+    for batch in 0..16 {
+        let values = (0..48)
+            .map(|n| {
+                let i = batch * 48 + n;
+                format!("({},{},{},'{note}')", 800 - i, i, ["1", "2", "NULL"][i % 3])
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        exec_ok(&mut s, &format!("INSERT INTO child VALUES {values}"));
+    }
+    let report = server.hot_backup(&backup).unwrap();
+    assert_eq!(report.manifest.total_rows, 770);
+    assert!(!backup.join(".verify").exists());
+    verify_backup(&backup).unwrap();
+    restore_backup(&backup, root.path().join("restored")).unwrap();
+
+    let other =
+        AccountStore::open_or_init(root.path().join("unrelated.auth"), "other", "secret").unwrap();
+    let err = hot_backup_shared_catalog(
+        server.catalog(),
+        Some(&other),
+        root.path().join("wrong"),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("different data directory"));
+}
+
+#[cfg(unix)]
+#[test]
+fn hot_backup_rejects_replaced_root_and_preserves_readonly_auth() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = TempDirGuard::new("root_swap");
+    let data = root.path().join("data");
+    let base = root.path().join("base");
+    let moved = root.path().join("moved");
+    fs::create_dir(&base).unwrap();
+    let server = LoopbackServer::bind(
+        ServerConfig::new(0, "admin", "secret", "app")
+            .with_data_dir(&data)
+            .with_backup_dir(&base),
+    )
+    .unwrap();
+    fs::set_permissions(data.join("rustsql.auth"), fs::Permissions::from_mode(0o400)).unwrap();
+    hot_backup_shared_catalog(server.catalog(), None, "snapshot", Some(&base), None).unwrap();
+    assert_eq!(
+        fs::metadata(base.join("snapshot/rustsql.auth"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o400
+    );
+    fs::rename(&base, &moved).unwrap();
+    symlink(&moved, &base).unwrap();
+    assert!(server.hot_backup(Path::new("redirect")).is_err());
+    assert!(!moved.join("redirect").exists());
 }

@@ -1823,6 +1823,17 @@ impl WalCoordinator {
         expected_abort_epoch: u64,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), StorageError> {
+        self.wait_for_backup_fence(target_lsn, expected_abort_epoch, || {
+            cancel.is_some_and(|f| f.load(Ordering::Acquire))
+        })
+    }
+
+    pub(crate) fn wait_for_backup_fence(
+        &self,
+        target_lsn: u64,
+        expected_abort_epoch: u64,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<(), StorageError> {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(ref halted) = st.halted_error {
@@ -1833,7 +1844,7 @@ impl WalCoordinator {
                     "WAL batch aborted while hot backup waited for sync fence".to_owned(),
                 ));
             }
-            if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+            if interrupted() {
                 return Err(StorageError::Io(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     "hot backup cancelled",
@@ -1842,15 +1853,10 @@ impl WalCoordinator {
             if st.synced_lsn >= target_lsn {
                 return Ok(());
             }
-            if cancel.is_some() {
-                let (next_st, _) = self
-                    .cvar
-                    .wait_timeout(st, Duration::from_millis(50))
-                    .unwrap_or_else(PoisonError::into_inner);
-                st = next_st;
-            } else {
-                st = self.cvar.wait(st).unwrap_or_else(PoisonError::into_inner);
-            }
+            (st, _) = self
+                .cvar
+                .wait_timeout(st, Duration::from_millis(25))
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -1862,7 +1868,7 @@ impl WalCoordinator {
         mut guard: BackupWalTapGuard,
         spool_dir: &Path,
     ) -> Result<CapturedBackupWal, StorageError> {
-        let (mut segments, active_wal_gen) = {
+        let (mut segments, active_wal_gen, tail) = {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
             // Disarm RAII Drop and remove tap under L4.
             guard.wal = None;
@@ -1886,20 +1892,23 @@ impl WalCoordinator {
             }
 
             let active_wal_gen = read_wal_header_gen(io.store.as_mut())?;
-            let active_len = io.store.len()?;
-            let mut segments = spooled;
-            if active_len > WAL_HEADER_SIZE as u64
-                && !segments.iter().any(|(g, _)| *g == active_wal_gen)
+            // Freeze the generation under L4. A checkpoint may recycle it as soon as we
+            // release the mutex. Destination writes and syncs belong outside the live lock.
+            let tail = if io.store.len()? > WAL_HEADER_SIZE as u64
+                && !spooled.iter().any(|(g, _)| *g == active_wal_gen)
             {
-                let live_path = spool_dir.join(format!("wal-{active_wal_gen:020}.live.wal"));
-                spool_wal_store_to_file(io.store.as_mut(), &live_path).map_err(|e| match e {
-                    SpoolError::LiveWal(err) => err,
-                    SpoolError::SpoolTarget(msg) => StorageError::Io(std::io::Error::other(msg)),
-                })?;
-                segments.push((active_wal_gen, live_path));
-            }
-            (segments, active_wal_gen)
+                Some(io.store.read_all()?)
+            } else {
+                None
+            };
+            (spooled, active_wal_gen, tail)
         };
+        if let Some(bytes) = tail {
+            let live_path = spool_dir.join(format!("wal-{active_wal_gen:020}.live.wal"));
+            spool_bytes_to_file(&bytes, &live_path)
+                .map_err(|msg| StorageError::Io(std::io::Error::other(msg)))?;
+            segments.push((active_wal_gen, live_path));
+        }
         segments.sort_by_key(|(g, _)| *g);
         Ok(CapturedBackupWal {
             segments,

@@ -1,3 +1,4 @@
+mod backup_sort;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -997,13 +998,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, SqlError> {
-    sha256_file_hex_cancellable(path, None)
+    sha256_file_hex_cancellable(path, BackupCancel::default())
 }
 
-fn sha256_file_hex_cancellable(
-    path: &Path,
-    cancel: Option<&AtomicBool>,
-) -> Result<String, SqlError> {
+fn sha256_file_hex_cancellable(path: &Path, cancel: BackupCancel<'_>) -> Result<String, SqlError> {
     check_backup_cancelled(cancel)?;
     let mut file = File::open(path)
         .map_err(|e| SqlError::storage(format!("failed to open '{}': {e}", path.display())))?;
@@ -1358,6 +1356,13 @@ fn compute_table_digests_for_version(
 
 /// Verifies every declared foreign key across all tables in `catalog`.
 pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolation>, SqlError> {
+    verify_fk_inner(catalog, None)
+}
+
+fn verify_fk_inner(
+    catalog: &mut Catalog,
+    hot: Option<(&Path, BackupCancel<'_>)>,
+) -> Result<Vec<ForeignKeyViolation>, SqlError> {
     let eff_default = catalog.effective_default_db().to_owned();
     let table_names: Vec<String> = catalog.table_names().map(str::to_owned).collect();
     let mut schemas: BTreeMap<String, TableSchema> = BTreeMap::new();
@@ -1375,7 +1380,11 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
         }
         let (child_db, _) = split_storage_table_key(child_key, &eff_default);
         let child_display = format_storage_key_for_stats(child_key);
-        let child_rows = scan_catalog_table_rows(catalog, child_key)?;
+        let child_rows = if hot.is_none() {
+            scan_catalog_table_rows(catalog, child_key)?
+        } else {
+            Vec::new()
+        };
         for fk in &child_schema.foreign_keys {
             let child_col_name = fk
                 .columns
@@ -1425,6 +1434,22 @@ pub fn verify_foreign_keys(catalog: &mut Catalog) -> Result<Vec<ForeignKeyViolat
                     missing_col = Some(rc.clone());
                     break;
                 }
+            }
+            if let Some((dir, cancel)) = hot
+                && missing_col.is_none()
+            {
+                let store = catalog
+                    .persistent_store_mut()
+                    .ok_or_else(|| SqlError::storage("expected persistent backup"))?;
+                backup_sort::check_fk(
+                    store,
+                    dir,
+                    cancel,
+                    (parent_key, &pcol_indices),
+                    (child_key, &fk.columns),
+                    &fk.name,
+                )?;
+                continue;
             }
             if let Some(mc) = missing_col {
                 violations.push(ForeignKeyViolation {
@@ -3040,7 +3065,14 @@ fn copy_and_sync_file_private_if_exists(src: &Path, dst: &Path) -> Result<bool, 
     {
         use std::os::unix::fs::PermissionsExt;
         dst_file
-            .set_permissions(fs::Permissions::from_mode(0o600))
+            .set_permissions(fs::Permissions::from_mode(
+                src_file
+                    .metadata()
+                    .map_err(StorageError::from)?
+                    .permissions()
+                    .mode()
+                    & 0o600,
+            ))
             .map_err(|e| {
                 SqlError::storage(format!(
                     "failed to set permissions on '{}': {e}",
@@ -3902,8 +3934,21 @@ impl PageStore for StagingFilePageStore {
     }
 }
 
-fn check_backup_cancelled(cancel: Option<&AtomicBool>) -> Result<(), SqlError> {
-    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+#[derive(Clone, Copy, Default)]
+struct BackupCancel<'a> {
+    flag: Option<&'a AtomicBool>,
+    deadline: Option<Instant>,
+}
+
+impl BackupCancel<'_> {
+    fn interrupted(self) -> bool {
+        self.flag.is_some_and(|f| f.load(Ordering::Acquire))
+            || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+}
+
+fn check_backup_cancelled(cancel: BackupCancel<'_>) -> Result<(), SqlError> {
+    if cancel.interrupted() {
         return Err(SqlError::query_interrupted());
     }
     Ok(())
@@ -3974,6 +4019,26 @@ fn check_containment_and_no_symlinks(
     raw_base: Option<&Path>,
     resolved_base: &Path,
 ) -> Result<(), SqlError> {
+    if let Some(base) = raw_base {
+        match fs::symlink_metadata(base) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return Err(SqlError::storage(
+                    "configured --backup-dir must remain a non-symlink directory",
+                ));
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(SqlError::storage(format!(
+                    "cannot inspect --backup-dir: {err}"
+                )));
+            }
+            _ => {}
+        }
+        if !paths_equal_platform(&resolve_canonical_or_ancestor(base), resolved_base) {
+            return Err(SqlError::storage(
+                "configured --backup-dir resolution changed",
+            ));
+        }
+    }
     let rel_opt = raw_base
         .and_then(|b| candidate.strip_prefix(b).ok())
         .or_else(|| candidate.strip_prefix(resolved_base).ok());
@@ -4189,7 +4254,8 @@ fn resolve_and_validate_hot_backup_output(
     } else {
         output_dir.to_path_buf()
     };
-    let resolved_base = resolve_canonical_or_ancestor(base);
+    let resolved_base = std::path::absolute(base)
+        .map_err(|err| SqlError::storage(format!("cannot resolve --backup-dir: {err}")))?;
     check_containment_and_no_symlinks(&candidate, Some(base), &resolved_base)?;
     Ok((
         candidate,
@@ -4261,6 +4327,18 @@ pub fn hot_backup_shared_catalog(
     backup_base_dir: Option<&Path>,
     cancel: Option<&AtomicBool>,
 ) -> Result<HotBackupReport, SqlError> {
+    hot_backup_with_deadline(catalog, accounts, output_dir, backup_base_dir, cancel, None)
+}
+
+pub(crate) fn hot_backup_with_deadline(
+    catalog: &SharedCatalog,
+    accounts: Option<&AccountStore>,
+    output_dir: impl AsRef<Path>,
+    backup_base_dir: Option<&Path>,
+    flag: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<HotBackupReport, SqlError> {
+    let cancel = BackupCancel { flag, deadline };
     let start = Instant::now();
     check_backup_cancelled(cancel)?;
 
@@ -4305,9 +4383,9 @@ pub fn hot_backup_shared_catalog(
     }
     ensure_empty_or_creatable_dir(&out, "hot backup directory")?;
 
-    let _backup_guard = if let Some(flag) = cancel {
+    let _backup_guard = if flag.is_some() || deadline.is_some() {
         loop {
-            check_backup_cancelled(Some(flag))?;
+            check_backup_cancelled(cancel)?;
             match catalog.hot_backup_lock().try_lock() {
                 Ok(g) => break g,
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -4335,7 +4413,7 @@ pub fn hot_backup_shared_catalog(
     })?;
 
     // ---- Phase 1: Register live WAL capture tap (L4) BEFORE Page 0 snapshot (L2) ----
-    let (tap_guard, _start_wal_gen) = wal
+    let (tap_guard, start_wal_gen) = wal
         .register_backup_tap(spool_dir.clone())
         .map_err(SqlError::from)?;
     let (start_sb, start_page0_bytes, start_arch_dir) =
@@ -4458,6 +4536,16 @@ pub fn hot_backup_shared_catalog(
     check_backup_cancelled(cancel)?;
     let auth_file_name = "rustsql.auth";
     let dst_auth_path = work.join(auth_file_name);
+    if let Some(path) = accounts.and_then(AccountStore::persistent_path)
+        && !paths_equal_platform(
+            &resolve_canonical_or_ancestor(&path),
+            &resolve_canonical_or_ancestor(&data_dir.join(auth_file_name)),
+        )
+    {
+        return Err(SqlError::storage(
+            "AccountStore belongs to a different data directory",
+        ));
+    }
     let has_auth = match accounts {
         Some(acct) => match acct.snapshot_encoded_bytes().map_err(SqlError::from)? {
             Some(encoded) => {
@@ -4492,8 +4580,10 @@ pub fn hot_backup_shared_catalog(
     let fence = catalog.backup_end_fence().map_err(SqlError::from)?;
 
     // ---- Phase 4: Wait for end_lsn sync + capture active WAL + unregister tap ----
-    if let Err(err) = wal.wait_for_synced_lsn(fence.end_lsn, fence.abort_epoch, cancel) {
-        if cancel.is_some_and(|f| f.load(Ordering::Acquire))
+    if let Err(err) =
+        wal.wait_for_backup_fence(fence.end_lsn, fence.abort_epoch, || cancel.interrupted())
+    {
+        if cancel.interrupted()
             && matches!(&err, StorageError::Io(io_err) if io_err.kind() == std::io::ErrorKind::Interrupted)
         {
             return Err(SqlError::query_interrupted());
@@ -4506,6 +4596,21 @@ pub fn hot_backup_shared_catalog(
     check_backup_cancelled(cancel)?;
 
     // ---- Phase 5: Offline redo materialization to fence.end_lsn (ZERO live locks) ----
+    let first_gen = captured_wal
+        .segments
+        .first()
+        .map_or(captured_wal.active_wal_gen, |seg| seg.0);
+    if first_gen != start_wal_gen
+        || captured_wal.active_wal_gen < fence.end_wal_gen
+        || captured_wal
+            .segments
+            .last()
+            .is_some_and(|seg| seg.0.saturating_add(1) < captured_wal.active_wal_gen)
+    {
+        return Err(SqlError::storage(
+            "incomplete WAL generation coverage during hot backup",
+        ));
+    }
     for w in captured_wal.segments.windows(2) {
         if w[0].0.checked_add(1) != Some(w[1].0) {
             return Err(SqlError::from(StorageError::CorruptWal(format!(
@@ -4547,7 +4652,8 @@ pub fn hot_backup_shared_catalog(
                 expected_tid,
             )
             .map_err(SqlError::from)?;
-            for (_wal_gen, seg_path) in &non_empty_segs {
+            let mut covered = start_sb.checkpoint_lsn;
+            for (wal_gen, seg_path) in &non_empty_segs {
                 check_backup_cancelled(cancel)?;
                 let seg_bytes = fs::read(seg_path).map_err(|e| {
                     SqlError::storage(format!(
@@ -4555,11 +4661,21 @@ pub fn hot_backup_shared_catalog(
                         seg_path.display()
                     ))
                 })?;
+                let summary = inspect_wal_bytes(&seg_bytes)?;
+                if summary.wal_generation != *wal_gen {
+                    return Err(SqlError::storage("unexpected spooled WAL generation"));
+                }
+                covered = covered.max(summary.last_lsn);
                 replayer
                     .apply_segment(&mut staging_ps, &seg_bytes)
                     .map_err(SqlError::from)?;
             }
             check_backup_cancelled(cancel)?;
+            if covered < fence.end_lsn {
+                return Err(SqlError::storage(
+                    "spooled WAL does not reach hot backup fence",
+                ));
+            }
             // Preserve the source database's timeline_id verbatim (restore forks timelines).
             let report = replayer
                 .finish(&mut staging_ps, None)
@@ -4569,6 +4685,9 @@ pub fn hot_backup_shared_catalog(
             replayed_txs = report.replayed_txs;
             replayed_pages = report.replayed_pages;
         } else {
+            if fence.end_lsn > start_sb.checkpoint_lsn.saturating_add(1) {
+                return Err(SqlError::storage("missing WAL at hot backup fence"));
+            }
             let raw_len = staging_ps.raw_len().map_err(SqlError::from)?;
             let expected_bytes = u64::from(start_sb.total_pages) * PAGE_SIZE as u64;
             if !raw_len.is_multiple_of(PAGE_SIZE as u64) || raw_len < expected_bytes {
@@ -4618,7 +4737,9 @@ pub fn hot_backup_shared_catalog(
             open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
         ro_catalog.verify_integrity().map_err(SqlError::from)?;
         check_backup_cancelled(cancel)?;
-        let fk_violations = verify_foreign_keys(&mut ro_catalog)?;
+        let sort_dir = work.join(".verify");
+        create_dir_private(&sort_dir).map_err(StorageError::from)?;
+        let fk_violations = verify_fk_inner(&mut ro_catalog, Some((&sort_dir, cancel)))?;
         if !fk_violations.is_empty() {
             return Err(SqlError::storage(format!(
                 "hot backup failed foreign key integrity check ({} violation(s); first: {}.{} value '{}')",
@@ -4629,7 +4750,8 @@ pub fn hot_backup_shared_catalog(
             )));
         }
         check_backup_cancelled(cancel)?;
-        let digests = compute_table_digests(&mut ro_catalog)?;
+        let digests = backup_sort::digests(&mut ro_catalog, &sort_dir, cancel)?;
+        fs::remove_dir(&sort_dir).map_err(StorageError::from)?;
         let rows = digests.values().map(|d| d.row_count).sum();
         (digests, rows)
     };
