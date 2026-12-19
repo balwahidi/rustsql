@@ -4150,6 +4150,25 @@ fn clear_readonly_non_unix(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn finalize_restore_marker(
+    marker_path: &Path,
+    mut marker_file: File,
+    sync_fn: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<(), SqlError> {
+    let res = marker_file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| marker_file.write_all(RESTORE_MARKER_COMPLETE))
+        .and_then(|()| marker_file.set_len(RESTORE_MARKER_COMPLETE.len() as u64))
+        .and_then(|()| sync_fn(&marker_file));
+    drop(marker_file);
+    res.map_err(|e| {
+        SqlError::storage(format!(
+            "failed to durably mark restore completion in '{}': {e}",
+            marker_path.display()
+        ))
+    })
+}
+
 impl RestoreStaging {
     fn new(dst: &Path) -> Result<Self, SqlError> {
         let mut rand_bytes = [0u8; 8];
@@ -4330,16 +4349,24 @@ impl RestoreStaging {
                 marker_path.display()
             ))
         })?;
-        marker_file
+        if let Err(e) = marker_file
             .write_all(RESTORE_MARKER_IN_PROGRESS)
             .and_then(|()| marker_file.sync_all())
-            .map_err(|e| {
-                SqlError::storage(format!(
-                    "failed to sync restore marker '{}': {e}",
-                    marker_path.display()
-                ))
-            })?;
-        sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
+        {
+            drop(marker_file);
+            let _ = fs::remove_file(&marker_path);
+            let _ = sync_dir_best_effort(&self.dst);
+            return Err(SqlError::storage(format!(
+                "failed to sync restore marker '{}': {e}",
+                marker_path.display()
+            )));
+        }
+        if let Err(e) = sync_dir_best_effort(&self.dst) {
+            drop(marker_file);
+            let _ = fs::remove_file(&marker_path);
+            let _ = sync_dir_best_effort(&self.dst);
+            return Err(SqlError::from(e));
+        }
 
         let mut moved: Vec<(PathBuf, Option<File>, Option<fs::Permissions>)> =
             Vec::with_capacity(entries.len());
@@ -4496,29 +4523,24 @@ impl RestoreStaging {
             return Err(SqlError::from(e));
         }
 
-        // Durably record completion inside the marker file via `File::sync_all()` so even if a
-        // subsequent power loss on Windows replays the directory before the best-effort unlink
-        // persists, every opener sees `RESTORE_MARKER_COMPLETE` and accepts the complete DB.
-        let mark_res = marker_file
-            .seek(SeekFrom::Start(0))
-            .and_then(|_| marker_file.write_all(RESTORE_MARKER_COMPLETE))
-            .and_then(|()| marker_file.set_len(RESTORE_MARKER_COMPLETE.len() as u64))
-            .and_then(|()| marker_file.sync_all());
-        if let Err(e) = mark_res {
-            rollback_published(&self.dst, &marker_path, marker_file, moved);
-            return Err(SqlError::storage(format!(
-                "failed to durably mark restore completion in '{}': {e}",
-                marker_path.display()
-            )));
-        }
-        drop(marker_file);
-
-        let _ = fs::remove_file(&marker_path);
-        sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
+        // All verified restored files are now moved, synced, and directory-synced. From this
+        // point forward, NEVER delete published files: if marking completion fails, preserve the
+        // full intact file set (openers will either see the complete DB or fail closed on a
+        // non-complete marker) and return the error.
         self.published = true;
+        let mark_res = finalize_restore_marker(&marker_path, marker_file, File::sync_all);
+        if let Err(err) = mark_res {
+            if let Some(lock_file) = self.dst_lock.take() {
+                let _ = lock_file.unlock();
+            }
+            return Err(err);
+        }
+        let _ = fs::remove_file(&marker_path);
+        let dir_sync_res = sync_dir_best_effort(&self.dst);
         if let Some(lock_file) = self.dst_lock.take() {
             let _ = lock_file.unlock();
         }
+        dir_sync_res.map_err(SqlError::from)?;
         Ok(())
     }
 }
@@ -4548,8 +4570,12 @@ impl Drop for RestoreStaging {
         if let Some(lock_file) = self.dst_lock.take() {
             #[cfg(unix)]
             {
-                // Unlink our lock file while still holding the exclusive lock.
-                let _ = fs::remove_file(self.dst.join(LOCK_FILE_NAME));
+                let only_lock_remains = fs::read_dir(&self.dst).ok().is_some_and(|mut it| {
+                    it.all(|e| e.ok().is_some_and(|e| e.file_name() == LOCK_FILE_NAME))
+                });
+                if only_lock_remains {
+                    let _ = fs::remove_file(self.dst.join(LOCK_FILE_NAME));
+                }
                 let _ = lock_file.unlock();
                 drop(lock_file);
             }
@@ -7148,5 +7174,83 @@ mod tests {
         let arch_rep = verify_wal_archive_dir(&arch).expect("verify archive");
         assert!(arch_rep.verified);
         assert_eq!(arch_rep.segments.len(), 1);
+    }
+
+    #[test]
+    fn finalize_restore_marker_sync_failure_preserves_full_file_set_and_stays_consistent() {
+        let root = TestTempDir::new("finalize_marker_fail");
+        let src = root.path().join("src");
+        let dir = root.path().join("target");
+        fs::create_dir_all(&dir).expect("create target");
+
+        {
+            let mut srv = crate::server::LoopbackServer::bind(
+                crate::server::ServerConfig::new(0, "root", "rootpw", "app")
+                    .with_data_dir(src.clone()),
+            )
+            .expect("start seed server");
+            let mut s =
+                Session::with_shared_catalog(SessionConfig::default(), srv.catalog().clone());
+            s.execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+                .expect("create");
+            s.execute_one("INSERT INTO t VALUES (42)").expect("insert");
+            s.flush().expect("flush");
+            srv.shutdown();
+        }
+        for name in ["rustsql.auth", WAL_FILE_NAME, DB_FILE_NAME] {
+            fs::copy(src.join(name), dir.join(name)).expect("copy file");
+        }
+
+        let marker_path = dir.join(RESTORE_IN_PROGRESS_MARKER);
+        let mut marker_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&marker_path)
+            .expect("create marker");
+        marker_file
+            .write_all(RESTORE_MARKER_IN_PROGRESS)
+            .expect("write in-progress");
+        marker_file.sync_all().expect("sync in-progress");
+
+        // Injected sync failure during final completion marker write must return Err AND leave
+        // every published file untouched.
+        let err = finalize_restore_marker(&marker_path, marker_file, |_| {
+            Err(std::io::Error::other("injected marker sync failure"))
+        })
+        .expect_err("marker sync failure must return Err");
+        assert!(
+            err.message
+                .contains("failed to durably mark restore completion"),
+            "unexpected error: {}",
+            err.message
+        );
+        for name in ["rustsql.auth", WAL_FILE_NAME, DB_FILE_NAME] {
+            assert!(
+                dir.join(name).exists(),
+                "published file '{name}' must never be deleted on marker sync failure"
+            );
+        }
+
+        // Complete marker bytes match the intact file set; non-complete bytes still fail closed.
+        let store =
+            crate::auth::AccountStore::open_existing(dir.join("rustsql.auth")).expect("accounts");
+        assert!(store.has_super_or_admin("root", crate::auth::DEFAULT_ACCOUNT_HOST));
+        let mut s = Session::open(&dir).expect("complete intact database opens cleanly");
+        let rows = s.execute_one("SELECT id FROM t").expect("select");
+        match rows {
+            QueryOutput::Rows { rows, .. } => assert_eq!(rows, vec![vec![Value::Int(42)]]),
+            other => panic!("unexpected output: {other:?}"),
+        }
+
+        for non_complete in [RESTORE_MARKER_IN_PROGRESS, b"comp".as_slice()] {
+            fs::write(&marker_path, non_complete).expect("write non-complete marker");
+            let check_err =
+                check_restore_marker(&dir, false).expect_err("non-complete marker must fail");
+            assert!(
+                check_err.to_string().contains("incomplete restore"),
+                "unexpected check error: {check_err}"
+            );
+        }
     }
 }
