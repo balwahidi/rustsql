@@ -40975,11 +40975,11 @@ pub(crate) fn infer_functional_index_expr_type(
                             ) => ColumnType::Double,
                             InferType::Concrete(ColumnType::Decimal { precision, scale }) => {
                                 let out_scale = match args.get(1) {
-                                    None
-                                    | Some(Expr {
-                                        kind: ExprKind::UnaryNeg(_),
+                                    None => 0,
+                                    Some(Expr {
+                                        kind: ExprKind::UnaryNeg(inner),
                                         ..
-                                    }) => 0,
+                                    }) if matches!(inner.kind, ExprKind::IntLit(k) if k >= 0) => 0,
                                     Some(Expr {
                                         kind: ExprKind::IntLit(d),
                                         ..

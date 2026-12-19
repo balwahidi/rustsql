@@ -19348,15 +19348,7 @@ fn validate_schema_key_uniqueness(
             let (prefix, has_null) =
                 encode_index_prefix_for_def(schema, idx, row).map_err(SqlError::from)?;
             if !has_null && !seen.insert(prefix) {
-                let disp = if idx.has_expr_part() {
-                    idx.render_key_parts_sql(schema)
-                } else {
-                    idx.columns
-                        .iter()
-                        .map(|&c| row[c].to_string())
-                        .collect::<Vec<_>>()
-                        .join("-")
-                };
+                let disp = format_index_key_display(schema, idx, row);
                 return Err(SqlError::duplicate_key(&schema.name, &idx.name, &disp));
             }
         }

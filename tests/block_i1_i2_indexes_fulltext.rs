@@ -2616,4 +2616,48 @@ fn round2_audit_regressions() {
             .unwrap();
         assert!(p_tbl.safe_to_execute, "{p_tbl:?}");
     }
+
+    // #8: ROUND(d, -(-2)) preserves decimal scale 2 (no false 1062) and validate_schema_key_uniqueness uses prefix display.
+    {
+        let mut s = Session::new();
+        exec_ok(&mut s, "CREATE DATABASE r2f");
+        exec_ok(&mut s, "USE r2f");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE r2_rnd (
+                id INT PRIMARY KEY,
+                d DECIMAL(10, 2),
+                UNIQUE KEY uq_rnd ((ROUND(d, -(-2))))
+            )",
+        );
+        exec_ok(&mut s, "INSERT INTO r2_rnd VALUES (1, 12.34), (2, 12.11)");
+        let rows = query_rows(&mut s, "SELECT id, d FROM r2_rnd ORDER BY id");
+        assert_eq!(rows.len(), 2);
+        let dup = s
+            .execute_one("INSERT INTO r2_rnd VALUES (3, 12.34)")
+            .unwrap_err();
+        assert_eq!(dup.errno, 1062);
+
+        exec_ok(
+            &mut s,
+            "CREATE TABLE r2_pfx_coll (
+                id INT PRIMARY KEY,
+                s VARCHAR(20) COLLATE utf8mb4_bin,
+                UNIQUE KEY uq_pfx (s(2))
+            )",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO r2_pfx_coll VALUES (1, 'ab12'), (2, 'AB99')",
+        );
+        let err_coll = s
+            .execute_one("ALTER TABLE r2_pfx_coll CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+            .unwrap_err();
+        assert_eq!(err_coll.errno, 1062, "unexpected err: {err_coll:?}");
+        assert!(
+            err_coll.message.contains("`s`(2)"),
+            "expected prefix display `s`(2), got: {}",
+            err_coll.message
+        );
+    }
 }
