@@ -536,8 +536,9 @@ fn sql_ends_with_line_comment(sql: &str) -> bool {
                 i = (i + 2).min(bytes.len());
             }
             b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                // Match Lexer: MySQL treats `--` followed by EOF or any byte <= 0x20 as a line comment.
                 let next = bytes.get(i + 2).copied();
-                if matches!(next, None | Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                if next.is_none_or(|c| c <= 0x20) {
                     in_line_comment = true;
                     i += 2;
                 } else {

@@ -2083,19 +2083,70 @@ impl<'a> Parser<'a> {
     /// whose first item starts with a parenthesized scalar subquery (e.g. `IN ((SELECT 1) + 1)`
     /// or `IN ((SELECT 1), (SELECT 2))`).
     fn lparen_starts_in_subquery(&self) -> bool {
+        fn is_in_subquery_follow_tok(kind: &TokenKind<'_>) -> bool {
+            match kind {
+                TokenKind::RParen => true,
+                TokenKind::Word(w) => {
+                    w.eq_ignore_ascii_case("UNION")
+                        || w.eq_ignore_ascii_case("INTERSECT")
+                        || w.eq_ignore_ascii_case("EXCEPT")
+                        || w.eq_ignore_ascii_case("ORDER")
+                        || w.eq_ignore_ascii_case("LIMIT")
+                }
+                _ => false,
+            }
+        }
         let Some(rest) = self.lexer.source().get(self.current.span.start..) else {
             return false;
         };
         let mut probe = Lexer::new(rest, self.lexer.no_backslash_escapes());
         let mut depth = 0usize;
         let mut saw_query_kw = false;
+        let mut query_depth = 0usize;
+        let mut in_tail = false;
+        let mut expect_branch_modifier = false;
         let mut lead_parens = 0usize;
         loop {
             let Ok(tok) = probe.next_token() else {
                 return false;
             };
+            if in_tail {
+                match tok.kind {
+                    TokenKind::RParen => {
+                        if depth == 0 {
+                            return false;
+                        }
+                        depth -= 1;
+                        if depth == 0 {
+                            let Ok(after) = probe.next_token() else {
+                                return false;
+                            };
+                            return is_in_subquery_follow_tok(&after.kind);
+                        }
+                    }
+                    TokenKind::Word(w)
+                        if w.eq_ignore_ascii_case("UNION")
+                            || w.eq_ignore_ascii_case("INTERSECT")
+                            || w.eq_ignore_ascii_case("EXCEPT") =>
+                    {
+                        in_tail = false;
+                        saw_query_kw = false;
+                        expect_branch_modifier = true;
+                        lead_parens = 0;
+                    }
+                    TokenKind::Word(w)
+                        if w.eq_ignore_ascii_case("ORDER") || w.eq_ignore_ascii_case("LIMIT") =>
+                    {
+                        in_tail = false;
+                        query_depth = depth;
+                    }
+                    _ => return false,
+                }
+                continue;
+            }
             match tok.kind {
                 TokenKind::LParen => {
+                    expect_branch_modifier = false;
                     depth += 1;
                     if !saw_query_kw {
                         lead_parens += 1;
@@ -2105,8 +2156,14 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Word(w) if !saw_query_kw => {
-                    if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH") {
+                    if expect_branch_modifier
+                        && (w.eq_ignore_ascii_case("ALL") || w.eq_ignore_ascii_case("DISTINCT"))
+                    {
+                        expect_branch_modifier = false;
+                    } else if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH") {
+                        expect_branch_modifier = false;
                         saw_query_kw = true;
+                        query_depth = depth;
                     } else {
                         return false;
                     }
@@ -2120,17 +2177,10 @@ impl<'a> Parser<'a> {
                         let Ok(after) = probe.next_token() else {
                             return false;
                         };
-                        return match after.kind {
-                            TokenKind::RParen => true,
-                            TokenKind::Word(w) => {
-                                w.eq_ignore_ascii_case("UNION")
-                                    || w.eq_ignore_ascii_case("INTERSECT")
-                                    || w.eq_ignore_ascii_case("EXCEPT")
-                                    || w.eq_ignore_ascii_case("ORDER")
-                                    || w.eq_ignore_ascii_case("LIMIT")
-                            }
-                            _ => false,
-                        };
+                        return is_in_subquery_follow_tok(&after.kind);
+                    }
+                    if saw_query_kw && depth < query_depth {
+                        in_tail = true;
                     }
                 }
                 TokenKind::Eof => return false,

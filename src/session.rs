@@ -45,9 +45,9 @@ use crate::exec::{
     try_execute_select_wire_text, try_extract_dml_point_pk, validate_check_constraint_expr,
     validate_multi_table_expr_with_store, validate_multi_table_join_scope,
     validate_query_body_and_columns, validate_select_and_columns, validate_single_table_expr,
-    validate_single_table_expr_with_alias, validate_single_table_where_with_store,
-    validate_single_table_where_with_store_and_alias, validate_stored_check_constraint_expr,
-    validate_upsert_expr,
+    validate_single_table_expr_with_alias, validate_single_table_where_collecting_outer_spans,
+    validate_single_table_where_with_store, validate_single_table_where_with_store_and_alias,
+    validate_stored_check_constraint_expr, validate_upsert_expr,
 };
 use crate::parser::{
     parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
@@ -4070,7 +4070,20 @@ impl Session {
                                         Some(upd.table.span()),
                                     )
                                 })?;
-                            let rewritten = rewrite_update_for_view(upd, &chain)?;
+                            let outer_spans = match upd.where_clause.as_ref() {
+                                Some(w) if expr_has_subquery(w) => {
+                                    Some(self.collect_view_where_outer_spans(
+                                        w,
+                                        upd.table.table_name(),
+                                        upd.alias.as_ref().map(|a| a.name.as_ref()),
+                                        &chain,
+                                        &dummy_params,
+                                    )?)
+                                }
+                                _ => None,
+                            };
+                            let rewritten =
+                                rewrite_update_for_view(upd, &chain, outer_spans.as_ref())?;
                             return self.validate_prepared_stmt(
                                 &Statement::Update(Box::new(rewritten)),
                                 num_params,
@@ -4173,7 +4186,20 @@ impl Session {
                                         Some(del.table.span()),
                                     )
                                 })?;
-                            let rewritten = rewrite_delete_for_view(del, &chain)?;
+                            let outer_spans = match del.where_clause.as_ref() {
+                                Some(w) if expr_has_subquery(w) => {
+                                    Some(self.collect_view_where_outer_spans(
+                                        w,
+                                        del.table.table_name(),
+                                        None,
+                                        &chain,
+                                        &dummy_params,
+                                    )?)
+                                }
+                                _ => None,
+                            };
+                            let rewritten =
+                                rewrite_delete_for_view(del, &chain, outer_spans.as_ref())?;
                             return self.validate_prepared_stmt(
                                 &Statement::Delete(Box::new(rewritten)),
                                 num_params,
@@ -4601,6 +4627,161 @@ impl Session {
                     Some(user_filter),
                     Some(ctx),
                     |qs| run_validate(qs),
+                ),
+            },
+        }
+    }
+
+    fn collect_view_where_outer_spans(
+        &mut self,
+        w: &Expr<'_>,
+        view_name: &str,
+        alias: Option<&str>,
+        chain: &ResolvedViewChain,
+        params: &[Value],
+    ) -> Result<HashSet<(usize, usize)>, SqlError> {
+        let view_schema = build_view_exposed_schema(view_name, chain);
+        let deadline = self.compute_deadline();
+        let ctx = EvalCtx {
+            config: &self.config,
+            autocommit: self.autocommit,
+            cancel_flag: self.cancel_flag.as_deref(),
+            deadline,
+            last_insert_id: self.last_insert_id,
+            now_utc_us: current_utc_datetime_us_precise(),
+            active_views: &[],
+            string_wire_params: &self.active_string_wire_params,
+            user_vars: Some(&self.user_vars),
+            file_byte_vars: None,
+            dml_target_db: Some(chain.outer_view_db.as_str()),
+            live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+            database_collation: self.active_database_collation(),
+            spill_arena: None,
+        };
+        let needs = self.expr_virtual_schema_needs(w);
+        let perf_schema_denied = !self.caller_is_super_or_admin();
+        let perf_tables = (needs.perf && !perf_schema_denied)
+            .then(crate::perf_schema::build_performance_schema_empty_tables);
+        let user_filter = UserTableFilter::new(
+            self.account_store.as_ref(),
+            &self.config,
+            needs.info,
+            perf_tables.as_ref(),
+            perf_schema_denied,
+        );
+        match &mut self.catalog {
+            CatalogBackend::Shared(sc) => {
+                let sc = sc.clone();
+                let _schema_guard = if let Some(ActiveTx {
+                    state: ActiveTxState::Concurrent(tx),
+                    ..
+                }) = self.active_tx.as_mut()
+                {
+                    tx.ensure_schema_read(&sc);
+                    None
+                } else {
+                    Some(sc.schema_lock().read())
+                };
+                let mut cat = sc.lock();
+                with_catalog_query_store(
+                    &mut cat,
+                    None,
+                    needs.info,
+                    Some(user_filter),
+                    Some(ctx),
+                    |qs| {
+                        validate_single_table_where_collecting_outer_spans(
+                            w,
+                            &view_schema,
+                            alias,
+                            qs,
+                            ctx,
+                            params,
+                        )
+                    },
+                )
+            }
+            CatalogBackend::Owned(cat) => match self.active_tx.as_ref().map(|t| &t.state) {
+                Some(ActiveTxState::InMemory { tables, .. }) => {
+                    let (_, views, dbs_set, default_db) =
+                        cat.in_memory_all_parts().expect("in-memory catalog");
+                    let info_tables = build_in_memory_info_schema_opt_with_stats(
+                        needs.info,
+                        tables,
+                        Some(views),
+                        dbs_set,
+                        cat.in_memory_database_collations(),
+                        default_db,
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                        cat.in_memory_table_stats(),
+                    );
+                    let qs = QueryStore::InMemory {
+                        tables,
+                        views: Some(views),
+                        databases: dbs_set,
+                        default_db,
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                        table_stats: None,
+                    };
+                    validate_single_table_where_collecting_outer_spans(
+                        w,
+                        &view_schema,
+                        alias,
+                        &qs,
+                        ctx,
+                        params,
+                    )
+                }
+                Some(ActiveTxState::Persistent { overlay }) => {
+                    let store = cat.persistent_store_mut().expect("persistent catalog");
+                    let info_tables = build_persistent_info_schema_opt(
+                        needs.info,
+                        store,
+                        Some(overlay),
+                        Some(ctx),
+                        Some(user_filter),
+                        true,
+                    )?;
+                    let qs = QueryStore::Persistent {
+                        store,
+                        overlay: Some(overlay),
+                        snapshot: None,
+                        virtual_schemas: make_virtual_schemas(
+                            info_tables.as_ref(),
+                            Some(user_filter),
+                        ),
+                    };
+                    validate_single_table_where_collecting_outer_spans(
+                        w,
+                        &view_schema,
+                        alias,
+                        &qs,
+                        ctx,
+                        params,
+                    )
+                }
+                _ => with_catalog_query_store(
+                    cat,
+                    None,
+                    needs.info,
+                    Some(user_filter),
+                    Some(ctx),
+                    |qs| {
+                        validate_single_table_where_collecting_outer_spans(
+                            w,
+                            &view_schema,
+                            alias,
+                            qs,
+                            ctx,
+                            params,
+                        )
+                    },
                 ),
             },
         }
@@ -10026,6 +10207,10 @@ impl Session {
         for a in &stmt.on_duplicate {
             collect_expr_table_refs(&a.value, &mut refs);
         }
+        let view_vis_exprs = self.view_vis_exprs_for_table(&stmt.table);
+        for expr in &view_vis_exprs {
+            collect_expr_table_refs(expr, &mut refs);
+        }
         let needs = self.virtual_schema_needs_for_refs(&refs, self.config.database.as_deref());
         let perf_tables =
             (needs.perf && !perf_schema_denied).then(|| self.build_perf_schema_tables());
@@ -10699,27 +10884,7 @@ impl Session {
         if let Some(ref w) = stmt.where_clause {
             collect_expr_table_refs(w, &mut refs);
         }
-        let view_vis_exprs: Vec<Expr<'static>> = if matches!(
-            self.lookup_table_schema(&stmt.table, false),
-            Err(ref e) if e.errno == 1146
-        ) {
-            if let Ok(Some((vdb, vdef))) = self.lookup_view_def_qualified(&stmt.table)
-                && let Some(chain) = self.resolve_view_chain_in_session(&vdb, &vdef)
-            {
-                let mut extra = Vec::new();
-                if let Some(vw) = chain.visibility_where {
-                    extra.push(vw);
-                }
-                for (_, _, vc) in chain.view_checks {
-                    extra.push(vc);
-                }
-                extra
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+        let view_vis_exprs = self.view_vis_exprs_for_table(&stmt.table);
         for expr in &view_vis_exprs {
             collect_expr_table_refs(expr, &mut refs);
         }
@@ -10792,6 +10957,26 @@ impl Session {
                 exec_update_persistent(store, overlay, ctx, stmt, params, Some(uf))
             },
         )
+    }
+
+    fn view_vis_exprs_for_table(&self, table: &QualifiedTable<'_>) -> Vec<Expr<'static>> {
+        if matches!(
+            self.lookup_table_schema(table, false),
+            Err(ref e) if e.errno == 1146
+        ) && let Ok(Some((vdb, vdef))) = self.lookup_view_def_qualified(table)
+            && let Some(chain) = self.resolve_view_chain_in_session(&vdb, &vdef)
+        {
+            let mut extra = Vec::new();
+            if let Some(vw) = chain.visibility_where {
+                extra.push(vw);
+            }
+            for (_, _, vc) in chain.view_checks {
+                extra.push(vc);
+            }
+            extra
+        } else {
+            Vec::new()
+        }
     }
 
     fn exec_delete_stmt(
@@ -13589,9 +13774,11 @@ where
 
 struct ViewRewriteCtx<'a> {
     user_qual: &'a str,
+    user_schema: Option<&'a str>,
     col_exprs: &'a [(String, Expr<'static>)],
     row_alias: Option<(&'a str, &'a [(String, Expr<'static>)])>,
     unknown_is_err: bool,
+    outer_col_spans: Option<&'a HashSet<(usize, usize)>>,
     inner_quals: Vec<String>,
     user_qual_shadowed: bool,
     row_alias_shadowed: bool,
@@ -13615,13 +13802,128 @@ impl<'a> ViewRewriteCtx<'a> {
         }
         ViewRewriteCtx {
             user_qual: self.user_qual,
+            user_schema: self.user_schema,
             col_exprs: self.col_exprs,
             row_alias: self.row_alias,
             unknown_is_err: self.unknown_is_err,
+            outer_col_spans: self.outer_col_spans,
             inner_quals,
             user_qual_shadowed,
             row_alias_shadowed,
         }
+    }
+}
+
+fn expr_references_any_qual(expr: &Expr<'_>, quals: &[String]) -> bool {
+    if quals.is_empty() {
+        return false;
+    }
+    match &expr.kind {
+        ExprKind::Column { table: Some(t), .. } => quals
+            .iter()
+            .any(|q| q.eq_ignore_ascii_case(t.name.as_ref())),
+        ExprKind::Column { table: None, .. }
+        | ExprKind::NullLit
+        | ExprKind::BoolLit(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::DecLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::HexLit(_)
+        | ExprKind::BitLit(_, _)
+        | ExprKind::Placeholder(_)
+        | ExprKind::SysVar { .. }
+        | ExprKind::UserVar(_)
+        | ExprKind::CurrentUser
+        | ExprKind::ConnectionId
+        | ExprKind::DefaultVal => false,
+        ExprKind::UnaryPos(e)
+        | ExprKind::UnaryNeg(e)
+        | ExprKind::UnaryBinary(e)
+        | ExprKind::Not(e)
+        | ExprKind::Collate { expr: e, .. }
+        | ExprKind::ConvertUsing { expr: e, .. }
+        | ExprKind::IsNull { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::AssignUserVar { value: e, .. } => expr_references_any_qual(e, quals),
+        ExprKind::Binary { left, right, .. } => {
+            expr_references_any_qual(left, quals) || expr_references_any_qual(right, quals)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_any_qual(expr, quals)
+                || expr_references_any_qual(low, quals)
+                || expr_references_any_qual(high, quals)
+        }
+        ExprKind::InList { expr, list, .. } => {
+            expr_references_any_qual(expr, quals)
+                || list.iter().any(|x| expr_references_any_qual(x, quals))
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_references_any_qual(expr, quals)
+                || expr_references_any_qual(pattern, quals)
+                || escape
+                    .as_deref()
+                    .is_some_and(|e| expr_references_any_qual(e, quals))
+        }
+        ExprKind::Regexp { expr, pattern, .. } => {
+            expr_references_any_qual(expr, quals) || expr_references_any_qual(pattern, quals)
+        }
+        ExprKind::DateAddSub { base, amount, .. } => {
+            expr_references_any_qual(base, quals) || expr_references_any_qual(amount, quals)
+        }
+        ExprKind::FuncCall { args, .. } | ExprKind::Aggregate { args, .. } => {
+            args.iter().any(|x| expr_references_any_qual(x, quals))
+        }
+        ExprKind::Window { args, over, .. } => {
+            args.iter().any(|x| expr_references_any_qual(x, quals))
+                || over
+                    .partition_by
+                    .iter()
+                    .any(|x| expr_references_any_qual(x, quals))
+                || over
+                    .order_by
+                    .iter()
+                    .any(|ob| expr_references_any_qual(&ob.expr, quals))
+                || over.frame.as_ref().is_some_and(|f| {
+                    f.offset_exprs()
+                        .into_iter()
+                        .flatten()
+                        .any(|e| expr_references_any_qual(e, quals))
+                })
+        }
+        ExprKind::GroupConcat {
+            exprs, order_by, ..
+        } => {
+            exprs.iter().any(|x| expr_references_any_qual(x, quals))
+                || order_by
+                    .iter()
+                    .any(|ob| expr_references_any_qual(&ob.expr, quals))
+        }
+        ExprKind::Case {
+            operand,
+            when_clauses,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(|e| expr_references_any_qual(e, quals))
+                || when_clauses.iter().any(|(w, t)| {
+                    expr_references_any_qual(w, quals) || expr_references_any_qual(t, quals)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_references_any_qual(e, quals))
+        }
+        ExprKind::ScalarSubquery(_)
+        | ExprKind::Exists { .. }
+        | ExprKind::InSubquery { .. }
+        | ExprKind::QuantifiedSubquery { .. } => true,
     }
 }
 
@@ -13784,15 +14086,19 @@ fn rewrite_query_body_for_view(
 fn rewrite_expr_for_view(
     expr: Expr<'static>,
     qual: &str,
+    user_schema: Option<&str>,
     col_exprs: &[(String, Expr<'static>)],
     rewrite_unqualified: bool,
     unknown_is_err: bool,
+    outer_col_spans: Option<&HashSet<(usize, usize)>>,
 ) -> Result<Expr<'static>, SqlError> {
     let ctx = ViewRewriteCtx {
         user_qual: qual,
+        user_schema,
         col_exprs,
         row_alias: None,
         unknown_is_err,
+        outer_col_spans,
         inner_quals: Vec::new(),
         user_qual_shadowed: false,
         row_alias_shadowed: false,
@@ -13813,8 +14119,40 @@ fn rewrite_expr_for_view_ctx(
             table,
             column,
         } => {
+            if let Some(spans) = ctx.outer_col_spans {
+                if spans.contains(&(column.span.start, column.span.end))
+                    && let Some((_, mapped)) = ctx
+                        .col_exprs
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
+                {
+                    if !ctx.inner_quals.is_empty()
+                        && expr_references_any_qual(mapped, &ctx.inner_quals)
+                    {
+                        return Err(SqlError::unsupported(
+                            "Correlated view column reference is shadowed by an inner table alias",
+                            Some(span),
+                        ));
+                    }
+                    let mut out = mapped.clone();
+                    out.span = span;
+                    return Ok(out);
+                }
+                return Ok(Expr {
+                    kind: ExprKind::Column {
+                        schema,
+                        table,
+                        column,
+                    },
+                    span,
+                });
+            }
             if let Some(ref t) = table {
                 let tname = t.name.as_ref();
+                let qual_display = || match schema {
+                    Some(ref s) => format!("{}.{}.{}", s.name, tname, column.name),
+                    None => format!("{tname}.{}", column.name),
+                };
                 if ctx
                     .inner_quals
                     .iter()
@@ -13829,7 +14167,8 @@ fn rewrite_expr_for_view_ctx(
                         span,
                     });
                 }
-                if !ctx.row_alias_shadowed
+                if schema.is_none()
+                    && !ctx.row_alias_shadowed
                     && let Some((ra, ra_exprs)) = ctx.row_alias
                     && tname.eq_ignore_ascii_case(ra)
                 {
@@ -13837,13 +14176,21 @@ fn rewrite_expr_for_view_ctx(
                         .iter()
                         .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
                     {
+                        if !ctx.inner_quals.is_empty()
+                            && expr_references_any_qual(mapped, &ctx.inner_quals)
+                        {
+                            return Err(SqlError::unsupported(
+                                "Correlated view column reference is shadowed by an inner table alias",
+                                Some(span),
+                            ));
+                        }
                         let mut out = mapped.clone();
                         out.span = span;
                         return Ok(out);
                     }
                     if ctx.unknown_is_err {
                         return Err(SqlError::unknown_column(
-                            &format!("{tname}.{}", column.name),
+                            &qual_display(),
                             "where clause",
                             Some(span),
                         ));
@@ -13857,26 +14204,43 @@ fn rewrite_expr_for_view_ctx(
                         span,
                     });
                 }
-                if !ctx.user_qual_shadowed && tname.eq_ignore_ascii_case(ctx.user_qual) {
+                let schema_matches_user = match schema {
+                    None => true,
+                    Some(ref s) => ctx
+                        .user_schema
+                        .is_some_and(|db| s.name.eq_ignore_ascii_case(db)),
+                };
+                if schema_matches_user
+                    && !ctx.user_qual_shadowed
+                    && tname.eq_ignore_ascii_case(ctx.user_qual)
+                {
                     if let Some((_, mapped)) = ctx
                         .col_exprs
                         .iter()
                         .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
                     {
+                        if !ctx.inner_quals.is_empty()
+                            && expr_references_any_qual(mapped, &ctx.inner_quals)
+                        {
+                            return Err(SqlError::unsupported(
+                                "Correlated view column reference is shadowed by an inner table alias",
+                                Some(span),
+                            ));
+                        }
                         let mut out = mapped.clone();
                         out.span = span;
                         return Ok(out);
                     }
                     if ctx.unknown_is_err {
                         return Err(SqlError::unknown_column(
-                            &format!("{tname}.{}", column.name),
+                            &qual_display(),
                             "where clause",
                             Some(span),
                         ));
                     }
                 } else if ctx.unknown_is_err {
                     return Err(SqlError::unknown_column(
-                        &format!("{tname}.{}", column.name),
+                        &qual_display(),
                         "where clause",
                         Some(span),
                     ));
@@ -13887,6 +14251,14 @@ fn rewrite_expr_for_view_ctx(
                     .iter()
                     .find(|(n, _)| n.eq_ignore_ascii_case(column.name.as_ref()))
                 {
+                    if !ctx.inner_quals.is_empty()
+                        && expr_references_any_qual(mapped, &ctx.inner_quals)
+                    {
+                        return Err(SqlError::unsupported(
+                            "Correlated view column reference is shadowed by an inner table alias",
+                            Some(span),
+                        ));
+                    }
                     let mut out = mapped.clone();
                     out.span = span;
                     return Ok(out);
@@ -15512,9 +15884,11 @@ where
                             let rw = rewrite_expr_for_view(
                                 expr,
                                 from_qual,
+                                from_ref.alias.is_none().then_some(from_canon_db.as_str()),
                                 &inner_col_expr_map,
                                 true,
                                 false,
+                                None,
                             )
                             .ok()?;
                             let rw = qualify_expr_tables_with_db(rw, view_db, &HashSet::new());
@@ -15549,8 +15923,16 @@ where
             });
 
         if let Some(w) = sel.where_clause {
-            let rewritten_w =
-                rewrite_expr_for_view(w, from_qual, &inner_col_expr_map, true, false).ok()?;
+            let rewritten_w = rewrite_expr_for_view(
+                w,
+                from_qual,
+                from_ref.alias.is_none().then_some(from_canon_db.as_str()),
+                &inner_col_expr_map,
+                true,
+                false,
+                None,
+            )
+            .ok()?;
             let rewritten_w = qualify_expr_tables_with_db(rewritten_w, view_db, &HashSet::new());
             let must_check = view_def.check_option != ViewCheckOption::None || ancestor_cascaded;
             if must_check {
@@ -15710,6 +16092,48 @@ fn resolve_view_chain_from_overlay(
     )
 }
 
+fn build_view_exposed_schema(view_name: &str, chain: &ResolvedViewChain) -> TableSchema {
+    let columns = chain
+        .col_map
+        .iter()
+        .map(|(col_name, bidx)| match bidx {
+            Some(idx) => {
+                let mut col = chain.base_schema.columns[*idx].clone();
+                col.name = col_name.clone();
+                col.primary_key = false;
+                col.auto_increment = false;
+                col
+            }
+            None => ColumnDef {
+                name: col_name.clone(),
+                col_type: ColumnType::BigInt,
+                temporal_fsp: 0,
+                not_null: false,
+                primary_key: false,
+                auto_increment: false,
+                default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
+                collation: chain.base_schema.default_collation,
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
+            },
+        })
+        .collect::<Vec<_>>();
+    let col_count = columns.len();
+    TableSchema {
+        name: view_name.to_owned(),
+        columns,
+        pk_index: None,
+        pk_columns: Vec::new(),
+        indexes: Vec::new(),
+        column_defaults: vec![None; col_count],
+        foreign_keys: Vec::new(),
+        check_constraints: Vec::new(),
+        default_collation: chain.base_schema.default_collation,
+    }
+}
+
 fn make_base_qualified_table(chain: &ResolvedViewChain, span: Span) -> QualifiedTable<'static> {
     QualifiedTable {
         schema: Some(Ident {
@@ -15860,12 +16284,14 @@ fn rewrite_insert_for_view(
         };
         let rw_ctx = ViewRewriteCtx {
             user_qual: &chain.outer_view_name,
+            user_schema: Some(chain.outer_view_db.as_str()),
             col_exprs: &base_col_exprs,
             row_alias: row_alias
                 .as_ref()
                 .zip(ra_exprs.as_deref())
                 .map(|(ra, exprs)| (ra.name.as_ref(), exprs)),
             unknown_is_err: true,
+            outer_col_spans: None,
             inner_quals: Vec::new(),
             user_qual_shadowed: false,
             row_alias_shadowed: false,
@@ -15895,6 +16321,7 @@ fn rewrite_insert_for_view(
 fn rewrite_update_for_view(
     stmt: &UpdateStmt<'_>,
     chain: &ResolvedViewChain,
+    where_outer_spans: Option<&HashSet<(usize, usize)>>,
 ) -> Result<UpdateStmt<'static>, SqlError> {
     let span = stmt.table.span();
     let user_qual = stmt
@@ -15902,6 +16329,7 @@ fn rewrite_update_for_view(
         .as_ref()
         .map(|a| a.name.as_ref())
         .unwrap_or(stmt.table.table_name());
+    let user_schema = stmt.alias.is_none().then_some(chain.outer_view_db.as_str());
     let target_qual = stmt
         .alias
         .as_ref()
@@ -15944,9 +16372,11 @@ fn rewrite_update_for_view(
             rewrite_expr_for_view(
                 assign.value.clone().into_owned(),
                 user_qual,
+                user_schema,
                 &qualified_exprs,
                 true,
                 true,
+                None,
             )?
         };
         assignments.push(Assignment {
@@ -15971,9 +16401,11 @@ fn rewrite_update_for_view(
             rewrite_expr_for_view(
                 w.clone().into_owned(),
                 user_qual,
+                user_schema,
                 &qualified_exprs,
                 true,
                 true,
+                where_outer_spans,
             )
         })
         .transpose()?;
@@ -16003,9 +16435,11 @@ fn rewrite_update_for_view(
                 expr: rewrite_expr_for_view(
                     ob.expr.clone().into_owned(),
                     user_qual,
+                    user_schema,
                     &qualified_exprs,
                     true,
                     true,
+                    None,
                 )?,
                 direction: ob.direction,
             })
@@ -16033,9 +16467,11 @@ fn qualify_visibility_where(
 fn rewrite_delete_for_view(
     stmt: &DeleteStmt<'_>,
     chain: &ResolvedViewChain,
+    where_outer_spans: Option<&HashSet<(usize, usize)>>,
 ) -> Result<DeleteStmt<'static>, SqlError> {
     let span = stmt.table.span();
     let user_qual = stmt.table.table_name();
+    let user_schema = Some(chain.outer_view_db.as_str());
     let target_qual = chain.base_table_name.as_str();
     let qualified_exprs =
         qualify_base_col_exprs(&chain.col_expr_map, &chain.base_table_name, target_qual);
@@ -16047,9 +16483,11 @@ fn rewrite_delete_for_view(
             rewrite_expr_for_view(
                 w.clone().into_owned(),
                 user_qual,
+                user_schema,
                 &qualified_exprs,
                 true,
                 true,
+                where_outer_spans,
             )
         })
         .transpose()?;
@@ -16079,9 +16517,11 @@ fn rewrite_delete_for_view(
                 expr: rewrite_expr_for_view(
                     ob.expr.clone().into_owned(),
                     user_qual,
+                    user_schema,
                     &qualified_exprs,
                     true,
                     true,
+                    None,
                 )?,
                 direction: ob.direction,
             })
@@ -26142,6 +26582,152 @@ fn validate_single_update_assign_target(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn collect_view_where_outer_spans_in_memory(
+    tables: &BTreeMap<String, Table>,
+    views: Option<&BTreeMap<String, ViewDef>>,
+    databases: &BTreeSet<String>,
+    db_collations: Option<&BTreeMap<String, Collation>>,
+    default_db: Option<&str>,
+    view_name: &str,
+    alias: Option<&str>,
+    chain: &ResolvedViewChain,
+    where_clause: Option<&Expr<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<Option<HashSet<(usize, usize)>>, SqlError> {
+    let Some(w) = where_clause.filter(|e| expr_has_subquery(e)) else {
+        return Ok(None);
+    };
+    let view_schema = build_view_exposed_schema(view_name, chain);
+    let view_ctx = EvalCtx {
+        dml_target_db: Some(chain.outer_view_db.as_str()),
+        ..ctx
+    };
+    let info_tables = build_in_memory_info_schema_opt(
+        expr_references_info_schema(w, view_ctx.config.database.as_deref()),
+        tables,
+        views,
+        databases,
+        db_collations,
+        default_db,
+        Some(view_ctx),
+        user_filter,
+        true,
+    );
+    let qs = QueryStore::InMemory {
+        tables,
+        views,
+        databases,
+        default_db,
+        snapshot: None,
+        virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+        table_stats: None,
+    };
+    validate_single_table_where_collecting_outer_spans(
+        w,
+        &view_schema,
+        alias,
+        &qs,
+        view_ctx,
+        params,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_view_where_outer_spans_persistent(
+    store: &mut PersistentStore,
+    overlay: Option<&TxOverlay>,
+    view_name: &str,
+    alias: Option<&str>,
+    chain: &ResolvedViewChain,
+    where_clause: Option<&Expr<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<Option<HashSet<(usize, usize)>>, SqlError> {
+    let Some(w) = where_clause.filter(|e| expr_has_subquery(e)) else {
+        return Ok(None);
+    };
+    let view_schema = build_view_exposed_schema(view_name, chain);
+    let view_ctx = EvalCtx {
+        dml_target_db: Some(chain.outer_view_db.as_str()),
+        ..ctx
+    };
+    let info_tables = build_persistent_info_schema_opt(
+        expr_references_info_schema(w, view_ctx.config.database.as_deref()),
+        store,
+        overlay,
+        Some(view_ctx),
+        user_filter,
+        true,
+    )?;
+    let qs = QueryStore::Persistent {
+        store,
+        overlay,
+        snapshot: None,
+        virtual_schemas: make_virtual_schemas(info_tables.as_ref(), user_filter),
+    };
+    validate_single_table_where_collecting_outer_spans(
+        w,
+        &view_schema,
+        alias,
+        &qs,
+        view_ctx,
+        params,
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_view_where_outer_spans_concurrent(
+    tx: &ConcurrentTx,
+    sc: &SharedCatalog,
+    view_name: &str,
+    alias: Option<&str>,
+    chain: &ResolvedViewChain,
+    where_clause: Option<&Expr<'_>>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+    user_filter: Option<UserTableFilter<'_>>,
+) -> Result<Option<HashSet<(usize, usize)>>, SqlError> {
+    let Some(w) = where_clause.filter(|e| expr_has_subquery(e)) else {
+        return Ok(None);
+    };
+    let view_schema = build_view_exposed_schema(view_name, chain);
+    let view_ctx = EvalCtx {
+        dml_target_db: Some(chain.outer_view_db.as_str()),
+        ..ctx
+    };
+    let needs_is = expr_references_info_schema(w, view_ctx.config.database.as_deref());
+    let mut cat = sc.lock();
+    let snap_ctx = SnapshotReadCtx {
+        mvcc: sc.mvcc(),
+        snap_seq: sc.mvcc().visible_seq(),
+        write_buf: Some(&tx.write_buf),
+    };
+    with_catalog_query_store(
+        &mut cat,
+        Some(snap_ctx),
+        needs_is,
+        user_filter,
+        Some(view_ctx),
+        |qs| {
+            validate_single_table_where_collecting_outer_spans(
+                w,
+                &view_schema,
+                alias,
+                qs,
+                view_ctx,
+                params,
+            )
+        },
+    )
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_dml_where_in_memory(
     tables: &BTreeMap<String, Table>,
     views: Option<&BTreeMap<String, ViewDef>>,
@@ -26547,7 +27133,21 @@ fn exec_update_in_memory(
         .ok_or_else(|| {
             SqlError::non_updatable_view(stmt.table.table_name(), "DML", Some(stmt.table.span()))
         })?;
-        let rewritten = rewrite_update_for_view(stmt, &chain)?;
+        let outer_spans = collect_view_where_outer_spans_in_memory(
+            tables,
+            views,
+            databases,
+            db_collations,
+            default_db,
+            stmt.table.table_name(),
+            stmt.alias.as_ref().map(|a| a.name.as_ref()),
+            &chain,
+            stmt.where_clause.as_ref(),
+            ctx,
+            params,
+            user_filter,
+        )?;
+        let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
         target.db = chain.base_db;
         target.storage_key = chain.base_storage_key;
         view_checks = chain.view_checks;
@@ -26778,7 +27378,18 @@ fn exec_update_persistent(
                         Some(stmt.table.span()),
                     )
                 })?;
-                let rewritten = rewrite_update_for_view(stmt, &chain)?;
+                let outer_spans = collect_view_where_outer_spans_persistent(
+                    store,
+                    Some(overlay),
+                    stmt.table.table_name(),
+                    stmt.alias.as_ref().map(|a| a.name.as_ref()),
+                    &chain,
+                    stmt.where_clause.as_ref(),
+                    ctx,
+                    params,
+                    user_filter,
+                )?;
+                let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
                 view_checks = chain.view_checks;
@@ -27007,7 +27618,21 @@ fn exec_delete_in_memory(
                         Some(stmt.table.span()),
                     )
                 })?;
-                let rewritten = rewrite_delete_for_view(stmt, &chain)?;
+                let outer_spans = collect_view_where_outer_spans_in_memory(
+                    tables,
+                    views,
+                    databases,
+                    db_collations,
+                    default_db,
+                    stmt.table.table_name(),
+                    None,
+                    &chain,
+                    stmt.where_clause.as_ref(),
+                    ctx,
+                    params,
+                    user_filter,
+                )?;
+                let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
                 owned_stmt = Some(rewritten);
@@ -27164,7 +27789,18 @@ fn exec_delete_persistent(
                         Some(stmt.table.span()),
                     )
                 })?;
-                let rewritten = rewrite_delete_for_view(stmt, &chain)?;
+                let outer_spans = collect_view_where_outer_spans_persistent(
+                    store,
+                    Some(overlay),
+                    stmt.table.table_name(),
+                    None,
+                    &chain,
+                    stmt.where_clause.as_ref(),
+                    ctx,
+                    params,
+                    user_filter,
+                )?;
+                let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
                 target.db = chain.base_db;
                 target.storage_key = chain.base_storage_key;
                 owned_stmt = Some(rewritten);
@@ -30058,7 +30694,18 @@ fn exec_update_concurrent(
         Ok(m) => m,
         Err(e) if e.errno == 1288 => {
             let chain = resolve_view_chain_from_shared(sc, &stmt.table, ctx.config)?.ok_or(e)?;
-            let rewritten = rewrite_update_for_view(stmt, &chain)?;
+            let outer_spans = collect_view_where_outer_spans_concurrent(
+                tx,
+                sc,
+                stmt.table.table_name(),
+                stmt.alias.as_ref().map(|a| a.name.as_ref()),
+                &chain,
+                stmt.where_clause.as_ref(),
+                ctx,
+                params,
+                user_filter,
+            )?;
+            let rewritten = rewrite_update_for_view(stmt, &chain, outer_spans.as_ref())?;
             let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
             view_checks = chain.view_checks;
             owned_stmt = Some(rewritten);
@@ -30397,7 +31044,18 @@ fn exec_delete_concurrent(
         Ok(m) => m,
         Err(e) if e.errno == 1288 => {
             let chain = resolve_view_chain_from_shared(sc, &stmt.table, ctx.config)?.ok_or(e)?;
-            let rewritten = rewrite_delete_for_view(stmt, &chain)?;
+            let outer_spans = collect_view_where_outer_spans_concurrent(
+                tx,
+                sc,
+                stmt.table.table_name(),
+                None,
+                &chain,
+                stmt.where_clause.as_ref(),
+                ctx,
+                params,
+                user_filter,
+            )?;
+            let rewritten = rewrite_delete_for_view(stmt, &chain, outer_spans.as_ref())?;
             let base_meta = schema_cache.get_or_load(sc, &rewritten.table, ctx.config)?;
             owned_stmt = Some(rewritten);
             base_meta

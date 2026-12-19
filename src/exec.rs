@@ -1774,6 +1774,8 @@ struct JoinUsingCond {
     pairs: Vec<JoinUsingPair>,
 }
 
+type OuterRefSpanLog = std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>>;
+
 /// Combined column scope across `FROM` and all `JOIN` tables.
 #[derive(Debug, Clone)]
 pub struct QueryScope {
@@ -1785,6 +1787,9 @@ pub struct QueryScope {
     coalesced_cols: Vec<CoalescedCol>,
     star_layout: Vec<StarColEntry>,
     using_conds: Vec<Option<JoinUsingCond>>,
+    /// When validating a user `WHERE` clause against a view's exposed schema, records the byte
+    /// spans of every column reference that resolves to this root scope.
+    outer_ref_spans: Option<OuterRefSpanLog>,
 }
 
 /// Borrowed or scoped-owned handle to a `QueryScope` without cloning derived-table rows.
@@ -1860,6 +1865,14 @@ impl QueryScope {
             coalesced_cols: Vec::new(),
             star_layout: Vec::new(),
             using_conds: Vec::new(),
+            outer_ref_spans: None,
+        }
+    }
+
+    #[inline]
+    fn record_outer_ref_span(&self, span: Span) {
+        if let Some(ref spans) = self.outer_ref_spans {
+            spans.borrow_mut().push((span.start, span.end));
         }
     }
 
@@ -2531,11 +2544,17 @@ impl<'a> OuterScope<'a> {
                 local_idx,
                 ..
             }) => {
+                if next.is_none() {
+                    sc.record_outer_ref_span(column.span);
+                }
                 let bt = &sc.tables[t_idx];
                 let col = &bt.schema.columns[local_idx];
                 Ok(Some((bt, col, col.not_null && !bt.nullable_from_join)))
             }
             Ok(ResolvedCol::Coalesced(cc_idx)) => {
+                if next.is_none() {
+                    sc.record_outer_ref_span(column.span);
+                }
                 let cc = &sc.coalesced_cols[cc_idx];
                 let (t_idx, local_idx) = cc.phys_locs[0];
                 let bt = &sc.tables[t_idx];
@@ -4497,6 +4516,49 @@ pub fn validate_single_table_where_with_store_and_alias(
     )
 }
 
+/// Validates a view `UPDATE`/`DELETE` user `WHERE` clause against the view's exposed column
+/// schema so hidden base columns are unreachable from correlated subqueries, returning the byte
+/// spans of all column references (top-level or correlated) that resolved to the outer view scope.
+pub fn validate_single_table_where_collecting_outer_spans(
+    expr: &Expr<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    store: &QueryStore<'_>,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<HashSet<(usize, usize)>, SqlError> {
+    let db_name = ctx
+        .dml_target_db
+        .or(ctx.config.database.as_deref())
+        .map(str::to_owned);
+    let spans = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut scope = QueryScope::single_table_in_db_with_alias(
+        db_name,
+        schema.clone(),
+        alias,
+        TableLayoutMode::Clustered,
+        false,
+    );
+    scope.outer_ref_spans = Some(std::rc::Rc::clone(&spans));
+    validate_expr_full(
+        expr,
+        Some(&scope),
+        None,
+        Some(store),
+        None,
+        None,
+        ctx,
+        params,
+        "where clause",
+        false,
+        false,
+        None,
+        0,
+    )?;
+    let out = spans.borrow().iter().copied().collect();
+    Ok(out)
+}
+
 pub fn validate_single_table_expr_with_alias(
     expr: &Expr<'_>,
     schema: Option<&TableSchema>,
@@ -4764,6 +4826,7 @@ pub fn validate_multi_table_join_scope(
         coalesced_cols: Vec::new(),
         star_layout: Vec::new(),
         using_conds: Vec::new(),
+        outer_ref_spans: None,
     };
     finalize_natural_using_scope(&mut scope, joins)?;
 
@@ -4983,6 +5046,7 @@ pub fn eval_keyed_join_with_store(
         coalesced_cols: Vec::new(),
         star_layout: Vec::new(),
         using_conds: Vec::new(),
+        outer_ref_spans: None,
     };
     finalize_natural_using_scope(&mut scope, joins)?;
 
@@ -7842,7 +7906,12 @@ fn validate_expr_full(
                     column,
                     context,
                 ) {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        if outer.is_none() {
+                            sc.record_outer_ref_span(column.span);
+                        }
+                        return Ok(());
+                    }
                     Err(e) if e.errno == 1052 => return Err(e),
                     Err(inner_err) => {
                         if let Some(out) = outer
@@ -21192,6 +21261,7 @@ fn on_clause_scope<'a>(
         coalesced_cols: scope.coalesced_cols.clone(),
         star_layout: scope.star_layout.clone(),
         using_conds: Vec::new(),
+        outer_ref_spans: None,
     })
 }
 
@@ -21225,6 +21295,7 @@ fn single_table_eval_scope(bt: &BoundTable) -> QueryScope {
         coalesced_cols: Vec::new(),
         star_layout: Vec::new(),
         using_conds: Vec::new(),
+        outer_ref_spans: None,
     }
 }
 
@@ -21319,6 +21390,7 @@ fn build_query_scope_readonly(
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
+                    outer_ref_spans: None,
                 };
                 if chain_t0 > 0 {
                     finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
@@ -21351,6 +21423,7 @@ fn build_query_scope_readonly(
                             coalesced_cols: Vec::new(),
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
+                            outer_ref_spans: None,
                         };
                         finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
@@ -21400,6 +21473,7 @@ fn build_query_scope_readonly(
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
+                    outer_ref_spans: None,
                 };
                 finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
@@ -21450,6 +21524,7 @@ fn build_query_scope_readonly(
         coalesced_cols: Vec::new(),
         star_layout: Vec::new(),
         using_conds: Vec::new(),
+        outer_ref_spans: None,
     };
     finalize_natural_using_scope(&mut scope, &stmt.joins)?;
     Ok(scope)
@@ -21505,6 +21580,7 @@ fn build_query_scope_infer(
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
+                    outer_ref_spans: None,
                 };
                 if chain_t0 > 0 {
                     finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
@@ -21537,6 +21613,7 @@ fn build_query_scope_infer(
                             coalesced_cols: Vec::new(),
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
+                            outer_ref_spans: None,
                         };
                         finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
@@ -21586,6 +21663,7 @@ fn build_query_scope_infer(
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
+                    outer_ref_spans: None,
                 };
                 finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
@@ -21636,6 +21714,7 @@ fn build_query_scope_infer(
         coalesced_cols: Vec::new(),
         star_layout: Vec::new(),
         using_conds: Vec::new(),
+        outer_ref_spans: None,
     };
     finalize_natural_using_scope(&mut scope, &stmt.joins)?;
     Ok(scope)
@@ -21692,6 +21771,7 @@ fn build_query_scope_exec(
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
+                    outer_ref_spans: None,
                 };
                 if chain_t0 > 0 {
                     finalize_natural_using_scope(&mut allowed_scope, &stmt.joins[..chain_t0 - 1])?;
@@ -21724,6 +21804,7 @@ fn build_query_scope_exec(
                             coalesced_cols: Vec::new(),
                             star_layout: Vec::new(),
                             using_conds: Vec::new(),
+                            outer_ref_spans: None,
                         };
                         finalize_natural_using_scope(&mut full_scope, &stmt.joins[..j_idx])?;
                         let full_outer = OuterScope::Scope {
@@ -21775,6 +21856,7 @@ fn build_query_scope_exec(
                     coalesced_cols: Vec::new(),
                     star_layout: Vec::new(),
                     using_conds: Vec::new(),
+                    outer_ref_spans: None,
                 };
                 finalize_natural_using_scope(&mut prefix_scope, &stmt.joins[..j_idx])?;
                 let lat_outer = OuterScope::Scope {
@@ -21825,6 +21907,7 @@ fn build_query_scope_exec(
         coalesced_cols: Vec::new(),
         star_layout: Vec::new(),
         using_conds: Vec::new(),
+        outer_ref_spans: None,
     };
     finalize_natural_using_scope(&mut scope, &stmt.joins)?;
     Ok(scope)
@@ -29074,6 +29157,8 @@ fn cmp_i128_f64(x: i128, b: f64) -> Ordering {
     }
 }
 
+const MAX_FRAC_LT_1: f64 = f64::from_bits(1.0f64.to_bits() - 1);
+
 fn split_decimal_floor(d: DecimalVal) -> (i128, f64) {
     let scale = d.scale();
     if scale == 0 {
@@ -29082,12 +29167,13 @@ fn split_decimal_floor(d: DecimalVal) -> (i128, f64) {
     if let Some(p) = 10i128.checked_pow(u32::from(scale)) {
         let int_part = d.unscaled().div_euclid(p);
         let rem = d.unscaled().rem_euclid(p);
-        (int_part, rem as f64 / p as f64)
+        let frac = (rem as f64 / p as f64).min(MAX_FRAC_LT_1);
+        (int_part, frac)
     } else {
         let v = d.to_f64();
         let f = v.floor();
         if f.abs() < TWO_POW_127 {
-            (f as i128, v - f)
+            (f as i128, (v - f).clamp(0.0, MAX_FRAC_LT_1))
         } else {
             (0, 0.0)
         }
@@ -29165,18 +29251,19 @@ fn add_sub_int_plus_frac(
         };
         (s, kfrac - of_frac)
     };
+    if frac < 0.0 {
+        let Some(s) = int_part.checked_sub(1) else {
+            return RangeBoundVal::NegInf;
+        };
+        int_part = s;
+        frac += 1.0;
+    }
     if frac >= 1.0 {
         let Some(s) = int_part.checked_add(1) else {
             return RangeBoundVal::PosInf;
         };
         int_part = s;
         frac -= 1.0;
-    } else if frac < 0.0 {
-        let Some(s) = int_part.checked_sub(1) else {
-            return RangeBoundVal::NegInf;
-        };
-        int_part = s;
-        frac += 1.0;
     }
     let frac = norm_f64(frac);
     if frac == 0.0 {
@@ -29659,7 +29746,9 @@ fn range_key_add_sub(
                         res.map_or(clamped_inf, RangeBoundVal::NumDec)
                     }
                     ResolvedRangeOffset::NumFloat(of) => {
-                        if !of.is_finite() || of >= TWO_POW_127 {
+                        if of == 0.0 {
+                            RangeBoundVal::NumDec(*kd)
+                        } else if !of.is_finite() || of >= TWO_POW_127 {
                             clamped_inf
                         } else if kd.scale() == 0 || kd.unscaled().unsigned_abs() > (1u128 << 52) {
                             let (ki, kfrac) = split_decimal_floor(*kd);
@@ -40242,6 +40331,7 @@ fn build_reordered_join_plan<'a>(
             coalesced_cols: Vec::new(),
             star_layout: Vec::new(),
             using_conds: Vec::new(),
+            outer_ref_spans: None,
         };
         let mut compact_needed = Vec::with_capacity(step_pos + 1);
         for &prev_t in &order[..=step_pos] {

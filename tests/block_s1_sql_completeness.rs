@@ -1666,3 +1666,293 @@ fn s1_r1_track_b_regressions() {
         );
     });
 }
+
+#[test]
+fn s1_round2_view_hidden_column_exfiltration_and_scope_guards() {
+    run_on_all_backends("round2_view_sec", |s, backend| {
+        s.execute_one("CREATE DATABASE other_db;").unwrap();
+        s.execute_one("CREATE DATABASE vdb;").unwrap();
+        s.execute_one("USE vdb;").unwrap();
+        s.execute_one(
+            "CREATE TABLE accounts (id INT PRIMARY KEY, name VARCHAR(20), secret_pin INT, secret_flag INT);",
+        )
+        .unwrap();
+        s.execute_one(
+            "INSERT INTO accounts VALUES (1, 'alice', 9999, 1), (2, 'bob', 1234, 1), (3, 'carol', 5555, 0);",
+        )
+        .unwrap();
+        s.execute_one("CREATE TABLE other (k INT, secret_pin INT);")
+            .unwrap();
+        s.execute_one("INSERT INTO other VALUES (1, 1), (2, 7777);")
+            .unwrap();
+        s.execute_one("CREATE TABLE o2 (k INT);").unwrap();
+        s.execute_one("INSERT INTO o2 VALUES (1);").unwrap();
+        s.execute_one("CREATE TABLE o3 (k INT);").unwrap();
+        s.execute_one("INSERT INTO o3 VALUES (1);").unwrap();
+
+        s.execute_one("CREATE VIEW v_acc AS SELECT id, name FROM accounts WHERE secret_flag = 1;")
+            .unwrap();
+        s.execute_one(
+            "CREATE VIEW v_ren (vid, vname) AS SELECT id, name FROM accounts WHERE secret_flag = 1;",
+        )
+        .unwrap();
+        s.execute_one("CREATE VIEW v_swap (id, name) AS SELECT name, id FROM accounts;")
+            .unwrap();
+
+        // All hidden-base-column exfiltration attempts must fail with 1054 on UPDATE, DELETE, and PREPARE.
+        let hidden_preds = [
+            "(SELECT secret_pin) = 9999",
+            "EXISTS (SELECT 1 FROM o2 WHERE o2.k = secret_pin)",
+            "EXISTS (SELECT 1 FROM (SELECT secret_pin) AS d)",
+            "EXISTS (SELECT 1 FROM o2 JOIN o3 ON o2.k = secret_pin)",
+            "id IN (SELECT secret_pin FROM o2)",
+            "id = ANY (SELECT secret_pin FROM o2)",
+            "EXISTS (SELECT 1 FROM o2 GROUP BY secret_pin)",
+            "EXISTS (SELECT 1 FROM o2 HAVING secret_pin > 0)",
+            "EXISTS (SELECT 1 FROM o2 ORDER BY secret_pin)",
+            "EXISTS (SELECT 1 FROM o2 WHERE o2.k = secret_flag)",
+            "other_db.v_acc.id = 1",
+            "EXISTS (SELECT 1 FROM o2 WHERE o2.k = other_db.v_acc.id)",
+        ];
+        for pred in hidden_preds {
+            let upd = format!("UPDATE v_acc SET name = 'x' WHERE {pred};");
+            let del = format!("DELETE FROM v_acc WHERE {pred};");
+            assert_err_code(s, &upd, 1054, backend);
+            assert_err_code(s, &del, 1054, backend);
+            let p_upd = s
+                .prepare_statement(&upd)
+                .expect_err(&format!("expected prepare 1054 for `{upd}` ({backend})"));
+            assert_eq!(p_upd.errno, 1054, "prepare UPDATE `{upd}` ({backend})");
+            let p_del = s
+                .prepare_statement(&del)
+                .expect_err(&format!("expected prepare 1054 for `{del}` ({backend})"));
+            assert_eq!(p_del.errno, 1054, "prepare DELETE `{del}` ({backend})");
+        }
+
+        // Hidden-column predicate inside view's own visibility_where still protects row 3,
+        // and inner table's own `secret_pin` column remains accessible.
+        // Inner table's own `secret_pin` column remains accessible (qualified and unqualified).
+        s.execute_one(
+            "UPDATE v_acc SET name = 'alice_ok' WHERE EXISTS (SELECT 1 FROM other WHERE other.secret_pin = 1) AND EXISTS (SELECT 1 FROM other WHERE other.k = secret_pin) AND id = 1;",
+        )
+        .unwrap();
+        s.execute_one("UPDATE v_acc SET name = 'carol_blocked' WHERE id = 3;")
+            .unwrap();
+        // Matching view schema qualifier works while wrong schema qualifier failed above.
+        s.execute_one("UPDATE v_acc SET name = 'bob_ok' WHERE vdb.v_acc.id = 2;")
+            .unwrap();
+        // Inner table literally named `accounts` keeps its own `secret_pin`.
+        s.execute_one(
+            "UPDATE v_acc SET name = 'alice_inner' WHERE id = 1 AND EXISTS (SELECT 1 FROM accounts WHERE accounts.id = 1 AND accounts.secret_pin = 9999);",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT id, name FROM accounts ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Text("alice_inner".to_owned())],
+                vec![Value::Int(2), Value::Text("bob_ok".to_owned())],
+                vec![Value::Int(3), Value::Text("carol".to_owned())],
+            ],
+            "visibility_where & inner secret_pin backend={backend}"
+        );
+
+        // Renamed view column referenced unqualified inside correlated WHERE subquery resolves properly.
+        s.execute_one(
+            "UPDATE v_ren SET vname = 'ren_hit' WHERE EXISTS (SELECT 1 FROM other WHERE other.k = vid);",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT id, name FROM accounts ORDER BY id;"),
+            vec![
+                vec![Value::Int(1), Value::Text("ren_hit".to_owned())],
+                vec![Value::Int(2), Value::Text("ren_hit".to_owned())],
+                vec![Value::Int(3), Value::Text("carol".to_owned())],
+            ],
+            "renamed unqualified correlated UPDATE backend={backend}"
+        );
+        // Swapped view columns: `v_swap.id` is `accounts.name` ('carol'), NOT `accounts.id` (1).
+        s.execute_one("CREATE TABLE o2_str (k VARCHAR(20));")
+            .unwrap();
+        s.execute_one("INSERT INTO o2_str VALUES ('carol');")
+            .unwrap();
+        s.execute_one(
+            "UPDATE v_swap SET name = 99 WHERE EXISTS (SELECT 1 FROM o2_str WHERE o2_str.k = id);",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT id FROM accounts ORDER BY id;"),
+            vec![
+                vec![Value::Int(1)],
+                vec![Value::Int(2)],
+                vec![Value::Int(99)],
+            ],
+            "swapped view column resolves to mapped base column backend={backend}"
+        );
+        s.execute_one(
+            "DELETE FROM v_ren WHERE EXISTS (SELECT 1 FROM other WHERE other.k = vid) AND vid = 2;",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT id FROM accounts ORDER BY id;"),
+            vec![vec![Value::Int(1)], vec![Value::Int(99)]],
+            "renamed unqualified correlated DELETE backend={backend}"
+        );
+
+        // View-chain flattening rejects inner subquery aliasing base table name when correlated ref targets base.
+        s.execute_one("CREATE VIEW v_inner AS SELECT id, name FROM accounts;")
+            .unwrap();
+        s.execute_one(
+            "CREATE VIEW v_outer_shadow AS SELECT id, name FROM v_inner WHERE EXISTS (SELECT 1 FROM other AS accounts WHERE accounts.k = v_inner.id);",
+        )
+        .unwrap();
+        assert_err_code(
+            s,
+            "UPDATE v_outer_shadow SET name = 'bad' WHERE id = 1;",
+            1288,
+            backend,
+        );
+        // Non-correlated inner alias matching base table name stays updatable.
+        s.execute_one(
+            "CREATE VIEW v_outer_ok AS SELECT id, name FROM v_inner WHERE EXISTS (SELECT 1 FROM other AS accounts WHERE accounts.k = 1);",
+        )
+        .unwrap();
+        s.execute_one("UPDATE v_outer_ok SET name = 'ok_shadow' WHERE id = 1;")
+            .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT name FROM accounts WHERE id = 1;"),
+            vec![vec![Value::Text("ok_shadow".to_owned())]],
+            "non-correlated inner alias matching base table backend={backend}"
+        );
+    });
+}
+
+#[test]
+fn s1_round2_decimal_range_in_subquery_perf_insert_and_comment_parity() {
+    run_on_all_backends("round2_misc", |s, backend| {
+        // [MEDIUM-2] Decimal high-precision values near integer boundaries with RANGE 0.0 / 1e-20.
+        s.execute_one("CREATE TABLE hd (id INT, d DECIMAL(30, 18));")
+            .unwrap();
+        s.execute_one(
+            "INSERT INTO hd VALUES (1, 0.999999999999999999), (2, -10.000000000000000001), (3, 4.999999999999999999), (4, 5.000000000000000000);",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT id, COUNT(*) OVER (ORDER BY d RANGE BETWEEN 0.0 PRECEDING AND 0.0 FOLLOWING) FROM hd ORDER BY id;"
+            ),
+            vec![
+                vec![Value::Int(1), Value::BigInt(1)],
+                vec![Value::Int(2), Value::BigInt(1)],
+                vec![Value::Int(3), Value::BigInt(1)],
+                vec![Value::Int(4), Value::BigInt(1)],
+            ],
+            "high-precision DECIMAL RANGE 0.0 includes self backend={backend}"
+        );
+        // Same check with float 0.0 offset (`ResolvedRangeOffset::NumFloat(0.0)`).
+        let zero_float_sql = "SELECT id, COUNT(*) OVER (ORDER BY d RANGE BETWEEN ? PRECEDING AND ? FOLLOWING) FROM hd ORDER BY id;";
+        let zero_float_rows = match s
+            .execute_with_params(zero_float_sql, &[Value::float(0.0), Value::float(0.0)])
+            .unwrap()
+        {
+            QueryOutput::Rows { rows, .. } => rows,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            zero_float_rows,
+            vec![
+                vec![Value::Int(1), Value::BigInt(1)],
+                vec![Value::Int(2), Value::BigInt(1)],
+                vec![Value::Int(3), Value::BigInt(1)],
+                vec![Value::Int(4), Value::BigInt(1)],
+            ],
+            "high-precision DECIMAL RANGE float 0.0 includes self backend={backend}"
+        );
+        // 5.0 - 1e-20 must NOT falsely include 4.999999999999999999.
+        let eps_sql = "SELECT id, COUNT(*) OVER (ORDER BY d RANGE BETWEEN ? PRECEDING AND CURRENT ROW) FROM hd WHERE id IN (3, 4) ORDER BY id;";
+        let eps_rows = match s
+            .execute_with_params(eps_sql, &[Value::float(1e-20)])
+            .unwrap()
+        {
+            QueryOutput::Rows { rows, .. } => rows,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            eps_rows,
+            vec![
+                vec![Value::Int(3), Value::BigInt(1)],
+                vec![Value::Int(4), Value::BigInt(1)],
+            ],
+            "5.0 - 1e-20 excludes 4.999999999999999999 backend={backend}"
+        );
+
+        // [MEDIUM-3] IN (((SELECT 1) <op> ...)) classified as InList, UNION stays InSubquery.
+        assert_eq!(
+            query_rows(s, "SELECT 1 IN (((SELECT 1) + 1));"),
+            vec![vec![Value::BigInt(0)]],
+            "1 IN (((SELECT 1) + 1)) backend={backend}"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT 2 IN (((SELECT 1) + 1));"),
+            vec![vec![Value::BigInt(1)]],
+            "2 IN (((SELECT 1) + 1)) backend={backend}"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT 1 IN (((SELECT 1) = 1));"),
+            vec![vec![Value::BigInt(1)]],
+            "1 IN (((SELECT 1) = 1)) backend={backend}"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT 1 IN (((SELECT 1) IS NOT NULL));"),
+            vec![vec![Value::BigInt(1)]],
+            "1 IN (((SELECT 1) IS NOT NULL)) backend={backend}"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT 1 IN (((SELECT 1) UNION (SELECT 2)));"),
+            vec![vec![Value::BigInt(1)]],
+            "1 IN (((SELECT 1) UNION (SELECT 2))) backend={backend}"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT 2 IN (((SELECT 1) UNION (SELECT 2)));"),
+            vec![vec![Value::BigInt(1)]],
+            "2 IN (((SELECT 1) UNION (SELECT 2))) backend={backend}"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT 3 IN (((SELECT 1) UNION (SELECT 2)));"),
+            vec![vec![Value::BigInt(0)]],
+            "3 IN (((SELECT 1) UNION (SELECT 2))) backend={backend}"
+        );
+
+        // [MEDIUM-4] INSERT into updatable view whose WITH CHECK OPTION references performance_schema.
+        s.execute_one("CREATE TABLE pt (id INT PRIMARY KEY, name VARCHAR(20));")
+            .unwrap();
+        s.execute_one(
+            "CREATE VIEW v_perf AS SELECT id, name FROM pt WHERE (SELECT COUNT(*) FROM performance_schema.data_lock_waits) >= 0 WITH CHECK OPTION;",
+        )
+        .unwrap();
+        s.execute_one("INSERT INTO v_perf VALUES (1, 'ok');")
+            .unwrap();
+        assert_eq!(
+            query_rows(s, "SELECT id, name FROM pt;"),
+            vec![vec![Value::Int(1), Value::Text("ok".to_owned())]],
+            "INSERT with perf_schema CHECK OPTION backend={backend}"
+        );
+
+        // [LOW-7] sql_ends_with_line_comment matches Lexer for control char (0x0b <= 0x20) after `--`.
+        s.execute_one(
+            "CREATE VIEW v_ctrl_cmt AS SELECT id, name FROM pt --\x0bcomment\nWITH LOCAL CHECK OPTION;",
+        )
+        .unwrap();
+        let show_ctrl = query_rows(s, "SHOW CREATE VIEW v_ctrl_cmt;");
+        let ddl = match &show_ctrl[0][1] {
+            Value::Text(t) => t.clone(),
+            other => panic!("expected Text DDL, got {other:?}"),
+        };
+        assert!(
+            ddl.contains("--\x0bcomment\nWITH LOCAL CHECK OPTION"),
+            "expected newline before WITH LOCAL CHECK OPTION for 0x0b comment, got: {ddl:?}"
+        );
+        s.execute_one("DROP VIEW v_ctrl_cmt;").unwrap();
+        s.execute_one(&format!("{ddl};")).unwrap();
+    });
+}
