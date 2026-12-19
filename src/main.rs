@@ -23,10 +23,10 @@ enum CliCommand {
     Help,
     Script {
         continue_on_error: bool,
-        config: SessionConfig,
+        config: Box<SessionConfig>,
         data_dir: Option<PathBuf>,
     },
-    Serve(ServerConfig),
+    Serve(Box<ServerConfig>),
     Backup {
         data_dir: PathBuf,
         backup_dir: PathBuf,
@@ -88,7 +88,7 @@ fn print_root_help() {
     println!(
         "Usage:\n  \
            rustsql [OPTIONS] < script.sql\n  \
-           rustsql serve --port <PORT> --user <USER> --database <DB> [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH>] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
+           rustsql serve --port <PORT> --user <USER> --database <DB> [--bind-address <IP>] [--allow-insecure-non-loopback] [--data-dir <PATH>] [--wal-archive-dir <DIR>] [--backup-dir <DIR>] [--local-infile] [--secure-file-priv <DIR>] [--max-connections <N>] [--tls-cert <PATH> --tls-key <PATH> [--tls-ca <PATH> [--tls-require-client-cert]]] [--max-execution-time-ms <MS>] [--metrics-port <PORT>] [--slow-query-log <PATH>] [--long-query-time-ms <MS>]\n  \
            rustsql backup --data-dir <DIR> --output <BACKUP_DIR> [--wal-archive-dir <DIR>]\n  \
            rustsql restore --backup-dir <BACKUP_DIR> --target-dir <TARGET_DIR> [--wal-archive <DIR> [--live-wal <PATH>] [--target-lsn <N> | --target-time <UTC> | --target-tx <N>] [--exclusive]]\n  \
            rustsql archive-verify --wal-archive <DIR>\n  \
@@ -111,7 +111,9 @@ fn print_root_help() {
            --no-backslash-escapes   Treat backslash literally inside string literals\n  \
            -h, --help               Show this help message\n\n\
          Serve Options (reads password ONLY from RUSTSQL_PASSWORD env var):\n  \
-           --port <PORT>            Loopback TCP port on 127.0.0.1 (0 for ephemeral)\n  \
+           --port <PORT>            MySQL listener TCP port (0 for ephemeral)\n  \
+           --bind-address <IP>      MySQL listener bind IP (default: 127.0.0.1)\n  \
+           --allow-insecure-non-loopback  Allow plaintext listeners on non-loopback bind addresses\n  \
            --user <USER>            Authenticated username\n  \
            --database <DB>          Database name\n  \
            --data-dir <PATH>        Persist tables, catalog, and accounts in <PATH> across restarts\n  \
@@ -122,16 +124,21 @@ fn print_root_help() {
            --max-connections <N>    Maximum concurrent connections (default: {DEFAULT_MAX_CONNECTIONS})\n  \
            --tls-cert <PATH>        PEM certificate chain file to enable TLS (requires --tls-key)\n  \
            --tls-key <PATH>         PEM private key file to enable TLS (requires --tls-cert)\n  \
+           --tls-ca <PATH>          PEM CA bundle verifying client certificates (requires --tls-cert/--tls-key)\n  \
+           --tls-require-client-cert  Require CA-verified client cert on all TLS connections (requires --tls-ca)\n  \
            --max-execution-time-ms <MS>  Default per-query execution timeout in milliseconds\n  \
            --metrics-port <PORT>    Loopback HTTP endpoint for /metrics, /healthz, /readyz (omitted = disabled)\n  \
            --slow-query-log <PATH>  JSONL slow-query log file (rotates at 64 MiB)\n  \
            --long-query-time-ms <MS>   Slow-query threshold in milliseconds (default: 1000)\n  \
-           --replication-port <PORT>   Loopback replication listener port (0 for ephemeral)\n  \
+           --replication-port <PORT>   Replication listener port (0 for ephemeral)\n  \
+           --replication-bind-address <IP>  Replication listener bind IP (default: 127.0.0.1)\n  \
            --max-replicas <N>          Max concurrent replicas (default: 16)\n  \
            --wal-keep-bytes <BYTES>    In-memory WAL segment retention cap (default: 64 MiB when replication enabled)\n  \
            --replica-of <HOST:PORT>    Start as async standby replicating from primary (password via RUSTSQL_REPLICA_PASSWORD or RUSTSQL_PASSWORD)\n  \
            --replica-user <USER>       Replication user for --replica-of (defaults to --user)\n  \
-           --replica-tls-ca <PATH>     PEM CA certificate for TLS verification to --replica-of"
+           --replica-tls-ca <PATH>     PEM CA certificate for TLS verification to --replica-of\n  \
+           --replica-tls-cert <PATH>   PEM client certificate for standby mTLS (requires --replica-tls-key, --replica-tls-ca)\n  \
+           --replica-tls-key <PATH>    PEM client private key for standby mTLS (requires --replica-tls-cert, --replica-tls-ca)"
     );
 }
 
@@ -149,21 +156,29 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     let mut secure_file_priv: Option<PathBuf> = None;
     let mut max_connections: usize = DEFAULT_MAX_CONNECTIONS;
     let mut max_packet_bytes: Option<usize> = None;
-    // Stage 7:
+    // Block N2: networking & mTLS flags.
+    let mut bind_address: Option<std::net::IpAddr> = None;
+    let mut replication_bind_address: Option<std::net::IpAddr> = None;
+    let mut allow_insecure_non_loopback = false;
+    // Stage 7 + Block N2:
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_require_client_cert = false;
     let mut max_execution_time_ms: Option<u64> = None;
     // Block O:
     let mut metrics_port: Option<u16> = None;
     let mut slow_query_log: Option<PathBuf> = None;
     let mut long_query_time_ms: Option<u64> = None;
-    // Block R3:
+    // Block R3 + Block N2:
     let mut replication_port: Option<u16> = None;
     let mut max_replicas: Option<usize> = None;
     let mut wal_keep_bytes: Option<u64> = None;
     let mut replica_of: Option<String> = None;
     let mut replica_user: Option<String> = None;
     let mut replica_tls_ca: Option<PathBuf> = None;
+    let mut replica_tls_cert: Option<PathBuf> = None;
+    let mut replica_tls_key: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -183,6 +198,20 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             );
         } else if flag_matches(arg, "--port") {
             port = Some(parse_flag_num(args, &mut i, "--port")?);
+        } else if flag_matches(arg, "--bind-address") {
+            let raw = take_flag_value(args, &mut i, "--bind-address")?;
+            let ip: std::net::IpAddr = raw
+                .parse()
+                .map_err(|_| format!("Invalid --bind-address IP: '{raw}'"))?;
+            bind_address = Some(ip);
+        } else if flag_matches(arg, "--replication-bind-address") {
+            let raw = take_flag_value(args, &mut i, "--replication-bind-address")?;
+            let ip: std::net::IpAddr = raw
+                .parse()
+                .map_err(|_| format!("Invalid --replication-bind-address IP: '{raw}'"))?;
+            replication_bind_address = Some(ip);
+        } else if arg == "--allow-insecure-non-loopback" {
+            allow_insecure_non_loopback = true;
         } else if flag_matches(arg, "--user") {
             user = Some(take_raw_flag_value(args, &mut i, "--user")?.to_owned());
         } else if flag_matches(arg, "--database") {
@@ -231,6 +260,10 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             tls_cert = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-cert")?));
         } else if flag_matches(arg, "--tls-key") {
             tls_key = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-key")?));
+        } else if flag_matches(arg, "--tls-ca") {
+            tls_ca = Some(PathBuf::from(take_flag_value(args, &mut i, "--tls-ca")?));
+        } else if arg == "--tls-require-client-cert" {
+            tls_require_client_cert = true;
         } else if flag_matches(arg, "--max-execution-time-ms") {
             let parsed: u64 = parse_flag_num(args, &mut i, "--max-execution-time-ms")?;
             max_execution_time_ms = (parsed > 0).then_some(parsed);
@@ -269,6 +302,18 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                 args,
                 &mut i,
                 "--replica-tls-ca",
+            )?));
+        } else if flag_matches(arg, "--replica-tls-cert") {
+            replica_tls_cert = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--replica-tls-cert",
+            )?));
+        } else if flag_matches(arg, "--replica-tls-key") {
+            replica_tls_key = Some(PathBuf::from(take_flag_value(
+                args,
+                &mut i,
+                "--replica-tls-key",
             )?));
         } else {
             return Err(format!("Unknown serve option: {arg}"));
@@ -311,7 +356,17 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     if let Some(dir) = secure_file_priv {
         config = config.with_secure_file_priv(dir);
     }
-    // Stage 7:
+    // Block N2:
+    if let Some(addr) = bind_address {
+        config = config.with_bind_address(addr);
+    }
+    if let Some(addr) = replication_bind_address {
+        config = config.with_replication_bind_address(addr);
+    }
+    if allow_insecure_non_loopback {
+        config = config.with_allow_insecure_non_loopback(true);
+    }
+    // Stage 7 + Block N2:
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
             config = config.with_tls_files(cert, key);
@@ -320,6 +375,18 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
         _ => {
             return Err("Both --tls-cert and --tls-key must be supplied together".to_owned());
         }
+    }
+    if let Some(ca) = tls_ca {
+        if config.tls_cert.is_none() || config.tls_key.is_none() {
+            return Err("--tls-ca requires --tls-cert and --tls-key".to_owned());
+        }
+        config = config.with_tls_ca(ca);
+    }
+    if tls_require_client_cert {
+        if config.tls_ca.is_none() {
+            return Err("--tls-require-client-cert requires --tls-ca".to_owned());
+        }
+        config = config.with_tls_require_client_cert(true);
     }
     if max_execution_time_ms.is_some() {
         config = config.with_max_execution_time_ms(max_execution_time_ms);
@@ -365,10 +432,35 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
         if let Some(ca) = replica_tls_ca {
             config = config.with_replica_tls_ca(ca);
         }
-    } else if replica_user.is_some() || replica_tls_ca.is_some() {
-        return Err("--replica-user and --replica-tls-ca require --replica-of".to_owned());
+        match (replica_tls_cert, replica_tls_key) {
+            (Some(cert), Some(key)) => {
+                if config.replica_tls_ca.is_none() {
+                    return Err(
+                        "--replica-tls-cert and --replica-tls-key require --replica-tls-ca"
+                            .to_owned(),
+                    );
+                }
+                config = config.with_replica_tls_client_cert(cert, key);
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "Both --replica-tls-cert and --replica-tls-key must be supplied together"
+                        .to_owned(),
+                );
+            }
+        }
+    } else if replica_user.is_some()
+        || replica_tls_ca.is_some()
+        || replica_tls_cert.is_some()
+        || replica_tls_key.is_some()
+    {
+        return Err(
+            "--replica-user, --replica-tls-ca, --replica-tls-cert, and --replica-tls-key require --replica-of"
+                .to_owned(),
+        );
     }
-    Ok(CliCommand::Serve(config))
+    Ok(CliCommand::Serve(Box::new(config)))
 }
 
 fn take_raw_flag_value<'a>(
@@ -929,7 +1021,7 @@ fn parse_args() -> Result<CliCommand, String> {
 
     Ok(CliCommand::Script {
         continue_on_error,
-        config,
+        config: Box::new(config),
         data_dir,
     })
 }
@@ -999,7 +1091,8 @@ fn run_serve(config: ServerConfig) -> ExitCode {
     };
 
     let mut ready_line = format!(
-        "{{\"ready\":true,\"host\":\"127.0.0.1\",\"port\":{},\"database\":\"{}\",\"tls\":{}",
+        "{{\"ready\":true,\"host\":\"{}\",\"port\":{},\"database\":\"{}\",\"tls\":{}",
+        server.local_addr().ip(),
         server.port(),
         json_escape(server.database()),
         server.tls_enabled()
@@ -1130,7 +1223,7 @@ fn main() -> ExitCode {
 
     match cmd {
         CliCommand::Help => ExitCode::SUCCESS,
-        CliCommand::Serve(config) => run_serve(config),
+        CliCommand::Serve(config) => run_serve(*config),
         CliCommand::Backup {
             data_dir,
             backup_dir,
@@ -1457,6 +1550,7 @@ fn main() -> ExitCode {
             config,
             data_dir,
         } => {
+            let config = *config;
             let mut script = String::new();
             if let Err(err) = io::stdin().read_to_string(&mut script) {
                 eprintln!("error: failed to read stdin: {err}");

@@ -8,11 +8,14 @@ use std::io::{self, Cursor, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use rustls::ServerConfig as RustlsServerConfig;
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig as RustlsServerConfig, ServerConnection};
 use rustls_pemfile::Item;
 use rustls_pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
+
+use crate::auth::{ClientCertInfo, parse_x509_cert_dn_info};
 
 use crate::error::SqlError;
 use crate::protocol::{
@@ -1014,6 +1017,108 @@ pub fn write_binary_resultset<W: Write>(
 // TLS Server Configuration Loader (`rustls 0.23.45` `ring` backend)
 // ============================================================================
 
+/// Parses PEM-encoded certificate chain and private key bytes (PKCS#8, RSA, or EC).
+pub(crate) fn parse_certs_and_key_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let mut cert_reader = Cursor::new(cert_pem);
+    let mut certs: Vec<CertificateDer<'static>> = Vec::new();
+    while let Some(item) = rustls_pemfile::read_one(&mut cert_reader)? {
+        if let Item::X509Certificate(der) = item {
+            certs.push(CertificateDer::from(der));
+        }
+    }
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No X.509 certificates found in TLS certificate PEM",
+        ));
+    }
+
+    let mut key_reader = Cursor::new(key_pem);
+    let mut private_key: Option<PrivateKeyDer<'static>> = None;
+    while let Some(item) = rustls_pemfile::read_one(&mut key_reader)? {
+        match item {
+            Item::PKCS8Key(der) => {
+                private_key = Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
+                break;
+            }
+            Item::RSAKey(der) => {
+                private_key = Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)));
+                break;
+            }
+            Item::ECKey(der) => {
+                private_key = Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let key = private_key.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No private key found in TLS key PEM (expected PKCS#8, RSA, or EC private key)",
+        )
+    })?;
+    Ok((certs, key))
+}
+
+/// Parses PEM-encoded certificate chain and private key files.
+pub(crate) fn parse_certs_and_key_files(
+    cert_path: &Path,
+    key_path: &Path,
+) -> io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let cert_pem = fs::read(cert_path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Failed to read TLS certificate '{}': {err}",
+                cert_path.display()
+            ),
+        )
+    })?;
+    let key_pem = fs::read(key_path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Failed to read TLS private key '{}': {err}",
+                key_path.display()
+            ),
+        )
+    })?;
+    parse_certs_and_key_pem(&cert_pem, &key_pem)
+}
+
+/// Loads a `rustls::RootCertStore` from PEM-encoded CA certificate bytes.
+pub(crate) fn parse_root_cert_store_pem(ca_pem: &[u8]) -> io::Result<RootCertStore> {
+    let mut reader = Cursor::new(ca_pem);
+    let mut roots = RootCertStore::empty();
+    let mut count = 0usize;
+    while let Some(item) = rustls_pemfile::read_one(&mut reader)? {
+        if let Item::X509Certificate(der) = item {
+            roots
+                .add(CertificateDer::from(der))
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No X.509 CA certificates found in TLS CA PEM",
+        ));
+    }
+    Ok(roots)
+}
+
+/// Extracts verified leaf client certificate issuer/subject DNs from a completed `rustls` session.
+/// Call only after reading decrypted application data (required for TLS 1.3 post-handshake certs).
+pub fn extract_peer_client_cert_info(conn: &ServerConnection) -> Option<ClientCertInfo> {
+    let leaf = conn.peer_certificates()?.first()?;
+    parse_x509_cert_dn_info(leaf.as_ref())
+}
+
 /// Helper loading PEM certificate chains and private keys into a `rustls::ServerConfig`.
 pub struct TlsServerConfig;
 
@@ -1022,6 +1127,25 @@ impl TlsServerConfig {
     pub fn from_pem_files(
         cert_path: impl AsRef<Path>,
         key_path: impl AsRef<Path>,
+    ) -> io::Result<Arc<RustlsServerConfig>> {
+        let (certs, key) = parse_certs_and_key_files(cert_path.as_ref(), key_path.as_ref())?;
+        Self::from_certs_and_key(certs, key)
+    }
+
+    /// Loads a TLS server configuration from PEM-encoded certificate chain and private key bytes.
+    pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<RustlsServerConfig>> {
+        let (certs, key) = parse_certs_and_key_pem(cert_pem, key_pem)?;
+        Self::from_certs_and_key(certs, key)
+    }
+
+    /// Loads an mTLS-capable server configuration verifying client certificates against `ca_path`.
+    /// When `require_client_cert` is `false`, unauthenticated clients are still permitted so
+    /// `NONE`, `SSL`, and `X509` accounts can coexist on the same listener.
+    pub fn from_pem_files_with_client_ca(
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        ca_path: impl AsRef<Path>,
+        require_client_cert: bool,
     ) -> io::Result<Arc<RustlsServerConfig>> {
         let cert_pem = fs::read(cert_path.as_ref()).map_err(|err| {
             io::Error::new(
@@ -1041,51 +1165,50 @@ impl TlsServerConfig {
                 ),
             )
         })?;
-        Self::from_pem_bytes(&cert_pem, &key_pem)
-    }
-
-    /// Loads a TLS server configuration from PEM-encoded certificate chain and private key bytes.
-    pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Arc<RustlsServerConfig>> {
-        let mut cert_reader = Cursor::new(cert_pem);
-        let mut certs: Vec<CertificateDer<'static>> = Vec::new();
-        while let Some(item) = rustls_pemfile::read_one(&mut cert_reader)? {
-            if let Item::X509Certificate(der) = item {
-                certs.push(CertificateDer::from(der));
-            }
-        }
-        if certs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "No X.509 certificates found in TLS certificate PEM",
-            ));
-        }
-
-        let mut key_reader = Cursor::new(key_pem);
-        let mut private_key: Option<PrivateKeyDer<'static>> = None;
-        while let Some(item) = rustls_pemfile::read_one(&mut key_reader)? {
-            match item {
-                Item::PKCS8Key(der) => {
-                    private_key = Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
-                    break;
-                }
-                Item::RSAKey(der) => {
-                    private_key = Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)));
-                    break;
-                }
-                Item::ECKey(der) => {
-                    private_key = Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)));
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let key = private_key.ok_or_else(|| {
+        let ca_pem = fs::read(ca_path.as_ref()).map_err(|err| {
             io::Error::new(
-                io::ErrorKind::InvalidData,
-                "No private key found in TLS key PEM (expected PKCS#8, RSA, or EC private key)",
+                err.kind(),
+                format!(
+                    "Failed to read TLS client CA '{}': {err}",
+                    ca_path.as_ref().display()
+                ),
             )
         })?;
+        Self::from_pem_bytes_with_client_ca(&cert_pem, &key_pem, &ca_pem, require_client_cert)
+    }
 
+    /// Loads an mTLS-capable server configuration from PEM bytes verifying client certificates
+    /// against `ca_pem`.
+    pub fn from_pem_bytes_with_client_ca(
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        ca_pem: &[u8],
+        require_client_cert: bool,
+    ) -> io::Result<Arc<RustlsServerConfig>> {
+        let (certs, key) = parse_certs_and_key_pem(cert_pem, key_pem)?;
+        let roots = parse_root_cert_store_pem(ca_pem)?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut verifier_builder =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider));
+        if !require_client_cert {
+            verifier_builder = verifier_builder.allow_unauthenticated();
+        }
+        let verifier = verifier_builder
+            .build()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        let cfg = RustlsServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        Ok(Arc::new(cfg))
+    }
+
+    fn from_certs_and_key(
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Arc<RustlsServerConfig>> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = RustlsServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

@@ -44,9 +44,11 @@ pub use admin::{
     verify_foreign_keys, verify_wal_archive_dir,
 };
 pub use auth::{
-    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, Account, AccountStore, AuthenticatedUser, CancelGuard,
-    CancelRegistry, DEFAULT_ACCOUNT_HOST, LegacyTableGrantConflict, Privilege, ProcessInfo,
-    compute_password_stage2, verify_stage2_scramble,
+    AUTH_FILE_VERSION, AUTH_FILE_VERSION_V1, AUTH_FILE_VERSION_V2, Account, AccountStore,
+    AuthenticatedUser, CancelGuard, CancelRegistry, ClientCertInfo, DEFAULT_ACCOUNT_HOST,
+    LegacyTableGrantConflict, Privilege, ProcessInfo, ReplicationAuthError, RequireTls,
+    compute_password_stage2, host_match_precedence, normalize_ip, parse_x509_cert_dn_info,
+    validate_host_pattern, verify_stage2_scramble,
 };
 pub use binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
@@ -78,7 +80,8 @@ pub use replication::{
     ConnectedReplicaInfo, DEFAULT_MAX_REPLICAS, PromoteReport, REPL_MAGIC, REPL_PROTO_VERSION,
     ReplErrorCode, ReplicaConfig, ReplicaController, ReplicaRole, ReplicaStatusSnapshot,
     ReplicationMetrics, ReplicationMetricsSnapshot, ReplicationServer,
-    load_tls_client_config_from_ca_pem, promote_replica_offline,
+    load_tls_client_config_from_ca_pem, load_tls_client_config_with_ca_and_client_auth,
+    promote_replica_offline,
 };
 pub use server::{DEFAULT_MAX_CONNECTIONS, LoopbackServer, ServerConfig};
 pub use session::{
@@ -88,7 +91,8 @@ pub use storage::btree::BTreeStats;
 pub use storage::format::StorageError;
 pub use storage::lock_mgr::{
     AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, DEFAULT_MAX_LOCKS_PER_TX, LockKey,
-    LockManagerMetrics, LockMode, RowLockManager, TryLockResult,
+    LockManagerMetrics, LockMode, RowLockManager, TableLockKey, TableLockManager, TableLockMode,
+    TryLockResult,
 };
 pub use storage::mvcc::{DEFAULT_MAX_UNDO_BYTES, IsolationLevel, MvccMetrics, MvccVersionStore};
 pub use storage::pager::PagerMetrics;

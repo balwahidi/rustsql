@@ -4221,6 +4221,94 @@ impl<'a> Parser<'a> {
         Ok((pw, tok.span))
     }
 
+    fn parse_require_dn_clauses(
+        &mut self,
+        allow_initial_and: bool,
+    ) -> Result<(Option<String>, Option<String>), SqlError> {
+        let mut issuer: Option<String> = None;
+        let mut subject: Option<String> = None;
+        let mut need_clause = false;
+        let mut first = true;
+        loop {
+            if self.consume_kw("AND")? {
+                if first && !allow_initial_and {
+                    return Err(self.unexpected_token("ISSUER or SUBJECT"));
+                }
+                need_clause = true;
+            }
+            first = false;
+            if self.consume_kw("ISSUER")? {
+                if issuer.is_some() {
+                    return Err(SqlError::syntax(
+                        "Duplicate ISSUER clause in REQUIRE specification",
+                        Some(self.current.span),
+                    ));
+                }
+                let tok = self.expect_kind("issuer DN string literal", |k| {
+                    matches!(k, TokenKind::StrLit(_))
+                })?;
+                let TokenKind::StrLit(s) = tok.kind else {
+                    unreachable!();
+                };
+                if s.is_empty() {
+                    return Err(SqlError::syntax(
+                        "REQUIRE ISSUER value must not be empty",
+                        Some(tok.span),
+                    ));
+                }
+                issuer = Some(s.into_owned());
+                need_clause = false;
+            } else if self.consume_kw("SUBJECT")? {
+                if subject.is_some() {
+                    return Err(SqlError::syntax(
+                        "Duplicate SUBJECT clause in REQUIRE specification",
+                        Some(self.current.span),
+                    ));
+                }
+                let tok = self.expect_kind("subject DN string literal", |k| {
+                    matches!(k, TokenKind::StrLit(_))
+                })?;
+                let TokenKind::StrLit(s) = tok.kind else {
+                    unreachable!();
+                };
+                if s.is_empty() {
+                    return Err(SqlError::syntax(
+                        "REQUIRE SUBJECT value must not be empty",
+                        Some(tok.span),
+                    ));
+                }
+                subject = Some(s.into_owned());
+                need_clause = false;
+            } else if need_clause {
+                return Err(self.unexpected_token("ISSUER or SUBJECT"));
+            } else {
+                break;
+            }
+        }
+        Ok((issuer, subject))
+    }
+
+    fn parse_optional_require_tls(&mut self) -> Result<Option<crate::ast::RequireTls>, SqlError> {
+        if !self.consume_kw("REQUIRE")? {
+            return Ok(None);
+        }
+        if self.consume_kw("NONE")? {
+            return Ok(Some(crate::ast::RequireTls::None));
+        }
+        if self.consume_kw("SSL")? {
+            return Ok(Some(crate::ast::RequireTls::Ssl));
+        }
+        if self.consume_kw("X509")? {
+            let (issuer, subject) = self.parse_require_dn_clauses(true)?;
+            return Ok(Some(crate::ast::RequireTls::X509 { issuer, subject }));
+        }
+        if self.is_kw("ISSUER") || self.is_kw("SUBJECT") {
+            let (issuer, subject) = self.parse_require_dn_clauses(false)?;
+            return Ok(Some(crate::ast::RequireTls::X509 { issuer, subject }));
+        }
+        Err(self.unexpected_token("NONE, SSL, X509, ISSUER, or SUBJECT"))
+    }
+
     fn parse_create_user_body(&mut self) -> Result<Statement<'a>, SqlError> {
         self.expect_kw("USER")?;
         let if_not_exists = if self.consume_kw("IF")? {
@@ -4232,11 +4320,15 @@ impl<'a> Parser<'a> {
         };
         let user = self.parse_user_spec()?;
         let (password, password_span) = self.parse_identified_by_password()?;
+        let require_tls = self
+            .parse_optional_require_tls()?
+            .unwrap_or(crate::ast::RequireTls::None);
         Ok(Statement::CreateUser {
             if_not_exists,
             user,
             password,
             password_span,
+            require_tls,
         })
     }
 
@@ -4249,12 +4341,22 @@ impl<'a> Parser<'a> {
             false
         };
         let user = self.parse_user_spec()?;
-        let (password, password_span) = self.parse_identified_by_password()?;
+        let (password, password_span) = if self.is_kw("IDENTIFIED") {
+            let (pw, sp) = self.parse_identified_by_password()?;
+            (Some(pw), Some(sp))
+        } else {
+            (None, None)
+        };
+        let require_tls = self.parse_optional_require_tls()?;
+        if password.is_none() && require_tls.is_none() {
+            return Err(self.unexpected_token("IDENTIFIED or REQUIRE"));
+        }
         Ok(Statement::AlterUser {
             if_exists,
             user,
             password,
             password_span,
+            require_tls,
         })
     }
 
@@ -4296,12 +4398,20 @@ impl<'a> Parser<'a> {
                 PrivilegeKind::Usage
             } else if self.consume_kw("SUPER")? {
                 PrivilegeKind::Super
+            } else if self.consume_kw("REPLICATION")? {
+                if self.consume_kw("SLAVE")? {
+                    PrivilegeKind::ReplicationSlave
+                } else if self.consume_kw("CLIENT")? {
+                    PrivilegeKind::ReplicationClient
+                } else {
+                    return Err(self.unexpected_token("SLAVE or CLIENT"));
+                }
             } else if self.consume_kw("GRANT")? {
                 self.expect_kw("OPTION")?;
                 PrivilegeKind::GrantOption
             } else {
                 return Err(self.unexpected_token(
-                    "privilege name (ALL, SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, USAGE)",
+                    "privilege name (ALL, SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, USAGE, SUPER, REPLICATION SLAVE, REPLICATION CLIENT)",
                 ));
             };
             privs.push(p);

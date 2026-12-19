@@ -106,7 +106,10 @@ impl MetricsHttpServer {
     pub fn shutdown(&mut self) {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
             // Wake the blocking accept() so the loop observes the shutdown flag promptly.
-            let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(250));
+            let _ = TcpStream::connect_timeout(
+                &crate::server::wakeup_connect_addr(self.local_addr),
+                Duration::from_millis(250),
+            );
         }
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();

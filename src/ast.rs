@@ -161,12 +161,14 @@ pub enum Statement<'a> {
         user: UserSpec<'a>,
         password: Cow<'a, str>,
         password_span: Span,
+        require_tls: RequireTls,
     },
     AlterUser {
         if_exists: bool,
         user: UserSpec<'a>,
-        password: Cow<'a, str>,
-        password_span: Span,
+        password: Option<Cow<'a, str>>,
+        password_span: Option<Span>,
+        require_tls: Option<RequireTls>,
     },
     DropUser {
         if_exists: bool,
@@ -243,6 +245,18 @@ pub struct GrantTarget<'a> {
     pub span: Span,
 }
 
+// Block N2: per-account TLS / mTLS client certificate requirement.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RequireTls {
+    #[default]
+    None,
+    Ssl,
+    X509 {
+        issuer: Option<String>,
+        subject: Option<String>,
+    },
+}
+
 // Stage 7: parsed privilege keyword in `GRANT` / `REVOKE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivilegeKind {
@@ -257,6 +271,8 @@ pub enum PrivilegeKind {
     GrantOption,
     Usage,
     Super,
+    ReplicationSlave,
+    ReplicationClient,
     All,
 }
 
@@ -2037,22 +2053,26 @@ impl Statement<'_> {
                 user,
                 password,
                 password_span,
+                require_tls,
             } => Statement::CreateUser {
                 if_not_exists,
                 user: user.into_owned(),
                 password: cow_into_owned(password),
                 password_span,
+                require_tls,
             },
             Self::AlterUser {
                 if_exists,
                 user,
                 password,
                 password_span,
+                require_tls,
             } => Statement::AlterUser {
                 if_exists,
                 user: user.into_owned(),
-                password: cow_into_owned(password),
+                password: opt_cow_into_owned(password),
                 password_span,
+                require_tls,
             },
             Self::DropUser { if_exists, user } => Statement::DropUser {
                 if_exists,

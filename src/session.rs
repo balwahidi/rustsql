@@ -60,8 +60,8 @@ use crate::spill::{
 use crate::stats::{TableStats, collect_sample_stats, select_sample_indices};
 use crate::storage::format::{StorageError, decode_u64_key, encode_index_prefix, next_prefix_key};
 use crate::storage::lock_mgr::{
-    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, SchemaReadGuard, TryLockResult,
-    TxLockToken,
+    AcquireResult, DEFAULT_LOCK_WAIT_TIMEOUT_MS, LockKey, LockMode, SchemaReadGuard,
+    SchemaWriteGuard, TableLockKey, TableLockManager, TableLockMode, TryLockResult, TxLockToken,
 };
 use crate::storage::mvcc::{
     BeforeImage, IsolationLevel, ReadViewGuard, RowMutation, TxWriteBuffer, WriteBufferSavepoint,
@@ -714,9 +714,12 @@ pub struct SessionConfig {
     pub lock_wait_timeout_ms: u64,
     /// Session transaction isolation level (default: `IsolationLevel::RepeatableRead`).
     pub isolation_level: IsolationLevel,
-    // Stage 7: authenticated account identity and optional query execution time budget.
+    // Stage 7 + Block N2: authenticated account identity, peer/TLS metadata, and query budget.
     pub current_user: Option<String>,
     pub current_host: String,
+    pub peer_host: String,
+    pub tls_active: bool,
+    pub client_cert_verified: bool,
     pub max_execution_time_ms: Option<u64>,
     // Block B6: recursive CTE iteration depth limit (`@@cte_max_recursion_depth`).
     pub cte_max_recursion_depth: usize,
@@ -797,9 +800,12 @@ impl Default for SessionConfig {
             force_full_scan: false,
             lock_wait_timeout_ms: DEFAULT_LOCK_WAIT_TIMEOUT_MS,
             isolation_level: IsolationLevel::RepeatableRead,
-            // Stage 7:
+            // Stage 7 + Block N2:
             current_user: None,
             current_host: DEFAULT_ACCOUNT_HOST.to_owned(),
+            peer_host: DEFAULT_ACCOUNT_HOST.to_owned(),
+            tls_active: false,
+            client_cert_verified: false,
             max_execution_time_ms: None,
             cte_max_recursion_depth: DEFAULT_CTE_MAX_RECURSION_DEPTH,
             max_packet_bytes: crate::protocol::DEFAULT_MAX_PACKET_BYTES,
@@ -1303,6 +1309,72 @@ impl ActiveTx {
     }
 }
 
+/// RAII guard owning a session's explicit `LOCK TABLES` leases (`L_table`, strictly above `L0`).
+/// Released on `UNLOCK TABLES`, a subsequent `LOCK TABLES`, `BEGIN`, `START TRANSACTION WITH
+/// CONSISTENT SNAPSHOT`, `COM_RESET_CONNECTION`, `Session::reset()`, or session `Drop`
+/// (disconnect / `KILL CONNECTION`) — NOT on `COMMIT` or `ROLLBACK`.
+#[derive(Debug)]
+struct ExplicitTableLockGuard {
+    mgr: Option<Arc<TableLockManager>>,
+    owner_id: u64,
+    held_base_tables: Vec<TableLockKey>,
+    /// Locked base tables `(db_lower, exact_table_name) -> is_write`.
+    modes: HashMap<TableLockKey, bool>,
+    /// Locked view names `(db_lower, exact_view_name) -> is_write`.
+    view_modes: HashMap<TableLockKey, bool>,
+}
+
+impl Drop for ExplicitTableLockGuard {
+    fn drop(&mut self) {
+        if let Some(ref mgr) = self.mgr {
+            mgr.release_keys(self.owner_id, &self.held_base_tables);
+        }
+    }
+}
+
+/// RAII guard releasing per-statement `StmtRead` / `StmtWrite` / DDL `TableWrite` locks acquired
+/// from `TableLockManager` on normal exit, error, or unwind. `_schema_write` is declared FIRST so
+/// `L0` always drops strictly before `L_table`.
+struct StmtTableLockGuard {
+    _schema_write: Option<SchemaWriteGuard>,
+    mgr: Option<Arc<TableLockManager>>,
+    owner_id: u64,
+    held_keys: Vec<TableLockKey>,
+}
+
+impl Drop for StmtTableLockGuard {
+    fn drop(&mut self) {
+        if let Some(ref mgr) = self.mgr {
+            mgr.release_keys(self.owner_id, &self.held_keys);
+        }
+    }
+}
+
+type PlannedTableLocks = (
+    BTreeMap<TableLockKey, (TableLockMode, String)>,
+    BTreeMap<TableLockKey, (bool, String)>,
+);
+
+enum TableOrViewLockMeta {
+    Table {
+        db_lower: String,
+        exact_name: String,
+        display: String,
+    },
+    View {
+        db_lower: String,
+        db_canonical: String,
+        exact_name: String,
+        display: String,
+        definition_sql: String,
+    },
+    Missing {
+        db_lower: String,
+        exact_name: String,
+        display: String,
+    },
+}
+
 /// Stateful SQL execution session backed by either an in-memory or persistent `Catalog`.
 ///
 /// CLI, native Rust callers, and protocol adapters all execute statements through this API.
@@ -1328,8 +1400,15 @@ pub struct Session {
     /// Temporarily holds the live session database when executing a prepared statement whose
     /// prepare-time database differs from the current session database.
     live_database_override: Option<Option<String>>,
-    /// Tables currently locked by `LOCK TABLES ...` (`(db.table, is_write)`).
-    locked_tables: Vec<(String, bool)>,
+    /// Block N2: unique monotonic owner ID allocated from `SharedCatalog::table_lock_mgr()`.
+    table_lock_owner_id: u64,
+    /// Block N2: explicit `LOCK TABLES` RAII guard (dropped strictly AFTER `active_tx` so
+    /// `L1`/`L0` always release before `L_table`).
+    explicit_table_locks: Option<ExplicitTableLockGuard>,
+    /// Block N2: `true` while `execute_statement` holds `L0::write` alongside DDL `L_table::TableWrite`.
+    ddl_holds_l0: bool,
+    /// Block N2: deferred `drain_shared_pending_drops` label executed right after `L0`/`L_table` drop.
+    deferred_drop_drain: Option<&'static str>,
     // Block O: per-session status counters and the optional server-wide registry.
     session_counters: SessionStatusCounters,
     observability: Option<crate::observability::ObservabilityRegistry>,
@@ -1441,7 +1520,10 @@ impl Session {
             active_string_wire_params: Vec::new(),
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
-            locked_tables: Vec::new(),
+            table_lock_owner_id: 0,
+            explicit_table_locks: None,
+            ddl_holds_l0: false,
+            deferred_drop_drain: None,
             session_counters: SessionStatusCounters::default(),
             observability: None,
             backup_base_dir: None,
@@ -1483,7 +1565,10 @@ impl Session {
             active_string_wire_params: Vec::new(),
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
-            locked_tables: Vec::new(),
+            table_lock_owner_id: 0,
+            explicit_table_locks: None,
+            ddl_holds_l0: false,
+            deferred_drop_drain: None,
             session_counters: SessionStatusCounters::default(),
             observability: None,
             backup_base_dir: None,
@@ -1519,6 +1604,7 @@ impl Session {
     }
 
     pub fn with_shared_catalog(mut config: SessionConfig, catalog: SharedCatalog) -> Self {
+        let table_lock_owner_id = catalog.table_lock_mgr().alloc_owner_id();
         if let Some(ref db) = config.database {
             let _ = catalog.ensure_startup_database(db, false);
             if db.eq_ignore_ascii_case(DEFAULT_DATABASE) {
@@ -1550,7 +1636,10 @@ impl Session {
             active_string_wire_params: Vec::new(),
             user_vars: RefCell::new(HashMap::new()),
             live_database_override: None,
-            locked_tables: Vec::new(),
+            table_lock_owner_id,
+            explicit_table_locks: None,
+            ddl_holds_l0: false,
+            deferred_drop_drain: None,
             session_counters: SessionStatusCounters::default(),
             observability: None,
             backup_base_dir: None,
@@ -1858,7 +1947,7 @@ impl Session {
         self.plan_cache.clear();
         self.user_vars.borrow_mut().clear();
         self.live_database_override = None;
-        self.locked_tables.clear();
+        self.release_explicit_table_locks();
     }
 
     pub fn config(&self) -> &SessionConfig {
@@ -1967,7 +2056,11 @@ impl Session {
         self.schema_cache.invalidate();
         self.user_vars.borrow_mut().clear();
         self.live_database_override = None;
-        self.locked_tables.clear();
+        self.release_explicit_table_locks();
+    }
+
+    fn release_explicit_table_locks(&mut self) {
+        self.explicit_table_locks = None;
     }
 
     fn read_only_block_option(&self) -> Option<&'static str> {
@@ -2217,6 +2310,14 @@ impl Session {
                 self.record_error_warning(&err);
                 return Err(err);
             }
+            let _stmt_table_locks = match self.acquire_stmt_table_locks(&stmt) {
+                Ok(g) => g,
+                Err(err) => {
+                    self.last_info = None;
+                    self.record_error_warning(&err);
+                    return Err(err);
+                }
+            };
             let sc = sc_ref.clone();
             let fast_res = {
                 let _schema_guard = sc.schema_lock().read();
@@ -2443,6 +2544,7 @@ impl Session {
                 this.check_cancelled_no_lock()?;
                 reject_unsupported_nested_locks(&cached.stmt)?;
                 this.check_stmt_privileges(&cached.stmt)?;
+                let _stmt_table_locks = this.acquire_stmt_table_locks(&cached.stmt)?;
                 let Statement::Select(ref s) = *cached.stmt else {
                     return Err(SqlError::unsupported("unexpected cached statement", None));
                 };
@@ -3696,11 +3798,13 @@ impl Session {
                 }
                 Ok(())
             }
-            Statement::ShowReplicaStatus
-            | Statement::ShowReplicas
-            | Statement::StartReplica
-            | Statement::StopReplica
-            | Statement::PromoteReplica => {
+            Statement::ShowReplicaStatus | Statement::ShowReplicas => {
+                if !self.caller_has_replication_client_or_super() {
+                    return Err(SqlError::replication_client_privilege_required(None));
+                }
+                Ok(())
+            }
+            Statement::StartReplica | Statement::StopReplica | Statement::PromoteReplica => {
                 if !store.has_super(user, host) {
                     return Err(SqlError::super_privilege_required(None));
                 }
@@ -5076,6 +5180,32 @@ impl Session {
             return Err(err);
         }
 
+        let is_table_ddl = matches!(
+            stmt,
+            Statement::CreateTable(_)
+                | Statement::DropTable { .. }
+                | Statement::TruncateTable { .. }
+                | Statement::AlterTable(_)
+                | Statement::RenameTables(_)
+                | Statement::CreateIndex(_)
+                | Statement::DropIndex(_)
+                | Statement::DropDatabase { .. }
+        );
+        self.deferred_drop_drain = None;
+        let _stmt_table_locks = match if is_table_ddl {
+            self.acquire_ddl_table_locks(stmt)
+        } else {
+            self.acquire_stmt_table_locks(stmt)
+        } {
+            Ok(g) => g,
+            Err(err) => {
+                self.last_info = None;
+                self.record_error_warning(&err);
+                return Err(err);
+            }
+        };
+        self.ddl_holds_l0 = _stmt_table_locks._schema_write.is_some();
+
         let result = match stmt {
             Statement::Select(s) => self.exec_query_stmt(QueryRef::Select(s), params),
             Statement::Union(u) => self.exec_query_stmt(QueryRef::Union(u), params),
@@ -5165,7 +5295,7 @@ impl Session {
                     self.commit_active_tx()?;
                 }
                 // MySQL 8.4 parity: starting an explicit transaction implicitly releases LOCK TABLES.
-                self.locked_tables.clear();
+                self.release_explicit_table_locks();
                 self.active_tx = Some(match &self.catalog {
                     CatalogBackend::Owned(_) => ActiveTx::read_only(),
                     CatalogBackend::Shared(sc) => ActiveTx::concurrent(sc),
@@ -5181,7 +5311,7 @@ impl Session {
                     self.commit_active_tx()?;
                 }
                 // MySQL 8.4 parity: starting an explicit transaction implicitly releases LOCK TABLES.
-                self.locked_tables.clear();
+                self.release_explicit_table_locks();
                 self.active_tx = Some(match &self.catalog {
                     CatalogBackend::Owned(_) => ActiveTx::read_only(),
                     CatalogBackend::Shared(sc) => {
@@ -5233,13 +5363,27 @@ impl Session {
                 user,
                 password,
                 password_span,
-            } => self.exec_create_user(*if_not_exists, user, password.as_ref(), *password_span),
+                require_tls,
+            } => self.exec_create_user(
+                *if_not_exists,
+                user,
+                password.as_ref(),
+                *password_span,
+                require_tls,
+            ),
             Statement::AlterUser {
                 if_exists,
                 user,
                 password,
                 password_span,
-            } => self.exec_alter_user(*if_exists, user, password.as_ref(), *password_span),
+                require_tls,
+            } => self.exec_alter_user(
+                *if_exists,
+                user,
+                password.as_deref(),
+                *password_span,
+                require_tls.as_ref(),
+            ),
             Statement::DropUser { if_exists, user } => self.exec_drop_user(*if_exists, user),
             Statement::Grant {
                 privileges,
@@ -5282,6 +5426,23 @@ impl Session {
             Statement::StopReplica => self.exec_stop_replica(),
             Statement::PromoteReplica => self.exec_promote_replica(),
         };
+
+        self.ddl_holds_l0 = false;
+        drop(_stmt_table_locks);
+        if let Some(op) = self.deferred_drop_drain.take()
+            && result.is_ok()
+            && let CatalogBackend::Shared(sc) = &self.catalog
+            && let Err(err) = drain_shared_pending_drops(sc)
+        {
+            self.last_warnings.push(WarningEntry {
+                level: "Warning",
+                code: err.errno,
+                message: format!(
+                    "Deferred page reclamation paused after committed {op}: {}",
+                    err.message
+                ),
+            });
+        }
 
         if let Err(err) = &result {
             self.last_info = None;
@@ -6116,6 +6277,7 @@ impl Session {
         user: &UserSpec<'_>,
         password: &str,
         password_span: Span,
+        require_tls: &crate::ast::RequireTls,
     ) -> Result<QueryOutput, SqlError> {
         let Some(ref store) = self.account_store else {
             return Err(SqlError::unsupported(
@@ -6123,10 +6285,11 @@ impl Session {
                 Some(user.span),
             ));
         };
-        store.create_user(
+        store.create_user_with_require_tls(
             user.username.as_ref(),
             user.host.as_deref(),
             password,
+            require_tls,
             if_not_exists,
             Some(user.span),
             Some(password_span),
@@ -6142,8 +6305,9 @@ impl Session {
         &self,
         if_exists: bool,
         user: &UserSpec<'_>,
-        password: &str,
-        password_span: Span,
+        password: Option<&str>,
+        password_span: Option<Span>,
+        require_tls: Option<&crate::ast::RequireTls>,
     ) -> Result<QueryOutput, SqlError> {
         let Some(ref store) = self.account_store else {
             return Err(SqlError::unsupported(
@@ -6151,13 +6315,14 @@ impl Session {
                 Some(user.span),
             ));
         };
-        store.alter_user(
+        store.alter_user_options(
             user.username.as_ref(),
             user.host.as_deref(),
             password,
+            require_tls,
             if_exists,
             Some(user.span),
-            Some(password_span),
+            password_span,
         )?;
         Ok(QueryOutput::Exec {
             matched_rows: 0,
@@ -6206,8 +6371,15 @@ impl Session {
         if target.database.is_none() && target.table.is_some() && self.config.database.is_none() {
             return Err(SqlError::no_database_selected(Some(target.span)));
         }
-        let mask = Privilege::from_kinds(privileges, with_grant_option);
         let (db, tbl) = Self::resolve_grant_scope(target, self.config.database.as_deref());
+        let is_global = db.is_none() && tbl.is_none();
+        let mask = Privilege::from_kinds_for_scope(
+            privileges,
+            with_grant_option,
+            is_global,
+            "GRANT",
+            Some(target.span),
+        )?;
         store.grant(
             user.username.as_ref(),
             user.host.as_deref(),
@@ -6238,8 +6410,15 @@ impl Session {
         if target.database.is_none() && target.table.is_some() && self.config.database.is_none() {
             return Err(SqlError::no_database_selected(Some(target.span)));
         }
-        let mask = Privilege::from_kinds(privileges, false);
         let (db, tbl) = Self::resolve_grant_scope(target, self.config.database.as_deref());
+        let is_global = db.is_none() && tbl.is_none();
+        let mask = Privilege::from_kinds_for_scope(
+            privileges,
+            false,
+            is_global,
+            "REVOKE",
+            Some(target.span),
+        )?;
         store.revoke(
             user.username.as_ref(),
             user.host.as_deref(),
@@ -6515,9 +6694,24 @@ impl Session {
         }
     }
 
+    fn caller_has_replication_client_or_super(&self) -> bool {
+        match (&self.account_store, self.config.current_user.as_deref()) {
+            (Some(store), Some(user)) => {
+                store.has_privilege(
+                    user,
+                    &self.config.current_host,
+                    None,
+                    None,
+                    Privilege::REPLICATION_CLIENT,
+                ) || store.has_super(user, &self.config.current_host)
+            }
+            _ => true,
+        }
+    }
+
     fn exec_show_replica_status(&self) -> Result<QueryOutput, SqlError> {
-        if !self.caller_has_super() {
-            return Err(SqlError::super_privilege_required(None));
+        if !self.caller_has_replication_client_or_super() {
+            return Err(SqlError::replication_client_privilege_required(None));
         }
         let columns = show_replica_status_columns();
         let rows = match &self.replica_controller {
@@ -6545,8 +6739,8 @@ impl Session {
     }
 
     fn exec_show_replicas(&self) -> Result<QueryOutput, SqlError> {
-        if !self.caller_has_super() {
-            return Err(SqlError::super_privilege_required(None));
+        if !self.caller_has_replication_client_or_super() {
+            return Err(SqlError::replication_client_privilege_required(None));
         }
         let columns = show_replicas_columns();
         let rows = match &self.replication_server {
@@ -7813,22 +8007,1102 @@ impl Session {
         })
     }
 
-    fn exec_lock_tables(&mut self, items: &[TableLockItem<'_>]) -> Result<QueryOutput, SqlError> {
-        // MySQL 8.4 parity: LOCK TABLES implicitly commits any active transaction first.
+    fn table_lock_timeout(&self) -> Duration {
+        Duration::from_millis(self.config.lock_wait_timeout_ms)
+    }
+
+    fn lookup_table_or_view_meta_for_lock(
+        &self,
+        req_db: &str,
+        tbl_name: &str,
+    ) -> TableOrViewLockMeta {
+        let lookup_in_cat = |cat: &Catalog| -> TableOrViewLockMeta {
+            let Some(canonical_db) = cat.resolve_database(req_db) else {
+                let db_lower = req_db.to_ascii_lowercase();
+                return TableOrViewLockMeta::Missing {
+                    display: format!("{req_db}.{tbl_name}"),
+                    db_lower,
+                    exact_name: tbl_name.to_owned(),
+                };
+            };
+            let db_lower = canonical_db.to_ascii_lowercase();
+            let eff_default = cat.effective_default_db();
+            let storage_key = encode_storage_table_key(&canonical_db, tbl_name, eff_default);
+            if let Some(store) = cat.persistent_store() {
+                if let Some(e) = store.get_latest_entry(&storage_key) {
+                    return TableOrViewLockMeta::Table {
+                        display: format!("{canonical_db}.{}", e.schema.name),
+                        db_lower,
+                        exact_name: e.schema.name.clone(),
+                    };
+                }
+                if let Some(v) = store.get_view_in_db_in_tx(None, &canonical_db, tbl_name) {
+                    return TableOrViewLockMeta::View {
+                        display: format!("{canonical_db}.{}", v.name),
+                        db_lower,
+                        db_canonical: canonical_db,
+                        exact_name: v.name.clone(),
+                        definition_sql: v.definition_sql.clone(),
+                    };
+                }
+            } else if let Some(tables) = cat.in_memory_tables() {
+                if let Some(t) = tables.get(&storage_key) {
+                    return TableOrViewLockMeta::Table {
+                        display: format!("{canonical_db}.{}", t.schema.name),
+                        db_lower,
+                        exact_name: t.schema.name.clone(),
+                    };
+                }
+                if let Some(v) = cat.get_view_in_db(&canonical_db, tbl_name) {
+                    return TableOrViewLockMeta::View {
+                        display: format!("{canonical_db}.{}", v.name),
+                        db_lower,
+                        db_canonical: canonical_db,
+                        exact_name: v.name.clone(),
+                        definition_sql: v.definition_sql.clone(),
+                    };
+                }
+            }
+            TableOrViewLockMeta::Missing {
+                display: format!("{canonical_db}.{tbl_name}"),
+                db_lower,
+                exact_name: tbl_name.to_owned(),
+            }
+        };
+
+        // Always drop `L2` immediately after snapshotting names/view SQL (strict order: L_table -> L0 -> L2).
+        match &self.catalog {
+            CatalogBackend::Shared(sc) => {
+                let cat = sc.lock();
+                lookup_in_cat(&cat)
+            }
+            CatalogBackend::Owned(cat) => lookup_in_cat(cat),
+        }
+    }
+
+    fn list_database_tables_for_lock(&self, req_db: &str) -> Vec<(TableLockKey, String)> {
+        let collect_in_cat = |cat: &Catalog| -> Vec<(TableLockKey, String)> {
+            let Some(canonical_db) = cat.resolve_database(req_db) else {
+                return Vec::new();
+            };
+            let db_lower = canonical_db.to_ascii_lowercase();
+            let eff_default = cat.effective_default_db();
+            let mut out = Vec::new();
+            for key in cat.table_names() {
+                let (k_db, k_tbl) = split_storage_table_key(key, eff_default);
+                if k_db.eq_ignore_ascii_case(&canonical_db) {
+                    out.push((
+                        (db_lower.clone(), k_tbl.to_owned()),
+                        format!("{canonical_db}.{k_tbl}"),
+                    ));
+                }
+            }
+            out
+        };
+        match &self.catalog {
+            CatalogBackend::Shared(sc) => {
+                let cat = sc.lock();
+                collect_in_cat(&cat)
+            }
+            CatalogBackend::Owned(cat) => collect_in_cat(cat),
+        }
+    }
+
+    fn merge_table_lock_req(
+        out: &mut BTreeMap<TableLockKey, (TableLockMode, String)>,
+        key: TableLockKey,
+        mode: TableLockMode,
+        display: String,
+    ) {
+        out.entry(key)
+            .and_modify(|(existing, _)| {
+                if mode.strength() > existing.strength() {
+                    *existing = mode;
+                }
+            })
+            .or_insert((mode, display));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_lock_ref_expanding_views(
+        &self,
+        req_db: Option<&str>,
+        tbl_name: &str,
+        mode: TableLockMode,
+        out_tables: &mut BTreeMap<TableLockKey, (TableLockMode, String)>,
+        out_views: &mut BTreeMap<TableLockKey, (bool, String)>,
+        visited_views: &mut HashSet<TableLockKey>,
+        depth: usize,
+        fail_missing: bool,
+        span: Option<Span>,
+    ) -> Result<(), SqlError> {
+        let Some(db_name) = req_db else {
+            return if fail_missing {
+                Err(SqlError::no_database_selected(span))
+            } else {
+                Ok(())
+            };
+        };
+        if is_reserved_database_name(db_name) {
+            return Ok(());
+        }
+        if depth > 16 {
+            return Err(SqlError::limit_exceeded(
+                "View expansion depth exceeded while resolving table locks",
+                span,
+            ));
+        }
+        match self.lookup_table_or_view_meta_for_lock(db_name, tbl_name) {
+            TableOrViewLockMeta::Table {
+                db_lower,
+                exact_name,
+                display,
+            } => {
+                Self::merge_table_lock_req(out_tables, (db_lower, exact_name), mode, display);
+                Ok(())
+            }
+            TableOrViewLockMeta::View {
+                db_lower,
+                db_canonical,
+                exact_name,
+                display,
+                definition_sql,
+            } => {
+                let vkey = (db_lower, exact_name);
+                out_views
+                    .entry(vkey.clone())
+                    .and_modify(|(w, _)| *w |= mode.is_write())
+                    .or_insert((mode.is_write(), display));
+                if !visited_views.insert(vkey) {
+                    return Ok(());
+                }
+                if let Ok(body) = parse_query_body_standalone(&definition_sql, &self.config) {
+                    let mut refs = Vec::new();
+                    collect_query_table_refs(&body, &mut refs);
+                    for (sub_schema, sub_tbl) in refs {
+                        let sub_db = sub_schema.or(Some(db_canonical.as_str()));
+                        self.resolve_lock_ref_expanding_views(
+                            sub_db,
+                            sub_tbl,
+                            mode,
+                            out_tables,
+                            out_views,
+                            visited_views,
+                            depth + 1,
+                            fail_missing,
+                            span,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            TableOrViewLockMeta::Missing {
+                db_lower,
+                exact_name,
+                display,
+            } => {
+                if fail_missing {
+                    Err(SqlError::unknown_table(&display, span))
+                } else {
+                    Self::merge_table_lock_req(out_tables, (db_lower, exact_name), mode, display);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn plan_stmt_table_locks(&self, stmt: &Statement<'_>) -> Result<PlannedTableLocks, SqlError> {
+        let mut tables: BTreeMap<TableLockKey, (TableLockMode, String)> = BTreeMap::new();
+        let mut views: BTreeMap<TableLockKey, (bool, String)> = BTreeMap::new();
+        let mut visited_views = HashSet::new();
+        let db = self.config.database.as_deref();
+
+        let add_ref = |this: &Self,
+                       schema: Option<&str>,
+                       tbl: &str,
+                       mode: TableLockMode,
+                       tables: &mut BTreeMap<TableLockKey, (TableLockMode, String)>,
+                       views: &mut BTreeMap<TableLockKey, (bool, String)>,
+                       visited: &mut HashSet<TableLockKey>|
+         -> Result<(), SqlError> {
+            this.resolve_lock_ref_expanding_views(
+                schema.or(db),
+                tbl,
+                mode,
+                tables,
+                views,
+                visited,
+                0,
+                false,
+                None,
+            )
+        };
+
+        let add_qtable = |this: &Self,
+                          qt: &QualifiedTable<'_>,
+                          mode: TableLockMode,
+                          tables: &mut BTreeMap<TableLockKey, (TableLockMode, String)>,
+                          views: &mut BTreeMap<TableLockKey, (bool, String)>,
+                          visited: &mut HashSet<TableLockKey>|
+         -> Result<(), SqlError> {
+            add_ref(
+                this,
+                qt.schema_name(),
+                qt.table_name(),
+                mode,
+                tables,
+                views,
+                visited,
+            )
+        };
+
+        let collect_named_from_table_ref =
+            |tr: &TableRef<'_>, out: &mut Vec<(Option<String>, String, String)>| {
+                if let TableSource::Named { schema, name } = &tr.source {
+                    let alias = tr.alias.as_ref().map_or_else(
+                        || name.name.to_ascii_lowercase(),
+                        |a| a.name.to_ascii_lowercase(),
+                    );
+                    out.push((
+                        schema.as_ref().map(|s| s.name.as_ref().to_owned()),
+                        name.name.as_ref().to_owned(),
+                        alias,
+                    ));
+                }
+            };
+
+        match stmt {
+            Statement::Select(s) => {
+                let mut refs = Vec::new();
+                collect_select_table_refs(s, &mut refs);
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+                if s.lock.is_some_and(|lk| lk.mode == SelectLockMode::Update) {
+                    let cte_names: HashSet<String> = s
+                        .ctes
+                        .iter()
+                        .map(|c| c.name.name.to_ascii_lowercase())
+                        .collect();
+                    for tr in s.from.iter().chain(s.joins.iter().map(|j| &j.table)) {
+                        if let TableSource::Named { schema, name } = &tr.source {
+                            if schema.is_none()
+                                && cte_names.contains(&name.name.to_ascii_lowercase())
+                            {
+                                continue;
+                            }
+                            add_ref(
+                                self,
+                                schema.as_ref().map(|x| x.name.as_ref()),
+                                name.name.as_ref(),
+                                TableLockMode::StmtWrite,
+                                &mut tables,
+                                &mut views,
+                                &mut visited_views,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Statement::Union(u) => {
+                let mut refs = Vec::new();
+                collect_union_table_refs(u, &mut refs);
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::Explain { body, .. } => {
+                let mut refs = Vec::new();
+                collect_query_table_refs(body, &mut refs);
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::Insert(ins) => {
+                add_qtable(
+                    self,
+                    &ins.table,
+                    TableLockMode::StmtWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+                let mut refs = Vec::new();
+                match &ins.source {
+                    InsertSource::Values(rows) => {
+                        for row in rows {
+                            for expr in row {
+                                collect_expr_table_refs(expr, &mut refs);
+                            }
+                        }
+                    }
+                    InsertSource::Query(q) => collect_query_table_refs(q, &mut refs),
+                }
+                for a in &ins.on_duplicate {
+                    collect_expr_table_refs(&a.value, &mut refs);
+                }
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::Update(u) => {
+                add_qtable(
+                    self,
+                    &u.table,
+                    TableLockMode::StmtWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+                let mut refs = Vec::new();
+                for a in &u.assignments {
+                    collect_expr_table_refs(&a.value, &mut refs);
+                }
+                if let Some(ref w) = u.where_clause {
+                    collect_expr_table_refs(w, &mut refs);
+                }
+                for ob in &u.order_by {
+                    collect_expr_table_refs(&ob.expr, &mut refs);
+                }
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::MultiUpdate(mu) => {
+                let mut named = Vec::new();
+                collect_named_from_table_ref(&mu.from, &mut named);
+                for j in &mu.joins {
+                    collect_named_from_table_ref(&j.table, &mut named);
+                }
+                let has_unqualified = mu.assignments.iter().any(|a| a.table.is_none());
+                let written_qualifiers: HashSet<String> = mu
+                    .assignments
+                    .iter()
+                    .filter_map(|a| a.table.as_ref().map(|t| t.name.to_ascii_lowercase()))
+                    .collect();
+                for (sc, tbl, alias) in &named {
+                    let is_written = has_unqualified
+                        || written_qualifiers.contains(alias)
+                        || written_qualifiers.contains(&tbl.to_ascii_lowercase());
+                    let mode = if is_written {
+                        TableLockMode::StmtWrite
+                    } else {
+                        TableLockMode::StmtRead
+                    };
+                    add_ref(
+                        self,
+                        sc.as_deref(),
+                        tbl,
+                        mode,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+                let mut refs = Vec::new();
+                collect_table_ref_tables_scoped(&mu.from, &HashSet::new(), &mut refs);
+                for j in &mu.joins {
+                    collect_table_ref_tables_scoped(&j.table, &HashSet::new(), &mut refs);
+                    if let Some(ref on) = j.on {
+                        collect_expr_table_refs(on, &mut refs);
+                    }
+                }
+                for a in &mu.assignments {
+                    collect_expr_table_refs(&a.value, &mut refs);
+                }
+                if let Some(ref w) = mu.where_clause {
+                    collect_expr_table_refs(w, &mut refs);
+                }
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::Delete(d) => {
+                add_qtable(
+                    self,
+                    &d.table,
+                    TableLockMode::StmtWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+                let mut refs = Vec::new();
+                if let Some(ref w) = d.where_clause {
+                    collect_expr_table_refs(w, &mut refs);
+                }
+                for ob in &d.order_by {
+                    collect_expr_table_refs(&ob.expr, &mut refs);
+                }
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::MultiDelete(md) => {
+                let mut named = Vec::new();
+                collect_named_from_table_ref(&md.from, &mut named);
+                for j in &md.joins {
+                    collect_named_from_table_ref(&j.table, &mut named);
+                }
+                for t in &md.targets {
+                    let tname_lower = t.name.name.to_ascii_lowercase();
+                    let mut matched = false;
+                    for (sc, tbl, alias) in &named {
+                        if alias == &tname_lower || tbl.eq_ignore_ascii_case(&tname_lower) {
+                            add_ref(
+                                self,
+                                sc.as_deref(),
+                                tbl,
+                                TableLockMode::StmtWrite,
+                                &mut tables,
+                                &mut views,
+                                &mut visited_views,
+                            )?;
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        add_ref(
+                            self,
+                            t.schema.as_ref().map(|s| s.name.as_ref()),
+                            t.name.name.as_ref(),
+                            TableLockMode::StmtWrite,
+                            &mut tables,
+                            &mut views,
+                            &mut visited_views,
+                        )?;
+                    }
+                }
+                let mut refs = Vec::new();
+                collect_table_ref_tables_scoped(&md.from, &HashSet::new(), &mut refs);
+                for j in &md.joins {
+                    collect_table_ref_tables_scoped(&j.table, &HashSet::new(), &mut refs);
+                    if let Some(ref on) = j.on {
+                        collect_expr_table_refs(on, &mut refs);
+                    }
+                }
+                if let Some(ref w) = md.where_clause {
+                    collect_expr_table_refs(w, &mut refs);
+                }
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::LoadData(ld) => {
+                add_qtable(
+                    self,
+                    &ld.table,
+                    TableLockMode::StmtWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+            }
+            Statement::AnalyzeTable {
+                tables: targets, ..
+            } => {
+                for t in targets {
+                    add_qtable(
+                        self,
+                        t,
+                        TableLockMode::StmtWrite,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::ShowCreateTable(t)
+            | Statement::DescribeTable { table: t, .. }
+            | Statement::ShowIndexes { table: t } => {
+                add_qtable(
+                    self,
+                    t,
+                    TableLockMode::StmtRead,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+            }
+            Statement::CreateTable(c) => {
+                add_qtable(
+                    self,
+                    &c.table,
+                    TableLockMode::TableWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+                for fk in &c.foreign_keys {
+                    add_qtable(
+                        self,
+                        &fk.ref_table,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::DropTable {
+                tables: targets, ..
+            } => {
+                for t in targets {
+                    add_qtable(
+                        self,
+                        t,
+                        TableLockMode::TableWrite,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::TruncateTable { table } => {
+                add_qtable(
+                    self,
+                    table,
+                    TableLockMode::TableWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+            }
+            Statement::AlterTable(a) => {
+                add_qtable(
+                    self,
+                    &a.table,
+                    TableLockMode::TableWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+                for act in &a.actions {
+                    match act {
+                        AlterTableAction::RenameTable(new_tbl) => {
+                            add_qtable(
+                                self,
+                                new_tbl,
+                                TableLockMode::TableWrite,
+                                &mut tables,
+                                &mut views,
+                                &mut visited_views,
+                            )?;
+                        }
+                        AlterTableAction::AddForeignKey(fk) => {
+                            add_qtable(
+                                self,
+                                &fk.ref_table,
+                                TableLockMode::StmtRead,
+                                &mut tables,
+                                &mut views,
+                                &mut visited_views,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Statement::RenameTables(pairs) => {
+                for (src, dst) in pairs {
+                    add_qtable(
+                        self,
+                        src,
+                        TableLockMode::TableWrite,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                    add_qtable(
+                        self,
+                        dst,
+                        TableLockMode::TableWrite,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::CreateIndex(ci) => {
+                add_qtable(
+                    self,
+                    &ci.table,
+                    TableLockMode::TableWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+            }
+            Statement::DropIndex(di) => {
+                add_qtable(
+                    self,
+                    &di.table,
+                    TableLockMode::TableWrite,
+                    &mut tables,
+                    &mut views,
+                    &mut visited_views,
+                )?;
+            }
+            Statement::DropDatabase { name, .. } => {
+                for (key, display) in self.list_database_tables_for_lock(name.name.as_ref()) {
+                    Self::merge_table_lock_req(
+                        &mut tables,
+                        key,
+                        TableLockMode::TableWrite,
+                        display,
+                    );
+                }
+            }
+            Statement::CreateView(cv) => {
+                if self.explicit_table_locks.is_some() {
+                    let eff_db = cv.name.schema_name().or(db).unwrap_or(DEFAULT_DATABASE);
+                    return Err(SqlError::table_not_locked(&format!(
+                        "{eff_db}.{}",
+                        cv.name.table_name()
+                    )));
+                }
+                let mut refs = Vec::new();
+                collect_query_table_refs(&cv.query, &mut refs);
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::DropView { views: vlist, .. } => {
+                if let Some(ref explicit) = self.explicit_table_locks {
+                    for v in vlist {
+                        let eff_db = v.schema_name().or(db).unwrap_or(DEFAULT_DATABASE);
+                        let key = (eff_db.to_ascii_lowercase(), v.table_name().to_owned());
+                        let display = format!("{eff_db}.{}", v.table_name());
+                        match explicit.view_modes.get(&key) {
+                            None => return Err(SqlError::table_not_locked(&display)),
+                            Some(false) => return Err(SqlError::table_locked_read_only(&display)),
+                            Some(true) => {}
+                        }
+                    }
+                }
+            }
+            Statement::Set(SetStmt::Assignments(items)) => {
+                let mut refs = Vec::new();
+                for item in items {
+                    if let SetAssignmentValue::Expr(ref expr) = item.value {
+                        collect_expr_table_refs(expr, &mut refs);
+                    }
+                }
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            Statement::KillQuery { connection_id, .. }
+            | Statement::KillConnection { connection_id, .. } => {
+                let mut refs = Vec::new();
+                collect_expr_table_refs(connection_id, &mut refs);
+                for (sc, tbl) in refs {
+                    add_ref(
+                        self,
+                        sc,
+                        tbl,
+                        TableLockMode::StmtRead,
+                        &mut tables,
+                        &mut views,
+                        &mut visited_views,
+                    )?;
+                }
+            }
+            // Commands explicitly permitted without table locks while holding `LOCK TABLES`:
+            Statement::Set(_)
+            | Statement::ShowWarnings
+            | Statement::ShowVariables { .. }
+            | Statement::ShowStatus { .. }
+            | Statement::ShowProcesslist { .. }
+            | Statement::ShowGrants { .. }
+            | Statement::ShowDatabases { .. }
+            | Statement::ShowTables { .. }
+            | Statement::ShowTableStatus { .. }
+            | Statement::ShowCreateView(_)
+            | Statement::ShowCreateDatabase(_)
+            | Statement::ShowCollation { .. }
+            | Statement::ShowCharset { .. }
+            | Statement::ShowReplicaStatus
+            | Statement::ShowReplicas
+            | Statement::StartReplica
+            | Statement::StopReplica
+            | Statement::PromoteReplica
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Begin
+            | Statement::BeginConsistentSnapshot
+            | Statement::Savepoint(_)
+            | Statement::RollbackToSavepoint(_)
+            | Statement::ReleaseSavepoint(_)
+            | Statement::LockTables(_)
+            | Statement::UnlockTables
+            | Statement::Use(_)
+            | Statement::EmptyComment
+            | Statement::CreateDatabase { .. }
+            | Statement::AlterDatabase { .. }
+            | Statement::CreateUser { .. }
+            | Statement::AlterUser { .. }
+            | Statement::DropUser { .. }
+            | Statement::Grant { .. }
+            | Statement::Revoke { .. }
+            | Statement::ResetPersist { .. }
+            | Statement::BackupDatabase { .. } => {}
+        }
+        Ok((tables, views))
+    }
+
+    fn acquire_planned_table_locks(
+        &self,
+        tables: BTreeMap<TableLockKey, (TableLockMode, String)>,
+        views: BTreeMap<TableLockKey, (bool, String)>,
+    ) -> Result<StmtTableLockGuard, SqlError> {
+        if let Some(ref explicit) = self.explicit_table_locks {
+            for (vkey, (need_write, display)) in &views {
+                match explicit.view_modes.get(vkey) {
+                    None => return Err(SqlError::table_not_locked(display)),
+                    Some(false) if *need_write => {
+                        return Err(SqlError::table_locked_read_only(display));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (tkey, (mode, display)) in &tables {
+                match explicit.modes.get(tkey) {
+                    None => return Err(SqlError::table_not_locked(display)),
+                    Some(false) if mode.is_write() => {
+                        return Err(SqlError::table_locked_read_only(display));
+                    }
+                    Some(_) => {}
+                }
+            }
+            // Explicit locks already cover every table/view for this owner.
+            return Ok(StmtTableLockGuard {
+                _schema_write: None,
+                mgr: None,
+                owner_id: self.table_lock_owner_id,
+                held_keys: Vec::new(),
+            });
+        }
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return Ok(StmtTableLockGuard {
+                _schema_write: None,
+                mgr: None,
+                owner_id: self.table_lock_owner_id,
+                held_keys: Vec::new(),
+            });
+        };
+        if tables.is_empty() {
+            return Ok(StmtTableLockGuard {
+                _schema_write: None,
+                mgr: None,
+                owner_id: self.table_lock_owner_id,
+                held_keys: Vec::new(),
+            });
+        }
+        // `BTreeMap` iteration guarantees canonical sorted `(db_lower, table_name)` order.
+        let reqs: Vec<(TableLockKey, TableLockMode)> =
+            tables.into_iter().map(|(k, (m, _))| (k, m)).collect();
+        let mgr = Arc::clone(sc.table_lock_mgr());
+        let held_keys = mgr.acquire_sorted(
+            self.table_lock_owner_id,
+            &reqs,
+            self.table_lock_timeout(),
+            self.cancel_flag.as_deref(),
+        )?;
+        Ok(StmtTableLockGuard {
+            _schema_write: None,
+            mgr: Some(mgr),
+            owner_id: self.table_lock_owner_id,
+            held_keys,
+        })
+    }
+
+    /// Acquires DDL `L_table::TableWrite` and `L0::write` without deadlocking against active MVCC
+    /// transactions that already hold `L0::read` and issue further statements on the same table.
+    fn acquire_ddl_table_locks(
+        &mut self,
+        stmt: &Statement<'_>,
+    ) -> Result<StmtTableLockGuard, SqlError> {
+        let (tables, views) = self.plan_stmt_table_locks(stmt)?;
+        if let Some(ref explicit) = self.explicit_table_locks {
+            for (vkey, (need_write, display)) in &views {
+                match explicit.view_modes.get(vkey) {
+                    None => return Err(SqlError::table_not_locked(display)),
+                    Some(false) if *need_write => {
+                        return Err(SqlError::table_locked_read_only(display));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (tkey, (mode, display)) in &tables {
+                match explicit.modes.get(tkey) {
+                    None => return Err(SqlError::table_not_locked(display)),
+                    Some(false) if mode.is_write() => {
+                        return Err(SqlError::table_locked_read_only(display));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let CatalogBackend::Shared(sc_ref) = &self.catalog else {
+            return Ok(StmtTableLockGuard {
+                _schema_write: None,
+                mgr: None,
+                owner_id: self.table_lock_owner_id,
+                held_keys: Vec::new(),
+            });
+        };
+        let sc = sc_ref.clone();
+        // Preserve pre-commit validation for invalid `CREATE TABLE` inside an open `BEGIN`.
+        if self.active_tx.is_some()
+            && let Statement::CreateTable(ct) = stmt
+        {
+            let target_db_for_coll = ct
+                .table
+                .schema_name()
+                .or(self.config.database.as_deref())
+                .unwrap_or(DEFAULT_DATABASE);
+            let db_coll = self.with_catalog(|cat| cat.database_collation(target_db_for_coll));
+            let deadline = self.compute_deadline();
+            let ctx = EvalCtx {
+                config: &self.config,
+                autocommit: self.autocommit,
+                cancel_flag: self.cancel_flag.as_deref(),
+                deadline,
+                last_insert_id: self.last_insert_id,
+                now_utc_us: current_utc_datetime_us_precise(),
+                active_views: &[],
+                string_wire_params: &[],
+                user_vars: Some(&self.user_vars),
+                file_byte_vars: None,
+                dml_target_db: None,
+                live_database: self.live_database_override.as_ref().map(|o| o.as_deref()),
+                database_collation: db_coll,
+                spill_arena: None,
+            };
+            let _ = validate_create_table_local(ct, db_coll, ctx)?;
+        }
+        // Release this session's own `L0::read` via MySQL-parity implicit commit before acquiring `L0::write`.
         if self.active_tx.is_some() {
             self.commit_active_tx()?;
         }
-        let mut new_locks = Vec::with_capacity(items.len());
-        for item in items {
-            if let Ok((db, _, schema)) = self.lookup_table_schema(&item.table, false) {
-                new_locks.push((format!("{db}.{}", schema.name), item.write));
-            } else if let Some((db, view)) = self.lookup_view_def_qualified(&item.table)? {
-                new_locks.push((format!("{db}.{}", view.name), item.write));
-            } else {
-                return Err(self.lookup_table_schema(&item.table, false).unwrap_err());
-            }
+        let mgr = Arc::clone(sc.table_lock_mgr());
+        let reqs: Vec<(TableLockKey, TableLockMode)> =
+            tables.into_iter().map(|(k, (m, _))| (k, m)).collect();
+        let skip_table_acquire = self.explicit_table_locks.is_some() || reqs.is_empty();
+        if skip_table_acquire {
+            let sw = sc.schema_lock().write();
+            return Ok(StmtTableLockGuard {
+                _schema_write: Some(sw),
+                mgr: None,
+                owner_id: self.table_lock_owner_id,
+                held_keys: Vec::new(),
+            });
         }
-        self.locked_tables = new_locks;
+        let mut table_wait_remaining = self.table_lock_timeout();
+        loop {
+            let t0 = Instant::now();
+            let held_keys = mgr.acquire_sorted(
+                self.table_lock_owner_id,
+                &reqs,
+                table_wait_remaining,
+                self.cancel_flag.as_deref(),
+            )?;
+            table_wait_remaining = table_wait_remaining.saturating_sub(t0.elapsed());
+            if let Some(sw) = sc.schema_lock().try_write_timeout(Duration::from_millis(5)) {
+                return Ok(StmtTableLockGuard {
+                    _schema_write: Some(sw),
+                    mgr: Some(mgr),
+                    owner_id: self.table_lock_owner_id,
+                    held_keys,
+                });
+            }
+            // Active MVCC transaction holds `L0::read`: drop `L_table` so it can finish & COMMIT.
+            mgr.release_keys(self.table_lock_owner_id, &held_keys);
+            if self
+                .cancel_flag
+                .as_deref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err(SqlError::query_interrupted());
+            }
+            sc.schema_lock()
+                .wait_idle_timeout(Duration::from_millis(10));
+        }
+    }
+
+    fn acquire_stmt_table_locks(
+        &self,
+        stmt: &Statement<'_>,
+    ) -> Result<StmtTableLockGuard, SqlError> {
+        let (tables, views) = self.plan_stmt_table_locks(stmt)?;
+        self.acquire_planned_table_locks(tables, views)
+    }
+
+    fn acquire_load_data_table_lock(
+        &self,
+        stmt: &LoadDataStmt<'_>,
+    ) -> Result<StmtTableLockGuard, SqlError> {
+        let mut tables = BTreeMap::new();
+        let mut views = BTreeMap::new();
+        let mut visited = HashSet::new();
+        self.resolve_lock_ref_expanding_views(
+            stmt.table.schema_name().or(self.config.database.as_deref()),
+            stmt.table.table_name(),
+            TableLockMode::StmtWrite,
+            &mut tables,
+            &mut views,
+            &mut visited,
+            0,
+            false,
+            Some(stmt.table.span()),
+        )?;
+        self.acquire_planned_table_locks(tables, views)
+    }
+
+    fn exec_lock_tables(&mut self, items: &[TableLockItem<'_>]) -> Result<QueryOutput, SqlError> {
+        // MySQL 8.4 parity: LOCK TABLES implicitly commits any active transaction first and
+        // releases any previously held explicit table locks before acquiring the new set.
+        if self.active_tx.is_some() {
+            self.commit_active_tx()?;
+        }
+        self.release_explicit_table_locks();
+
+        let mut base_tables: BTreeMap<TableLockKey, (TableLockMode, String)> = BTreeMap::new();
+        let mut view_entries: BTreeMap<TableLockKey, (bool, String)> = BTreeMap::new();
+        let mut visited_views = HashSet::new();
+        for item in items {
+            let mode = if item.write {
+                TableLockMode::TableWrite
+            } else {
+                TableLockMode::TableRead
+            };
+            let req_db = item.table.schema_name().or(self.config.database.as_deref());
+            self.resolve_lock_ref_expanding_views(
+                req_db,
+                item.table.table_name(),
+                mode,
+                &mut base_tables,
+                &mut view_entries,
+                &mut visited_views,
+                0,
+                true,
+                Some(item.table.span()),
+            )?;
+        }
+
+        // `BTreeMap` iteration guarantees canonical `(db_lower, exact_table_name)` acquisition order.
+        let reqs: Vec<(TableLockKey, TableLockMode)> = base_tables
+            .iter()
+            .map(|(k, (m, _))| (k.clone(), *m))
+            .collect();
+        let modes: HashMap<TableLockKey, bool> = base_tables
+            .iter()
+            .map(|(k, (m, _))| (k.clone(), *m == TableLockMode::TableWrite))
+            .collect();
+        let view_modes: HashMap<TableLockKey, bool> =
+            view_entries.into_iter().map(|(k, (w, _))| (k, w)).collect();
+
+        let (mgr, held_base_tables) = match &self.catalog {
+            CatalogBackend::Shared(sc) => {
+                let mgr = Arc::clone(sc.table_lock_mgr());
+                let held = mgr.acquire_sorted(
+                    self.table_lock_owner_id,
+                    &reqs,
+                    self.table_lock_timeout(),
+                    self.cancel_flag.as_deref(),
+                )?;
+                (Some(mgr), held)
+            }
+            CatalogBackend::Owned(_) => (None, Vec::new()),
+        };
+
+        self.explicit_table_locks = Some(ExplicitTableLockGuard {
+            mgr,
+            owner_id: self.table_lock_owner_id,
+            held_base_tables,
+            modes,
+            view_modes,
+        });
         Ok(QueryOutput::Exec {
             matched_rows: 0,
             changed_rows: 0,
@@ -7837,10 +9111,10 @@ impl Session {
     }
 
     fn exec_unlock_tables(&mut self) -> Result<QueryOutput, SqlError> {
-        if !self.locked_tables.is_empty() && self.active_tx.is_some() {
+        if self.explicit_table_locks.is_some() && self.active_tx.is_some() {
             self.commit_active_tx()?;
         }
-        self.locked_tables.clear();
+        self.release_explicit_table_locks();
         Ok(QueryOutput::Exec {
             matched_rows: 0,
             changed_rows: 0,
@@ -8211,7 +9485,7 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = (!self.ddl_holds_l0).then(|| sc.schema_lock().write());
                 let (dropped_db, dropped_tids, dropped_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -8298,17 +9572,19 @@ impl Session {
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
                 }
-                if dropped_db.is_some()
-                    && let Err(err) = drain_shared_pending_drops(&sc)
-                {
-                    self.last_warnings.push(WarningEntry {
-                        level: "Warning",
-                        code: err.errno,
-                        message: format!(
-                            "Deferred page reclamation paused after committed DROP DATABASE: {}",
-                            err.message
-                        ),
-                    });
+                if dropped_db.is_some() {
+                    if self.ddl_holds_l0 {
+                        self.deferred_drop_drain = Some("DROP DATABASE");
+                    } else if let Err(err) = drain_shared_pending_drops(&sc) {
+                        self.last_warnings.push(WarningEntry {
+                            level: "Warning",
+                            code: err.errno,
+                            message: format!(
+                                "Deferred page reclamation paused after committed DROP DATABASE: {}",
+                                err.message
+                            ),
+                        });
+                    }
                 }
                 (dropped_db, dropped_count)
             }
@@ -8902,7 +10178,7 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = (!self.ddl_holds_l0).then(|| sc.schema_lock().write());
                 let (created_table_id, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -9143,7 +10419,7 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = (!self.ddl_holds_l0).then(|| sc.schema_lock().write());
                 let (dropped_tids, dropped_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -9236,7 +10512,9 @@ impl Session {
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
                 }
-                if let Err(err) = drain_shared_pending_drops(&sc) {
+                if self.ddl_holds_l0 {
+                    self.deferred_drop_drain = Some("DROP TABLE");
+                } else if let Err(err) = drain_shared_pending_drops(&sc) {
                     self.last_warnings.push(WarningEntry {
                         level: "Warning",
                         code: err.errno,
@@ -9349,7 +10627,7 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = (!self.ddl_holds_l0).then(|| sc.schema_lock().write());
                 let (table_id, target_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -9419,7 +10697,9 @@ impl Session {
                 if needs_cp {
                     sc.try_checkpoint().map_err(SqlError::from)?;
                 }
-                if let Err(err) = drain_shared_pending_drops(&sc) {
+                if self.ddl_holds_l0 {
+                    self.deferred_drop_drain = Some("TRUNCATE TABLE");
+                } else if let Err(err) = drain_shared_pending_drops(&sc) {
                     self.last_warnings.push(WarningEntry {
                         level: "Warning",
                         code: err.errno,
@@ -9951,7 +11231,7 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = (!self.ddl_holds_l0).then(|| sc.schema_lock().write());
                 let (stale_keys, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -10119,7 +11399,7 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = (!self.ddl_holds_l0).then(|| sc.schema_lock().write());
                 let (affected, old_key, final_key, auto_inc_sync, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -10295,7 +11575,7 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = (!self.ddl_holds_l0).then(|| sc.schema_lock().write());
                 let (stale_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -10448,7 +11728,7 @@ impl Session {
             }
             CatalogBackend::Shared(sc) => {
                 let sc = sc.clone();
-                let schema_write = sc.schema_lock().write();
+                let schema_write = (!self.ddl_holds_l0).then(|| sc.schema_lock().write());
                 let (stale_key, maybe_ticket) = {
                     let _cp_read = sc.checkpoint_gate().read();
                     let mut cat = sc.lock();
@@ -10689,6 +11969,7 @@ impl Session {
                 return Err(SqlError::local_infile_disabled());
             }
             let _ = self.validate_load_data_plan(stmt)?;
+            let _table_lock = self.acquire_load_data_table_lock(stmt)?;
             Ok(())
         })();
         if let Err(err) = &res {
@@ -10741,6 +12022,7 @@ impl Session {
                 return Err(SqlError::local_infile_disabled());
             }
             let plan = self.validate_load_data_plan(stmt)?;
+            let _table_lock = self.acquire_load_data_table_lock(stmt)?;
             self.with_load_deadline(deadline, |s| {
                 s.execute_load_data_bytes_inner(stmt, payload, &plan)
             })

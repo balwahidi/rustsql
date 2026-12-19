@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,14 +18,17 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::ast::PrivilegeKind;
+pub use crate::ast::RequireTls;
 use crate::catalog::{Catalog, split_storage_table_key};
 use crate::error::{Span, SqlError};
 
 const AUTH_FILE_MAGIC: &[u8; 8] = b"RSQLAUTH";
 /// Legacy auth file format version where table-level grants were folded case-insensitively.
 pub const AUTH_FILE_VERSION_V1: u32 = 1;
-/// Current auth file format version with exact-case table-level grant semantics.
-pub const AUTH_FILE_VERSION: u32 = 2;
+/// Auth file format version with exact-case table-level grants (no per-account `RequireTls`).
+pub const AUTH_FILE_VERSION_V2: u32 = 2;
+/// Current auth file format version with exact-case table-level grants and trailing `RequireTls`.
+pub const AUTH_FILE_VERSION: u32 = 3;
 
 /// Default loopback host used when `@'host'` is omitted in account DDL.
 pub const DEFAULT_ACCOUNT_HOST: &str = "127.0.0.1";
@@ -46,9 +49,12 @@ impl Privilege {
     pub const INDEX: Self = Self(1 << 7);
     pub const GRANT_OPTION: Self = Self(1 << 8);
     pub const SUPER: Self = Self(1 << 9);
+    // bit 10 reserved for Privilege::TRIGGER (Block M1)
+    pub const REPLICATION_SLAVE: Self = Self(1 << 11);
+    pub const REPLICATION_CLIENT: Self = Self(1 << 12);
 
-    /// All 8 core data/DDL privileges (`SELECT` through `INDEX`).
-    pub const ALL: Self = Self(
+    /// All 8 core object-level data/DDL privileges (`SELECT` through `INDEX`).
+    pub const ALL_OBJECT: Self = Self(
         Self::SELECT.0
             | Self::INSERT.0
             | Self::UPDATE.0
@@ -58,6 +64,15 @@ impl Privilege {
             | Self::DROP.0
             | Self::INDEX.0,
     );
+
+    /// Global-only privileges that cannot be granted on `db.*` or `db.tbl`.
+    pub const GLOBAL_ONLY: Self =
+        Self(Self::SUPER.0 | Self::REPLICATION_SLAVE.0 | Self::REPLICATION_CLIENT.0);
+
+    /// All global privileges granted by `GRANT ALL [PRIVILEGES] ON *.*`
+    /// (`ALL_OBJECT | REPLICATION_SLAVE | REPLICATION_CLIENT`).
+    pub const ALL: Self =
+        Self(Self::ALL_OBJECT.0 | Self::REPLICATION_SLAVE.0 | Self::REPLICATION_CLIENT.0);
 
     /// Full administrative privileges (`ALL | GRANT_OPTION`).
     pub const ALL_WITH_GRANT: Self = Self(Self::ALL.0 | Self::GRANT_OPTION.0);
@@ -86,7 +101,8 @@ impl Privilege {
         Self(self.0 & !other.0)
     }
 
-    /// Converts parsed SQL `PrivilegeKind` tokens + optional `WITH GRANT OPTION` into a bitmask.
+    /// Converts parsed SQL `PrivilegeKind` tokens + optional `WITH GRANT OPTION` into a bitmask
+    /// (global scope semantics).
     pub fn from_kinds(kinds: &[PrivilegeKind], with_grant_option: bool) -> Self {
         let mut mask = Self::NONE;
         for kind in kinds {
@@ -102,6 +118,8 @@ impl Privilege {
                 PrivilegeKind::GrantOption => Self::GRANT_OPTION,
                 PrivilegeKind::Usage => Self::NONE,
                 PrivilegeKind::Super => Self::SUPER,
+                PrivilegeKind::ReplicationSlave => Self::REPLICATION_SLAVE,
+                PrivilegeKind::ReplicationClient => Self::REPLICATION_CLIENT,
                 PrivilegeKind::All => Self::ALL,
             };
         }
@@ -111,19 +129,108 @@ impl Privilege {
         mask
     }
 
+    /// Scope-aware conversion of parsed SQL `PrivilegeKind` tokens, rejecting global-only
+    /// privileges on non-`*.*` targets with `1221 / HY000` and masking `ALL` to `ALL_OBJECT` on
+    /// database/table scopes.
+    pub fn from_kinds_for_scope(
+        kinds: &[PrivilegeKind],
+        with_grant_option: bool,
+        is_global: bool,
+        op: &str,
+        span: Option<Span>,
+    ) -> Result<Self, SqlError> {
+        let mut mask = Self::NONE;
+        for kind in kinds {
+            let bit = match kind {
+                PrivilegeKind::Select => Self::SELECT,
+                PrivilegeKind::Insert => Self::INSERT,
+                PrivilegeKind::Update => Self::UPDATE,
+                PrivilegeKind::Delete => Self::DELETE,
+                PrivilegeKind::Create => Self::CREATE,
+                PrivilegeKind::Alter => Self::ALTER,
+                PrivilegeKind::Drop => Self::DROP,
+                PrivilegeKind::Index => Self::INDEX,
+                PrivilegeKind::GrantOption => Self::GRANT_OPTION,
+                PrivilegeKind::Usage => Self::NONE,
+                PrivilegeKind::Super => {
+                    if !is_global {
+                        return Err(SqlError::incorrect_usage(
+                            op,
+                            "global privilege SUPER on non-global target",
+                            span,
+                        ));
+                    }
+                    Self::SUPER
+                }
+                PrivilegeKind::ReplicationSlave => {
+                    if !is_global {
+                        return Err(SqlError::incorrect_usage(
+                            op,
+                            "global privilege REPLICATION SLAVE on non-global target",
+                            span,
+                        ));
+                    }
+                    Self::REPLICATION_SLAVE
+                }
+                PrivilegeKind::ReplicationClient => {
+                    if !is_global {
+                        return Err(SqlError::incorrect_usage(
+                            op,
+                            "global privilege REPLICATION CLIENT on non-global target",
+                            span,
+                        ));
+                    }
+                    Self::REPLICATION_CLIENT
+                }
+                PrivilegeKind::All => {
+                    if is_global {
+                        Self::ALL
+                    } else {
+                        Self::ALL_OBJECT
+                    }
+                }
+            };
+            mask |= bit;
+        }
+        if with_grant_option {
+            mask |= Self::GRANT_OPTION;
+        }
+        Ok(mask)
+    }
+
     /// Formats the non-`GRANT_OPTION` privileges for `SHOW GRANTS` output.
     pub fn format_grant_list(self) -> String {
-        let core = Self(self.0 & Self::ALL.0);
+        let is_global = (self.0 & Self::GLOBAL_ONLY.0) != 0;
+        self.format_grant_list_for_scope(is_global)
+    }
+
+    /// Scope-aware formatter distinguishing object `ALL_OBJECT` from global `ALL`.
+    pub fn format_grant_list_for_scope(self, is_global: bool) -> String {
         let has_super = self.contains(Self::SUPER);
-        if core.is_empty() && !has_super {
-            return "USAGE".to_owned();
-        }
-        if core == Self::ALL {
-            return if has_super {
-                "ALL PRIVILEGES, SUPER".to_owned()
-            } else {
-                "ALL PRIVILEGES".to_owned()
-            };
+        if is_global {
+            let core = Self(self.0 & Self::ALL.0);
+            if core.is_empty() && !has_super {
+                return "USAGE".to_owned();
+            }
+            if core == Self::ALL {
+                return if has_super {
+                    "ALL PRIVILEGES, SUPER".to_owned()
+                } else {
+                    "ALL PRIVILEGES".to_owned()
+                };
+            }
+        } else {
+            let core = Self(self.0 & Self::ALL_OBJECT.0);
+            if core.is_empty() && !has_super {
+                return "USAGE".to_owned();
+            }
+            if core == Self::ALL_OBJECT {
+                return if has_super {
+                    "ALL PRIVILEGES, SUPER".to_owned()
+                } else {
+                    "ALL PRIVILEGES".to_owned()
+                };
+            }
         }
         const NAMES: &[(Privilege, &str)] = &[
             (Privilege::SELECT, "SELECT"),
@@ -134,6 +241,8 @@ impl Privilege {
             (Privilege::ALTER, "ALTER"),
             (Privilege::DROP, "DROP"),
             (Privilege::INDEX, "INDEX"),
+            (Privilege::REPLICATION_SLAVE, "REPLICATION SLAVE"),
+            (Privilege::REPLICATION_CLIENT, "REPLICATION CLIENT"),
             (Privilege::SUPER, "SUPER"),
         ];
         let mut parts = Vec::new();
@@ -213,6 +322,490 @@ pub fn verify_stage2_scramble(stage2: &[u8; 32], nonce: &[u8; 20], response: &[u
     bool::from(candidate_stage2.ct_eq(stage2))
 }
 
+/// Verified client certificate distinguished names formatted in OpenSSL/MySQL slash notation
+/// (for example `"/C=US/CN=replica-1"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCertInfo {
+    pub issuer: String,
+    pub subject: String,
+}
+
+impl RequireTls {
+    /// Returns `true` when the account imposes no TLS/client-certificate restriction.
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Checks whether a connection's TLS state and verified peer leaf certificate satisfy this
+    /// account's `REQUIRE` clause.
+    pub fn satisfied_by(&self, tls_active: bool, client_cert: Option<&ClientCertInfo>) -> bool {
+        match self {
+            Self::None => true,
+            Self::Ssl => tls_active,
+            Self::X509 { issuer, subject } => {
+                if !tls_active {
+                    return false;
+                }
+                let Some(cert) = client_cert else {
+                    return false;
+                };
+                if let Some(exp_issuer) = issuer
+                    && cert.issuer != *exp_issuer
+                {
+                    return false;
+                }
+                if let Some(exp_subject) = subject
+                    && cert.subject != *exp_subject
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    /// Formats the trailing `REQUIRE ...` clause for `SHOW GRANTS` (empty for `RequireTls::None`).
+    pub fn format_sql_clause(&self) -> String {
+        fn escape_sq(s: &str) -> String {
+            s.replace('\\', "\\\\").replace('\'', "\\'")
+        }
+        match self {
+            Self::None => String::new(),
+            Self::Ssl => " REQUIRE SSL".to_owned(),
+            Self::X509 {
+                issuer: None,
+                subject: None,
+            } => " REQUIRE X509".to_owned(),
+            Self::X509 {
+                issuer: Some(i),
+                subject: None,
+            } => format!(" REQUIRE ISSUER '{}'", escape_sq(i)),
+            Self::X509 {
+                issuer: None,
+                subject: Some(s),
+            } => format!(" REQUIRE SUBJECT '{}'", escape_sq(s)),
+            Self::X509 {
+                issuer: Some(i),
+                subject: Some(s),
+            } => format!(
+                " REQUIRE ISSUER '{}' AND SUBJECT '{}'",
+                escape_sq(i),
+                escape_sq(s)
+            ),
+        }
+    }
+}
+
+/// Strictly bounded pure-Rust ASN.1 DER TLV reader (rejects BER indefinite lengths and truncation).
+fn read_der_tlv<'a>(data: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
+    let tag = *data.get(*pos)?;
+    *pos += 1;
+    let first_len = *data.get(*pos)?;
+    *pos += 1;
+    let len = if (first_len & 0x80) == 0 {
+        usize::from(first_len)
+    } else {
+        let num_octets = usize::from(first_len & 0x7F);
+        if num_octets == 0 || num_octets > 4 || num_octets > std::mem::size_of::<usize>() {
+            return None;
+        }
+        let len_start = *pos;
+        let len_end = len_start.checked_add(num_octets)?;
+        if len_end > data.len() {
+            return None;
+        }
+        if data[len_start] == 0 {
+            return None;
+        }
+        let mut acc = 0usize;
+        for &b in &data[len_start..len_end] {
+            acc = acc.checked_shl(8)?.checked_add(usize::from(b))?;
+        }
+        if acc < 128 {
+            return None;
+        }
+        *pos = len_end;
+        acc
+    };
+    let val_end = (*pos).checked_add(len)?;
+    if val_end > data.len() {
+        return None;
+    }
+    let val = &data[*pos..val_end];
+    *pos = val_end;
+    Some((tag, val))
+}
+
+fn format_der_oid(oid: &[u8]) -> Option<String> {
+    match oid {
+        [0x55, 0x04, 0x06] => Some("C".to_owned()),
+        [0x55, 0x04, 0x08] => Some("ST".to_owned()),
+        [0x55, 0x04, 0x07] => Some("L".to_owned()),
+        [0x55, 0x04, 0x0A] => Some("O".to_owned()),
+        [0x55, 0x04, 0x0B] => Some("OU".to_owned()),
+        [0x55, 0x04, 0x03] => Some("CN".to_owned()),
+        [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01] => Some("emailAddress".to_owned()),
+        _ => {
+            if oid.is_empty() {
+                return None;
+            }
+            let first = u32::from(oid[0]);
+            let (a, b) = if first < 40 {
+                (0u32, first)
+            } else if first < 80 {
+                (1u32, first - 40)
+            } else {
+                (2u32, first - 80)
+            };
+            let mut parts = vec![a.to_string(), b.to_string()];
+            let mut val: u128 = 0;
+            let mut in_arc = false;
+            for &byte in &oid[1..] {
+                in_arc = true;
+                val = val.checked_shl(7)?.checked_add(u128::from(byte & 0x7F))?;
+                if (byte & 0x80) == 0 {
+                    parts.push(val.to_string());
+                    val = 0;
+                    in_arc = false;
+                }
+            }
+            if in_arc {
+                return None;
+            }
+            Some(parts.join("."))
+        }
+    }
+}
+
+fn decode_x509_attr_value(tag: u8, val: &[u8]) -> Option<String> {
+    let s = match tag {
+        // UTF8String, PrintableString, IA5String
+        0x0C | 0x13 | 0x16 => std::str::from_utf8(val).ok()?.to_owned(),
+        // TeletexString (accept ASCII bytes strictly)
+        0x14 => {
+            if !val.is_ascii() {
+                return None;
+            }
+            std::str::from_utf8(val).ok()?.to_owned()
+        }
+        // BMPString (UTF-16BE)
+        0x1E => {
+            if !val.len().is_multiple_of(2) {
+                return None;
+            }
+            let units: Vec<u16> = val
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).ok()?
+        }
+        _ => return None,
+    };
+    if s.contains('\0') {
+        return None;
+    }
+    Some(s)
+}
+
+fn parse_x509_name_slash(name_der: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    let mut out = String::new();
+    while pos < name_der.len() {
+        let (rdn_tag, rdn_val) = read_der_tlv(name_der, &mut pos)?;
+        if rdn_tag != 0x31 {
+            return None;
+        }
+        let mut rpos = 0usize;
+        while rpos < rdn_val.len() {
+            let (atv_tag, atv_val) = read_der_tlv(rdn_val, &mut rpos)?;
+            if atv_tag != 0x30 {
+                return None;
+            }
+            let mut apos = 0usize;
+            let (oid_tag, oid_val) = read_der_tlv(atv_val, &mut apos)?;
+            if oid_tag != 0x06 {
+                return None;
+            }
+            let (str_tag, str_val) = read_der_tlv(atv_val, &mut apos)?;
+            if apos != atv_val.len() {
+                return None;
+            }
+            let key = format_der_oid(oid_val)?;
+            let value = decode_x509_attr_value(str_tag, str_val)?;
+            out.push('/');
+            out.push_str(&key);
+            out.push('=');
+            out.push_str(&value);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Parses an X.509 DER-encoded certificate and returns its `issuer` and `subject` DNs in
+/// OpenSSL/MySQL slash format (`"/C=.../CN=..."`). Fails closed (`None`) on any malformed DER.
+pub fn parse_x509_cert_dn_info(cert_der: &[u8]) -> Option<ClientCertInfo> {
+    let mut outer_pos = 0usize;
+    let (cert_tag, cert_val) = read_der_tlv(cert_der, &mut outer_pos)?;
+    if cert_tag != 0x30 || outer_pos != cert_der.len() {
+        return None;
+    }
+
+    let mut cert_pos = 0usize;
+    let (tbs_tag, tbs_val) = read_der_tlv(cert_val, &mut cert_pos)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+
+    let mut tbs_pos = 0usize;
+    let (mut tag, mut val) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    // Optional explicit [0] version tag
+    if tag == 0xA0 {
+        (tag, val) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    }
+    // serialNumber INTEGER
+    if tag != 0x02 || val.is_empty() {
+        return None;
+    }
+    // signature AlgorithmIdentifier SEQUENCE
+    let (sig_tag, _) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if sig_tag != 0x30 {
+        return None;
+    }
+    // issuer Name SEQUENCE
+    let (issuer_tag, issuer_der) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if issuer_tag != 0x30 {
+        return None;
+    }
+    // validity Validity SEQUENCE
+    let (validity_tag, _) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if validity_tag != 0x30 {
+        return None;
+    }
+    // subject Name SEQUENCE
+    let (subject_tag, subject_der) = read_der_tlv(tbs_val, &mut tbs_pos)?;
+    if subject_tag != 0x30 {
+        return None;
+    }
+
+    Some(ClientCertInfo {
+        issuer: parse_x509_name_slash(issuer_der)?,
+        subject: parse_x509_name_slash(subject_der)?,
+    })
+}
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to `IpAddr::V4(a.b.c.d)`.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+fn parse_cidr_pattern(pattern: &str) -> Result<(IpAddr, u8), String> {
+    let mut parts = pattern.split('/');
+    let ip_part = parts
+        .next()
+        .ok_or_else(|| format!("invalid CIDR host pattern '{pattern}'"))?;
+    let mask_part = parts
+        .next()
+        .ok_or_else(|| format!("invalid CIDR host pattern '{pattern}'"))?;
+    if parts.next().is_some() || ip_part.is_empty() || mask_part.is_empty() {
+        return Err(format!("invalid CIDR host pattern '{pattern}'"));
+    }
+    if ip_part.contains('%') || ip_part.contains('_') {
+        return Err(format!(
+            "wildcards cannot be combined with CIDR notation in host pattern '{pattern}'"
+        ));
+    }
+    let addr: IpAddr = ip_part
+        .parse()
+        .map_err(|_| format!("invalid IP address '{ip_part}' in host pattern '{pattern}'"))?;
+    match addr {
+        IpAddr::V4(_) => {
+            if mask_part.bytes().all(|b| b.is_ascii_digit()) {
+                let prefix: u8 = mask_part.parse().map_err(|_| {
+                    format!("invalid IPv4 prefix length '{mask_part}' in '{pattern}'")
+                })?;
+                if prefix > 32 {
+                    return Err(format!(
+                        "IPv4 prefix length /{prefix} out of range (0..=32) in '{pattern}'"
+                    ));
+                }
+                Ok((addr, prefix))
+            } else {
+                let mask: Ipv4Addr = mask_part
+                    .parse()
+                    .map_err(|_| format!("invalid IPv4 netmask '{mask_part}' in '{pattern}'"))?;
+                let bits = u32::from(mask);
+                let inv = !bits;
+                if (inv & inv.wrapping_add(1)) != 0 {
+                    return Err(format!(
+                        "non-contiguous IPv4 netmask '{mask_part}' in '{pattern}'"
+                    ));
+                }
+                Ok((addr, bits.leading_ones() as u8))
+            }
+        }
+        IpAddr::V6(_) => {
+            if !mask_part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "invalid IPv6 prefix length '{mask_part}' in '{pattern}'"
+                ));
+            }
+            let prefix: u8 = mask_part
+                .parse()
+                .map_err(|_| format!("invalid IPv6 prefix length '{mask_part}' in '{pattern}'"))?;
+            if prefix > 128 {
+                return Err(format!(
+                    "IPv6 prefix length /{prefix} out of range (0..=128) in '{pattern}'"
+                ));
+            }
+            Ok((addr, prefix))
+        }
+    }
+}
+
+/// Validates an account `@'host'` ACL pattern (`CREATE USER` rejects invalid CIDR/netmasks).
+pub fn validate_host_pattern(host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err("Host must not be empty".to_owned());
+    }
+    if host.contains('\0') || host.chars().any(char::is_whitespace) {
+        return Err(format!("invalid host pattern '{host}'"));
+    }
+    if host.contains('/') {
+        let _ = parse_cidr_pattern(host)?;
+    }
+    Ok(())
+}
+
+/// Iterative ASCII case-insensitive SQL LIKE matcher (`%` = 0+ chars, `_` = 1 char).
+fn like_match_host(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'_' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'%' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Evaluates whether account host pattern `pattern` matches `peer_ip`, returning its MySQL-style
+/// specificity precedence tuple `(tier, specificity_bits_or_prefix, total_literal_chars, host)`.
+/// Higher tuples take strict precedence.
+pub fn host_match_precedence(pattern: &str, peer_ip: IpAddr) -> Option<(u8, u32, usize, &str)> {
+    let norm_peer = normalize_ip(peer_ip);
+
+    // Tier 4: exact IP match (normalizing IPv4-mapped IPv6).
+    if let Ok(pat_ip) = pattern.parse::<IpAddr>() {
+        let norm_pat = normalize_ip(pat_ip);
+        if norm_pat == norm_peer {
+            let bits = match norm_peer {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            return Some((4, bits, pattern.len(), pattern));
+        }
+        return None;
+    }
+
+    // Tier 3: "localhost" (matches 127.0.0.1 or ::1).
+    if pattern.eq_ignore_ascii_case("localhost") {
+        if norm_peer == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            || norm_peer == IpAddr::V6(Ipv6Addr::LOCALHOST)
+        {
+            return Some((3, 0, pattern.len(), pattern));
+        }
+        return None;
+    }
+
+    // Tier 2: CIDR / IPv4 netmask (`/32 > /24 > ... > /0`).
+    if pattern.contains('/') {
+        let (net_ip, prefix) = parse_cidr_pattern(pattern).ok()?;
+        let matched = match (net_ip, norm_peer) {
+            (IpAddr::V4(net_v4), IpAddr::V4(peer_v4)) => {
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                (u32::from(peer_v4) & mask) == (u32::from(net_v4) & mask)
+            }
+            (IpAddr::V6(net_v6), IpAddr::V4(peer_v4)) => {
+                if let Some(net_mapped) = net_v6.to_ipv4_mapped()
+                    && prefix >= 96
+                {
+                    let v4_prefix = prefix - 96;
+                    let mask = if v4_prefix == 0 {
+                        0u32
+                    } else {
+                        u32::MAX << (32 - v4_prefix)
+                    };
+                    (u32::from(peer_v4) & mask) == (u32::from(net_mapped) & mask)
+                } else {
+                    false
+                }
+            }
+            (IpAddr::V6(net_v6), IpAddr::V6(peer_v6)) => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                (u128::from(peer_v6) & mask) == (u128::from(net_v6) & mask)
+            }
+            (IpAddr::V4(_), IpAddr::V6(_)) => false,
+        };
+        return matched.then_some((2, u32::from(prefix), pattern.len(), pattern));
+    }
+
+    // Tier 0: "%" catch-all (including repeated "%%").
+    if !pattern.is_empty() && pattern.bytes().all(|b| b == b'%') {
+        return Some((0, 0, 0, pattern));
+    }
+
+    // Tier 1: non-catchall LIKE wildcard (`%`, `_`).
+    if pattern.contains('%') || pattern.contains('_') {
+        let peer_str = norm_peer.to_string();
+        if like_match_host(pattern, &peer_str) {
+            let non_pct = pattern.chars().filter(|&c| c != '%').count() as u32;
+            let literals = pattern.chars().filter(|&c| c != '%' && c != '_').count();
+            return Some((1, non_pct, literals, pattern));
+        }
+        return None;
+    }
+
+    None
+}
+
+/// Failure category returned by [`AccountStore::authenticate_replication_connection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicationAuthError {
+    BadCredentials,
+    TlsRequired,
+    MissingPrivilege,
+}
+
 /// Resolved identity returned by `AccountStore::authenticate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedUser {
@@ -229,6 +822,7 @@ pub struct Account {
     pub global_privs: Privilege,
     pub db_privs: BTreeMap<String, Privilege>,
     pub table_privs: BTreeMap<(String, String), Privilege>,
+    pub require_tls: RequireTls,
 }
 
 impl fmt::Debug for Account {
@@ -240,6 +834,7 @@ impl fmt::Debug for Account {
             .field("global_privs", &self.global_privs)
             .field("db_privs", &self.db_privs)
             .field("table_privs", &self.table_privs)
+            .field("require_tls", &self.require_tls)
             .finish()
     }
 }
@@ -251,14 +846,22 @@ impl Account {
         password: &str,
         global_privs: Privilege,
     ) -> Result<Self, String> {
+        Self::new_with_require_tls(username, host, password, global_privs, RequireTls::None)
+    }
+
+    pub fn new_with_require_tls(
+        username: impl Into<String>,
+        host: impl Into<String>,
+        password: &str,
+        global_privs: Privilege,
+        require_tls: RequireTls,
+    ) -> Result<Self, String> {
         let username = username.into();
         let host = host.into();
         if username.is_empty() {
             return Err("Username must not be empty".to_owned());
         }
-        if host.is_empty() {
-            return Err("Host must not be empty".to_owned());
-        }
+        validate_host_pattern(&host)?;
         if password.is_empty() {
             return Err("Password must not be empty (no default password is permitted)".to_owned());
         }
@@ -269,6 +872,7 @@ impl Account {
             global_privs,
             db_privs: BTreeMap::new(),
             table_privs: BTreeMap::new(),
+            require_tls,
         })
     }
 
@@ -315,21 +919,22 @@ impl Account {
         let mut out = Vec::new();
         let user_spec = format!("'{}'@'{}'", self.username, self.host);
 
-        let global_list = self.global_privs.format_grant_list();
+        let global_list = self.global_privs.format_grant_list_for_scope(true);
         let global_grant_opt = if self.global_privs.contains(Privilege::GRANT_OPTION) {
             " WITH GRANT OPTION"
         } else {
             ""
         };
+        let require_clause = self.require_tls.format_sql_clause();
         out.push(format!(
-            "GRANT {global_list} ON *.* TO {user_spec}{global_grant_opt}"
+            "GRANT {global_list} ON *.* TO {user_spec}{global_grant_opt}{require_clause}"
         ));
 
         for (db, &privs) in &self.db_privs {
             if privs.is_empty() {
                 continue;
             }
-            let list = privs.format_grant_list();
+            let list = privs.format_grant_list_for_scope(false);
             let opt = if privs.contains(Privilege::GRANT_OPTION) {
                 " WITH GRANT OPTION"
             } else {
@@ -342,7 +947,7 @@ impl Account {
             if privs.is_empty() {
                 continue;
             }
-            let list = privs.format_grant_list();
+            let list = privs.format_grant_list_for_scope(false);
             let opt = if privs.contains(Privilege::GRANT_OPTION) {
                 " WITH GRANT OPTION"
             } else {
@@ -508,6 +1113,9 @@ impl AccountStore {
         let key = (admin.username.clone(), admin.host.clone());
         if let std::collections::btree_map::Entry::Vacant(e) = guard.accounts.entry(key) {
             e.insert(admin);
+            if guard.format_version == AUTH_FILE_VERSION_V2 {
+                guard.format_version = AUTH_FILE_VERSION;
+            }
             if let Some(ref path) = guard.persist_path {
                 persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)?;
             }
@@ -528,7 +1136,7 @@ impl AccountStore {
         guard: &AccountStoreInner,
         catalog: &Catalog,
     ) -> Vec<LegacyTableGrantConflict> {
-        if guard.format_version >= AUTH_FILE_VERSION {
+        if guard.format_version >= AUTH_FILE_VERSION_V2 {
             return Vec::new();
         }
         let legacy_single_db = !catalog.databases_explicit();
@@ -579,7 +1187,7 @@ impl AccountStore {
     }
 
     /// Detects legacy V1 table-level grants that conflict with V2 exact-case table matching.
-    /// Returns an empty list if the auth store is already on V2 (`AUTH_FILE_VERSION`) or newer.
+    /// Returns an empty list if the auth store is already on V2 (`AUTH_FILE_VERSION_V2`) or newer.
     pub fn find_legacy_table_grant_conflicts(
         &self,
         catalog: &Catalog,
@@ -591,7 +1199,7 @@ impl AccountStore {
         Self::find_legacy_table_grant_conflicts_locked(&guard, catalog)
     }
 
-    /// Validates a legacy V1 `rustsql.auth` file against `catalog` and upgrades it to V2 if clean.
+    /// Validates a legacy V1 `rustsql.auth` file against `catalog` and upgrades it to V3 if clean.
     ///
     /// Refuses startup with `io::ErrorKind::InvalidData` if any legacy V1 table grant matches
     /// multiple case-distinct catalog objects or has a case-mismatched spelling against a catalog
@@ -601,7 +1209,7 @@ impl AccountStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.format_version >= AUTH_FILE_VERSION {
+        if guard.format_version >= AUTH_FILE_VERSION_V2 {
             return Ok(());
         }
         let conflicts = Self::find_legacy_table_grant_conflicts_locked(&guard, catalog);
@@ -637,7 +1245,7 @@ impl AccountStore {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.format_version >= AUTH_FILE_VERSION {
+        if guard.format_version >= AUTH_FILE_VERSION_V2 {
             return Ok(Vec::new());
         }
         let conflicts = Self::find_legacy_table_grant_conflicts_locked(&guard, catalog);
@@ -655,40 +1263,78 @@ impl AccountStore {
         Ok(conflicts)
     }
 
+    fn find_best_matching_key(
+        accounts: &BTreeMap<(String, String), Account>,
+        username: &str,
+        peer_ip: IpAddr,
+    ) -> Option<(String, String)> {
+        type MatchScore<'a> = (u8, u32, usize, &'a str);
+        let mut best: Option<(MatchScore<'_>, &(String, String))> = None;
+        for (key, acct) in accounts {
+            if acct.username != username {
+                continue;
+            }
+            if let Some(score) = host_match_precedence(&acct.host, peer_ip)
+                && best.is_none_or(|(best_score, _)| score > best_score)
+            {
+                best = Some((score, key));
+            }
+        }
+        best.map(|(_, k)| k.clone())
+    }
+
     /// Constant-time `caching_sha2_password` fast-auth verification over loopback hosts
-    /// (`127.0.0.1`, `localhost`, `%`).
+    /// (`127.0.0.1`, `localhost`, `%`) with no TLS.
     pub fn authenticate(
         &self,
         username: &str,
         nonce: &[u8; 20],
         response: &[u8],
     ) -> Option<AuthenticatedUser> {
+        self.authenticate_connection(
+            username,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            nonce,
+            response,
+            false,
+            None,
+        )
+    }
+
+    /// Context-aware constant-time authentication enforcing host ACL / CIDR specificity precedence
+    /// (with NO fallback to lower-precedence accounts) and per-account `RequireTls`.
+    pub fn authenticate_connection(
+        &self,
+        username: &str,
+        peer_ip: IpAddr,
+        nonce: &[u8; 20],
+        response: &[u8],
+        tls_active: bool,
+        client_cert: Option<&ClientCertInfo>,
+    ) -> Option<AuthenticatedUser> {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let candidate_key = ["127.0.0.1", "localhost", "%"].into_iter().find_map(|h| {
-            let key = (username.to_owned(), h.to_owned());
-            guard.accounts.contains_key(&key).then_some(key)
-        });
-
-        let Some(key) = candidate_key else {
-            // Dummy constant-time work so unknown usernames do not create a timing oracle.
+        let Some(key) = Self::find_best_matching_key(&guard.accounts, username, peer_ip) else {
+            // Dummy constant-time work so unknown usernames/hosts do not create a timing oracle.
             let dummy = [0u8; 32];
             let _ = verify_stage2_scramble(&dummy, nonce, response);
             return None;
         };
 
         let acct = &guard.accounts[&key];
-        if verify_stage2_scramble(&acct.stage2, nonce, response) {
-            Some(AuthenticatedUser {
-                username: acct.username.clone(),
-                host: acct.host.clone(),
-            })
-        } else {
-            None
+        if !verify_stage2_scramble(&acct.stage2, nonce, response) {
+            return None;
         }
+        if !acct.require_tls.satisfied_by(tls_active, client_cert) {
+            return None;
+        }
+        Some(AuthenticatedUser {
+            username: acct.username.clone(),
+            host: acct.host.clone(),
+        })
     }
 
     fn find_account_key(
@@ -733,9 +1379,10 @@ impl AccountStore {
         if allowed {
             Ok(())
         } else {
-            Err(SqlError::command_denied(
+            Err(SqlError::command_denied_for_host(
                 command,
                 username,
+                host,
                 table.unwrap_or(""),
             ))
         }
@@ -838,11 +1485,8 @@ impl AccountStore {
             .is_some_and(|a| a.global_privs.contains(Privilege::SUPER))
     }
 
-    /// Authenticates `(username, nonce, response)` and verifies global `Privilege::SUPER` under a
-    /// single lock acquisition, returning `(AuthenticatedUser, stage2)` with no TOCTOU window.
-    ///
-    /// Distinguishes bad credentials (`Err(false)`) from valid credentials lacking global `SUPER`
-    /// (`Err(true)`).
+    /// Authenticates `(username, nonce, response)` over loopback with no TLS and verifies global
+    /// `Privilege::SUPER`. Thin delegator kept for API compatibility.
     pub fn authenticate_super_with_stage2(
         &self,
         username: &str,
@@ -854,12 +1498,11 @@ impl AccountStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let candidate_key = ["127.0.0.1", "localhost", "%"].into_iter().find_map(|h| {
-            let key = (username.to_owned(), h.to_owned());
-            guard.accounts.contains_key(&key).then_some(key)
-        });
-
-        let Some(key) = candidate_key else {
+        let Some(key) = Self::find_best_matching_key(
+            &guard.accounts,
+            username,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ) else {
             let dummy = [0u8; 32];
             let _ = verify_stage2_scramble(&dummy, nonce, response);
             return Err(false);
@@ -867,6 +1510,9 @@ impl AccountStore {
 
         let acct = &guard.accounts[&key];
         if !verify_stage2_scramble(&acct.stage2, nonce, response) {
+            return Err(false);
+        }
+        if !acct.require_tls.satisfied_by(false, None) {
             return Err(false);
         }
         if !acct.global_privs.contains(Privilege::SUPER) {
@@ -879,6 +1525,73 @@ impl AccountStore {
             },
             acct.stage2,
         ))
+    }
+
+    /// Context-aware replication stream authentication enforcing host ACL precedence (no fallback),
+    /// password digest, per-account `RequireTls`, and global `REPLICATION SLAVE | SUPER`.
+    pub fn authenticate_replication_connection(
+        &self,
+        username: &str,
+        peer_ip: IpAddr,
+        nonce: &[u8; 20],
+        response: &[u8],
+        tls_active: bool,
+        client_cert: Option<&ClientCertInfo>,
+    ) -> Result<(AuthenticatedUser, [u8; 32]), ReplicationAuthError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let Some(key) = Self::find_best_matching_key(&guard.accounts, username, peer_ip) else {
+            let dummy = [0u8; 32];
+            let _ = verify_stage2_scramble(&dummy, nonce, response);
+            return Err(ReplicationAuthError::BadCredentials);
+        };
+
+        let acct = &guard.accounts[&key];
+        if !verify_stage2_scramble(&acct.stage2, nonce, response) {
+            return Err(ReplicationAuthError::BadCredentials);
+        }
+        if !acct.require_tls.satisfied_by(tls_active, client_cert) {
+            return Err(ReplicationAuthError::TlsRequired);
+        }
+        if !(acct.global_privs.contains(Privilege::REPLICATION_SLAVE)
+            || acct.global_privs.contains(Privilege::SUPER))
+        {
+            return Err(ReplicationAuthError::MissingPrivilege);
+        }
+        Ok((
+            AuthenticatedUser {
+                username: acct.username.clone(),
+                host: acct.host.clone(),
+            },
+            acct.stage2,
+        ))
+    }
+
+    /// Returns true if the exact `(username, host)` account still exists, still holds global
+    /// `REPLICATION SLAVE` or `SUPER`, still has the exact same `stage2` credential digest, and
+    /// still satisfies `RequireTls` for the active transport/certificate.
+    pub fn verify_replication_unchanged(
+        &self,
+        username: &str,
+        host: &str,
+        expected_stage2: &[u8; 32],
+        tls_active: bool,
+        client_cert: Option<&ClientCertInfo>,
+    ) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        guard.accounts.get(&key).is_some_and(|a| {
+            (a.global_privs.contains(Privilege::REPLICATION_SLAVE)
+                || a.global_privs.contains(Privilege::SUPER))
+                && bool::from(a.stage2.ct_eq(expected_stage2))
+                && a.require_tls.satisfied_by(tls_active, client_cert)
+        })
     }
 
     /// Returns the `stage2` credential digest for the exact `(username, host)` account if it
@@ -1003,12 +1716,41 @@ impl AccountStore {
         span: Option<Span>,
         password_span: Option<Span>,
     ) -> Result<(), SqlError> {
+        self.create_user_with_require_tls(
+            username,
+            host,
+            password,
+            &RequireTls::None,
+            if_not_exists,
+            span,
+            password_span,
+        )
+    }
+
+    /// `CREATE USER [IF NOT EXISTS] 'user'[@'host'] IDENTIFIED BY 'password' [REQUIRE ...]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_user_with_require_tls(
+        &self,
+        username: &str,
+        host: Option<&str>,
+        password: &str,
+        require_tls: &RequireTls,
+        if_not_exists: bool,
+        span: Option<Span>,
+        password_span: Option<Span>,
+    ) -> Result<(), SqlError> {
         if password.is_empty() {
             return Err(SqlError::empty_password_rejected(password_span));
         }
         let resolved_host = host.unwrap_or(DEFAULT_ACCOUNT_HOST);
-        let acct = Account::new(username, resolved_host, password, Privilege::NONE)
-            .map_err(|msg| SqlError::syntax(msg, span))?;
+        let acct = Account::new_with_require_tls(
+            username,
+            resolved_host,
+            password,
+            Privilege::NONE,
+            require_tls.clone(),
+        )
+        .map_err(|msg| SqlError::syntax(msg, span))?;
 
         let mut guard = self
             .inner
@@ -1028,7 +1770,7 @@ impl AccountStore {
         }
 
         guard.accounts.insert(key, acct);
-        Self::persist_locked(&guard)
+        Self::persist_locked(&mut guard)
     }
 
     /// `ALTER USER [IF EXISTS] 'user'[@'host'] IDENTIFIED BY 'password'`.
@@ -1041,7 +1783,32 @@ impl AccountStore {
         span: Option<Span>,
         password_span: Option<Span>,
     ) -> Result<(), SqlError> {
-        if password.is_empty() {
+        self.alter_user_options(
+            username,
+            host,
+            Some(password),
+            None,
+            if_exists,
+            span,
+            password_span,
+        )
+    }
+
+    /// `ALTER USER [IF EXISTS] 'user'[@'host'] [IDENTIFIED BY 'password'] [REQUIRE ...]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alter_user_options(
+        &self,
+        username: &str,
+        host: Option<&str>,
+        password: Option<&str>,
+        require_tls: Option<&RequireTls>,
+        if_exists: bool,
+        span: Option<Span>,
+        password_span: Option<Span>,
+    ) -> Result<(), SqlError> {
+        if let Some(pw) = password
+            && pw.is_empty()
+        {
             return Err(SqlError::empty_password_rejected(password_span));
         }
         let mut guard = self
@@ -1059,11 +1826,16 @@ impl AccountStore {
                 span,
             ));
         };
-        let new_stage2 = compute_password_stage2(password);
+        let new_stage2 = password.map(compute_password_stage2);
         if let Some(acct) = guard.accounts.get_mut(&key) {
-            acct.stage2 = new_stage2;
+            if let Some(stage2) = new_stage2 {
+                acct.stage2 = stage2;
+            }
+            if let Some(req) = require_tls {
+                acct.require_tls = req.clone();
+            }
         }
-        Self::persist_locked(&guard)
+        Self::persist_locked(&mut guard)
     }
 
     /// `DROP USER [IF EXISTS] 'user'[@'host']`.
@@ -1090,7 +1862,7 @@ impl AccountStore {
             ));
         };
         guard.accounts.remove(&key);
-        Self::persist_locked(&guard)
+        Self::persist_locked(&mut guard)
     }
 
     /// `GRANT <privs> ON <scope> TO 'user'[@'host']`.
@@ -1121,6 +1893,7 @@ impl AccountStore {
                     acct.global_privs |= privs;
                 }
                 (Some(d), None) => {
+                    let obj_privs = Self::mask_or_reject_object_privs(privs, "GRANT", span)?;
                     let existing_key = acct
                         .db_privs
                         .keys()
@@ -1128,9 +1901,10 @@ impl AccountStore {
                         .cloned()
                         .unwrap_or_else(|| d.to_owned());
                     let entry = acct.db_privs.entry(existing_key).or_default();
-                    *entry |= privs;
+                    *entry |= obj_privs;
                 }
                 (Some(d), Some(t)) => {
+                    let obj_privs = Self::mask_or_reject_object_privs(privs, "GRANT", span)?;
                     let existing_key = acct
                         .table_privs
                         .keys()
@@ -1138,7 +1912,7 @@ impl AccountStore {
                         .cloned()
                         .unwrap_or_else(|| (d.to_owned(), t.to_owned()));
                     let entry = acct.table_privs.entry(existing_key).or_default();
-                    *entry |= privs;
+                    *entry |= obj_privs;
                 }
                 (None, Some(_)) => {
                     return Err(SqlError::syntax(
@@ -1148,7 +1922,33 @@ impl AccountStore {
                 }
             }
         }
-        Self::persist_locked(&guard)
+        Self::persist_locked(&mut guard)
+    }
+
+    fn mask_or_reject_object_privs(
+        privs: Privilege,
+        op: &str,
+        span: Option<Span>,
+    ) -> Result<Privilege, SqlError> {
+        if privs.contains(Privilege::SUPER) {
+            return Err(SqlError::incorrect_usage(
+                op,
+                "global privilege SUPER on non-global target",
+                span,
+            ));
+        }
+        let has_repl = privs.contains(Privilege::REPLICATION_SLAVE)
+            || privs.contains(Privilege::REPLICATION_CLIENT);
+        if has_repl && !privs.contains(Privilege::ALL) {
+            return Err(SqlError::incorrect_usage(
+                op,
+                "global REPLICATION privilege on non-global target",
+                span,
+            ));
+        }
+        Ok(Privilege(
+            privs.bits() & (Privilege::ALL_OBJECT.bits() | Privilege::GRANT_OPTION.bits()),
+        ))
     }
 
     /// `REVOKE <privs> ON <scope> FROM 'user'[@'host']`.
@@ -1173,18 +1973,24 @@ impl AccountStore {
                 span,
             ));
         };
-        // `REVOKE ALL [PRIVILEGES]` clears both data/DDL bits and GRANT_OPTION at that scope.
-        let effective_revoke = if privs.contains(Privilege::ALL) {
-            privs | Privilege::GRANT_OPTION
-        } else {
-            privs
-        };
         if let Some(acct) = guard.accounts.get_mut(&key) {
             match (db, table) {
                 (None, None) => {
+                    // `REVOKE ALL [PRIVILEGES]` clears all global bits and GRANT_OPTION.
+                    let effective_revoke = if privs.contains(Privilege::ALL) {
+                        privs | Privilege::GRANT_OPTION
+                    } else {
+                        privs
+                    };
                     acct.global_privs = acct.global_privs.difference(effective_revoke);
                 }
                 (Some(d), None) => {
+                    let obj_privs = Self::mask_or_reject_object_privs(privs, "REVOKE", span)?;
+                    let effective_revoke = if obj_privs.contains(Privilege::ALL_OBJECT) {
+                        obj_privs | Privilege::GRANT_OPTION
+                    } else {
+                        obj_privs
+                    };
                     if let Some(existing_key) = acct
                         .db_privs
                         .keys()
@@ -1199,6 +2005,12 @@ impl AccountStore {
                     }
                 }
                 (Some(d), Some(t)) => {
+                    let obj_privs = Self::mask_or_reject_object_privs(privs, "REVOKE", span)?;
+                    let effective_revoke = if obj_privs.contains(Privilege::ALL_OBJECT) {
+                        obj_privs | Privilege::GRANT_OPTION
+                    } else {
+                        obj_privs
+                    };
                     if let Some(existing_key) = acct
                         .table_privs
                         .keys()
@@ -1220,7 +2032,7 @@ impl AccountStore {
                 }
             }
         }
-        Self::persist_locked(&guard)
+        Self::persist_locked(&mut guard)
     }
 
     /// Returns `(column_header, grant_lines)` for `SHOW GRANTS [FOR 'user'[@'host']]`.
@@ -1247,7 +2059,10 @@ impl AccountStore {
         Ok((header, acct.render_grants()))
     }
 
-    fn persist_locked(guard: &AccountStoreInner) -> Result<(), SqlError> {
+    fn persist_locked(guard: &mut AccountStoreInner) -> Result<(), SqlError> {
+        if guard.format_version == AUTH_FILE_VERSION_V2 {
+            guard.format_version = AUTH_FILE_VERSION;
+        }
         if let Some(ref path) = guard.persist_path {
             persist_accounts_atomic_versioned(path, &guard.accounts, guard.format_version)
                 .map_err(|err| {
@@ -1338,6 +2153,29 @@ fn encode_accounts_versioned(
         }
     }
 
+    // V3 trailing section: per-account `RequireTls` in `BTreeMap` order. Keeping the V1/V2 array
+    // byte-for-byte identical at the start preserves legacy version-byte-only downgrade tests.
+    if version >= AUTH_FILE_VERSION {
+        body.extend_from_slice(&(accounts.len() as u32).to_le_bytes());
+        for acct in accounts.values() {
+            match &acct.require_tls {
+                RequireTls::None => body.push(0),
+                RequireTls::Ssl => body.push(1),
+                RequireTls::X509 { issuer, subject } => {
+                    body.push(2);
+                    let flags = u8::from(issuer.is_some()) | (u8::from(subject.is_some()) << 1);
+                    body.push(flags);
+                    if let Some(i) = issuer {
+                        write_len_str(&mut body, i);
+                    }
+                    if let Some(s) = subject {
+                        write_len_str(&mut body, s);
+                    }
+                }
+            }
+        }
+    }
+
     let mut crc = Crc32Hasher::new();
     crc.update(&body);
     let checksum = crc.finalize();
@@ -1361,7 +2199,10 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
         ));
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
-    if version != AUTH_FILE_VERSION_V1 && version != AUTH_FILE_VERSION {
+    if version != AUTH_FILE_VERSION_V1
+        && version != AUTH_FILE_VERSION_V2
+        && version != AUTH_FILE_VERSION
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported rustsql.auth version {version}"),
@@ -1388,6 +2229,7 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
     let mut pos = 0usize;
     let count = read_u32(body, &mut pos)? as usize;
     let mut accounts = BTreeMap::new();
+    let mut ordered_keys = Vec::with_capacity(count);
     for _ in 0..count {
         let username = read_len_str(body, &mut pos)?;
         let host = read_len_str(body, &mut pos)?;
@@ -1420,6 +2262,7 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
         }
 
         let key = (username.clone(), host.clone());
+        ordered_keys.push(key.clone());
         accounts.insert(
             key,
             Account {
@@ -1429,8 +2272,73 @@ fn decode_accounts(bytes: &[u8]) -> io::Result<(AccountMap, u32)> {
                 global_privs,
                 db_privs,
                 table_privs,
+                require_tls: RequireTls::None,
             },
         );
+    }
+
+    if version >= AUTH_FILE_VERSION {
+        let tls_count = read_u32(body, &mut pos)? as usize;
+        if tls_count != ordered_keys.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mismatched RequireTls entry count in rustsql.auth v3",
+            ));
+        }
+        for key in ordered_keys {
+            let Some(&tag) = body.get(pos) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated RequireTls tag in rustsql.auth v3",
+                ));
+            };
+            pos += 1;
+            let req = match tag {
+                0 => RequireTls::None,
+                1 => RequireTls::Ssl,
+                2 => {
+                    let Some(&flags) = body.get(pos) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "truncated RequireTls X509 flags in rustsql.auth v3",
+                        ));
+                    };
+                    pos += 1;
+                    if (flags & !0x03) != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid RequireTls X509 flags in rustsql.auth v3",
+                        ));
+                    }
+                    let issuer = if (flags & 0x01) != 0 {
+                        Some(read_len_str(body, &mut pos)?)
+                    } else {
+                        None
+                    };
+                    let subject = if (flags & 0x02) != 0 {
+                        Some(read_len_str(body, &mut pos)?)
+                    } else {
+                        None
+                    };
+                    RequireTls::X509 { issuer, subject }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid RequireTls tag {other} in rustsql.auth v3"),
+                    ));
+                }
+            };
+            if let Some(acct) = accounts.get_mut(&key) {
+                acct.require_tls = req;
+            }
+        }
+        if pos != body.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in rustsql.auth v3",
+            ));
+        }
     }
 
     Ok((accounts, version))
@@ -1639,6 +2547,11 @@ pub fn sanitize_sql_for_processlist_with_mode(
                     match &tokens[j].kind {
                         TokenKind::Semicolon | TokenKind::Comma | TokenKind::Eof => break,
                         TokenKind::Word(kw) if kw.eq_ignore_ascii_case("IDENTIFIED") => break,
+                        TokenKind::Word(kw)
+                            if saw_handled_clause && kw.eq_ignore_ascii_case("REQUIRE") =>
+                        {
+                            break;
+                        }
                         TokenKind::Word(kw) if kw.eq_ignore_ascii_case("BY") => {
                             if let Some(val) = tokens.get(j + 1)
                                 && is_secret_lit(&val.kind)

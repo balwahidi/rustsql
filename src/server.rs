@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -34,9 +34,29 @@ pub const CONNECTION_THREAD_STACK_BYTES: usize = 1024 * 1024;
 #[cfg(not(debug_assertions))]
 pub const CONNECTION_THREAD_STACK_BYTES: usize = 256 * 1024;
 
-/// Configuration for the Stage 2 loopback-only MySQL protocol listener.
+/// Translates wildcard listener addresses (`0.0.0.0:p`, `[::]:p`) to loopback for Windows-safe
+/// self-connect accept wakeups during shutdown.
+pub(crate) fn wakeup_connect_addr(local_addr: SocketAddr) -> SocketAddr {
+    match local_addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, v4.port()))
+        }
+        SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::V6(SocketAddrV6::new(
+            std::net::Ipv6Addr::LOCALHOST,
+            v6.port(),
+            0,
+            0,
+        )),
+        other => other,
+    }
+}
+
+/// Configuration for the MySQL protocol listener (defaults to loopback `127.0.0.1`).
 #[derive(Clone)]
 pub struct ServerConfig {
+    pub bind_address: IpAddr,
+    pub replication_bind_address: Option<IpAddr>,
+    pub allow_insecure_non_loopback: bool,
     pub port: u16,
     pub user: String,
     password: String,
@@ -47,9 +67,11 @@ pub struct ServerConfig {
     pub write_timeout: Option<Duration>,
     pub data_dir: Option<PathBuf>,
     pub wal_archive_dir: Option<PathBuf>,
-    // Stage 7: TLS configuration and query execution timeout budget.
+    // Stage 7 + Block N2: TLS / mTLS configuration and query execution timeout budget.
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub tls_ca: Option<PathBuf>,
+    pub tls_require_client_cert: bool,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
     pub max_execution_time_ms: Option<u64>,
     // Block O: observability configuration.
@@ -66,7 +88,7 @@ pub struct ServerConfig {
     pub local_infile: bool,
     pub secure_file_priv: Option<PathBuf>,
     // Block R3: Async WAL-streaming replication settings.
-    /// Optional loopback replication listener port (`None` = disabled, `Some(0)` = ephemeral).
+    /// Optional replication listener port (`None` = disabled, `Some(0)` = ephemeral).
     pub replication_port: Option<u16>,
     /// Maximum concurrent replicas connected to this primary.
     pub max_replicas: usize,
@@ -80,12 +102,20 @@ pub struct ServerConfig {
     replica_password: Option<String>,
     /// Optional PEM CA certificate path enabling TLS verification to `--replica-of`.
     pub replica_tls_ca: Option<PathBuf>,
+    /// Optional standby client certificate/key paths enabling mTLS to `--replica-of`.
+    pub replica_tls_cert: Option<PathBuf>,
+    pub replica_tls_key: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConfig")
-            .field("host", &"127.0.0.1")
+            .field("bind_address", &self.bind_address)
+            .field("replication_bind_address", &self.replication_bind_address)
+            .field(
+                "allow_insecure_non_loopback",
+                &self.allow_insecure_non_loopback,
+            )
             .field("port", &self.port)
             .field("user", &self.user)
             .field("password", &"<redacted>")
@@ -98,6 +128,8 @@ impl fmt::Debug for ServerConfig {
             .field("wal_archive_dir", &self.wal_archive_dir)
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)
+            .field("tls_ca", &self.tls_ca)
+            .field("tls_require_client_cert", &self.tls_require_client_cert)
             .field("tls_config_loaded", &self.tls_config.is_some())
             .field("max_execution_time_ms", &self.max_execution_time_ms)
             .field("metrics_port", &self.metrics_port)
@@ -116,6 +148,8 @@ impl fmt::Debug for ServerConfig {
                 &self.replica_password.as_ref().map(|_| "<redacted>"),
             )
             .field("replica_tls_ca", &self.replica_tls_ca)
+            .field("replica_tls_cert", &self.replica_tls_cert)
+            .field("replica_tls_key", &self.replica_tls_key)
             .finish()
     }
 }
@@ -128,6 +162,9 @@ impl ServerConfig {
         database: impl Into<String>,
     ) -> Self {
         Self {
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            replication_bind_address: None,
+            allow_insecure_non_loopback: false,
             port,
             user: user.into(),
             password: password.into(),
@@ -140,6 +177,8 @@ impl ServerConfig {
             wal_archive_dir: None,
             tls_cert: None,
             tls_key: None,
+            tls_ca: None,
+            tls_require_client_cert: false,
             tls_config: None,
             max_execution_time_ms: None,
             metrics_port: None,
@@ -155,7 +194,50 @@ impl ServerConfig {
             replica_user: None,
             replica_password: None,
             replica_tls_ca: None,
+            replica_tls_cert: None,
+            replica_tls_key: None,
         }
+    }
+
+    /// Block N2: overrides the MySQL listener bind IP (default `127.0.0.1`).
+    pub fn with_bind_address(mut self, addr: IpAddr) -> Self {
+        self.bind_address = addr;
+        self
+    }
+
+    /// Block N2: overrides the replication listener bind IP (default `127.0.0.1`).
+    pub fn with_replication_bind_address(mut self, addr: IpAddr) -> Self {
+        self.replication_bind_address = Some(addr);
+        self
+    }
+
+    /// Block N2: explicitly permits plaintext listeners on non-loopback interfaces.
+    pub fn with_allow_insecure_non_loopback(mut self, allow: bool) -> Self {
+        self.allow_insecure_non_loopback = allow;
+        self
+    }
+
+    /// Block N2: configures a PEM CA bundle for verifying client certificates (mTLS).
+    pub fn with_tls_ca(mut self, ca: impl Into<PathBuf>) -> Self {
+        self.tls_ca = Some(ca.into());
+        self
+    }
+
+    /// Block N2: requires every TLS client to present a CA-verified certificate.
+    pub fn with_tls_require_client_cert(mut self, required: bool) -> Self {
+        self.tls_require_client_cert = required;
+        self
+    }
+
+    /// Block N2: configures standby mTLS client certificate and private key for `--replica-of`.
+    pub fn with_replica_tls_client_cert(
+        mut self,
+        cert: impl Into<PathBuf>,
+        key: impl Into<PathBuf>,
+    ) -> Self {
+        self.replica_tls_cert = Some(cert.into());
+        self.replica_tls_key = Some(key.into());
+        self
     }
 
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
@@ -330,10 +412,82 @@ pub struct LoopbackServer {
     replication_server: Option<Arc<crate::replication::ReplicationServer>>,
 }
 
+fn validate_network_and_tls_config(config: &ServerConfig) -> io::Result<()> {
+    match (&config.tls_cert, &config.tls_key) {
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Both --tls-cert and --tls-key must be specified together",
+            ));
+        }
+    }
+    let has_tls_files = config.tls_cert.is_some() && config.tls_key.is_some();
+    let has_tls = config.tls_config.is_some() || has_tls_files;
+    if config.tls_ca.is_some() && !has_tls_files {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--tls-ca requires --tls-cert and --tls-key",
+        ));
+    }
+    if config.tls_require_client_cert && config.tls_ca.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--tls-require-client-cert requires --tls-ca",
+        ));
+    }
+    match (&config.replica_tls_cert, &config.replica_tls_key) {
+        (Some(_), Some(_)) | (None, None) => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Both --replica-tls-cert and --replica-tls-key must be specified together",
+            ));
+        }
+    }
+    if config.replica_tls_cert.is_some()
+        && (config.replica_of.is_none() || config.replica_tls_ca.is_none())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--replica-tls-cert and --replica-tls-key require --replica-of and --replica-tls-ca",
+        ));
+    }
+    if !crate::auth::normalize_ip(config.bind_address).is_loopback()
+        && !has_tls
+        && !config.allow_insecure_non_loopback
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-loopback --bind-address requires TLS (--tls-cert and --tls-key) unless --allow-insecure-non-loopback is set",
+        ));
+    }
+    if let Some(repl_ip) = config.replication_bind_address {
+        if config.replication_port.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--replication-bind-address requires --replication-port",
+            ));
+        }
+        if !crate::auth::normalize_ip(repl_ip).is_loopback()
+            && !has_tls
+            && !config.allow_insecure_non_loopback
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-loopback --replication-bind-address requires TLS (--tls-cert and --tls-key) unless --allow-insecure-non-loopback is set",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl LoopbackServer {
     /// Binds a `LoopbackServer`, opening a persistent `SharedCatalog` when `config.data_dir` is
     /// set or an empty in-memory `SharedCatalog` otherwise.
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
+        // Block N2: validate networking/mTLS guardrails BEFORE touching `data_dir` or `AccountStore`.
+        validate_network_and_tls_config(&config)?;
         // Opening the store can persist a new archive binding. Reject invalid output roots first.
         let mut pre_archive = config.wal_archive_dir.clone();
         if pre_archive.is_none()
@@ -416,6 +570,8 @@ impl LoopbackServer {
 
     /// Binds a `LoopbackServer` sharing `catalog` across all connections.
     pub fn bind_with_catalog(mut config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
+        // Block N2: validate networking/mTLS guardrails BEFORE touching `data_dir` or `AccountStore`.
+        validate_network_and_tls_config(&config)?;
         // The attached store owns the auth/config files and defines import containment.
         if let Some(actual) = catalog.data_dir() {
             if let Some(requested) = &config.data_dir
@@ -529,9 +685,17 @@ impl LoopbackServer {
         let tls_config: Option<Arc<RustlsServerConfig>> = if let Some(cfg) = config.tls_config {
             Some(cfg)
         } else {
-            match (&config.tls_cert, &config.tls_key) {
-                (Some(cert), Some(key)) => Some(TlsServerConfig::from_pem_files(cert, key)?),
-                (None, None) => None,
+            match (&config.tls_cert, &config.tls_key, &config.tls_ca) {
+                (Some(cert), Some(key), Some(ca)) => {
+                    Some(TlsServerConfig::from_pem_files_with_client_ca(
+                        cert,
+                        key,
+                        ca,
+                        config.tls_require_client_cert,
+                    )?)
+                }
+                (Some(cert), Some(key), None) => Some(TlsServerConfig::from_pem_files(cert, key)?),
+                (None, None, None) => None,
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -542,7 +706,7 @@ impl LoopbackServer {
         };
         let tls_enabled = tls_config.is_some();
 
-        let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
+        let bind_addr = SocketAddr::new(config.bind_address, config.port);
         let listener = TcpListener::bind(bind_addr)?;
         let local_addr = listener.local_addr()?;
         let bound_port = local_addr.port();
@@ -585,7 +749,11 @@ impl LoopbackServer {
                         .unwrap_or(crate::storage::tx::DEFAULT_WAL_KEEP_BYTES);
                     wal.set_wal_keep_bytes(keep);
                 }
-                Some(Arc::new(crate::replication::ReplicationServer::bind(
+                let repl_bind_ip = config
+                    .replication_bind_address
+                    .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                Some(Arc::new(crate::replication::ReplicationServer::bind_on(
+                    repl_bind_ip,
                     rport,
                     config.max_replicas,
                     catalog.clone(),
@@ -610,6 +778,10 @@ impl LoopbackServer {
                     crate::replication::ReplicaConfig::new(primary_addr.clone(), rep_user, rep_pw);
                 if let Some(ref ca) = config.replica_tls_ca {
                     rcfg = rcfg.with_tls_ca(ca.clone());
+                }
+                if let (Some(cert), Some(key)) = (&config.replica_tls_cert, &config.replica_tls_key)
+                {
+                    rcfg = rcfg.with_tls_client_cert(cert.clone(), key.clone());
                 }
                 crate::replication::ReplicaController::standby(
                     rcfg,
@@ -685,6 +857,7 @@ impl LoopbackServer {
                     };
                     let ctx = ConnectionContext {
                         connection_id,
+                        peer_ip: crate::auth::normalize_ip(peer.ip()),
                         peer_addr: peer.to_string(),
                         server_port: bound_port,
                         database: database_for_loop.clone(),
@@ -848,7 +1021,10 @@ impl LoopbackServer {
             r.shutdown();
         }
         if first {
-            let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(250));
+            let _ = TcpStream::connect_timeout(
+                &wakeup_connect_addr(self.local_addr),
+                Duration::from_millis(250),
+            );
         }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
