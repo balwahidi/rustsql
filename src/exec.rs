@@ -1437,7 +1437,12 @@ impl<'a> QueryStore<'a> {
         idx_pos: usize,
         query: &str,
         mode: FulltextMode,
+        ctx: EvalCtx<'_>,
     ) -> Result<Vec<fulltext::FulltextHit>, SqlError> {
+        let mut cancel_check = || {
+            ctx.check_cancelled()
+                .map_err(|_| StorageError::QueryCancelled)
+        };
         let change_flags = self.snapshot_change_flags(name)?;
         if let Some((table_id, has_local, has_hist, snap)) = change_flags
             && (has_local || has_hist)
@@ -1490,29 +1495,56 @@ impl<'a> QueryStore<'a> {
                 }
             }
             let idx_ref = &schema.indexes[idx_pos];
-            let ov = FtMvccOverlay::from_raw_delta(idx_ref, raw_delta);
+            // On wide-PK RowId tables, uncommitted synthetic MVCC keys `[0xFF || raw_pk]`
+            // exceed the physical 8-byte RowID locator length; pass `Some(8)` so tokens are
+            // budgeted identically to committed rows and never silently dropped.
+            let loc_len_override = needs_pk_rekey.then_some(8);
+            let ov =
+                FtMvccOverlay::from_raw_delta_with_loc_len(idx_ref, raw_delta, loc_len_override);
             return match self {
                 Self::Persistent { store, overlay, .. } => store
-                    .eval_fulltext_committed(name, *overlay, idx_pos, query, mode, Some(&ov))
+                    .eval_fulltext_committed_with_cancel(
+                        name,
+                        *overlay,
+                        idx_pos,
+                        query,
+                        mode,
+                        Some(&ov),
+                        &mut cancel_check,
+                    )
                     .map_err(SqlError::from),
                 Self::InMemory { tables, .. } => {
                     let tbl = tables
                         .get(name)
                         .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                    tbl.eval_fulltext(idx_pos, query, mode, Some(&ov))
-                        .map_err(SqlError::from)
+                    tbl.eval_fulltext_with_cancel(
+                        idx_pos,
+                        query,
+                        mode,
+                        Some(&ov),
+                        &mut cancel_check,
+                    )
+                    .map_err(SqlError::from)
                 }
             };
         }
         match self {
             Self::Persistent { store, overlay, .. } => store
-                .eval_fulltext_committed(name, *overlay, idx_pos, query, mode, None)
+                .eval_fulltext_committed_with_cancel(
+                    name,
+                    *overlay,
+                    idx_pos,
+                    query,
+                    mode,
+                    None,
+                    &mut cancel_check,
+                )
                 .map_err(SqlError::from),
             Self::InMemory { tables, .. } => {
                 let tbl = tables
                     .get(name)
                     .ok_or_else(|| SqlError::unknown_table(name, None))?;
-                tbl.eval_fulltext(idx_pos, query, mode, None)
+                tbl.eval_fulltext_with_cancel(idx_pos, query, mode, None, &mut cancel_check)
                     .map_err(SqlError::from)
             }
         }
@@ -1528,8 +1560,9 @@ impl<'a> QueryStore<'a> {
         _needed_mask: Option<u64>,
         filter: Option<RowColFilter>,
         limit: Option<usize>,
+        ctx: EvalCtx<'_>,
     ) -> Result<Vec<Vec<Value>>, SqlError> {
-        let mut matched = self.eval_fulltext_for_table(name, idx_pos, query, mode)?;
+        let mut matched = self.eval_fulltext_for_table(name, idx_pos, query, mode, ctx)?;
         matched.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let mut out = Vec::with_capacity(matched.len());
         for (_, row, _) in matched {
@@ -6301,7 +6334,7 @@ fn expr_has_any_column(expr: &Expr<'_>) -> bool {
         | ExprKind::CurrentUser
         | ExprKind::ConnectionId
         | ExprKind::DefaultVal => false,
-        ExprKind::MatchAgainst { query, .. } => expr_has_any_column(query),
+        ExprKind::MatchAgainst { .. } => true,
         ExprKind::UnaryPos(e)
         | ExprKind::UnaryNeg(e)
         | ExprKind::UnaryBinary(e)
@@ -15720,9 +15753,13 @@ fn eval_expr_with_upsert<'a>(
                 }) if *ct == table_idx && *ci == idx_pos && *cm == *mode && cq == &query_str
             );
             if !cache_hit {
-                let matched =
-                    sq.store
-                        .eval_fulltext_for_table(&bt.table_name, idx_pos, &query_str, *mode)?;
+                let matched = sq.store.eval_fulltext_for_table(
+                    &bt.table_name,
+                    idx_pos,
+                    &query_str,
+                    *mode,
+                    ctx,
+                )?;
                 let mut scores_by_doc: HashMap<Vec<Option<String>>, f64> =
                     HashMap::with_capacity(matched.len());
                 for (_, row, score) in matched {
@@ -18680,33 +18717,19 @@ fn extract_table_predicates_with_exprs(
                         && let Some(key) = canonical_expr_key(lhs_expr, &schema.name)
                         && let Some((idx_type, idx_coll)) =
                             find_matching_expr_key_part_type(schema, &key)
+                        && expr_rhs_matches_index_coll(val_expr, idx_type, idx_coll, ctx)
                     {
-                        let push_ok = if idx_type.is_text_like() {
-                            let c_idx = DerivedCollation {
-                                collation: idx_coll,
-                                coercibility: Coercibility::Implicit,
-                            };
-                            infer_expr_collation(val_expr, None, None, ctx)
-                                .and_then(|cv| {
-                                    resolve_binary_collation(c_idx, cv, Some(val_expr.span))
-                                })
-                                .is_ok_and(|d| d.collation == idx_coll)
-                        } else {
-                            true
-                        };
-                        if push_ok {
-                            let ev = eval_expr_inner(
-                                val_expr,
-                                None,
-                                EvalSource::None,
-                                None,
-                                ctx,
-                                params,
-                                "where clause",
-                            )?;
-                            let bc = classify_bound_const(idx_type, &ev, val_expr.span)?;
-                            push_cmp_pred(expr_preds.entry(key).or_default(), eff_op, bc);
-                        }
+                        let ev = eval_expr_inner(
+                            val_expr,
+                            None,
+                            EvalSource::None,
+                            None,
+                            ctx,
+                            params,
+                            "where clause",
+                        )?;
+                        let bc = classify_bound_const(idx_type, &ev, val_expr.span)?;
+                        push_cmp_pred(expr_preds.entry(key).or_default(), eff_op, bc);
                     }
                 }
             }
@@ -18784,36 +18807,41 @@ fn extract_table_predicates_with_exprs(
                     && !expr_has_any_column(high) =>
                 {
                     if let Some(key) = canonical_expr_key(expr, &schema.name)
-                        && let Some((idx_type, _)) = find_matching_expr_key_part_type(schema, &key)
+                        && let Some((idx_type, idx_coll)) =
+                            find_matching_expr_key_part_type(schema, &key)
                     {
-                        let lo_ev = eval_expr_inner(
-                            low,
-                            None,
-                            EvalSource::None,
-                            None,
-                            ctx,
-                            params,
-                            "where clause",
-                        )?;
-                        let hi_ev = eval_expr_inner(
-                            high,
-                            None,
-                            EvalSource::None,
-                            None,
-                            ctx,
-                            params,
-                            "where clause",
-                        )?;
-                        push_cmp_pred(
-                            expr_preds.entry(key.clone()).or_default(),
-                            BinaryOp::GtEq,
-                            classify_bound_const(idx_type, &lo_ev, low.span)?,
-                        );
-                        push_cmp_pred(
-                            expr_preds.entry(key).or_default(),
-                            BinaryOp::LtEq,
-                            classify_bound_const(idx_type, &hi_ev, high.span)?,
-                        );
+                        if expr_rhs_matches_index_coll(low, idx_type, idx_coll, ctx) {
+                            let lo_ev = eval_expr_inner(
+                                low,
+                                None,
+                                EvalSource::None,
+                                None,
+                                ctx,
+                                params,
+                                "where clause",
+                            )?;
+                            push_cmp_pred(
+                                expr_preds.entry(key.clone()).or_default(),
+                                BinaryOp::GtEq,
+                                classify_bound_const(idx_type, &lo_ev, low.span)?,
+                            );
+                        }
+                        if expr_rhs_matches_index_coll(high, idx_type, idx_coll, ctx) {
+                            let hi_ev = eval_expr_inner(
+                                high,
+                                None,
+                                EvalSource::None,
+                                None,
+                                ctx,
+                                params,
+                                "where clause",
+                            )?;
+                            push_cmp_pred(
+                                expr_preds.entry(key).or_default(),
+                                BinaryOp::LtEq,
+                                classify_bound_const(idx_type, &hi_ev, high.span)?,
+                            );
+                        }
                     }
                 }
                 ExprKind::InList {
@@ -18831,6 +18859,10 @@ fn extract_table_predicates_with_exprs(
                         let mut vals = Vec::new();
                         let mut all_ok = true;
                         for item in list {
+                            if !expr_rhs_matches_index_coll(item, idx_type, idx_coll, ctx) {
+                                all_ok = false;
+                                break;
+                            }
                             let iv = eval_expr_inner(
                                 item,
                                 None,
@@ -18873,6 +18905,24 @@ fn extract_table_predicates_with_exprs(
     }
 
     Ok((preds, expr_preds, like_prefixes))
+}
+
+fn expr_rhs_matches_index_coll(
+    val_expr: &Expr<'_>,
+    idx_type: ColumnType,
+    idx_coll: Collation,
+    ctx: EvalCtx<'_>,
+) -> bool {
+    if !idx_type.is_text_like() {
+        return true;
+    }
+    let c_idx = DerivedCollation {
+        collation: idx_coll,
+        coercibility: Coercibility::Implicit,
+    };
+    infer_expr_collation(val_expr, None, None, ctx)
+        .and_then(|cv| resolve_binary_collation(c_idx, cv, Some(val_expr.span)))
+        .is_ok_and(|d| d.collation == idx_coll)
 }
 
 fn push_cmp_pred(out: &mut Vec<ColPred>, op: BinaryOp, bc: BoundConst) {
@@ -27101,6 +27151,7 @@ fn execute_select_inner(
             pushed_base_filter,
             base_pushdown_limit,
             base_order_mode == BaseScanOrderMode::PrefixTieGroup && !can_exists_stop,
+            ctx,
         )?;
         if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
             tel.base_scan = OpTiming::from_elapsed(start.elapsed(), combined_rows.len() as u64, 1);
@@ -32699,6 +32750,148 @@ fn order_by_matches_index_prefix(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn where_fully_covered_by_expr_key(
+    where_expr: Option<&Expr<'_>>,
+    target_expr_sql: &str,
+    table_name: &str,
+    idx_type: ColumnType,
+    idx_coll: Collation,
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<bool, SqlError> {
+    let Some(w) = where_expr else {
+        return Ok(true);
+    };
+    let Some(target_key) = canonical_expr_key_from_sql(target_expr_sql, table_name) else {
+        return Ok(false);
+    };
+    let mut terms = Vec::new();
+    flatten_and_terms(w, &mut terms);
+    for term in &terms {
+        match &term.kind {
+            ExprKind::Binary {
+                op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+                left,
+                right,
+            } => {
+                let pair = if !matches!(&left.kind, ExprKind::Column { .. })
+                    && !expr_has_any_column(right)
+                    && canonical_expr_key(left, table_name).as_deref() == Some(target_key.as_str())
+                {
+                    Some(right.as_ref())
+                } else if !matches!(&right.kind, ExprKind::Column { .. })
+                    && !expr_has_any_column(left)
+                    && canonical_expr_key(right, table_name).as_deref() == Some(target_key.as_str())
+                {
+                    Some(left.as_ref())
+                } else {
+                    None
+                };
+                let Some(val_expr) = pair else {
+                    return Ok(false);
+                };
+                if !expr_rhs_matches_index_coll(val_expr, idx_type, idx_coll, ctx) {
+                    return Ok(false);
+                }
+                let ev = eval_expr_inner(
+                    val_expr,
+                    None,
+                    EvalSource::None,
+                    None,
+                    ctx,
+                    params,
+                    "where clause",
+                )?;
+                if matches!(
+                    classify_bound_const(idx_type, &ev, val_expr.span)?,
+                    BoundConst::NonIndexable
+                ) {
+                    return Ok(false);
+                }
+            }
+            ExprKind::IsNull { expr, .. }
+                if !matches!(&expr.kind, ExprKind::Column { .. })
+                    && canonical_expr_key(expr, table_name).as_deref()
+                        == Some(target_key.as_str()) => {}
+            ExprKind::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } if !matches!(&expr.kind, ExprKind::Column { .. })
+                && !expr_has_any_column(low)
+                && !expr_has_any_column(high)
+                && canonical_expr_key(expr, table_name).as_deref() == Some(target_key.as_str()) =>
+            {
+                if !expr_rhs_matches_index_coll(low, idx_type, idx_coll, ctx)
+                    || !expr_rhs_matches_index_coll(high, idx_type, idx_coll, ctx)
+                {
+                    return Ok(false);
+                }
+                let lo_ev = eval_expr_inner(
+                    low,
+                    None,
+                    EvalSource::None,
+                    None,
+                    ctx,
+                    params,
+                    "where clause",
+                )?;
+                let hi_ev = eval_expr_inner(
+                    high,
+                    None,
+                    EvalSource::None,
+                    None,
+                    ctx,
+                    params,
+                    "where clause",
+                )?;
+                if matches!(
+                    classify_bound_const(idx_type, &lo_ev, low.span)?,
+                    BoundConst::NonIndexable
+                ) || matches!(
+                    classify_bound_const(idx_type, &hi_ev, high.span)?,
+                    BoundConst::NonIndexable
+                ) {
+                    return Ok(false);
+                }
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated: false,
+            } if !matches!(&expr.kind, ExprKind::Column { .. })
+                && list.iter().all(|e| !expr_has_any_column(e))
+                && canonical_expr_key(expr, table_name).as_deref() == Some(target_key.as_str()) =>
+            {
+                for item in list {
+                    if !expr_rhs_matches_index_coll(item, idx_type, idx_coll, ctx) {
+                        return Ok(false);
+                    }
+                    let iv = eval_expr_inner(
+                        item,
+                        None,
+                        EvalSource::None,
+                        None,
+                        ctx,
+                        params,
+                        "where clause",
+                    )?;
+                    if matches!(
+                        classify_bound_const(idx_type, &iv, item.span)?,
+                        BoundConst::NonIndexable
+                    ) {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn base_scan_order_mode(
     bt: &BoundTable,
     method: &AccessMethod,
@@ -32721,9 +32914,25 @@ fn base_scan_order_mode(
                 return Ok(BaseScanOrderMode::None);
             }
             if idx.has_expr_part() {
-                let Some(IndexKeyPart::Expr { expr_sql, .. }) = idx.key_parts.first() else {
+                let Some(IndexKeyPart::Expr {
+                    expr_sql,
+                    inferred_type,
+                    collation,
+                }) = idx.key_parts.first()
+                else {
                     return Ok(BaseScanOrderMode::None);
                 };
+                if !where_fully_covered_by_expr_key(
+                    where_expr,
+                    expr_sql,
+                    &bt.schema.name,
+                    *inferred_type,
+                    *collation,
+                    ctx,
+                    params,
+                )? {
+                    return Ok(BaseScanOrderMode::None);
+                }
                 if order_by.len() == 1
                     && order_by[0].direction == SortDirection::Asc
                     && canonical_expr_key(&order_by[0].expr, &bt.schema.name).is_some_and(|k| {
@@ -35664,6 +35873,7 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
         pushed_base_filter,
         None,
         false,
+        ctx,
     )?;
     let base_scan_timing = t_base.map_or_else(OpTiming::default, |start| {
         OpTiming::from_elapsed(start.elapsed(), base_rows.len() as u64, 1)
@@ -36571,6 +36781,7 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
     Ok(Some(rows))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_base_access(
     store: &mut QueryStore<'_>,
     bt: &BoundTable,
@@ -36579,6 +36790,7 @@ fn execute_base_access(
     filter: Option<RowColFilter>,
     limit: Option<usize>,
     prefix_group_limit: bool,
+    ctx: EvalCtx<'_>,
 ) -> Result<Vec<Vec<Value>>, SqlError> {
     if matches!(method, AccessMethod::Impossible) {
         return Ok(Vec::new());
@@ -36773,6 +36985,7 @@ fn execute_base_access(
             needed_mask,
             filter,
             limit,
+            ctx,
         ),
         AccessMethod::FullScan => {
             store.full_scan_projected(&bt.table_name, needed_mask, filter, limit)
@@ -40012,67 +40225,281 @@ pub(crate) fn infer_functional_index_expr_type(
         ));
     }
 
-    fn infer(expr: &Expr<'_>, schema: &TableSchema) -> Result<(ColumnType, Collation), SqlError> {
+    #[derive(Clone, Copy)]
+    enum InferType {
+        Null,
+        Concrete(ColumnType),
+    }
+
+    fn is_unsigned_int(t: ColumnType) -> bool {
+        matches!(
+            t,
+            ColumnType::TinyIntUnsigned
+                | ColumnType::SmallIntUnsigned
+                | ColumnType::MediumIntUnsigned
+                | ColumnType::IntUnsigned
+                | ColumnType::BigIntUnsigned
+        )
+    }
+
+    fn is_any_int(t: ColumnType) -> bool {
+        t.is_integer()
+    }
+
+    fn is_binary_type(t: ColumnType) -> bool {
+        matches!(
+            t,
+            ColumnType::Blob | ColumnType::Binary(_) | ColumnType::VarBinary(_)
+        )
+    }
+
+    fn bounded_char_width(t: InferType) -> Option<u32> {
+        match t {
+            InferType::Null => Some(0),
+            InferType::Concrete(ct) => match ct {
+                ColumnType::Char(n) | ColumnType::Varchar(n) => Some(n),
+                ColumnType::TinyInt | ColumnType::TinyIntUnsigned => Some(4),
+                ColumnType::SmallInt | ColumnType::SmallIntUnsigned => Some(6),
+                ColumnType::MediumInt | ColumnType::MediumIntUnsigned => Some(9),
+                ColumnType::Int | ColumnType::IntUnsigned => Some(11),
+                ColumnType::BigInt | ColumnType::BigIntUnsigned => Some(21),
+                ColumnType::Float => Some(16),
+                ColumnType::Double => Some(24),
+                ColumnType::Decimal { precision, .. } => Some(u32::from(precision) + 2),
+                ColumnType::Date => Some(10),
+                ColumnType::DateTime | ColumnType::Timestamp => Some(26),
+                ColumnType::Time => Some(16),
+                ColumnType::Year => Some(4),
+                ColumnType::Bit(w) => Some(u32::from(w.div_ceil(8)).max(1)),
+                ColumnType::Enum | ColumnType::Set => Some(64),
+                ColumnType::Text | ColumnType::Json => None,
+                ColumnType::Blob | ColumnType::Binary(_) | ColumnType::VarBinary(_) => None,
+            },
+        }
+    }
+
+    fn unify_branches(
+        branches: Vec<(InferType, DerivedCollation)>,
+        default_coll: Collation,
+        span: Span,
+    ) -> Result<(InferType, DerivedCollation), SqlError> {
+        let mut coll = DerivedCollation {
+            collation: Collation::Binary,
+            coercibility: Coercibility::Ignorable,
+        };
+        let mut concrete = Vec::with_capacity(branches.len());
+        for (bt, bc) in branches {
+            coll = resolve_binary_collation(coll, bc, Some(span))?;
+            if let InferType::Concrete(ct) = bt {
+                concrete.push(ct);
+            }
+        }
+        if concrete.is_empty() {
+            return Ok((
+                InferType::Null,
+                DerivedCollation {
+                    collation: default_coll,
+                    coercibility: Coercibility::Ignorable,
+                },
+            ));
+        }
+        let unified = if concrete.contains(&ColumnType::Json) {
+            ColumnType::Json
+        } else if concrete.contains(&ColumnType::Blob) {
+            ColumnType::Blob
+        } else if concrete
+            .iter()
+            .all(|&t| matches!(t, ColumnType::Binary(_) | ColumnType::VarBinary(_)))
+        {
+            let max_n = concrete
+                .iter()
+                .map(|&t| match t {
+                    ColumnType::Binary(n) | ColumnType::VarBinary(n) => n,
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            ColumnType::VarBinary(max_n)
+        } else if concrete.iter().any(|&t| is_binary_type(t)) {
+            ColumnType::Blob
+        } else if concrete.iter().all(|&t| t == ColumnType::Date) {
+            ColumnType::Date
+        } else if concrete
+            .iter()
+            .all(|&t| matches!(t, ColumnType::DateTime | ColumnType::Timestamp))
+        {
+            ColumnType::DateTime
+        } else if concrete.iter().all(|&t| t == ColumnType::Time) {
+            ColumnType::Time
+        } else if concrete.iter().all(|&t| t == ColumnType::Year) {
+            ColumnType::Year
+        } else if concrete.iter().all(|&t| {
+            is_any_int(t)
+                || matches!(
+                    t,
+                    ColumnType::Decimal { .. } | ColumnType::Float | ColumnType::Double
+                )
+        }) {
+            if concrete
+                .iter()
+                .any(|&t| matches!(t, ColumnType::Float | ColumnType::Double))
+            {
+                ColumnType::Double
+            } else if concrete
+                .iter()
+                .any(|&t| matches!(t, ColumnType::Decimal { .. }))
+            {
+                let max_scale = concrete
+                    .iter()
+                    .map(|&t| match t {
+                        ColumnType::Decimal { scale, .. } => scale,
+                        _ => 0,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                ColumnType::Decimal {
+                    precision: MAX_DECIMAL_PRECISION,
+                    scale: max_scale,
+                }
+            } else if concrete.iter().all(|&t| is_unsigned_int(t)) {
+                ColumnType::BigIntUnsigned
+            } else {
+                ColumnType::BigInt
+            }
+        } else if concrete.contains(&ColumnType::Text) {
+            ColumnType::Text
+        } else {
+            let mut max_w: Option<u32> = Some(1);
+            for &t in &concrete {
+                match bounded_char_width(InferType::Concrete(t)) {
+                    Some(w) => max_w = max_w.map(|cur| cur.max(w)),
+                    None => {
+                        max_w = None;
+                        break;
+                    }
+                }
+            }
+            match max_w {
+                Some(w) => ColumnType::Varchar(w.clamp(1, 65_535)),
+                None => ColumnType::Text,
+            }
+        };
+        let out_coll = if unified.is_text_like() && coll.coercibility == Coercibility::Numeric
+            || coll.coercibility == Coercibility::Ignorable
+        {
+            DerivedCollation {
+                collation: default_coll,
+                coercibility: Coercibility::Coercible,
+            }
+        } else {
+            coll
+        };
+        Ok((InferType::Concrete(unified), out_coll))
+    }
+
+    fn infer(
+        expr: &Expr<'_>,
+        schema: &TableSchema,
+    ) -> Result<(InferType, DerivedCollation), SqlError> {
+        let numeric = DerivedCollation {
+            collation: Collation::Binary,
+            coercibility: Coercibility::Numeric,
+        };
+        let ignorable = DerivedCollation {
+            collation: Collation::Binary,
+            coercibility: Coercibility::Ignorable,
+        };
+        let default_coercible = DerivedCollation {
+            collation: schema.default_collation,
+            coercibility: Coercibility::Coercible,
+        };
         match &expr.kind {
-            ExprKind::NullLit => Ok((ColumnType::Text, schema.default_collation)),
+            ExprKind::NullLit => Ok((InferType::Null, ignorable)),
             ExprKind::BoolLit(_) | ExprKind::IntLit(_) => {
-                Ok((ColumnType::BigInt, Collation::Binary))
+                Ok((InferType::Concrete(ColumnType::BigInt), numeric))
             }
             ExprKind::DecLit(d) => {
                 let scale = d.split_once('.').map_or(0u8, |(_, frac)| {
                     frac.len().min(MAX_DECIMAL_SCALE as usize) as u8
                 });
                 Ok((
-                    ColumnType::Decimal {
+                    InferType::Concrete(ColumnType::Decimal {
                         precision: MAX_DECIMAL_PRECISION,
                         scale,
-                    },
-                    Collation::Binary,
+                    }),
+                    numeric,
                 ))
             }
-            ExprKind::StrLit(_) => Ok((ColumnType::Text, schema.default_collation)),
-            ExprKind::HexLit(b) => Ok((
-                ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32),
-                Collation::Binary,
+            ExprKind::StrLit(s) => Ok((
+                InferType::Concrete(ColumnType::Varchar(
+                    s.chars().count().clamp(1, 65_535) as u32
+                )),
+                default_coercible,
             )),
-            ExprKind::BitLit(_, w) => Ok((ColumnType::Bit((*w).clamp(1, 64)), Collation::Binary)),
+            ExprKind::HexLit(b) => Ok((
+                InferType::Concrete(ColumnType::VarBinary(b.len().clamp(1, 65_535) as u32)),
+                DerivedCollation {
+                    collation: Collation::Binary,
+                    coercibility: Coercibility::Coercible,
+                },
+            )),
+            ExprKind::BitLit(_, w) => Ok((
+                InferType::Concrete(ColumnType::Bit((*w).clamp(1, 64))),
+                numeric,
+            )),
             ExprKind::Column { column, .. } => {
                 let (_, col) = schema.find_column(&column.name).ok_or_else(|| {
                     SqlError::unknown_column(&column.name, "functional index", Some(column.span))
                 })?;
-                let coll = if col.col_type.is_text_like() {
-                    col.collation
+                let dc = if col.col_type.is_text_like() {
+                    DerivedCollation {
+                        collation: col.collation,
+                        coercibility: Coercibility::Implicit,
+                    }
                 } else {
-                    Collation::Binary
+                    numeric
                 };
-                Ok((col.col_type, coll))
+                Ok((InferType::Concrete(col.col_type), dc))
             }
             ExprKind::UnaryPos(e) | ExprKind::UnaryNeg(e) => {
                 let (t, _) = infer(e, schema)?;
-                Ok((
-                    match t {
-                        ColumnType::Float | ColumnType::Double => ColumnType::Double,
-                        ColumnType::Decimal { precision, scale } => {
-                            ColumnType::Decimal { precision, scale }
-                        }
-                        _ => ColumnType::BigInt,
-                    },
-                    Collation::Binary,
-                ))
+                let ct = match t {
+                    InferType::Concrete(ColumnType::Float | ColumnType::Double) => {
+                        ColumnType::Double
+                    }
+                    InferType::Concrete(ColumnType::Decimal { precision, scale }) => {
+                        ColumnType::Decimal { precision, scale }
+                    }
+                    _ => ColumnType::BigInt,
+                };
+                Ok((InferType::Concrete(ct), numeric))
             }
             ExprKind::UnaryBinary(e) => {
                 let _ = infer(e, schema)?;
-                Ok((ColumnType::Blob, Collation::Binary))
+                Ok((
+                    InferType::Concrete(ColumnType::Blob),
+                    DerivedCollation {
+                        collation: Collation::Binary,
+                        coercibility: Coercibility::Explicit,
+                    },
+                ))
             }
             ExprKind::Not(_)
             | ExprKind::IsNull { .. }
             | ExprKind::Between { .. }
             | ExprKind::InList { .. }
             | ExprKind::Like { .. }
-            | ExprKind::Regexp { .. } => Ok((ColumnType::BigInt, Collation::Binary)),
+            | ExprKind::Regexp { .. } => Ok((InferType::Concrete(ColumnType::BigInt), numeric)),
             ExprKind::Collate { expr: e, collation } => {
                 let (t, _) = infer(e, schema)?;
-                Ok((t, *collation))
+                Ok((
+                    t,
+                    DerivedCollation {
+                        collation: *collation,
+                        coercibility: Coercibility::Explicit,
+                    },
+                ))
             }
             ExprKind::ConvertUsing {
                 expr: e,
@@ -40080,30 +40507,61 @@ pub(crate) fn infer_functional_index_expr_type(
             } => {
                 let _ = infer(e, schema)?;
                 if *charset_binary {
-                    Ok((ColumnType::Blob, Collation::Binary))
+                    Ok((
+                        InferType::Concrete(ColumnType::Blob),
+                        DerivedCollation {
+                            collation: Collation::Binary,
+                            coercibility: Coercibility::Coercible,
+                        },
+                    ))
                 } else {
-                    Ok((ColumnType::Text, schema.default_collation))
+                    Ok((InferType::Concrete(ColumnType::Text), default_coercible))
                 }
             }
             ExprKind::Cast { expr: _, target } => match target {
-                CastType::Signed => Ok((ColumnType::BigInt, Collation::Binary)),
-                CastType::Unsigned => Ok((ColumnType::BigIntUnsigned, Collation::Binary)),
+                CastType::Signed => Ok((InferType::Concrete(ColumnType::BigInt), numeric)),
+                CastType::Unsigned => {
+                    Ok((InferType::Concrete(ColumnType::BigIntUnsigned), numeric))
+                }
                 CastType::Decimal { precision, scale } => Ok((
-                    ColumnType::Decimal {
+                    InferType::Concrete(ColumnType::Decimal {
                         precision: *precision,
                         scale: *scale,
-                    },
-                    Collation::Binary,
+                    }),
+                    numeric,
                 )),
-                CastType::Char(Some(n)) => Ok((ColumnType::Varchar(*n), schema.default_collation)),
-                CastType::Char(None) => Ok((ColumnType::Text, schema.default_collation)),
-                CastType::Binary(Some(n)) => Ok((ColumnType::VarBinary(*n), Collation::Binary)),
-                CastType::Binary(None) => Ok((ColumnType::Blob, Collation::Binary)),
-                CastType::Double => Ok((ColumnType::Double, Collation::Binary)),
-                CastType::Date => Ok((ColumnType::Date, Collation::Binary)),
-                CastType::DateTime => Ok((ColumnType::DateTime, Collation::Binary)),
-                CastType::Time(_) => Ok((ColumnType::Time, Collation::Binary)),
-                CastType::Json => Ok((ColumnType::Json, Collation::Utf8mb4Bin)),
+                CastType::Char(Some(n)) => Ok((
+                    InferType::Concrete(ColumnType::Varchar(*n)),
+                    default_coercible,
+                )),
+                CastType::Char(None) => {
+                    Ok((InferType::Concrete(ColumnType::Text), default_coercible))
+                }
+                CastType::Binary(Some(n)) => Ok((
+                    InferType::Concrete(ColumnType::VarBinary(*n)),
+                    DerivedCollation {
+                        collation: Collation::Binary,
+                        coercibility: Coercibility::Coercible,
+                    },
+                )),
+                CastType::Binary(None) => Ok((
+                    InferType::Concrete(ColumnType::Blob),
+                    DerivedCollation {
+                        collation: Collation::Binary,
+                        coercibility: Coercibility::Coercible,
+                    },
+                )),
+                CastType::Double => Ok((InferType::Concrete(ColumnType::Double), numeric)),
+                CastType::Date => Ok((InferType::Concrete(ColumnType::Date), numeric)),
+                CastType::DateTime => Ok((InferType::Concrete(ColumnType::DateTime), numeric)),
+                CastType::Time(_) => Ok((InferType::Concrete(ColumnType::Time), numeric)),
+                CastType::Json => Ok((
+                    InferType::Concrete(ColumnType::Json),
+                    DerivedCollation {
+                        collation: Collation::Utf8mb4Bin,
+                        coercibility: Coercibility::Implicit,
+                    },
+                )),
             },
             ExprKind::Binary { op, left, right } => match op {
                 BinaryOp::Eq
@@ -40114,61 +40572,65 @@ pub(crate) fn infer_functional_index_expr_type(
                 | BinaryOp::Gt
                 | BinaryOp::GtEq
                 | BinaryOp::And
-                | BinaryOp::Or => Ok((ColumnType::BigInt, Collation::Binary)),
+                | BinaryOp::Or => Ok((InferType::Concrete(ColumnType::BigInt), numeric)),
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod => {
                     let (lt, _) = infer(left, schema)?;
                     let (rt, _) = infer(right, schema)?;
-                    let ty = if matches!(lt, ColumnType::Float | ColumnType::Double)
-                        || matches!(rt, ColumnType::Float | ColumnType::Double)
-                    {
-                        ColumnType::Double
-                    } else if let (
-                        ColumnType::Decimal { scale: ls, .. },
-                        ColumnType::Decimal { scale: rs, .. },
-                    ) = (lt, rt)
-                    {
-                        ColumnType::Decimal {
+                    let ty = match (lt, rt) {
+                        (InferType::Concrete(l), InferType::Concrete(r))
+                            if matches!(l, ColumnType::Float | ColumnType::Double)
+                                || matches!(r, ColumnType::Float | ColumnType::Double) =>
+                        {
+                            ColumnType::Double
+                        }
+                        (
+                            InferType::Concrete(ColumnType::Decimal { scale: ls, .. }),
+                            InferType::Concrete(ColumnType::Decimal { scale: rs, .. }),
+                        ) => ColumnType::Decimal {
                             precision: MAX_DECIMAL_PRECISION,
                             scale: ls.max(rs),
+                        },
+                        (InferType::Concrete(ColumnType::Decimal { scale, .. }), _)
+                        | (_, InferType::Concrete(ColumnType::Decimal { scale, .. })) => {
+                            ColumnType::Decimal {
+                                precision: MAX_DECIMAL_PRECISION,
+                                scale,
+                            }
                         }
-                    } else if let ColumnType::Decimal { scale, .. } = lt {
-                        ColumnType::Decimal {
-                            precision: MAX_DECIMAL_PRECISION,
-                            scale,
+                        (InferType::Concrete(l), InferType::Concrete(r))
+                            if is_unsigned_int(l) && is_unsigned_int(r) =>
+                        {
+                            ColumnType::BigIntUnsigned
                         }
-                    } else if let ColumnType::Decimal { scale, .. } = rt {
-                        ColumnType::Decimal {
-                            precision: MAX_DECIMAL_PRECISION,
-                            scale,
-                        }
-                    } else {
-                        ColumnType::BigInt
+                        _ => ColumnType::BigInt,
                     };
-                    Ok((ty, Collation::Binary))
+                    Ok((InferType::Concrete(ty), numeric))
                 }
-                BinaryOp::Div => Ok((ColumnType::Double, Collation::Binary)),
+                BinaryOp::Div => Ok((InferType::Concrete(ColumnType::Double), numeric)),
             },
             ExprKind::DateAddSub { base, .. } => {
                 let (bt, _) = infer(base, schema)?;
-                let ty = if bt == ColumnType::Date {
+                let ty = if matches!(bt, InferType::Concrete(ColumnType::Date)) {
                     ColumnType::Date
                 } else {
                     ColumnType::DateTime
                 };
-                Ok((ty, Collation::Binary))
+                Ok((InferType::Concrete(ty), numeric))
             }
             ExprKind::Case {
                 when_clauses,
                 else_expr,
                 ..
             } => {
-                if let Some((_, r)) = when_clauses.first() {
-                    infer(r, schema)
-                } else if let Some(el) = else_expr {
-                    infer(el, schema)
-                } else {
-                    Ok((ColumnType::Text, schema.default_collation))
+                let mut branches =
+                    Vec::with_capacity(when_clauses.len() + usize::from(else_expr.is_some()));
+                for (_, r) in when_clauses {
+                    branches.push(infer(r, schema)?);
                 }
+                if let Some(el) = else_expr {
+                    branches.push(infer(el, schema)?);
+                }
+                unify_branches(branches, schema.default_collation, expr.span)
             }
             ExprKind::FuncCall { name, args } => {
                 let upper = name.to_ascii_uppercase();
@@ -40185,43 +40647,105 @@ pub(crate) fn infer_functional_index_expr_type(
                     | "JSON_MERGE_PRESERVE"
                     | "JSON_KEYS"
                     | "JSON_SEARCH"
-                    | "JSON_QUOTE" => Ok((ColumnType::Json, Collation::Utf8mb4Bin)),
-                    "LOWER" | "LCASE" | "UPPER" | "UCASE" | "TRIM" | "LTRIM" | "RTRIM"
-                    | "SUBSTRING" | "SUBSTR" | "MID" | "LEFT" | "RIGHT" | "REPLACE" | "REVERSE"
-                    | "REPEAT" | "LPAD" | "RPAD" | "SUBSTRING_INDEX" => {
+                    | "JSON_QUOTE" => Ok((
+                        InferType::Concrete(ColumnType::Json),
+                        DerivedCollation {
+                            collation: Collation::Utf8mb4Bin,
+                            coercibility: Coercibility::Implicit,
+                        },
+                    )),
+                    "LOWER" | "LCASE" | "UPPER" | "UCASE" => {
                         let (t, c) = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or((ColumnType::Text, schema.default_collation));
+                            .unwrap_or((InferType::Concrete(ColumnType::Text), default_coercible));
+                        // Unicode case folding can expand chars up to 3x (e.g., 'ß' -> 'SS', 'ﬃ' -> 'FFI').
                         let out_t = match t {
-                            ColumnType::Char(n) | ColumnType::Varchar(n) => ColumnType::Varchar(n),
-                            ColumnType::Blob | ColumnType::Binary(_) | ColumnType::VarBinary(_) => {
-                                ColumnType::Blob
+                            InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
+                                ColumnType::Varchar(n.saturating_mul(3).clamp(1, 65_535))
                             }
+                            InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
                             _ => ColumnType::Text,
                         };
-                        Ok((out_t, c))
+                        Ok((InferType::Concrete(out_t), c))
+                    }
+                    "REPLACE" | "REPEAT" | "LPAD" | "RPAD" => {
+                        let (t, c) = args
+                            .first()
+                            .map(|a| infer(a, schema))
+                            .transpose()?
+                            .unwrap_or((InferType::Concrete(ColumnType::Text), default_coercible));
+                        let out_t = match t {
+                            InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
+                            _ => ColumnType::Text,
+                        };
+                        Ok((InferType::Concrete(out_t), c))
+                    }
+                    "TRIM" | "LTRIM" | "RTRIM" | "SUBSTRING" | "SUBSTR" | "MID" | "LEFT"
+                    | "RIGHT" | "REVERSE" | "SUBSTRING_INDEX" => {
+                        let (t, c) = args
+                            .first()
+                            .map(|a| infer(a, schema))
+                            .transpose()?
+                            .unwrap_or((InferType::Concrete(ColumnType::Text), default_coercible));
+                        let out_t = match t {
+                            InferType::Concrete(ColumnType::Char(n) | ColumnType::Varchar(n)) => {
+                                ColumnType::Varchar(n)
+                            }
+                            InferType::Concrete(bt) if is_binary_type(bt) => ColumnType::Blob,
+                            _ => ColumnType::Text,
+                        };
+                        Ok((InferType::Concrete(out_t), c))
                     }
                     "CONCAT" | "CONCAT_WS" => {
                         let mut has_binary = false;
-                        for a in args {
-                            let (at, _) = infer(a, schema)?;
-                            if matches!(
-                                at,
-                                ColumnType::Blob | ColumnType::Binary(_) | ColumnType::VarBinary(_)
-                            ) {
+                        let mut acc_coll = ignorable;
+                        let mut total_w: Option<u32> = Some(0);
+                        for (idx, a) in args.iter().enumerate() {
+                            let (at, ac) = infer(a, schema)?;
+                            if matches!(at, InferType::Concrete(bt) if is_binary_type(bt)) {
                                 has_binary = true;
+                            }
+                            acc_coll = resolve_binary_collation(acc_coll, ac, Some(a.span))?;
+                            match bounded_char_width(at) {
+                                Some(w) => {
+                                    let factor = if upper == "CONCAT_WS" && idx == 0 {
+                                        args.len().saturating_sub(2) as u32
+                                    } else {
+                                        1
+                                    };
+                                    total_w = total_w
+                                        .map(|cur| cur.saturating_add(w.saturating_mul(factor)));
+                                }
+                                None => total_w = None,
                             }
                         }
                         if has_binary {
-                            Ok((ColumnType::Blob, Collation::Binary))
+                            Ok((
+                                InferType::Concrete(ColumnType::Blob),
+                                DerivedCollation {
+                                    collation: Collation::Binary,
+                                    coercibility: Coercibility::Coercible,
+                                },
+                            ))
                         } else {
-                            Ok((ColumnType::Text, schema.default_collation))
+                            let out_t = match total_w {
+                                Some(w) => ColumnType::Varchar(w.clamp(1, 65_535)),
+                                None => ColumnType::Text,
+                            };
+                            let out_coll = if acc_coll.coercibility == Coercibility::Ignorable
+                                || acc_coll.coercibility == Coercibility::Numeric
+                            {
+                                default_coercible
+                            } else {
+                                acc_coll
+                            };
+                            Ok((InferType::Concrete(out_t), out_coll))
                         }
                     }
                     "JSON_UNQUOTE" | "JSON_TYPE" | "HEX" | "MD5" | "SHA1" | "SHA2"
-                    | "TO_BASE64" => Ok((ColumnType::Text, schema.default_collation)),
+                    | "TO_BASE64" => Ok((InferType::Concrete(ColumnType::Text), default_coercible)),
                     "LENGTH" | "OCTET_LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH"
                     | "BIT_LENGTH" | "LOCATE" | "INSTR" | "POSITION" | "ASCII" | "ORD" | "SIGN"
                     | "FLOOR" | "CEIL" | "CEILING" | "ROUND" | "YEAR" | "MONTH" | "DAY"
@@ -40229,44 +40753,55 @@ pub(crate) fn infer_functional_index_expr_type(
                     | "SECOND" | "MICROSECOND" | "QUARTER" | "DATEDIFF" | "TO_DAYS"
                     | "UNIX_TIMESTAMP" | "JSON_LENGTH" | "JSON_DEPTH" | "JSON_VALID"
                     | "JSON_CONTAINS" | "JSON_CONTAINS_PATH" | "STRCMP" => {
-                        Ok((ColumnType::BigInt, Collation::Binary))
+                        Ok((InferType::Concrete(ColumnType::BigInt), numeric))
                     }
                     "SQRT" | "POW" | "POWER" | "SIN" | "COS" | "TAN" | "LOG" | "LOG10" | "LN"
-                    | "EXP" | "PI" => Ok((ColumnType::Double, Collation::Binary)),
-                    "DATE" => Ok((ColumnType::Date, Collation::Binary)),
+                    | "EXP" | "PI" => Ok((InferType::Concrete(ColumnType::Double), numeric)),
+                    "DATE" => Ok((InferType::Concrete(ColumnType::Date), numeric)),
                     "STR_TO_DATE" | "FROM_UNIXTIME" => {
-                        Ok((ColumnType::DateTime, Collation::Binary))
+                        Ok((InferType::Concrete(ColumnType::DateTime), numeric))
                     }
                     "ABS" => {
                         let (t, _) = args
                             .first()
                             .map(|a| infer(a, schema))
                             .transpose()?
-                            .unwrap_or((ColumnType::BigInt, Collation::Binary));
+                            .unwrap_or((InferType::Concrete(ColumnType::BigInt), numeric));
                         let out_t = match t {
-                            ColumnType::Float | ColumnType::Double => ColumnType::Double,
-                            ColumnType::Decimal { precision, scale } => {
+                            InferType::Concrete(ColumnType::Float | ColumnType::Double) => {
+                                ColumnType::Double
+                            }
+                            InferType::Concrete(ColumnType::Decimal { precision, scale }) => {
                                 ColumnType::Decimal { precision, scale }
+                            }
+                            InferType::Concrete(bt) if is_unsigned_int(bt) => {
+                                ColumnType::BigIntUnsigned
                             }
                             _ => ColumnType::BigInt,
                         };
-                        Ok((out_t, Collation::Binary))
+                        Ok((InferType::Concrete(out_t), numeric))
                     }
-                    "COALESCE" | "IFNULL" => {
-                        if let Some(a) = args.first() {
-                            infer(a, schema)
-                        } else {
-                            Ok((ColumnType::Text, schema.default_collation))
+                    "COALESCE" | "IFNULL" | "NULLIF" => {
+                        let mut branches = Vec::with_capacity(args.len());
+                        for a in args {
+                            branches.push(infer(a, schema)?);
                         }
+                        unify_branches(branches, schema.default_collation, expr.span)
                     }
                     "IF" => {
-                        if let Some(a) = args.get(1) {
-                            infer(a, schema)
-                        } else {
-                            Ok((ColumnType::Text, schema.default_collation))
+                        let mut branches = Vec::with_capacity(2);
+                        if let Some(a1) = args.get(1) {
+                            branches.push(infer(a1, schema)?);
                         }
+                        if let Some(a2) = args.get(2) {
+                            branches.push(infer(a2, schema)?);
+                        }
+                        unify_branches(branches, schema.default_collation, expr.span)
                     }
-                    _ => Ok((ColumnType::Text, schema.default_collation)),
+                    _ => Err(SqlError::functional_index_disallowed(
+                        &format!("unsupported function '{name}' in functional index"),
+                        Some(expr.span),
+                    )),
                 }
             }
             _ => Err(SqlError::functional_index_disallowed(
@@ -40276,7 +40811,16 @@ pub(crate) fn infer_functional_index_expr_type(
         }
     }
 
-    let (ty, coll) = infer(expr, schema)?;
+    let (infer_ty, dc) = infer(expr, schema)?;
+    let ty = match infer_ty {
+        InferType::Null => ColumnType::Text,
+        InferType::Concrete(ct) => ct,
+    };
+    let coll = if ty.is_text_like() {
+        dc.collation
+    } else {
+        Collation::Binary
+    };
     match ty {
         ColumnType::Json => Err(SqlError::functional_index_bad_type(
             "Cannot create a functional index on a function that returns a JSON or GEOMETRY value.",
@@ -40361,7 +40905,7 @@ pub(crate) fn eval_index_expr_value(
         generated: None,
         comment: None,
     };
-    coerce_for_column(raw, &synth, 1, false)
+    coerce_for_column(raw, &synth, 1, true)
 }
 
 /// Computes all generated columns (`VIRTUAL` and `STORED`) in ascending column order so later
@@ -41099,6 +41643,16 @@ fn collect_expr_subquery_wildcard_rewrites(
                 replacements,
             )
         }
+        ExprKind::MatchAgainst { query, .. } => collect_expr_subquery_wildcard_rewrites(
+            store,
+            query,
+            ctx,
+            outer,
+            active_ctes,
+            depth,
+            qualify_db,
+            replacements,
+        ),
         ExprKind::AssignUserVar { value, .. } => collect_expr_subquery_wildcard_rewrites(
             store,
             value,
@@ -42700,6 +43254,7 @@ fn execute_reordered_inner_joins<'a>(
         None,
         None,
         false,
+        ctx,
     )?;
     if let (Some(tel), Some(start)) = (telemetry.as_deref_mut(), t_base) {
         tel.base_scan = OpTiming::from_elapsed(start.elapsed(), compact_rows.len() as u64, 1);

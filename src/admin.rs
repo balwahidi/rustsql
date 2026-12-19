@@ -2150,8 +2150,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             ));
                         }
                     }
-                    for gcol in &sim_schema.columns {
-                        if let Some(ref g) = gcol.generated
+                    for (gcol_idx, gcol) in sim_schema.columns.iter().enumerate() {
+                        if gcol_idx != col_idx
+                            && let Some(ref g) = gcol.generated
                             && crate::exec::check_constraint_references_column(
                                 &g.expr_sql,
                                 &col_def.name,
@@ -2421,44 +2422,18 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 kind,
                 ..
             } => {
-                let mut built_parts = Vec::with_capacity(key_parts.len());
-                let mut col_indices = Vec::new();
-                for part in key_parts {
-                    match part {
-                        crate::ast::IndexKeyPartAst::Column { ident, prefix_len } => {
-                            match sim_schema.find_column(ident.name.as_ref()) {
-                                Some((pos, _)) => {
-                                    if col_indices.contains(&pos) {
-                                        precheck_errors.push(format!(
-                                            "Duplicate column '{}' in index definition",
-                                            ident.name
-                                        ));
-                                    } else {
-                                        col_indices.push(pos);
-                                        built_parts.push(IndexKeyPart::Column {
-                                            col_idx: pos,
-                                            prefix_len: *prefix_len,
-                                        });
-                                    }
-                                }
-                                None => precheck_errors
-                                    .push(format!("Unknown column '{}' in key list", ident.name)),
-                            }
-                        }
-                        crate::ast::IndexKeyPartAst::Expr { expr, expr_sql, .. } => {
-                            match crate::exec::infer_functional_index_expr_type(&sim_schema, expr) {
-                                Ok((inferred_type, collation)) => {
-                                    built_parts.push(IndexKeyPart::Expr {
-                                        expr_sql: expr_sql.clone().into_owned(),
-                                        inferred_type,
-                                        collation,
-                                    });
-                                }
-                                Err(err) => precheck_errors.push(err.message),
-                            }
-                        }
+                let (built_parts, col_indices) = match crate::session::validate_index_key_parts(
+                    &sim_schema,
+                    key_parts,
+                    *kind,
+                    false,
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        precheck_errors.push(err.message);
+                        (Vec::new(), Vec::new())
                     }
-                }
+                };
                 let idx_name = match name {
                     Some(ident) => {
                         if ident.name.eq_ignore_ascii_case("PRIMARY")

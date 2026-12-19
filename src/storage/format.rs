@@ -153,6 +153,7 @@ pub enum StorageError {
         retained_bytes: usize,
         max_bytes: usize,
     },
+    QueryCancelled,
 }
 
 impl fmt::Display for StorageError {
@@ -234,6 +235,7 @@ impl fmt::Display for StorageError {
                 f,
                 "MVCC undo version store exceeded memory budget ({retained_bytes} bytes > {max_bytes} bytes)"
             ),
+            Self::QueryCancelled => write!(f, "Query execution was interrupted"),
         }
     }
 }
@@ -263,6 +265,7 @@ impl From<StorageError> for SqlError {
                 retained_bytes,
                 max_bytes,
             } => SqlError::undo_budget_exceeded(retained_bytes, max_bytes),
+            StorageError::QueryCancelled => SqlError::query_interrupted(),
             other => SqlError::storage(other.to_string()),
         }
     }

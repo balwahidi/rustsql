@@ -13,6 +13,12 @@ pub const MIN_TOKEN_LEN: usize = 3;
 /// Maximum token length (in Unicode scalar values), matching InnoDB's default `innodb_ft_max_token_size`.
 pub const MAX_TOKEN_LEN: usize = 84;
 
+/// Minimum prefix length for `word*` Boolean wildcard queries (prevents 1-char wildcard DoS).
+pub const MIN_PREFIX_TOKEN_LEN: usize = 2;
+
+/// Maximum FULLTEXT query string length scanned per `MATCH ... AGAINST` call.
+pub const MAX_FULLTEXT_QUERY_BYTES: usize = 4096;
+
 /// BM25 term-frequency saturation parameter.
 pub const BM25_K1: f64 = 1.2;
 
@@ -44,7 +50,31 @@ pub fn is_stopword(token: &str) -> bool {
 
 #[inline]
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || c == '\u{0307}'
+}
+
+/// Lowercases a token and strips combining dot above (U+0307) so precomposed `'İ'` (U+0130)
+/// and decomposed `"I\u{0307}"` both fold identically to `"i"` in indexing and querying.
+#[inline]
+fn normalize_token(slice: &str) -> String {
+    slice
+        .to_lowercase()
+        .chars()
+        .filter(|&c| c != '\u{0307}')
+        .collect()
+}
+
+/// Caps a FULLTEXT query string cleanly on a UTF-8 character boundary.
+#[inline]
+fn cap_query_str(query: &str) -> &str {
+    if query.len() <= MAX_FULLTEXT_QUERY_BYTES {
+        return query;
+    }
+    let mut end = MAX_FULLTEXT_QUERY_BYTES;
+    while end > 0 && !query.is_char_boundary(end) {
+        end -= 1;
+    }
+    &query[..end]
 }
 
 /// Escapes `0x00` and `0x01` in a UTF-8 token while preserving lexicographical byte order so
@@ -174,11 +204,17 @@ pub fn tokenize_raw_words(text: &str) -> Vec<String> {
                 start = Some(idx);
             }
         } else if let Some(s) = start.take() {
-            out.push(text[s..idx].to_lowercase());
+            let norm = normalize_token(&text[s..idx]);
+            if !norm.is_empty() {
+                out.push(norm);
+            }
         }
     }
     if let Some(s) = start {
-        out.push(text[s..].to_lowercase());
+        let norm = normalize_token(&text[s..]);
+        if !norm.is_empty() {
+            out.push(norm);
+        }
     }
     out
 }
@@ -189,7 +225,7 @@ pub fn tokenize_text(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let mut push_tok = |slice: &str| {
-        let lower = slice.to_lowercase();
+        let lower = normalize_token(slice);
         let len = lower.chars().count();
         if (MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&len) && !is_stopword(&lower) {
             out.push(lower);
@@ -645,26 +681,38 @@ pub struct BooleanClause {
 /// Parses a MySQL-style `IN BOOLEAN MODE` query string supporting `+word`, `-word`, `word`,
 /// `word*`, `"exact phrase"`, `+"exact phrase"`, and `-"exact phrase"`.
 pub fn parse_boolean_query(query: &str) -> Vec<BooleanClause> {
+    let query = cap_query_str(query);
     let chars: Vec<(usize, char)> = query.char_indices().collect();
     let mut i = 0usize;
-    let mut out = Vec::new();
+    let mut raw_out = Vec::new();
     while i < chars.len() {
         let (_, c) = chars[i];
         if c.is_whitespace() {
             i += 1;
             continue;
         }
-        let op = match c {
-            '+' => {
-                i += 1;
-                BooleanOp::Required
+        // Parse consecutive `+`/`-` operators (last operator wins, consistent with MySQL 8.4)
+        // and allow whitespace between an operator and its target word/phrase without dropping it.
+        let mut op = BooleanOp::Optional;
+        let mut saw_op = false;
+        while i < chars.len() {
+            match chars[i].1 {
+                '+' => {
+                    op = BooleanOp::Required;
+                    saw_op = true;
+                    i += 1;
+                }
+                '-' => {
+                    op = BooleanOp::Prohibited;
+                    saw_op = true;
+                    i += 1;
+                }
+                ch if saw_op && ch.is_whitespace() => {
+                    i += 1;
+                }
+                _ => break,
             }
-            '-' => {
-                i += 1;
-                BooleanOp::Prohibited
-            }
-            _ => BooleanOp::Optional,
-        };
+        }
         if i >= chars.len() {
             break;
         }
@@ -678,18 +726,17 @@ pub fn parse_boolean_query(query: &str) -> Vec<BooleanClause> {
             while i < chars.len() && chars[i].1 != '"' {
                 i += 1;
             }
-            let content_end = if i < chars.len() {
-                let end = chars[i].0;
-                i += 1; // consume closing '"'
-                end
-            } else {
-                query.len()
-            };
+            if i >= chars.len() {
+                // Ignore trailing unmatched quote safely rather than swallowing unintended tokens.
+                break;
+            }
+            let content_end = chars[i].0;
+            i += 1; // consume closing '"'
             let phrase_slice = &query[content_start..content_end];
             let raw_words = tokenize_raw_words(phrase_slice);
             let index_terms = tokenize_text(phrase_slice);
             if !raw_words.is_empty() {
-                out.push(BooleanClause {
+                raw_out.push(BooleanClause {
                     op,
                     term: BooleanTerm::Phrase {
                         raw_words,
@@ -713,11 +760,11 @@ pub fn parse_boolean_query(query: &str) -> Vec<BooleanClause> {
             } else {
                 false
             };
-            let lower = query[word_start..word_end].to_lowercase();
+            let lower = normalize_token(&query[word_start..word_end]);
             let char_len = lower.chars().count();
             if prefix {
-                if (1..=MAX_TOKEN_LEN).contains(&char_len) {
-                    out.push(BooleanClause {
+                if (MIN_PREFIX_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&char_len) {
+                    raw_out.push(BooleanClause {
                         op,
                         term: BooleanTerm::Word {
                             text: lower,
@@ -726,7 +773,7 @@ pub fn parse_boolean_query(query: &str) -> Vec<BooleanClause> {
                     });
                 }
             } else if (MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&char_len) && !is_stopword(&lower) {
-                out.push(BooleanClause {
+                raw_out.push(BooleanClause {
                     op,
                     term: BooleanTerm::Word {
                         text: lower,
@@ -737,6 +784,31 @@ pub fn parse_boolean_query(query: &str) -> Vec<BooleanClause> {
         } else {
             // Skip stray punctuation/operators.
             i += 1;
+        }
+    }
+    dedup_boolean_clauses(raw_out)
+}
+
+/// Deduplicates identical Boolean clauses per operator and drops `Optional` clauses already
+/// present as `Required`, avoiding double-counting BM25 scores on `+word +word` / `+word word`
+/// while preserving `+word -word` contradictions.
+fn dedup_boolean_clauses(raw: Vec<BooleanClause>) -> Vec<BooleanClause> {
+    let mut required_terms: Vec<BooleanTerm> = Vec::new();
+    for c in &raw {
+        if c.op == BooleanOp::Required && !required_terms.contains(&c.term) {
+            required_terms.push(c.term.clone());
+        }
+    }
+    let mut out: Vec<BooleanClause> = Vec::with_capacity(raw.len());
+    for clause in raw {
+        if clause.op == BooleanOp::Optional && required_terms.contains(&clause.term) {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|prev| prev.op == clause.op && prev.term == clause.term)
+        {
+            out.push(clause);
         }
     }
     out
@@ -755,11 +827,23 @@ impl<'a> FtMvccOverlay<'a> {
         idx: &'a IndexDef,
         raw_delta: BTreeMap<Vec<u8>, Option<Vec<Value>>>,
     ) -> Self {
+        Self::from_raw_delta_with_loc_len(idx, raw_delta, None)
+    }
+
+    /// Builds an MVCC delta overlay, optionally overriding the locator length used for the
+    /// `MAX_KEY_BYTES` token budget (e.g., `Some(8)` on wide-PK `RowId` tables whose synthetic
+    /// MVCC key `[0xFF || raw_pk]` is longer than the physical 8-byte RowID locator).
+    pub fn from_raw_delta_with_loc_len(
+        idx: &'a IndexDef,
+        raw_delta: BTreeMap<Vec<u8>, Option<Vec<Value>>>,
+        loc_len_override: Option<usize>,
+    ) -> Self {
         let mut delta = BTreeMap::new();
         for (loc, opt_row) in raw_delta {
             match opt_row {
                 Some(row) => {
-                    let doc = tokenize_row_doc(idx, &row, loc.len());
+                    let budget_loc_len = loc_len_override.unwrap_or(loc.len());
+                    let doc = tokenize_row_doc(idx, &row, budget_loc_len);
                     delta.insert(loc, Some((row, doc)));
                 }
                 None => {
@@ -808,11 +892,17 @@ fn load_term_postings<R: FtKvReader + ?Sized>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
     token: &str,
+    cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
 ) -> Result<BTreeMap<Vec<u8>, u32>, StorageError> {
     let (start, end) = posting_token_bounds(token);
     let prefix_len = start.len();
     let mut postings = BTreeMap::new();
+    let mut seen: usize = 0;
     kv.visit_range(Some(&start), true, Some(&end), false, |k, v| {
+        if (seen & 0x3F) == 0 {
+            cancel_check()?;
+        }
+        seen = seen.wrapping_add(1);
         if k.len() > prefix_len {
             let loc = &k[prefix_len..];
             let tf = decode_u32_le(v, "term_freq")?;
@@ -837,10 +927,16 @@ fn load_prefix_postings<R: FtKvReader + ?Sized>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
     prefix: &str,
+    cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
 ) -> Result<BTreeMap<Vec<u8>, u32>, StorageError> {
     let (start, end, esc_len) = posting_prefix_bounds(prefix);
     let mut postings: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+    let mut seen: usize = 0;
     kv.visit_range(Some(&start), true, end.as_deref(), false, |k, v| {
+        if (seen & 0x3F) == 0 {
+            cancel_check()?;
+        }
+        seen = seen.wrapping_add(1);
         if k.len() > 1 + esc_len
             && let Some(sep_rel) = k[1 + esc_len..].iter().position(|&b| b == 0x00)
         {
@@ -884,6 +980,7 @@ fn score_weighted_terms<R: FtKvReader + ?Sized>(
     kv: &mut R,
     overlay: Option<&FtMvccOverlay<'_>>,
     weighted_terms: &BTreeMap<String, f64>,
+    cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
     if weighted_terms.is_empty() {
         return Ok(BTreeMap::new());
@@ -901,15 +998,17 @@ fn score_weighted_terms<R: FtKvReader + ?Sized>(
     let mut doc_len_cache: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
     let mut scores: BTreeMap<Vec<u8>, f64> = BTreeMap::new();
     for (term, &weight) in weighted_terms {
+        cancel_check()?;
         if weight <= 0.0 {
             continue;
         }
-        let postings = load_term_postings(kv, overlay, term)?;
+        let postings = load_term_postings(kv, overlay, term, cancel_check)?;
         if postings.is_empty() {
             continue;
         }
         let df_f = postings.len() as f64;
         for (loc, tf) in postings {
+            cancel_check()?;
             let dl = if let Some(&cached) = doc_len_cache.get(&loc) {
                 cached
             } else {
@@ -930,11 +1029,23 @@ pub fn eval_natural_language<R: FtKvReader + ?Sized>(
     overlay: Option<&FtMvccOverlay<'_>>,
     query: &str,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
+    eval_natural_language_with_cancel(kv, overlay, query, &mut || Ok(()))
+}
+
+/// Evaluates `MATCH(...) AGAINST(query IN NATURAL LANGUAGE MODE)` with cancellation polling.
+pub fn eval_natural_language_with_cancel<R: FtKvReader + ?Sized>(
+    kv: &mut R,
+    overlay: Option<&FtMvccOverlay<'_>>,
+    query: &str,
+    cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
+) -> Result<BTreeMap<Vec<u8>, f64>, StorageError> {
+    cancel_check()?;
+    let query = cap_query_str(query);
     let mut weighted: BTreeMap<String, f64> = BTreeMap::new();
     for tok in tokenize_text(query) {
         *weighted.entry(tok).or_insert(0.0) += 1.0;
     }
-    score_weighted_terms(kv, overlay, &weighted)
+    score_weighted_terms(kv, overlay, &weighted, cancel_check)
 }
 
 /// Evaluates `MATCH(...) AGAINST(query [IN NATURAL LANGUAGE MODE] WITH QUERY EXPANSION)`
@@ -944,12 +1055,30 @@ pub fn eval_query_expansion<R, F>(
     overlay: Option<&FtMvccOverlay<'_>>,
     idx: &IndexDef,
     query: &str,
-    mut fetch_base_row: F,
+    fetch_base_row: F,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
 where
     R: FtKvReader + ?Sized,
     F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
 {
+    eval_query_expansion_with_cancel(kv, overlay, idx, query, fetch_base_row, &mut || Ok(()))
+}
+
+/// Evaluates `WITH QUERY EXPANSION` with cancellation polling.
+pub fn eval_query_expansion_with_cancel<R, F>(
+    kv: &mut R,
+    overlay: Option<&FtMvccOverlay<'_>>,
+    idx: &IndexDef,
+    query: &str,
+    mut fetch_base_row: F,
+    cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
+) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
+where
+    R: FtKvReader + ?Sized,
+    F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
+{
+    cancel_check()?;
+    let query = cap_query_str(query);
     let mut base_terms: BTreeMap<String, f64> = BTreeMap::new();
     for tok in tokenize_text(query) {
         *base_terms.entry(tok).or_insert(0.0) += 1.0;
@@ -957,7 +1086,7 @@ where
     if base_terms.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let pass1 = score_weighted_terms(kv, overlay, &base_terms)?;
+    let pass1 = score_weighted_terms(kv, overlay, &base_terms, cancel_check)?;
     if pass1.is_empty() {
         return Ok(pass1);
     }
@@ -967,6 +1096,7 @@ where
 
     let mut exp_counts: BTreeMap<String, u32> = BTreeMap::new();
     for (loc, _) in ranked.into_iter().take(QUERY_EXPANSION_TOP_DOCS) {
+        cancel_check()?;
         let row_opt = if let Some(ov) = overlay
             && let Some(entry) = ov.delta.get(&loc)
         {
@@ -986,7 +1116,7 @@ where
     }
 
     if exp_counts.is_empty() {
-        return score_weighted_terms(kv, overlay, &base_terms);
+        return score_weighted_terms(kv, overlay, &base_terms, cancel_check);
     }
 
     let mut exp_ranked: Vec<(String, u32)> = exp_counts.into_iter().collect();
@@ -997,7 +1127,7 @@ where
         // Keep expansion terms weighted strictly below original query terms so exact matches lead.
         expanded.insert(tok, 0.5 * (cnt as f64 / max_cnt));
     }
-    score_weighted_terms(kv, overlay, &expanded)
+    score_weighted_terms(kv, overlay, &expanded, cancel_check)
 }
 
 /// Evaluates `MATCH(...) AGAINST(query IN BOOLEAN MODE)`.
@@ -1007,12 +1137,29 @@ pub fn eval_boolean_mode<R, F>(
     overlay: Option<&FtMvccOverlay<'_>>,
     idx: &IndexDef,
     query: &str,
-    mut fetch_base_row: F,
+    fetch_base_row: F,
 ) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
 where
     R: FtKvReader + ?Sized,
     F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
 {
+    eval_boolean_mode_with_cancel(kv, overlay, idx, query, fetch_base_row, &mut || Ok(()))
+}
+
+/// Evaluates `IN BOOLEAN MODE` with cancellation polling.
+pub fn eval_boolean_mode_with_cancel<R, F>(
+    kv: &mut R,
+    overlay: Option<&FtMvccOverlay<'_>>,
+    idx: &IndexDef,
+    query: &str,
+    mut fetch_base_row: F,
+    cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
+) -> Result<BTreeMap<Vec<u8>, f64>, StorageError>
+where
+    R: FtKvReader + ?Sized,
+    F: FnMut(&mut R, &[u8]) -> Result<Option<Vec<Value>>, StorageError>,
+{
+    cancel_check()?;
     let clauses = parse_boolean_query(query);
     if clauses.is_empty() {
         return Ok(BTreeMap::new());
@@ -1034,65 +1181,78 @@ where
     let mut prohibited_phrases: Vec<Vec<String>> = Vec::new();
 
     // Load postings for every word/phrase clause up front.
-    let load_clause_postings =
-        |kv: &mut R, term: &BooleanTerm| -> Result<BTreeMap<Vec<u8>, u32>, StorageError> {
-            match term {
-                BooleanTerm::Word {
-                    text,
-                    prefix: false,
-                } => load_term_postings(kv, overlay, text),
-                BooleanTerm::Word { text, prefix: true } => load_prefix_postings(kv, overlay, text),
-                BooleanTerm::Phrase { index_terms, .. } => {
-                    if index_terms.is_empty() {
-                        // Phrase contains only stopwords / < MIN_TOKEN_LEN words; no indexable anchor.
+    let load_clause_postings = |kv: &mut R,
+                                term: &BooleanTerm,
+                                cancel_check: &mut dyn FnMut() -> Result<(), StorageError>|
+     -> Result<BTreeMap<Vec<u8>, u32>, StorageError> {
+        match term {
+            BooleanTerm::Word {
+                text,
+                prefix: false,
+            } => load_term_postings(kv, overlay, text, cancel_check),
+            BooleanTerm::Word { text, prefix: true } => {
+                load_prefix_postings(kv, overlay, text, cancel_check)
+            }
+            BooleanTerm::Phrase { index_terms, .. } => {
+                if index_terms.is_empty() {
+                    // Phrase contains only stopwords / < MIN_TOKEN_LEN words; no indexable anchor.
+                    return Ok(BTreeMap::new());
+                }
+                let mut acc: Option<BTreeMap<Vec<u8>, u32>> = None;
+                for t in index_terms {
+                    cancel_check()?;
+                    let p = load_term_postings(kv, overlay, t, cancel_check)?;
+                    if p.is_empty() {
                         return Ok(BTreeMap::new());
                     }
-                    let mut acc: Option<BTreeMap<Vec<u8>, u32>> = None;
-                    for t in index_terms {
-                        let p = load_term_postings(kv, overlay, t)?;
-                        if p.is_empty() {
-                            return Ok(BTreeMap::new());
-                        }
-                        acc = Some(match acc {
-                            None => p,
-                            Some(prev) => {
-                                let mut next = BTreeMap::new();
-                                for (loc, tf1) in prev {
-                                    if let Some(&tf2) = p.get(&loc) {
-                                        next.insert(loc, tf1.saturating_add(tf2));
-                                    }
+                    acc = Some(match acc {
+                        None => p,
+                        Some(prev) => {
+                            let mut next = BTreeMap::new();
+                            for (loc, tf1) in prev {
+                                if let Some(&tf2) = p.get(&loc) {
+                                    next.insert(loc, tf1.saturating_add(tf2));
                                 }
-                                if next.is_empty() {
-                                    return Ok(BTreeMap::new());
-                                }
-                                next
                             }
-                        });
-                    }
-                    Ok(acc.unwrap_or_default())
+                            if next.is_empty() {
+                                return Ok(BTreeMap::new());
+                            }
+                            next
+                        }
+                    });
                 }
+                Ok(acc.unwrap_or_default())
             }
-        };
+        }
+    };
 
     for clause in clauses {
+        cancel_check()?;
         match clause.op {
             BooleanOp::Required => {
-                let p = load_clause_postings(kv, &clause.term)?;
+                let p = load_clause_postings(kv, &clause.term, cancel_check)?;
                 if p.is_empty() {
                     return Ok(BTreeMap::new());
                 }
                 required_postings.push((clause.term, p));
             }
             BooleanOp::Optional => {
-                let p = load_clause_postings(kv, &clause.term)?;
+                let p = load_clause_postings(kv, &clause.term, cancel_check)?;
                 optional_postings.push((clause.term, p));
             }
             BooleanOp::Prohibited => match clause.term {
                 BooleanTerm::Word { .. } => {
-                    prohibited_words.push(load_clause_postings(kv, &clause.term)?);
+                    prohibited_words.push(load_clause_postings(kv, &clause.term, cancel_check)?);
                 }
-                BooleanTerm::Phrase { raw_words, .. } => {
-                    prohibited_phrases.push(raw_words);
+                BooleanTerm::Phrase {
+                    raw_words,
+                    index_terms,
+                } => {
+                    // Keep stopword-only phrases symmetric with `+"to be"` / `"to be"`:
+                    // phrases without any indexable term cannot be anchored in the inverted index.
+                    if !index_terms.is_empty() {
+                        prohibited_phrases.push(raw_words);
+                    }
                 }
             },
         }
@@ -1141,6 +1301,7 @@ where
     let mut scores: BTreeMap<Vec<u8>, f64> = BTreeMap::new();
 
     for loc in candidates {
+        cancel_check()?;
         if need_rows {
             let row_opt = if let Some(cached) = row_cache.get(&loc) {
                 cached.clone()
@@ -1336,5 +1497,135 @@ mod tests {
         // Single-row BM25 score must be strictly > 0.
         let nl = eval_natural_language(&mut tree, None, "rustacean").unwrap();
         assert!(nl.get(&vec![2]).copied().unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn round1_unicode_boolean_cancel_and_wide_pk_overlay() {
+        let (_schema, idx) = sample_schema();
+
+        // Unicode combining-mark normalization: precomposed 'İ' and decomposed "I\u{0307}" fold identically.
+        assert_eq!(
+            tokenize_text("İstanbul I\u{0307}stanbul"),
+            vec!["istanbul", "istanbul"]
+        );
+        assert_eq!(tokenize_text("İa"), Vec::<String>::new());
+
+        // Boolean parser edge cases: chained ops, whitespace after op, unmatched quote, 1-char wildcard.
+        assert_eq!(
+            parse_boolean_query("+-fast ++rust + \"storage engine\" a* ru*"),
+            vec![
+                BooleanClause {
+                    op: BooleanOp::Prohibited,
+                    term: BooleanTerm::Word {
+                        text: "fast".to_owned(),
+                        prefix: false,
+                    },
+                },
+                BooleanClause {
+                    op: BooleanOp::Required,
+                    term: BooleanTerm::Word {
+                        text: "rust".to_owned(),
+                        prefix: false,
+                    },
+                },
+                BooleanClause {
+                    op: BooleanOp::Required,
+                    term: BooleanTerm::Phrase {
+                        raw_words: vec!["storage".to_owned(), "engine".to_owned()],
+                        index_terms: vec!["storage".to_owned(), "engine".to_owned()],
+                    },
+                },
+                BooleanClause {
+                    op: BooleanOp::Optional,
+                    term: BooleanTerm::Word {
+                        text: "ru".to_owned(),
+                        prefix: true,
+                    },
+                },
+            ]
+        );
+        assert_eq!(parse_boolean_query("+rust \"unclosed phrase").len(), 1);
+        assert!(parse_boolean_query("\"unclosed").is_empty());
+
+        // Oversized query capped safely on char boundary without panicking.
+        let huge_q = "rust ".repeat(2000);
+        let capped = parse_boolean_query(&huge_q);
+        assert_eq!(capped.len(), 1); // also exercises dedup!
+
+        let mut tree: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let r1 = vec![
+            Value::Int(1),
+            Value::Text("İstanbul guide".to_owned()),
+            Value::Text("to be or not rust engine".to_owned()),
+        ];
+        insert_doc(&mut tree, &idx, &[1], &r1).unwrap();
+        let rows = |_: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+                    loc: &[u8]|
+         -> Result<Option<Vec<Value>>, StorageError> {
+            Ok(if loc == [1] { Some(r1.clone()) } else { None })
+        };
+
+        // Precomposed/decomposed İstanbul match.
+        assert_eq!(
+            eval_natural_language(&mut tree, None, "istanbul")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            eval_natural_language(&mut tree, None, "İstanbul")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Duplicate +word +word and +word word produce identical score to single +word.
+        let s_single = eval_boolean_mode(&mut tree, None, &idx, "+rust", rows).unwrap();
+        let s_dup = eval_boolean_mode(&mut tree, None, &idx, "+rust +rust rust", rows).unwrap();
+        assert_eq!(s_single, s_dup);
+
+        // Stopword-only -"to be" is symmetric with +"to be" (does not exclude r1).
+        assert!(
+            eval_boolean_mode(&mut tree, None, &idx, "+\"to be\"", rows)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            eval_boolean_mode(&mut tree, None, &idx, "+rust -\"to be\"", rows)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Cancellation polling returns StorageError::QueryCancelled.
+        let err = eval_natural_language_with_cancel(&mut tree, None, "rust", &mut || {
+            Err(StorageError::QueryCancelled)
+        })
+        .unwrap_err();
+        assert!(matches!(err, StorageError::QueryCancelled));
+
+        // Wide-PK synthetic MVCC key > 1532B still preserves tokens when loc_len_override = Some(8).
+        let mut synth = vec![0xFFu8];
+        synth.resize(1540, b'k');
+        let mut delta = BTreeMap::new();
+        delta.insert(synth.clone(), Some(r1));
+        let ov_default = FtMvccOverlay::from_raw_delta(&idx, delta.clone());
+        assert!(
+            ov_default.delta[&synth]
+                .as_ref()
+                .unwrap()
+                .1
+                .term_freqs
+                .is_empty()
+        );
+        let ov_wide = FtMvccOverlay::from_raw_delta_with_loc_len(&idx, delta, Some(8));
+        assert!(
+            ov_wide.delta[&synth]
+                .as_ref()
+                .unwrap()
+                .1
+                .term_freqs
+                .contains_key("rust")
+        );
     }
 }

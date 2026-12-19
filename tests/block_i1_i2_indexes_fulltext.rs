@@ -1669,3 +1669,603 @@ fn fulltext_mvcc_snapshot_isolation_and_dump_roundtrip() {
         vec![vec![Value::Int(3)]]
     );
 }
+
+// ============================================================================
+// Round 1 Adversarial Audit Regression Tests (Track A + Track B)
+// ============================================================================
+
+fn make_all_backends(tag: &str) -> (Vec<TempDirGuard>, Vec<(&'static str, Session)>) {
+    let mem = Session::new();
+    let d_p = TempDirGuard::new(&format!("{tag}_p"));
+    let p = Session::open(d_p.path()).unwrap();
+    let sc_m = rustsql::SharedCatalog::new();
+    let cm = Session::with_shared_catalog(SessionConfig::default(), sc_m);
+    let d_cp = TempDirGuard::new(&format!("{tag}_cp"));
+    let sc_p = rustsql::SharedCatalog::open(d_cp.path()).unwrap();
+    let cp = Session::with_shared_catalog(SessionConfig::default(), sc_p);
+    (
+        vec![d_p, d_cp],
+        vec![
+            ("in_memory", mem),
+            ("persistent", p),
+            ("concurrent_in_memory", cm),
+            ("concurrent_persistent", cp),
+        ],
+    )
+}
+
+#[test]
+fn audit_r1_fused_point_update_and_concurrent_update_3105() {
+    let (_dirs, mut backends) = make_all_backends("r1_fused");
+    for (label, s) in &mut backends {
+        exec_ok(
+            s,
+            "CREATE TABLE t (
+                id INT PRIMARY KEY,
+                a INT NOT NULL,
+                s_gen INT AS (a * 2) STORED NOT NULL,
+                v_gen INT AS (a + 10) VIRTUAL NOT NULL,
+                lbl VARCHAR(64) AS (CONCAT('item', a)) STORED NOT NULL,
+                KEY idx_s (s_gen),
+                FULLTEXT KEY ft_lbl (lbl)
+            )",
+        );
+        exec_ok(s, "INSERT INTO t (id, a) VALUES (1, 5)");
+
+        // #1: Autocommit fused point-UPDATE must reject direct assignment to generated col (3105).
+        assert_err_code(s, "UPDATE t SET s_gen = 99 WHERE id = 1", 3105);
+        assert_err_code(s, "UPDATE t SET v_gen = 99 WHERE id = 1", 3105);
+
+        // #4: Must also reject 3105 when 0 rows match or LIMIT 0.
+        assert_err_code(s, "UPDATE t SET s_gen = 99 WHERE id = 999", 3105);
+        assert_err_code(s, "UPDATE t SET s_gen = 99 WHERE id = 1 LIMIT 0", 3105);
+
+        // #1: Autocommit fused point-UPDATE recomputes STORED/VIRTUAL, secondary, and FULLTEXT indexes.
+        exec_ok(s, "UPDATE t SET a = 20 WHERE id = 1");
+        assert_eq!(
+            query_rows(s, "SELECT s_gen, v_gen, lbl FROM t WHERE s_gen = 40"),
+            vec![vec![
+                Value::Int(40),
+                Value::Int(30),
+                Value::Text("item20".to_owned()),
+            ]],
+            "{label}"
+        );
+        assert!(
+            query_rows(s, "SELECT id FROM t WHERE MATCH(lbl) AGAINST('item5')").is_empty(),
+            "{label}: old FULLTEXT token must be removed"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT id FROM t WHERE MATCH(lbl) AGAINST('item20')"),
+            vec![vec![Value::Int(1)]],
+            "{label}: new FULLTEXT token must be visible"
+        );
+    }
+}
+
+#[test]
+fn audit_r1_fk_on_delete_set_null_recomputes_generated_and_checks_unique() {
+    let (_dirs, mut backends) = make_all_backends("r1_fk_set_null");
+    for (label, s) in &mut backends {
+        exec_ok(s, "CREATE TABLE p (id INT PRIMARY KEY)");
+        exec_ok(
+            s,
+            "CREATE TABLE c (
+                id INT PRIMARY KEY,
+                pid INT NULL,
+                g_stored INT AS (COALESCE(pid, 77)) STORED NOT NULL,
+                g_virt INT AS (COALESCE(pid, 88)) VIRTUAL NOT NULL,
+                KEY idx_gs (g_stored),
+                FOREIGN KEY (pid) REFERENCES p(id) ON DELETE SET NULL
+            )",
+        );
+        exec_ok(s, "INSERT INTO p VALUES (1), (2)");
+        exec_ok(s, "INSERT INTO c (id, pid) VALUES (10, 1), (20, 2)");
+        exec_ok(s, "DELETE FROM p WHERE id = 1");
+        assert_eq!(
+            query_rows(s, "SELECT id, pid, g_stored, g_virt FROM c WHERE id = 10"),
+            vec![vec![
+                Value::Int(10),
+                Value::Null,
+                Value::Int(77),
+                Value::Int(88),
+            ]],
+            "{label}"
+        );
+        assert_eq!(
+            query_rows(s, "SELECT id FROM c WHERE g_stored = 77"),
+            vec![vec![Value::Int(10)]],
+            "{label}: secondary index on g_stored must be updated"
+        );
+
+        // UNIQUE collision on generated col changed by ON DELETE SET NULL returns 1062.
+        exec_ok(s, "CREATE TABLE pu (id INT PRIMARY KEY)");
+        exec_ok(
+            s,
+            "CREATE TABLE cu (
+                id INT PRIMARY KEY,
+                pid INT NULL,
+                gu INT AS (COALESCE(pid, 999)) STORED NOT NULL,
+                UNIQUE KEY uk_gu (gu),
+                FOREIGN KEY (pid) REFERENCES pu(id) ON DELETE SET NULL
+            )",
+        );
+        exec_ok(s, "INSERT INTO pu VALUES (1), (2)");
+        exec_ok(s, "INSERT INTO cu (id, pid) VALUES (1, 1), (2, 2)");
+        exec_ok(s, "DELETE FROM pu WHERE id = 1");
+        assert_err_code(s, "DELETE FROM pu WHERE id = 2", 1062);
+    }
+}
+
+#[test]
+fn audit_r1_alter_modify_add_rename_view_load_and_sql_mode() {
+    let dir = TempDirGuard::new("r1_ddl");
+    let import_dir = TempDirGuard::new("r1_load_files");
+    {
+        let scfg = ServerConfig::new(0, "admin", "Secret#1", "default")
+            .with_data_dir(dir.path())
+            .with_secure_file_priv(import_dir.path());
+        let rt_cfg = RuntimeConfig::from_server_config(&scfg, None, None).unwrap();
+        let mut s = Session::open(dir.path())
+            .unwrap()
+            .with_runtime_config(rt_cfg);
+
+        // #3: ALTER TABLE MODIFY/CHANGE rejects VIRTUAL/non-string FULLTEXT, FK rules, bad prefix.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ft_mod (id INT PRIMARY KEY, a VARCHAR(32) NOT NULL, b VARCHAR(32) NOT NULL, FULLTEXT KEY ft_b (b))",
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE ft_mod MODIFY COLUMN b VARCHAR(32) AS (CONCAT(a, 'x')) VIRTUAL",
+            3106,
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE ft_mod MODIFY COLUMN b INT NOT NULL",
+            1283,
+        );
+
+        exec_ok(
+            &mut s,
+            "CREATE TABLE fk_p (id INT PRIMARY KEY, k INT NOT NULL, KEY idx_k (k))",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE fk_c (id INT PRIMARY KEY, a INT, pid INT, FOREIGN KEY (pid) REFERENCES fk_p(k) ON DELETE SET NULL)",
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE fk_p MODIFY COLUMN k INT AS (id + 1) VIRTUAL",
+            3106,
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE fk_c MODIFY COLUMN pid INT AS (a + 1) VIRTUAL",
+            3106,
+        );
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE fk_c MODIFY COLUMN pid INT AS (a + 1) STORED",
+            3106,
+        );
+
+        exec_ok(
+            &mut s,
+            "CREATE TABLE pfx_m (id INT PRIMARY KEY, s VARCHAR(32), KEY idx_s (s(10)))",
+        );
+        assert_err_code(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s INT", 1089);
+        assert_err_code(&mut s, "ALTER TABLE pfx_m MODIFY COLUMN s VARCHAR(5)", 1089);
+
+        // #3: MODIFY refreshes functional index metadata on valid change.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE fi_m (id INT PRIMARY KEY, v VARCHAR(16), KEY idx_v ((LOWER(v))))",
+        );
+        exec_ok(&mut s, "INSERT INTO fi_m VALUES (1, 'Hello')");
+        exec_ok(&mut s, "ALTER TABLE fi_m MODIFY COLUMN v VARCHAR(32)");
+        exec_ok(&mut s, "INSERT INTO fi_m VALUES (2, 'WORLD')");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM fi_m WHERE LOWER(v) = 'world'"),
+            Value::Int(2)
+        );
+        assert_err_code(&mut s, "ALTER TABLE fi_m MODIFY COLUMN v BLOB", 3757);
+
+        // #5 & #7: ADD COLUMN g ... STORED REFERENCES parent(id) and CHECK (g IS NOT NULL).
+        exec_ok(&mut s, "CREATE TABLE ap (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO ap VALUES (10)");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ac (id INT PRIMARY KEY, x INT NOT NULL)",
+        );
+        exec_ok(&mut s, "INSERT INTO ac VALUES (1, 10), (2, 99)");
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE ac ADD COLUMN gx INT AS (x) STORED REFERENCES ap(id)",
+            1452,
+        );
+        exec_ok(
+            &mut s,
+            "ALTER TABLE ac ADD COLUMN gn INT AS (x + 1) STORED NOT NULL CHECK (gn IS NOT NULL)",
+        );
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, gn FROM ac ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(11)],
+                vec![Value::Int(2), Value::Int(100)],
+            ]
+        );
+
+        // #6: NO_BACKSLASH_ESCAPES canonicalization for generated col & functional index.
+        exec_ok(
+            &mut s,
+            "SET sql_mode = 'STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES'",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE nbe_t (
+                id INT PRIMARY KEY,
+                a VARCHAR(16) NOT NULL,
+                g VARCHAR(32) AS (CONCAT(a, '\\')) STORED NOT NULL,
+                KEY idx_nbe ((CONCAT(a, '\\')))
+            )",
+        );
+        exec_ok(&mut s, "INSERT INTO nbe_t (id, a) VALUES (1, 'hi')");
+        exec_ok(&mut s, "SET sql_mode = 'STRICT_ALL_TABLES'");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT g FROM nbe_t WHERE id = 1"),
+            Value::Text("hi\\".to_owned())
+        );
+
+        // #8: Updatable view hiding NOT NULL generated column allows INSERT.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE vt (id INT PRIMARY KEY, x INT NOT NULL, g INT AS (x * 3) VIRTUAL NOT NULL)",
+        );
+        exec_ok(&mut s, "CREATE VIEW vv AS SELECT id, x FROM vt");
+        exec_ok(&mut s, "INSERT INTO vv (id, x) VALUES (1, 7)");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT g FROM vt WHERE id = 1"),
+            Value::Int(21)
+        );
+
+        // #9: RENAME TABLE & ALTER TABLE RENAME TO rewrite table qualifier in gen col & functional index.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE rt1 (id INT PRIMARY KEY, a INT NOT NULL, g INT AS (rt1.a + 1) STORED NOT NULL, KEY ix ((rt1.a * 2)))",
+        );
+        exec_ok(&mut s, "INSERT INTO rt1 (id, a) VALUES (1, 4)");
+        exec_ok(&mut s, "RENAME TABLE rt1 TO rt2");
+        exec_ok(&mut s, "INSERT INTO rt2 (id, a) VALUES (2, 5)");
+        exec_ok(&mut s, "ALTER TABLE rt2 RENAME TO rt3");
+        exec_ok(&mut s, "INSERT INTO rt3 (id, a) VALUES (3, 6)");
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, g FROM rt3 WHERE rt3.a * 2 = 12"),
+            vec![vec![Value::Int(3), Value::Int(7)]]
+        );
+
+        // #12: LOAD DATA ... SET gen = DEFAULT succeeds on NOT NULL generated column.
+        let csv_path = import_dir.path().join("gen_load.csv");
+        fs::write(&csv_path, "1,10\n2,20\n").unwrap();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE lt (id INT PRIMARY KEY, a INT NOT NULL, g INT AS (a + 5) STORED NOT NULL)",
+        );
+        let load_sql = format!(
+            "LOAD DATA INFILE '{}' INTO TABLE lt FIELDS TERMINATED BY ',' (id, a) SET g = DEFAULT",
+            csv_path.to_string_lossy().replace('\\', "/")
+        );
+        exec_ok(&mut s, &load_sql);
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, g FROM lt ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(15)],
+                vec![Value::Int(2), Value::Int(25)],
+            ]
+        );
+
+        // #26: DESCRIBE reports MUL for FULLTEXT column.
+        let desc = query_rows(&mut s, "DESCRIBE ft_mod");
+        assert_eq!(val_to_string(&desc[2][3]), "MUL");
+
+        s.flush().unwrap();
+    }
+
+    // Reopen checks for #6 and #9.
+    {
+        let mut s = Session::open(dir.path()).unwrap();
+        assert_eq!(
+            query_scalar(&mut s, "SELECT g FROM nbe_t WHERE id = 1"),
+            Value::Text("hi\\".to_owned())
+        );
+        exec_ok(&mut s, "INSERT INTO rt3 (id, a) VALUES (4, 9)");
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, g FROM rt3 WHERE rt3.a * 2 = 18"),
+            vec![vec![Value::Int(4), Value::Int(10)]]
+        );
+    }
+
+    // In-memory #5 & #7 check + #25 preview_alter AddIndex validation + #13 self-skip on drop.
+    {
+        let mut s = Session::new();
+        exec_ok(&mut s, "CREATE TABLE ap (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO ap VALUES (10)");
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ac (id INT PRIMARY KEY, x INT NOT NULL)",
+        );
+        exec_ok(&mut s, "INSERT INTO ac VALUES (1, 10), (2, 99)");
+        assert_err_code(
+            &mut s,
+            "ALTER TABLE ac ADD COLUMN gx INT AS (x) STORED REFERENCES ap(id)",
+            1452,
+        );
+        exec_ok(
+            &mut s,
+            "ALTER TABLE ac ADD COLUMN gn INT AS (x + 1) STORED NOT NULL CHECK (gn IS NOT NULL)",
+        );
+        assert_eq!(
+            query_rows(&mut s, "SELECT id, gn FROM ac ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(11)],
+                vec![Value::Int(2), Value::Int(100)],
+            ]
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE pv (id INT PRIMARY KEY AUTO_INCREMENT, x INT, b BLOB, g INT AS (x + 1) VIRTUAL)",
+        );
+        // Force a self-referencing expr_sql in memory to verify preview_alter skips gcol_idx == col_idx (#13).
+        s.with_catalog_mut(|c| {
+            let (tables, _, _) = c.in_memory_parts_mut().unwrap();
+            let tbl = tables.get_mut("pv").unwrap();
+            tbl.schema.columns[3].generated.as_mut().unwrap().expr_sql = "g + 1".to_owned();
+            Ok::<(), rustsql::SqlError>(())
+        })
+        .unwrap();
+        // Previewing ADD INDEX with disallowed functional expr / non-prefixable / non-string FT reports unsafe.
+        let prev_nd = s
+            .with_catalog_mut(|c| {
+                rustsql::admin::preview_alter(c, "ALTER TABLE pv ADD INDEX ix ((RAND()))")
+            })
+            .unwrap();
+        assert!(!prev_nd.safe_to_execute, "{prev_nd:?}");
+        let prev_ai = s
+            .with_catalog_mut(|c| {
+                rustsql::admin::preview_alter(c, "ALTER TABLE pv ADD INDEX ix ((id + 1))")
+            })
+            .unwrap();
+        assert!(!prev_ai.safe_to_execute, "{prev_ai:?}");
+        let prev_ft = s
+            .with_catalog_mut(|c| {
+                rustsql::admin::preview_alter(c, "ALTER TABLE pv ADD FULLTEXT INDEX ft (x)")
+            })
+            .unwrap();
+        assert!(!prev_ft.safe_to_execute, "{prev_ft:?}");
+        let prev_pfx = s
+            .with_catalog_mut(|c| {
+                rustsql::admin::preview_alter(c, "ALTER TABLE pv ADD INDEX ix (x(4))")
+            })
+            .unwrap();
+        assert!(!prev_pfx.safe_to_execute, "{prev_pfx:?}");
+        // Self-referencing generated col drop preview skips itself (#13).
+        let prev_drop = s
+            .with_catalog_mut(|c| rustsql::admin::preview_alter(c, "ALTER TABLE pv DROP COLUMN g"))
+            .unwrap();
+        assert!(
+            !prev_drop
+                .precheck_errors
+                .iter()
+                .any(|e| e.contains("dependency 'g'")),
+            "{prev_drop:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_r1_functional_prefix_inmem_collation_inference_and_fulltext() {
+    // #14: Functional index ORDER BY + residual WHERE & LIMIT must never drop predicates.
+    {
+        let mut s = Session::new();
+        exec_ok(
+            &mut s,
+            "CREATE TABLE u (
+                id INT PRIMARY KEY,
+                email VARCHAR(64) COLLATE utf8mb4_0900_ai_ci,
+                active INT NOT NULL,
+                KEY idx_le ((LOWER(email)))
+            )",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO u VALUES (1, 'a@x', 0), (2, 'b@x', 1), (3, 'c@x', 1)",
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM u WHERE LOWER(email) >= 'a@x' AND active = 1 ORDER BY LOWER(email) ASC LIMIT 1"
+            ),
+            vec![vec![Value::Int(2)]]
+        );
+        assert!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM u WHERE LOWER(email) >= 'a@x' AND 1 = 0 ORDER BY LOWER(email) ASC LIMIT 1"
+            )
+            .is_empty()
+        );
+
+        // #17: BETWEEN & IN with mismatched COLLATE must return exact rows.
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM u WHERE LOWER(email) BETWEEN 'A@X' COLLATE utf8mb4_bin AND 'C@X' COLLATE utf8mb4_bin ORDER BY id"
+            ),
+            Vec::<Vec<Value>>::new()
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM u WHERE LOWER(email) IN ('A@X' COLLATE utf8mb4_bin, 'b@x') ORDER BY id"
+            ),
+            vec![vec![Value::Int(2)]]
+        );
+
+        // #15: In-memory functional index SELECT, BLOB(N) prefix index SELECT, and UNIQUE REPLACE/upsert.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE im (
+                id INT PRIMARY KEY,
+                email VARCHAR(32) COLLATE utf8mb4_bin,
+                raw_b BLOB,
+                UNIQUE KEY uk_em ((LOWER(email))),
+                UNIQUE KEY uk_b (raw_b(4))
+            )",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO im VALUES (1, 'User@Ex', X'0102030405'), (2, 'Other@Ex', X'AABBCCDDEE')",
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM im WHERE LOWER(email) = 'user@ex'"),
+            Value::Int(1)
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM im WHERE raw_b = X'0102030405'"),
+            Value::Int(1)
+        );
+        // #13: Duplicate-key error message on functional UNIQUE index during upsert uses expr SQL.
+        let dup_err = s
+            .execute_one(
+                "INSERT INTO im VALUES (3, 'user@ex', X'99887766') ON DUPLICATE KEY UPDATE raw_b = X'AABBCCDDFF'",
+            )
+            .unwrap_err();
+        assert_eq!(dup_err.errno, 1062, "{dup_err:?}");
+        assert!(
+            !dup_err.message.contains("Duplicate entry ''"),
+            "{dup_err:?}"
+        );
+        exec_ok(
+            &mut s,
+            "REPLACE INTO im VALUES (1, 'USER@EX', X'0102030499')",
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM im WHERE LOWER(email) = 'user@ex'"),
+            Value::Int(1)
+        );
+
+        // #18 & #22: UPPER('ß') widening, CONCAT collation, COALESCE(int, varchar), unsigned arith,
+        // unlisted fn (3758), CAST(... AS CHAR) without length (1071).
+        exec_ok(
+            &mut s,
+            "CREATE TABLE inf (
+                id INT PRIMARY KEY,
+                s VARCHAR(16) COLLATE utf8mb4_0900_ai_ci,
+                u1 BIGINT UNSIGNED NOT NULL,
+                u2 BIGINT UNSIGNED NOT NULL,
+                n INT,
+                v VARCHAR(16),
+                KEY idx_up ((UPPER(s))),
+                KEY idx_cc ((CONCAT(s, '!'))),
+                KEY idx_co ((COALESCE(n, v))),
+                KEY idx_ua ((u1 + u2))
+            )",
+        );
+        exec_ok(&mut s, "INSERT INTO inf VALUES (1, 'ß', 1, 2, NULL, 'abc')");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM inf WHERE UPPER(s) = 'SS'"),
+            Value::Int(1)
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM inf WHERE COALESCE(n, v) = 'abc'"),
+            Value::Int(1)
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE bad_fn (id INT PRIMARY KEY, s VARCHAR(16), KEY ((NO_SUCH_FUNC(s))))",
+            3758,
+        );
+        assert_err_code(
+            &mut s,
+            "CREATE TABLE bad_cast (id INT PRIMARY KEY, s VARCHAR(16), KEY ((CAST(s AS CHAR))))",
+            1071,
+        );
+    }
+
+    // #16: WHERE id = MATCH(body) AGAINST('rust') must not fail with 1191.
+    // #19: Wide-PK (> 1532B) RowId uncommitted INSERT visible in FULLTEXT.
+    // #20/#23: SQL-level İstanbul, dedup +word +word, unmatched quote, -"to be".
+    {
+        let dir = TempDirGuard::new("r1_ft_wide_pk");
+        let sc = rustsql::SharedCatalog::open(dir.path()).unwrap();
+        let mut s = Session::with_shared_catalog(SessionConfig::default(), sc);
+        exec_ok(
+            &mut s,
+            "CREATE TABLE ft_q (
+                id INT PRIMARY KEY,
+                body TEXT,
+                FULLTEXT KEY ft_b (body)
+            )",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO ft_q VALUES (1, 'rust database engine to be or not'), (2, 'İstanbul guide')",
+        );
+        let _ = query_rows(
+            &mut s,
+            "SELECT id FROM ft_q WHERE id = MATCH(body) AGAINST('rust')",
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM ft_q WHERE MATCH(body) AGAINST('istanbul')"
+            ),
+            vec![vec![Value::Int(2)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM ft_q WHERE MATCH(body) AGAINST('+rust -\"to be\"' IN BOOLEAN MODE)"
+            ),
+            vec![vec![Value::Int(1)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM ft_q WHERE MATCH(body) AGAINST('+rust +rust \"unclosed' IN BOOLEAN MODE)"
+            ),
+            vec![vec![Value::Int(1)]]
+        );
+
+        // Wide-PK (> 1532B) RowId table: uncommitted INSERT visible in MATCH ... AGAINST.
+        exec_ok(
+            &mut s,
+            "CREATE TABLE wide_ft (
+                pk VARCHAR(1600) COLLATE utf8mb4_bin PRIMARY KEY,
+                body TEXT,
+                FULLTEXT KEY ft_w (body)
+            )",
+        );
+        let wide_pk = "k".repeat(1534);
+        exec_ok(&mut s, "BEGIN");
+        exec_ok(
+            &mut s,
+            &format!("INSERT INTO wide_ft VALUES ('{wide_pk}', 'quantum photonics')"),
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT body FROM wide_ft WHERE MATCH(body) AGAINST('quantum')"
+            ),
+            vec![vec![Value::Text("quantum photonics".to_owned())]]
+        );
+        exec_ok(&mut s, "COMMIT");
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT body FROM wide_ft WHERE MATCH(body) AGAINST('photonics')"
+            ),
+            vec![vec![Value::Text("quantum photonics".to_owned())]]
+        );
+    }
+}

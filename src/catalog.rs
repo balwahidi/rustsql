@@ -10,7 +10,7 @@ use crate::error::{Span, SqlError};
 use crate::fulltext;
 use crate::stats::TableStats;
 use crate::storage::format::{
-    DecodedLocator, PAGE_SIZE, StorageError, Superblock, decode_secondary_index_key,
+    DecodedLocator, PAGE_SIZE, StorageError, Superblock, decode_secondary_index_key_for_def,
     encode_u64_key, next_prefix_key, pack_row_id,
 };
 use crate::storage::lock_mgr::{
@@ -1256,6 +1256,17 @@ impl Table {
         mode: crate::ast::FulltextMode,
         mvcc_overlay: Option<&fulltext::FtMvccOverlay<'_>>,
     ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
+        self.eval_fulltext_with_cancel(idx_pos, query, mode, mvcc_overlay, &mut || Ok(()))
+    }
+
+    pub fn eval_fulltext_with_cancel(
+        &self,
+        idx_pos: usize,
+        query: &str,
+        mode: crate::ast::FulltextMode,
+        mvcc_overlay: Option<&fulltext::FtMvccOverlay<'_>>,
+        cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
         let Some(idx) = self.schema.indexes.get(idx_pos) else {
             return Err(StorageError::CorruptPage {
                 page_id: 0,
@@ -1281,18 +1292,36 @@ impl Table {
             |_: &mut fulltext::BTreeMapFtReader<'_>, loc: &[u8]| Ok(rows.get(loc).cloned());
         let scores = match mode {
             crate::ast::FulltextMode::NaturalLanguage => {
-                fulltext::eval_natural_language(&mut reader, mvcc_overlay, query)?
+                fulltext::eval_natural_language_with_cancel(
+                    &mut reader,
+                    mvcc_overlay,
+                    query,
+                    cancel_check,
+                )?
             }
             crate::ast::FulltextMode::NaturalLanguageQueryExpansion
             | crate::ast::FulltextMode::QueryExpansion => {
-                fulltext::eval_query_expansion(&mut reader, mvcc_overlay, idx, query, fetch_row)?
+                fulltext::eval_query_expansion_with_cancel(
+                    &mut reader,
+                    mvcc_overlay,
+                    idx,
+                    query,
+                    fetch_row,
+                    cancel_check,
+                )?
             }
-            crate::ast::FulltextMode::Boolean => {
-                fulltext::eval_boolean_mode(&mut reader, mvcc_overlay, idx, query, fetch_row)?
-            }
+            crate::ast::FulltextMode::Boolean => fulltext::eval_boolean_mode_with_cancel(
+                &mut reader,
+                mvcc_overlay,
+                idx,
+                query,
+                fetch_row,
+                cancel_check,
+            )?,
         };
         let mut out = Vec::with_capacity(scores.len());
         for (loc, score) in scores {
+            cancel_check()?;
             if score <= 0.0 {
                 continue;
             }
@@ -1445,13 +1474,13 @@ impl Table {
         };
         let mut out = Vec::new();
         for (key, ()) in tree.range::<[u8], _>((lo, hi)) {
-            let (vals, loc) = decode_secondary_index_key(
+            let (vals, loc) = decode_secondary_index_key_for_def(
                 key,
                 &self.schema.columns,
-                &idx_def.columns,
+                idx_def,
                 clustered_pk_col,
             )?;
-            if covering_only {
+            if covering_only && idx_def.is_plain_col_index() {
                 let mut row = vec![Value::Null; self.schema.columns.len()];
                 for (&col_idx, val) in idx_def.columns.iter().zip(vals) {
                     row[col_idx] = val;
@@ -1515,10 +1544,10 @@ impl Table {
         } else {
             None
         };
-        let (_, loc) = decode_secondary_index_key(
+        let (_, loc) = decode_secondary_index_key_for_def(
             sec_key,
             &self.schema.columns,
-            &idx_def.columns,
+            idx_def,
             clustered_pk_col,
         )?;
         match loc {
@@ -1610,10 +1639,10 @@ impl Table {
         };
         let mut out = Vec::new();
         for (key, ()) in tree.range::<[u8], _>((lo, hi)) {
-            let (_, loc) = decode_secondary_index_key(
+            let (_, loc) = decode_secondary_index_key_for_def(
                 key,
                 &self.schema.columns,
-                &idx_def.columns,
+                idx_def,
                 clustered_pk_col,
             )?;
             let primary_key: &[u8] = match &loc {

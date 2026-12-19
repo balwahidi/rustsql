@@ -3184,6 +3184,28 @@ impl PersistentStore {
         mode: FulltextMode,
         mvcc_overlay: Option<&FtMvccOverlay<'_>>,
     ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
+        self.eval_fulltext_committed_with_cancel(
+            table_name,
+            tx_overlay,
+            idx_pos,
+            query,
+            mode,
+            mvcc_overlay,
+            &mut || Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_fulltext_committed_with_cancel(
+        &mut self,
+        table_name: &str,
+        tx_overlay: Option<&TxOverlay>,
+        idx_pos: usize,
+        query: &str,
+        mode: FulltextMode,
+        mvcc_overlay: Option<&FtMvccOverlay<'_>>,
+        cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
         struct DualFtKv<'a, P: PageAccess + ?Sized> {
             pager: &'a mut P,
             ft_root: u32,
@@ -3232,6 +3254,7 @@ impl PersistentStore {
             query: &str,
             mode: FulltextMode,
             mvcc_overlay: Option<&FtMvccOverlay<'_>>,
+            cancel_check: &mut dyn FnMut() -> Result<(), StorageError>,
         ) -> Result<Vec<fulltext::FulltextHit>, StorageError> {
             let mut kv = DualFtKv {
                 pager,
@@ -3240,18 +3263,34 @@ impl PersistentStore {
                 schema: &entry.schema,
             };
             let scores = match mode {
-                FulltextMode::NaturalLanguage => {
-                    fulltext::eval_natural_language(&mut kv, mvcc_overlay, query)?
-                }
+                FulltextMode::NaturalLanguage => fulltext::eval_natural_language_with_cancel(
+                    &mut kv,
+                    mvcc_overlay,
+                    query,
+                    cancel_check,
+                )?,
                 FulltextMode::NaturalLanguageQueryExpansion | FulltextMode::QueryExpansion => {
-                    fulltext::eval_query_expansion(&mut kv, mvcc_overlay, idx, query, fetch_row)?
+                    fulltext::eval_query_expansion_with_cancel(
+                        &mut kv,
+                        mvcc_overlay,
+                        idx,
+                        query,
+                        fetch_row,
+                        cancel_check,
+                    )?
                 }
-                FulltextMode::Boolean => {
-                    fulltext::eval_boolean_mode(&mut kv, mvcc_overlay, idx, query, fetch_row)?
-                }
+                FulltextMode::Boolean => fulltext::eval_boolean_mode_with_cancel(
+                    &mut kv,
+                    mvcc_overlay,
+                    idx,
+                    query,
+                    fetch_row,
+                    cancel_check,
+                )?,
             };
             let mut out = Vec::with_capacity(scores.len());
             for (loc, score) in scores {
+                cancel_check()?;
                 if score <= 0.0 {
                     continue;
                 }
@@ -3287,9 +3326,25 @@ impl PersistentStore {
         match tx_overlay {
             Some(ov) => {
                 let mut reader = ReadOverlayPager::new(&mut self.pager, &self.staged_pages, ov);
-                run_on_pager(&mut reader, &entry, idx, query, mode, mvcc_overlay)
+                run_on_pager(
+                    &mut reader,
+                    &entry,
+                    idx,
+                    query,
+                    mode,
+                    mvcc_overlay,
+                    cancel_check,
+                )
             }
-            None => run_on_pager(&mut self.pager, &entry, idx, query, mode, mvcc_overlay),
+            None => run_on_pager(
+                &mut self.pager,
+                &entry,
+                idx,
+                query,
+                mode,
+                mvcc_overlay,
+                cancel_check,
+            ),
         }
     }
 
@@ -4118,6 +4173,26 @@ impl PersistentStore {
                 new_display_name,
             );
         }
+        for col in &mut entry.schema.columns {
+            if let Some(ref mut g) = col.generated {
+                g.expr_sql = crate::exec::rewrite_check_constraint_table(
+                    &g.expr_sql,
+                    &old_display,
+                    new_display_name,
+                );
+            }
+        }
+        for idx in &mut entry.schema.indexes {
+            for part in &mut idx.key_parts {
+                if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                    *expr_sql = crate::exec::rewrite_check_constraint_table(
+                        expr_sql,
+                        &old_display,
+                        new_display_name,
+                    );
+                }
+            }
+        }
         // If moving across databases, adjust outgoing FKs on the moved table so their parent
         // database resolution remains exact before updating incoming FKs across all tables.
         if !old_db.eq_ignore_ascii_case(&new_db) {
@@ -4482,6 +4557,26 @@ impl PersistentStore {
                         &old_display,
                         &new_display,
                     );
+                }
+                for col in &mut entry.schema.columns {
+                    if let Some(ref mut g) = col.generated {
+                        g.expr_sql = crate::exec::rewrite_check_constraint_table(
+                            &g.expr_sql,
+                            &old_display,
+                            &new_display,
+                        );
+                    }
+                }
+                for idx in &mut entry.schema.indexes {
+                    for part in &mut idx.key_parts {
+                        if let IndexKeyPart::Expr { expr_sql, .. } = part {
+                            *expr_sql = crate::exec::rewrite_check_constraint_table(
+                                expr_sql,
+                                &old_display,
+                                &new_display,
+                            );
+                        }
+                    }
                 }
                 if !old_db.eq_ignore_ascii_case(&new_db) {
                     for fk in &mut entry.schema.foreign_keys {
@@ -6821,14 +6916,44 @@ fn decode_catalog_ext_tlvs(
                     let expr_sql = std::str::from_utf8(read_from!(payload, &mut tp, elen)?)
                         .map_err(|e| corrupt(format!("invalid UTF-8 expr in TLV 0x0001: {e}")))?
                         .to_owned();
+                    if expr_sql.trim().is_empty() {
+                        return Err(corrupt(format!(
+                            "TLV 0x0001 empty generated expression for '{skey}' col {cidx}"
+                        )));
+                    }
                     let entry = entries.get_mut(skey).ok_or_else(|| {
                         corrupt(format!("TLV 0x0001 references unknown table '{skey}'"))
                     })?;
+                    let has_default = entry
+                        .schema
+                        .column_defaults
+                        .get(cidx)
+                        .is_some_and(Option::is_some);
                     let col = entry.schema.columns.get_mut(cidx).ok_or_else(|| {
                         corrupt(format!(
                             "TLV 0x0001 column index {cidx} out of bounds for '{skey}'"
                         ))
                     })?;
+                    if col.auto_increment {
+                        return Err(corrupt(format!(
+                            "TLV 0x0001 generated column '{skey}' col {cidx} cannot be AUTO_INCREMENT"
+                        )));
+                    }
+                    if col.default_current_timestamp {
+                        return Err(corrupt(format!(
+                            "TLV 0x0001 generated column '{skey}' col {cidx} cannot have DEFAULT CURRENT_TIMESTAMP"
+                        )));
+                    }
+                    if has_default {
+                        return Err(corrupt(format!(
+                            "TLV 0x0001 generated column '{skey}' col {cidx} cannot have a DEFAULT value"
+                        )));
+                    }
+                    if col.primary_key && storage == GeneratedStorage::Virtual {
+                        return Err(corrupt(format!(
+                            "TLV 0x0001 VIRTUAL generated column '{skey}' col {cidx} cannot be PRIMARY KEY"
+                        )));
+                    }
                     col.generated = Some(GeneratedColDef { expr_sql, storage });
                 }
             }
@@ -6864,6 +6989,11 @@ fn decode_catalog_ext_tlvs(
                     if pcnt == 0 {
                         return Err(corrupt(format!(
                             "TLV 0x0002 index '{skey}'[{ipos}] has 0 key parts"
+                        )));
+                    }
+                    if pcnt > (payload.len() - tp) / 7 {
+                        return Err(corrupt(format!(
+                            "TLV 0x0002 index '{skey}'[{ipos}] key part count {pcnt} exceeds payload bounds"
                         )));
                     }
                     let col_len = entries
@@ -6935,11 +7065,96 @@ fn decode_catalog_ext_tlvs(
                         }
                     }
                     let entry = entries.get_mut(skey).expect("checked exists");
-                    let idx = entry.schema.indexes.get_mut(ipos).ok_or_else(|| {
-                        corrupt(format!(
-                            "TLV 0x0002 index position {ipos} out of bounds for '{skey}'"
-                        ))
-                    })?;
+                    let idx_unique = entry
+                        .schema
+                        .indexes
+                        .get(ipos)
+                        .ok_or_else(|| {
+                            corrupt(format!(
+                                "TLV 0x0002 index position {ipos} out of bounds for '{skey}'"
+                            ))
+                        })?
+                        .unique;
+                    if kind == IndexKind::Fulltext && idx_unique {
+                        return Err(corrupt(format!(
+                            "TLV 0x0002 FULLTEXT index '{skey}'[{ipos}] cannot be UNIQUE"
+                        )));
+                    }
+                    for part in &parts {
+                        match part {
+                            IndexKeyPart::Column {
+                                col_idx,
+                                prefix_len,
+                            } => {
+                                let col = &entry.schema.columns[*col_idx];
+                                if kind == IndexKind::Fulltext {
+                                    if prefix_len.is_some() {
+                                        return Err(corrupt(format!(
+                                            "TLV 0x0002 FULLTEXT index '{skey}'[{ipos}] cannot have prefix length"
+                                        )));
+                                    }
+                                    if !matches!(
+                                        col.col_type,
+                                        ColumnType::Char(_)
+                                            | ColumnType::Varchar(_)
+                                            | ColumnType::Text
+                                    ) {
+                                        return Err(corrupt(format!(
+                                            "TLV 0x0002 FULLTEXT index '{skey}'[{ipos}] references non-string column {col_idx}"
+                                        )));
+                                    }
+                                    if col.is_virtual() {
+                                        return Err(corrupt(format!(
+                                            "TLV 0x0002 FULLTEXT index '{skey}'[{ipos}] cannot reference VIRTUAL column {col_idx}"
+                                        )));
+                                    }
+                                } else if let Some(n) = *prefix_len {
+                                    if n == 0 {
+                                        return Err(corrupt(format!(
+                                            "TLV 0x0002 index '{skey}'[{ipos}] has zero prefix length"
+                                        )));
+                                    }
+                                    let valid = match col.col_type {
+                                        ColumnType::Char(m)
+                                        | ColumnType::Varchar(m)
+                                        | ColumnType::Binary(m)
+                                        | ColumnType::VarBinary(m) => n <= m,
+                                        ColumnType::Text | ColumnType::Blob => true,
+                                        _ => false,
+                                    };
+                                    if !valid {
+                                        return Err(corrupt(format!(
+                                            "TLV 0x0002 index '{skey}'[{ipos}] invalid prefix {n} for column type {:?}",
+                                            col.col_type
+                                        )));
+                                    }
+                                }
+                            }
+                            IndexKeyPart::Expr {
+                                expr_sql,
+                                inferred_type,
+                                ..
+                            } => {
+                                if kind == IndexKind::Fulltext {
+                                    return Err(corrupt(format!(
+                                        "TLV 0x0002 FULLTEXT index '{skey}'[{ipos}] cannot contain expression key part"
+                                    )));
+                                }
+                                if expr_sql.trim().is_empty() {
+                                    return Err(corrupt(format!(
+                                        "TLV 0x0002 index '{skey}'[{ipos}] has empty expression key part"
+                                    )));
+                                }
+                                if matches!(inferred_type, ColumnType::Json | ColumnType::Blob) {
+                                    return Err(corrupt(format!(
+                                        "TLV 0x0002 index '{skey}'[{ipos}] has unsupported expression type {:?}",
+                                        inferred_type
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    let idx = &mut entry.schema.indexes[ipos];
                     idx.kind = kind;
                     idx.key_parts = parts;
                     idx.sync_columns_from_key_parts();
@@ -8861,6 +9076,7 @@ mod tests {
                 expr_sql: "id > 0".to_owned(),
                 storage: GeneratedStorage::Virtual,
             });
+            ord.schema.column_defaults[1] = None;
             ord.schema.indexes.push(IndexDef {
                 name: "idx_notes_pfx".to_owned(),
                 columns: vec![6],
@@ -10256,5 +10472,266 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn catalog_v11_tlv_oom_guard_and_semantic_validation() {
+        fn make_entry(cols: Vec<ColumnDef>, idxs: Vec<IndexDef>) -> CatalogEntry {
+            let col_len = cols.len();
+            CatalogEntry {
+                schema: TableSchema {
+                    name: "t".to_owned(),
+                    columns: cols,
+                    pk_index: Some(0),
+                    pk_columns: vec![0],
+                    indexes: idxs,
+                    column_defaults: vec![None; col_len],
+                    foreign_keys: Vec::new(),
+                    check_constraints: Vec::new(),
+                    default_collation: Collation::Utf8mb40900AiCi,
+                },
+                layout_mode: TableLayoutMode::Clustered,
+                root_page_id: 2,
+                pk_index_root_page: INVALID_PAGE_ID,
+                next_auto_inc: 1,
+                next_row_id: 1,
+                table_id: 1,
+            }
+        }
+
+        fn mk_col(name: &str, ct: ColumnType, pk: bool) -> ColumnDef {
+            ColumnDef {
+                name: name.to_owned(),
+                col_type: ct,
+                temporal_fsp: 0,
+                not_null: pk,
+                primary_key: pk,
+                auto_increment: false,
+                default_current_timestamp: false,
+                default_current_timestamp_fsp: 0,
+                collation: if ct.is_text_like() {
+                    Collation::Utf8mb40900AiCi
+                } else {
+                    Collation::Binary
+                },
+                zerofill: false,
+                display_width: None,
+                enum_values: Vec::new(),
+                generated: None,
+                comment: None,
+            }
+        }
+
+        fn wrap_tlv(tag: u16, payload: &[u8]) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&1u32.to_le_bytes()); // sec_count = 1
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        }
+
+        fn encode_gen_tlv(skey: &str, cidx: u16, skind: u8, expr: &str) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&(skey.len() as u16).to_le_bytes());
+            p.extend_from_slice(skey.as_bytes());
+            p.extend_from_slice(&cidx.to_le_bytes());
+            p.push(skind);
+            p.extend_from_slice(&(expr.len() as u32).to_le_bytes());
+            p.extend_from_slice(expr.as_bytes());
+            wrap_tlv(CATALOG_EXT_GENERATED_COLUMNS, &p)
+        }
+
+        fn encode_idx_tlv(skey: &str, ipos: u16, kind: u8, pcnt: u16, parts_raw: &[u8]) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&(skey.len() as u16).to_le_bytes());
+            p.extend_from_slice(skey.as_bytes());
+            p.extend_from_slice(&ipos.to_le_bytes());
+            p.push(kind);
+            p.extend_from_slice(&pcnt.to_le_bytes());
+            p.extend_from_slice(parts_raw);
+            wrap_tlv(CATALOG_EXT_INDEX_METADATA, &p)
+        }
+
+        // 1. Corrupt pcnt = 65535 with 0 trailing bytes must fail with CorruptPage (no OOM).
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "t".to_owned(),
+            make_entry(
+                vec![
+                    mk_col("id", ColumnType::Int, true),
+                    mk_col("s", ColumnType::Text, false),
+                ],
+                vec![IndexDef::plain("ix".to_owned(), vec![1], false, 3)],
+            ),
+        );
+        let oom_buf = encode_idx_tlv("t", 0, IndexKind::BTree as u8, u16::MAX, &[]);
+        let mut pos = 0;
+        let err = decode_catalog_ext_tlvs(&oom_buf, &mut pos, &mut entries, 1).unwrap_err();
+        assert!(matches!(err, StorageError::CorruptPage { .. }), "{err:?}");
+
+        // 2. TLV 0x0001 rejects empty expr, auto_increment, default_current_timestamp, default val, PK+Virtual.
+        for bad_case in 0..5 {
+            let mut col = mk_col("g", ColumnType::Int, bad_case == 4);
+            let mut default_val = None;
+            let mut skind = GeneratedStorage::Stored as u8;
+            let mut expr = "id + 1";
+            match bad_case {
+                0 => expr = "   ",
+                1 => col.auto_increment = true,
+                2 => col.default_current_timestamp = true,
+                3 => default_val = Some(Value::Int(1)),
+                4 => skind = GeneratedStorage::Virtual as u8,
+                _ => unreachable!(),
+            }
+            let mut ent = make_entry(
+                vec![mk_col("id", ColumnType::Int, bad_case != 4), col],
+                vec![],
+            );
+            ent.schema.column_defaults[1] = default_val;
+            let mut map = BTreeMap::new();
+            map.insert("t".to_owned(), ent);
+            let buf = encode_gen_tlv("t", 1, skind, expr);
+            let mut pos = 0;
+            let err = decode_catalog_ext_tlvs(&buf, &mut pos, &mut map, 1).unwrap_err();
+            assert!(
+                matches!(err, StorageError::CorruptPage { .. }),
+                "case {bad_case}: {err:?}"
+            );
+        }
+
+        // 3. TLV 0x0002 semantic validation for FULLTEXT & BTree parts.
+        let check_idx = |entry: CatalogEntry, kind: IndexKind, part: &[u8], label: &str| {
+            let mut map = BTreeMap::new();
+            map.insert("t".to_owned(), entry);
+            let buf = encode_idx_tlv("t", 0, kind as u8, 1, part);
+            let mut pos = 0;
+            let err = decode_catalog_ext_tlvs(&buf, &mut pos, &mut map, 1).unwrap_err();
+            assert!(
+                matches!(err, StorageError::CorruptPage { .. }),
+                "{label}: {err:?}"
+            );
+        };
+
+        let col_part = |cidx: u16, pfx: u32| -> Vec<u8> {
+            let mut b = vec![0u8];
+            b.extend_from_slice(&cidx.to_le_bytes());
+            b.extend_from_slice(&pfx.to_le_bytes());
+            b
+        };
+        let expr_part = |expr: &str, ct: ColumnType| -> Vec<u8> {
+            let mut b = vec![1u8];
+            b.extend_from_slice(&(expr.len() as u32).to_le_bytes());
+            b.extend_from_slice(expr.as_bytes());
+            let (tag, arg) = encode_col_type_v8(ct, 0);
+            b.push(tag);
+            b.extend_from_slice(&arg.to_le_bytes());
+            b.extend_from_slice(&Collation::Utf8mb4Bin.wire_id().to_le_bytes());
+            b
+        };
+
+        let mut vcol = mk_col("v", ColumnType::Varchar(32), false);
+        vcol.generated = Some(GeneratedColDef {
+            expr_sql: "'x'".to_owned(),
+            storage: GeneratedStorage::Virtual,
+        });
+        let base_cols = || {
+            vec![
+                mk_col("id", ColumnType::Int, true),
+                mk_col("s", ColumnType::Varchar(32), false),
+                vcol.clone(),
+            ]
+        };
+
+        // FULLTEXT unique
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ft".to_owned(), vec![1], true, 3)],
+            ),
+            IndexKind::Fulltext,
+            &col_part(1, 0),
+            "fulltext unique",
+        );
+        // FULLTEXT expr
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ft".to_owned(), vec![1], false, 3)],
+            ),
+            IndexKind::Fulltext,
+            &expr_part("LOWER(s)", ColumnType::Varchar(32)),
+            "fulltext expr",
+        );
+        // FULLTEXT prefix
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ft".to_owned(), vec![1], false, 3)],
+            ),
+            IndexKind::Fulltext,
+            &col_part(1, 4),
+            "fulltext prefix",
+        );
+        // FULLTEXT non-string col
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ft".to_owned(), vec![0], false, 3)],
+            ),
+            IndexKind::Fulltext,
+            &col_part(0, 0),
+            "fulltext non-string",
+        );
+        // FULLTEXT virtual col
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ft".to_owned(), vec![2], false, 3)],
+            ),
+            IndexKind::Fulltext,
+            &col_part(2, 0),
+            "fulltext virtual",
+        );
+        // BTree prefix on INT
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ix".to_owned(), vec![0], false, 3)],
+            ),
+            IndexKind::BTree,
+            &col_part(0, 4),
+            "btree prefix on int",
+        );
+        // BTree expr JSON / Blob / empty
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ix".to_owned(), vec![1], false, 3)],
+            ),
+            IndexKind::BTree,
+            &expr_part("s", ColumnType::Json),
+            "btree expr json",
+        );
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ix".to_owned(), vec![1], false, 3)],
+            ),
+            IndexKind::BTree,
+            &expr_part("s", ColumnType::Blob),
+            "btree expr blob",
+        );
+        check_idx(
+            make_entry(
+                base_cols(),
+                vec![IndexDef::plain("ix".to_owned(), vec![1], false, 3)],
+            ),
+            IndexKind::BTree,
+            &expr_part("  ", ColumnType::Varchar(32)),
+            "btree expr empty",
+        );
     }
 }
