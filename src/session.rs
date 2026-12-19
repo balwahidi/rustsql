@@ -16,7 +16,7 @@ use crate::ast::{
     JoinType, MultiDeleteStmt, MultiDeleteTarget, MultiUpdateStmt, OrderByItem, PrivilegeKind,
     QualifiedTable, QueryBody, SelectLockClause, SelectLockMode, SelectLockWait,
     SelectProjectionItem, SelectStmt, SetAssignmentTarget, SetAssignmentValue, SetOpQuery, SetStmt,
-    SortDirection, Statement, TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
+    Statement, TableLockItem, TableRef, TableSource, UpdateStmt, UserSpec,
 };
 // Stage 7:
 use crate::auth::{AccountStore, CancelRegistry, DEFAULT_ACCOUNT_HOST, Privilege, ProcessInfo};
@@ -66,7 +66,7 @@ use crate::storage::{
 };
 use crate::types::{
     ColumnMeta, ColumnType, DecimalVal, QueryOutput, Value, current_utc_datetime_us_precise,
-    sql_cmp_values, truncate_datetime_us_to_fsp,
+    truncate_datetime_us_to_fsp,
 };
 
 /// Server version string advertised in `HandshakeV10` and `SELECT @@version`.
@@ -12490,14 +12490,13 @@ fn validate_enum_set_duplicates(
     } else {
         "SET"
     };
-    let mut seen: Vec<&str> = Vec::with_capacity(enum_values.len());
+    let mut seen = HashSet::with_capacity(enum_values.len());
     for m in enum_values {
-        if seen.iter().any(|&prev| collation.eq_str(prev, m)) {
+        if !seen.insert(collation.sort_key(m)) {
             return Err(SqlError::duplicate_value_in_enum_or_set(
                 col_name, m, type_name, span,
             ));
         }
-        seen.push(m.as_str());
     }
     Ok(())
 }
@@ -20231,42 +20230,6 @@ fn exec_insert_upsert_persistent(
     })
 }
 
-fn eval_value_to_sort_value(v: EvalValue<'_>) -> Value {
-    match v {
-        EvalValue::Null => Value::Null,
-        EvalValue::Bool(b) => Value::TinyInt(i8::from(b)),
-        EvalValue::Int(n) => {
-            if let Ok(i) = i64::try_from(n) {
-                Value::BigInt(i)
-            } else {
-                Value::Decimal(DecimalVal::from_i128(n))
-            }
-        }
-        EvalValue::UInt(u) => Value::UInt(u),
-        EvalValue::Float32(f) => Value::Float32(f),
-        EvalValue::Float(f) => Value::float(f),
-        EvalValue::Decimal(d) => Value::Decimal(d),
-        EvalValue::Date(d) => Value::Date(d),
-        EvalValue::DateTime(us) => Value::DateTime(us),
-        EvalValue::Time(us) => Value::Time(us),
-        EvalValue::Year(y) => Value::Year(y),
-        EvalValue::Bit { value, width } => Value::Bit { value, width },
-        EvalValue::Enum { idx, label } => Value::Enum {
-            idx,
-            label: label.into_owned().into_boxed_str(),
-        },
-        EvalValue::Set { bits, label } => Value::Set {
-            bits,
-            label: label.into_owned().into_boxed_str(),
-        },
-        EvalValue::Text(s) => Value::Text(s.into_owned()),
-        EvalValue::Json(s) => Value::Json(s.into_owned().into_boxed_str()),
-        EvalValue::Bytes(b) | EvalValue::RawStringBytes(b) => {
-            Value::Bytes(b.into_owned().into_boxed_slice())
-        }
-    }
-}
-
 fn sort_and_limit_dml_rows(
     matched: &mut Vec<KeyedRow>,
     schema: &TableSchema,
@@ -20292,37 +20255,16 @@ fn sort_and_limit_dml_rows_with_alias(
         return Ok(());
     }
     if !order_by.is_empty() && matched.len() > 1 {
-        let mut keyed: Vec<(KeyedRow, Vec<Value>)> = Vec::with_capacity(matched.len());
-        for kr in matched.drain(..) {
-            let mut keys = Vec::with_capacity(order_by.len());
-            for ob in order_by {
-                let ev = eval_single_table_expr_with_alias(
-                    &ob.expr,
-                    Some(schema),
-                    alias,
-                    Some(kr.1.as_slice()),
-                    ctx,
-                    params,
-                    "order clause",
-                )?;
-                keys.push(eval_value_to_sort_value(ev));
-            }
-            keyed.push((kr, keys));
-        }
-        keyed.sort_by(|(_, ka), (_, kb)| {
-            for ((va, vb), ob) in ka.iter().zip(kb.iter()).zip(order_by.iter()) {
-                let ord = sql_cmp_values(va, vb);
-                let directed = match ob.direction {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                };
-                if directed != Ordering::Equal {
-                    return directed;
-                }
-            }
-            Ordering::Equal
-        });
-        matched.extend(keyed.into_iter().map(|(kr, _)| kr));
+        let scope = QueryScope::single_table_in_db_with_alias(
+            ctx.dml_target_db
+                .or(ctx.config.database.as_deref())
+                .map(str::to_owned),
+            schema.clone(),
+            alias,
+            TableLayoutMode::Clustered,
+            false,
+        );
+        crate::exec::sort_dml_rows(matched, &scope, order_by, ctx, params)?;
     }
     if let Some(n) = limit {
         matched.truncate(n);

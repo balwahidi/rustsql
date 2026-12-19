@@ -51,9 +51,8 @@ use crate::types::{
     MICROS_PER_DAY, MICROS_PER_SEC, QueryOutput, TriBool, Value, bit_to_be_bytes, compare_u64_f64,
     datetime_to_ymdhms_us, days_in_month, days_to_ymd, format_date, format_datetime, format_time,
     normalize_f32, normalize_f64, parse_date_str, parse_datetime_str, parse_time_str,
-    parse_year_i64, parse_year_str, pow10_i128, sql_cmp_values, sql_cmp_values_with_collation,
-    time_to_parts, truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days,
-    ymdhms_us_to_datetime,
+    parse_year_i64, parse_year_str, pow10_i128, sql_cmp_values_with_collation, time_to_parts,
+    truncate_datetime_us_to_fsp, truncate_time_us_to_fsp, ymd_to_days, ymdhms_us_to_datetime,
 };
 
 /// Read-only execution context carrying session flags and session-scoped user variables.
@@ -9567,15 +9566,6 @@ fn find_col_def_by_global(scope: &QueryScope, g_idx: usize) -> Option<(&BoundTab
     None
 }
 
-fn compare_eval_values(
-    l: &EvalValue<'_>,
-    r: &EvalValue<'_>,
-    op: BinaryOp,
-    span: Span,
-) -> Result<TriBool, SqlError> {
-    compare_eval_values_collated(l, r, op, Collation::Utf8mb4Bin, span)
-}
-
 fn compare_eval_values_collated(
     l: &EvalValue<'_>,
     r: &EvalValue<'_>,
@@ -14386,8 +14376,20 @@ fn eval_expr_with_upsert<'a>(
                             upsert,
                             subq.as_deref_mut(),
                         )?;
-                        if compare_eval_values(&op_val, &w_val, BinaryOp::Eq, when_expr.span)?
-                            .is_true()
+                        let coll = resolve_binary_collation(
+                            infer_expr_collation(op_expr, scope, aliases, ctx)?,
+                            infer_expr_collation(when_expr, scope, aliases, ctx)?,
+                            Some(when_expr.span),
+                        )?
+                        .collation;
+                        if compare_eval_values_collated(
+                            &op_val,
+                            &w_val,
+                            BinaryOp::Eq,
+                            coll,
+                            when_expr.span,
+                        )?
+                        .is_true()
                         {
                             return eval_expr_with_upsert(
                                 then_expr, scope, src, aliases, ctx, params, context, upsert, subq,
@@ -14809,24 +14811,19 @@ enum SumAcc {
 }
 
 impl SumAcc {
-    #[inline]
-    fn add_i128(&mut self, n: i128, func_name: &str, span: Span) -> Result<(), SqlError> {
-        match self {
-            Self::Empty => *self = Self::Int(n),
-            Self::Int(cur) => {
-                *cur = cur.checked_add(n).ok_or_else(|| {
-                    SqlError::scalar_out_of_range(format!("{func_name} overflow"), Some(span))
-                })?;
-            }
-            Self::Decimal(cur) => {
-                *cur = cur.checked_add(DecimalVal::from_i128(n)).ok_or_else(|| {
-                    SqlError::scalar_out_of_range(format!("{func_name} overflow"), Some(span))
-                })?;
-            }
-            Self::Float(cur) => *cur += n as f64,
-        }
+    fn add_binary(
+        &mut self,
+        lv: &Value,
+        rv: &Value,
+        op: BinaryOp,
+        bin_span: Span,
+        span: Span,
+    ) -> Result<(), SqlError> {
+        let ev = eval_value_binary_arith(lv, rv, op, bin_span)?;
+        self.add_eval(&ev, "SUM", span)?;
         Ok(())
     }
+
     fn from_eval(
         val: &EvalValue<'_>,
         func_name: &str,
@@ -15258,19 +15255,34 @@ fn eval_group_concat(
     params: &[Value],
     mut subq: Option<&mut SubqueryExecCtx<'_, '_>>,
 ) -> Result<EvalValue<'static>, SqlError> {
-    let mut entries: Vec<(String, Vec<String>, Vec<Value>)> = Vec::with_capacity(group_rows.len());
+    let mut entries = Vec::with_capacity(group_rows.len());
+    let mut distinct_colls = Vec::new();
+    if distinct {
+        for expr in exprs {
+            distinct_colls.push(infer_expr_collation(expr, scope, None, ctx)?.collation);
+        }
+    }
+    let mut order_exprs = Vec::with_capacity(order_by.len());
+    let mut dirs = Vec::with_capacity(order_by.len());
+    for ob in order_by {
+        let key = match ob.expr.kind {
+            ExprKind::IntLit(n) if n >= 1 && (n as usize) <= exprs.len() => &exprs[n as usize - 1],
+            _ => &ob.expr,
+        };
+        order_exprs.push(key);
+        dirs.push((
+            ob.direction,
+            infer_expr_collation(key, scope, None, ctx)?.collation,
+        ));
+    }
     for (row_idx, r) in group_rows.iter().enumerate() {
         if (row_idx & 0xFF) == 0 {
             ctx.check_cancelled()?;
         }
         let mut item = String::new();
-        let mut parts: Vec<String> = if distinct {
-            Vec::with_capacity(exprs.len())
-        } else {
-            Vec::new()
-        };
+        let mut parts = Vec::with_capacity(distinct_colls.len());
         let mut has_null = false;
-        for e in exprs {
+        for (idx, e) in exprs.iter().enumerate() {
             let v = eval_expr_with_upsert(
                 e,
                 scope,
@@ -15289,20 +15301,14 @@ fn eval_group_concat(
             let part = eval_value_to_string(&v);
             item.push_str(&part);
             if distinct {
-                parts.push(part);
+                parts.push(distinct_colls[idx].sort_key(&part).into_owned());
             }
         }
         if has_null {
             continue;
         }
         let mut keys = Vec::with_capacity(order_by.len());
-        for ob in order_by {
-            let key_expr = match ob.expr.kind {
-                ExprKind::IntLit(n) if n >= 1 && (n as usize) <= exprs.len() => {
-                    &exprs[(n as usize) - 1]
-                }
-                _ => &ob.expr,
-            };
+        for &key_expr in &order_exprs {
             let k = eval_projected_with_subq(
                 key_expr,
                 scope,
@@ -15323,34 +15329,14 @@ fn eval_group_concat(
     }
 
     if !order_by.is_empty() && entries.len() > 1 {
-        let dirs: Vec<(SortDirection, Collation)> = order_by
-            .iter()
-            .map(|o| {
-                let c = infer_expr_collation(&o.expr, scope, None, ctx)
-                    .map_or(Collation::Utf8mb4Bin, |d| d.collation);
-                (o.direction, c)
-            })
-            .collect();
-        entries.sort_by(|a, b| {
-            for ((va, vb), &(dir, coll)) in a.2.iter().zip(b.2.iter()).zip(dirs.iter()) {
-                let ord = sql_cmp_values_with_collation(va, vb, coll);
-                let directed = match dir {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                };
-                if directed != Ordering::Equal {
-                    return directed;
-                }
-            }
-            Ordering::Equal
-        });
+        entries.sort_by(|a, b| compare_order_keys(&a.2, &b.2, &dirs));
     }
 
     let sep = separator.unwrap_or(",");
     let mut out = String::new();
     let mut first = true;
     if distinct {
-        let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(entries.len());
+        let mut seen = HashSet::with_capacity(entries.len());
         for (item, parts, _) in entries {
             if seen.insert(parts) {
                 if !first {
@@ -15472,6 +15458,7 @@ fn eval_projected_with_subq<'a>(
         && let Some(inner) = args.first()
         && let Some(group_rows) = src.group_rows()
     {
+        let coll = infer_expr_collation(inner, scope, None, ctx)?.collation;
         let mut best: Option<Value> = None;
         for r in group_rows {
             let v = eval_projected_with_subq(
@@ -15490,7 +15477,7 @@ fn eval_projected_with_subq<'a>(
             match &best {
                 None => best = Some(v),
                 Some(cur) => {
-                    let ord = sql_cmp_values(&v, cur);
+                    let ord = sql_cmp_values_with_collation(&v, cur, coll);
                     let better = match func {
                         AggFunc::Min => ord == Ordering::Less,
                         AggFunc::Max => ord == Ordering::Greater,
@@ -22316,17 +22303,7 @@ impl ExprTopKEntry<'_> {
         b_idx: usize,
         dirs: &[(SortDirection, Collation)],
     ) -> Ordering {
-        for ((va, vb), &(dir, coll)) in a_keys.iter().zip(b_keys.iter()).zip(dirs.iter()) {
-            let ord = sql_cmp_values_with_collation(va, vb, coll);
-            let directed = match dir {
-                SortDirection::Asc => ord,
-                SortDirection::Desc => ord.reverse(),
-            };
-            if directed != Ordering::Equal {
-                return directed;
-            }
-        }
-        a_idx.cmp(&b_idx)
+        compare_order_keys(a_keys, b_keys, dirs).then_with(|| a_idx.cmp(&b_idx))
     }
 }
 
@@ -24814,16 +24791,19 @@ fn execute_select_inner(
             .iter()
             .map(|ob| {
                 resolve_col_or_alias_global(&ob.expr, &plan.scope, &aliases, "order clause")
-                    .map(|col_idx| (col_idx, ob.direction))
+                    .and_then(|col_idx| {
+                        let (_, col) = find_col_def_by_global(&plan.scope, col_idx)?;
+                        Some((col_idx, ob.direction, col.collation))
+                    })
             })
-            .collect::<Option<Vec<(usize, SortDirection)>>>()
+            .collect::<Option<Vec<_>>>()
     {
         ctx.check_cancelled()?;
         let t_sort = collect_timing.then(Instant::now);
         let mut used_top_k = false;
         let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
-            for &(col_idx, dir) in &order_specs {
-                let ord = sql_cmp_values(&a[col_idx], &b[col_idx]);
+            for &(col_idx, dir, coll) in &order_specs {
+                let ord = sql_cmp_values_with_collation(&a[col_idx], &b[col_idx], coll);
                 let directed = match dir {
                     SortDirection::Asc => ord,
                     SortDirection::Desc => ord.reverse(),
@@ -25519,11 +25499,69 @@ fn collect_window_exprs<'a>(
 }
 
 #[inline]
-fn order_keys_equal(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| sql_cmp_values(x, y) == Ordering::Equal)
+fn compare_order_keys(
+    a_keys: &[Value],
+    b_keys: &[Value],
+    dirs: &[(SortDirection, Collation)],
+) -> Ordering {
+    for ((va, vb), &(dir, coll)) in a_keys.iter().zip(b_keys.iter()).zip(dirs.iter()) {
+        let ord = sql_cmp_values_with_collation(va, vb, coll);
+        let directed = match dir {
+            SortDirection::Asc => ord,
+            SortDirection::Desc => ord.reverse(),
+        };
+        if directed != Ordering::Equal {
+            return directed;
+        }
+    }
+    Ordering::Equal
+}
+
+fn order_specs(
+    order_by: &[OrderByItem<'_>],
+    scope: Option<&QueryScope>,
+    aliases: Option<&AliasMap<'_>>,
+    ctx: EvalCtx<'_>,
+) -> Result<Vec<(SortDirection, Collation)>, SqlError> {
+    order_by
+        .iter()
+        .map(|ob| {
+            Ok((
+                ob.direction,
+                infer_expr_collation(&ob.expr, scope, aliases, ctx)?.collation,
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn sort_dml_rows(
+    rows: &mut Vec<crate::storage::KeyedRow>,
+    scope: &QueryScope,
+    order_by: &[OrderByItem<'_>],
+    ctx: EvalCtx<'_>,
+    params: &[Value],
+) -> Result<(), SqlError> {
+    let specs = order_specs(order_by, Some(scope), None, ctx)?;
+    let mut keyed = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        let mut keys = Vec::with_capacity(order_by.len());
+        for ob in order_by {
+            keys.push(eval_projected_with_subq(
+                &ob.expr,
+                Some(scope),
+                EvalSource::Row(&row.1),
+                None,
+                ctx,
+                params,
+                "order clause",
+                None,
+            )?);
+        }
+        keyed.push((row, keys));
+    }
+    keyed.sort_by(|a, b| compare_order_keys(&a.1, &b.1, &specs));
+    rows.extend(keyed.into_iter().map(|(row, _)| row));
+    Ok(())
 }
 
 fn window_frame_bounds(
@@ -25767,12 +25805,13 @@ fn combine_minmax_idx(
     right: &Option<usize>,
     vals: &[Value],
     is_max: bool,
+    coll: Collation,
 ) -> Option<usize> {
     match (*left, *right) {
         (None, r) => r,
         (l, None) => l,
         (Some(li), Some(ri)) => {
-            let ord = sql_cmp_values(&vals[ri], &vals[li]);
+            let ord = sql_cmp_values_with_collation(&vals[ri], &vals[li], coll);
             let better = if is_max {
                 ord == Ordering::Greater
             } else {
@@ -25870,6 +25909,7 @@ fn evaluate_windows<'a>(
             part_map.into_values().collect()
         };
 
+        let dir_colls = order_specs(&over.order_by, scope, win_aliases, ctx)?;
         let has_win_order = !over.partition_by.is_empty() || !over.order_by.is_empty();
         let mut win_perm: Vec<usize> = if has_win_order {
             Vec::with_capacity(n)
@@ -25916,30 +25956,7 @@ fn evaluate_windows<'a>(
                     items.push((row_idx, keys));
                 }
                 if items.len() > 1 {
-                    let dir_colls: Vec<(SortDirection, Collation)> = over
-                        .order_by
-                        .iter()
-                        .map(|o| {
-                            let c = infer_expr_collation(&o.expr, scope, win_aliases, ctx)
-                                .map_or(Collation::Utf8mb4Bin, |d| d.collation);
-                            (o.direction, c)
-                        })
-                        .collect();
-                    items.sort_by(|a, b| {
-                        for ((va, vb), &(dir, coll)) in
-                            a.1.iter().zip(b.1.iter()).zip(dir_colls.iter())
-                        {
-                            let ord = sql_cmp_values_with_collation(va, vb, coll);
-                            let directed = match dir {
-                                SortDirection::Asc => ord,
-                                SortDirection::Desc => ord.reverse(),
-                            };
-                            if directed != Ordering::Equal {
-                                return directed;
-                            }
-                        }
-                        Ordering::Equal
-                    });
+                    items.sort_by(|a, b| compare_order_keys(&a.1, &b.1, &dir_colls));
                 }
             }
             if has_win_order {
@@ -25955,7 +25972,10 @@ fn evaluate_windows<'a>(
                 WindowFunc::Rank => {
                     let mut cur_rank: i64 = 1;
                     for i in 0..len {
-                        if i > 0 && !order_keys_equal(&items[i - 1].1, &items[i].1) {
+                        if i > 0
+                            && compare_order_keys(&items[i - 1].1, &items[i].1, &dir_colls)
+                                != Ordering::Equal
+                        {
                             cur_rank = (i + 1) as i64;
                         }
                         out_vals[items[i].0] = Value::BigInt(cur_rank);
@@ -25964,7 +25984,10 @@ fn evaluate_windows<'a>(
                 WindowFunc::DenseRank => {
                     let mut cur_rank: i64 = 1;
                     for i in 0..len {
-                        if i > 0 && !order_keys_equal(&items[i - 1].1, &items[i].1) {
+                        if i > 0
+                            && compare_order_keys(&items[i - 1].1, &items[i].1, &dir_colls)
+                                != Ordering::Equal
+                        {
                             cur_rank += 1;
                         }
                         out_vals[items[i].0] = Value::BigInt(cur_rank);
@@ -26092,7 +26115,11 @@ fn evaluate_windows<'a>(
                         while start < len {
                             let mut end = start;
                             while end + 1 < len
-                                && order_keys_equal(&items[start].1, &items[end + 1].1)
+                                && compare_order_keys(
+                                    &items[start].1,
+                                    &items[end + 1].1,
+                                    &dir_colls,
+                                ) == Ordering::Equal
                             {
                                 end += 1;
                             }
@@ -26219,6 +26246,9 @@ fn evaluate_windows<'a>(
                                 }
                                 WindowFunc::Min | WindowFunc::Max => {
                                     let is_max = matches!(func, WindowFunc::Max);
+                                    let coll =
+                                        infer_expr_collation(&args[0], scope, win_aliases, ctx)?
+                                            .collation;
                                     if is_full_partition && len > 0 {
                                         let mut best: Option<usize> = None;
                                         for (k, v) in part_vals.iter().enumerate() {
@@ -26231,6 +26261,7 @@ fn evaluate_windows<'a>(
                                                     &Some(k),
                                                     &part_vals,
                                                     is_max,
+                                                    coll,
                                                 );
                                             }
                                         }
@@ -26264,6 +26295,7 @@ fn evaluate_windows<'a>(
                                                             &Some(next_idx),
                                                             &part_vals,
                                                             is_max,
+                                                            coll,
                                                         );
                                                     }
                                                     next_idx += 1;
@@ -26278,7 +26310,7 @@ fn evaluate_windows<'a>(
                                         }
                                     } else if sliding_minmax_is_associative(&part_vals) {
                                         let combine = |l: &Option<usize>, r: &Option<usize>| {
-                                            combine_minmax_idx(l, r, &part_vals, is_max)
+                                            combine_minmax_idx(l, r, &part_vals, is_max, coll)
                                         };
                                         let mut swag: SlidingWindowAgg<Option<usize>> =
                                             SlidingWindowAgg::new();
@@ -26367,6 +26399,7 @@ fn evaluate_windows<'a>(
                                                                 &Some(j),
                                                                 &part_vals,
                                                                 is_max,
+                                                                coll,
                                                             );
                                                         }
                                                     }
@@ -27738,8 +27771,8 @@ enum StreamProjSpec {
     CountCol(usize),
     SumCol(usize, Span),
     AvgCol(usize, Span),
-    MinCol(usize),
-    MaxCol(usize),
+    MinCol(usize, Collation),
+    MaxCol(usize, Collation),
 }
 
 enum StreamProjAcc {
@@ -27765,8 +27798,8 @@ impl StreamProjAcc {
                 count: 0,
                 span,
             },
-            StreamProjSpec::MinCol(_) => Self::Min(None),
-            StreamProjSpec::MaxCol(_) => Self::Max(None),
+            StreamProjSpec::MinCol(..) => Self::Min(None),
+            StreamProjSpec::MaxCol(..) => Self::Max(None),
         }
     }
 
@@ -27793,22 +27826,22 @@ impl StreamProjAcc {
                     *count += 1;
                 }
             }
-            (Self::Min(best), StreamProjSpec::MinCol(col)) => {
+            (Self::Min(best), StreamProjSpec::MinCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Less)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
+                    })
                 {
                     *best = Some(v.clone());
                 }
             }
-            (Self::Max(best), StreamProjSpec::MaxCol(col)) => {
+            (Self::Max(best), StreamProjSpec::MaxCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Greater)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
+                    })
                 {
                     *best = Some(v.clone());
                 }
@@ -27951,8 +27984,14 @@ fn try_execute_streaming_group_by(
                         AggFunc::Count => StreamProjSpec::CountCol(arg_g),
                         AggFunc::Sum => StreamProjSpec::SumCol(arg_g, e.span),
                         AggFunc::Avg => StreamProjSpec::AvgCol(arg_g, e.span),
-                        AggFunc::Min => StreamProjSpec::MinCol(arg_g),
-                        AggFunc::Max => StreamProjSpec::MaxCol(arg_g),
+                        AggFunc::Min => StreamProjSpec::MinCol(
+                            arg_g,
+                            infer_expr_collation(arg_expr, Some(scope), None, ctx)?.collation,
+                        ),
+                        AggFunc::Max => StreamProjSpec::MaxCol(
+                            arg_g,
+                            infer_expr_collation(arg_expr, Some(scope), None, ctx)?.collation,
+                        ),
                         _ => return Ok(None),
                     };
                     specs.push(spec);
@@ -29195,10 +29234,10 @@ enum HashAggItemSpec<'a> {
     SumExpr(&'a Expr<'a>, Span),
     AvgCol(usize, Span),
     AvgExpr(&'a Expr<'a>, Span),
-    MinCol(usize),
-    MinExpr(&'a Expr<'a>),
-    MaxCol(usize),
-    MaxExpr(&'a Expr<'a>),
+    MinCol(usize, Collation),
+    MinExpr(&'a Expr<'a>, Collation),
+    MaxCol(usize, Collation),
+    MaxExpr(&'a Expr<'a>, Collation),
 }
 
 enum HashAggAcc {
@@ -29226,8 +29265,8 @@ impl HashAggAcc {
                 count: 0,
                 span,
             },
-            HashAggItemSpec::MinCol(_) | HashAggItemSpec::MinExpr(_) => Self::Min(None),
-            HashAggItemSpec::MaxCol(_) | HashAggItemSpec::MaxExpr(_) => Self::Max(None),
+            HashAggItemSpec::MinCol(..) | HashAggItemSpec::MinExpr(..) => Self::Min(None),
+            HashAggItemSpec::MaxCol(..) | HashAggItemSpec::MaxExpr(..) => Self::Max(None),
         }
     }
 
@@ -29270,43 +29309,29 @@ impl HashAggAcc {
             ) => {
                 let lv = get_col(left_col);
                 let rv = get_col(right_col);
-                if !matches!(lv, Value::Null) && !matches!(rv, Value::Null) {
-                    if let (Some(a), Some(b)) = (lv.as_i64(), rv.as_i64()) {
-                        let (a, b) = (i128::from(a), i128::from(b));
-                        let res = match op {
-                            BinaryOp::Add => a + b,
-                            BinaryOp::Sub => a - b,
-                            BinaryOp::Mul => a * b,
-                            _ => unreachable!(),
-                        };
-                        acc.add_i128(res, "SUM", *span)?;
-                    } else {
-                        let ev = eval_value_binary_arith(lv, rv, op, bin_span)?;
-                        let _ = acc.add_eval(&ev, "SUM", *span)?;
-                    }
-                }
+                acc.add_binary(lv, rv, op, bin_span, *span)?;
             }
             (Self::Avg { acc, count, span }, HashAggItemSpec::AvgCol(col, _)) => {
                 if acc.add_value(get_col(col), "AVG", *span)? {
                     *count += 1;
                 }
             }
-            (Self::Min(best), HashAggItemSpec::MinCol(col)) => {
+            (Self::Min(best), HashAggItemSpec::MinCol(col, coll)) => {
                 let v = get_col(col);
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Less)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
+                    })
                 {
                     *best = Some(v.clone());
                 }
             }
-            (Self::Max(best), HashAggItemSpec::MaxCol(col)) => {
+            (Self::Max(best), HashAggItemSpec::MaxCol(col, coll)) => {
                 let v = get_col(col);
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Greater)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
+                    })
                 {
                     *best = Some(v.clone());
                 }
@@ -29363,21 +29388,7 @@ impl HashAggAcc {
             ) => {
                 let lv = &row[left_col];
                 let rv = &row[right_col];
-                if !matches!(lv, Value::Null) && !matches!(rv, Value::Null) {
-                    if let (Some(a), Some(b)) = (lv.as_i64(), rv.as_i64()) {
-                        let (a, b) = (i128::from(a), i128::from(b));
-                        let res = match op {
-                            BinaryOp::Add => a + b,
-                            BinaryOp::Sub => a - b,
-                            BinaryOp::Mul => a * b,
-                            _ => unreachable!(),
-                        };
-                        acc.add_i128(res, "SUM", *span)?;
-                    } else {
-                        let ev = eval_value_binary_arith(lv, rv, op, bin_span)?;
-                        let _ = acc.add_eval(&ev, "SUM", *span)?;
-                    }
-                }
+                acc.add_binary(lv, rv, op, bin_span, *span)?;
             }
             (Self::Sum { acc, span }, HashAggItemSpec::SumExpr(e, _)) => {
                 let ev = eval_expr_inner(
@@ -29410,17 +29421,17 @@ impl HashAggAcc {
                     *count += 1;
                 }
             }
-            (Self::Min(best), HashAggItemSpec::MinCol(col)) => {
+            (Self::Min(best), HashAggItemSpec::MinCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Less)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Less
+                    })
                 {
                     *best = Some(v.clone());
                 }
             }
-            (Self::Min(best), HashAggItemSpec::MinExpr(e)) => {
+            (Self::Min(best), HashAggItemSpec::MinExpr(e, coll)) => {
                 let v = eval_projected_with_subq(
                     e,
                     Some(scope),
@@ -29432,24 +29443,24 @@ impl HashAggAcc {
                     None,
                 )?;
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(&v, cur) == Ordering::Less)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(&v, cur, coll) == Ordering::Less
+                    })
                 {
                     *best = Some(v);
                 }
             }
-            (Self::Max(best), HashAggItemSpec::MaxCol(col)) => {
+            (Self::Max(best), HashAggItemSpec::MaxCol(col, coll)) => {
                 let v = &row[col];
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(v, cur) == Ordering::Greater)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(v, cur, coll) == Ordering::Greater
+                    })
                 {
                     *best = Some(v.clone());
                 }
             }
-            (Self::Max(best), HashAggItemSpec::MaxExpr(e)) => {
+            (Self::Max(best), HashAggItemSpec::MaxExpr(e, coll)) => {
                 let v = eval_projected_with_subq(
                     e,
                     Some(scope),
@@ -29461,9 +29472,9 @@ impl HashAggAcc {
                     None,
                 )?;
                 if !matches!(v, Value::Null)
-                    && best
-                        .as_ref()
-                        .is_none_or(|cur| sql_cmp_values(&v, cur) == Ordering::Greater)
+                    && best.as_ref().is_none_or(|cur| {
+                        sql_cmp_values_with_collation(&v, cur, coll) == Ordering::Greater
+                    })
                 {
                     *best = Some(v);
                 }
@@ -29576,6 +29587,10 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
                 } else {
                     None
                 };
+                let arg_collation = || {
+                    infer_expr_collation(arg_expr, Some(&plan.scope), None, ctx)
+                        .map(|c| c.collation)
+                };
                 let spec = match (func, col_g) {
                     (AggFunc::Count, Some(g)) => HashAggItemSpec::CountCol(g),
                     (AggFunc::Count, None) => HashAggItemSpec::CountExpr(arg_expr),
@@ -29622,10 +29637,10 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
                     }
                     (AggFunc::Avg, Some(g)) => HashAggItemSpec::AvgCol(g, e.span),
                     (AggFunc::Avg, None) => HashAggItemSpec::AvgExpr(arg_expr, e.span),
-                    (AggFunc::Min, Some(g)) => HashAggItemSpec::MinCol(g),
-                    (AggFunc::Min, None) => HashAggItemSpec::MinExpr(arg_expr),
-                    (AggFunc::Max, Some(g)) => HashAggItemSpec::MaxCol(g),
-                    (AggFunc::Max, None) => HashAggItemSpec::MaxExpr(arg_expr),
+                    (AggFunc::Min, Some(g)) => HashAggItemSpec::MinCol(g, arg_collation()?),
+                    (AggFunc::Min, None) => HashAggItemSpec::MinExpr(arg_expr, arg_collation()?),
+                    (AggFunc::Max, Some(g)) => HashAggItemSpec::MaxCol(g, arg_collation()?),
+                    (AggFunc::Max, None) => HashAggItemSpec::MaxExpr(arg_expr, arg_collation()?),
                     (AggFunc::CountStar, _) => HashAggItemSpec::CountStar,
                     (AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg, _) => unreachable!(),
                 };
@@ -29668,8 +29683,8 @@ fn try_execute_streaming_hash_join_ungrouped_agg(
                 | HashAggItemSpec::SumCol(_, _)
                 | HashAggItemSpec::SumColBinOp { .. }
                 | HashAggItemSpec::AvgCol(_, _)
-                | HashAggItemSpec::MinCol(_)
-                | HashAggItemSpec::MaxCol(_)
+                | HashAggItemSpec::MinCol(..)
+                | HashAggItemSpec::MaxCol(..)
         )
     });
     let all_count_star = specs

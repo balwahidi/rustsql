@@ -2499,3 +2499,108 @@ fn round2_b_h2_m3_m4_m5_l7_l8_and_a_l1_regressions() {
         1064,
     );
 }
+
+#[test]
+fn collated_ordered_writes_case_and_aggregates() {
+    let dir = TempDirGuard::new("collated_order");
+    for mut s in [Session::new(), Session::open(dir.path()).unwrap()] {
+        exec_ok(
+            &mut s,
+            "CREATE TABLE t (id INT PRIMARY KEY, g INT, v VARCHAR(10) COLLATE utf8mb4_0900_ai_ci, INDEX ix(g))",
+        );
+        exec_ok(&mut s, "INSERT INTO t VALUES (1,1,'Z'),(2,1,'a'),(3,1,'A')");
+        let a = Value::Text("a".into());
+        let z = Value::Text("Z".into());
+        assert_eq!(
+            query_rows(&mut s, "SELECT v FROM t ORDER BY v, id"),
+            vec![
+                vec![a.clone()],
+                vec![Value::Text("A".into())],
+                vec![z.clone()]
+            ]
+        );
+        assert_eq!(
+            query_scalar(
+                &mut s,
+                "SELECT CASE v WHEN 'z' THEN 'ok' ELSE 'bad' END FROM t WHERE id=1"
+            ),
+            Value::Text("ok".into())
+        );
+        assert_eq!(
+            query_scalar(&mut s, "SELECT GROUP_CONCAT(DISTINCT v ORDER BY 1) FROM t"),
+            Value::Text("a,Z".into())
+        );
+        for sql in [
+            "SELECT MIN(v), MAX(v) FROM t",
+            "SELECT MIN(v), MAX(v) FROM t GROUP BY g ORDER BY g",
+            "SELECT MIN(l.v), MAX(r.v) FROM t l JOIN t r ON l.id=r.id",
+            "SELECT MIN(LOWER(l.v)), MAX(UPPER(r.v)) FROM t l JOIN t r ON l.id=r.id",
+        ] {
+            assert_eq!(
+                query_rows(&mut s, sql),
+                vec![vec![a.clone(), z.clone()]],
+                "{sql}"
+            );
+        }
+        let rows = query_rows(
+            &mut s,
+            "SELECT RANK() OVER(ORDER BY v), DENSE_RANK() OVER(ORDER BY v), COUNT(*) OVER(ORDER BY v), MIN(v) OVER(), MAX(v) OVER(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id",
+        );
+        for (row, (rank, dense, peers)) in rows.iter().zip([(3, 2, 3), (1, 1, 2), (1, 1, 2)]) {
+            assert_eq!(
+                &row[..4],
+                &[
+                    Value::BigInt(rank),
+                    Value::BigInt(dense),
+                    Value::BigInt(peers),
+                    a.clone()
+                ]
+            );
+        }
+        assert_eq!(rows[1][4], z);
+        exec_ok(&mut s, "UPDATE t SET g=2 ORDER BY v, id LIMIT 1");
+        assert_eq!(
+            query_scalar(&mut s, "SELECT id FROM t WHERE g=2"),
+            Value::Int(2)
+        );
+        exec_ok(&mut s, "DELETE FROM t ORDER BY v, id LIMIT 1");
+        assert_eq!(
+            query_rows(&mut s, "SELECT id FROM t ORDER BY id"),
+            vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+        );
+    }
+}
+
+#[test]
+fn unsigned_join_sum_checks_each_operation() {
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT, u BIGINT UNSIGNED)",
+    );
+    exec_ok(&mut s, "INSERT INTO t VALUES (1,1,1),(2,1,2)");
+    for sql in [
+        "SELECT SUM(l.u-r.u) FROM t l JOIN t r ON l.g=r.g",
+        "SELECT SUM(l.u-r.u), MAX(l.u+1) FROM t l JOIN t r ON l.g=r.g",
+    ] {
+        assert_err_code(&mut s, sql, 1690);
+    }
+}
+
+#[test]
+fn logical_dump_preserves_set_masks_and_rejects_unsupported_float_scale() {
+    let mut s = Session::new();
+    assert_err_code(&mut s, "CREATE TABLE bad (v FLOAT(5,2))", 1235);
+    exec_ok(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v SET('', 'x', 'a,b'))",
+    );
+    exec_ok(&mut s, "INSERT INTO t VALUES (1,0),(2,1),(3,3),(4,4)");
+    let sql = "SELECT v FROM t ORDER BY id";
+    let rows = query_rows(&mut s, sql);
+    assert!(matches!(rows[1][0], Value::Set { bits: 1, .. }));
+    let dump = s.with_catalog_mut(export_logical_sql).unwrap();
+    let mut restored = Session::new();
+    import_logical_sql(&mut restored, &dump).unwrap();
+    assert_eq!(query_rows(&mut restored, sql), rows);
+}

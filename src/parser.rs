@@ -2791,6 +2791,10 @@ impl<'a> Parser<'a> {
                             Some(d_tok.span),
                         ));
                     }
+                    return Err(SqlError::unsupported(
+                        "FLOAT(M,D) scale is not supported",
+                        Some(d_tok.span),
+                    ));
                 }
                 self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;
                 ty = if p <= 24 {

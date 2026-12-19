@@ -5468,7 +5468,11 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
             for row in &rows {
                 let vals = row
                     .iter()
-                    .map(format_sql_literal)
+                    .map(|value| match value {
+                        // Empty and comma-containing SET members cannot round-trip as labels.
+                        Value::Set { bits, .. } => bits.to_string(),
+                        _ => format_sql_literal(value),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(
