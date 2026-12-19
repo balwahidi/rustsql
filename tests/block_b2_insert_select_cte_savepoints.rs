@@ -1203,19 +1203,23 @@ fn block_b2_adversarial_edge_case_regressions() {
         vec![vec![Value::Int(1)]]
     );
 
-    // 2. Conflicting outer ORDER BY / LIMIT on parenthesized query with inner ORDER BY / LIMIT
-    //    must return unsupported (1235) instead of silently overwriting inner clauses.
-    assert_err_code(
-        &mut ps,
-        "(SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x DESC LIMIT 1) ORDER BY x ASC",
-        1235,
-    );
-    assert_err_code(
-        &mut ps,
-        "(SELECT 1 AS x UNION SELECT 2 AS x LIMIT 1) LIMIT 3",
-        1235,
-    );
-    assert_err_code(&mut ps, "(SELECT 1 AS x LIMIT 1) LIMIT 3", 1235);
+    // 2. Outer clauses apply after the inner query's ordering and limit.
+    for (sql, expected) in [
+        (
+            "(SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x DESC LIMIT 1) ORDER BY x ASC",
+            2,
+        ),
+        (
+            "(SELECT 1 AS x UNION SELECT 2 AS x ORDER BY x ASC LIMIT 1) LIMIT 3",
+            1,
+        ),
+        ("(SELECT 1 AS x LIMIT 1) LIMIT 3", 1),
+    ] {
+        assert_eq!(
+            query_rows(&mut ps, sql),
+            vec![vec![Value::BigInt(expected)]]
+        );
+    }
 
     // 3. DATE_ADD on VARCHAR/string expression infers Varchar(26) (consistent across text & binary).
     exec_ok(&mut ps, "CREATE TABLE ds (s VARCHAR(32))");

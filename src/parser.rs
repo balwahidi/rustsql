@@ -1629,96 +1629,16 @@ impl<'a> Parser<'a> {
         if !self.is_set_op_kw() {
             let tail_order = self.parse_order_by_clause()?;
             let tail_limit = self.parse_limit_clause()?;
-            if first_parenthesized {
-                let (has_order, has_limit, has_ctes) = match &first_body {
-                    QueryBody::Select(s) => (
-                        !s.order_by.is_empty(),
-                        s.limit.is_some(),
-                        !s.ctes.is_empty(),
-                    ),
-                    QueryBody::Union(s) => (
-                        !s.order_by.is_empty(),
-                        s.limit.is_some(),
-                        !s.ctes.is_empty(),
-                    ),
-                };
-                if (!tail_order.is_empty() && (has_order || has_limit))
-                    || (tail_limit.is_some() && has_limit)
-                    || (!ctes.is_empty() && has_ctes)
-                {
-                    return Ok(QueryBody::Union(Box::new(SetOpQuery {
-                        ctes,
-                        first: Box::new(first_body),
-                        branches: Vec::new(),
-                        order_by: tail_order,
-                        limit: tail_limit,
-                    })));
+            let mut first_body = first_body;
+            if let QueryBody::Select(first) = &mut first_body {
+                let lock = self.parse_select_lock_clause()?;
+                if lock.is_some() || !first_parenthesized {
+                    first.lock = lock;
                 }
             }
-            return match first_body {
-                QueryBody::Select(mut first) => {
-                    let tail_lock = self.parse_select_lock_clause()?;
-                    if first_parenthesized {
-                        if !tail_order.is_empty() {
-                            if !first.order_by.is_empty() || first.limit.is_some() {
-                                return Err(SqlError::unsupported(
-                                    "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
-                                    Some(tail_order[0].expr.span),
-                                ));
-                            }
-                            first.order_by = tail_order;
-                        }
-                        if tail_limit.is_some() {
-                            if first.limit.is_some() {
-                                return Err(SqlError::unsupported(
-                                    "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
-                                    Some(self.current.span),
-                                ));
-                            }
-                            first.limit = tail_limit;
-                        }
-                        if let Some(lk) = tail_lock {
-                            first.lock = Some(lk);
-                        }
-                    } else {
-                        first.order_by = tail_order;
-                        first.limit = tail_limit;
-                        first.lock = tail_lock;
-                    }
-                    if !ctes.is_empty() {
-                        let mut combined = ctes;
-                        combined.extend(first.ctes);
-                        first.ctes = combined;
-                    }
-                    Ok(QueryBody::Select(first))
-                }
-                QueryBody::Union(mut u) => {
-                    if !ctes.is_empty() {
-                        let mut combined = ctes;
-                        combined.extend(u.ctes);
-                        u.ctes = combined;
-                    }
-                    if !tail_order.is_empty() {
-                        if !u.order_by.is_empty() || u.limit.is_some() {
-                            return Err(SqlError::unsupported(
-                                "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
-                                Some(tail_order[0].expr.span),
-                            ));
-                        }
-                        u.order_by = tail_order;
-                    }
-                    if tail_limit.is_some() {
-                        if u.limit.is_some() {
-                            return Err(SqlError::unsupported(
-                                "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
-                                Some(self.current.span),
-                            ));
-                        }
-                        u.limit = tail_limit;
-                    }
-                    Ok(QueryBody::Union(u))
-                }
-            };
+            return Ok(Self::attach_query_tail(
+                first_body, ctes, tail_order, tail_limit,
+            ));
         }
 
         self.parse_set_op_continuation(ctes, first_body)
@@ -2223,9 +2143,43 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn attach_query_tail(
+        mut body: QueryBody<'a>,
+        ctes: Vec<CteDef<'a>>,
+        order_by: Vec<crate::ast::OrderByItem<'a>>,
+        limit: Option<LimitClause>,
+    ) -> QueryBody<'a> {
+        let (inner_ctes, inner_order, inner_limit) = match &mut body {
+            QueryBody::Select(sel) => (&mut sel.ctes, &mut sel.order_by, &mut sel.limit),
+            QueryBody::Union(u) => (&mut u.ctes, &mut u.order_by, &mut u.limit),
+        };
+        if (!order_by.is_empty() && (!inner_order.is_empty() || inner_limit.is_some()))
+            || (limit.is_some() && inner_limit.is_some())
+            || (!ctes.is_empty() && !inner_ctes.is_empty())
+        {
+            return QueryBody::Union(Box::new(SetOpQuery {
+                ctes,
+                first: Box::new(body),
+                branches: Vec::new(),
+                order_by,
+                limit,
+            }));
+        }
+        if !order_by.is_empty() {
+            *inner_order = order_by;
+        }
+        if limit.is_some() {
+            *inner_limit = limit;
+        }
+        if !ctes.is_empty() {
+            *inner_ctes = ctes;
+        }
+        body
+    }
+
     fn attach_subquery_order_limit(&mut self, expr: Expr<'a>) -> Result<Expr<'a>, SqlError> {
         let Expr {
-            kind: ExprKind::ScalarSubquery(mut body),
+            kind: ExprKind::ScalarSubquery(body),
             span: subq_span,
         } = expr
         else {
@@ -2233,48 +2187,12 @@ impl<'a> Parser<'a> {
         };
         let tail_order = self.parse_order_by_clause()?;
         let tail_limit = self.parse_limit_clause()?;
-        match body.as_mut() {
-            QueryBody::Select(sel) => {
-                if !tail_order.is_empty() {
-                    if !sel.order_by.is_empty() || sel.limit.is_some() {
-                        return Err(SqlError::unsupported(
-                            "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
-                            Some(tail_order[0].expr.span),
-                        ));
-                    }
-                    sel.order_by = tail_order;
-                }
-                if tail_limit.is_some() {
-                    if sel.limit.is_some() {
-                        return Err(SqlError::unsupported(
-                            "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
-                            Some(self.current.span),
-                        ));
-                    }
-                    sel.limit = tail_limit;
-                }
-            }
-            QueryBody::Union(u) => {
-                if !tail_order.is_empty() {
-                    if !u.order_by.is_empty() || u.limit.is_some() {
-                        return Err(SqlError::unsupported(
-                            "Outer ORDER BY on a parenthesized query that already has ORDER BY or LIMIT is not supported; wrap in a derived table",
-                            Some(tail_order[0].expr.span),
-                        ));
-                    }
-                    u.order_by = tail_order;
-                }
-                if tail_limit.is_some() {
-                    if u.limit.is_some() {
-                        return Err(SqlError::unsupported(
-                            "Outer LIMIT on a parenthesized query that already has LIMIT is not supported; wrap in a derived table",
-                            Some(self.current.span),
-                        ));
-                    }
-                    u.limit = tail_limit;
-                }
-            }
-        }
+        let body = Box::new(Self::attach_query_tail(
+            *body,
+            Vec::new(),
+            tail_order,
+            tail_limit,
+        ));
         Ok(Expr {
             kind: ExprKind::ScalarSubquery(body),
             span: subq_span,
