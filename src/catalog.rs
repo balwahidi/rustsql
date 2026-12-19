@@ -2592,6 +2592,14 @@ impl SharedCatalog {
             .map(Path::to_path_buf)
     }
 
+    /// Returns `true` if dropped/truncated B+ tree roots are currently queued for reclamation.
+    #[doc(hidden)]
+    pub fn has_pending_drops(&self) -> bool {
+        self.lock()
+            .persistent_store()
+            .is_some_and(PersistentStore::has_pending_drops)
+    }
+
     /// Block R2: top-level mutex (`L_backup`) serializing overlapping online hot backups.
     pub fn hot_backup_lock(&self) -> &Mutex<()> {
         &self.hot_backup_lock

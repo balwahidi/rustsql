@@ -997,11 +997,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, SqlError> {
+    sha256_file_hex_cancellable(path, None)
+}
+
+fn sha256_file_hex_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, SqlError> {
+    check_backup_cancelled(cancel)?;
     let mut file = File::open(path)
         .map_err(|e| SqlError::storage(format!("failed to open '{}': {e}", path.display())))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        check_backup_cancelled(cancel)?;
         let n = file
             .read(&mut buf)
             .map_err(|e| SqlError::storage(format!("failed to read '{}': {e}", path.display())))?;
@@ -2954,24 +2963,102 @@ pub fn preview_alter_data_dir(
 // ============================================================================
 
 fn ensure_empty_or_creatable_dir(dir: &Path, label: &str) -> Result<(), SqlError> {
-    if dir.exists() {
-        if !dir.is_dir() {
-            return Err(SqlError::storage(format!(
-                "{label} '{}' exists and is not a directory",
-                dir.display()
-            )));
-        }
-        let mut entries = fs::read_dir(dir).map_err(|e| {
-            SqlError::storage(format!("failed to read {label} '{}': {e}", dir.display()))
-        })?;
-        if entries.next().is_some() {
-            return Err(SqlError::storage(format!(
-                "{label} '{}' is not empty; refusing to overwrite existing files",
-                dir.display()
-            )));
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(SqlError::storage(format!(
+            "failed to inspect {label} '{}': {e}",
+            dir.display()
+        ))),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SqlError::storage(format!(
+                    "{label} '{}' must not be a symlink",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(SqlError::storage(format!(
+                    "{label} '{}' exists and is not a directory",
+                    dir.display()
+                )));
+            }
+            let mut entries = fs::read_dir(dir).map_err(|e| {
+                SqlError::storage(format!("failed to read {label} '{}': {e}", dir.display()))
+            })?;
+            if entries.next().is_some() {
+                return Err(SqlError::storage(format!(
+                    "{label} '{}' is not empty; refusing to overwrite existing files",
+                    dir.display()
+                )));
+            }
+            Ok(())
         }
     }
-    Ok(())
+}
+
+fn create_dir_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+/// Copies `src` to `dst` with restrictive owner-only permissions (`0o600` on Unix) without ever
+/// copying/widening source permissions onto `dst`. Returns `Ok(false)` if `src` does not exist.
+fn copy_and_sync_file_private_if_exists(src: &Path, dst: &Path) -> Result<bool, SqlError> {
+    let mut src_file = match File::open(src) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(SqlError::storage(format!(
+                "failed to open '{}' for copy: {e}",
+                src.display()
+            )));
+        }
+    };
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut dst_file = opts.open(dst).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to create '{}' for copy: {e}",
+            dst.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dst_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to set permissions on '{}': {e}",
+                    dst.display()
+                ))
+            })?;
+    }
+    std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+        SqlError::storage(format!(
+            "failed to copy '{}' to '{}': {e}",
+            src.display(),
+            dst.display()
+        ))
+    })?;
+    dst_file
+        .sync_all()
+        .map_err(|e| SqlError::storage(format!("failed to sync '{}': {e}", dst.display())))?;
+    Ok(true)
 }
 
 fn sync_dir_if_unix(dir: &Path) -> Result<(), SqlError> {
@@ -3834,13 +3921,226 @@ fn path_has_nul(path: &Path) -> bool {
     }
 }
 
+fn validate_path_component_portable(name: &str, full_display: &Path) -> Result<(), SqlError> {
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Err(SqlError::storage(format!(
+            "backup output directory '{}' contains component '{name}' with trailing space or dot",
+            full_display.display()
+        )));
+    }
+    if name.contains(':') {
+        return Err(SqlError::storage(format!(
+            "backup output directory '{}' contains disallowed ':' in component '{name}'",
+            full_display.display()
+        )));
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(SqlError::storage(format!(
+            "backup output directory '{}' uses reserved Windows device name '{name}'",
+            full_display.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_containment_and_no_symlinks(
+    candidate: &Path,
+    raw_base: Option<&Path>,
+    resolved_base: &Path,
+) -> Result<(), SqlError> {
+    let rel_opt = raw_base
+        .and_then(|b| candidate.strip_prefix(b).ok())
+        .or_else(|| candidate.strip_prefix(resolved_base).ok());
+
+    if let Some(rel) = rel_opt {
+        let mut cur = resolved_base.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(SqlError::storage(format!(
+                        "backup output directory '{}' must not contain '..' when --backup-dir is configured",
+                        candidate.display()
+                    )));
+                }
+                Component::Normal(name) => {
+                    cur.push(name);
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(SqlError::storage(format!(
+                                "backup output directory '{}' must not traverse or target symlink '{}'",
+                                candidate.display(),
+                                cur.display()
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(e) => {
+                            return Err(SqlError::storage(format!(
+                                "failed to inspect backup path '{}': {e}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                }
+                Component::Prefix(_) | Component::RootDir => {
+                    return Err(SqlError::storage(format!(
+                        "backup output directory '{}' escapes configured --backup-dir",
+                        candidate.display()
+                    )));
+                }
+            }
+        }
+    } else {
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SqlError::storage(format!(
+                    "backup output directory '{}' must not be a symlink",
+                    candidate.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SqlError::storage(format!(
+                    "failed to inspect backup path '{}': {e}",
+                    candidate.display()
+                )));
+            }
+        }
+        let mut cur_opt = Some(candidate);
+        while let Some(cur) = cur_opt {
+            if paths_equal_platform(&resolve_canonical_or_ancestor(cur), resolved_base) {
+                break;
+            }
+            match fs::symlink_metadata(cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SqlError::storage(format!(
+                        "backup output directory '{}' must not traverse or target symlink '{}'",
+                        candidate.display(),
+                        cur.display()
+                    )));
+                }
+                Ok(_) | Err(_) => {}
+            }
+            cur_opt = cur.parent();
+        }
+    }
+
+    let resolved_candidate = resolve_canonical_or_ancestor(candidate);
+    if paths_equal_platform(&resolved_candidate, resolved_base) {
+        return Err(SqlError::storage(format!(
+            "backup output directory '{}' must be a subdirectory strictly inside configured --backup-dir '{}'",
+            candidate.display(),
+            resolved_base.display()
+        )));
+    }
+    if !path_starts_with_platform(&resolved_candidate, resolved_base) {
+        return Err(SqlError::storage(format!(
+            "backup output directory '{}' escapes configured --backup-dir '{}'",
+            candidate.display(),
+            resolved_base.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and canonicalizes `--backup-dir` once at server startup.
+pub(crate) fn validate_backup_base_dir(
+    dir: &Path,
+    data_dir: Option<&Path>,
+    wal_archive_dir: Option<&Path>,
+) -> Result<PathBuf, SqlError> {
+    let Some(dd) = data_dir else {
+        return Err(SqlError::storage("--backup-dir requires --data-dir"));
+    };
+    if dir.as_os_str().is_empty() || dir.as_os_str().to_string_lossy().trim().is_empty() {
+        return Err(SqlError::storage(
+            "--backup-dir must not be empty or whitespace-only",
+        ));
+    }
+    if path_has_nul(dir) {
+        return Err(SqlError::storage("--backup-dir must not contain NUL bytes"));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SqlError::storage(format!(
+                    "--backup-dir '{}' must not be a symlink",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(SqlError::storage(format!(
+                    "--backup-dir '{}' exists and is not a directory",
+                    dir.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(SqlError::storage(format!(
+                "failed to inspect --backup-dir '{}': {e}",
+                dir.display()
+            )));
+        }
+    }
+    if paths_overlap(dir, dd) {
+        return Err(SqlError::storage(
+            "--backup-dir must not overlap --data-dir",
+        ));
+    }
+    if let Some(arch) = wal_archive_dir
+        && paths_overlap(dir, arch)
+    {
+        return Err(SqlError::storage(
+            "--backup-dir must not overlap --wal-archive-dir",
+        ));
+    }
+    Ok(resolve_canonical_or_ancestor(dir))
+}
+
+#[derive(Clone)]
+struct BackupContainment {
+    raw_base: Option<PathBuf>,
+    resolved_base: PathBuf,
+}
+
 fn resolve_and_validate_hot_backup_output(
     output_dir: &Path,
     backup_base_dir: Option<&Path>,
-) -> Result<PathBuf, SqlError> {
-    if output_dir.as_os_str().is_empty() {
+) -> Result<(PathBuf, Option<BackupContainment>), SqlError> {
+    if output_dir.as_os_str().is_empty()
+        || output_dir.as_os_str().to_string_lossy().trim().is_empty()
+    {
         return Err(SqlError::storage(
-            "backup output directory must not be empty",
+            "backup output directory must not be empty or whitespace-only",
         ));
     }
     if path_has_nul(output_dir) {
@@ -3848,11 +4148,26 @@ fn resolve_and_validate_hot_backup_output(
             "backup output directory must not contain NUL bytes",
         ));
     }
+    for comp in output_dir.components() {
+        if let Component::Normal(name) = comp {
+            let s = name.to_string_lossy();
+            validate_path_component_portable(&s, output_dir)?;
+        }
+    }
 
     let Some(base) = backup_base_dir else {
-        return Ok(output_dir.to_path_buf());
+        return Ok((output_dir.to_path_buf(), None));
     };
 
+    let has_prefix = output_dir
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_)));
+    if output_dir.is_relative() && (output_dir.has_root() || has_prefix) {
+        return Err(SqlError::storage(format!(
+            "backup output directory '{}' must not be rooted or drive-relative when --backup-dir is configured",
+            output_dir.display()
+        )));
+    }
     if output_dir
         .components()
         .any(|c| matches!(c, Component::ParentDir))
@@ -3868,15 +4183,14 @@ fn resolve_and_validate_hot_backup_output(
         output_dir.to_path_buf()
     };
     let resolved_base = resolve_canonical_or_ancestor(base);
-    let resolved_candidate = resolve_canonical_or_ancestor(&candidate);
-    if !resolved_candidate.starts_with(&resolved_base) {
-        return Err(SqlError::storage(format!(
-            "backup output directory '{}' escapes configured --backup-dir '{}'",
-            output_dir.display(),
-            base.display()
-        )));
-    }
-    Ok(candidate)
+    check_containment_and_no_symlinks(&candidate, Some(base), &resolved_base)?;
+    Ok((
+        candidate,
+        Some(BackupContainment {
+            raw_base: Some(base.to_path_buf()),
+            resolved_base,
+        }),
+    ))
 }
 
 fn write_bytes_synced_private(path: &Path, bytes: &[u8]) -> Result<(), SqlError> {
@@ -3926,6 +4240,13 @@ fn write_bytes_synced_private(path: &Path, bytes: &[u8]) -> Result<(), SqlError>
 /// - NEVER holds `checkpoint_gate` (`L1.5`), avoiding DML stalls behind checkpoints.
 /// - Performs the `rustsql.db` copy (Phase 2), offline WAL materialization (Phase 5), and
 ///   read-only verification + atomic publish (Phase 6) with ZERO live catalog/WAL locks held.
+///
+/// Auth snapshot contract:
+/// - Live servers with persistent authentication (`data_dir/rustsql.auth`) MUST pass
+///   `accounts: Some(persistent_store)` so `rustsql.auth` is encoded atomically from memory.
+/// - Passing a non-persistent `AccountStore` while `data_dir/rustsql.auth` exists fails closed.
+/// - Passing `accounts: None` copies `data_dir/rustsql.auth` directly from disk with `0o600`
+///   permissions on Unix (never widening permissions).
 pub fn hot_backup_shared_catalog(
     catalog: &SharedCatalog,
     accounts: Option<&AccountStore>,
@@ -3937,7 +4258,8 @@ pub fn hot_backup_shared_catalog(
     check_backup_cancelled(cancel)?;
 
     // ---- Phase 0: Validate inputs, paths, halt status, and acquire L_backup ----
-    let out = resolve_and_validate_hot_backup_output(output_dir.as_ref(), backup_base_dir)?;
+    let (out, containment) =
+        resolve_and_validate_hot_backup_output(output_dir.as_ref(), backup_base_dir)?;
     let data_dir = catalog.data_dir().ok_or_else(|| {
         SqlError::new(
             crate::error::ErrorCategory::Unsupported,
@@ -3976,16 +4298,29 @@ pub fn hot_backup_shared_catalog(
     }
     ensure_empty_or_creatable_dir(&out, "hot backup directory")?;
 
-    let _backup_guard = catalog
-        .hot_backup_lock()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _backup_guard = if let Some(flag) = cancel {
+        loop {
+            check_backup_cancelled(Some(flag))?;
+            match catalog.hot_backup_lock().try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+            }
+        }
+    } else {
+        catalog
+            .hot_backup_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
     ensure_empty_or_creatable_dir(&out, "hot backup directory")?;
 
-    let staging = RestoreStaging::new_with_prefix(&out, "backup")?;
+    let staging = RestoreStaging::new_with_prefix_and_containment(&out, "backup", containment)?;
     let work = staging.path();
     let spool_dir = work.join(".wal-spool");
-    fs::create_dir(&spool_dir).map_err(|e| {
+    create_dir_private(&spool_dir).map_err(|e| {
         SqlError::storage(format!(
             "failed to create hot backup WAL spool directory '{}': {e}",
             spool_dir.display()
@@ -4088,8 +4423,9 @@ pub fn hot_backup_shared_catalog(
                     ))
                 })?;
                 if n == 0 {
-                    // File shrank concurrently (e.g. checkpoint truncated freed tail pages);
-                    // WAL replay in Phase 5 restores the exact target Superblock/page layout.
+                    // File shrank concurrently (e.g. tail truncation); Phase 5 either replays WAL
+                    // to restore the exact target layout or fails closed with TruncatedFile if the
+                    // copy is short/unaligned without WAL replay.
                     break;
                 }
                 dst_db.write_all(&buf[..n]).map_err(|e| {
@@ -4112,6 +4448,7 @@ pub fn hot_backup_shared_catalog(
     }; // Source and destination DB handles dropped before Phase 3!
 
     // ---- Phase 3: Race-free rustsql.auth snapshot + FPI barrier / end fence (L2 -> L3) ----
+    check_backup_cancelled(cancel)?;
     let auth_file_name = "rustsql.auth";
     let dst_auth_path = work.join(auth_file_name);
     let has_auth = match accounts {
@@ -4120,29 +4457,31 @@ pub fn hot_backup_shared_catalog(
                 write_bytes_synced_private(&dst_auth_path, &encoded)?;
                 true
             }
-            None => false,
+            None => {
+                let src_auth = data_dir.join(auth_file_name);
+                match fs::symlink_metadata(&src_auth) {
+                    Ok(_) => {
+                        return Err(SqlError::storage(format!(
+                            "hot backup refused: non-persistent AccountStore passed while '{}' exists on disk",
+                            src_auth.display()
+                        )));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(SqlError::storage(format!(
+                            "failed to stat '{}': {e}",
+                            src_auth.display()
+                        )));
+                    }
+                }
+            }
         },
         None => {
             let src_auth = data_dir.join(auth_file_name);
-            if src_auth.exists() {
-                copy_and_sync_file(&src_auth, &dst_auth_path)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&dst_auth_path, fs::Permissions::from_mode(0o600))
-                        .map_err(|e| {
-                            SqlError::storage(format!(
-                                "failed to set permissions on '{}': {e}",
-                                dst_auth_path.display()
-                            ))
-                        })?;
-                }
-                true
-            } else {
-                false
-            }
+            copy_and_sync_file_private_if_exists(&src_auth, &dst_auth_path)?
         }
     };
+    check_backup_cancelled(cancel)?;
     let fence = catalog.backup_end_fence().map_err(SqlError::from)?;
 
     // ---- Phase 4: Wait for end_lsn sync + capture active WAL + unregister tap ----
@@ -4189,6 +4528,7 @@ pub fn hot_backup_shared_catalog(
     let mut replayed_pages = 0u64;
     let final_backup_lsn;
     {
+        check_backup_cancelled(cancel)?;
         let mut staging_ps = StagingFilePageStore::open(&dst_db_path).map_err(SqlError::from)?;
         if !non_empty_segs.is_empty() && fence.end_lsn > start_sb.checkpoint_lsn {
             let mut replayer = PitrReplayer::new(
@@ -4212,6 +4552,7 @@ pub fn hot_backup_shared_catalog(
                     .apply_segment(&mut staging_ps, &seg_bytes)
                     .map_err(SqlError::from)?;
             }
+            check_backup_cancelled(cancel)?;
             // Preserve the source database's timeline_id verbatim (restore forks timelines).
             let report = replayer
                 .finish(&mut staging_ps, None)
@@ -4221,14 +4562,22 @@ pub fn hot_backup_shared_catalog(
             replayed_txs = report.replayed_txs;
             replayed_pages = report.replayed_pages;
         } else {
+            let raw_len = staging_ps.raw_len().map_err(SqlError::from)?;
             let expected_bytes = u64::from(start_sb.total_pages) * PAGE_SIZE as u64;
-            if staging_ps.raw_len().map_err(SqlError::from)? > expected_bytes {
+            if !raw_len.is_multiple_of(PAGE_SIZE as u64) || raw_len < expected_bytes {
+                return Err(SqlError::from(StorageError::TruncatedFile {
+                    actual_bytes: raw_len,
+                    expected_min_bytes: expected_bytes,
+                }));
+            }
+            if raw_len > expected_bytes {
                 staging_ps
                     .truncate_pages(start_sb.total_pages)
                     .map_err(SqlError::from)?;
             }
             final_backup_lsn = start_sb.checkpoint_lsn;
         }
+        check_backup_cancelled(cancel)?;
         staging_ps.sync_all().map_err(SqlError::from)?;
     }
 
@@ -4240,6 +4589,7 @@ pub fn hot_backup_shared_catalog(
             spool_dir.display()
         )));
     }
+    check_backup_cancelled(cancel)?;
     write_fresh_wal_header(work, fence.end_wal_gen)?;
     #[cfg(unix)]
     {
@@ -4256,9 +4606,11 @@ pub fn hot_backup_shared_catalog(
     // never writes frames into rustsql.wal (preserving PITR chaining at end_wal_gen), and never
     // creates rustsql.lock inside the backup directory.
     let (table_digests, total_rows) = {
+        check_backup_cancelled(cancel)?;
         let (mut ro_catalog, _rec) =
             open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
         ro_catalog.verify_integrity().map_err(SqlError::from)?;
+        check_backup_cancelled(cancel)?;
         let fk_violations = verify_foreign_keys(&mut ro_catalog)?;
         if !fk_violations.is_empty() {
             return Err(SqlError::storage(format!(
@@ -4269,19 +4621,26 @@ pub fn hot_backup_shared_catalog(
                 fk_violations[0].orphan_value
             )));
         }
+        check_backup_cancelled(cancel)?;
         let digests = compute_table_digests(&mut ro_catalog)?;
         let rows = digests.values().map(|d| d.row_count).sum();
         (digests, rows)
     };
 
     let mut file_sha256 = BTreeMap::new();
-    file_sha256.insert(DB_FILE_NAME.to_owned(), sha256_file_hex(&dst_db_path)?);
+    file_sha256.insert(
+        DB_FILE_NAME.to_owned(),
+        sha256_file_hex_cancellable(&dst_db_path, cancel)?,
+    );
     file_sha256.insert(
         WAL_FILE_NAME.to_owned(),
-        sha256_file_hex(&work.join(WAL_FILE_NAME))?,
+        sha256_file_hex_cancellable(&work.join(WAL_FILE_NAME), cancel)?,
     );
     if has_auth {
-        file_sha256.insert(auth_file_name.to_owned(), sha256_file_hex(&dst_auth_path)?);
+        file_sha256.insert(
+            auth_file_name.to_owned(),
+            sha256_file_hex_cancellable(&dst_auth_path, cancel)?,
+        );
     }
 
     let manifest = BackupManifest {
@@ -4720,9 +5079,42 @@ fn resolve_canonical_or_ancestor(path: &Path) -> PathBuf {
     base
 }
 
+#[cfg(windows)]
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    use std::path::Prefix;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
+                    let drive = (d as char).to_ascii_lowercase();
+                    out.push(format!("{drive}:"));
+                }
+                _ => out.push(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
+            },
+            Component::Normal(s) => out.push(s.to_string_lossy().to_ascii_lowercase()),
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    normalize_path_for_compare(a) == normalize_path_for_compare(b)
+}
+
+fn path_starts_with_platform(path: &Path, base: &Path) -> bool {
+    normalize_path_for_compare(path).starts_with(normalize_path_for_compare(base))
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let ca = resolve_canonical_or_ancestor(a);
-    let cb = resolve_canonical_or_ancestor(b);
+    let ca = normalize_path_for_compare(&resolve_canonical_or_ancestor(a));
+    let cb = normalize_path_for_compare(&resolve_canonical_or_ancestor(b));
     ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
 }
 
@@ -4740,6 +5132,7 @@ struct RestoreStaging {
     dst_existed: bool,
     staging_dir: PathBuf,
     dst_lock: Option<File>,
+    containment: Option<BackupContainment>,
     published: bool,
 }
 
@@ -4776,10 +5169,18 @@ fn finalize_restore_marker(
 
 impl RestoreStaging {
     fn new(dst: &Path) -> Result<Self, SqlError> {
-        Self::new_with_prefix(dst, "restore")
+        Self::new_with_prefix_and_containment(dst, "restore", None)
     }
 
-    fn new_with_prefix(dst: &Path, kind: &str) -> Result<Self, SqlError> {
+    fn new_with_prefix_and_containment(
+        dst: &Path,
+        kind: &str,
+        containment: Option<BackupContainment>,
+    ) -> Result<Self, SqlError> {
+        if let Some(ref c) = containment {
+            check_containment_and_no_symlinks(dst, c.raw_base.as_deref(), &c.resolved_base)?;
+        }
+
         let mut rand_bytes = [0u8; 8];
         let _ = getrandom::getrandom(&mut rand_bytes);
         let suffix = u64::from_le_bytes(rand_bytes);
@@ -4791,20 +5192,62 @@ impl RestoreStaging {
             suffix
         );
 
-        if dst.exists() {
+        let dst_meta = match fs::symlink_metadata(dst) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SqlError::storage(format!(
+                        "{kind} target directory '{}' must not be a symlink",
+                        dst.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(SqlError::storage(format!(
+                        "{kind} target directory '{}' exists and is not a directory",
+                        dst.display()
+                    )));
+                }
+                Some(meta)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(SqlError::storage(format!(
+                    "failed to inspect {kind} target directory '{}': {e}",
+                    dst.display()
+                )));
+            }
+        };
+
+        if dst_meta.is_some() {
             let lock_path = dst.join(LOCK_FILE_NAME);
-            let mut lock_file = OpenOptions::new()
+            let mut lock_opts = OpenOptions::new();
+            lock_opts
                 .read(true)
                 .write(true)
                 .create(true)
-                .truncate(false)
-                .open(&lock_path)
-                .map_err(|e| {
-                    SqlError::storage(format!(
-                        "failed to open restore lock '{}': {e}",
-                        lock_path.display()
-                    ))
-                })?;
+                .truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                lock_opts.mode(0o600);
+            }
+            let mut lock_file = lock_opts.open(&lock_path).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to open restore lock '{}': {e}",
+                    lock_path.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                lock_file
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        SqlError::storage(format!(
+                            "failed to set permissions on '{}': {e}",
+                            lock_path.display()
+                        ))
+                    })?;
+            }
             match lock_file.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
@@ -4836,13 +5279,19 @@ impl RestoreStaging {
                     dst.display()
                 )));
             }
+            if let Some(ref c) = containment {
+                check_containment_and_no_symlinks(dst, c.raw_base.as_deref(), &c.resolved_base)
+                    .inspect_err(|_| {
+                        let _ = lock_file.unlock();
+                    })?;
+            }
             let _ = lock_file.set_len(0);
             let _ = lock_file.seek(SeekFrom::Start(0));
             let _ = writeln!(lock_file, "{}", std::process::id());
             let _ = lock_file.flush();
 
             let staging_dir = dst.join(&stage_name);
-            fs::create_dir(&staging_dir).map_err(|e| {
+            create_dir_private(&staging_dir).map_err(|e| {
                 let _ = lock_file.unlock();
                 SqlError::storage(format!(
                     "failed to create restore staging directory '{}': {e}",
@@ -4854,6 +5303,7 @@ impl RestoreStaging {
                 dst_existed: true,
                 staging_dir,
                 dst_lock: Some(lock_file),
+                containment,
                 published: false,
             })
         } else {
@@ -4862,8 +5312,11 @@ impl RestoreStaging {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             create_dir_all_durable(parent).map_err(SqlError::from)?;
+            if let Some(ref c) = containment {
+                check_containment_and_no_symlinks(dst, c.raw_base.as_deref(), &c.resolved_base)?;
+            }
             let staging_dir = parent.join(&stage_name);
-            fs::create_dir(&staging_dir).map_err(|e| {
+            create_dir_private(&staging_dir).map_err(|e| {
                 SqlError::storage(format!(
                     "failed to create restore staging directory '{}': {e}",
                     staging_dir.display()
@@ -4874,6 +5327,7 @@ impl RestoreStaging {
                 dst_existed: false,
                 staging_dir,
                 dst_lock: None,
+                containment,
                 published: false,
             })
         }
@@ -4884,6 +5338,46 @@ impl RestoreStaging {
     }
 
     fn publish(mut self) -> Result<(), SqlError> {
+        if let Some(ref c) = self.containment {
+            check_containment_and_no_symlinks(&self.dst, c.raw_base.as_deref(), &c.resolved_base)?;
+        }
+        if !self.dst_existed {
+            match fs::symlink_metadata(&self.dst) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SqlError::storage(format!(
+                        "backup/restore target directory '{}' became a symlink before publish",
+                        self.dst.display()
+                    )));
+                }
+                Ok(_) => {
+                    return Err(SqlError::storage(format!(
+                        "backup/restore target directory '{}' appeared concurrently before publish",
+                        self.dst.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(SqlError::storage(format!(
+                        "failed to inspect target directory '{}' before publish: {e}",
+                        self.dst.display()
+                    )));
+                }
+            }
+        } else {
+            let meta = fs::symlink_metadata(&self.dst).map_err(|e| {
+                SqlError::storage(format!(
+                    "failed to inspect target directory '{}' before publish: {e}",
+                    self.dst.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SqlError::storage(format!(
+                    "backup/restore target directory '{}' was replaced before publish",
+                    self.dst.display()
+                )));
+            }
+        }
+
         let stage_lock = self.staging_dir.join(LOCK_FILE_NAME);
         match fs::remove_file(&stage_lock) {
             Ok(()) => {}

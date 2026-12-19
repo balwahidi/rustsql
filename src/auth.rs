@@ -780,6 +780,21 @@ impl AccountStore {
             .is_some_and(|a| a.effective_privs(db, table).contains(required))
     }
 
+    /// Returns true if the exact `(username, host)` account holds global `Privilege::SUPER`
+    /// (NOT merely `GRANT_OPTION`). Never falls back to another host's account if the connection's
+    /// account was dropped.
+    pub fn has_super(&self, username: &str, host: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (username.to_owned(), host.to_owned());
+        guard
+            .accounts
+            .get(&key)
+            .is_some_and(|a| a.global_privs.contains(Privilege::SUPER))
+    }
+
     /// Returns true if the exact `(username, host)` account holds global administrative/SUPER
     /// privileges (used for `SHOW PROCESSLIST` visibility of all threads and `KILL` of other
     /// users' threads). Never falls back to another host's account if the connection's account

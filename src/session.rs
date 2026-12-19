@@ -2995,7 +2995,7 @@ impl Session {
                 check_select_refs(&refs)
             }
             Statement::BackupDatabase { .. } => {
-                if !store.has_super_or_admin(user, host) {
+                if !store.has_super(user, host) {
                     return Err(SqlError::super_privilege_required(None));
                 }
                 Ok(())
@@ -5164,8 +5164,19 @@ impl Session {
         }
     }
 
+    fn caller_has_super(&self) -> bool {
+        match (&self.account_store, self.config.current_user.as_deref()) {
+            (Some(store), Some(user)) => store.has_super(user, &self.config.current_host),
+            _ => true,
+        }
+    }
+
+    /// Executes `BACKUP DATABASE TO '<dir>'`.
+    ///
+    /// Note: `u64` report fields (`backup_lsn`, `wal_generation`, `total_rows`, `replayed_txs`,
+    /// `duration_ms`) saturate at `i64::MAX` to preserve `std::mem::size_of::<Value>() == 32`.
     fn exec_backup_database(&mut self, output_dir: &str) -> Result<QueryOutput, SqlError> {
-        if !self.caller_is_super_or_admin() {
+        if !self.caller_has_super() {
             return Err(SqlError::super_privilege_required(None));
         }
         if self.active_tx.is_some() {

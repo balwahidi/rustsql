@@ -309,7 +309,7 @@ The following MySQL 8.4 features are **currently unsupported** and fail explicit
 
 ### Online Hot Backups & PITR (Block R1/R2)
 
-- **Online Hot Backups:** Non-blocking online physical backups are supported on live persistent servers via SQL `BACKUP DATABASE TO '<dir>'` (requires `SUPER`, rejected inside active transactions with `1314 / HY000`, confined under `--backup-dir <DIR>` when configured) and `LoopbackServer::hot_backup(&dir)` / `hot_backup_shared_catalog(...)`. Uses a lock-light fuzzy page copy + live WAL capture tap + FPI barrier + offline redo-to-cutoff-LSN materialization, emitting standard `BackupManifest` v3 directories compatible with `rustsql verify`, `rustsql restore`, and `restore_backup_pitr` (including seamless mid-generation PITR chaining to `Latest`, `TargetLsn`, `TargetTimeUs`, and `--live-wal`).
+- **Online Hot Backups:** Non-blocking online physical backups are supported on live persistent servers via SQL `BACKUP DATABASE TO '<dir>'` (requires global `SUPER` strictly — not `GRANT OPTION` alone; rejected inside active transactions with `1314 / HY000`; confined under `--backup-dir <DIR>` when configured) and `LoopbackServer::hot_backup(&dir)` / `hot_backup_shared_catalog(...)`. Uses a lock-light fuzzy page copy + live WAL capture tap + FPI barrier + offline redo-to-cutoff-LSN materialization, emitting standard `BackupManifest` v3 directories compatible with `rustsql verify`, `rustsql restore`, and `restore_backup_pitr` (including seamless mid-generation PITR chaining to `Latest`, `TargetLsn`, `TargetTimeUs`, and `--live-wal`). Note: `u64` result columns returned by `BACKUP DATABASE` saturate at `i64::MAX`.
 
 ---
 
