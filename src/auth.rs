@@ -481,7 +481,7 @@ fn decode_oid_subid(bytes: &[u8], pos: &mut usize) -> Option<u128> {
     loop {
         let byte = *bytes.get(*pos)?;
         *pos += 1;
-        val = val.checked_shl(7)?.checked_add(u128::from(byte & 0x7F))?;
+        val = val.checked_mul(128)?.checked_add(u128::from(byte & 0x7F))?;
         if (byte & 0x80) == 0 {
             return Some(val);
         }
@@ -678,9 +678,18 @@ pub fn parse_x509_cert_dn_info(cert_der: &[u8]) -> Option<ClientCertInfo> {
     if cert_sig_alg_tag != 0x30 {
         return None;
     }
-    // Certificate signatureValue BIT STRING
+    // Certificate signatureValue BIT STRING (DER X.690 §8.6.2 / §11.2.1)
     let (cert_sig_val_tag, cert_sig_val) = read_der_tlv(cert_val, &mut cert_pos)?;
-    if cert_sig_val_tag != 0x03 || cert_sig_val.is_empty() || cert_sig_val[0] > 7 {
+    if cert_sig_val_tag != 0x03 || cert_sig_val.is_empty() {
+        return None;
+    }
+    let unused = cert_sig_val[0];
+    if unused > 7
+        || (cert_sig_val.len() == 1 && unused != 0)
+        || (unused > 0
+            && cert_sig_val.len() > 1
+            && (cert_sig_val[cert_sig_val.len() - 1] & ((1u8 << unused) - 1)) != 0)
+    {
         return None;
     }
     if cert_pos != cert_val.len() {
@@ -3933,13 +3942,50 @@ mod tests {
             .is_none()
         );
 
-        // 7. Base-128 OID decoding accepts 2.999.1 and rejects leading 0x80 continuation bytes.
+        // 7. Base-128 OID decoding accepts 2.999.1 and u128::MAX, and rejects leading 0x80 and >u128::MAX.
         assert_eq!(
             format_der_oid(&[0x88, 0x37, 0x01]).as_deref(),
             Some("2.999.1")
         );
         assert!(format_der_oid(&[0x80, 0x01]).is_none());
         assert!(format_der_oid(&[0x55, 0x80, 0x01]).is_none());
+        let mut max_u128_subid = vec![0x83u8];
+        max_u128_subid.extend(std::iter::repeat_n(0xFFu8, 17));
+        max_u128_subid.push(0x7F);
+        let mut pos = 0usize;
+        assert_eq!(decode_oid_subid(&max_u128_subid, &mut pos), Some(u128::MAX));
+        assert_eq!(pos, max_u128_subid.len());
+        let mut over_u128_subid = vec![0x84u8];
+        over_u128_subid.extend(std::iter::repeat_n(0x80u8, 17));
+        over_u128_subid.push(0x00);
+        assert!(decode_oid_subid(&over_u128_subid, &mut 0).is_none());
+        assert!(format_der_oid(&over_u128_subid).is_none());
+        let mut over_second = vec![0x55u8];
+        over_second.extend(std::iter::repeat_n(0x81u8, 19));
+        over_second.push(0x00);
+        assert!(format_der_oid(&over_second).is_none());
+
+        // 8. signatureValue BIT STRING unused-bits validation (DER X.690 §8.6.2 / §11.2.1).
+        let der_cert_with_sig = |sig_val: &[u8]| -> Vec<u8> {
+            let mut tbs = der_tlv(0xA0, &der_tlv(0x02, &[2]));
+            tbs.extend(der_tlv(0x02, &[1]));
+            tbs.extend(der_tlv(0x30, &[]));
+            tbs.extend(der_tlv(0x30, &rdn_inj));
+            tbs.extend(der_tlv(0x30, &[]));
+            tbs.extend(der_tlv(0x30, &rdn_inj));
+            tbs.extend(der_tlv(0x30, &[]));
+            let mut cert = der_tlv(0x30, &tbs);
+            cert.extend(der_tlv(0x30, &[]));
+            cert.extend(der_tlv(0x03, sig_val));
+            der_tlv(0x30, &cert)
+        };
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[])).is_none());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[1])).is_none());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[0])).is_some());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[3, 0x01])).is_none());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[3, 0xF8])).is_some());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[7, 0x40])).is_none());
+        assert!(parse_x509_cert_dn_info(&der_cert_with_sig(&[7, 0x80])).is_some());
     }
 
     #[test]

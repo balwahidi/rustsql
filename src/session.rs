@@ -1333,8 +1333,9 @@ impl Drop for ExplicitTableLockGuard {
 }
 
 /// RAII guard releasing per-statement `StmtRead` / `StmtWrite` / DDL `TableWrite` locks acquired
-/// from `TableLockManager` on normal exit, error, or unwind. `_schema_write` is declared FIRST so
-/// `L0` always drops strictly before `L_table`.
+/// from `TableLockManager` on normal exit, error, or unwind. `_schema_write` is dropped explicitly
+/// first in `Drop::drop` (and declared first) so `L0` always drops strictly before clearing
+/// `ddl_holds_l0_flag` and releasing `L_table`.
 struct StmtTableLockGuard {
     _schema_write: Option<SchemaWriteGuard>,
     ddl_holds_l0_flag: Option<Arc<AtomicBool>>,
@@ -1345,6 +1346,7 @@ struct StmtTableLockGuard {
 
 impl Drop for StmtTableLockGuard {
     fn drop(&mut self) {
+        drop(self._schema_write.take());
         if let Some(ref flag) = self.ddl_holds_l0_flag {
             flag.store(false, std::sync::atomic::Ordering::Release);
         }
@@ -8058,10 +8060,7 @@ impl Session {
             let storage_key = encode_storage_table_key(&canonical_db, tbl_name, eff_default);
             if let Some(store) = cat.persistent_store() {
                 let entries = store.latest_entries();
-                if let Some(e) = entries.get(&storage_key).or_else(|| {
-                    resolve_table_key_ci_in_map(entries, &canonical_db, tbl_name, eff_default)
-                        .and_then(|k| entries.get(k))
-                }) {
+                if let Some(e) = entries.get(&storage_key) {
                     return TableOrViewLockMeta::Table {
                         display: format!("{canonical_db}.{}", e.schema.name),
                         db_lower,
@@ -8077,11 +8076,18 @@ impl Session {
                         definition_sql: v.definition_sql.clone(),
                     };
                 }
+                if let Some(e) =
+                    resolve_table_key_ci_in_map(entries, &canonical_db, tbl_name, eff_default)
+                        .and_then(|k| entries.get(k))
+                {
+                    return TableOrViewLockMeta::Table {
+                        display: format!("{canonical_db}.{}", e.schema.name),
+                        db_lower,
+                        exact_name: e.schema.name.clone(),
+                    };
+                }
             } else if let Some(tables) = cat.in_memory_tables() {
-                if let Some(t) = tables.get(&storage_key).or_else(|| {
-                    resolve_table_key_ci_in_map(tables, &canonical_db, tbl_name, eff_default)
-                        .and_then(|k| tables.get(k))
-                }) {
+                if let Some(t) = tables.get(&storage_key) {
                     return TableOrViewLockMeta::Table {
                         display: format!("{canonical_db}.{}", t.schema.name),
                         db_lower,
@@ -8095,6 +8101,16 @@ impl Session {
                         db_canonical: canonical_db,
                         exact_name: v.name.clone(),
                         definition_sql: v.definition_sql.clone(),
+                    };
+                }
+                if let Some(t) =
+                    resolve_table_key_ci_in_map(tables, &canonical_db, tbl_name, eff_default)
+                        .and_then(|k| tables.get(k))
+                {
+                    return TableOrViewLockMeta::Table {
+                        display: format!("{canonical_db}.{}", t.schema.name),
+                        db_lower,
+                        exact_name: t.schema.name.clone(),
                     };
                 }
             }
@@ -8159,19 +8175,18 @@ impl Session {
             if !has_any_fk {
                 return None;
             }
+            let mut by_exact: HashMap<TableLockKey, (TableLockKey, String)> =
+                HashMap::with_capacity(raw_schemas.len());
             let mut by_ci: HashMap<(String, String), (TableLockKey, String)> =
                 HashMap::with_capacity(raw_schemas.len());
             for (storage_key, schema) in &raw_schemas {
                 let (k_db, _) = split_storage_table_key(storage_key, eff_default);
                 let db_lower = k_db.to_ascii_lowercase();
                 let tbl_lower = schema.name.to_ascii_lowercase();
-                by_ci.insert(
-                    (db_lower.clone(), tbl_lower),
-                    (
-                        (db_lower, schema.name.clone()),
-                        format!("{k_db}.{}", schema.name),
-                    ),
-                );
+                let exact_key = (db_lower.clone(), schema.name.clone());
+                let entry = (exact_key.clone(), format!("{k_db}.{}", schema.name));
+                by_exact.insert(exact_key, entry.clone());
+                by_ci.insert((db_lower, tbl_lower), entry);
             }
             let mut outgoing: HashMap<TableLockKey, Vec<(TableLockKey, String)>> = HashMap::new();
             let mut incoming: HashMap<
@@ -8187,11 +8202,13 @@ impl Session {
                 let child_display = format!("{child_db}.{}", schema.name);
                 for fk in &schema.foreign_keys {
                     let parent_db = fk.ref_db.as_deref().unwrap_or(child_db);
-                    let parent_ci = (
-                        parent_db.to_ascii_lowercase(),
-                        fk.ref_table.to_ascii_lowercase(),
-                    );
-                    if let Some((parent_key, parent_display)) = by_ci.get(&parent_ci) {
+                    let parent_db_lower = parent_db.to_ascii_lowercase();
+                    let parent_exact = (parent_db_lower.clone(), fk.ref_table.clone());
+                    let parent_ci = (parent_db_lower, fk.ref_table.to_ascii_lowercase());
+                    if let Some((parent_key, parent_display)) = by_exact
+                        .get(&parent_exact)
+                        .or_else(|| by_ci.get(&parent_ci))
+                    {
                         outgoing
                             .entry(child_key.clone())
                             .or_default()
@@ -9280,16 +9297,31 @@ impl Session {
                     .saturating_duration_since(now)
                     .min(Duration::from_millis(25));
                 if let Some(sw) = sc.schema_lock().try_write_timeout(slice) {
-                    if let Some(db_name) = drop_db_name
-                        && let Some(ref explicit) = self.explicit_table_locks
-                    {
-                        for (tkey, display) in self.list_database_tables_for_lock(db_name) {
-                            match explicit.modes.get(&tkey) {
-                                None => return Err(SqlError::table_not_locked(&display)),
-                                Some(false) => {
-                                    return Err(SqlError::table_locked_read_only(&display));
+                    if let Some(db_name) = drop_db_name {
+                        if let Some(ref explicit) = self.explicit_table_locks {
+                            for (tkey, display) in self.list_database_tables_for_lock(db_name) {
+                                match explicit.modes.get(&tkey) {
+                                    None => return Err(SqlError::table_not_locked(&display)),
+                                    Some(false) => {
+                                        return Err(SqlError::table_locked_read_only(&display));
+                                    }
+                                    Some(true) => {}
                                 }
-                                Some(true) => {}
+                            }
+                        } else {
+                            let fresh = self.list_database_tables_for_lock(db_name);
+                            if !fresh.is_empty() {
+                                // Strict lock order: drop `L0::write` before acquiring `L_table`.
+                                drop(sw);
+                                for (tkey, display) in fresh {
+                                    Self::merge_table_lock_req(
+                                        &mut tables,
+                                        tkey,
+                                        TableLockMode::TableWrite,
+                                        display,
+                                    );
+                                }
+                                break;
                             }
                         }
                     }
@@ -40050,6 +40082,129 @@ mod tests {
                 Value::Text("0.002500".to_owned()),
                 Value::Text("0.002500".to_owned()),
             ]]
+        );
+    }
+
+    #[test]
+    fn round2_lock_lookup_exact_case_fk_priority_and_empty_drop_db_toctou() {
+        // 1. lookup_table_or_view_meta_for_lock: exact table -> exact view -> CI table fallback.
+        let mut s = Session::new();
+        s.execute_one("CREATE DATABASE appdb;").unwrap();
+        s.execute_one("USE appdb;").unwrap();
+        s.execute_one("CREATE TABLE MixTbl (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE Parent (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE TABLE parent (id INT PRIMARY KEY);")
+            .unwrap();
+        s.execute_one("CREATE VIEW mixtbl AS SELECT id FROM MixTbl;")
+            .unwrap();
+        assert!(matches!(
+            s.lookup_table_or_view_meta_for_lock("appdb", "MixTbl"),
+            TableOrViewLockMeta::Table { ref exact_name, .. } if exact_name == "MixTbl"
+        ));
+        assert!(matches!(
+            s.lookup_table_or_view_meta_for_lock("appdb", "mixtbl"),
+            TableOrViewLockMeta::View { ref exact_name, .. } if exact_name == "mixtbl"
+        ));
+        assert!(matches!(
+            s.lookup_table_or_view_meta_for_lock("appdb", "MIXTBL"),
+            TableOrViewLockMeta::Table { ref exact_name, .. } if exact_name == "MixTbl"
+        ));
+
+        // 2. expand_fk_locks_for_writes prefers exact-case referenced parent over CI match.
+        s.execute_one(
+            "CREATE TABLE c_upper (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES Parent(id));",
+        )
+        .unwrap();
+        s.execute_one(
+            "CREATE TABLE c_lower (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES parent(id));",
+        )
+        .unwrap();
+        let mut req_upper = BTreeMap::new();
+        req_upper.insert(
+            ("appdb".to_owned(), "c_upper".to_owned()),
+            (TableLockMode::StmtWrite, "appdb.c_upper".to_owned()),
+        );
+        s.expand_fk_locks_for_writes(&mut req_upper, true, false, false);
+        assert!(req_upper.contains_key(&("appdb".to_owned(), "Parent".to_owned())));
+        assert!(!req_upper.contains_key(&("appdb".to_owned(), "parent".to_owned())));
+
+        let mut req_lower = BTreeMap::new();
+        req_lower.insert(
+            ("appdb".to_owned(), "c_lower".to_owned()),
+            (TableLockMode::StmtWrite, "appdb.c_lower".to_owned()),
+        );
+        s.expand_fk_locks_for_writes(&mut req_lower, true, false, false);
+        assert!(req_lower.contains_key(&("appdb".to_owned(), "parent".to_owned())));
+        assert!(!req_lower.contains_key(&("appdb".to_owned(), "Parent".to_owned())));
+
+        // 3. Empty DROP DATABASE TOCTOU re-check under L0::write catches a concurrent table creation
+        //    and falls through to L_table -> L0::write (timing out 1205 when TableWrite is held).
+        let sc = SharedCatalog::new();
+        let mut root = Session::with_shared_catalog(
+            SessionConfig {
+                database: Some("appdb".to_owned()),
+                ..SessionConfig::default()
+            },
+            sc.clone(),
+        );
+        root.execute_one("CREATE TABLE appdb.seed (id INT PRIMARY KEY);")
+            .unwrap();
+        root.execute_one("CREATE DATABASE empty_db;").unwrap();
+
+        let sw = sc.schema_lock().write();
+        let sc_drop = sc.clone();
+        let dropper = std::thread::spawn(move || {
+            let mut d = Session::with_shared_catalog(
+                SessionConfig {
+                    database: Some("appdb".to_owned()),
+                    lock_wait_timeout_ms: 400,
+                    ..SessionConfig::default()
+                },
+                sc_drop,
+            );
+            d.execute_one("DROP DATABASE empty_db;")
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!dropper.is_finished(), "dropper bypassed L0::write hold");
+
+        let mut late_schema = {
+            let cat = sc.lock();
+            cat.in_memory_tables()
+                .expect("in-memory catalog")
+                .values()
+                .find(|t| t.schema.name == "seed")
+                .expect("seed table")
+                .schema
+                .clone()
+        };
+        late_schema.name = "late".to_owned();
+        sc.lock()
+            .create_table_in_db_with_auto_inc("empty_db", late_schema, 1)
+            .unwrap();
+        let mgr = Arc::clone(sc.table_lock_mgr());
+        let holder_id = mgr.alloc_owner_id();
+        let held = mgr
+            .acquire_sorted(
+                holder_id,
+                &[(
+                    ("empty_db".to_owned(), "late".to_owned()),
+                    TableLockMode::TableWrite,
+                )],
+                Duration::from_secs(1),
+                None,
+            )
+            .unwrap();
+        drop(sw);
+
+        let err = dropper.join().unwrap().unwrap_err();
+        assert_eq!(err.errno, 1205, "expected 1205 lock wait timeout: {err:?}");
+        mgr.release_keys(holder_id, &held);
+
+        assert_eq!(
+            select_rows(&mut root, "SHOW TABLES FROM empty_db;"),
+            vec![vec![Value::Text("late".to_owned())]]
         );
     }
 }

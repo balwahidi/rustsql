@@ -1294,7 +1294,11 @@ fn replication_privileges_mtls_and_live_require_tightening() {
                     let mut body = vec![0u8; len];
                     stream.read_exact(&mut body).unwrap();
                     if hdr[0] == 4 {
-                        assert_eq!(body[0], ReplErrorCode::Forbidden as u8, "{label}");
+                        assert_eq!(
+                            body.first().copied(),
+                            Some(ReplErrorCode::Forbidden as u8),
+                            "{label}"
+                        );
                         saw_termination = true;
                         break;
                     }
