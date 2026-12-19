@@ -21,6 +21,8 @@ pub mod protocol;
 pub mod regex;
 pub mod server;
 pub mod session;
+pub mod spill;
+pub mod stats;
 pub mod storage;
 pub mod types;
 

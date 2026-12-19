@@ -206,6 +206,11 @@ pub enum Statement<'a> {
     BackupDatabase {
         output_dir: String,
     },
+    // Block Q2: `ANALYZE [NO_WRITE_TO_BINLOG | LOCAL] TABLE t1 [, t2 ...]`.
+    AnalyzeTable {
+        tables: Vec<QualifiedTable<'a>>,
+        local: bool,
+    },
 }
 
 // Stage 7: account specifier `'user'[@'host']`.
@@ -308,7 +313,7 @@ pub enum SelectProjectionItem<'a> {
     Expr {
         expr: Expr<'a>,
         alias: Option<Ident<'a>>,
-        raw_text: &'a str,
+        raw_text: Cow<'a, str>,
     },
 }
 
@@ -578,14 +583,14 @@ pub struct CreateViewStmt<'a> {
     pub name: QualifiedTable<'a>,
     pub columns: Vec<Ident<'a>>,
     pub query: QueryBody<'a>,
-    pub definition_sql: &'a str,
+    pub definition_sql: Cow<'a, str>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckConstraintAst<'a> {
     pub name: Option<Ident<'a>>,
-    pub expr_sql: &'a str,
+    pub expr_sql: Cow<'a, str>,
     pub expr: Expr<'a>,
     pub span: Span,
 }
@@ -882,7 +887,7 @@ pub enum ExprKind<'a> {
     NullLit,
     BoolLit(bool),
     IntLit(i128),
-    DecLit(&'a str),
+    DecLit(Cow<'a, str>),
     StrLit(Cow<'a, str>),
     HexLit(Box<[u8]>),
     BitLit(u64, u8),
@@ -894,7 +899,7 @@ pub enum ExprKind<'a> {
     },
     SysVar {
         scope: Option<SysVarScope>,
-        name: &'a str,
+        name: Cow<'a, str>,
     },
     UnaryPos(Box<Expr<'a>>),
     UnaryNeg(Box<Expr<'a>>),
@@ -942,7 +947,7 @@ pub enum ExprKind<'a> {
         else_expr: Option<Box<Expr<'a>>>,
     },
     FuncCall {
-        name: &'a str,
+        name: Cow<'a, str>,
         args: Vec<Expr<'a>>,
     },
     Aggregate {
@@ -994,6 +999,956 @@ pub enum ExprKind<'a> {
     ConnectionId,
     // Block T: SQL `DEFAULT` keyword in INSERT VALUES / UPDATE SET / ON DUPLICATE KEY UPDATE.
     DefaultVal,
+}
+
+#[inline]
+fn cow_into_owned(c: Cow<'_, str>) -> Cow<'static, str> {
+    Cow::Owned(c.into_owned())
+}
+
+#[inline]
+fn opt_cow_into_owned(c: Option<Cow<'_, str>>) -> Option<Cow<'static, str>> {
+    c.map(cow_into_owned)
+}
+
+impl Ident<'_> {
+    pub fn into_owned(self) -> Ident<'static> {
+        Ident {
+            name: cow_into_owned(self.name),
+            quoted: self.quoted,
+            span: self.span,
+        }
+    }
+}
+
+impl QualifiedTable<'_> {
+    pub fn into_owned(self) -> QualifiedTable<'static> {
+        QualifiedTable {
+            schema: self.schema.map(Ident::into_owned),
+            table: self.table.into_owned(),
+        }
+    }
+}
+
+impl UserSpec<'_> {
+    pub fn into_owned(self) -> UserSpec<'static> {
+        UserSpec {
+            username: cow_into_owned(self.username),
+            host: opt_cow_into_owned(self.host),
+            span: self.span,
+        }
+    }
+}
+
+impl GrantTarget<'_> {
+    pub fn into_owned(self) -> GrantTarget<'static> {
+        GrantTarget {
+            database: opt_cow_into_owned(self.database),
+            table: opt_cow_into_owned(self.table),
+            span: self.span,
+        }
+    }
+}
+
+impl TableLockItem<'_> {
+    pub fn into_owned(self) -> TableLockItem<'static> {
+        TableLockItem {
+            table: self.table.into_owned(),
+            alias: self.alias.map(Ident::into_owned),
+            write: self.write,
+        }
+    }
+}
+
+impl SetAssignmentTarget<'_> {
+    pub fn into_owned(self) -> SetAssignmentTarget<'static> {
+        match self {
+            Self::UserVar(s) => SetAssignmentTarget::UserVar(cow_into_owned(s)),
+            Self::SysVar(s) => SetAssignmentTarget::SysVar(cow_into_owned(s)),
+            Self::SysVarGlobal(s) => SetAssignmentTarget::SysVarGlobal(cow_into_owned(s)),
+        }
+    }
+}
+
+impl SetAssignmentValue<'_> {
+    pub fn into_owned(self) -> SetAssignmentValue<'static> {
+        match self {
+            Self::Expr(e) => SetAssignmentValue::Expr(e.into_owned()),
+            Self::Ident(s) => SetAssignmentValue::Ident(cow_into_owned(s)),
+            Self::Default => SetAssignmentValue::Default,
+        }
+    }
+}
+
+impl SetAssignment<'_> {
+    pub fn into_owned(self) -> SetAssignment<'static> {
+        SetAssignment {
+            target: self.target.into_owned(),
+            value: self.value.into_owned(),
+            span: self.span,
+        }
+    }
+}
+
+impl SetStmt<'_> {
+    pub fn into_owned(self) -> SetStmt<'static> {
+        match self {
+            Self::Names {
+                charset,
+                collation,
+                span,
+            } => SetStmt::Names {
+                charset: cow_into_owned(charset),
+                collation: opt_cow_into_owned(collation),
+                span,
+            },
+            Self::TransactionIsolation { level, span } => {
+                SetStmt::TransactionIsolation { level, span }
+            }
+            Self::Assignments(list) => {
+                SetStmt::Assignments(list.into_iter().map(SetAssignment::into_owned).collect())
+            }
+        }
+    }
+}
+
+impl SelectProjectionItem<'_> {
+    pub fn into_owned(self) -> SelectProjectionItem<'static> {
+        match self {
+            Self::Wildcard {
+                schema,
+                table,
+                span,
+            } => SelectProjectionItem::Wildcard {
+                schema: schema.map(Ident::into_owned),
+                table: table.map(Ident::into_owned),
+                span,
+            },
+            Self::Expr {
+                expr,
+                alias,
+                raw_text,
+            } => SelectProjectionItem::Expr {
+                expr: expr.into_owned(),
+                alias: alias.map(Ident::into_owned),
+                raw_text: cow_into_owned(raw_text),
+            },
+        }
+    }
+}
+
+impl TableSource<'_> {
+    pub fn into_owned(self) -> TableSource<'static> {
+        match self {
+            Self::Named { schema, name } => TableSource::Named {
+                schema: schema.map(Ident::into_owned),
+                name: name.into_owned(),
+            },
+            Self::Derived(qb) => TableSource::Derived(Box::new(qb.into_owned())),
+        }
+    }
+}
+
+impl TableRef<'_> {
+    pub fn into_owned(self) -> TableRef<'static> {
+        TableRef {
+            source: self.source.into_owned(),
+            alias: self.alias.map(Ident::into_owned),
+            lateral: self.lateral,
+            span: self.span,
+        }
+    }
+}
+
+impl CteDef<'_> {
+    pub fn into_owned(self) -> CteDef<'static> {
+        CteDef {
+            name: self.name.into_owned(),
+            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            query: Box::new(self.query.into_owned()),
+            recursive: self.recursive,
+            span: self.span,
+        }
+    }
+}
+
+impl UnionBranch<'_> {
+    pub fn into_owned(self) -> UnionBranch<'static> {
+        UnionBranch {
+            all: self.all,
+            select: self.select.into_owned(),
+            span: self.span,
+        }
+    }
+}
+
+impl SetOpQuery<'_> {
+    pub fn into_owned(self) -> SetOpQuery<'static> {
+        SetOpQuery {
+            ctes: self.ctes.into_iter().map(CteDef::into_owned).collect(),
+            first: self.first.into_owned(),
+            branches: self
+                .branches
+                .into_iter()
+                .map(UnionBranch::into_owned)
+                .collect(),
+            order_by: self
+                .order_by
+                .into_iter()
+                .map(OrderByItem::into_owned)
+                .collect(),
+            limit: self.limit,
+        }
+    }
+}
+
+impl QueryBody<'_> {
+    pub fn into_owned(self) -> QueryBody<'static> {
+        match self {
+            Self::Select(s) => QueryBody::Select(Box::new(s.into_owned())),
+            Self::Union(u) => QueryBody::Union(Box::new(u.into_owned())),
+        }
+    }
+}
+
+impl JoinClause<'_> {
+    pub fn into_owned(self) -> JoinClause<'static> {
+        JoinClause {
+            join_type: self.join_type,
+            table: self.table.into_owned(),
+            on: self.on.map(Expr::into_owned),
+            is_comma: self.is_comma,
+        }
+    }
+}
+
+impl OrderByItem<'_> {
+    pub fn into_owned(self) -> OrderByItem<'static> {
+        OrderByItem {
+            expr: self.expr.into_owned(),
+            direction: self.direction,
+        }
+    }
+}
+
+impl SelectStmt<'_> {
+    pub fn into_owned(self) -> SelectStmt<'static> {
+        SelectStmt {
+            ctes: self.ctes.into_iter().map(CteDef::into_owned).collect(),
+            distinct: self.distinct,
+            projection: self
+                .projection
+                .into_iter()
+                .map(SelectProjectionItem::into_owned)
+                .collect(),
+            from: self.from.map(TableRef::into_owned),
+            joins: self.joins.into_iter().map(JoinClause::into_owned).collect(),
+            where_clause: self.where_clause.map(Expr::into_owned),
+            group_by: self.group_by.into_iter().map(Expr::into_owned).collect(),
+            having: self.having.map(Expr::into_owned),
+            order_by: self
+                .order_by
+                .into_iter()
+                .map(OrderByItem::into_owned)
+                .collect(),
+            limit: self.limit,
+            lock: self.lock,
+        }
+    }
+}
+
+impl CreateViewStmt<'_> {
+    pub fn into_owned(self) -> CreateViewStmt<'static> {
+        CreateViewStmt {
+            or_replace: self.or_replace,
+            name: self.name.into_owned(),
+            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            query: self.query.into_owned(),
+            definition_sql: cow_into_owned(self.definition_sql),
+            span: self.span,
+        }
+    }
+}
+
+impl CheckConstraintAst<'_> {
+    pub fn into_owned(self) -> CheckConstraintAst<'static> {
+        CheckConstraintAst {
+            name: self.name.map(Ident::into_owned),
+            expr_sql: cow_into_owned(self.expr_sql),
+            expr: self.expr.into_owned(),
+            span: self.span,
+        }
+    }
+}
+
+impl InlineForeignKeyAst<'_> {
+    pub fn into_owned(self) -> InlineForeignKeyAst<'static> {
+        InlineForeignKeyAst {
+            ref_table: self.ref_table.into_owned(),
+            ref_column: self.ref_column.into_owned(),
+            on_delete: self.on_delete,
+            on_update: self.on_update,
+            span: self.span,
+        }
+    }
+}
+
+impl ForeignKeyAst<'_> {
+    pub fn into_owned(self) -> ForeignKeyAst<'static> {
+        ForeignKeyAst {
+            name: self.name.map(Ident::into_owned),
+            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            ref_table: self.ref_table.into_owned(),
+            ref_columns: self
+                .ref_columns
+                .into_iter()
+                .map(Ident::into_owned)
+                .collect(),
+            on_delete: self.on_delete,
+            on_update: self.on_update,
+            span: self.span,
+        }
+    }
+}
+
+impl ColumnDefAst<'_> {
+    pub fn into_owned(self) -> ColumnDefAst<'static> {
+        ColumnDefAst {
+            name: self.name.into_owned(),
+            col_type: self.col_type,
+            temporal_fsp: self.temporal_fsp,
+            not_null: self.not_null,
+            explicit_null: self.explicit_null,
+            primary_key: self.primary_key,
+            unique: self.unique,
+            auto_increment: self.auto_increment,
+            default_current_timestamp: self.default_current_timestamp,
+            default_current_timestamp_fsp: self.default_current_timestamp_fsp,
+            default_value: self.default_value.map(Expr::into_owned),
+            references: self.references.map(InlineForeignKeyAst::into_owned),
+            checks: self
+                .checks
+                .into_iter()
+                .map(CheckConstraintAst::into_owned)
+                .collect(),
+            collation: self.collation,
+            zerofill: self.zerofill,
+            display_width: self.display_width,
+            enum_values: self.enum_values,
+        }
+    }
+}
+
+impl TableIndexAst<'_> {
+    pub fn into_owned(self) -> TableIndexAst<'static> {
+        TableIndexAst {
+            name: self.name.map(Ident::into_owned),
+            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            unique: self.unique,
+            span: self.span,
+        }
+    }
+}
+
+impl CreateTableStmt<'_> {
+    pub fn into_owned(self) -> CreateTableStmt<'static> {
+        CreateTableStmt {
+            if_not_exists: self.if_not_exists,
+            table: self.table.into_owned(),
+            columns: self
+                .columns
+                .into_iter()
+                .map(ColumnDefAst::into_owned)
+                .collect(),
+            table_pk: self.table_pk.into_iter().map(Ident::into_owned).collect(),
+            table_indexes: self
+                .table_indexes
+                .into_iter()
+                .map(TableIndexAst::into_owned)
+                .collect(),
+            foreign_keys: self
+                .foreign_keys
+                .into_iter()
+                .map(ForeignKeyAst::into_owned)
+                .collect(),
+            check_constraints: self
+                .check_constraints
+                .into_iter()
+                .map(CheckConstraintAst::into_owned)
+                .collect(),
+            auto_increment_start: self.auto_increment_start,
+            default_collation: self.default_collation,
+        }
+    }
+}
+
+impl AlterTableAction<'_> {
+    pub fn into_owned(self) -> AlterTableAction<'static> {
+        match self {
+            Self::AddColumn(c) => AlterTableAction::AddColumn(c.into_owned()),
+            Self::DropColumn(i) => AlterTableAction::DropColumn(i.into_owned()),
+            Self::ModifyColumn(c) => AlterTableAction::ModifyColumn(c.into_owned()),
+            Self::ChangeColumn { old_name, new_col } => AlterTableAction::ChangeColumn {
+                old_name: old_name.into_owned(),
+                new_col: new_col.into_owned(),
+            },
+            Self::RenameColumn { old_name, new_name } => AlterTableAction::RenameColumn {
+                old_name: old_name.into_owned(),
+                new_name: new_name.into_owned(),
+            },
+            Self::DropPrimaryKey(s) => AlterTableAction::DropPrimaryKey(s),
+            Self::RenameTable(t) => AlterTableAction::RenameTable(t.into_owned()),
+            Self::AddIndex {
+                name,
+                columns,
+                unique,
+                span,
+            } => AlterTableAction::AddIndex {
+                name: name.map(Ident::into_owned),
+                columns: columns.into_iter().map(Ident::into_owned).collect(),
+                unique,
+                span,
+            },
+            Self::DropIndex(i) => AlterTableAction::DropIndex(i.into_owned()),
+            Self::AddForeignKey(fk) => AlterTableAction::AddForeignKey(fk.into_owned()),
+            Self::DropForeignKey(i) => AlterTableAction::DropForeignKey(i.into_owned()),
+            Self::AddCheck(c) => AlterTableAction::AddCheck(c.into_owned()),
+            Self::DropCheck {
+                name,
+                is_generic_constraint,
+            } => AlterTableAction::DropCheck {
+                name: name.into_owned(),
+                is_generic_constraint,
+            },
+            Self::DisableKeys => AlterTableAction::DisableKeys,
+            Self::EnableKeys => AlterTableAction::EnableKeys,
+            Self::SetDefaultCollation(c) => AlterTableAction::SetDefaultCollation(c),
+            Self::ConvertToCharset { collation } => {
+                AlterTableAction::ConvertToCharset { collation }
+            }
+        }
+    }
+}
+
+impl AlterTableStmt<'_> {
+    pub fn into_owned(self) -> AlterTableStmt<'static> {
+        AlterTableStmt {
+            table: self.table.into_owned(),
+            actions: self
+                .actions
+                .into_iter()
+                .map(AlterTableAction::into_owned)
+                .collect(),
+        }
+    }
+}
+
+impl CreateIndexStmt<'_> {
+    pub fn into_owned(self) -> CreateIndexStmt<'static> {
+        CreateIndexStmt {
+            name: self.name.into_owned(),
+            table: self.table.into_owned(),
+            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            unique: self.unique,
+        }
+    }
+}
+
+impl DropIndexStmt<'_> {
+    pub fn into_owned(self) -> DropIndexStmt<'static> {
+        DropIndexStmt {
+            name: self.name.into_owned(),
+            table: self.table.into_owned(),
+        }
+    }
+}
+
+impl InsertSource<'_> {
+    pub fn into_owned(self) -> InsertSource<'static> {
+        match self {
+            Self::Values(rows) => InsertSource::Values(
+                rows.into_iter()
+                    .map(|r| r.into_iter().map(Expr::into_owned).collect())
+                    .collect(),
+            ),
+            Self::Query(q) => InsertSource::Query(Box::new(q.into_owned())),
+        }
+    }
+}
+
+impl Assignment<'_> {
+    pub fn into_owned(self) -> Assignment<'static> {
+        Assignment {
+            table: self.table.map(Ident::into_owned),
+            column: self.column.into_owned(),
+            value: self.value.into_owned(),
+        }
+    }
+}
+
+impl InsertStmt<'_> {
+    pub fn into_owned(self) -> InsertStmt<'static> {
+        InsertStmt {
+            mode: self.mode,
+            table: self.table.into_owned(),
+            columns: self.columns.into_iter().map(Ident::into_owned).collect(),
+            source: self.source.into_owned(),
+            row_alias: self.row_alias.map(Ident::into_owned),
+            on_duplicate: self
+                .on_duplicate
+                .into_iter()
+                .map(Assignment::into_owned)
+                .collect(),
+        }
+    }
+}
+
+impl UpdateStmt<'_> {
+    pub fn into_owned(self) -> UpdateStmt<'static> {
+        UpdateStmt {
+            table: self.table.into_owned(),
+            alias: self.alias.map(Ident::into_owned),
+            assignments: self
+                .assignments
+                .into_iter()
+                .map(Assignment::into_owned)
+                .collect(),
+            where_clause: self.where_clause.map(Expr::into_owned),
+            order_by: self
+                .order_by
+                .into_iter()
+                .map(OrderByItem::into_owned)
+                .collect(),
+            limit: self.limit,
+        }
+    }
+}
+
+impl MultiUpdateStmt<'_> {
+    pub fn into_owned(self) -> MultiUpdateStmt<'static> {
+        MultiUpdateStmt {
+            from: self.from.into_owned(),
+            joins: self.joins.into_iter().map(JoinClause::into_owned).collect(),
+            assignments: self
+                .assignments
+                .into_iter()
+                .map(Assignment::into_owned)
+                .collect(),
+            where_clause: self.where_clause.map(Expr::into_owned),
+        }
+    }
+}
+
+impl DeleteStmt<'_> {
+    pub fn into_owned(self) -> DeleteStmt<'static> {
+        DeleteStmt {
+            table: self.table.into_owned(),
+            where_clause: self.where_clause.map(Expr::into_owned),
+            order_by: self
+                .order_by
+                .into_iter()
+                .map(OrderByItem::into_owned)
+                .collect(),
+            limit: self.limit,
+        }
+    }
+}
+
+impl MultiDeleteTarget<'_> {
+    pub fn into_owned(self) -> MultiDeleteTarget<'static> {
+        MultiDeleteTarget {
+            schema: self.schema.map(Ident::into_owned),
+            name: self.name.into_owned(),
+        }
+    }
+}
+
+impl MultiDeleteStmt<'_> {
+    pub fn into_owned(self) -> MultiDeleteStmt<'static> {
+        MultiDeleteStmt {
+            targets: self
+                .targets
+                .into_iter()
+                .map(MultiDeleteTarget::into_owned)
+                .collect(),
+            from: self.from.into_owned(),
+            joins: self.joins.into_iter().map(JoinClause::into_owned).collect(),
+            where_clause: self.where_clause.map(Expr::into_owned),
+        }
+    }
+}
+
+impl WindowSpec<'_> {
+    pub fn into_owned(self) -> WindowSpec<'static> {
+        WindowSpec {
+            partition_by: self
+                .partition_by
+                .into_iter()
+                .map(Expr::into_owned)
+                .collect(),
+            order_by: self
+                .order_by
+                .into_iter()
+                .map(OrderByItem::into_owned)
+                .collect(),
+            frame: self.frame,
+        }
+    }
+}
+
+impl Expr<'_> {
+    pub fn into_owned(self) -> Expr<'static> {
+        Expr {
+            kind: self.kind.into_owned(),
+            span: self.span,
+        }
+    }
+}
+
+impl ExprKind<'_> {
+    pub fn into_owned(self) -> ExprKind<'static> {
+        match self {
+            Self::NullLit => ExprKind::NullLit,
+            Self::BoolLit(b) => ExprKind::BoolLit(b),
+            Self::IntLit(n) => ExprKind::IntLit(n),
+            Self::DecLit(s) => ExprKind::DecLit(cow_into_owned(s)),
+            Self::StrLit(s) => ExprKind::StrLit(cow_into_owned(s)),
+            Self::HexLit(b) => ExprKind::HexLit(b),
+            Self::BitLit(v, w) => ExprKind::BitLit(v, w),
+            Self::Placeholder(i) => ExprKind::Placeholder(i),
+            Self::Column {
+                schema,
+                table,
+                column,
+            } => ExprKind::Column {
+                schema: schema.map(|s| Box::new(s.into_owned())),
+                table: table.map(Ident::into_owned),
+                column: column.into_owned(),
+            },
+            Self::SysVar { scope, name } => ExprKind::SysVar {
+                scope,
+                name: cow_into_owned(name),
+            },
+            Self::UnaryPos(e) => ExprKind::UnaryPos(Box::new(e.into_owned())),
+            Self::UnaryNeg(e) => ExprKind::UnaryNeg(Box::new(e.into_owned())),
+            Self::UnaryBinary(e) => ExprKind::UnaryBinary(Box::new(e.into_owned())),
+            Self::Not(e) => ExprKind::Not(Box::new(e.into_owned())),
+            Self::Binary { op, left, right } => ExprKind::Binary {
+                op,
+                left: Box::new(left.into_owned()),
+                right: Box::new(right.into_owned()),
+            },
+            Self::IsNull { expr, negated } => ExprKind::IsNull {
+                expr: Box::new(expr.into_owned()),
+                negated,
+            },
+            Self::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => ExprKind::Between {
+                expr: Box::new(expr.into_owned()),
+                low: Box::new(low.into_owned()),
+                high: Box::new(high.into_owned()),
+                negated,
+            },
+            Self::InList {
+                expr,
+                list,
+                negated,
+            } => ExprKind::InList {
+                expr: Box::new(expr.into_owned()),
+                list: list.into_iter().map(Expr::into_owned).collect(),
+                negated,
+            },
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                negated,
+            } => ExprKind::Like {
+                expr: Box::new(expr.into_owned()),
+                pattern: Box::new(pattern.into_owned()),
+                escape: escape.map(|e| Box::new(e.into_owned())),
+                negated,
+            },
+            Self::Regexp {
+                expr,
+                pattern,
+                negated,
+            } => ExprKind::Regexp {
+                expr: Box::new(expr.into_owned()),
+                pattern: Box::new(pattern.into_owned()),
+                negated,
+            },
+            Self::UserVar(s) => ExprKind::UserVar(cow_into_owned(s)),
+            Self::AssignUserVar { name, value } => ExprKind::AssignUserVar {
+                name: cow_into_owned(name),
+                value: Box::new(value.into_owned()),
+            },
+            Self::Case {
+                operand,
+                when_clauses,
+                else_expr,
+            } => ExprKind::Case {
+                operand: operand.map(|e| Box::new(e.into_owned())),
+                when_clauses: when_clauses
+                    .into_iter()
+                    .map(|(w, t)| (w.into_owned(), t.into_owned()))
+                    .collect(),
+                else_expr: else_expr.map(|e| Box::new(e.into_owned())),
+            },
+            Self::FuncCall { name, args } => ExprKind::FuncCall {
+                name: cow_into_owned(name),
+                args: args.into_iter().map(Expr::into_owned).collect(),
+            },
+            Self::Aggregate {
+                func,
+                distinct,
+                args,
+            } => ExprKind::Aggregate {
+                func,
+                distinct,
+                args: args.into_iter().map(Expr::into_owned).collect(),
+            },
+            Self::Window { func, args, over } => ExprKind::Window {
+                func,
+                args: args.into_iter().map(Expr::into_owned).collect(),
+                over: over.into_owned(),
+            },
+            Self::GroupConcat {
+                distinct,
+                exprs,
+                order_by,
+                separator,
+            } => ExprKind::GroupConcat {
+                distinct,
+                exprs: exprs.into_iter().map(Expr::into_owned).collect(),
+                order_by: order_by.into_iter().map(OrderByItem::into_owned).collect(),
+                separator: opt_cow_into_owned(separator),
+            },
+            Self::DateAddSub {
+                base,
+                amount,
+                unit,
+                add,
+            } => ExprKind::DateAddSub {
+                base: Box::new(base.into_owned()),
+                amount: Box::new(amount.into_owned()),
+                unit,
+                add,
+            },
+            Self::Cast { expr, target } => ExprKind::Cast {
+                expr: Box::new(expr.into_owned()),
+                target,
+            },
+            Self::Collate { expr, collation } => ExprKind::Collate {
+                expr: Box::new(expr.into_owned()),
+                collation,
+            },
+            Self::ConvertUsing {
+                expr,
+                charset_binary,
+            } => ExprKind::ConvertUsing {
+                expr: Box::new(expr.into_owned()),
+                charset_binary,
+            },
+            Self::ScalarSubquery(q) => ExprKind::ScalarSubquery(Box::new(q.into_owned())),
+            Self::Exists { query, negated } => ExprKind::Exists {
+                query: Box::new(query.into_owned()),
+                negated,
+            },
+            Self::InSubquery {
+                expr,
+                query,
+                negated,
+            } => ExprKind::InSubquery {
+                expr: Box::new(expr.into_owned()),
+                query: Box::new(query.into_owned()),
+                negated,
+            },
+            Self::CurrentUser => ExprKind::CurrentUser,
+            Self::ConnectionId => ExprKind::ConnectionId,
+            Self::DefaultVal => ExprKind::DefaultVal,
+        }
+    }
+}
+
+impl Statement<'_> {
+    pub fn into_owned(self) -> Statement<'static> {
+        match self {
+            Self::Select(s) => Statement::Select(Box::new(s.into_owned())),
+            Self::Union(u) => Statement::Union(Box::new(u.into_owned())),
+            Self::Explain { options, body } => Statement::Explain {
+                options,
+                body: Box::new(body.into_owned()),
+            },
+            Self::CreateDatabase {
+                if_not_exists,
+                name,
+                collation,
+            } => Statement::CreateDatabase {
+                if_not_exists,
+                name: name.into_owned(),
+                collation,
+            },
+            Self::AlterDatabase { name, collation } => Statement::AlterDatabase {
+                name: name.map(Ident::into_owned),
+                collation,
+            },
+            Self::DropDatabase { if_exists, name } => Statement::DropDatabase {
+                if_exists,
+                name: name.into_owned(),
+            },
+            Self::CreateTable(s) => Statement::CreateTable(Box::new(s.into_owned())),
+            Self::DropTable { if_exists, tables } => Statement::DropTable {
+                if_exists,
+                tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
+            },
+            Self::TruncateTable { table } => Statement::TruncateTable {
+                table: table.into_owned(),
+            },
+            Self::AlterTable(s) => Statement::AlterTable(Box::new(s.into_owned())),
+            Self::RenameTables(pairs) => Statement::RenameTables(
+                pairs
+                    .into_iter()
+                    .map(|(a, b)| (a.into_owned(), b.into_owned()))
+                    .collect(),
+            ),
+            Self::CreateView(v) => Statement::CreateView(Box::new(v.into_owned())),
+            Self::DropView { if_exists, views } => Statement::DropView {
+                if_exists,
+                views: views.into_iter().map(QualifiedTable::into_owned).collect(),
+            },
+            Self::CreateIndex(i) => Statement::CreateIndex(i.into_owned()),
+            Self::DropIndex(i) => Statement::DropIndex(i.into_owned()),
+            Self::Insert(i) => Statement::Insert(Box::new(i.into_owned())),
+            Self::Update(u) => Statement::Update(Box::new(u.into_owned())),
+            Self::MultiUpdate(u) => Statement::MultiUpdate(Box::new(u.into_owned())),
+            Self::Delete(d) => Statement::Delete(Box::new(d.into_owned())),
+            Self::MultiDelete(d) => Statement::MultiDelete(Box::new(d.into_owned())),
+            Self::Set(s) => Statement::Set(s.into_owned()),
+            Self::ShowWarnings => Statement::ShowWarnings,
+            Self::ShowCreateTable(t) => Statement::ShowCreateTable(t.into_owned()),
+            Self::ShowCreateView(t) => Statement::ShowCreateView(t.into_owned()),
+            Self::ShowCreateDatabase(d) => Statement::ShowCreateDatabase(d.into_owned()),
+            Self::ShowCollation { like } => Statement::ShowCollation {
+                like: opt_cow_into_owned(like),
+            },
+            Self::ShowCharset { like } => Statement::ShowCharset {
+                like: opt_cow_into_owned(like),
+            },
+            Self::DescribeTable { table, full, like } => Statement::DescribeTable {
+                table: table.into_owned(),
+                full,
+                like: opt_cow_into_owned(like),
+            },
+            Self::ShowIndexes { table } => Statement::ShowIndexes {
+                table: table.into_owned(),
+            },
+            Self::ShowDatabases { like } => Statement::ShowDatabases {
+                like: opt_cow_into_owned(like),
+            },
+            Self::ShowVariables { global, like } => Statement::ShowVariables { global, like },
+            Self::ShowStatus { global, like } => Statement::ShowStatus { global, like },
+            Self::ShowTableStatus { database, like } => Statement::ShowTableStatus {
+                database: database.map(Ident::into_owned),
+                like,
+            },
+            Self::Use(d) => Statement::Use(d.into_owned()),
+            Self::Begin => Statement::Begin,
+            Self::BeginConsistentSnapshot => Statement::BeginConsistentSnapshot,
+            Self::Commit => Statement::Commit,
+            Self::Rollback => Statement::Rollback,
+            Self::Savepoint(s) => Statement::Savepoint(s.into_owned()),
+            Self::RollbackToSavepoint(s) => Statement::RollbackToSavepoint(s.into_owned()),
+            Self::ReleaseSavepoint(s) => Statement::ReleaseSavepoint(s.into_owned()),
+            Self::LockTables(items) => {
+                Statement::LockTables(items.into_iter().map(TableLockItem::into_owned).collect())
+            }
+            Self::UnlockTables => Statement::UnlockTables,
+            Self::EmptyComment => Statement::EmptyComment,
+            Self::CreateUser {
+                if_not_exists,
+                user,
+                password,
+                password_span,
+            } => Statement::CreateUser {
+                if_not_exists,
+                user: user.into_owned(),
+                password: cow_into_owned(password),
+                password_span,
+            },
+            Self::AlterUser {
+                if_exists,
+                user,
+                password,
+                password_span,
+            } => Statement::AlterUser {
+                if_exists,
+                user: user.into_owned(),
+                password: cow_into_owned(password),
+                password_span,
+            },
+            Self::DropUser { if_exists, user } => Statement::DropUser {
+                if_exists,
+                user: user.into_owned(),
+            },
+            Self::Grant {
+                privileges,
+                target,
+                user,
+                with_grant_option,
+            } => Statement::Grant {
+                privileges,
+                target: target.into_owned(),
+                user: user.into_owned(),
+                with_grant_option,
+            },
+            Self::Revoke {
+                privileges,
+                target,
+                user,
+            } => Statement::Revoke {
+                privileges,
+                target: target.into_owned(),
+                user: user.into_owned(),
+            },
+            Self::ShowGrants { for_user } => Statement::ShowGrants {
+                for_user: for_user.map(UserSpec::into_owned),
+            },
+            Self::ShowTables {
+                full,
+                database,
+                like,
+            } => Statement::ShowTables {
+                full,
+                database: database.map(Ident::into_owned),
+                like: opt_cow_into_owned(like),
+            },
+            Self::ShowProcesslist { full } => Statement::ShowProcesslist { full },
+            Self::KillQuery {
+                connection_id,
+                span,
+            } => Statement::KillQuery {
+                connection_id: Box::new(connection_id.into_owned()),
+                span,
+            },
+            Self::KillConnection {
+                connection_id,
+                span,
+            } => Statement::KillConnection {
+                connection_id: Box::new(connection_id.into_owned()),
+                span,
+            },
+            Self::BackupDatabase { output_dir } => Statement::BackupDatabase { output_dir },
+            Self::AnalyzeTable { tables, local } => Statement::AnalyzeTable {
+                tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
+                local,
+            },
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1806,6 +1806,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
             dml_target_db: Some(sim_db.as_str()),
             live_database: None,
             database_collation: catalog.database_collation(&sim_db),
+            spill_arena: None,
         };
 
         let step: Result<MigrationPreview, SqlError> = match action {
@@ -1991,7 +1992,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             });
                         sim_schema.check_constraints.push(CheckConstraintDef {
                             name: cname,
-                            expr_sql: chk.expr_sql.to_owned(),
+                            expr_sql: chk.expr_sql.as_ref().to_owned(),
                         });
                     }
                     if col_def.auto_increment {
@@ -2868,7 +2869,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 let mut canonical_expr: Option<String> = None;
                 match crate::exec::validate_check_constraint_expr(
                     &name,
-                    chk_ast.expr_sql,
+                    chk_ast.expr_sql.as_ref(),
                     &sim_schema,
                     eval_ctx,
                     None,
@@ -2879,7 +2880,8 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                 if precheck_errors.is_empty() {
                     sim_schema.check_constraints.push(CheckConstraintDef {
                         name,
-                        expr_sql: canonical_expr.unwrap_or_else(|| chk_ast.expr_sql.to_owned()),
+                        expr_sql: canonical_expr
+                            .unwrap_or_else(|| chk_ast.expr_sql.as_ref().to_owned()),
                     });
                     sync_sim_all_tables(
                         &mut sim_all_tables,

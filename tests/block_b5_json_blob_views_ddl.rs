@@ -2967,6 +2967,11 @@ fn multi_db_view_privileges_and_v6_to_v7_upgrade() {
         let old_len = hdr.aux0 as usize;
         assert_eq!(hdr.aux2 as usize, old_len);
         let payload = &mut cat_page[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + old_len];
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 9);
+        assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // table_stats = 0
+        payload[0..4].copy_from_slice(&8u32.to_le_bytes());
+        let old_len = old_len - 4;
+        let payload = &mut payload[..old_len];
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 8);
         assert_eq!(&payload[old_len - 4..old_len], &0u32.to_le_bytes()); // non_default_db_colls = 0
         // Compute exact size of V6 DB block:

@@ -1005,6 +1005,13 @@ struct Counters {
     slow_log_write_errors: AtomicU64,
     digest_overflow_total: AtomicU64,
     digest_entries: AtomicUsize,
+    // Block Q2: plan cache & spill counters
+    plan_cache_hits_total: AtomicU64,
+    plan_cache_misses_total: AtomicU64,
+    spill_bytes_total: AtomicU64,
+    spill_operations_total: AtomicU64,
+    created_tmp_disk_tables_total: AtomicU64,
+    sort_merge_passes_total: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -1124,6 +1131,43 @@ impl ObservabilityRegistry {
             .counters
             .auth_failures_total
             .fetch_add(1, Relaxed);
+    }
+
+    pub fn record_plan_cache_hit(&self) {
+        self.inner
+            .counters
+            .plan_cache_hits_total
+            .fetch_add(1, Relaxed);
+    }
+
+    pub fn record_plan_cache_miss(&self) {
+        self.inner
+            .counters
+            .plan_cache_misses_total
+            .fetch_add(1, Relaxed);
+    }
+
+    pub fn record_spill_stats(
+        &self,
+        bytes: u64,
+        ops: u64,
+        tmp_disk_tables: u64,
+        merge_passes: u64,
+    ) {
+        let c = &self.inner.counters;
+        if bytes > 0 {
+            c.spill_bytes_total.fetch_add(bytes, Relaxed);
+        }
+        if ops > 0 {
+            c.spill_operations_total.fetch_add(ops, Relaxed);
+        }
+        if tmp_disk_tables > 0 {
+            c.created_tmp_disk_tables_total
+                .fetch_add(tmp_disk_tables, Relaxed);
+        }
+        if merge_passes > 0 {
+            c.sort_merge_passes_total.fetch_add(merge_passes, Relaxed);
+        }
     }
 
     /// Records a pre-authentication connection abort (handshake disconnect / protocol error).
@@ -1279,6 +1323,12 @@ impl ObservabilityRegistry {
             slow_log_write_errors: c.slow_log_write_errors.load(Relaxed),
             digest_overflow_total: c.digest_overflow_total.load(Relaxed),
             digest_entries: c.digest_entries.load(Relaxed),
+            plan_cache_hits_total: c.plan_cache_hits_total.load(Relaxed),
+            plan_cache_misses_total: c.plan_cache_misses_total.load(Relaxed),
+            spill_bytes_total: c.spill_bytes_total.load(Relaxed),
+            spill_operations_total: c.spill_operations_total.load(Relaxed),
+            created_tmp_disk_tables_total: c.created_tmp_disk_tables_total.load(Relaxed),
+            sort_merge_passes_total: c.sort_merge_passes_total.load(Relaxed),
         }
     }
 
@@ -1340,6 +1390,8 @@ impl ObservabilityRegistry {
             c "pager_evictions_total", "Pager cache evictions.", pg.evictions;
             g "pager_memory_bytes", "Estimated pager cache memory footprint.", pg.estimated_memory_bytes;
             g "pager_total_pages", "Total pages in the database file.", pg.total_pages;
+            c "plan_cache_hits_total", "Prepared-statement plan cache hits.", s.plan_cache_hits_total;
+            c "plan_cache_misses_total", "Prepared-statement plan cache misses.", s.plan_cache_misses_total;
         }
 
         p.header(
@@ -1407,6 +1459,8 @@ impl ObservabilityRegistry {
             g "recovery_truncated_tail_bytes", "Truncated incomplete WAL tail bytes.", r.truncated_tail_bytes;
             c "slow_log_write_errors_total", "Slow-query log write failures (non-fatal).", s.slow_log_write_errors;
             c "slow_queries_total", "Queries exceeding long_query_time.", s.slow_queries_total;
+            c "spill_bytes_total", "Bytes written to temporary spill files.", s.spill_bytes_total;
+            c "spill_operations_total", "Query operators that spilled to disk.", s.spill_operations_total;
             g "threads_running", "Queries currently executing.", s.threads_running;
             g "up", "Always 1 when the metrics endpoint is serving.", 1u64;
             g "uptime_seconds", "Server uptime in seconds.", s.uptime_seconds;
@@ -1457,6 +1511,10 @@ impl ObservabilityRegistry {
         push("Com_stmt_execute", snap.simple(SimpleCommand::StmtExecute));
         push("Com_stmt_prepare", snap.simple(SimpleCommand::StmtPrepare));
         push("Connections", snap.connections_total);
+        push(
+            "Created_tmp_disk_tables",
+            snap.created_tmp_disk_tables_total,
+        );
         push("Innodb_buffer_pool_pages_data", pager.cached_pages);
         push("Innodb_buffer_pool_pages_dirty", pager.dirty_pages);
         push(
@@ -1473,6 +1531,8 @@ impl ObservabilityRegistry {
         push("Innodb_row_lock_time", locks.total_lock_wait_us / 1000);
         push("Innodb_row_lock_waits", locks.total_lock_waits);
         push("Max_used_connections", snap.max_used_connections);
+        push("Plan_cache_hits", snap.plan_cache_hits_total);
+        push("Plan_cache_misses", snap.plan_cache_misses_total);
         push("Queries", snap.queries_total);
         push("Questions", snap.questions_total);
         push(
@@ -1487,6 +1547,7 @@ impl ObservabilityRegistry {
         push("Rustsql_wal_checkpoints", wal.checkpoints);
         push("Rustsql_wal_size_bytes", wal.wal_len);
         push("Slow_queries", snap.slow_queries_total);
+        push("Sort_merge_passes", snap.sort_merge_passes_total);
         push("Threads_connected", snap.active_connections);
         push("Threads_running", snap.threads_running);
         push("Uptime", snap.uptime_seconds as u64);
@@ -1520,6 +1581,12 @@ pub struct RegistryCounterSnapshot {
     pub slow_log_write_errors: u64,
     pub digest_overflow_total: u64,
     pub digest_entries: usize,
+    pub plan_cache_hits_total: u64,
+    pub plan_cache_misses_total: u64,
+    pub spill_bytes_total: u64,
+    pub spill_operations_total: u64,
+    pub created_tmp_disk_tables_total: u64,
+    pub sort_merge_passes_total: u64,
 }
 
 impl RegistryCounterSnapshot {

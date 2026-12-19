@@ -185,6 +185,8 @@ pub struct QueryExecTelemetry {
     pub used_covering_count: bool,
     pub used_streaming_agg: bool,
     pub used_streaming_join: bool,
+    pub spilled_bytes: u64,
+    pub spill_runs: u64,
     pub total_output_rows: u64,
     pub total_ms: f64,
 }

@@ -58,6 +58,10 @@ pub struct SessionStatusCounters {
     pub com: [u64; StatementKind::COUNT],
     pub com_stmt_prepare: u64,
     pub com_stmt_execute: u64,
+    pub created_tmp_disk_tables: u64,
+    pub plan_cache_hits: u64,
+    pub plan_cache_misses: u64,
+    pub sort_merge_passes: u64,
     /// Cumulative microseconds this session's statements spent blocked on row locks.
     pub session_lock_wait_us: u64,
     pub started_at: Instant,
@@ -75,6 +79,10 @@ impl Default for SessionStatusCounters {
             com: [0; StatementKind::COUNT],
             com_stmt_prepare: 0,
             com_stmt_execute: 0,
+            created_tmp_disk_tables: 0,
+            plan_cache_hits: 0,
+            plan_cache_misses: 0,
+            sort_merge_passes: 0,
             session_lock_wait_us: 0,
             started_at: Instant::now(),
         }
@@ -123,6 +131,22 @@ impl SessionStatusCounters {
     /// Records a `COM_STMT_EXECUTE` command.
     pub fn record_stmt_execute(&mut self) {
         self.com_stmt_execute = self.com_stmt_execute.saturating_add(1);
+    }
+
+    /// Records a prepared-statement plan cache hit.
+    pub fn record_plan_cache_hit(&mut self) {
+        self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
+    }
+
+    /// Records a prepared-statement plan cache miss.
+    pub fn record_plan_cache_miss(&mut self) {
+        self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
+    }
+
+    /// Adds spilled disk temporary-table and merge-pass counters from one query execution.
+    pub fn record_spill_stats(&mut self, tmp_disk_tables: u64, merge_passes: u64) {
+        self.created_tmp_disk_tables = self.created_tmp_disk_tables.saturating_add(tmp_disk_tables);
+        self.sort_merge_passes = self.sort_merge_passes.saturating_add(merge_passes);
     }
 
     /// Increments the session error counter for a failed command.
@@ -198,7 +222,7 @@ pub fn collect_storage_status_shared(sc: &SharedCatalog) -> StorageStatusSnapsho
 /// Returns alphabetically sorted `SHOW SESSION STATUS` / `performance_schema.session_status`
 /// `(Variable_name, Value)` pairs from per-session counters.
 pub fn session_status_rows(counters: &SessionStatusCounters) -> Vec<(&'static str, String)> {
-    let items: [(&'static str, u64); 24] = [
+    let items: [(&'static str, u64); 28] = [
         ("Aborted_clients", 0),
         ("Aborted_connects", 0),
         ("Bytes_received", counters.bytes_received),
@@ -221,10 +245,14 @@ pub fn session_status_rows(counters: &SessionStatusCounters) -> Vec<(&'static st
         ("Com_stmt_prepare", counters.com_stmt_prepare),
         ("Com_update", counters.com_count(StatementKind::Update)),
         ("Connections", 0),
+        ("Created_tmp_disk_tables", counters.created_tmp_disk_tables),
         ("Max_used_connections", 0),
+        ("Plan_cache_hits", counters.plan_cache_hits),
+        ("Plan_cache_misses", counters.plan_cache_misses),
         ("Queries", counters.queries),
         ("Questions", counters.questions),
         ("Slow_queries", counters.slow_queries),
+        ("Sort_merge_passes", counters.sort_merge_passes),
         ("Uptime", counters.uptime_secs()),
     ];
     items.into_iter().map(|(k, v)| (k, v.to_string())).collect()

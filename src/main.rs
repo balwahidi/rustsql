@@ -952,7 +952,8 @@ fn stmt_is_strictly_readonly(sql: &str, config: &SessionConfig) -> bool {
         | Statement::Revoke { .. }
         | Statement::KillQuery { .. }
         | Statement::KillConnection { .. }
-        | Statement::BackupDatabase { .. } => false,
+        | Statement::BackupDatabase { .. }
+        | Statement::AnalyzeTable { .. } => false,
     }
 }
 
