@@ -12,7 +12,7 @@ exceptions**, and **zero on-disk format version bumps** (`WAL_VERSION == 1`, `WA
 
 Block R3 strictly preserves:
 
-`L_backup -> L0 (schema_lock) -> L1 (lock_mgr / WriteGate) -> L1.5 (checkpoint_gate) -> L2 (catalog) -> L2.5 (mvcc) / L3 (wal.state) -> L4 (wal.io; BackupWalTap leaf)`
+`L_backup -> L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> WriteGate -> L2 (catalog) -> L2.5 (mvcc) / L3 (wal.state) -> L4 (wal.io; BackupWalTap leaf)`
 
 - `L3` and `L4` are **never** nested.
 - Primary sender threads clone `Arc<RetainedWalSegment>` under `L4` and read archived segments
@@ -37,6 +37,8 @@ apply a `PageDelta` onto a torn page after consecutive crashes.
   manifest SHA-256s, non-zero `timeline_id`, `backup_lsn`, and `wal_generation`, then validates
   integrity/FKs/digests strictly read-only via `open_readonly_catalog_internal` so `rustsql.db` and
   `rustsql.wal` remain bit-for-bit untouched with the source `timeline_id`.
+- Seeds omit primary accounts and grants. The standby bootstraps its local administrator from its own server configuration. Additional standby accounts must be provisioned locally.
+- Standbys use READ COMMITTED. The page applier does not retain the undo history required for REPEATABLE READ.
 - Standbys (`PersistentStoreConfig::standby_mode = true`):
   1. Skip `reclaim_all_pending_drops()` during open.
   2. Pass `persist_if_new = false` to `ensure_startup_database`.

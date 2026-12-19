@@ -621,6 +621,37 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
     assert!(bkp_report.manifest.backup_lsn.unwrap_or(0) > 0);
     let seed_report = seed_replica_from_backup(&bkp_dir, &rep_dir).expect("seed replica");
     assert_eq!(seed_report.total_rows, 3);
+    assert!(
+        !rep_dir.join("rustsql.auth").exists(),
+        "standby must not inherit primary grants"
+    );
+    // Explicitly provision a standby-local reader for the privilege checks below.
+    let local_accounts =
+        rustsql::auth::AccountStore::open_or_init(rep_dir.join("rustsql.auth"), "root", "secretpw")
+            .unwrap();
+    local_accounts
+        .grant(
+            "root",
+            None,
+            None,
+            None,
+            rustsql::auth::Privilege::SUPER,
+            None,
+        )
+        .unwrap();
+    local_accounts
+        .create_user("reader", Some("127.0.0.1"), "readerpw", false, None, None)
+        .unwrap();
+    local_accounts
+        .grant(
+            "reader",
+            Some("127.0.0.1"),
+            Some("app"),
+            None,
+            rustsql::auth::Privilege::SELECT,
+            None,
+        )
+        .unwrap();
 
     // Verify seed preserved rustsql.db and rustsql.wal bit-for-bit with source backup!
     assert_eq!(
@@ -1326,6 +1357,18 @@ fn offline_cli_replica_init_and_replica_promote() {
     assert_eq!(read_db_tid(&bkp_dir), read_db_tid(&rep_dir));
     assert_eq!(read_wal_gen(&bkp_dir), read_wal_gen(&rep_dir));
 
+    // Persist a standby guard before invoking offline promotion.
+    {
+        let config = ServerConfig::new(0, "root", "pw", "app")
+            .with_data_dir(&rep_dir)
+            .with_replica_of("127.0.0.1:1", "root", "pw");
+        let mut standby = LoopbackServer::bind(config).unwrap();
+        let mut client = WireClient::connect(standby.port(), "root", "pw", "app", false);
+        client.exec_ok("SET PERSIST_ONLY super_read_only=ON");
+        client.quit();
+        standby.shutdown();
+    }
+
     let pre_tid = read_db_tid(&rep_dir);
     let pre_gen = read_wal_gen(&rep_dir);
     let pre_lsn = read_db_checkpoint_lsn(&rep_dir);
@@ -1348,6 +1391,19 @@ fn offline_cli_replica_init_and_replica_promote() {
     let stdout = String::from_utf8_lossy(&promo_out.stdout);
     assert!(stdout.contains(&format_timeline_id_hex(pre_tid).unwrap()));
     assert!(stdout.contains(&format_timeline_id_hex(post_tid).unwrap()));
+    {
+        let mut promoted =
+            LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "app").with_data_dir(&rep_dir))
+                .unwrap();
+        let mut client = WireClient::connect(promoted.port(), "root", "pw", "app", false);
+        assert_eq!(
+            client.query_rows("SELECT @@read_only, @@super_read_only").1,
+            vec![vec![Some("0".into()), Some("0".into())]]
+        );
+        client.exec_ok("INSERT INTO cli_t VALUES (8)");
+        client.quit();
+        promoted.shutdown();
+    }
 
     // replica-init must refuse a non-empty target_dir!
     let nonempty = root.path().join("nonempty");
@@ -2316,4 +2372,170 @@ fn standby_rejects_gapped_next_gen_chunk_without_bumping_wal_generation() {
     );
     rc.quit();
     rep.shutdown();
+}
+
+#[test]
+fn replica_empty_generation_restart_and_large_catchup() {
+    let root = TempDir::new("stress_restart");
+    let primary_dir = root.path().join("primary");
+    let seed = root.path().join("seed");
+    let standby_dir = root.path().join("standby");
+    fs::create_dir_all(&primary_dir).unwrap();
+    let mut primary = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "pw", "app")
+            .with_data_dir(&primary_dir)
+            .with_replication_port(0),
+    )
+    .unwrap();
+    let mut writer = WireClient::connect(primary.port(), "root", "pw", "app", false);
+    writer.exec_ok("GRANT SUPER ON *.* TO 'root'@'127.0.0.1'");
+    writer.exec_ok("CREATE TABLE stream_rows (id INT PRIMARY KEY, n INT)");
+    writer.exec_ok("INSERT INTO stream_rows VALUES (0, 0)");
+    primary.hot_backup(&seed).unwrap();
+    seed_replica_from_backup(&seed, &standby_dir).unwrap();
+    primary.catalog().checkpoint().unwrap();
+
+    let endpoint = format!("127.0.0.1:{}", primary.replication_port().unwrap());
+    let config = ServerConfig::new(0, "root", "standby-pw", "app")
+        .with_data_dir(&standby_dir)
+        .with_replica_of(endpoint, "root", "pw");
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let failed = LoopbackServer::bind(
+        config
+            .clone()
+            .with_metrics_port(occupied.local_addr().unwrap().port()),
+    );
+    assert!(failed.is_err());
+    let before_restart;
+    {
+        let mut standby = LoopbackServer::bind(config.clone()).unwrap();
+        let mut reader = WireClient::connect(standby.port(), "root", "standby-pw", "app", false);
+        reader.expect_err(
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            1235,
+        );
+        wait_until(
+            Duration::from_secs(10),
+            "connected to empty generation",
+            || standby.replica_controller().status().connected,
+        );
+        writer.exec_ok("INSERT INTO stream_rows VALUES (1, 7)");
+        wait_until(
+            Duration::from_secs(10),
+            "first write after empty generation",
+            || {
+                reader.query_rows("SELECT n FROM stream_rows WHERE id=1").1
+                    == vec![vec![Some("7".to_owned())]]
+            },
+        );
+        before_restart = read_wal_gen(&standby_dir);
+        reader.quit();
+        standby.shutdown();
+    }
+    assert_eq!(read_wal_gen(&standby_dir), before_restart);
+    for i in 2..=2049 {
+        writer.exec_ok(&format!("INSERT INTO stream_rows VALUES ({i}, {i})"));
+    }
+    writer.exec_ok("CREATE TABLE marker (v INT PRIMARY KEY)");
+    writer.exec_ok("INSERT INTO marker VALUES (42)");
+    let mut standby = LoopbackServer::bind(config).unwrap();
+    let mut reader = WireClient::connect(standby.port(), "root", "standby-pw", "app", false);
+    wait_until(Duration::from_secs(45), "all 2048 pending commits", || {
+        reader.query_rows("SELECT COUNT(*) FROM stream_rows").1
+            == vec![vec![Some("2050".to_owned())]]
+    });
+    assert_eq!(
+        reader.query_rows("SELECT SUM(n) FROM stream_rows").1,
+        vec![vec![Some(((2..=2049).sum::<u64>() + 7).to_string())]]
+    );
+    wait_until(
+        Duration::from_secs(10),
+        "replicated schema and final row",
+        || matches!(reader.query("SELECT v FROM marker"), QueryReply::Rows{rows,..} if rows == vec![vec![Some("42".to_owned())]]),
+    );
+    let backup = root.path().join("standby-backup");
+    let report = standby
+        .hot_backup(&backup)
+        .expect("standby backup after replicated DDL");
+    assert_eq!(report.manifest.total_rows, 2051);
+    reader.quit();
+    standby.shutdown();
+    writer.quit();
+    primary.shutdown();
+}
+
+#[test]
+fn promotion_retries_config_cleanup_without_second_fork() {
+    let root = TempDir::new("promotion_retry");
+    let backup = root.path().join("backup");
+    let dir = root.path().join("standby");
+    let primary_dir = root.path().join("primary");
+    fs::create_dir(&primary_dir).unwrap();
+    let mut primary =
+        LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "app").with_data_dir(&primary_dir))
+            .unwrap();
+    let mut source = WireClient::connect(primary.port(), "root", "pw", "app", false);
+    source.exec_ok("CREATE TABLE t (id INT PRIMARY KEY)");
+    primary.hot_backup(&backup).unwrap();
+    seed_replica_from_backup(&backup, &dir).unwrap();
+    let mut standby = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "pw", "app")
+            .with_data_dir(&dir)
+            .with_replica_of("127.0.0.1:1", "root", "pw"),
+    )
+    .unwrap();
+    let mut client = WireClient::connect(standby.port(), "root", "pw", "app", false);
+    client.exec_ok("SET PERSIST_ONLY super_read_only=ON");
+    let cnf = dir.join("rustsql.auto.cnf");
+    let saved = dir.join("saved.cnf");
+    fs::rename(&cnf, &saved).unwrap();
+    fs::create_dir(&cnf).unwrap();
+    assert!(matches!(
+        client.query("PROMOTE REPLICA"),
+        QueryReply::Err { .. }
+    ));
+    let (generation, _, tid, _) = standby
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn();
+    client.expect_err("INSERT INTO t VALUES (1)", 1290);
+    client.expect_err("START REPLICA", 1235);
+    fs::remove_dir(&cnf).unwrap();
+    fs::rename(&saved, &cnf).unwrap();
+    client.exec_ok("PROMOTE REPLICA");
+    let (final_generation, _, final_tid, _) = standby
+        .catalog()
+        .wal_coordinator()
+        .unwrap()
+        .wal_generation_and_synced_lsn();
+    assert_eq!(final_tid, tid);
+    assert_eq!(final_generation, generation);
+    client.exec_ok("INSERT INTO t VALUES (1)");
+    client.quit();
+    standby.shutdown();
+    source.quit();
+    primary.shutdown();
+}
+
+#[test]
+fn standalone_super_read_only_blocks_writes() {
+    let mut session = rustsql::Session::new();
+    session
+        .execute_one("CREATE TABLE t (id INT PRIMARY KEY)")
+        .unwrap();
+    session
+        .execute_one("SET GLOBAL super_read_only=ON")
+        .unwrap();
+    assert_eq!(
+        session
+            .execute_one("INSERT INTO t VALUES (1)")
+            .unwrap_err()
+            .errno,
+        1290
+    );
+    session
+        .execute_one("SET GLOBAL super_read_only=OFF")
+        .unwrap();
+    session.execute_one("INSERT INTO t VALUES (1)").unwrap();
 }

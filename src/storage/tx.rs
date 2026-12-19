@@ -1819,7 +1819,17 @@ impl WalCoordinator {
         let new_header = WalHeader::new(new_gen).encode();
         let halt_err = {
             let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-            match io.store.reset(&new_header) {
+            let WalIoState {
+                store,
+                backup_taps,
+                active_wal_gen,
+                ..
+            } = &mut *io;
+            let seg_name = format!("wal-{:020}.wal", *active_wal_gen);
+            let reset =
+                spool_store_to_taps(store.as_mut(), backup_taps, *active_wal_gen, &seg_name)
+                    .and_then(|()| store.reset(&new_header));
+            match reset {
                 Ok(()) => {
                     io.active_wal_gen = new_gen;
                     io.synced_wal_len = WAL_HEADER_SIZE as u64;

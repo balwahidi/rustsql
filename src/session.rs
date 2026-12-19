@@ -1636,6 +1636,9 @@ impl Session {
             self.config.local_infile = snap.local_infile;
             self.config.read_only = snap.read_only;
             self.config.super_read_only = snap.super_read_only;
+            if rt.is_standby_locked() {
+                self.config.isolation_level = IsolationLevel::ReadCommitted;
+            }
             self.config.max_packet_bytes = snap.max_allowed_packet;
             self.config.secure_file_priv = rt
                 .secure_file_priv()
@@ -1960,10 +1963,15 @@ impl Session {
     }
 
     fn read_only_block_option(&self) -> Option<&'static str> {
-        let rt = self.runtime_config.as_ref()?;
-        if rt.super_read_only() {
+        let (read_only, super_read_only) = self
+            .runtime_config
+            .as_ref()
+            .map_or((self.config.read_only, self.config.super_read_only), |rt| {
+                (rt.read_only(), rt.super_read_only())
+            });
+        if super_read_only {
             Some("--super-read-only")
-        } else if rt.read_only() && !self.caller_has_super() {
+        } else if read_only && !self.caller_has_super() {
             Some("--read-only")
         } else {
             None
@@ -5099,6 +5107,21 @@ impl Session {
         }
     }
 
+    fn check_replica_isolation(&self, level: IsolationLevel) -> Result<(), SqlError> {
+        if level == IsolationLevel::RepeatableRead
+            && self
+                .runtime_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.is_standby_locked())
+        {
+            return Err(SqlError::unsupported(
+                "Standby replicas support only READ COMMITTED isolation",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
     fn exec_set(&mut self, stmt: &SetStmt<'_>, params: &[Value]) -> Result<QueryOutput, SqlError> {
         match stmt {
             SetStmt::Names {
@@ -5136,6 +5159,7 @@ impl Session {
             }
             SetStmt::TransactionIsolation { level, span } => match level.as_str() {
                 "REPEATABLE READ" => {
+                    self.check_replica_isolation(IsolationLevel::RepeatableRead)?;
                     self.config.isolation_level = IsolationLevel::RepeatableRead;
                 }
                 "READ COMMITTED" => {
@@ -5263,6 +5287,7 @@ impl Session {
                         }
                     }
 
+                    self.check_replica_isolation(staged_config.isolation_level)?;
                     // Reject combining PERSIST/PERSIST_ONLY with an implicit autocommit=1 commit
                     // inside an active transaction so disk and live state can never diverge if the
                     // commit fails.

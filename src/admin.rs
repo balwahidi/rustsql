@@ -5406,14 +5406,27 @@ pub fn seed_replica_from_backup(
             )));
         }
     }
+    // A seed copies data only. Primary accounts and grants are never streamed;
+    // carrying them forward would preserve stale authorization on the replica.
+    let copied_auth = work.join("rustsql.auth");
+    if manifest.file_sha256.contains_key("rustsql.auth") {
+        fs::remove_file(&copied_auth).map_err(|err| SqlError::storage(err.to_string()))?;
+    }
     sync_dir_if_unix(work)?;
 
     // 3. Verify integrity, foreign keys, and digests strictly read-only via
     //    `open_readonly_catalog_internal` so `rustsql.db`, `rustsql.wal`, `timeline_id`, and
     //    `wal_generation` remain bit-for-bit untouched.
     let (actual_digests, actual_total_rows) = {
-        let (mut ro_catalog, _rec) =
+        let (mut ro_catalog, recovery) =
             open_readonly_catalog_internal(work, DEFAULT_MAX_CACHED_PAGES, None)?;
+        let checkpoint_lsn = read_db_superblock(&work.join(DB_FILE_NAME))?.checkpoint_lsn;
+        let recovered_lsn = recovery.last_lsn.max(checkpoint_lsn);
+        if recovered_lsn != backup_lsn {
+            return Err(SqlError::storage(format!(
+                "replica seed recovered LSN {recovered_lsn} differs from backup LSN {backup_lsn}"
+            )));
+        }
         ro_catalog.verify_integrity().map_err(SqlError::from)?;
         let fk_violations = verify_foreign_keys(&mut ro_catalog)?;
         if !fk_violations.is_empty() {

@@ -2,7 +2,7 @@
 //! TLS/auth framing, online promotion, and lock-free replication telemetry).
 //!
 //! Global lock hierarchy (`src/catalog.rs`):
-//! `L_backup -> L0 (schema_lock) -> L1 (lock_mgr/WriteGate) -> L1.5 (checkpoint_gate) -> L2 (catalog) -> L2.5 (mvcc) / L3 (wal.state) -> L4 (wal.io)`.
+//! `L_backup -> L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> WriteGate -> L2 (catalog) -> L2.5 (mvcc) / L3 (wal.state) -> L4 (wal.io)`.
 //! - `L3` and `L4` are NEVER nested.
 //! - Primary sender clones retained segments under `L4`, reads archived segments unlocked, and
 //!   never holds any storage lock during network I/O.
@@ -1420,8 +1420,15 @@ fn seek_start_wal_position(
     loop {
         match wal.read_replica_source(cur_gen, WAL_HEADER_SIZE as u64, MAX_REPL_CHUNK_BYTES) {
             Ok(WalReplicaRead::AtEnd { active_wal_gen, .. }) => {
-                // Active WAL is empty at `cur_gen` — start streaming right at offset 32.
-                return Ok((active_wal_gen, WAL_HEADER_SIZE as u64, None));
+                // An empty active generation can still start after a verified checkpoint.
+                let bridge = verify_prev_gen_checkpoint_bridge(
+                    wal,
+                    active_wal_gen,
+                    start_lsn,
+                    start_lsn.saturating_add(2),
+                    last_gen_cp_lsn,
+                );
+                return Ok((active_wal_gen, WAL_HEADER_SIZE as u64, bridge));
             }
             Ok(WalReplicaRead::Gap {
                 requested_gen,
@@ -1656,6 +1663,7 @@ fn poll_primary_acks(
 // ============================================================================
 
 struct ReplicaSharedState {
+    pending_promotion: Option<(PromoteReport, [u8; 16])>,
     role: ReplicaRole,
     running: bool,
     last_error: Option<String>,
@@ -1711,6 +1719,7 @@ impl ReplicaController {
             runtime_config,
             metrics,
             state: Mutex::new(ReplicaSharedState {
+                pending_promotion: None,
                 role: ReplicaRole::Primary,
                 running: false,
                 last_error: None,
@@ -1743,6 +1752,7 @@ impl ReplicaController {
         metrics.set_applied_lsn(synced_lsn);
         Arc::new(Self {
             state: Mutex::new(ReplicaSharedState {
+                pending_promotion: None,
                 role: ReplicaRole::Standby,
                 running: false,
                 last_error: None,
@@ -1808,7 +1818,7 @@ impl ReplicaController {
         let mut worker_slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
         {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if st.role != ReplicaRole::Standby {
+            if st.role != ReplicaRole::Standby || st.pending_promotion.is_some() {
                 return Err(SqlError::new(
                     ErrorCategory::Unsupported,
                     1235,
@@ -1906,6 +1916,15 @@ impl ReplicaController {
             .lifecycle
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let pending = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_promotion
+            .clone();
+        if let Some((report, timeline_id)) = pending {
+            return self.finish_promotion(report, timeline_id);
+        }
         {
             let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.role != ReplicaRole::Standby {
@@ -1938,7 +1957,7 @@ impl ReplicaController {
             .checked_add(1)
             .ok_or_else(|| SqlError::storage("WAL generation overflow"))?;
 
-        // Strict lock order: L0 write -> L1.5 write -> L1 WriteGate -> L2 -> (release L2) ->
+        // Strict lock order: L0 write -> L1.5 write -> WriteGate -> L2 -> (release L2) ->
         // recycle_for_promotion (L3 -> L4 -> L3 sequential!) -> L2 commit_timeline_fork.
         // Order: (1) checkpoint cleanly with old_tid, (2) reset rustsql.wal (WalHeader has no
         // timeline_id), (3) write new_tid onto Page 0 + sync_all(), (4) update wal timeline_id.
@@ -2001,27 +2020,40 @@ impl ReplicaController {
             (old_tid, new_tid, promoted_lsn, new_gen)
         };
 
-        self.catalog.clear_auto_inc();
-        self.metrics.set_is_replica(false);
-        self.metrics.set_connected(false);
-        self.metrics.set_lag_lsn(0);
-        self.metrics.set_lag_us(0);
-        {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            st.role = ReplicaRole::Promoted;
-            st.running = false;
-            st.timeline_id = new_tid;
-            st.wal_generation = new_wal_gen;
-            st.last_error = None;
-        }
-        self.runtime_config.clear_for_promotion()?;
-
-        Ok(PromoteReport {
+        let report = PromoteReport {
             old_timeline_id: format_timeline_id_hex(old_tid).unwrap_or_else(|| "none".to_owned()),
             new_timeline_id: format_timeline_id_hex(new_tid).unwrap_or_else(|| "none".to_owned()),
             promoted_lsn,
             new_wal_generation: new_wal_gen,
-        })
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_promotion = Some((report.clone(), new_tid));
+        self.finish_promotion(report, new_tid)
+    }
+
+    fn finish_promotion(
+        &self,
+        report: PromoteReport,
+        new_tid: [u8; 16],
+    ) -> Result<PromoteReport, SqlError> {
+        // A failed config write keeps the server read-only. Retrying PROMOTE
+        // completes config cleanup without forking the WAL a second time.
+        self.catalog.clear_auto_inc();
+        self.runtime_config.clear_for_promotion()?;
+        self.metrics.set_is_replica(false);
+        self.metrics.set_connected(false);
+        self.metrics.set_lag_lsn(0);
+        self.metrics.set_lag_us(0);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.pending_promotion = None;
+        st.role = ReplicaRole::Promoted;
+        st.running = false;
+        st.timeline_id = new_tid;
+        st.wal_generation = report.new_wal_generation;
+        st.last_error = None;
+        Ok(report)
     }
 
     fn set_last_error(&self, msg: Option<String>) {
@@ -2437,7 +2469,7 @@ impl ReplicaController {
 
                         // Primary advanced past a checkpoint we had already synced before crashing
                         // prior to local WAL reset. Checkpoint-flush `rustsql.db` + Page 0 BEFORE
-                        // resetting local `rustsql.wal` (strict `L1.5 write -> L1 -> L2`).
+                        // resetting local `rustsql.wal` (strict `L1.5 write -> WriteGate -> L2`).
                         let flush_res: Result<(), StorageError> = {
                             let _l15 = self.catalog.checkpoint_gate().write();
                             let _l1 = self.catalog.write_gate().acquire();
@@ -2628,13 +2660,6 @@ impl ReplicaController {
                                     self.metrics
                                         .set_lag_us(clamped_lag_us(now_us, commit_ts_us));
                                 }
-                                let _ = send_ack(
-                                    &mut stream,
-                                    cur_gen,
-                                    received_lsn,
-                                    applied_lsn,
-                                    &self.metrics,
-                                );
                             }
                             WalFrameKind::Commit => {
                                 if frame.tx_id == 0 || frame.page_id != 0 {
@@ -2675,13 +2700,6 @@ impl ReplicaController {
                                 if applied_lsn >= primary_lsn {
                                     self.metrics.set_lag_us(0);
                                 }
-                                let _ = send_ack(
-                                    &mut stream,
-                                    cur_gen,
-                                    received_lsn,
-                                    applied_lsn,
-                                    &self.metrics,
-                                );
                             }
                             WalFrameKind::Checkpoint => {
                                 if frame.tx_id != 0 || frame.page_id != 0 {
@@ -2737,13 +2755,6 @@ impl ReplicaController {
                                 if applied_lsn >= primary_lsn {
                                     self.metrics.set_lag_us(0);
                                 }
-                                let _ = send_ack(
-                                    &mut stream,
-                                    cur_gen,
-                                    received_lsn,
-                                    applied_lsn,
-                                    &self.metrics,
-                                );
                             }
                             WalFrameKind::Rollback => {
                                 stream.shutdown();
@@ -2762,6 +2773,15 @@ impl ReplicaController {
                     if scan_pos > 0 {
                         rx_buf.drain(..scan_pos);
                     }
+                    // Report cumulative progress once per chunk to keep the reverse
+                    // TCP stream bounded during catch-up.
+                    let _ = send_ack(
+                        &mut stream,
+                        cur_gen,
+                        received_lsn,
+                        applied_lsn,
+                        &self.metrics,
+                    );
                     let _ = local_wal_len;
                 }
                 _ => {}
@@ -3083,7 +3103,7 @@ impl ReplicaController {
             return Err(err);
         }
         // 2. Checkpoint flush `rustsql.db` + Page 0 (`checkpoint_lsn = cp_frame_lsn`) + sync_all()
-        //    under `L1.5 write -> L1 WriteGate -> L2`.
+        //    under `L1.5 write -> WriteGate -> L2`.
         {
             let _l15 = self.catalog.checkpoint_gate().write();
             let _l1 = self.catalog.write_gate().acquire();
@@ -3250,6 +3270,7 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
         .write_page(0, &new_page0)
         .map_err(SqlError::from)?;
     page_store.sync_all().map_err(SqlError::from)?;
+    crate::runtime_config::clear_offline_replica_settings(dir)?;
     Ok(PromoteReport {
         old_timeline_id: format_timeline_id_hex(old_tid).unwrap_or_else(|| "none".to_owned()),
         new_timeline_id: format_timeline_id_hex(new_tid).unwrap_or_else(|| "none".to_owned()),

@@ -378,14 +378,8 @@ impl RuntimeConfig {
     /// server stays writable across restarts.
     pub fn clear_for_promotion(&self) -> Result<(), SqlError> {
         let mut store = self.lock_persisted();
-        if let Some(dir) = self.inner.auto_cnf_dir.as_deref()
-            && (store.vars.contains_key("read_only") || store.vars.contains_key("super_read_only"))
-        {
-            let mut next = store.vars.clone();
-            next.remove("read_only");
-            next.remove("super_read_only");
-            write_auto_cnf(dir, &store.vars, &next, sync_dir_best_effort)?;
-            store.vars = next;
+        if let Some(dir) = self.inner.auto_cnf_dir.as_deref() {
+            remove_persisted_read_only(dir, &mut store.vars)?;
         }
         self.inner.standby_locked.store(false, Ordering::Release);
         self.inner.super_read_only.store(false, Ordering::Release);
@@ -897,6 +891,25 @@ fn write_auto_cnf(
                 ))
             })?;
         return Err(err.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_offline_replica_settings(dir: &Path) -> Result<(), SqlError> {
+    let mut vars = load_auto_cnf(dir).map_err(|err| SqlError::storage(err.to_string()))?;
+    remove_persisted_read_only(dir, &mut vars)
+}
+
+fn remove_persisted_read_only(
+    dir: &Path,
+    vars: &mut BTreeMap<String, PersistedVarEntry>,
+) -> Result<(), SqlError> {
+    if vars.contains_key("read_only") || vars.contains_key("super_read_only") {
+        let mut next = vars.clone();
+        next.remove("read_only");
+        next.remove("super_read_only");
+        write_auto_cnf(dir, vars, &next, sync_dir_best_effort)?;
+        *vars = next;
     }
     Ok(())
 }

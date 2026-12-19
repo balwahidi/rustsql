@@ -4845,8 +4845,17 @@ impl PersistentStore {
     /// Flushes committed dirty pages + Superblock to `rustsql.db` (`PageStore::sync_all()` — Sync #1).
     /// Returns `Ok(true)` if a checkpoint occurred and the caller should record the WAL `Checkpoint`
     /// frame + recycle WAL (Sync #2), or `Ok(false)` if the store was already clean.
+    pub(crate) fn is_standby(&self) -> bool {
+        self.standby_mode
+    }
+
     pub fn checkpoint_flush_only(&mut self, checkpoint_lsn: u64) -> Result<bool, StorageError> {
         self.check_halted()?;
+        if self.standby_mode {
+            // Only the primary may advance our checkpoint and WAL generation.
+            self.pager.flush_dirty_data_pages_only()?;
+            return Ok(false);
+        }
         let needs_work =
             self.pager.has_dirty_pages() || self.wal.wal_len() > WAL_HEADER_SIZE as u64;
         if !needs_work {
@@ -4891,7 +4900,14 @@ impl PersistentStore {
         new_page0: Option<Box<[u8; PAGE_SIZE]>>,
     ) -> Result<bool, StorageError> {
         self.check_halted()?;
-        let old_catalog_root = self.pager.superblock().catalog_root_page;
+        let local_sb = *self.pager.superblock();
+        let old_catalog_root = local_sb.catalog_root_page;
+        // A hot seed may already have checkpointed beyond the primary's Page 0.
+        // Keep the local fence while retaining the original image for primary deltas.
+        let new_sb = new_sb.map(|mut sb| {
+            sb.checkpoint_lsn = sb.checkpoint_lsn.max(local_sb.checkpoint_lsn);
+            sb
+        });
         let mut catalog_touched = new_sb.is_some_and(|sb| sb.catalog_root_page != old_catalog_root);
         for (pid, img) in &applied_pages {
             if *pid != 0 && img[0] == PageType::CatalogPage as u8 {

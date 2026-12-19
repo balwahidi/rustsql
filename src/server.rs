@@ -472,6 +472,18 @@ impl LoopbackServer {
         )?;
 
         let standby_mode = config.replica_of.is_some();
+        {
+            let cat = catalog.lock();
+            let store = cat.persistent_store();
+            if standby_mode != store.is_some_and(|s| s.is_standby())
+                || (config.replication_port.is_some() && (standby_mode || store.is_none()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "replication requires a compatible persistent catalog, with no cascading standby",
+                ));
+            }
+        }
         if standby_mode && effective_wal_archive_dir.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -493,7 +505,21 @@ impl LoopbackServer {
                     store.ensure_bootstrap_admin(&config.user, &config.password)?;
                     store
                 } else {
-                    AccountStore::open_or_init(auth_path, &config.user, &config.password)?
+                    let store =
+                        AccountStore::open_or_init(auth_path, &config.user, &config.password)?;
+                    if standby_mode {
+                        store
+                            .grant(
+                                &config.user,
+                                None,
+                                None,
+                                None,
+                                crate::auth::Privilege::SUPER,
+                                None,
+                            )
+                            .map_err(|err| io::Error::other(err.message))?;
+                    }
+                    store
                 }
             }
             None => AccountStore::new_in_memory(&config.user, &config.password)
@@ -539,6 +565,17 @@ impl LoopbackServer {
         let observability = ObservabilityRegistry::new(slow_cfg)?;
         observability.set_long_query_time_us(runtime_config.long_query_time_us());
 
+        // Block O: optional loopback metrics/health HTTP server (never touches L2 on scrapes).
+        let metrics_server = match config.metrics_port {
+            Some(mport) => Some(MetricsHttpServer::bind(
+                mport,
+                catalog.clone(),
+                observability.clone(),
+                Arc::clone(&shutdown),
+            )?),
+            None => None,
+        };
+
         // Block R3: configure primary replication listener (if requested) and replica controller.
         let replication_server = match config.replication_port {
             Some(rport) => {
@@ -574,29 +611,16 @@ impl LoopbackServer {
                 if let Some(ref ca) = config.replica_tls_ca {
                     rcfg = rcfg.with_tls_ca(ca.clone());
                 }
-                let ctrl = crate::replication::ReplicaController::standby(
+                crate::replication::ReplicaController::standby(
                     rcfg,
                     catalog.clone(),
                     runtime_config.clone(),
-                );
-                ctrl.start().map_err(|e| io::Error::other(e.message))?;
-                ctrl
+                )
             }
             None => crate::replication::ReplicaController::primary(
                 catalog.clone(),
                 runtime_config.clone(),
             ),
-        };
-
-        // Block O: optional loopback metrics/health HTTP server (never touches L2 on scrapes).
-        let metrics_server = match config.metrics_port {
-            Some(mport) => Some(MetricsHttpServer::bind(
-                mport,
-                catalog.clone(),
-                observability.clone(),
-                Arc::clone(&shutdown),
-            )?),
-            None => None,
         };
 
         let accept_catalog = catalog.clone();
@@ -696,7 +720,7 @@ impl LoopbackServer {
                 }
             })?;
 
-        Ok(Self {
+        let server = Self {
             local_addr,
             database: config.database,
             catalog,
@@ -713,7 +737,14 @@ impl LoopbackServer {
             runtime_config,
             replica_controller,
             replication_server,
-        })
+        };
+        if standby_mode {
+            server
+                .replica_controller
+                .start()
+                .map_err(|e| io::Error::other(e.message))?;
+        }
+        Ok(server)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
