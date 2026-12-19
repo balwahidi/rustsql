@@ -3227,6 +3227,7 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
 
     let dir = data_dir.as_ref();
     let mut page_store = FilePageStore::open(dir).map_err(SqlError::from)?;
+    let settings = crate::runtime_config::OfflinePromotionSettings::load(dir)?;
     let mut wal_store = FileWalStore::open(dir).map_err(SqlError::from)?;
 
     let report = recover_with_expected_timeline(&mut page_store, &mut wal_store, None)
@@ -3242,9 +3243,6 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
         .wal_generation
         .checked_add(1)
         .ok_or_else(|| SqlError::storage("WAL generation overflow"))?;
-    // Validate and clear persisted guards while the data-directory lock
-    // is held. Config failure must leave the standby's timeline intact.
-    crate::runtime_config::clear_offline_replica_settings(dir)?;
     let old_tid = sb.timeline_id;
     let prev_opt = (old_tid != [0u8; 16]).then_some(old_tid);
     let new_tid = crate::storage::format::generate_distinct_timeline_id(prev_opt);
@@ -3274,12 +3272,19 @@ pub fn promote_replica_offline(data_dir: impl AsRef<Path>) -> Result<PromoteRepo
         .write_page(0, &new_page0)
         .map_err(SqlError::from)?;
     page_store.sync_all().map_err(SqlError::from)?;
-    Ok(PromoteReport {
+    let report = PromoteReport {
         old_timeline_id: format_timeline_id_hex(old_tid).unwrap_or_else(|| "none".to_owned()),
         new_timeline_id: format_timeline_id_hex(new_tid).unwrap_or_else(|| "none".to_owned()),
         promoted_lsn,
         new_wal_generation: new_wal_gen,
-    })
+    };
+    settings.publish(dir).map_err(|err| {
+        SqlError::storage(format!(
+            "Promotion committed timeline {} at WAL generation {}, but could not clear persisted read-only settings: {}. Start without --replica-of and clear the read-only settings as an administrator.",
+            report.new_timeline_id, report.new_wal_generation, err.message
+        ))
+    })?;
+    Ok(report)
 }
 
 #[cfg(test)]

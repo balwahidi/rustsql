@@ -4760,6 +4760,7 @@ impl Session {
             .and_then(|()| {
                 // Standby account metadata is local and never touches replicated pages.
                 let local_account_change = self.standby_locked()
+                    && self.caller_has_super()
                     && matches!(
                         stmt,
                         Statement::CreateUser { .. }

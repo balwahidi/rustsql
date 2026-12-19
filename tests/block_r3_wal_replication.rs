@@ -661,6 +661,14 @@ fn end_to_end_wal_streaming_ddl_dml_analyze_checkpoint_archive_double_crash_and_
     let mut rc = WireClient::connect(rep_port, "root", "secretpw", "app", false);
     rc.exec_ok("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED BY 'readerpw'");
     rc.exec_ok("GRANT SELECT ON app.* TO 'reader'@'127.0.0.1'");
+    rc.exec_ok("CREATE USER 'manager'@'127.0.0.1' IDENTIFIED BY 'managerpw'");
+    rc.exec_ok("GRANT ALL PRIVILEGES ON *.* TO 'manager'@'127.0.0.1' WITH GRANT OPTION");
+    let mut manager = WireClient::connect(rep_port, "manager", "managerpw", "app", false);
+    manager.expect_err(
+        "CREATE USER 'other_reader'@'127.0.0.1' IDENTIFIED BY 'readerpw'",
+        1290,
+    );
+    manager.quit();
     let (_, dbs) = rc.query_rows("SHOW DATABASES");
     assert!(
         !dbs.iter().any(|r| r[0].as_deref() == Some("otherdb")),

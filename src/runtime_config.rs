@@ -895,9 +895,20 @@ fn write_auto_cnf(
     Ok(())
 }
 
-pub(crate) fn clear_offline_replica_settings(dir: &Path) -> Result<(), SqlError> {
-    let mut vars = load_auto_cnf(dir).map_err(|err| SqlError::storage(err.to_string()))?;
-    remove_persisted_read_only(dir, &mut vars)
+/// Validated settings from before the fork. The caller holds the data-directory lock
+/// and publishes this change only after syncing the new timeline.
+pub(crate) struct OfflinePromotionSettings(BTreeMap<String, PersistedVarEntry>);
+
+impl OfflinePromotionSettings {
+    pub(crate) fn load(dir: &Path) -> Result<Self, SqlError> {
+        load_auto_cnf(dir)
+            .map(Self)
+            .map_err(|err| SqlError::storage(err.to_string()))
+    }
+
+    pub(crate) fn publish(mut self, dir: &Path) -> Result<(), SqlError> {
+        remove_persisted_read_only(dir, &mut self.0)
+    }
 }
 
 fn remove_persisted_read_only(
@@ -1108,6 +1119,48 @@ fn parse_decimal_seconds_us(raw: &str) -> Result<u64, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_promotion_stages_settings_without_removing_the_write_fence() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustsql-promotion-settings-{}-{}",
+            std::process::id(),
+            current_utc_datetime_us_precise()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let vars = BTreeMap::from([
+            (
+                "super_read_only".to_owned(),
+                PersistedVarEntry {
+                    value: "ON".to_owned(),
+                    set_time_us: 1,
+                    set_user: "admin".to_owned(),
+                },
+            ),
+            (
+                "max_connections".to_owned(),
+                PersistedVarEntry {
+                    value: "15".to_owned(),
+                    set_time_us: 1,
+                    set_user: "admin".to_owned(),
+                },
+            ),
+        ]);
+        write_auto_cnf(&dir, &BTreeMap::new(), &vars, sync_dir_best_effort).unwrap();
+        {
+            // Model interruption between configuration validation and a durable fork.
+            let _pending = OfflinePromotionSettings::load(&dir).unwrap();
+        }
+        assert_eq!(load_auto_cnf(&dir).unwrap(), vars);
+        OfflinePromotionSettings::load(&dir)
+            .unwrap()
+            .publish(&dir)
+            .unwrap();
+        let remaining = load_auto_cnf(&dir).unwrap();
+        assert!(!remaining.contains_key("super_read_only"));
+        assert_eq!(remaining["max_connections"], vars["max_connections"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn auto_cnf_round_trip_and_tamper_rejection() {
