@@ -33,8 +33,8 @@ use rustsql::storage::wal::{
     verify_wal_archive, wal_archive_file_name, wal_archive_meta_name, wal_live_snapshot_file_name,
 };
 use rustsql::{
-    Catalog, LoopbackServer, PersistentStoreConfig, QueryOutput, ServerConfig, Session,
-    SessionConfig, Value,
+    AccountStore, Catalog, DEFAULT_ACCOUNT_HOST, LoopbackServer, PersistentStoreConfig,
+    QueryOutput, ServerConfig, Session, SessionConfig, Value,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -3172,4 +3172,107 @@ fn test_restore_relative_target_and_interrupted_publish_marker_blocks_account_bo
         query_rows(&mut completed, "SELECT id FROM secrets"),
         vec![vec![Value::Int(7)]]
     );
+}
+
+/// Windows read-only `rustsql.auth` regression test: restoring a backup with a read-only
+/// `rustsql.auth` file into pre-existing empty directories (both `restore_backup` and
+/// `restore_backup_pitr`) must sync cleanly via a writable handle without leaving the restore
+/// marker behind, preserve the read-only attribute, and open both restored databases & accounts.
+#[test]
+fn test_restore_backup_with_readonly_auth_into_existing_empty_dir_succeeds() {
+    let root = TempDirGuard::new("pitr_readonly_auth_restore");
+    let src = root.path().join("src");
+    let archive = root.path().join("archive");
+    let backup = root.path().join("backup");
+    let target_plain = root.path().join("target_plain");
+    let target_pitr = root.path().join("target_pitr");
+    fs::create_dir_all(&target_plain).unwrap();
+    fs::create_dir_all(&target_pitr).unwrap();
+
+    // 1. Seed an archive-enabled DB with `rustsql.auth`, take a base backup, then commit a
+    //    post-backup row into `archive`.
+    {
+        let mut srv = LoopbackServer::bind(
+            ServerConfig::new(0, "root", "rootpw", "app")
+                .with_data_dir(src.clone())
+                .with_wal_archive_dir(archive.clone()),
+        )
+        .expect("start seed server");
+        let mut s = Session::with_shared_catalog(SessionConfig::default(), srv.catalog().clone());
+        exec_ok(&mut s, "CREATE TABLE items (id INT PRIMARY KEY)");
+        exec_ok(&mut s, "INSERT INTO items VALUES (1)");
+        s.flush().unwrap();
+        srv.shutdown();
+    }
+    assert!(src.join("rustsql.auth").exists());
+    backup_data_dir_with_wal_archive(&src, &backup, Some(&archive)).unwrap();
+    {
+        let mut s = open_archiving_session(&src, &archive);
+        exec_ok(&mut s, "INSERT INTO items VALUES (2)");
+        s.flush().unwrap();
+    }
+
+    // 2. Mark `backup/rustsql.auth` read-only (FILE_ATTRIBUTE_READONLY on Windows, read-only mode
+    //    on Unix).
+    let backup_auth = backup.join("rustsql.auth");
+    let mut ro_perms = fs::metadata(&backup_auth).unwrap().permissions();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&backup_auth, ro_perms).unwrap();
+
+    // 3. Restore into BOTH pre-existing empty directories (`restore_backup` and
+    //    `restore_backup_pitr`).
+    let rep_plain = restore_backup(&backup, &target_plain)
+        .expect("plain restore with read-only rustsql.auth into existing empty dir must succeed");
+    assert!(rep_plain.verified);
+
+    let rep_pitr = restore_backup_pitr(
+        &backup,
+        &archive,
+        &target_pitr,
+        &PitrRestoreOptions::latest(),
+    )
+    .expect("PITR restore with read-only rustsql.auth into existing empty dir must succeed");
+    assert!(rep_pitr.verified);
+
+    // 4. Verify neither leaves `.rustsql-restore-in-progress`, both preserve read-only on
+    //    `rustsql.auth`, and both open cleanly with expected rows and accounts!
+    for (dir, expected_rows) in [
+        (&target_plain, vec![vec![Value::Int(1)]]),
+        (&target_pitr, vec![vec![Value::Int(1)], vec![Value::Int(2)]]),
+    ] {
+        assert!(
+            !dir.join(RESTORE_IN_PROGRESS_MARKER).exists(),
+            "restore marker must be cleared in {}",
+            dir.display()
+        );
+        let auth_path = dir.join("rustsql.auth");
+        assert!(auth_path.exists());
+        assert!(
+            fs::metadata(&auth_path).unwrap().permissions().readonly(),
+            "read-only attribute must be preserved on {}",
+            auth_path.display()
+        );
+        let store = AccountStore::open_existing(&auth_path).expect("open restored accounts");
+        assert!(store.has_super_or_admin("root", DEFAULT_ACCOUNT_HOST));
+        let mut s = Session::open(dir).expect("open restored database");
+        assert_eq!(
+            query_rows(&mut s, "SELECT id FROM items ORDER BY id"),
+            expected_rows
+        );
+    }
+
+    // 5. Clear read-only on test files so `TempDirGuard::drop` cleans up cleanly on Windows.
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    for path in [
+        backup_auth,
+        target_plain.join("rustsql.auth"),
+        target_pitr.join("rustsql.auth"),
+    ] {
+        if let Ok(meta) = fs::metadata(&path) {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&path, perms);
+        }
+    }
 }

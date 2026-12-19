@@ -4138,6 +4138,18 @@ struct RestoreStaging {
     published: bool,
 }
 
+#[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_non_unix(path: &Path) -> std::io::Result<()> {
+    let meta = fs::metadata(path)?;
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
 impl RestoreStaging {
     fn new(dst: &Path) -> Result<Self, SqlError> {
         let mut rand_bytes = [0u8; 8];
@@ -4329,85 +4341,179 @@ impl RestoreStaging {
             })?;
         sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
 
-        let mut moved: Vec<PathBuf> = Vec::with_capacity(entries.len());
-        for src_path in entries {
-            let Some(name) = src_path.file_name() else {
-                continue;
-            };
-            let dst_path = self.dst.join(name);
-            if let Err(e) = fs::rename(&src_path, &dst_path) {
+        let mut moved: Vec<(PathBuf, Option<File>, Option<fs::Permissions>)> =
+            Vec::with_capacity(entries.len());
+        let rollback_published =
+            |dst: &Path,
+             marker_path: &Path,
+             marker_file: File,
+             mut moved: Vec<(PathBuf, Option<File>, Option<fs::Permissions>)>| {
+                // Close all open handles first so Windows allows unlinking rolled-back files.
+                for (_, handle, _) in &mut moved {
+                    let _ = handle.take();
+                }
                 let mut all_rolled_back = true;
-                for prev in moved.iter().rev() {
+                for (prev, _, _) in moved.iter().rev() {
+                    #[cfg(not(unix))]
+                    let _ = clear_readonly_non_unix(prev);
                     if fs::remove_file(prev).is_err() {
                         all_rolled_back = false;
                     }
                 }
                 drop(marker_file);
                 if all_rolled_back {
-                    let _ = sync_dir_best_effort(&self.dst);
-                    let _ = fs::remove_file(&marker_path);
-                    let _ = sync_dir_best_effort(&self.dst);
+                    let _ = sync_dir_best_effort(dst);
+                    let _ = fs::remove_file(marker_path);
+                    let _ = sync_dir_best_effort(dst);
                 }
-                return Err(SqlError::storage(format!(
-                    "failed to publish '{}' into '{}': {e}",
-                    src_path.display(),
-                    dst_path.display()
-                )));
+            };
+
+        for src_path in entries {
+            let Some(name) = src_path.file_name() else {
+                continue;
+            };
+            let dst_path = self.dst.join(name);
+
+            #[cfg(unix)]
+            {
+                if let Err(e) = fs::rename(&src_path, &dst_path) {
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to publish '{}' into '{}': {e}",
+                        src_path.display(),
+                        dst_path.display()
+                    )));
+                }
+                let handle = match File::open(&dst_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        moved.push((dst_path.clone(), None, None));
+                        rollback_published(&self.dst, &marker_path, marker_file, moved);
+                        return Err(SqlError::storage(format!(
+                            "failed to open published file '{}' for sync: {e}",
+                            dst_path.display()
+                        )));
+                    }
+                };
+                if let Err(e) = handle.sync_all() {
+                    moved.push((dst_path.clone(), Some(handle), None));
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to sync published file '{}': {e}",
+                        dst_path.display()
+                    )));
+                }
+                moved.push((dst_path, None, None));
             }
-            moved.push(dst_path);
+
+            #[cfg(not(unix))]
+            {
+                let orig_perms = match fs::metadata(&src_path) {
+                    Ok(m) => m.permissions(),
+                    Err(e) => {
+                        rollback_published(&self.dst, &marker_path, marker_file, moved);
+                        return Err(SqlError::storage(format!(
+                            "failed to inspect staged file '{}': {e}",
+                            src_path.display()
+                        )));
+                    }
+                };
+                let was_readonly = orig_perms.readonly();
+                if was_readonly {
+                    // Clear read-only attribute temporarily so Windows allows both
+                    // `FlushFileBuffers` via a writable handle after rename and clean unlink on
+                    // rollback.
+                    if let Err(e) = clear_readonly_non_unix(&src_path) {
+                        rollback_published(&self.dst, &marker_path, marker_file, moved);
+                        return Err(SqlError::storage(format!(
+                            "failed to make staged file '{}' writable for publish sync: {e}",
+                            src_path.display()
+                        )));
+                    }
+                }
+                if let Err(e) = fs::rename(&src_path, &dst_path) {
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to publish '{}' into '{}': {e}",
+                        src_path.display(),
+                        dst_path.display()
+                    )));
+                }
+                let handle = match OpenOptions::new().read(true).write(true).open(&dst_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        moved.push((dst_path.clone(), None, None));
+                        rollback_published(&self.dst, &marker_path, marker_file, moved);
+                        return Err(SqlError::storage(format!(
+                            "failed to open published file '{}' for sync: {e}",
+                            dst_path.display()
+                        )));
+                    }
+                };
+                if let Err(e) = handle.sync_all() {
+                    moved.push((dst_path.clone(), Some(handle), None));
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to sync published file '{}': {e}",
+                        dst_path.display()
+                    )));
+                }
+                moved.push((dst_path, Some(handle), was_readonly.then_some(orig_perms)));
+            }
         }
 
-        // Flush every published file's data and namespace metadata (`FlushFileBuffers` on Windows,
-        // `fsync` on Unix) plus parent directory entry sync BEFORE durably marking completion.
-        for dst_path in &moved {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(dst_path)
-                .or_else(|_| File::open(dst_path))
-                .map_err(|e| {
-                    SqlError::storage(format!(
-                        "failed to open published file '{}' for sync: {e}",
-                        dst_path.display()
-                    ))
-                })?;
-            f.sync_all().map_err(|e| {
-                SqlError::storage(format!(
-                    "failed to sync published file '{}': {e}",
-                    dst_path.display()
-                ))
-            })?;
+        // Restore any original read-only attributes through the still-open writable handles and
+        // flush again before closing them, so `FlushFileBuffers` succeeds on Windows without
+        // reopening a read-only file.
+        for idx in 0..moved.len() {
+            if let Some(perms) = moved[idx].2.take() {
+                let res = moved[idx]
+                    .1
+                    .as_ref()
+                    .expect("open writable handle")
+                    .set_permissions(perms)
+                    .and_then(|()| {
+                        moved[idx]
+                            .1
+                            .as_ref()
+                            .expect("open writable handle")
+                            .sync_all()
+                    });
+                if let Err(e) = res {
+                    let failed_path = moved[idx].0.clone();
+                    rollback_published(&self.dst, &marker_path, marker_file, moved);
+                    return Err(SqlError::storage(format!(
+                        "failed to restore permissions and sync published file '{}': {e}",
+                        failed_path.display()
+                    )));
+                }
+            }
+            let _ = moved[idx].1.take();
         }
         let _ = fs::remove_dir(&self.staging_dir);
-        sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
+        if let Err(e) = sync_dir_best_effort(&self.dst) {
+            rollback_published(&self.dst, &marker_path, marker_file, moved);
+            return Err(SqlError::from(e));
+        }
 
         // Durably record completion inside the marker file via `File::sync_all()` so even if a
         // subsequent power loss on Windows replays the directory before the best-effort unlink
         // persists, every opener sees `RESTORE_MARKER_COMPLETE` and accepts the complete DB.
-        marker_file
+        let mark_res = marker_file
             .seek(SeekFrom::Start(0))
             .and_then(|_| marker_file.write_all(RESTORE_MARKER_COMPLETE))
             .and_then(|()| marker_file.set_len(RESTORE_MARKER_COMPLETE.len() as u64))
-            .and_then(|()| marker_file.sync_all())
-            .map_err(|e| {
-                SqlError::storage(format!(
-                    "failed to durably mark restore completion in '{}': {e}",
-                    marker_path.display()
-                ))
-            })?;
+            .and_then(|()| marker_file.sync_all());
+        if let Err(e) = mark_res {
+            rollback_published(&self.dst, &marker_path, marker_file, moved);
+            return Err(SqlError::storage(format!(
+                "failed to durably mark restore completion in '{}': {e}",
+                marker_path.display()
+            )));
+        }
         drop(marker_file);
 
-        match fs::remove_file(&marker_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(SqlError::storage(format!(
-                    "failed to clear restore marker '{}' in '{}': {e}",
-                    RESTORE_IN_PROGRESS_MARKER,
-                    self.dst.display()
-                )));
-            }
-        }
+        let _ = fs::remove_file(&marker_path);
         sync_dir_best_effort(&self.dst).map_err(SqlError::from)?;
         self.published = true;
         if let Some(lock_file) = self.dst_lock.take() {
@@ -4417,13 +4523,28 @@ impl RestoreStaging {
     }
 }
 
+fn remove_dir_all_clearing_readonly(dir: &Path) {
+    #[cfg(not(unix))]
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                remove_dir_all_clearing_readonly(&p);
+            } else {
+                let _ = clear_readonly_non_unix(&p);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 impl Drop for RestoreStaging {
     fn drop(&mut self) {
         if self.published {
             return;
         }
         // Only ever remove our own private staging directory — never foreign files in `dst`.
-        let _ = fs::remove_dir_all(&self.staging_dir);
+        remove_dir_all_clearing_readonly(&self.staging_dir);
         if let Some(lock_file) = self.dst_lock.take() {
             #[cfg(unix)]
             {
