@@ -1,19 +1,31 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::Write;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rustsql::auth::AccountStore;
+use rustsql::binary_proto::{COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE};
 use rustsql::catalog::encode_storage_table_key;
+use rustsql::protocol::{
+    AUTH_PLUGIN_CACHING_SHA2_PASSWORD, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF,
+    CLIENT_FOUND_ROWS, CLIENT_LONG_FLAG, CLIENT_LONG_PASSWORD, CLIENT_PLUGIN_AUTH,
+    CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
+    CLIENT_TRANSACTIONS, COM_QUERY, COM_QUIT, compute_caching_sha2_scramble, read_lenenc_int,
+    read_packet, write_lenenc_int, write_packet,
+};
 use rustsql::{
-    Catalog, ObservabilityRegistry, PitrRestoreOptions, QueryOutput, Session, SessionConfig,
-    SharedCatalog, Value, backup_data_dir, backup_data_dir_with_wal_archive, restore_backup,
-    restore_backup_pitr,
+    Catalog, LoopbackServer, MYSQL_TYPE_LONGLONG, ObservabilityRegistry, PitrRestoreOptions,
+    QueryOutput, ServerConfig, Session, SessionConfig, SharedCatalog, Value, backup_data_dir,
+    backup_data_dir_with_wal_archive, restore_backup, restore_backup_pitr,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+static SPILL_DIR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct TempDirGuard(PathBuf);
 
@@ -528,8 +540,9 @@ fn cbo_multi_table_inner_join_reordering_and_barriers() {
     );
 
     let (_, tree3) = query_rows(&mut s, &format!("EXPLAIN FORMAT=TREE {sql3}"));
+    let tree3_txt = val_to_string(&tree3[0][0]);
     assert!(
-        val_to_string(&tree3[0][0]).contains("Inner join (reordered)"),
+        tree3_txt.contains("Inner hash join") && tree3_txt.contains("(reordered)"),
         "{tree3:?}"
     );
 
@@ -779,6 +792,9 @@ fn prepared_plan_cache_hits_invalidations_revoke_and_reset() {
 
 #[test]
 fn spill_to_disk_all_operators_types_budget_and_cleanup() {
+    let _spill_guard = SPILL_DIR_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let obs = ObservabilityRegistry::new(None).expect("obs");
     let prom_sc = SharedCatalog::new();
     let before_dirs = count_rustsql_spill_dirs();
@@ -935,4 +951,679 @@ fn spill_to_disk_all_operators_types_budget_and_cleanup() {
         after_dirs, before_dirs,
         "spill temp dirs leaked: before={before_dirs}, after={after_dirs}"
     );
+}
+
+#[test]
+fn audit_r1_histogram_skew_cbo_and_analyze_view_and_owned_rename_case_db() {
+    // [A-1] Skewed duplicate boundaries: 90 rows = 1, 10 rows = 2..=11 -> col <= 1 picks FullScan,
+    // col > 1 picks SecondaryRange.
+    let mut s = Session::new();
+    exec_ok(
+        &mut s,
+        "CREATE TABLE skew_t (id INT PRIMARY KEY, grp INT, pad VARCHAR(64), KEY idx_grp (grp))",
+    );
+    let vals: Vec<String> = (1..=100)
+        .map(|i| {
+            let g = if i <= 90 { 1 } else { i - 89 };
+            format!("({i}, {g}, 'pad_{i}')")
+        })
+        .collect();
+    for chunk in vals.chunks(20) {
+        exec_ok(
+            &mut s,
+            &format!("INSERT INTO skew_t VALUES {}", chunk.join(",")),
+        );
+    }
+    let (_, an) = query_rows(&mut s, "ANALYZE TABLE skew_t");
+    assert_eq!(an[0][3], Value::Text("OK".to_owned()));
+
+    let (_, ex_wide) = query_rows(&mut s, "EXPLAIN SELECT * FROM skew_t WHERE grp <= 1");
+    assert_eq!(
+        ex_wide[0][3],
+        Value::Text("ALL".to_owned()),
+        "90%-matching range should pick FullScan, got {:?}",
+        ex_wide[0]
+    );
+    let (_, ex_narrow) = query_rows(&mut s, "EXPLAIN SELECT * FROM skew_t WHERE grp > 1");
+    assert_eq!(
+        ex_narrow[0][3],
+        Value::Text("range".to_owned()),
+        "10%-matching range should pick range index scan, got {:?}",
+        ex_narrow[0]
+    );
+
+    // [A-8] ANALYZE TABLE targeting a view reports 'is not BASE TABLE' on Owned and Shared catalogs.
+    run_on_all_backends("analyze_view", |sess, _label| {
+        exec_ok(sess, "CREATE TABLE vt (id INT PRIMARY KEY)");
+        exec_ok(sess, "CREATE VIEW v_vt AS SELECT id FROM vt");
+        let (_, res) = query_rows(sess, "ANALYZE TABLE v_vt");
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0][2], Value::Text("Error".to_owned()));
+        let msg = val_to_string(&res[0][3]);
+        assert!(
+            msg.contains("is not BASE TABLE"),
+            "expected 'is not BASE TABLE', got {msg}"
+        );
+    });
+
+    // [A-2] Owned in-memory ALTER TABLE MYDB.t RENAME TO MYDB.t2 drops stale case-variant stats.
+    let mut s_owned = Session::new();
+    exec_ok(&mut s_owned, "CREATE DATABASE mydb");
+    exec_ok(&mut s_owned, "USE mydb");
+    exec_ok(&mut s_owned, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    exec_ok(&mut s_owned, "INSERT INTO t VALUES (1, 10), (2, 20)");
+    let (_, an2) = query_rows(&mut s_owned, "ANALYZE TABLE MYDB.t");
+    assert_eq!(an2[0][3], Value::Text("OK".to_owned()));
+    let t_key = {
+        let cat = s_owned.catalog();
+        encode_storage_table_key("mydb", "t", cat.effective_default_db())
+    };
+    assert!(s_owned.catalog().table_stats(&t_key).is_some());
+    exec_ok(&mut s_owned, "ALTER TABLE MYDB.t RENAME TO MYDB.t2");
+    assert!(
+        s_owned.catalog().table_stats(&t_key).is_none(),
+        "stale stats for case-variant DB rename must be removed on Owned catalog"
+    );
+}
+
+#[test]
+fn audit_r1_plan_cache_prepare_db_and_reorder_barriers_and_explain() {
+    // [A-3] prepare_db = Some("information_schema") while USE mydb, vice versa, and prepare_db = None.
+    let mut s = Session::new();
+    exec_ok(&mut s, "CREATE DATABASE mydb");
+    exec_ok(&mut s, "USE mydb");
+    exec_ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    exec_ok(&mut s, "INSERT INTO t VALUES (1, 42)");
+
+    let m0 = status_u64(&mut s, "Plan_cache_misses");
+    let h0 = status_u64(&mut s, "Plan_cache_hits");
+    // Unqualified virtual table with prepare_db = Some("information_schema") while USE mydb MUST NOT cache!
+    let _ = s
+        .execute_with_params_in_db(
+            "SELECT TABLE_NAME FROM TABLES WHERE TABLE_SCHEMA = ?",
+            &[Value::Text("mydb".to_owned())],
+            Some("information_schema"),
+        )
+        .expect("query info_schema");
+    let _ = s
+        .execute_with_params_in_db(
+            "SELECT TABLE_NAME FROM TABLES WHERE TABLE_SCHEMA = ?",
+            &[Value::Text("mydb".to_owned())],
+            Some("information_schema"),
+        )
+        .expect("query info_schema 2");
+    assert_eq!(status_u64(&mut s, "Plan_cache_hits"), h0);
+    assert_eq!(status_u64(&mut s, "Plan_cache_misses"), m0 + 2);
+
+    // Unqualified user table with prepare_db = Some("mydb") while USE information_schema MUST cache & hit!
+    exec_ok(&mut s, "USE information_schema");
+    let r1 = s
+        .execute_with_params_in_db(
+            "SELECT v FROM t WHERE id = ?",
+            &[Value::Int(1)],
+            Some("mydb"),
+        )
+        .expect("user table in mydb");
+    let r2 = s
+        .execute_with_params_in_db(
+            "SELECT v FROM t WHERE id = ?",
+            &[Value::Int(1)],
+            Some("mydb"),
+        )
+        .expect("user table in mydb cached");
+    assert_eq!(r1, r2);
+    assert_eq!(status_u64(&mut s, "Plan_cache_hits"), h0 + 1);
+
+    // prepare_db = None while USE mydb stays isolated and fails cleanly with no-db (1046).
+    let err = s
+        .execute_with_params_in_db("SELECT v FROM t WHERE id = ?", &[Value::Int(1)], None)
+        .expect_err("prepare_db=None must not resolve against live USE db");
+    assert_eq!(err.errno, 1046);
+
+    // [A-5] & [A-6] Join reordering barriers for @x := in SELECT, HAVING, ORDER BY
+    // and accurate EXPLAIN (Traditional, TREE, JSON, ANALYZE) on reordered inner joins.
+    exec_ok(&mut s, "USE mydb");
+    exec_ok(
+        &mut s,
+        "CREATE TABLE big_t (id INT PRIMARY KEY, sk INT, pad VARCHAR(32), KEY idx_sk (sk))",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TABLE small_t (id INT PRIMARY KEY, bk INT, flag INT)",
+    );
+    let big_vals: Vec<String> = (1..=120)
+        .map(|i| format!("({i}, {}, 'b_{i}')", i % 60))
+        .collect();
+    for chunk in big_vals.chunks(30) {
+        exec_ok(
+            &mut s,
+            &format!("INSERT INTO big_t VALUES {}", chunk.join(",")),
+        );
+    }
+    exec_ok(
+        &mut s,
+        "INSERT INTO small_t VALUES (1, 10, 1), (2, 20, 0), (3, 30, 1)",
+    );
+    let _ = query_rows(&mut s, "ANALYZE TABLE big_t, small_t");
+
+    let base_join = "SELECT big_t.id, small_t.id FROM big_t JOIN small_t ON big_t.id = small_t.bk WHERE small_t.flag = 1";
+    let (_, ex_trad) = query_rows(&mut s, &format!("EXPLAIN {base_join}"));
+    assert_eq!(
+        ex_trad[0][2],
+        Value::Text("small_t".to_owned()),
+        "expected small_t reordered first, got {ex_trad:?}"
+    );
+    assert!(
+        val_to_string(&ex_trad[0][9]).contains("Join reorder"),
+        "expected Join reorder extra: {:?}",
+        ex_trad[0]
+    );
+    assert!(
+        val_to_string(&ex_trad[1][9]).contains("hash join")
+            || val_to_string(&ex_trad[1][9]).contains("reordered"),
+        "expected join method extra: {:?}",
+        ex_trad[1]
+    );
+
+    let (_, ex_tree) = query_rows(&mut s, &format!("EXPLAIN FORMAT=TREE {base_join}"));
+    let tree_txt = val_to_string(&ex_tree[0][0]);
+    assert!(
+        tree_txt.contains("small_t") && tree_txt.contains("reordered"),
+        "unexpected TREE: {tree_txt}"
+    );
+    let (_, ex_json) = query_rows(&mut s, &format!("EXPLAIN FORMAT=JSON {base_join}"));
+    let json_txt = val_to_string(&ex_json[0][0]);
+    assert!(
+        json_txt.contains("small_t") && json_txt.contains("big_t"),
+        "unexpected JSON: {json_txt}"
+    );
+    let (_, ex_an) = query_rows(&mut s, &format!("EXPLAIN ANALYZE {base_join}"));
+    let an_txt = val_to_string(&ex_an[0][0]);
+    assert!(
+        an_txt.contains("actual time=") && an_txt.contains("small_t"),
+        "unexpected ANALYZE: {an_txt}"
+    );
+
+    // Barriers: @x := in SELECT, HAVING, and ORDER BY must keep lexical table order (big_t first).
+    let barrier_queries = [
+        "SELECT @x := big_t.id, small_t.id FROM big_t JOIN small_t ON big_t.id = small_t.bk",
+        "SELECT big_t.id, small_t.id FROM big_t JOIN small_t ON big_t.id = small_t.bk GROUP BY big_t.id, small_t.id HAVING (@x := big_t.id) > 0",
+        "SELECT big_t.id, small_t.id FROM big_t JOIN small_t ON big_t.id = small_t.bk ORDER BY (@x := big_t.id) ASC",
+    ];
+    for q in barrier_queries {
+        let (_, ex) = query_rows(&mut s, &format!("EXPLAIN {q}"));
+        assert_eq!(
+            ex[0][2],
+            Value::Text("big_t".to_owned()),
+            "@user_var := barrier must disable join reordering for `{q}`, got {ex:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_r1_distinct_ordered_spill_skew_crosstype_errors_cancel_and_union_ea() {
+    let _spill_guard = SPILL_DIR_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // [B-1] SELECT DISTINCT id FROM t ORDER BY id DESC with already_ordered == true spilling
+    // preserves exact DESC order AND actually spills.
+    let make_sess = |spill: bool, max_spill: u64| -> Session {
+        let cfg = SessionConfig {
+            sort_buffer_size: if spill { 32_768 } else { 16 * 1024 * 1024 },
+            tmp_table_size: if spill { 1_024 } else { 16 * 1024 * 1024 },
+            max_heap_table_size: if spill { 1_024 } else { 16 * 1024 * 1024 },
+            max_spill_bytes: max_spill,
+            ..SessionConfig::default()
+        };
+        let mut s = Session::with_config(cfg);
+        exec_ok(
+            &mut s,
+            "CREATE TABLE dt (id INT PRIMARY KEY, k VARCHAR(32) COLLATE utf8mb4_0900_ai_ci, pad VARCHAR(120))",
+        );
+        let rows: Vec<String> = (1..=120)
+            .map(|i| {
+                let k = if i % 2 == 0 {
+                    format!("'k{:02}'", i % 10)
+                } else {
+                    format!("'K{:02}'", i % 10)
+                };
+                format!("({i}, {k}, '{}')", "p".repeat(80))
+            })
+            .collect();
+        for chunk in rows.chunks(20) {
+            exec_ok(
+                &mut s,
+                &format!("INSERT INTO dt VALUES {}", chunk.join(",")),
+            );
+        }
+        s
+    };
+
+    let mut s_ram = make_sess(false, 256 * 1024 * 1024);
+    let mut s_sp = make_sess(true, 256 * 1024 * 1024);
+    let q_desc = "SELECT DISTINCT id FROM dt ORDER BY id DESC";
+    let (_, r_ram) = query_rows(&mut s_ram, q_desc);
+    let (_, r_sp) = query_rows(&mut s_sp, q_desc);
+    assert_eq!(
+        r_sp, r_ram,
+        "spilled already_ordered DISTINCT DESC mismatch"
+    );
+    assert_eq!(r_sp.len(), 120);
+    assert_eq!(r_sp[0][0], Value::Int(120));
+    assert_eq!(r_sp[119][0], Value::Int(1));
+    assert!(
+        status_u64(&mut s_sp, "Created_tmp_disk_tables") > 0,
+        "expected DISTINCT DESC to spill"
+    );
+
+    // [B-4] SELECT DISTINCT k FROM dt ORDER BY k COLLATE utf8mb4_bin DESC preserves exact representative row.
+    let q_rep = "SELECT DISTINCT k FROM dt ORDER BY k COLLATE utf8mb4_bin DESC";
+    let (_, rep_ram) = query_rows(&mut s_ram, q_rep);
+    let (_, rep_sp) = query_rows(&mut s_sp, q_rep);
+    assert_eq!(
+        rep_sp, rep_ram,
+        "spilled DISTINCT representative row must match RAM under COLLATE utf8mb4_bin DESC"
+    );
+
+    // [B-8] EXPLAIN ANALYZE on spilled UNION ORDER BY shows `[spilled ...]`.
+    let (_, u_ea) = query_rows(
+        &mut s_sp,
+        "EXPLAIN ANALYZE (SELECT id, pad FROM dt) UNION ALL (SELECT id + 1000, pad FROM dt) ORDER BY pad DESC, id ASC",
+    );
+    let u_ea_txt = val_to_string(&u_ea[0][0]);
+    assert!(
+        u_ea_txt.contains("[spilled "),
+        "expected spill summary on UNION EXPLAIN ANALYZE: {u_ea_txt}"
+    );
+
+    // Individual spill verification per operator on fresh sessions.
+    let per_op_cases = [
+        (
+            "UNION ORDER BY",
+            "(SELECT id, pad FROM dt) UNION ALL (SELECT id + 1000, pad FROM dt) ORDER BY pad DESC, id ASC",
+            true,
+        ),
+        (
+            "GROUP BY",
+            "SELECT k, COUNT(DISTINCT id), GROUP_CONCAT(id ORDER BY id ASC) FROM dt GROUP BY k ORDER BY k ASC",
+            false,
+        ),
+        (
+            "DISTINCT",
+            "SELECT DISTINCT k, id FROM dt ORDER BY id ASC",
+            false,
+        ),
+        (
+            "INNER GraceHashJoin",
+            "SELECT a.id, b.id FROM dt a JOIN dt b ON a.k = b.k ORDER BY a.id, b.id",
+            false,
+        ),
+        (
+            "LEFT GraceHashJoin",
+            "SELECT a.id, b.id FROM dt a LEFT JOIN dt b ON a.k = b.k ORDER BY a.id, b.id",
+            false,
+        ),
+        (
+            "RIGHT GraceHashJoin",
+            "SELECT a.id, b.id FROM dt a RIGHT JOIN dt b ON a.k = b.k ORDER BY b.id, a.id",
+            false,
+        ),
+        (
+            "ANTI GraceHashJoin",
+            "SELECT a.id FROM dt a LEFT JOIN dt b ON a.k = b.k WHERE b.id IS NULL ORDER BY a.id",
+            false,
+        ),
+    ];
+    for (name, sql, check_sort_pass) in per_op_cases {
+        let mut s_op = make_sess(true, 256 * 1024 * 1024);
+        let (_, op_sp) = query_rows(&mut s_op, sql);
+        let (_, op_ram) = query_rows(&mut s_ram, sql);
+        assert_eq!(op_sp, op_ram, "mismatch for {name}");
+        if check_sort_pass {
+            assert!(
+                status_u64(&mut s_op, "Sort_merge_passes") > 0,
+                "expected Sort_merge_passes > 0 for {name}"
+            );
+        } else {
+            assert!(
+                status_u64(&mut s_op, "Created_tmp_disk_tables") > 0,
+                "expected Created_tmp_disk_tables > 0 for {name}"
+            );
+        }
+    }
+
+    // Extreme-skew GraceHashJoin (all rows identical key) + cross-type GraceHashJoin + residual ON error not masked by 1038.
+    let setup_skew_cross = |spill: bool| -> Session {
+        let cfg = SessionConfig {
+            sort_buffer_size: if spill { 32_768 } else { 16 * 1024 * 1024 },
+            tmp_table_size: if spill { 1_024 } else { 16 * 1024 * 1024 },
+            max_heap_table_size: if spill { 1_024 } else { 16 * 1024 * 1024 },
+            ..SessionConfig::default()
+        };
+        let mut s = Session::with_config(cfg);
+        exec_ok(
+            &mut s,
+            "CREATE TABLE sk1 (id INT PRIMARY KEY, k INT, d DATE, pad VARCHAR(80))",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE sk2 (id INT PRIMARY KEY, kb BIGINT, ku BIGINT UNSIGNED, kd DECIMAL(10,2), dt DATETIME, pad VARCHAR(80))",
+        );
+        let r1: Vec<String> = (1..=60)
+            .map(|i| format!("({i}, 1, '2025-01-01', '{}')", "x".repeat(60)))
+            .collect();
+        let r2: Vec<String> = (1..=60)
+            .map(|i| {
+                format!(
+                    "({i}, 1, 1, 1.00, '2025-01-01 00:00:00', '{}')",
+                    "y".repeat(60)
+                )
+            })
+            .collect();
+        for chunk in r1.chunks(15) {
+            exec_ok(
+                &mut s,
+                &format!("INSERT INTO sk1 VALUES {}", chunk.join(",")),
+            );
+        }
+        for chunk in r2.chunks(15) {
+            exec_ok(
+                &mut s,
+                &format!("INSERT INTO sk2 VALUES {}", chunk.join(",")),
+            );
+        }
+        s
+    };
+    let mut c_ram = setup_skew_cross(false);
+    let mut c_sp = setup_skew_cross(true);
+    let cross_queries = [
+        "SELECT sk1.id, sk2.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kb ORDER BY sk1.id, sk2.id",
+        "SELECT sk1.id, sk2.id FROM sk1 JOIN sk2 ON sk1.k = sk2.ku ORDER BY sk1.id, sk2.id",
+        "SELECT sk1.id, sk2.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kd ORDER BY sk1.id, sk2.id",
+        "SELECT sk1.id, sk2.id FROM sk1 JOIN sk2 ON sk1.d = sk2.dt ORDER BY sk1.id, sk2.id",
+    ];
+    for q in cross_queries {
+        assert_eq!(
+            query_rows(&mut c_sp, q).1,
+            query_rows(&mut c_ram, q).1,
+            "{q}"
+        );
+    }
+    assert!(status_u64(&mut c_sp, "Created_tmp_disk_tables") > 0);
+
+    // [B-7] Residual non-equi ON error must NOT be masked by 1038.
+    let err_on = c_sp
+        .execute_one(
+            "SELECT sk1.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kb AND CAST('bad' AS DECIMAL(5,2)) > 0",
+        )
+        .expect_err("expected ON eval error");
+    assert_ne!(err_on.errno, 1038, "ON error masked by 1038: {err_on:?}");
+
+    // @user_var := disables Grace hash join flip.
+    let (_, ex_hj_bar) = query_rows(
+        &mut c_sp,
+        "EXPLAIN SELECT sk1.id FROM sk1 JOIN sk2 ON sk1.k = sk2.kb AND (@u := sk1.id) > 0",
+    );
+    assert!(
+        !val_to_string(&ex_hj_bar[1][9]).contains("hash join"),
+        "@user_var := must disable hash join flip: {ex_hj_bar:?}"
+    );
+
+    // Dynamic mid-spill cancellation: cancel_flag starts FALSE and flips only after spill dir appears.
+    let before_dirs = count_rustsql_spill_dirs();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_worker = Arc::clone(&done);
+    let watcher = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !done_worker.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+            if count_rustsql_spill_dirs() > before_dirs {
+                cancel_worker.store(true, Ordering::Release);
+                break;
+            }
+            std::thread::yield_now();
+        }
+    });
+    let mut s_dyn = Session::with_config(SessionConfig {
+        sort_buffer_size: 32_768,
+        tmp_table_size: 1_024,
+        max_heap_table_size: 1_024,
+        ..SessionConfig::default()
+    })
+    .with_cancel_flag(Arc::clone(&cancel));
+    exec_ok(
+        &mut s_dyn,
+        "CREATE TABLE bigs (id INT PRIMARY KEY, pad VARCHAR(200))",
+    );
+    let bigs: Vec<String> = (1..=800)
+        .map(|i| format!("({i}, '{}{i:04}')", "z".repeat(180)))
+        .collect();
+    for chunk in bigs.chunks(15) {
+        exec_ok(
+            &mut s_dyn,
+            &format!("INSERT INTO bigs VALUES {}", chunk.join(",")),
+        );
+    }
+    let dyn_res = s_dyn.execute_one(
+        "(SELECT id, pad FROM bigs) UNION ALL (SELECT id + 10000, pad FROM bigs) UNION ALL (SELECT id + 20000, pad FROM bigs) ORDER BY pad DESC, id ASC",
+    );
+    done.store(true, Ordering::Release);
+    watcher.join().unwrap();
+    // Depending on machine speed, the query either cancelled mid-spill (1317) or finished fast;
+    // in either case ZERO spill directories may remain.
+    if let Err(err) = dyn_res {
+        assert_eq!(
+            err.errno, 1317,
+            "unexpected error during dynamic cancel: {err:?}"
+        );
+    }
+    assert_eq!(
+        count_rustsql_spill_dirs(),
+        before_dirs,
+        "spill temp dirs leaked after dynamic cancel"
+    );
+}
+
+#[test]
+fn audit_r1_sysvars_ordering_and_live_tcp_plan_cache() {
+    let obs = ObservabilityRegistry::new(None).expect("obs");
+    let sc = SharedCatalog::new();
+    let mut s = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    s.set_observability(obs.clone());
+
+    // Sysvars: SET SESSION, GLOBAL 1228, bounds, DEFAULT, @@..., SHOW VARIABLES, reset_connection().
+    for var in ["sort_buffer_size", "tmp_table_size", "max_heap_table_size"] {
+        let g_err = s
+            .execute_one(&format!("SET GLOBAL {var} = 65536"))
+            .expect_err("expected 1228 for session-only var");
+        assert_eq!(g_err.errno, 1228, "var={var}, err={g_err:?}");
+        exec_ok(&mut s, &format!("SET SESSION {var} = 65536"));
+        let (_, v) = query_rows(&mut s, &format!("SELECT @@{var}"));
+        assert_eq!(v[0][0], Value::BigInt(65536));
+        let (_, sv) = query_rows(&mut s, &format!("SHOW VARIABLES LIKE '{var}'"));
+        assert_eq!(sv.len(), 1);
+        assert_eq!(sv[0][1], Value::Text("65536".to_owned()));
+        assert!(s.execute_one(&format!("SET SESSION {var} = 10")).is_err());
+        exec_ok(&mut s, &format!("SET SESSION {var} = DEFAULT"));
+    }
+    exec_ok(&mut s, "SET SESSION sort_buffer_size = 65536");
+    s.reset_connection();
+    let (_, after_reset) = query_rows(&mut s, "SELECT @@sort_buffer_size");
+    assert_eq!(after_reset[0][0], Value::BigInt(262_144));
+
+    // SHOW STATUS alphabetical ordering & Prometheus alphabetical metric name ordering.
+    let (_, st_rows) = query_rows(&mut s, "SHOW SESSION STATUS");
+    let names: Vec<String> = st_rows.iter().map(|r| val_to_string(&r[0])).collect();
+    for pair in names.windows(2) {
+        assert!(
+            pair[0] <= pair[1],
+            "SHOW STATUS not sorted alphabetically: {} > {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let prom = obs.render_prometheus(&sc, false);
+    let mut help_metrics = Vec::new();
+    for line in prom.lines() {
+        if let Some(rest) = line.strip_prefix("# HELP ")
+            && let Some(name) = rest.split_whitespace().next()
+        {
+            help_metrics.push(name.to_owned());
+        }
+    }
+    for pair in help_metrics.windows(2) {
+        assert!(
+            pair[0] <= pair[1],
+            "Prometheus metrics not sorted alphabetically: {} > {}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // Live TCP COM_STMT_PREPARE / COM_STMT_EXECUTE plan cache test.
+    let mut server = LoopbackServer::bind(ServerConfig::new(0, "q2user", "q2pass", "q2db"))
+        .expect("bind loopback");
+    let port = server.port();
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let (_, hs) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+    let ver_end = hs[1..].iter().position(|&b| b == 0).unwrap() + 1;
+    let p = ver_end + 1 + 4;
+    let mut nonce = Vec::with_capacity(20);
+    nonce.extend_from_slice(&hs[p..p + 8]);
+    let p = p + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+    nonce.extend_from_slice(&hs[p..p + 12]);
+    let caps = CLIENT_LONG_PASSWORD
+        | CLIENT_FOUND_ROWS
+        | CLIENT_LONG_FLAG
+        | CLIENT_CONNECT_WITH_DB
+        | CLIENT_PROTOCOL_41
+        | CLIENT_TRANSACTIONS
+        | CLIENT_SECURE_CONNECTION
+        | CLIENT_PLUGIN_AUTH
+        | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+        | CLIENT_DEPRECATE_EOF;
+    let scramble = compute_caching_sha2_scramble("q2pass", &nonce.try_into().unwrap());
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&caps.to_le_bytes());
+    resp.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+    resp.push(45);
+    resp.extend_from_slice(&[0u8; 23]);
+    resp.extend_from_slice(b"q2user\0");
+    write_lenenc_int(&mut resp, scramble.len() as u64);
+    resp.extend_from_slice(&scramble);
+    resp.extend_from_slice(b"q2db\0");
+    resp.extend_from_slice(AUTH_PLUGIN_CACHING_SHA2_PASSWORD.as_bytes());
+    resp.push(0);
+    write_packet(&mut stream, 1, &resp).unwrap();
+    stream.flush().unwrap();
+    let (_, pkt) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+    if pkt[0] == 0x01 && pkt.get(1) == Some(&0x03) {
+        let (_, ok) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+        assert_eq!(ok[0], 0x00);
+    } else {
+        assert_eq!(pkt[0], 0x00);
+    }
+
+    let wire_query = |st: &mut TcpStream, sql: &str| -> Vec<Vec<Option<String>>> {
+        let mut p = vec![COM_QUERY];
+        p.extend_from_slice(sql.as_bytes());
+        write_packet(st, 0, &p).unwrap();
+        st.flush().unwrap();
+        let (_, first) = read_packet(st, 1024 * 1024).unwrap().unwrap();
+        if first[0] == 0x00 {
+            return Vec::new();
+        }
+        assert_ne!(first[0], 0xFF, "query failed: {sql}: {first:?}");
+        let mut fpos = 0;
+        let cols = read_lenenc_int(&first, &mut fpos).unwrap();
+        for _ in 0..cols {
+            let _ = read_packet(st, 1024 * 1024).unwrap().unwrap();
+        }
+        let mut rows = Vec::new();
+        loop {
+            let (_, rp) = read_packet(st, 1024 * 1024).unwrap().unwrap();
+            if rp[0] == 0xFE && rp.len() < 9 {
+                break;
+            }
+            let mut pos = 0;
+            let mut row = Vec::new();
+            for _ in 0..cols {
+                if rp[pos] == 0xFB {
+                    pos += 1;
+                    row.push(None);
+                } else {
+                    let len = read_lenenc_int(&rp, &mut pos).unwrap() as usize;
+                    row.push(Some(
+                        String::from_utf8(rp[pos..pos + len].to_vec()).unwrap(),
+                    ));
+                    pos += len;
+                }
+            }
+            rows.push(row);
+        }
+        rows
+    };
+
+    wire_query(
+        &mut stream,
+        "CREATE TABLE tcp_t (id INT PRIMARY KEY, v INT)",
+    );
+    wire_query(&mut stream, "INSERT INTO tcp_t VALUES (1, 10), (2, 20)");
+
+    let mut prep = vec![COM_STMT_PREPARE];
+    prep.extend_from_slice(b"SELECT v FROM tcp_t WHERE id = ?");
+    write_packet(&mut stream, 0, &prep).unwrap();
+    stream.flush().unwrap();
+    let (_, pp) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+    assert_eq!(pp[0], 0x00);
+    let stmt_id = u32::from_le_bytes([pp[1], pp[2], pp[3], pp[4]]);
+    let num_cols = u16::from_le_bytes([pp[5], pp[6]]);
+    let num_params = u16::from_le_bytes([pp[7], pp[8]]);
+    for _ in 0..num_params + num_cols {
+        let _ = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+    }
+
+    for id_val in [1i64, 2i64, 1i64] {
+        let mut ex = vec![COM_STMT_EXECUTE];
+        ex.extend_from_slice(&stmt_id.to_le_bytes());
+        ex.push(0);
+        ex.extend_from_slice(&1u32.to_le_bytes());
+        ex.push(0); // null bitmap
+        ex.push(1); // new params bound
+        ex.extend_from_slice(&[MYSQL_TYPE_LONGLONG, 0]);
+        ex.extend_from_slice(&id_val.to_le_bytes());
+        write_packet(&mut stream, 0, &ex).unwrap();
+        stream.flush().unwrap();
+        let (_, first) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+        assert_ne!(first[0], 0xFF);
+        let mut fpos = 0;
+        let cols = read_lenenc_int(&first, &mut fpos).unwrap();
+        for _ in 0..cols {
+            let _ = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+        }
+        loop {
+            let (_, rp) = read_packet(&mut stream, 1024 * 1024).unwrap().unwrap();
+            if rp[0] == 0xFE && rp.len() < 9 {
+                break;
+            }
+        }
+    }
+
+    let hits = wire_query(&mut stream, "SHOW SESSION STATUS LIKE 'Plan_cache_hits'");
+    let misses = wire_query(&mut stream, "SHOW SESSION STATUS LIKE 'Plan_cache_misses'");
+    assert_eq!(misses[0][1].as_deref(), Some("1"));
+    assert_eq!(hits[0][1].as_deref(), Some("2"));
+
+    let mut close = vec![COM_STMT_CLOSE];
+    close.extend_from_slice(&stmt_id.to_le_bytes());
+    write_packet(&mut stream, 0, &close).unwrap();
+    write_packet(&mut stream, 0, &[COM_QUIT]).unwrap();
+    stream.flush().unwrap();
+    drop(stream);
+    server.shutdown();
 }

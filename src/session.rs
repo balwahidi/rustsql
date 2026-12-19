@@ -2080,9 +2080,8 @@ impl Session {
             CatalogBackend::Shared(sc) => (sc.schema_version(), sc.stats_version()),
             CatalogBackend::Owned(cat) => (cat.schema_version(), cat.stats_version()),
         };
-        let database_collation = effective_db
-            .map(|db| self.database_collation_for(db))
-            .unwrap_or_else(|| self.active_database_collation());
+        let database_collation =
+            self.database_collation_for(effective_db.unwrap_or(DEFAULT_DATABASE));
         PlanFingerprint {
             schema_version,
             stats_version,
@@ -2108,7 +2107,7 @@ impl Session {
         }
     }
 
-    fn stmt_touches_virtual_schema(&self, stmt: &Statement<'_>) -> bool {
+    fn stmt_touches_virtual_schema(stmt: &Statement<'_>, prepare_db: Option<&str>) -> bool {
         let mut refs = Vec::new();
         match stmt {
             Statement::Select(s) => collect_select_table_refs(s, &mut refs),
@@ -2117,12 +2116,7 @@ impl Session {
         }
         refs.iter().any(|(schema_name, _)| {
             matches!(*schema_name, Some(s) if is_reserved_database_name(s))
-                || (schema_name.is_none()
-                    && self
-                        .config
-                        .database
-                        .as_deref()
-                        .is_some_and(is_reserved_database_name))
+                || (schema_name.is_none() && prepare_db.is_some_and(is_reserved_database_name))
         })
     }
 
@@ -2172,8 +2166,7 @@ impl Session {
             sql: sql.to_owned(),
             prepare_db: prepare_db.map(str::to_owned),
         };
-        let eff_db_for_fp = prepare_db.or(self.config.database.as_deref());
-        let fp = self.current_plan_fingerprint(eff_db_for_fp);
+        let fp = self.current_plan_fingerprint(prepare_db);
         let staged_ddl = self.active_tx_has_staged_ddl();
         let (param_shapes, params_cacheable) = classify_param_shapes(params, string_wire_params);
 
@@ -2183,7 +2176,7 @@ impl Session {
             && let Some(cached) = self.plan_cache.get(&cache_key).cloned()
             && cached.fingerprint == fp
             && cached.template.param_shapes == param_shapes
-            && !self.stmt_touches_virtual_schema(&cached.stmt)
+            && !Self::stmt_touches_virtual_schema(&cached.stmt, prepare_db)
         {
             self.active_string_wire_params.clear();
             self.active_string_wire_params
@@ -2245,7 +2238,7 @@ impl Session {
         let is_cacheable_select = !staged_ddl
             && params_cacheable
             && matches!(stmt, Statement::Select(_))
-            && !self.stmt_touches_virtual_schema(&stmt);
+            && !Self::stmt_touches_virtual_schema(&stmt, prepare_db);
         if matches!(stmt, Statement::Select(_)) {
             self.record_plan_cache_miss();
         }
@@ -7326,14 +7319,16 @@ impl Session {
                             cat.effective_default_db(),
                         );
                         if !cat.has_table(&key) {
+                            let msg = if cat.has_view_in_db(&canon_db, qt.table_name()) {
+                                format!("'{canon_db}.{}' is not BASE TABLE", qt.table_name())
+                            } else {
+                                format!("Table '{canon_db}.{}' doesn't exist", qt.table_name())
+                            };
                             out_rows.push(vec![
                                 Value::Text(format!("{canon_db}.{}", qt.table_name())),
                                 Value::Text("analyze".to_owned()),
                                 Value::Text("Error".to_owned()),
-                                Value::Text(format!(
-                                    "Table '{canon_db}.{}' doesn't exist",
-                                    qt.table_name()
-                                )),
+                                Value::Text(msg),
                             ]);
                             continue;
                         }
@@ -7459,14 +7454,16 @@ impl Session {
                         cat.effective_default_db(),
                     );
                     if !cat.has_table(&key) {
+                        let msg = if cat.has_view_in_db(&canon_db, qt.table_name()) {
+                            format!("'{canon_db}.{}' is not BASE TABLE", qt.table_name())
+                        } else {
+                            format!("Table '{canon_db}.{}' doesn't exist", qt.table_name())
+                        };
                         out_rows.push(vec![
                             Value::Text(format!("{canon_db}.{}", qt.table_name())),
                             Value::Text("analyze".to_owned()),
                             Value::Text("Error".to_owned()),
-                            Value::Text(format!(
-                                "Table '{canon_db}.{}' doesn't exist",
-                                qt.table_name()
-                            )),
+                            Value::Text(msg),
                         ]);
                         continue;
                     }
@@ -9040,8 +9037,9 @@ impl Session {
                     )?;
                     cat.remove_in_memory_table_stats(&res.1);
                     if let Some(db) = stmt.table.schema_name().or(session_db.as_deref()) {
+                        let canonical = cat.resolve_database(db).unwrap_or_else(|| db.to_owned());
                         let old_k = encode_storage_table_key(
-                            db,
+                            &canonical,
                             stmt.table.table_name(),
                             cat.effective_default_db(),
                         );

@@ -45,9 +45,9 @@ Block Q2 adds four tightly integrated query-engine subsystems while keeping `#![
   - Competing secondary indexes are ranked by selectivity / estimated cost while preserving `PrimaryConst`, `UniqueIndexConst`, `CoveringIndexScan`, and `HashJoin` preferences.
 - **Multi-table `INNER` / `CROSS` join reordering (`compute_inner_join_exec_order`):**
   - Reorders pure `INNER`/`CROSS` join components when at least one participating table has `TableStats`, using DP subset search for `<= 8` tables and greedy connected-component ordering for `> 8` tables.
-  - Strict safety barriers disable reordering whenever any of the following hold: `LEFT`/`RIGHT` joins, `LATERAL`, `@user_var :=` assignments in `JOIN`/`WHERE`, `has_comma_then_right`, `ON` subqueries, correlated outer scope (`outer.is_some()`), non-user tables, or `force_full_scan = true`.
-  - Lexical column offsets in `QueryScope` remain untouched; `execute_reordered_inner_joins` runs in `plan.exec_order` over a compact permuted scope, pushes single-table and ready join predicates, records enforced `WHERE` conjunct indices so remaining (e.g., subquery) conjuncts still execute post-join, and scatters output rows back into canonical lexical column order.
-  - `EXPLAIN` (Traditional, `FORMAT=TREE`, `FORMAT=JSON`, and `ANALYZE`) renders the chosen `exec_order` and `TableStats`-derived row/cost estimates.
+  - Strict safety barriers disable reordering whenever any of the following hold: `LEFT`/`RIGHT` joins, `LATERAL`, `@user_var :=` assignments in `SELECT`/`ON`/`WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`, `has_comma_then_right`, `ON` subqueries, correlated outer scope (`outer.is_some()`), non-user tables, or `force_full_scan = true`.
+  - Lexical column offsets in `QueryScope` remain untouched; `build_reordered_join_plan` produces the shared per-step plan metadata consumed by `execute_reordered_inner_joins`, Traditional `EXPLAIN`, `FORMAT=TREE`, `FORMAT=JSON`, and `EXPLAIN ANALYZE`. `execute_reordered_inner_joins` runs in `plan.exec_order` over a compact permuted scope, pushes single-table and ready join predicates, records enforced `WHERE` conjunct indices so remaining (e.g., subquery) conjuncts still execute post-join, and scatters output rows back into canonical lexical column order.
+  - `EXPLAIN` (Traditional, `FORMAT=TREE`, `FORMAT=JSON`, and `ANALYZE`) accurately renders the reordered driving table's access method (`const`/`ref`/`range`/`index`/`ALL`), `possible_keys`, `key`, enforced `WHERE` terms, per-step `HashJoin` vs nested-loop method, `TableStats`-derived row/cost estimates, and `actual` telemetry.
 
 ---
 
@@ -55,7 +55,7 @@ Block Q2 adds four tightly integrated query-engine subsystems while keeping `#![
 
 - `Statement<'a>` and child AST nodes expose total `into_owned(self) -> ...<'static>` conversions (`Cow::Borrowed` -> `Cow::Owned`).
 - Bounded per-`Session` `PreparedPlanCache` (capacity `256`, cleared on `COM_RESET_CONNECTION` / `Session::reset_connection()`), keyed by `(sql, prepare_db)`.
-- Stores `Arc<Statement<'static>>` and `CachedSelectTemplate` (`exec_order`, `base_access_desc`, `join_methods`, `needed_masks`, `scope_snapshot`, `columns`, `param_shapes`).
+- Stores `Arc<Statement<'static>>` and lightweight `CachedSelectTemplate { param_shapes }` (avoiding any redundant second planning pass on cache misses; skips SQL lexing/parsing on cache hits while re-binding optimizer choices and runtime `classify_bound_const` checks against the live snapshot and current `params`).
 - **Invalidation fingerprint & guards:**
   1. `schema_version`
   2. `stats_version`
@@ -77,11 +77,11 @@ Block Q2 adds four tightly integrated query-engine subsystems while keeping `#![
   - Windows-safe RAII `Drop`: `SpillFile` and `SpillReader` drop/close the `File` handle before calling `fs::remove_file`; `SpillArena::drop` removes the temp directory on success, error, cancellation, or panic.
   - `SpillBudget`: hard per-query byte cap (default `256 MiB`, configurable via `SessionConfig::max_spill_bytes`) failing cleanly with `1038 / HY001` (`ErrorCategory::LimitExceeded`) when breached.
   - Self-describing CRC32-framed binary codec (`encode_spill_row` / `decode_spill_row`) covering all 19 `Value` variants (including `Enum { idx, label }` and `Set { bits, label }`) with strict `<= MAX_VALUE_BYTES` bounds.
-  - Primitives wired into `src/exec.rs`:
-    - `ExternalPairSorter`: external k-way min-heap merge sort (max fan-in `64`) for `ORDER BY`, single-table `ORDER BY`, `UNION ORDER BY`, and ordered `DISTINCT`.
+  - Primitives wired into `src/exec.rs` (note: disk spilling offloads intermediate sort, `GROUP BY`, `DISTINCT`, and hash-join build working sets; inputs and outputs surrounding operators remain buffered in memory):
+    - `ExternalPairSorter`: external k-way min-heap merge sort (max fan-in `64`) for `ORDER BY`, single-table `ORDER BY`, `UNION ORDER BY`, and ordered `DISTINCT`. Stores closed `SpillRunRef` handles between passes (opening `<= 64` readers at a time to avoid `EMFILE`) and drops completed input runs immediately on EOF; peak disk usage during a merge pass transiently includes both remaining input runs and the output run (bounded by `SpillBudget::max_bytes`).
     - `run_spilled_group_by`: spills sorted group runs when buffered bytes exceed `tmp_table_size.min(max_heap_table_size)` and merges groups in streaming fashion.
-    - `run_spilled_distinct`: spills sorted distinct runs and deduplicates adjacent merged keys.
-    - `run_grace_hash_join`: partitions build and probe streams into `16` hash-partitioned spill files (recursive re-partitioning up to depth `4` on skew, clean `1038 / HY001` on budget breach) for `INNER`/`CROSS`, `LEFT`, `LEFT ANTI`, and `RIGHT` joins while preserving unmatched/NULL rows accurately.
+    - `run_spilled_distinct`: spills sorted distinct runs and deduplicates adjacent merged keys (with `ORDER BY` tiebreaker in `execute_select_inner` so representative rows match in-memory execution).
+    - `run_grace_hash_join`: partitions build and probe streams into `16` closed hash-partitioned spill files (recursive re-partitioning up to depth `4` on skew, keeping peak open FDs strictly `<= 16`, checking on-disk partition budget before loading into RAM, and proceeding cleanly on single-hash skewed partitions whose on-disk size fits `max_spill_bytes`) for `INNER`/`CROSS`, `LEFT`, `LEFT ANTI`, and `RIGHT` joins while preserving unmatched/NULL rows accurately.
 - **Session variables** (default / range):
   - `sort_buffer_size`: `262_144` (`32_768..=1_073_741_824`)
   - `tmp_table_size`: `16_777_216` (`1_024..=1_073_741_824`)
@@ -95,6 +95,7 @@ Block Q2 adds four tightly integrated query-engine subsystems while keeping `#![
 
 ## Limitations & Follow-Up Opportunities
 
-- Prepared-statement plan cache currently re-uses parsed owned AST (`Arc<Statement<'static>>`) and stores `CachedSelectTemplate` metadata (`exec_order`, `needed_masks`, `scope_snapshot`, `base_access_desc`, `join_methods`, `columns`, `param_shapes`) while executing against live runtime `classify_bound_const` checks; threading the precomputed `QueryPlan` directly into `execute_select_inner` is a safe future fast-path.
+- Prepared-statement plan cache re-uses the parsed owned AST (`Arc<Statement<'static>>`) and `CachedSelectTemplate { param_shapes }` while re-binding optimizer plans and runtime `classify_bound_const` checks on execution; caching pre-bound executable plans directly is a safe future fast-path.
+- Disk spilling offloads intermediate sort, `GROUP BY`, `DISTINCT`, and hash-join build working sets to bounded CRC32-framed temp files; operator inputs/outputs remain buffered in memory, and multi-pass k-way merge transiently needs headroom for remaining input runs plus the merged output run within `max_spill_bytes`.
 - `ANALYZE TABLE` checks `sc.schema_version() != schema_ver_before` during Phase 3 on `SharedCatalog`, so an unrelated concurrent DDL can ask the caller to retry cleanly (`Error: Table definition changed during ANALYZE; please retry`).
-- Multi-table `INNER` join reordering currently uses `HashJoin` and nested-loop fallback inside `execute_reordered_inner_joins` (reordered secondary-index `eq_ref` probing can be added in a subsequent optimizer block).
+- Multi-table `INNER` join reordering currently uses `HashJoin` when chosen and nested-loop fallback otherwise inside `execute_reordered_inner_joins` (reordered secondary-index `eq_ref` probing can be added in a subsequent optimizer block).

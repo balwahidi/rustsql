@@ -312,6 +312,19 @@ impl SpillArena {
 
     /// Creates a new exclusive private spill file inside this arena.
     pub fn create_file(&self, prefix: &str) -> Result<SpillFile<'_>, SqlError> {
+        if prefix.is_empty()
+            || prefix.contains("..")
+            || prefix.contains('/')
+            || prefix.contains('\\')
+            || prefix.contains('\0')
+            || !prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(spill_io_err(format!(
+                "invalid spill file prefix '{prefix}'"
+            )));
+        }
         let dir = self.ensure_dir()?;
         let id = self.next_file_id.fetch_add(1, AtomicOrdering::Relaxed);
         let path = dir.join(format!("{prefix}_{id}.run"));
@@ -325,6 +338,7 @@ impl SpillArena {
             path,
             file: Some(BufWriter::with_capacity(SPILL_IO_BUF_BYTES, file)),
             bytes_written: 0,
+            removed: false,
             arena: self,
         })
     }
@@ -366,6 +380,7 @@ pub struct SpillFile<'a> {
     path: PathBuf,
     file: Option<BufWriter<File>>,
     bytes_written: u64,
+    removed: bool,
     arena: &'a SpillArena,
 }
 
@@ -409,26 +424,33 @@ impl<'a> SpillFile<'a> {
         self.write_record(&buf)
     }
 
-    /// Flushes and closes the writer, transitioning into an RAII [`SpillReader`].
-    pub fn finish_for_read(mut self) -> Result<SpillReader<'a>, SqlError> {
-        let path = self.path.clone();
-        let bytes_written = self.bytes_written;
-        let arena = self.arena;
+    /// Flushes and closes the writer, returning a closed RAII [`SpillRunRef`] holding
+    /// no open OS file handle (preventing `EMFILE` across many runs or partitions).
+    pub fn finish_closed(mut self) -> Result<SpillRunRef<'a>, SqlError> {
         let mut writer = self.file.take().expect("spill file open");
-        writer
-            .flush()
-            .map_err(|err| spill_io_err(format!("spill flush failed: {err}")))?;
+        if let Err(err) = writer.flush() {
+            drop(writer);
+            // `self.removed` remains `false` and `self.bytes_written` stays intact so
+            // `SpillFile::drop` deletes `self.path` and releases `SpillBudget`.
+            return Err(spill_io_err(format!("spill flush failed: {err}")));
+        }
         drop(writer);
-        // Defuse Drop on self since ownership of `path` and `bytes_written` transfers.
+        // Transfer ownership of `path` and `bytes_written` to `SpillRunRef`.
+        self.removed = true;
+        let bytes_charged = self.bytes_written;
         self.bytes_written = 0;
-        let file =
-            File::open(&path).map_err(|err| spill_io_err(format!("spill reopen failed: {err}")))?;
-        Ok(SpillReader {
+        let path = std::mem::take(&mut self.path);
+        Ok(SpillRunRef {
             path,
-            reader: Some(BufReader::with_capacity(SPILL_IO_BUF_BYTES, file)),
-            bytes_charged: bytes_written,
-            arena,
+            bytes_charged,
+            removed: false,
+            arena: self.arena,
         })
+    }
+
+    /// Flushes and closes the writer, transitioning into an RAII [`SpillReader`].
+    pub fn finish_for_read(self) -> Result<SpillReader<'a>, SqlError> {
+        self.finish_closed()?.open()
     }
 }
 
@@ -436,11 +458,73 @@ impl Drop for SpillFile<'_> {
     fn drop(&mut self) {
         if let Some(writer) = self.file.take() {
             drop(writer);
+        }
+        if !self.removed {
             let _ = fs::remove_file(&self.path);
+            self.removed = true;
         }
         if self.bytes_written > 0 {
             self.arena.budget.release(self.bytes_written);
             self.bytes_written = 0;
+        }
+    }
+}
+
+/// Closed RAII handle to a flushed spill file on disk.
+///
+/// Holds no open OS file descriptor until reopened via [`SpillRunRef::open`],
+/// and removes the backing file + releases its [`SpillBudget`] charge on drop.
+pub struct SpillRunRef<'a> {
+    path: PathBuf,
+    bytes_charged: u64,
+    removed: bool,
+    arena: &'a SpillArena,
+}
+
+impl<'a> SpillRunRef<'a> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn bytes_charged(&self) -> u64 {
+        self.bytes_charged
+    }
+
+    /// Reopens this closed run file as an RAII [`SpillReader`].
+    /// On open or metadata error, `Drop` deletes the file and releases `bytes_charged`.
+    pub fn open(mut self) -> Result<SpillReader<'a>, SqlError> {
+        let file = File::open(&self.path)
+            .map_err(|err| spill_io_err(format!("spill reopen failed: {err}")))?;
+        let file_len = file
+            .metadata()
+            .map_err(|err| spill_io_err(format!("spill metadata failed: {err}")))?
+            .len();
+        // Transfer ownership of `path` and `bytes_charged` to `SpillReader`.
+        self.removed = true;
+        let bytes_charged = self.bytes_charged;
+        self.bytes_charged = 0;
+        let path = std::mem::take(&mut self.path);
+        Ok(SpillReader {
+            path,
+            reader: Some(BufReader::with_capacity(SPILL_IO_BUF_BYTES, file)),
+            bytes_charged,
+            file_len,
+            bytes_read: 0,
+            removed: false,
+            arena: self.arena,
+        })
+    }
+}
+
+impl Drop for SpillRunRef<'_> {
+    fn drop(&mut self) {
+        if !self.removed {
+            let _ = fs::remove_file(&self.path);
+            self.removed = true;
+        }
+        if self.bytes_charged > 0 {
+            self.arena.budget.release(self.bytes_charged);
+            self.bytes_charged = 0;
         }
     }
 }
@@ -450,12 +534,19 @@ pub struct SpillReader<'a> {
     path: PathBuf,
     reader: Option<BufReader<File>>,
     bytes_charged: u64,
+    file_len: u64,
+    bytes_read: u64,
+    removed: bool,
     arena: &'a SpillArena,
 }
 
 impl SpillReader<'_> {
     /// Reads and CRC32-verifies the next framed record, returning `Ok(None)` at clean EOF.
     pub fn read_record(&mut self) -> Result<Option<Vec<u8>>, SqlError> {
+        let remaining = self.file_len.saturating_sub(self.bytes_read);
+        if remaining == 0 {
+            return Ok(None);
+        }
         let r = self.reader.as_mut().expect("spill reader open");
         let mut hdr = [0u8; 8];
         match r.read(&mut hdr[..1]) {
@@ -466,8 +557,15 @@ impl SpillReader<'_> {
         }
         r.read_exact(&mut hdr[1..])
             .map_err(|err| spill_io_err(format!("spill truncated header: {err}")))?;
+        self.bytes_read = self.bytes_read.saturating_add(8);
         let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
         let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let rem_after_hdr = self.file_len.saturating_sub(self.bytes_read);
+        if (len as u64) > rem_after_hdr {
+            return Err(spill_io_err(format!(
+                "corrupt spill frame length {len} exceeds remaining {rem_after_hdr} bytes"
+            )));
+        }
         // Guard against corrupt frame length inflating memory beyond configured spill budget.
         if (len as u64) > self.arena.budget.max_bytes.saturating_add(64) {
             return Err(spill_io_err(format!(
@@ -477,6 +575,7 @@ impl SpillReader<'_> {
         let mut payload = vec![0u8; len];
         r.read_exact(&mut payload)
             .map_err(|err| spill_io_err(format!("spill truncated payload: {err}")))?;
+        self.bytes_read = self.bytes_read.saturating_add(len as u64);
         let actual_crc = crc32fast::hash(&payload);
         if actual_crc != expected_crc {
             return Err(spill_io_err(format!(
@@ -520,7 +619,10 @@ impl Drop for SpillReader<'_> {
     fn drop(&mut self) {
         if let Some(reader) = self.reader.take() {
             drop(reader);
+        }
+        if !self.removed {
             let _ = fs::remove_file(&self.path);
+            self.removed = true;
         }
         if self.bytes_charged > 0 {
             self.arena.budget.release(self.bytes_charged);
@@ -571,8 +673,14 @@ pub fn encode_spill_row(out: &mut Vec<u8>, row: &[Value]) -> Result<(), SqlError
                 out.extend_from_slice(&normalize_f64(*f).to_bits().to_le_bytes());
             }
             Value::Decimal(d) => {
+                let scale = d.scale();
+                if scale > MAX_DECIMAL_SCALE {
+                    return Err(spill_io_err(format!(
+                        "invalid decimal scale {scale} in spill row"
+                    )));
+                }
                 out.push(TV_DECIMAL);
-                out.push(d.scale());
+                out.push(scale);
                 out.extend_from_slice(&d.unscaled().to_le_bytes());
             }
             Value::Date(d) => {
@@ -592,8 +700,18 @@ pub fn encode_spill_row(out: &mut Vec<u8>, row: &[Value]) -> Result<(), SqlError
                 out.extend_from_slice(&y.to_le_bytes());
             }
             Value::Bit { value, width } => {
+                if !(1..=64).contains(width) {
+                    return Err(spill_io_err(format!(
+                        "invalid BIT width {width} in spill row"
+                    )));
+                }
+                if *width < 64 && (*value >> *width) != 0 {
+                    return Err(spill_io_err(format!(
+                        "BIT value {value} exceeds width {width} in spill row"
+                    )));
+                }
                 out.push(TV_BIT);
-                out.push((*width).clamp(1, 64));
+                out.push(*width);
                 out.extend_from_slice(&value.to_le_bytes());
             }
             Value::Enum { idx, label } => {
@@ -690,7 +808,7 @@ pub fn decode_spill_row(bytes: &[u8], pos: &mut usize) -> Result<Vec<Value>, Sql
             "spill row column count {col_cnt} exceeds remaining {remaining} bytes"
         )));
     }
-    let mut row = Vec::with_capacity(col_cnt);
+    let mut row = Vec::with_capacity(col_cnt.min(4096));
     for _ in 0..col_cnt {
         let tag = s_read(bytes, pos, 1)?[0];
         let val = match tag {
@@ -745,10 +863,13 @@ pub fn decode_spill_row(bytes: &[u8], pos: &mut usize) -> Result<Vec<Value>, Sql
                     )));
                 }
                 let b: [u8; 8] = s_read(bytes, pos, 8)?.try_into().expect("len 8");
-                Value::Bit {
-                    value: u64::from_le_bytes(b),
-                    width,
+                let value = u64::from_le_bytes(b);
+                if width < 64 && (value >> width) != 0 {
+                    return Err(spill_io_err(format!(
+                        "BIT value {value} exceeds width {width} in spill payload"
+                    )));
                 }
+                Value::Bit { value, width }
             }
             TV_ENUM => {
                 let b = s_read(bytes, pos, 2)?;
@@ -826,7 +947,8 @@ pub struct ExternalPairSorter<'a, C> {
     mem_limit_bytes: usize,
     buf: Vec<(Vec<Value>, Vec<Value>)>,
     buf_bytes: usize,
-    runs: Vec<SpillReader<'a>>,
+    /// Closed run files (zero open OS FDs until merged `<= MAX_MERGE_FAN_IN` at a time).
+    runs: Vec<SpillRunRef<'a>>,
     cmp: C,
 }
 
@@ -846,9 +968,21 @@ where
     }
 
     pub fn push(&mut self, row: Vec<Value>, keys: Vec<Value>) -> Result<(), SqlError> {
+        self.push_with_cancel(row, keys, &mut || Ok(()))
+    }
+
+    pub fn push_with_cancel<F>(
+        &mut self,
+        row: Vec<Value>,
+        keys: Vec<Value>,
+        check_cancelled: &mut F,
+    ) -> Result<(), SqlError>
+    where
+        F: FnMut() -> Result<(), SqlError>,
+    {
         let sz = estimate_row_bytes(&row).saturating_add(estimate_row_bytes(&keys));
         if !self.buf.is_empty() && self.buf_bytes.saturating_add(sz) > self.mem_limit_bytes {
-            self.flush_run()?;
+            self.flush_run(check_cancelled)?;
         }
         self.buf_bytes = self.buf_bytes.saturating_add(sz);
         self.buf.push((row, keys));
@@ -859,40 +993,58 @@ where
         !self.runs.is_empty()
     }
 
-    fn flush_run(&mut self) -> Result<(), SqlError> {
+    fn flush_run<F>(&mut self, check_cancelled: &mut F) -> Result<(), SqlError>
+    where
+        F: FnMut() -> Result<(), SqlError>,
+    {
         if self.buf.is_empty() {
             return Ok(());
         }
         self.buf.sort_by(|a, b| (self.cmp)(a, b));
         let mut f = self.arena.create_file("sort")?;
-        for (row, keys) in self.buf.drain(..) {
+        for (i, (row, keys)) in self.buf.drain(..).enumerate() {
+            if (i & 0xFF) == 0 {
+                check_cancelled()?;
+            }
             f.write_row_pair(&row, &keys)?;
         }
         self.buf_bytes = 0;
-        let reader = f.finish_for_read()?;
-        self.runs.push(reader);
+        let run_ref = f.finish_closed()?;
+        self.runs.push(run_ref);
         self.arena.budget.record_run();
         Ok(())
     }
 
+    /// Merges up to `MAX_MERGE_FAN_IN` closed input runs into one closed output run.
+    /// Peak disk usage transiently includes both remaining open input runs and the output run
+    /// (headroom bounded by `SpillBudget::max_bytes`); each input run is dropped immediately on
+    /// EOF to release both its file descriptor and budget charge early.
     fn merge_batch_to_run<F>(
         &self,
-        mut batch: Vec<SpillReader<'a>>,
+        batch_refs: Vec<SpillRunRef<'a>>,
         check_cancelled: &mut F,
-    ) -> Result<SpillReader<'a>, SqlError>
+    ) -> Result<SpillRunRef<'a>, SqlError>
     where
         F: FnMut() -> Result<(), SqlError>,
     {
         self.arena.budget.record_merge_pass();
+        let mut batch: Vec<Option<SpillReader<'a>>> = Vec::with_capacity(batch_refs.len());
+        for run_ref in batch_refs {
+            batch.push(Some(run_ref.open()?));
+        }
         let mut heap: BinaryHeap<Reverse<MergeKey<'_, RowKeyPair, C>>> =
             BinaryHeap::with_capacity(batch.len());
-        for (run_idx, r) in batch.iter_mut().enumerate() {
-            if let Some(pair) = r.read_row_pair()? {
-                heap.push(Reverse(MergeKey {
-                    item: pair,
-                    run_idx,
-                    cmp: &self.cmp,
-                }));
+        for (run_idx, slot) in batch.iter_mut().enumerate() {
+            if let Some(r) = slot.as_mut() {
+                if let Some(pair) = r.read_row_pair()? {
+                    heap.push(Reverse(MergeKey {
+                        item: pair,
+                        run_idx,
+                        cmp: &self.cmp,
+                    }));
+                } else {
+                    *slot = None;
+                }
             }
         }
         let mut out = self.arena.create_file("merge")?;
@@ -903,18 +1055,22 @@ where
                 check_cancelled()?;
             }
             out.write_row_pair(&mk.item.0, &mk.item.1)?;
-            if let Some(next) = batch[mk.run_idx].read_row_pair()? {
-                heap.push(Reverse(MergeKey {
-                    item: next,
-                    run_idx: mk.run_idx,
-                    cmp: &self.cmp,
-                }));
+            if let Some(r) = batch[mk.run_idx].as_mut() {
+                if let Some(next) = r.read_row_pair()? {
+                    heap.push(Reverse(MergeKey {
+                        item: next,
+                        run_idx: mk.run_idx,
+                        cmp: &self.cmp,
+                    }));
+                } else {
+                    batch[mk.run_idx] = None;
+                }
             }
         }
         drop(batch);
-        let reader = out.finish_for_read()?;
+        let run_ref = out.finish_closed()?;
         self.arena.budget.record_run();
-        Ok(reader)
+        Ok(run_ref)
     }
 
     /// Consumes the sorter, invoking `emit` for every `(row, keys)` pair in sorted order.
@@ -939,27 +1095,34 @@ where
             return Ok(false);
         }
         if !self.buf.is_empty() {
-            self.flush_run()?;
+            self.flush_run(&mut check_cancelled)?;
         }
         self.arena.budget.record_spill_op();
 
         while self.runs.len() > MAX_MERGE_FAN_IN {
-            let batch: Vec<SpillReader<'a>> = self.runs.drain(..MAX_MERGE_FAN_IN).collect();
-            let merged = self.merge_batch_to_run(batch, &mut check_cancelled)?;
+            let batch_refs: Vec<SpillRunRef<'a>> = self.runs.drain(..MAX_MERGE_FAN_IN).collect();
+            let merged = self.merge_batch_to_run(batch_refs, &mut check_cancelled)?;
             self.runs.push(merged);
         }
 
         self.arena.budget.record_merge_pass();
-        let mut runs = self.runs;
+        let mut runs: Vec<Option<SpillReader<'a>>> = Vec::with_capacity(self.runs.len());
+        for run_ref in self.runs.drain(..) {
+            runs.push(Some(run_ref.open()?));
+        }
         let mut heap: BinaryHeap<Reverse<MergeKey<'_, RowKeyPair, C>>> =
             BinaryHeap::with_capacity(runs.len());
-        for (run_idx, r) in runs.iter_mut().enumerate() {
-            if let Some(pair) = r.read_row_pair()? {
-                heap.push(Reverse(MergeKey {
-                    item: pair,
-                    run_idx,
-                    cmp: &self.cmp,
-                }));
+        for (run_idx, slot) in runs.iter_mut().enumerate() {
+            if let Some(r) = slot.as_mut() {
+                if let Some(pair) = r.read_row_pair()? {
+                    heap.push(Reverse(MergeKey {
+                        item: pair,
+                        run_idx,
+                        cmp: &self.cmp,
+                    }));
+                } else {
+                    *slot = None;
+                }
             }
         }
         let mut emitted = 0usize;
@@ -970,12 +1133,16 @@ where
             }
             let run_idx = mk.run_idx;
             emit(mk.item.0, mk.item.1)?;
-            if let Some(next) = runs[run_idx].read_row_pair()? {
-                heap.push(Reverse(MergeKey {
-                    item: next,
-                    run_idx,
-                    cmp: &self.cmp,
-                }));
+            if let Some(r) = runs[run_idx].as_mut() {
+                if let Some(next) = r.read_row_pair()? {
+                    heap.push(Reverse(MergeKey {
+                        item: next,
+                        run_idx,
+                        cmp: &self.cmp,
+                    }));
+                } else {
+                    runs[run_idx] = None;
+                }
             }
         }
         Ok(true)
@@ -1036,29 +1203,22 @@ where
             check_cancelled()?;
         }
         let (row, key) = entry?;
-        sorter.push(row, key)?;
+        sorter.push_with_cancel(row, key, &mut check_cancelled)?;
     }
     if sorter.has_spilled() {
         arena.budget.record_tmp_disk_table();
     }
     let mut cur_key: Option<Vec<Value>> = None;
     let mut cur_group: Vec<Vec<Value>> = Vec::new();
-    let mut emit_err: Option<SqlError> = None;
     let spilled = sorter.finish_streaming(
         |row, key| {
-            if emit_err.is_some() {
-                return Ok(());
-            }
             let same = cur_key
                 .as_deref()
                 .is_some_and(|prev| key_cmp(prev, &key) == Ordering::Equal);
             if !same {
                 if let Some(_prev) = cur_key.take() {
                     let grp = std::mem::take(&mut cur_group);
-                    if let Err(e) = emit_group(grp) {
-                        emit_err = Some(e);
-                        return Ok(());
-                    }
+                    emit_group(grp)?;
                 }
                 cur_key = Some(key);
             }
@@ -1067,9 +1227,6 @@ where
         },
         check_cancelled,
     )?;
-    if let Some(e) = emit_err {
-        return Err(e);
-    }
     if cur_key.is_some() {
         emit_group(cur_group)?;
     }
@@ -1095,7 +1252,7 @@ where
         if (idx & 0xFF) == 0 {
             check_cancelled()?;
         }
-        sorter.push(row, Vec::new())?;
+        sorter.push_with_cancel(row, Vec::new(), &mut check_cancelled)?;
     }
     if sorter.has_spilled() {
         arena.budget.record_tmp_disk_table();
@@ -1247,6 +1404,16 @@ where
         }
     }
 
+    // Close all build partition writers immediately before opening probe writers or recursing,
+    // keeping peak open FDs strictly `<= DEFAULT_GRACE_PARTITIONS` across all recursion depths.
+    let mut build_refs: Vec<Option<SpillRunRef<'a>>> = Vec::with_capacity(k);
+    for bf in build_parts {
+        build_refs.push(match bf {
+            Some(f) => Some(f.finish_closed()?),
+            None => None,
+        });
+    }
+
     let mut probe_parts: Vec<Option<SpillFile<'a>>> = (0..k).map(|_| None).collect();
     for (idx, row) in probe_rows.into_iter().enumerate() {
         if (idx & 0xFF) == 0 {
@@ -1255,7 +1422,7 @@ where
         if let Some(key) = probe_key(&row) {
             let h = hash_join_key_u64(&key, depth);
             let p = (h as usize) % k;
-            if build_parts[p].is_none() {
+            if build_refs[p].is_none() {
                 // No build row can match this partition.
                 if keep_unmatched_probe {
                     emit_unmatched_probe(row)?;
@@ -1271,50 +1438,74 @@ where
         }
     }
 
-    let mut build_readers: Vec<Option<SpillReader<'a>>> = Vec::with_capacity(k);
-    for bf in build_parts {
-        build_readers.push(match bf {
-            Some(f) => Some(f.finish_for_read()?),
-            None => None,
-        });
-    }
-    let mut probe_readers: Vec<Option<SpillReader<'a>>> = Vec::with_capacity(k);
+    let mut probe_refs: Vec<Option<SpillRunRef<'a>>> = Vec::with_capacity(k);
     for pf in probe_parts {
-        probe_readers.push(match pf {
-            Some(f) => Some(f.finish_for_read()?),
+        probe_refs.push(match pf {
+            Some(f) => Some(f.finish_closed()?),
             None => None,
         });
     }
 
     for p in 0..k {
         check_cancelled()?;
-        let Some(mut br) = build_readers[p].take() else {
+        let Some(b_ref) = build_refs[p].take() else {
+            probe_refs[p] = None;
             continue;
         };
+        let p_ref_opt = probe_refs[p].take();
+        if p_ref_opt.is_none() && !keep_unmatched_build {
+            drop(b_ref);
+            continue;
+        }
+        let build_disk_bytes = b_ref.bytes_charged();
+        let can_recurse = build_part_bytes[p] > mem_budget_bytes
+            && build_part_multi_hash[p]
+            && depth < MAX_GRACE_DEPTH;
+        // Check on-disk partition byte cap before loading `b_rows` / `p_rows` into RAM.
+        // Single-hash skewed partitions cannot split further by re-hashing; allow them to
+        // proceed when their actual encoded on-disk size fits within `arena.budget.max_bytes()`.
+        if !can_recurse && build_disk_bytes > arena.budget.max_bytes() {
+            return Err(out_of_sort_memory(format!(
+                "Out of sort memory; skewed Grace hash partition ({build_disk_bytes} bytes) exceeds spill budget ({} bytes)",
+                arena.budget.max_bytes()
+            )));
+        }
+        let mut br = b_ref.open()?;
         let mut b_rows = Vec::new();
+        let mut b_read = 0usize;
         while let Some(r) = br.read_row()? {
+            if (b_read & 0xFF) == 0 {
+                check_cancelled()?;
+            }
+            b_read = b_read.wrapping_add(1);
             b_rows.push(r);
         }
         drop(br);
 
-        let Some(mut pr) = probe_readers[p].take() else {
+        let Some(p_ref) = p_ref_opt else {
             if keep_unmatched_build {
-                for r in b_rows {
+                for (i, r) in b_rows.into_iter().enumerate() {
+                    if (i & 0xFF) == 0 {
+                        check_cancelled()?;
+                    }
                     emit_unmatched_build(r)?;
                 }
             }
             continue;
         };
+        let mut pr = p_ref.open()?;
         let mut p_rows = Vec::new();
+        let mut p_read = 0usize;
         while let Some(r) = pr.read_row()? {
+            if (p_read & 0xFF) == 0 {
+                check_cancelled()?;
+            }
+            p_read = p_read.wrapping_add(1);
             p_rows.push(r);
         }
         drop(pr);
 
-        if build_part_bytes[p] > mem_budget_bytes
-            && build_part_multi_hash[p]
-            && depth < MAX_GRACE_DEPTH
-        {
+        if can_recurse {
             run_grace_hash_join(
                 arena,
                 mem_budget_bytes,
@@ -1331,13 +1522,6 @@ where
                 check_cancelled,
             )?;
         } else {
-            if (build_part_bytes[p] as u64) > arena.budget.max_bytes() {
-                return Err(out_of_sort_memory(format!(
-                    "Out of sort memory; skewed Grace hash partition ({} bytes) exceeds spill budget ({} bytes)",
-                    build_part_bytes[p],
-                    arena.budget.max_bytes()
-                )));
-            }
             join_partition(b_rows, p_rows)?;
         }
     }
@@ -1440,5 +1624,268 @@ mod tests {
             drop(f);
         }
         assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn external_sorter_handles_320_runs_multi_pass_without_emfile() {
+        let dir_path;
+        {
+            let arena = SpillArena::new(32 * 1024 * 1024);
+            // Tiny memory limit forces >300 flushed runs, exercising multi-pass <=64 fan-in merge.
+            let mut sorter = ExternalPairSorter::new(&arena, 1, |a, b| a.1[0].cmp(&b.1[0]));
+            let n = 320i32;
+            for i in (0..n).rev() {
+                sorter
+                    .push(
+                        vec![Value::Int(i), Value::Text(format!("v{i:04}"))],
+                        vec![Value::Int(i)],
+                    )
+                    .unwrap();
+            }
+            assert!(
+                sorter.runs.len() >= 300,
+                "expected >=300 runs, got {}",
+                sorter.runs.len()
+            );
+            let (out, spilled) = sorter.finish_collected(0, None, || Ok(())).unwrap();
+            assert!(spilled);
+            assert_eq!(out.len(), n as usize);
+            for (idx, (row, _)) in out.iter().enumerate() {
+                assert_eq!(row[0], Value::Int(idx as i32));
+            }
+            assert!(arena.budget().merge_passes() >= 2);
+            assert_eq!(arena.budget().live_bytes(), 0);
+            dir_path = arena.temp_dir_path().unwrap().to_path_buf();
+        }
+        assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn spill_run_ref_open_error_releases_budget_and_cleans_file() {
+        let arena = SpillArena::new(64 * 1024);
+        let mut f = arena.create_file("errclean").unwrap();
+        f.write_row(&[Value::Text("abc".repeat(20))]).unwrap();
+        let charged = f.bytes_written;
+        assert_eq!(arena.budget().live_bytes(), charged);
+        let run_ref = f.finish_closed().unwrap();
+        let path = run_ref.path().to_path_buf();
+        assert!(path.exists());
+        // Simulate external unlink before reopen so `File::open` fails.
+        fs::remove_file(&path).unwrap();
+        let err = run_ref.open();
+        assert!(err.is_err());
+        assert_eq!(
+            arena.budget().live_bytes(),
+            0,
+            "SpillBudget::live_bytes must be released on reopen failure"
+        );
+    }
+
+    #[test]
+    fn spill_codec_reader_and_prefix_reject_corruption_and_traversal() {
+        let arena = SpillArena::new(64 * 1024);
+
+        // Prefix traversal / separators rejected.
+        for bad_prefix in ["", "../escape", "a/b", "a\\b", "x..y"] {
+            assert!(
+                arena.create_file(bad_prefix).is_err(),
+                "expected reject for prefix {bad_prefix:?}"
+            );
+        }
+
+        // Invalid Bit / Decimal rejected in encode_spill_row.
+        let mut buf = Vec::new();
+        assert!(encode_spill_row(&mut buf, &[Value::Bit { value: 1, width: 0 }]).is_err());
+        buf.clear();
+        assert!(
+            encode_spill_row(
+                &mut buf,
+                &[Value::Bit {
+                    value: 1,
+                    width: 65
+                }]
+            )
+            .is_err()
+        );
+        buf.clear();
+        assert!(
+            encode_spill_row(
+                &mut buf,
+                &[Value::Bit {
+                    value: 16,
+                    width: 4
+                }]
+            )
+            .is_err()
+        );
+        buf.clear();
+        assert!(
+            encode_spill_row(
+                &mut buf,
+                &[Value::Decimal(DecimalVal::new(1, MAX_DECIMAL_SCALE + 1))]
+            )
+            .is_err()
+        );
+
+        // Corrupt decode_spill_row inputs.
+        let bad_tag = [1, 0, 0, 0, 99];
+        assert!(decode_spill_row(&bad_tag, &mut 0).is_err());
+        let bad_scale = [
+            1,
+            0,
+            0,
+            0,
+            TV_DECIMAL,
+            MAX_DECIMAL_SCALE + 1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert!(decode_spill_row(&bad_scale, &mut 0).is_err());
+        let bad_bit_w = [1, 0, 0, 0, TV_BIT, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(decode_spill_row(&bad_bit_w, &mut 0).is_err());
+        let bad_bit_hi = [1, 0, 0, 0, TV_BIT, 4, 16, 0, 0, 0, 0, 0, 0, 0];
+        assert!(decode_spill_row(&bad_bit_hi, &mut 0).is_err());
+        let bad_utf8 = [1, 0, 0, 0, TV_TEXT, 2, 0, 0, 0, 0xFF, 0xFE];
+        assert!(decode_spill_row(&bad_utf8, &mut 0).is_err());
+
+        // Oversized header length rejected before allocating.
+        let f_over = arena.create_file("overhdr").unwrap();
+        let over_path = f_over.path.clone();
+        drop(f_over);
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&1_000_000u32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&[1, 2]);
+        fs::write(&over_path, &hdr).unwrap();
+        let rr = SpillRunRef {
+            path: over_path,
+            bytes_charged: 0,
+            removed: false,
+            arena: &arena,
+        };
+        let mut reader = rr.open().unwrap();
+        let err = reader.read_record().unwrap_err();
+        assert!(
+            err.message.contains("exceeds remaining"),
+            "unexpected err: {}",
+            err.message
+        );
+        drop(reader);
+
+        // Bad CRC32 rejected.
+        let mut f_crc = arena.create_file("badcrc").unwrap();
+        f_crc.write_record(b"hello").unwrap();
+        let crc_ref = f_crc.finish_closed().unwrap();
+        let mut raw = fs::read(crc_ref.path()).unwrap();
+        raw[10] ^= 0xFF;
+        fs::write(crc_ref.path(), &raw).unwrap();
+        let mut crc_reader = crc_ref.open().unwrap();
+        assert!(
+            crc_reader
+                .read_record()
+                .unwrap_err()
+                .message
+                .contains("CRC32")
+        );
+        drop(crc_reader);
+
+        // Truncated header & truncated payload rejected.
+        let f_tr = arena.create_file("trunc").unwrap();
+        let tr_path = f_tr.path.clone();
+        drop(f_tr);
+        fs::write(&tr_path, [1, 2, 3]).unwrap();
+        let mut tr_reader = SpillRunRef {
+            path: tr_path,
+            bytes_charged: 0,
+            removed: false,
+            arena: &arena,
+        }
+        .open()
+        .unwrap();
+        assert!(tr_reader.read_record().is_err());
+        drop(tr_reader);
+
+        assert_eq!(arena.budget().live_bytes(), 0);
+    }
+
+    #[test]
+    fn grace_hash_join_single_hash_skew_and_group_by_error_abort() {
+        let arena = SpillArena::new(1024 * 1024);
+        let build: Vec<Vec<Value>> = (0..120)
+            .map(|i| vec![Value::Int(7), Value::Int(i)])
+            .collect();
+        let probe: Vec<Vec<Value>> = (0..10)
+            .map(|i| vec![Value::Int(7), Value::Int(i)])
+            .collect();
+        let mut matched = 0usize;
+        run_grace_hash_join(
+            &arena,
+            64,
+            build,
+            probe,
+            false,
+            false,
+            0,
+            &|r| {
+                Some(HashJoinKey::Single(HashJoinKeyPart::Int(match r[0] {
+                    Value::Int(v) => v as i128,
+                    _ => 0,
+                })))
+            },
+            &|r| {
+                Some(HashJoinKey::Single(HashJoinKeyPart::Int(match r[0] {
+                    Value::Int(v) => v as i128,
+                    _ => 0,
+                })))
+            },
+            &mut |b, p| {
+                matched += b.len() * p.len();
+                Ok(())
+            },
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(matched, 1200);
+        assert_eq!(arena.budget().live_bytes(), 0);
+
+        // Callback error in run_spilled_group_by must abort immediately (not emit subsequent groups).
+        let mut calls = 0usize;
+        let err = run_spilled_group_by(
+            &arena,
+            64,
+            (0..50).map(|i| Ok((vec![Value::Int(i)], vec![Value::Int(i)]))),
+            |a, b| a[0].cmp(&b[0]),
+            |_grp| {
+                calls += 1;
+                Err(SqlError::new(
+                    ErrorCategory::TypeError,
+                    1242,
+                    "21000",
+                    "boom".to_owned(),
+                    None,
+                ))
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, 1242);
+        assert_eq!(calls, 1, "emit_group error must abort immediately");
+        assert_eq!(arena.budget().live_bytes(), 0);
     }
 }

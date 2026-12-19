@@ -75,7 +75,7 @@ pub struct ColumnStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexStats {
     pub index_name: String,
-    /// Distinct non-all-NULL (or PK) tuple count for each prefix length `1..=columns.len()`.
+    /// Distinct tuple count (treating `NULL` as a distinct key value) for each prefix length `1..=columns.len()`.
     pub prefix_ndv: Vec<u64>,
 }
 
@@ -573,6 +573,36 @@ pub fn estimate_in_list_selectivity(
     total_sel.clamp(min_sel, 1.0)
 }
 
+/// Returns `true` when `bound` may have been truncated to `MAX_STATS_VALUE_BYTES`
+/// (backing up to a UTF-8 char boundary for text/JSON) and `val` is longer while
+/// sharing that exact prefix under `col_collation`.
+fn truncated_bound_matches_prefix(val: &Value, bound: &Value, col_collation: Collation) -> bool {
+    match (val, bound) {
+        (Value::Text(vs), Value::Text(bs))
+            if bs.len() >= MAX_STATS_VALUE_BYTES.saturating_sub(3) && vs.len() > bs.len() =>
+        {
+            let vp = truncate_utf8(vs, bs.len());
+            vp.len() == bs.len()
+                && cmp_stats_values(&Value::Text(vp.to_owned()), bound, col_collation)
+                    == Ordering::Equal
+        }
+        (Value::Json(vs), Value::Json(bs))
+            if bs.len() >= MAX_STATS_VALUE_BYTES.saturating_sub(3) && vs.len() > bs.len() =>
+        {
+            let vp = truncate_utf8(vs, bs.len());
+            vp.len() == bs.len()
+                && cmp_stats_values(&Value::Json(vp.into()), bound, col_collation)
+                    == Ordering::Equal
+        }
+        (Value::Bytes(vb), Value::Bytes(bb))
+            if bb.len() == MAX_STATS_VALUE_BYTES && vb.len() > bb.len() =>
+        {
+            &vb[..bb.len()] == bb.as_ref()
+        }
+        _ => false,
+    }
+}
+
 /// Returns the estimated CDF `P(col <= val | col IS NOT NULL)` (or `<` if `!inclusive`)
 /// using equi-height histogram interpolation and min/max bounds.
 fn histogram_cdf(
@@ -582,6 +612,14 @@ fn histogram_cdf(
     col_collation: Collation,
 ) -> f64 {
     let bounds = &col_stats.histogram_bounds;
+    let cmp_bound = |b: &Value| -> (Ordering, bool) {
+        let ord = cmp_stats_values(val, b, col_collation);
+        if ord == Ordering::Greater && truncated_bound_matches_prefix(val, b, col_collation) {
+            (Ordering::Equal, true)
+        } else {
+            (ord, false)
+        }
+    };
     if let (Some(min_v), Some(max_v)) = (&col_stats.min_val, &col_stats.max_val) {
         let cmp_min = cmp_stats_values(val, min_v, col_collation);
         if cmp_min == Ordering::Less {
@@ -590,44 +628,72 @@ fn histogram_cdf(
         if cmp_min == Ordering::Equal && !inclusive {
             return 0.0;
         }
-        let cmp_max = cmp_stats_values(val, max_v, col_collation);
+        let (cmp_max, max_trunc_match) = cmp_bound(max_v);
         if cmp_max == Ordering::Greater {
             return 1.0;
         }
-        if cmp_max == Ordering::Equal && inclusive {
+        if cmp_max == Ordering::Equal && inclusive && !max_trunc_match {
             return 1.0;
         }
     }
     if bounds.len() < 2 {
+        if let Some(b0) = bounds.first()
+            && cmp_bound(b0).1
+        {
+            return if inclusive { 1.0 } else { 0.0 };
+        }
         return 0.5;
     }
     let num_buckets = (bounds.len() - 1) as f64;
-    for i in 0..(bounds.len() - 1) {
-        let lo = &bounds[i];
-        let hi = &bounds[i + 1];
-        let c_lo = cmp_stats_values(val, lo, col_collation);
-        let c_hi = cmp_stats_values(val, hi, col_collation);
+    let last_bound_idx = bounds.len() - 1;
+    let mut i = 0usize;
+    while i < last_bound_idx {
+        let (c_lo, lo_trunc) = cmp_bound(&bounds[i]);
         if c_lo == Ordering::Less {
             return (i as f64) / num_buckets;
         }
         if c_lo == Ordering::Equal {
-            return if inclusive {
-                (i as f64) / num_buckets + (0.5 / num_buckets) * 0.01
+            // Scan the contiguous run `[first..=last]` of boundaries matching `val`
+            // so heavily skewed duplicate boundaries report accurate CDF mass.
+            let first = i;
+            let mut last = i;
+            let mut any_trunc = lo_trunc;
+            while last + 1 < bounds.len() {
+                let (c_next, next_trunc) = cmp_bound(&bounds[last + 1]);
+                if c_next == Ordering::Equal {
+                    last += 1;
+                    any_trunc |= next_trunc;
+                } else {
+                    break;
+                }
+            }
+            return if !inclusive {
+                (first as f64) / num_buckets
+            } else if any_trunc {
+                // Truncated string/bytes prefix match: conservatively include through the
+                // bucket following `last` (if any) so in-range >64-byte values are not clipped.
+                ((last + 1).min(last_bound_idx) as f64) / num_buckets
+            } else if first == last {
+                (((last as f64) + 0.005) / num_buckets).min(1.0)
             } else {
-                (i as f64) / num_buckets
+                (last as f64) / num_buckets
             };
         }
+        let (c_hi, _) = cmp_bound(&bounds[i + 1]);
         if c_hi == Ordering::Less {
-            let frac = interpolate_bucket_fraction(lo, hi, val).unwrap_or(0.5);
+            let frac = interpolate_bucket_fraction(&bounds[i], &bounds[i + 1], val).unwrap_or(0.5);
             return ((i as f64) + frac) / num_buckets;
         }
-        if c_hi == Ordering::Equal {
-            return if inclusive {
-                ((i + 1) as f64) / num_buckets
-            } else {
-                ((i + 1) as f64 - 0.01) / num_buckets
-            };
-        }
+        i += 1;
+    }
+    // Check if `val` matched the final boundary `bounds[last_bound_idx]` only.
+    let (c_last, _) = cmp_bound(&bounds[last_bound_idx]);
+    if c_last == Ordering::Equal {
+        return if inclusive {
+            1.0
+        } else {
+            (last_bound_idx as f64) / num_buckets
+        };
     }
     1.0
 }
@@ -949,6 +1015,12 @@ pub fn decode_stats_value(
                 });
             }
             let value = read_u64(bytes, pos, page_id)?;
+            if width < 64 && (value >> width) != 0 {
+                return Err(StorageError::CorruptPage {
+                    page_id,
+                    reason: format!("BIT value {value} exceeds width {width} in catalog stats"),
+                });
+            }
             Ok(Value::Bit { value, width })
         }
         SV_ENUM => {
@@ -1432,5 +1504,92 @@ mod tests {
         let bad = [0xFFu8, 0xFF, 0xFF, 0x7F];
         let mut bpos = 0;
         assert!(decode_table_stats_section(&bad, &mut bpos, 1).is_err());
+    }
+
+    #[test]
+    fn histogram_cdf_skewed_duplicates_truncated_strings_and_bit_bounds() {
+        let mut id_col = sample_schema().columns[0].clone();
+        id_col.primary_key = false;
+        let schema = TableSchema {
+            name: "skew".to_owned(),
+            columns: vec![
+                id_col,
+                ColumnDef {
+                    name: "s".to_owned(),
+                    col_type: ColumnType::Varchar(128),
+                    temporal_fsp: 0,
+                    not_null: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_current_timestamp: false,
+                    default_current_timestamp_fsp: 0,
+                    collation: Collation::Utf8mb4Bin,
+                    zerofill: false,
+                    display_width: None,
+                    enum_values: Vec::new(),
+                },
+            ],
+            pk_index: None,
+            pk_columns: Vec::new(),
+            indexes: Vec::new(),
+            column_defaults: vec![None, None],
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            default_collation: Collation::Utf8mb4Bin,
+        };
+
+        let prefix = "p".repeat(64);
+        let mut rows = Vec::new();
+        for i in 0..100 {
+            let v = if i < 90 { 1 } else { i - 88 }; // 90 rows = 1, 10 rows = 2..=11
+            rows.push(vec![Value::Int(v), Value::Text(format!("{prefix}_{i:03}"))]);
+        }
+        let stats = collect_table_stats(&schema, &rows, 1);
+
+        let le_1 = estimate_range_selectivity(
+            &stats.columns[0],
+            None,
+            Some((&Value::Int(1), true)),
+            100,
+            Collation::Utf8mb4Bin,
+        );
+        let gt_1 = estimate_range_selectivity(
+            &stats.columns[0],
+            Some((&Value::Int(1), false)),
+            None,
+            100,
+            Collation::Utf8mb4Bin,
+        );
+        assert!(le_1 > 0.85 && le_1 < 0.95, "expected ~0.90, got {le_1}");
+        assert!(gt_1 > 0.05 && gt_1 < 0.15, "expected ~0.10, got {gt_1}");
+
+        // >64-byte string sharing the 64-byte truncated max_val prefix must NOT be treated as past max_val.
+        let s_ge = estimate_range_selectivity(
+            &stats.columns[1],
+            Some((&Value::Text(format!("{prefix}_050")), true)),
+            None,
+            100,
+            Collation::Utf8mb4Bin,
+        );
+        assert!(
+            s_ge > 0.90,
+            "expected truncated prefix match to stay conservative, got {s_ge}"
+        );
+        let s_gt_other = estimate_range_selectivity(
+            &stats.columns[1],
+            Some((&Value::Text(format!("{}_000", "z".repeat(64))), false)),
+            None,
+            100,
+            Collation::Utf8mb4Bin,
+        );
+        assert!(s_gt_other <= 0.011, "expected floor, got {s_gt_other}");
+
+        // SV_BIT with excess high bits for width < 64 must be rejected as corrupt.
+        let mut buf = Vec::new();
+        buf.push(SV_BIT);
+        buf.push(4); // max value 15
+        buf.extend_from_slice(&16u64.to_le_bytes());
+        let mut pos = 0;
+        assert!(decode_stats_value(&buf, &mut pos, 7).is_err());
     }
 }
