@@ -4377,19 +4377,20 @@ impl<'a> Parser<'a> {
         let mut targets = Vec::new();
         if matches!(self.current.kind, TokenKind::LParen) {
             self.advance()?;
-            if !matches!(self.current.kind, TokenKind::RParen) {
-                loop {
-                    if matches!(self.current.kind, TokenKind::At) {
-                        let (name, span) = self.parse_user_var_name()?;
-                        targets.push(LoadDataTarget::UserVar(name, span));
-                    } else {
-                        targets.push(LoadDataTarget::Column(self.parse_ident()?));
-                    }
-                    if matches!(self.current.kind, TokenKind::Comma) {
-                        self.advance()?;
-                    } else {
-                        break;
-                    }
+            if matches!(self.current.kind, TokenKind::RParen) {
+                return Err(self.unexpected_token("column name or @user_variable"));
+            }
+            loop {
+                if matches!(self.current.kind, TokenKind::At) {
+                    let (name, span) = self.parse_user_var_name()?;
+                    targets.push(LoadDataTarget::UserVar(name, span));
+                } else {
+                    targets.push(LoadDataTarget::Column(self.parse_ident()?));
+                }
+                if matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance()?;
+                } else {
+                    break;
                 }
             }
             self.expect_kind("')'", |k| matches!(k, TokenKind::RParen))?;

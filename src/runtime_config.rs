@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SqlError;
-use crate::json::{JsonKey, JsonValue, parse_json, write_json_escaped_str};
+use crate::json::{JsonKey, JsonValue, parse_json_no_duplicates, write_json_escaped_str};
 use crate::load_data::{DEFAULT_MAX_LOAD_DATA_BYTES, validate_secure_file_priv_dir};
 use crate::observability::{DEFAULT_LONG_QUERY_TIME_US, ObservabilityRegistry};
 use crate::server::ServerConfig;
@@ -98,9 +98,11 @@ impl DynamicGlobalValue {
                 Ok(Self::LongQueryTimeUs(us))
             }
             "max_connections" => {
-                let n = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid persisted max_connections value '{raw}'"))?;
+                let n = usize::try_from(
+                    parse_strict_canonical_u64(raw)
+                        .map_err(|_| format!("invalid persisted max_connections value '{raw}'"))?,
+                )
+                .map_err(|_| format!("invalid persisted max_connections value '{raw}'"))?;
                 if n == 0 || n > MAX_MAX_CONNECTIONS {
                     return Err(format!(
                         "persisted max_connections value '{raw}' out of range (1..={MAX_MAX_CONNECTIONS})"
@@ -109,13 +111,12 @@ impl DynamicGlobalValue {
                 Ok(Self::MaxConnections(n))
             }
             "max_execution_time" => {
-                let ms = raw
-                    .parse::<u64>()
+                let ms = parse_strict_canonical_u64(raw)
                     .map_err(|_| format!("invalid persisted max_execution_time value '{raw}'"))?;
                 Ok(Self::MaxExecutionTimeMs(ms))
             }
             "innodb_lock_wait_timeout" => {
-                let s = raw.parse::<u64>().map_err(|_| {
+                let s = parse_strict_canonical_u64(raw).map_err(|_| {
                     format!("invalid persisted innodb_lock_wait_timeout value '{raw}'")
                 })?;
                 if s == 0 || s > MAX_INNODB_LOCK_WAIT_TIMEOUT_SECS {
@@ -126,9 +127,10 @@ impl DynamicGlobalValue {
                 Ok(Self::InnodbLockWaitTimeoutSecs(s))
             }
             "cte_max_recursion_depth" => {
-                let d = raw.parse::<u32>().map_err(|_| {
+                let d = u32::try_from(parse_strict_canonical_u64(raw).map_err(|_| {
                     format!("invalid persisted cte_max_recursion_depth value '{raw}'")
-                })?;
+                })?)
+                .map_err(|_| format!("invalid persisted cte_max_recursion_depth value '{raw}'"))?;
                 Ok(Self::CteMaxRecursionDepth(d))
             }
             "local_infile" => match raw {
@@ -139,8 +141,10 @@ impl DynamicGlobalValue {
                 )),
             },
             "max_allowed_packet" => {
-                let n = raw
-                    .parse::<usize>()
+                let n =
+                    usize::try_from(parse_strict_canonical_u64(raw).map_err(|_| {
+                        format!("invalid persisted max_allowed_packet value '{raw}'")
+                    })?)
                     .map_err(|_| format!("invalid persisted max_allowed_packet value '{raw}'"))?;
                 if !(MIN_DYNAMIC_MAX_ALLOWED_PACKET..=MAX_MAX_ALLOWED_PACKET).contains(&n) {
                     return Err(format!(
@@ -557,11 +561,63 @@ fn open_regular_readonly_nofollow(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 pub(crate) const fn unix_nofollow_nonblock_flags() -> i32 {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        // Linux (x86_64/aarch64/arm/riscv64/x86): O_NOFOLLOW = 0o400_000, O_NONBLOCK = 0o4_000.
-        0o400_000 | 0o4_000
-    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+        )
+    ))]
+    const FLAGS: i32 = 0o400_000 | 0o4_000;
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+        )
+    ))]
+    const FLAGS: i32 = 0o100_000 | 0o4_000;
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    const FLAGS: i32 = 0x8000 | 0x4000;
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    const FLAGS: i32 = 0x0100 | 0x0080;
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+        ))
+    ))]
+    compile_error!("Verify O_NOFOLLOW | O_NONBLOCK constants for this Linux/Android target_arch");
+
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -570,10 +626,9 @@ pub(crate) const fn unix_nofollow_nonblock_flags() -> i32 {
         target_os = "openbsd",
         target_os = "dragonfly"
     ))]
-    {
-        // BSD/macOS: O_NOFOLLOW = 0x0100, O_NONBLOCK = 0x0004.
-        0x0100 | 0x0004
-    }
+    // BSD/macOS: O_NOFOLLOW = 0x0100, O_NONBLOCK = 0x0004.
+    const FLAGS: i32 = 0x0100 | 0x0004;
+
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
@@ -584,9 +639,9 @@ pub(crate) const fn unix_nofollow_nonblock_flags() -> i32 {
         target_os = "openbsd",
         target_os = "dragonfly"
     )))]
-    {
-        compile_error!("Verify O_NOFOLLOW | O_NONBLOCK constants for this Unix target")
-    }
+    compile_error!("Verify O_NOFOLLOW | O_NONBLOCK constants for this Unix target");
+
+    FLAGS
 }
 
 fn format_variables_json(vars: &BTreeMap<String, PersistedVarEntry>) -> String {
@@ -678,8 +733,8 @@ fn json_key(k: &str) -> JsonKey {
 
 fn parse_and_verify_auto_cnf(raw: &str) -> io::Result<BTreeMap<String, PersistedVarEntry>> {
     let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
-    let root = parse_json(raw, None)
-        .map_err(|e| invalid(format!("invalid {AUTO_CNF_FILE} JSON: {}", e.message)))?;
+    let root = parse_json_no_duplicates(raw)
+        .map_err(|msg| invalid(format!("invalid {AUTO_CNF_FILE} JSON: {msg}")))?;
     let JsonValue::Object(top) = root else {
         return Err(invalid(format!(
             "{AUTO_CNF_FILE} root must be a JSON object"
@@ -780,6 +835,16 @@ fn parse_and_verify_auto_cnf(raw: &str) -> io::Result<BTreeMap<String, Persisted
     Ok(vars)
 }
 
+fn parse_strict_canonical_u64(raw: &str) -> Result<u64, ()> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    if raw.len() > 1 && raw.starts_with('0') {
+        return Err(());
+    }
+    raw.parse::<u64>().map_err(|_| ())
+}
+
 fn parse_decimal_seconds_us(raw: &str) -> Result<u64, ()> {
     if raw.is_empty() || raw.starts_with('-') || raw.starts_with('+') {
         return Err(());
@@ -788,7 +853,10 @@ fn parse_decimal_seconds_us(raw: &str) -> Result<u64, ()> {
         Some((w, f)) => (w, Some(f)),
         None => (raw, None),
     };
-    if whole_s.is_empty() || !whole_s.bytes().all(|b| b.is_ascii_digit()) {
+    if whole_s.is_empty()
+        || !whole_s.bytes().all(|b| b.is_ascii_digit())
+        || (whole_s.len() > 1 && whole_s.starts_with('0'))
+    {
         return Err(());
     }
     let whole: u64 = whole_s.parse().map_err(|_| ())?;
@@ -851,10 +919,33 @@ mod tests {
         let err = parse_and_verify_auto_cnf(&wrong_ver).unwrap_err();
         assert!(err.to_string().contains("format_version"), "{err}");
 
-        // Parse persisted rejects read-only and out-of-range variables.
+        // Parse persisted rejects read-only, non-canonical integers, and out-of-range variables.
         assert!(DynamicGlobalValue::parse_persisted("secure_file_priv", "/tmp").is_err());
         assert!(DynamicGlobalValue::parse_persisted("max_connections", "0").is_err());
+        assert!(DynamicGlobalValue::parse_persisted("max_connections", "+10").is_err());
+        assert!(DynamicGlobalValue::parse_persisted("max_connections", "010").is_err());
         assert!(DynamicGlobalValue::parse_persisted("max_connections", "100001").is_err());
+        assert!(DynamicGlobalValue::parse_persisted("max_execution_time", "0").is_ok());
+        assert!(DynamicGlobalValue::parse_persisted("max_execution_time", "00").is_err());
+        assert!(DynamicGlobalValue::parse_persisted("max_execution_time", "+5").is_err());
+        assert!(DynamicGlobalValue::parse_persisted("innodb_lock_wait_timeout", "05").is_err());
+        assert!(DynamicGlobalValue::parse_persisted("cte_max_recursion_depth", "+1").is_err());
+        assert!(DynamicGlobalValue::parse_persisted("long_query_time", "01.500000").is_err());
         assert!(DynamicGlobalValue::parse_persisted("max_allowed_packet", "256").is_err());
+        assert!(DynamicGlobalValue::parse_persisted("max_allowed_packet", "+4096").is_err());
+
+        // Duplicate JSON keys rejected at top level, inside variables, and inside entry objects.
+        let dup_top = raw.replace(
+            "\"format_version\":1,",
+            "\"format_version\":2,\"format_version\":1,",
+        );
+        assert!(parse_and_verify_auto_cnf(&dup_top).is_err());
+        let dup_var = raw.replace(
+            "\"local_infile\":{",
+            "\"local_infile\":{\"set_time_us\":0,\"set_user\":\"x\",\"value\":\"OFF\"},\"local_infile\":{",
+        );
+        assert!(parse_and_verify_auto_cnf(&dup_var).is_err());
+        let dup_entry = raw.replace("\"value\":\"ON\"", "\"value\":\"OFF\",\"value\":\"ON\"");
+        assert!(parse_and_verify_auto_cnf(&dup_entry).is_err());
     }
 }

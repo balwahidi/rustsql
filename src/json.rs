@@ -176,6 +176,7 @@ struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    reject_duplicates: bool,
 }
 
 impl<'a> JsonParser<'a> {
@@ -184,6 +185,7 @@ impl<'a> JsonParser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            reject_duplicates: false,
         }
     }
 
@@ -481,8 +483,12 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth, span)?;
+            let jk = JsonKey(key);
+            if self.reject_duplicates && map.contains_key(&jk) {
+                return Err(self.err("Duplicate object key.", span));
+            }
             // MySQL 8.4 keeps the last value for duplicate object keys.
-            map.insert(JsonKey(key), val);
+            map.insert(jk, val);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -500,9 +506,17 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-/// Strictly parses RFC 8259 JSON text, rejecting trailing characters and excess depth.
-pub fn parse_json(raw: &str, span: Option<Span>) -> Result<JsonValue, SqlError> {
-    let mut parser = JsonParser::new(raw);
+fn parse_json_inner(
+    raw: &str,
+    span: Option<Span>,
+    reject_duplicates: bool,
+) -> Result<JsonValue, SqlError> {
+    let mut parser = JsonParser {
+        src: raw,
+        bytes: raw.as_bytes(),
+        pos: 0,
+        reject_duplicates,
+    };
     let val = parser.parse_value(0, span)?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
@@ -512,6 +526,16 @@ pub fn parse_json(raw: &str, span: Option<Span>) -> Result<JsonValue, SqlError> 
         ));
     }
     Ok(val)
+}
+
+/// Strictly parses RFC 8259 JSON text, rejecting trailing characters and excess depth.
+pub fn parse_json(raw: &str, span: Option<Span>) -> Result<JsonValue, SqlError> {
+    parse_json_inner(raw, span, false)
+}
+
+/// Strictly parses RFC 8259 JSON text while rejecting duplicate keys in every object.
+pub fn parse_json_no_duplicates(raw: &str) -> Result<JsonValue, String> {
+    parse_json_inner(raw, None, true).map_err(|e| e.message)
 }
 
 /// Parses a single JSON string literal (starting and ending with `"`), returning the unescaped string.
@@ -840,6 +864,7 @@ impl<'a> PathParser<'a> {
             src: self.src,
             bytes: self.bytes,
             pos: self.pos,
+            reject_duplicates: false,
         };
         let s = jp.parse_string(span).map_err(|_| self.err(span))?;
         self.pos = jp.pos;

@@ -56,7 +56,7 @@ pub use collation::{
     ALL_COLLATIONS, Coercibility, Collation, DerivedCollation, resolve_binary_collation,
 };
 pub use error::{ErrorCategory, Span, SqlError};
-pub use lexer::{split_statements, take_next_statement};
+pub use lexer::{split_statements, take_next_statement, take_next_statement_for_exec};
 pub use metrics_http::MetricsHttpServer;
 pub use observability::{
     DEFAULT_LONG_QUERY_TIME_MS, DEFAULT_LONG_QUERY_TIME_US, DEFAULT_MAX_SLOW_LOG_BYTES,

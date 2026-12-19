@@ -321,7 +321,7 @@ The following MySQL 8.4 features are **currently unsupported** and fail explicit
 - **Specialized Indexes:** No `FULLTEXT`, spatial (`SPATIAL` / GIS), hash, prefix-length (`col(N)`), or functional/expression indexes.
 - **Replication & Distributed Systems:** No binary log (`binlog`), GTID replication, read replicas, clustering, or distributed (`XA`) transactions.
 - **Storage Engines & Upstream Files:** No MyISAM, MEMORY, or direct opening of upstream MySQL `datadir` / `.ibd` / `ibdata1` files. Migration from MySQL is **logical SQL only** (`rustsql dump` / `rustsql import`).
-- **Protocol & Extensions:** No wire compression (`zlib` / `zstd`), no `CLIENT_PS_MULTI_RESULTS`, no X Protocol (`mysqlx`), no loadable plugins or UDFs, and no MariaDB `/*M!...*/` executable comments. `LOAD DATA [LOCAL] INFILE` is supported (server-side requires strict `SUPER` + `--secure-file-priv`; `LOCAL` requires `local_infile = ON` + `CLIENT_LOCAL_FILES`, fail-closed in embedded/CLI).
+- **Protocol & Extensions:** No wire compression (`zlib` / `zstd`), no `CLIENT_PS_MULTI_RESULTS`, no X Protocol (`mysqlx`), no loadable plugins or UDFs, and no MariaDB `/*M!...*/` executable comments. `LOAD DATA [LOCAL] INFILE` is supported (server-side requires strict `SUPER` + `--secure-file-priv`; because RustSQL uses `#![forbid(unsafe_code)]` with zero OS-bindings crates rather than per-component `openat(..., O_NOFOLLOW)`, `--secure-file-priv` and its subdirectories must not be writable by untrusted local users; `LOCAL` requires `local_infile = ON` + `CLIENT_LOCAL_FILES`, fail-closed in embedded/CLI).
 
 ### Online Hot Backups & PITR (Block R1/R2)
 

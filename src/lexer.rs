@@ -215,12 +215,12 @@ pub fn is_reserved_keyword(word: &str) -> bool {
 
 /// Numeric MySQL version matching `SERVER_VERSION = "8.4.9"` (`MMmmpp` = 80409) for
 /// executable versioned comments (`/*!NNNNN ... */`).
-const MYSQL_EXEC_COMMENT_VERSION: u32 = 80_409;
+pub(crate) const MYSQL_EXEC_COMMENT_VERSION: u32 = 80_409;
 
 /// Parses an optional 5- or 6-digit MySQL version prefix immediately following `/*!`.
 /// Returns `Some((version, digit_count))` if 5 or 6 ASCII digits are present (not followed by a
 /// 7th digit), or `None` if this is an unversioned `/*! ... */` executable comment.
-fn parse_exec_comment_version(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+pub(crate) fn parse_exec_comment_version(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
     let mut n = 0usize;
     while start + n < bytes.len() && bytes[start + n].is_ascii_digit() && n <= 6 {
         n += 1;
@@ -1064,10 +1064,30 @@ fn is_ident_start_byte(b: u8, rest: &str) -> bool {
 /// reject `"SELECT 1;; SELECT 2"` with `1065 Query was empty` while ignoring a single trailing `;`
 /// and preserving standalone `""` / `"/* comment */"` behavior.
 pub fn take_next_statement(remaining: &str, no_backslash_escapes: bool) -> Option<(&str, &str)> {
+    take_next_statement_inner(remaining, no_backslash_escapes, false)
+}
+
+/// Variant of [`take_next_statement`] used by `COM_QUERY` execution so semicolon-terminated
+/// comment-only segments (e.g. `/* comment */;` or `SELECT 1; /* comment */;`) are returned to
+/// the parser (producing `OK` via `Statement::EmptyComment`), while bare `;`, `;;`, and `; SELECT 1`
+/// still return `""` (`1065 Query was empty`).
+pub fn take_next_statement_for_exec(
+    remaining: &str,
+    no_backslash_escapes: bool,
+) -> Option<(&str, &str)> {
+    take_next_statement_inner(remaining, no_backslash_escapes, true)
+}
+
+fn take_next_statement_inner(
+    remaining: &str,
+    no_backslash_escapes: bool,
+    preserve_comment_only: bool,
+) -> Option<(&str, &str)> {
     let bytes = remaining.as_bytes();
     let len = bytes.len();
     let mut i = 0;
     let mut has_content = false;
+    let mut saw_comment = false;
 
     while i < len {
         let b = bytes[i];
@@ -1076,7 +1096,7 @@ pub fn take_next_statement(remaining: &str, no_backslash_escapes: bool) -> Optio
                 i += 1;
             }
             b';' => {
-                let stmt = if has_content {
+                let stmt = if has_content || (preserve_comment_only && saw_comment) {
                     remaining[..i].trim()
                 } else {
                     ""
@@ -1124,6 +1144,7 @@ pub fn take_next_statement(remaining: &str, no_backslash_escapes: bool) -> Optio
                 }
             }
             b'#' => {
+                saw_comment = true;
                 i += 1;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
@@ -1135,6 +1156,7 @@ pub fn take_next_statement(remaining: &str, no_backslash_escapes: bool) -> Optio
                     Some(&next) => next <= 0x20,
                 };
                 if is_comment {
+                    saw_comment = true;
                     i += 2;
                     while i < len && bytes[i] != b'\n' {
                         i += 1;
@@ -1145,6 +1167,7 @@ pub fn take_next_statement(remaining: &str, no_backslash_escapes: bool) -> Optio
                 }
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                saw_comment = true;
                 let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
                     && bytes.get(i + 3) == Some(&b'!');
                 let is_active_mysql_exec = if bytes.get(i + 2) == Some(&b'!') {

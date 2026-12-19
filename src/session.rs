@@ -4729,9 +4729,23 @@ impl Session {
                         }
                     }
 
-                    // Persist to `rustsql.auto.cnf` BEFORE committing autocommit or mutating any
-                    // live global/session/`@var` state so disk/permission errors leave zero partial
-                    // mutations.
+                    // Reject combining PERSIST/PERSIST_ONLY with an implicit autocommit=1 commit
+                    // inside an active transaction so disk and live state can never diverge if the
+                    // commit fails.
+                    let will_implicitly_commit =
+                        !self.autocommit && staged_autocommit && self.active_tx.is_some();
+                    if !staged_persist_writes.is_empty() && will_implicitly_commit {
+                        return Err(SqlError::new(
+                            ErrorCategory::Unsupported,
+                            1235,
+                            "HY000",
+                            "Cannot combine SET PERSIST/PERSIST_ONLY with an implicit autocommit=1 commit inside an active transaction",
+                            None,
+                        ));
+                    }
+
+                    // Persist to `rustsql.auto.cnf` BEFORE mutating any live global/session/`@var`
+                    // state so disk/permission errors leave zero partial mutations.
                     if !staged_persist_writes.is_empty() {
                         let rt = self.runtime_config.as_ref().ok_or_else(|| {
                             SqlError::new(
@@ -4748,7 +4762,7 @@ impl Session {
                         )?;
                     }
 
-                    if !self.autocommit && staged_autocommit && self.active_tx.is_some() {
+                    if will_implicitly_commit {
                         self.commit_active_tx()?;
                     }
                     if !staged_global_writes.is_empty() {
@@ -4852,6 +4866,9 @@ impl Session {
             "backup_dir",
             "tls_cert",
             "tls_key",
+            "auto_increment_increment",
+            "auto_increment_offset",
+            "wait_timeout",
         ];
         const KNOWN_SESSION_SYSVARS: &[&str] = &[
             "sql_mode",
@@ -9301,13 +9318,145 @@ impl Session {
         bytes: &[u8],
         plan: &ValidatedLoadDataPlan,
     ) -> Result<QueryOutput, SqlError> {
-        let parsed_rows = crate::load_data::parse_load_data_rows(
-            bytes,
-            &plan.parse_opts,
-            self.cancel_flag.as_deref(),
-        )?;
-        let total_records = parsed_rows.len() as u64;
+        type BuiltLoadRows = (u64, Vec<Vec<Value>>, Vec<WarningEntry>);
+        let prev_user_vars = self.user_vars.borrow().clone();
+        let build_res: Result<BuiltLoadRows, SqlError> = (|| {
+            let mut materialized_rows: Vec<Vec<Value>> = Vec::new();
+            let mut warnings: Vec<WarningEntry> = Vec::new();
+            let mut decoded_bytes: usize = 0;
+            let num_insert_cols = plan.insert_col_indices.len();
+            let now_utc_us = current_utc_datetime_us_precise();
+
+            let cancel_flag = self.cancel_flag.clone();
+            let total_records = crate::load_data::for_each_load_data_row(
+                bytes,
+                &plan.parse_opts,
+                cancel_flag.as_deref(),
+                crate::load_data::MAX_LOAD_DATA_FIELDS_PER_ROW,
+                crate::load_data::MAX_LOAD_DATA_ROWS,
+                |row_offset, fields| {
+                    if row_offset & 0x3FF == 0
+                        && cancel_flag
+                            .as_deref()
+                            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        return Err(SqlError::query_interrupted());
+                    }
+                    let row_num = row_offset + 1;
+                    let mut row_vals = vec![Value::Null; num_insert_cols];
+
+                    if fields.len() < plan.target_slots.len() {
+                        let msg = format!("Row {row_num} doesn't contain data for all columns");
+                        if plan.insert_mode == InsertMode::Ignore {
+                            warnings.push(WarningEntry {
+                                level: "Warning",
+                                code: 1261,
+                                message: msg,
+                            });
+                        } else {
+                            return Err(SqlError::new(
+                                ErrorCategory::TypeError,
+                                1261,
+                                "01000",
+                                msg,
+                                None,
+                            ));
+                        }
+                    } else if fields.len() > plan.target_slots.len() {
+                        warnings.push(WarningEntry {
+                            level: "Warning",
+                            code: 1262,
+                            message: format!(
+                                "Row {row_num} was truncated; it contained more data than there were input columns"
+                            ),
+                        });
+                    }
+
+                    for (slot_idx, slot) in plan.target_slots.iter().enumerate() {
+                        let val = if slot_idx < fields.len() {
+                            match std::mem::replace(
+                                &mut fields[slot_idx],
+                                crate::load_data::LoadField::Null,
+                            ) {
+                                crate::load_data::LoadField::Null => Value::Null,
+                                crate::load_data::LoadField::Text(s) => Value::Text(s),
+                                crate::load_data::LoadField::Bytes(b) => {
+                                    Value::Bytes(b.into_boxed_slice())
+                                }
+                            }
+                        } else if let LoadDataSlot::ColSlot(col_slot) = slot {
+                            let col_idx = plan.insert_col_indices[*col_slot];
+                            resolve_load_insert_default_value(&plan.schema, col_idx, now_utc_us)?
+                        } else {
+                            Value::Null
+                        };
+                        match slot {
+                            LoadDataSlot::ColSlot(col_slot) => {
+                                row_vals[*col_slot] = val;
+                            }
+                            LoadDataSlot::UserVar(var_key) => {
+                                self.user_vars.borrow_mut().insert(var_key.clone(), val);
+                            }
+                        }
+                    }
+
+                    for (assign, &(col_idx, col_slot)) in
+                        stmt.set_assignments.iter().zip(plan.set_slots.iter())
+                    {
+                        let val = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+                            resolve_load_insert_default_value(&plan.schema, col_idx, now_utc_us)?
+                        } else {
+                            self.eval_tableless_expr(&assign.value, &[], "field list")?
+                        };
+                        row_vals[col_slot] = val;
+                    }
+
+                    let row_bytes = row_vals
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Value>())
+                        .saturating_add(
+                            row_vals
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Text(s) => s.len(),
+                                    Value::Bytes(b) => b.len(),
+                                    _ => 0,
+                                })
+                                .sum::<usize>(),
+                        );
+                    decoded_bytes = decoded_bytes
+                        .checked_add(row_bytes)
+                        .filter(|&b| b <= crate::load_data::MAX_LOAD_DATA_DECODED_BYTES)
+                        .ok_or_else(|| {
+                            SqlError::new(
+                                ErrorCategory::LimitExceeded,
+                                1153,
+                                "42000",
+                                format!(
+                                    "LOAD DATA decoded payload exceeds maximum of {} bytes",
+                                    crate::load_data::MAX_LOAD_DATA_DECODED_BYTES
+                                ),
+                                None,
+                            )
+                        })?;
+
+                    materialized_rows.push(row_vals);
+                    Ok(())
+                },
+            )?;
+            Ok((total_records, materialized_rows, warnings))
+        })();
+
+        let (total_records, materialized_rows, load_warnings) = match build_res {
+            Ok(triple) => triple,
+            Err(err) => {
+                *self.user_vars.borrow_mut() = prev_user_vars;
+                return Err(err);
+            }
+        };
+
         if total_records == 0 {
+            self.last_ok_insert_id = 0;
             self.last_info = Some("Records: 0  Deleted: 0  Skipped: 0  Warnings: 0".to_owned());
             return Ok(QueryOutput::Exec {
                 matched_rows: 0,
@@ -9315,104 +9464,6 @@ impl Session {
                 affected_rows: 0,
             });
         }
-
-        let prev_user_vars = self.user_vars.borrow().clone();
-        let build_res: Result<(Vec<Vec<Value>>, Vec<WarningEntry>), SqlError> = (|| {
-            let mut materialized_rows: Vec<Vec<Value>> = Vec::with_capacity(parsed_rows.len());
-            let mut warnings: Vec<WarningEntry> = Vec::new();
-            let num_insert_cols = plan.insert_col_indices.len();
-            let now_utc_us = current_utc_datetime_us_precise();
-
-            for (row_offset, mut fields) in parsed_rows.into_iter().enumerate() {
-                if row_offset & 0x3FF == 0
-                    && self
-                        .cancel_flag
-                        .as_deref()
-                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
-                {
-                    return Err(SqlError::query_interrupted());
-                }
-                let row_num = row_offset + 1;
-                let mut row_vals = vec![Value::Null; num_insert_cols];
-
-                if fields.len() < plan.target_slots.len() {
-                    let msg = format!("Row {row_num} doesn't contain data for all columns");
-                    if plan.insert_mode == InsertMode::Ignore {
-                        warnings.push(WarningEntry {
-                            level: "Warning",
-                            code: 1261,
-                            message: msg,
-                        });
-                    } else {
-                        return Err(SqlError::new(
-                            ErrorCategory::TypeError,
-                            1261,
-                            "01000",
-                            msg,
-                            None,
-                        ));
-                    }
-                } else if fields.len() > plan.target_slots.len() {
-                    warnings.push(WarningEntry {
-                        level: "Warning",
-                        code: 1262,
-                        message: format!(
-                            "Row {row_num} was truncated; it contained more data than there were input columns"
-                        ),
-                    });
-                }
-
-                for (slot_idx, slot) in plan.target_slots.iter().enumerate() {
-                    let val = if slot_idx < fields.len() {
-                        match std::mem::replace(
-                            &mut fields[slot_idx],
-                            crate::load_data::LoadField::Null,
-                        ) {
-                            crate::load_data::LoadField::Null => Value::Null,
-                            crate::load_data::LoadField::Text(s) => Value::Text(s),
-                            crate::load_data::LoadField::Bytes(b) => {
-                                Value::Bytes(b.into_boxed_slice())
-                            }
-                        }
-                    } else if let LoadDataSlot::ColSlot(col_slot) = slot {
-                        let col_idx = plan.insert_col_indices[*col_slot];
-                        resolve_load_insert_default_value(&plan.schema, col_idx, now_utc_us)?
-                    } else {
-                        Value::Null
-                    };
-                    match slot {
-                        LoadDataSlot::ColSlot(col_slot) => {
-                            row_vals[*col_slot] = val;
-                        }
-                        LoadDataSlot::UserVar(var_key) => {
-                            self.user_vars.borrow_mut().insert(var_key.clone(), val);
-                        }
-                    }
-                }
-
-                for (assign, &(col_idx, col_slot)) in
-                    stmt.set_assignments.iter().zip(plan.set_slots.iter())
-                {
-                    let val = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                        resolve_load_insert_default_value(&plan.schema, col_idx, now_utc_us)?
-                    } else {
-                        self.eval_tableless_expr(&assign.value, &[], "field list")?
-                    };
-                    row_vals[col_slot] = val;
-                }
-
-                materialized_rows.push(row_vals);
-            }
-            Ok((materialized_rows, warnings))
-        })();
-
-        let (materialized_rows, load_warnings) = match build_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                *self.user_vars.borrow_mut() = prev_user_vars;
-                return Err(err);
-            }
-        };
 
         let columns: Vec<Ident<'_>> = plan
             .insert_col_indices
@@ -11554,7 +11605,7 @@ fn apply_sysvar_assignment(
             let secs = parse_u64_setting(
                 "innodb_lock_wait_timeout",
                 val,
-                DEFAULT_LOCK_WAIT_TIMEOUT_MS / 1000,
+                cfg.server_lock_wait_timeout_secs,
                 1,
                 1_073_741_824,
                 span,
@@ -11563,7 +11614,14 @@ fn apply_sysvar_assignment(
             Ok(())
         }
         "max_execution_time" => {
-            let ms = parse_u64_setting("max_execution_time", val, 0, 0, u64::MAX, span)?;
+            let ms = parse_u64_setting(
+                "max_execution_time",
+                val,
+                cfg.server_max_execution_time_ms,
+                0,
+                u64::MAX,
+                span,
+            )?;
             cfg.max_execution_time_ms = if ms == 0 { None } else { Some(ms) };
             Ok(())
         }
@@ -11571,7 +11629,7 @@ fn apply_sysvar_assignment(
             let depth = parse_u64_setting(
                 "cte_max_recursion_depth",
                 val,
-                DEFAULT_CTE_MAX_RECURSION_DEPTH as u64,
+                u64::from(cfg.server_cte_max_recursion_depth),
                 0,
                 u64::from(u32::MAX),
                 span,

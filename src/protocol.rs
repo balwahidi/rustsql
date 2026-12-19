@@ -1449,9 +1449,15 @@ fn write_text_resultset_from_wire_batch_into(
 fn starts_with_load_keyword(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut pos = 0usize;
+    let mut in_exec = false;
     while pos < bytes.len() {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
+        }
+        if in_exec && pos + 1 < bytes.len() && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+            pos += 2;
+            in_exec = false;
+            continue;
         }
         if pos + 1 < bytes.len()
             && bytes[pos] == b'-'
@@ -1471,9 +1477,27 @@ fn starts_with_load_keyword(sql: &str) -> bool {
             continue;
         }
         if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-            if bytes.get(pos + 2) == Some(&b'!') {
-                // Let normal path parse executable comments cleanly.
+            if matches!(bytes.get(pos + 2), Some(b'M' | b'm')) && bytes.get(pos + 3) == Some(&b'!')
+            {
+                // MariaDB executable comments are rejected by the lexer with 1235.
                 return false;
+            }
+            if bytes.get(pos + 2) == Some(&b'!') {
+                match crate::lexer::parse_exec_comment_version(bytes, pos + 3) {
+                    Some((ver, digits)) if ver <= crate::lexer::MYSQL_EXEC_COMMENT_VERSION => {
+                        pos += 3 + digits;
+                        in_exec = true;
+                        continue;
+                    }
+                    None => {
+                        pos += 3;
+                        in_exec = true;
+                        continue;
+                    }
+                    Some((_, _)) => {
+                        // Future version (`ver > 80409`): skip as a regular block comment.
+                    }
+                }
             }
             pos += 2;
             while pos + 1 < bytes.len() && !(bytes[pos] == b'*' && bytes[pos + 1] == b'/') {
@@ -1731,7 +1755,7 @@ fn handle_com_query(
             sql
         } else if first_stmt {
             first_stmt = false;
-            match crate::lexer::take_next_statement(remaining, nbe_before) {
+            match crate::lexer::take_next_statement_for_exec(remaining, nbe_before) {
                 Some((s, rest)) => {
                     remaining = rest;
                     s
@@ -1743,7 +1767,7 @@ fn handle_com_query(
                 }
             }
         } else {
-            match crate::lexer::take_next_statement(remaining, nbe_before) {
+            match crate::lexer::take_next_statement_for_exec(remaining, nbe_before) {
                 Some((s, rest)) => {
                     remaining = rest;
                     s
@@ -1784,8 +1808,20 @@ fn handle_com_query(
                 ),
                 None,
             );
-            observability.record_command_error();
-            session.record_session_error();
+            let lock_wait_now = session.session_lock_wait_us();
+            record_query_observability(
+                observability,
+                session,
+                stmt_sql,
+                nbe_before,
+                "Query",
+                0,
+                lock_wait_now,
+                0,
+                0,
+                err.errno,
+                connection_id,
+            );
             write_packet_in_place(out_buf, next_seq, |buf| {
                 encode_err_packet_into(buf, err.errno, err.sqlstate, &err.message);
             });
@@ -1832,6 +1868,19 @@ fn handle_com_query(
                     let mut stream_ok = true;
                     loop {
                         if cancel_guard.is_killed() {
+                            record_query_observability(
+                                observability,
+                                session,
+                                stmt_sql,
+                                nbe_before,
+                                "Query",
+                                t0.elapsed().as_micros() as u64,
+                                lock_wait_before,
+                                0,
+                                0,
+                                1317,
+                                connection_id,
+                            );
                             stream_ok = false;
                             keep_open = false;
                             break;
@@ -1867,6 +1916,42 @@ fn handle_com_query(
                         let eff_max_pkt = runtime_config.max_allowed_packet();
                         match reader.read_packet(conn, eff_max_pkt) {
                             Ok(Some((pkt_seq, data))) => {
+                                if pkt_seq != next_seq {
+                                    let err = SqlError::new(
+                                        crate::error::ErrorCategory::Protocol,
+                                        1156,
+                                        "08S01",
+                                        format!(
+                                            "Got packets out of order (expected {next_seq}, got {pkt_seq})"
+                                        ),
+                                        None,
+                                    );
+                                    record_query_observability(
+                                        observability,
+                                        session,
+                                        stmt_sql,
+                                        nbe_before,
+                                        "Query",
+                                        t0.elapsed().as_micros() as u64,
+                                        lock_wait_before,
+                                        0,
+                                        0,
+                                        err.errno,
+                                        connection_id,
+                                    );
+                                    let sent = send_terminal_err(
+                                        conn,
+                                        pkt_seq.wrapping_add(1),
+                                        err.errno,
+                                        err.sqlstate,
+                                        &err.message,
+                                        observability,
+                                    );
+                                    session.record_bytes_sent(sent);
+                                    stream_ok = false;
+                                    keep_open = false;
+                                    break;
+                                }
                                 wait_start = std::time::Instant::now();
                                 let bytes_in = (data.len() + 4) as u64;
                                 observability.record_bytes_in(bytes_in);
@@ -1918,6 +2003,19 @@ fn handle_com_query(
                                 payload.extend_from_slice(data);
                             }
                             Ok(None) => {
+                                record_query_observability(
+                                    observability,
+                                    session,
+                                    stmt_sql,
+                                    nbe_before,
+                                    "Query",
+                                    t0.elapsed().as_micros() as u64,
+                                    lock_wait_before,
+                                    0,
+                                    0,
+                                    1158,
+                                    connection_id,
+                                );
                                 stream_ok = false;
                                 keep_open = false;
                                 break;
@@ -1960,6 +2058,20 @@ fn handle_com_query(
                                     || configured_read_timeout
                                         .is_some_and(|lim| wait_start.elapsed() >= lim)
                                 {
+                                    let errno = if cancel_guard.is_killed() { 1317 } else { 1158 };
+                                    record_query_observability(
+                                        observability,
+                                        session,
+                                        stmt_sql,
+                                        nbe_before,
+                                        "Query",
+                                        t0.elapsed().as_micros() as u64,
+                                        lock_wait_before,
+                                        0,
+                                        0,
+                                        errno,
+                                        connection_id,
+                                    );
                                     stream_ok = false;
                                     keep_open = false;
                                     break;
@@ -1967,6 +2079,19 @@ fn handle_com_query(
                                 continue;
                             }
                             Err(PacketReadError::Io(_)) => {
+                                record_query_observability(
+                                    observability,
+                                    session,
+                                    stmt_sql,
+                                    nbe_before,
+                                    "Query",
+                                    t0.elapsed().as_micros() as u64,
+                                    lock_wait_before,
+                                    0,
+                                    0,
+                                    1158,
+                                    connection_id,
+                                );
                                 stream_ok = false;
                                 keep_open = false;
                                 break;
@@ -2021,7 +2146,7 @@ fn handle_com_query(
         let nbe_after = session.config().no_backslash_escapes;
         let more_results = exec_res.is_ok()
             && multi_enabled
-            && crate::lexer::take_next_statement(remaining, nbe_after).is_some();
+            && crate::lexer::take_next_statement_for_exec(remaining, nbe_after).is_some();
 
         match exec_res {
             Ok(WireQueryOutput::Exec { affected_rows, .. }) => {

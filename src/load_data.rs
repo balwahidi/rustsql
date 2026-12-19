@@ -19,6 +19,16 @@ pub const DEFAULT_MAX_LOAD_DATA_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum single record/line length accepted while parsing `LOAD DATA` input (4 MiB).
 pub const MAX_LOAD_DATA_RECORD_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum number of fields accepted in a single `LOAD DATA` record.
+pub const MAX_LOAD_DATA_FIELDS_PER_ROW: usize = 4_096;
+
+/// Maximum number of emitted data rows accepted in a single `LOAD DATA` statement.
+pub const MAX_LOAD_DATA_ROWS: usize = 1_000_000;
+
+/// Maximum decoded in-memory byte budget (`row.len() * size_of::<Value>()` plus `Text`/`Bytes`
+/// payload lengths) accepted for a single `LOAD DATA` statement (256 MiB).
+pub const MAX_LOAD_DATA_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
 /// One parsed field value from a `LOAD DATA` input record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadField {
@@ -31,7 +41,6 @@ pub enum LoadField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadDataParseOptions {
     pub fields_terminated_by: Vec<u8>,
-    pub fields_enclosed_by: Option<u8>,
     pub fields_enclosed_char: Option<char>,
     pub fields_escaped_by: Option<char>,
     pub lines_starting_by: Vec<u8>,
@@ -83,9 +92,6 @@ pub fn validate_load_data_options(
             ));
         }
     };
-    let fields_enclosed_by =
-        fields_enclosed_char.and_then(|c| if c.is_ascii() { Some(c as u8) } else { None });
-
     let fields_escaped_char = match stmt.fields_escaped_by.chars().count() {
         0 => None,
         1 => stmt.fields_escaped_by.chars().next(),
@@ -99,7 +105,6 @@ pub fn validate_load_data_options(
 
     Ok(LoadDataParseOptions {
         fields_terminated_by: stmt.fields_terminated_by.as_bytes().to_vec(),
-        fields_enclosed_by,
         fields_enclosed_char,
         fields_escaped_by: fields_escaped_char,
         lines_starting_by: stmt.lines_starting_by.as_bytes().to_vec(),
@@ -197,6 +202,14 @@ pub(crate) fn validate_secure_file_priv_dir(
 /// Validates and reads a server-side `LOAD DATA INFILE` file strictly confined within
 /// `secure_file_priv`, rejecting traversal, symlinks/reparse points, Windows device names/ADS,
 /// drive-relative paths, non-regular files (FIFOs/sockets/devices/dirs), and oversized files.
+///
+/// # Security note (residual intermediate-directory TOCTOU)
+/// Under `#![forbid(unsafe_code)]` with zero OS-bindings crates, Rust's standard library cannot
+/// perform per-component `openat(..., O_NOFOLLOW | O_DIRECTORY)` traversal. Final-component
+/// `O_NOFOLLOW | O_NONBLOCK` prevents following a symlink at the leaf and re-verifies the opened
+/// descriptor via `file.metadata()`, while ancestor symlinks are checked with `symlink_metadata`
+/// and canonical-path equality. Therefore, `--secure-file-priv` and its subdirectories must NOT
+/// be writable by untrusted local users.
 pub fn read_secure_file(
     raw_path: &str,
     secure_file_priv: &Path,
@@ -254,6 +267,11 @@ pub fn read_secure_file(
             "Failed to resolve the server --secure-file-priv directory",
         )
     })?;
+    if !paths_equal_platform(&canonical_base, secure_file_priv) {
+        return Err(SqlError::secure_file_priv_error(
+            "The server --secure-file-priv directory resolution changed",
+        ));
+    }
 
     let candidate = if req_path.is_relative() {
         canonical_base.join(req_path)
@@ -434,14 +452,21 @@ fn match_char_at(bytes: &[u8], pos: usize, ch: char, buf: &mut [u8; 4]) -> Optio
     }
 }
 
-/// Parses `LOAD DATA` input bytes into rows of [`LoadField`] values according to `opts`.
-pub fn parse_load_data_rows(
+/// Streams parsed `LOAD DATA` rows directly to `on_row`, reusing a single per-row field buffer
+/// and enforcing `max_fields_per_row` and `max_rows` bounds to prevent memory amplification.
+pub fn for_each_load_data_row<F>(
     bytes: &[u8],
     opts: &LoadDataParseOptions,
     cancel_flag: Option<&AtomicBool>,
-) -> Result<Vec<Vec<LoadField>>, SqlError> {
+    max_fields_per_row: usize,
+    max_rows: usize,
+    mut on_row: F,
+) -> Result<u64, SqlError>
+where
+    F: FnMut(u64, &mut Vec<LoadField>) -> Result<(), SqlError>,
+{
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(0);
     }
     let field_term = opts.fields_terminated_by.as_slice();
     let line_term = opts.lines_terminated_by.as_slice();
@@ -453,9 +478,10 @@ pub fn parse_load_data_rows(
     let mut enc_buf = [0u8; 4];
     let mut esc_buf = [0u8; 4];
     let mut pos = 0usize;
-    let mut rows = Vec::new();
+    let mut fields = Vec::new();
     let mut line_idx = 0u64;
     let mut skipped_lines = 0u64;
+    let mut emitted_rows = 0u64;
 
     while pos < bytes.len() {
         if line_idx.is_multiple_of(1024) {
@@ -496,8 +522,17 @@ pub fn parse_load_data_rows(
             }
         }
 
-        let mut fields = Vec::new();
+        fields.clear();
         let should_ignore = skipped_lines < opts.ignore_lines;
+        if !should_ignore && emitted_rows >= max_rows as u64 {
+            return Err(SqlError::new(
+                ErrorCategory::LimitExceeded,
+                1153,
+                "42000",
+                format!("LOAD DATA input exceeds maximum of {max_rows} rows"),
+                None,
+            ));
+        }
         loop {
             if pos - record_start > MAX_LOAD_DATA_RECORD_BYTES {
                 return Err(SqlError::new(
@@ -555,7 +590,11 @@ pub fn parse_load_data_rows(
                                 None,
                             ));
                         }
-                        let ch_len = utf8_char_width(bytes[pos]);
+                        let ch_len = if opts.is_binary {
+                            1
+                        } else {
+                            utf8_char_width(bytes[pos])
+                        };
                         if ch_len == 1 {
                             decode_escape_byte(bytes[pos], &mut raw);
                             pos += 1;
@@ -655,7 +694,11 @@ pub fn parse_load_data_rows(
                         }
                         saw_only_escape_null = false;
                         first_token = false;
-                        let ch_len = utf8_char_width(bytes[pos]);
+                        let ch_len = if opts.is_binary {
+                            1
+                        } else {
+                            utf8_char_width(bytes[pos])
+                        };
                         if ch_len == 1 {
                             decode_escape_byte(bytes[pos], &mut raw);
                             pos += 1;
@@ -687,6 +730,15 @@ pub fn parse_load_data_rows(
             };
 
             if !should_ignore {
+                if fields.len() >= max_fields_per_row {
+                    return Err(SqlError::new(
+                        ErrorCategory::LimitExceeded,
+                        1153,
+                        "42000",
+                        format!("LOAD DATA row exceeds maximum of {max_fields_per_row} fields"),
+                        None,
+                    ));
+                }
                 fields.push(field);
             }
             if end_of_line {
@@ -697,11 +749,12 @@ pub fn parse_load_data_rows(
         if should_ignore {
             skipped_lines += 1;
         } else {
-            rows.push(fields);
+            on_row(emitted_rows, &mut fields)?;
+            emitted_rows += 1;
         }
     }
 
-    Ok(rows)
+    Ok(emitted_rows)
 }
 
 #[inline]
@@ -726,7 +779,6 @@ mod tests {
     fn default_opts() -> LoadDataParseOptions {
         LoadDataParseOptions {
             fields_terminated_by: b"\t".to_vec(),
-            fields_enclosed_by: None,
             fields_enclosed_char: None,
             fields_escaped_by: Some('\\'),
             lines_starting_by: Vec::new(),
@@ -736,12 +788,30 @@ mod tests {
         }
     }
 
+    fn collect_rows(
+        bytes: &[u8],
+        opts: &LoadDataParseOptions,
+    ) -> Result<Vec<Vec<LoadField>>, SqlError> {
+        let mut out = Vec::new();
+        for_each_load_data_row(
+            bytes,
+            opts,
+            None,
+            MAX_LOAD_DATA_FIELDS_PER_ROW,
+            MAX_LOAD_DATA_ROWS,
+            |_idx, fields| {
+                out.push(std::mem::take(fields));
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+
     #[test]
     fn tsv_and_csv_escaping_and_nulls() {
-        let rows = parse_load_data_rows(
+        let rows = collect_rows(
             b"1\thello\\tworld\t\\N\n2\t\\Nfoo\tline1\\nline2\n",
             &default_opts(),
-            None,
         )
         .unwrap();
         assert_eq!(rows.len(), 2);
@@ -764,7 +834,6 @@ mod tests {
 
         let csv_opts = LoadDataParseOptions {
             fields_terminated_by: b",".to_vec(),
-            fields_enclosed_by: Some(b'"'),
             fields_enclosed_char: Some('"'),
             fields_escaped_by: Some('\\'),
             lines_starting_by: Vec::new(),
@@ -772,10 +841,9 @@ mod tests {
             ignore_lines: 1,
             is_binary: false,
         };
-        let csv_rows = parse_load_data_rows(
+        let csv_rows = collect_rows(
             b"id,name,note\r\n1,\"Alice, \"\"A\"\"\",\"\\N\"\r\n2,\"multi\r\nline\",\\N\r\n",
             &csv_opts,
-            None,
         )
         .unwrap();
         assert_eq!(csv_rows.len(), 2);
@@ -800,17 +868,39 @@ mod tests {
     #[test]
     fn rejects_invalid_utf8_for_utf8mb4_and_preserves_for_binary() {
         let opts = default_opts();
-        let err = parse_load_data_rows(b"1\t\xff\xfe\n", &opts, None).unwrap_err();
+        let err = collect_rows(b"1\t\xff\xfe\n", &opts).unwrap_err();
         assert_eq!(err.errno, 1300);
 
         let mut bin_opts = opts;
         bin_opts.is_binary = true;
-        let rows = parse_load_data_rows(b"1\t\xff\xfe\n", &bin_opts, None).unwrap();
+        let rows = collect_rows(b"1\t\xff\xfe\n", &bin_opts).unwrap();
         assert_eq!(
             rows[0],
             vec![
                 LoadField::Bytes(b"1".to_vec()),
                 LoadField::Bytes(vec![0xFF, 0xFE]),
+            ]
+        );
+        // Binary charset must escape exactly 1 byte, never swallowing the following `\t`.
+        let esc_rows = collect_rows(b"1\t\\\xC3\tfoo\n", &bin_opts).unwrap();
+        assert_eq!(
+            esc_rows[0],
+            vec![
+                LoadField::Bytes(b"1".to_vec()),
+                LoadField::Bytes(vec![0xC3]),
+                LoadField::Bytes(b"foo".to_vec()),
+            ]
+        );
+        // Enclosed binary escape also consumes exactly 1 byte.
+        let mut bin_enc_opts = bin_opts;
+        bin_enc_opts.fields_enclosed_char = Some('"');
+        let enc_rows = collect_rows(b"1\t\"\\\xC3\"\tbar\n", &bin_enc_opts).unwrap();
+        assert_eq!(
+            enc_rows[0],
+            vec![
+                LoadField::Bytes(b"1".to_vec()),
+                LoadField::Bytes(vec![0xC3]),
+                LoadField::Bytes(b"bar".to_vec()),
             ]
         );
     }
@@ -820,10 +910,20 @@ mod tests {
         let mut opts = default_opts();
         opts.fields_terminated_by = b",".to_vec();
         opts.lines_starting_by = b"ROW:".to_vec();
-        let rows =
-            parse_load_data_rows(b"ignore me\nROW:1,a\ncomment\nROW:2,b", &opts, None).unwrap();
+        let rows = collect_rows(b"ignore me\nROW:1,a\ncomment\nROW:2,b", &opts).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], LoadField::Text("1".into()));
         assert_eq!(rows[1][0], LoadField::Text("2".into()));
+    }
+
+    #[test]
+    fn enforces_field_and_row_bounds() {
+        let opts = default_opts();
+        let err =
+            for_each_load_data_row(b"a\tb\tc\n", &opts, None, 2, 100, |_, _| Ok(())).unwrap_err();
+        assert_eq!((err.errno, err.sqlstate), (1153, "42000"));
+        let err =
+            for_each_load_data_row(b"1\n2\n3\n", &opts, None, 10, 2, |_, _| Ok(())).unwrap_err();
+        assert_eq!((err.errno, err.sqlstate), (1153, "42000"));
     }
 }

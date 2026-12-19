@@ -1986,19 +1986,43 @@ fn hot_backup_and_pitr_restore_catalog_v8_collations_and_mysql84_types() {
     // Non-binary collation equality & secondary unique index lookup work after restore.
     let ci_row = query_rows(
         &mut rs,
-        "SELECT id, code, t, status, flags, yr FROM v8_items WHERE label = 'CAFE'",
+        "SELECT id, code, t, status, flags, yr, mask, ratio FROM v8_items WHERE label = 'CAFE'",
     );
     assert_eq!(ci_row.len(), 1);
     assert_eq!(ci_row[0][0], Value::UInt(18_446_744_073_709_551_610));
     assert_eq!(ci_row[0][1], Value::Text("AB".to_owned()));
+    assert_eq!(
+        ci_row[0][2],
+        Value::Time(12 * 3_600_000_000 + 34 * 60_000_000 + 56_789_000)
+    );
     assert!(matches!(&ci_row[0][3], Value::Enum { label, .. } if label.as_ref() == "active"));
     assert!(matches!(&ci_row[0][4], Value::Set { label, .. } if label.as_ref() == "a,c"));
     assert_eq!(ci_row[0][5], Value::Year(2026));
+    assert_eq!(
+        ci_row[0][6],
+        Value::Bit {
+            value: 0b1010,
+            width: 4
+        }
+    );
+    assert_eq!(ci_row[0][7], Value::Float32(1.5));
     let uni_row = query_rows(
         &mut rs,
-        "SELECT id, label, ratio FROM v8_items WHERE tag = 'uber'",
+        "SELECT id, label, t, mask, ratio FROM v8_items WHERE tag = 'uber'",
     );
     assert_eq!(uni_row.len(), 1);
     assert_eq!(uni_row[0][0], Value::UInt(18_446_744_073_709_551_611));
     assert_eq!(uni_row[0][1], Value::Text("Resume".to_owned()));
+    assert_eq!(
+        uni_row[0][2],
+        Value::Time(-(3_600_000_000 + 2 * 60_000_000 + 3_400_000))
+    );
+    assert_eq!(
+        uni_row[0][3],
+        Value::Bit {
+            value: 0b0101,
+            width: 4
+        }
+    );
+    assert_eq!(uni_row[0][4], Value::Float32(2.25));
 }
