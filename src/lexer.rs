@@ -215,12 +215,12 @@ pub fn is_reserved_keyword(word: &str) -> bool {
 
 /// Numeric MySQL version matching `SERVER_VERSION = "8.4.9"` (`MMmmpp` = 80409) for
 /// executable versioned comments (`/*!NNNNN ... */`).
-const MYSQL_EXEC_COMMENT_VERSION: u32 = 80_409;
+pub(crate) const MYSQL_EXEC_COMMENT_VERSION: u32 = 80_409;
 
 /// Parses an optional 5- or 6-digit MySQL version prefix immediately following `/*!`.
 /// Returns `Some((version, digit_count))` if 5 or 6 ASCII digits are present (not followed by a
 /// 7th digit), or `None` if this is an unversioned `/*! ... */` executable comment.
-fn parse_exec_comment_version(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+pub(crate) fn parse_exec_comment_version(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
     let mut n = 0usize;
     while start + n < bytes.len() && bytes[start + n].is_ascii_digit() && n <= 6 {
         n += 1;
@@ -1052,20 +1052,42 @@ fn is_ident_start_byte(b: u8, rest: &str) -> bool {
     }
 }
 
-/// Splits a multi-statement SQL script into individual statement slices.
+/// Zero-allocation incremental SQL statement scanner sharing exact quote/comment rules with
+/// [`split_statements`].
 ///
-/// Semicolons inside single-quoted strings, backtick-quoted identifiers, `--` line comments,
-/// `#` line comments, and `/* ... */` block comments never split a statement.
-/// Empty statements containing only whitespace and regular comments are omitted; malformed
-/// slices (such as unclosed strings/comments or executable comments) are preserved so the
-/// parser can report structured diagnostics.
-pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
-    let bytes = script.as_bytes();
+/// Returns `Some((stmt, remaining))` for the next `;`-terminated segment (or final non-empty
+/// trailing segment before EOF), or `None` when `remaining` contains only whitespace and regular
+/// comments with no `;`.
+///
+/// When a bare empty `;` (or whitespace/comment-only segment followed by `;`) is encountered,
+/// returns `Some(("", remaining))` so callers such as `COM_QUERY` multi-statement execution can
+/// reject `"SELECT 1;; SELECT 2"` with `1065 Query was empty` while ignoring a single trailing `;`
+/// and preserving standalone `""` / `"/* comment */"` behavior.
+pub fn take_next_statement(remaining: &str, no_backslash_escapes: bool) -> Option<(&str, &str)> {
+    take_next_statement_inner(remaining, no_backslash_escapes, false)
+}
+
+/// Variant of [`take_next_statement`] used by `COM_QUERY` execution so semicolon-terminated
+/// comment-only segments (e.g. `/* comment */;` or `SELECT 1; /* comment */;`) are returned to
+/// the parser (producing `OK` via `Statement::EmptyComment`), while bare `;`, `;;`, and `; SELECT 1`
+/// still return `""` (`1065 Query was empty`).
+pub fn take_next_statement_for_exec(
+    remaining: &str,
+    no_backslash_escapes: bool,
+) -> Option<(&str, &str)> {
+    take_next_statement_inner(remaining, no_backslash_escapes, true)
+}
+
+fn take_next_statement_inner(
+    remaining: &str,
+    no_backslash_escapes: bool,
+    preserve_comment_only: bool,
+) -> Option<(&str, &str)> {
+    let bytes = remaining.as_bytes();
     let len = bytes.len();
-    let mut out = Vec::new();
     let mut i = 0;
-    let mut stmt_start = 0;
     let mut has_content = false;
+    let mut saw_comment = false;
 
     while i < len {
         let b = bytes[i];
@@ -1074,12 +1096,12 @@ pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
                 i += 1;
             }
             b';' => {
-                if has_content {
-                    out.push(script[stmt_start..i].trim());
-                }
-                i += 1;
-                stmt_start = i;
-                has_content = false;
+                let stmt = if has_content || (preserve_comment_only && saw_comment) {
+                    remaining[..i].trim()
+                } else {
+                    ""
+                };
+                return Some((stmt, &remaining[i + 1..]));
             }
             b'\'' => {
                 has_content = true;
@@ -1097,7 +1119,7 @@ pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
                         i += 1;
                         if i < len {
                             // Advance past one full UTF-8 character.
-                            let ch_len = script[i..].chars().next().map_or(1, char::len_utf8);
+                            let ch_len = remaining[i..].chars().next().map_or(1, char::len_utf8);
                             i += ch_len;
                         }
                     } else {
@@ -1122,6 +1144,7 @@ pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
                 }
             }
             b'#' => {
+                saw_comment = true;
                 i += 1;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
@@ -1133,6 +1156,7 @@ pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
                     Some(&next) => next <= 0x20,
                 };
                 if is_comment {
+                    saw_comment = true;
                     i += 2;
                     while i < len && bytes[i] != b'\n' {
                         i += 1;
@@ -1143,6 +1167,7 @@ pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
                 }
             }
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                saw_comment = true;
                 let is_maria_exec = matches!(bytes.get(i + 2), Some(b'M' | b'm'))
                     && bytes.get(i + 3) == Some(&b'!');
                 let is_active_mysql_exec = if bytes.get(i + 2) == Some(&b'!') {
@@ -1174,7 +1199,7 @@ pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
                                 i += 1;
                                 if i < len {
                                     let ch_len =
-                                        script[i..].chars().next().map_or(1, char::len_utf8);
+                                        remaining[i..].chars().next().map_or(1, char::len_utf8);
                                     i += ch_len;
                                 }
                             } else {
@@ -1219,12 +1244,30 @@ pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
     }
 
     if has_content {
-        let tail = script[stmt_start..].trim();
+        let tail = remaining.trim();
         if !tail.is_empty() {
-            out.push(tail);
+            return Some((tail, ""));
         }
     }
+    None
+}
 
+/// Splits a multi-statement SQL script into individual statement slices.
+///
+/// Semicolons inside single-quoted strings, backtick-quoted identifiers, `--` line comments,
+/// `#` line comments, and `/* ... */` block comments never split a statement.
+/// Empty statements containing only whitespace and regular comments are omitted; malformed
+/// slices (such as unclosed strings/comments or executable comments) are preserved so the
+/// parser can report structured diagnostics.
+pub fn split_statements(script: &str, no_backslash_escapes: bool) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut remaining = script;
+    while let Some((stmt, rest)) = take_next_statement(remaining, no_backslash_escapes) {
+        if !stmt.is_empty() {
+            out.push(stmt);
+        }
+        remaining = rest;
+    }
     out
 }
 

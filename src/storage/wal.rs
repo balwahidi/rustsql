@@ -2381,6 +2381,17 @@ pub fn write_file_atomic_replace(
     final_name: &str,
     bytes: &[u8],
 ) -> Result<(), StorageError> {
+    replace_file_before_dir_sync(dir, final_name, bytes)?;
+    sync_dir_best_effort(dir)
+}
+
+/// Callers must sync the directory after publication. Splitting these steps
+/// lets configuration writers restore the old file on a directory sync error.
+pub(crate) fn replace_file_before_dir_sync(
+    dir: &Path,
+    final_name: &str,
+    bytes: &[u8],
+) -> Result<(), StorageError> {
     create_dir_all_durable(dir)?;
     let seq = ARCHIVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut rand_bytes = [0u8; 8];
@@ -2419,7 +2430,6 @@ pub fn write_file_atomic_replace(
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp_path, &final_path)?;
-        sync_dir_best_effort(dir)?;
         Ok(())
     })();
 

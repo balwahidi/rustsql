@@ -1235,6 +1235,53 @@ impl SqlError {
             span,
         )
     }
+
+    // Block N1: LOAD DATA [LOCAL] INFILE, RESET PERSIST, and prepared-statement rejection.
+    pub fn local_infile_disabled() -> Self {
+        Self::new(
+            ErrorCategory::Protocol,
+            3948,
+            "42000",
+            "Loading local data is disabled; this must be enabled on both the client and server sides",
+            None,
+        )
+    }
+
+    pub fn secure_file_priv_error(message: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Auth, 1290, "HY000", message, None)
+    }
+
+    pub fn invalid_field_separator(message: impl Into<String>, span: Option<Span>) -> Self {
+        Self::new(ErrorCategory::Syntax, 1083, "42000", message, span)
+    }
+
+    pub fn unsupported_prepared_stmt() -> Self {
+        Self::new(
+            ErrorCategory::Unsupported,
+            1295,
+            "HY000",
+            "This command is not supported in the prepared statement protocol yet",
+            None,
+        )
+    }
+
+    pub fn variable_does_not_exist(name: &str, span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::InvalidSetting,
+            3615,
+            "HY000",
+            format!("Variable '{name}' does not exist"),
+            span,
+        )
+    }
+
+    pub fn load_data_file_error(message: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Storage, 29, "HY000", message, None)
+    }
+
+    pub fn invalid_utf8_string(message: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::TypeError, 1300, "HY000", message, None)
+    }
 }
 
 impl fmt::Display for SqlError {

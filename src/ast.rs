@@ -206,6 +206,14 @@ pub enum Statement<'a> {
     BackupDatabase {
         output_dir: String,
     },
+    // Block N1: `LOAD DATA [LOW_PRIORITY | CONCURRENT] [LOCAL] INFILE ...`.
+    LoadData(Box<LoadDataStmt<'a>>),
+    // Block N1: `RESET PERSIST [IF EXISTS] [var_name]`.
+    ResetPersist {
+        var_name: Option<Cow<'a, str>>,
+        if_exists: bool,
+        span: Span,
+    },
     // Block Q2: `ANALYZE [NO_WRITE_TO_BINLOG | LOCAL] TABLE t1 [, t2 ...]`.
     AnalyzeTable {
         tables: Vec<QualifiedTable<'a>>,
@@ -261,14 +269,55 @@ pub struct TableLockItem<'a> {
     pub write: bool,
 }
 
-/// Target of a single `SET` variable assignment (`@user_var` or `[SESSION|GLOBAL] sysvar`).
+/// Scope qualifier for a `SET` system variable assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetScope {
+    Session,
+    Global,
+    Persist,
+    PersistOnly,
+}
+
+/// Target of a single `SET` variable assignment (`@user_var` or `[SESSION|GLOBAL|PERSIST|PERSIST_ONLY] sysvar`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAssignmentTarget<'a> {
     UserVar(Cow<'a, str>),
-    SysVar(Cow<'a, str>),
-    /// Block O: `SET GLOBAL var = ...` / `SET @@GLOBAL.var = ...` (only allowed for sysvars
-    /// explicitly supporting the GLOBAL scope; enforced in the executor).
-    SysVarGlobal(Cow<'a, str>),
+    SysVar { name: Cow<'a, str>, scope: SetScope },
+}
+
+/// Duplicate-key policy on `LOAD DATA [LOCAL] INFILE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadDataDuplicateMode {
+    Default,
+    Ignore,
+    Replace,
+}
+
+/// Target binding inside `LOAD DATA ... (col_or_user_var, ...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadDataTarget<'a> {
+    Column(Ident<'a>),
+    UserVar(Cow<'a, str>, Span),
+}
+
+/// Parsed `LOAD DATA [LOW_PRIORITY | CONCURRENT] [LOCAL] INFILE` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadDataStmt<'a> {
+    pub local: bool,
+    pub file_name: String,
+    pub file_name_span: Span,
+    pub duplicate_mode: LoadDataDuplicateMode,
+    pub table: QualifiedTable<'a>,
+    pub charset: Option<Cow<'a, str>>,
+    pub fields_terminated_by: String,
+    pub fields_enclosed_by: String,
+    pub fields_optionally_enclosed: bool,
+    pub fields_escaped_by: String,
+    pub lines_starting_by: String,
+    pub lines_terminated_by: String,
+    pub ignore_lines: u64,
+    pub targets: Vec<LoadDataTarget<'a>>,
+    pub set_assignments: Vec<Assignment<'a>>,
 }
 
 /// Value of a single `SET` variable assignment.
@@ -1064,8 +1113,10 @@ impl SetAssignmentTarget<'_> {
     pub fn into_owned(self) -> SetAssignmentTarget<'static> {
         match self {
             Self::UserVar(s) => SetAssignmentTarget::UserVar(cow_into_owned(s)),
-            Self::SysVar(s) => SetAssignmentTarget::SysVar(cow_into_owned(s)),
-            Self::SysVarGlobal(s) => SetAssignmentTarget::SysVarGlobal(cow_into_owned(s)),
+            Self::SysVar { name, scope } => SetAssignmentTarget::SysVar {
+                name: cow_into_owned(name),
+                scope,
+            },
         }
     }
 }
@@ -1943,6 +1994,45 @@ impl Statement<'_> {
                 span,
             },
             Self::BackupDatabase { output_dir } => Statement::BackupDatabase { output_dir },
+            Self::ResetPersist {
+                var_name,
+                if_exists,
+                span,
+            } => Statement::ResetPersist {
+                var_name: opt_cow_into_owned(var_name),
+                if_exists,
+                span,
+            },
+            Self::LoadData(ld) => Statement::LoadData(Box::new(LoadDataStmt {
+                local: ld.local,
+                file_name: ld.file_name,
+                file_name_span: ld.file_name_span,
+                duplicate_mode: ld.duplicate_mode,
+                table: ld.table.into_owned(),
+                charset: opt_cow_into_owned(ld.charset),
+                fields_terminated_by: ld.fields_terminated_by,
+                fields_enclosed_by: ld.fields_enclosed_by,
+                fields_optionally_enclosed: ld.fields_optionally_enclosed,
+                fields_escaped_by: ld.fields_escaped_by,
+                lines_starting_by: ld.lines_starting_by,
+                lines_terminated_by: ld.lines_terminated_by,
+                ignore_lines: ld.ignore_lines,
+                targets: ld
+                    .targets
+                    .into_iter()
+                    .map(|t| match t {
+                        LoadDataTarget::Column(c) => LoadDataTarget::Column(c.into_owned()),
+                        LoadDataTarget::UserVar(n, s) => {
+                            LoadDataTarget::UserVar(cow_into_owned(n), s)
+                        }
+                    })
+                    .collect(),
+                set_assignments: ld
+                    .set_assignments
+                    .into_iter()
+                    .map(Assignment::into_owned)
+                    .collect(),
+            })),
             Self::AnalyzeTable { tables, local } => Statement::AnalyzeTable {
                 tables: tables.into_iter().map(QualifiedTable::into_owned).collect(),
                 local,
