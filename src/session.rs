@@ -10897,7 +10897,7 @@ impl Session {
         params: &[Value],
         pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
     ) -> Result<InsertOutcome, SqlError> {
-        self.exec_insert_outcome_inner(stmt, params, pre_materialized, false)
+        self.exec_insert_outcome_inner(stmt, params, pre_materialized, None, false)
     }
 
     fn exec_insert_outcome_inner(
@@ -10905,6 +10905,7 @@ impl Session {
         stmt: &InsertStmt<'_>,
         params: &[Value],
         pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
+        load_variables: Option<LoadTriggerVariables>,
         skip_triggers: bool,
     ) -> Result<InsertOutcome, SqlError> {
         if !skip_triggers
@@ -10919,7 +10920,13 @@ impl Session {
                 || (stmt.mode == InsertMode::Replace && resolved.triggers.has_delete())
                 || (!stmt.on_duplicate.is_empty() && resolved.triggers.has_update());
             if needs_trigs {
-                return self.exec_insert_with_triggers(stmt, params, pre_materialized, resolved);
+                return self.exec_insert_with_triggers(
+                    stmt,
+                    params,
+                    pre_materialized,
+                    load_variables,
+                    resolved,
+                );
             }
         }
         let strict_mode = self.config.strict_mode;
@@ -11342,6 +11349,31 @@ impl Session {
         plan: &ValidatedLoadDataPlan,
     ) -> Result<QueryOutput, SqlError> {
         type BuiltLoadRows = (u64, Vec<Vec<Value>>, Vec<WarningEntry>);
+        let mut load_variables = if plan
+            .target_slots
+            .iter()
+            .any(|slot| matches!(slot, LoadDataSlot::UserVar(_)))
+            && self
+                .resolve_dml_target_and_triggers(&stmt.table)?
+                .is_some_and(|target| {
+                    target.triggers.has_insert()
+                        || (plan.insert_mode == InsertMode::Replace && target.triggers.has_delete())
+                }) {
+            let names = plan
+                .target_slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    LoadDataSlot::UserVar(name) => Some(name.clone()),
+                    LoadDataSlot::ColSlot(_) => None,
+                })
+                .collect();
+            Some(LoadTriggerVariables {
+                names,
+                rows: Vec::new(),
+            })
+        } else {
+            None
+        };
         let prev_user_vars = self.user_vars.borrow().clone();
         let build_res: Result<BuiltLoadRows, SqlError> = (|| {
             let mut materialized_rows: Vec<Vec<Value>> = Vec::new();
@@ -11527,23 +11559,29 @@ impl Session {
                         }
                     }
 
-                    let row_bytes = row_vals
-                        .len()
-                        .saturating_mul(std::mem::size_of::<Value>())
-                        .saturating_add(
-                            row_vals
-                                .iter()
-                                .map(|v| match v {
-                                    Value::Text(s) => s.len(),
-                                    Value::Json(s) => s.len(),
-                                    Value::Enum { label, .. } | Value::Set { label, .. } => {
-                                        label.len()
-                                    }
-                                    Value::Bytes(b) => b.len(),
-                                    _ => 0,
-                                })
-                                .fold(0usize, usize::saturating_add),
-                        );
+                    let row_vars = load_variables.as_ref().map(|input| {
+                        let vars = self.user_vars.borrow();
+                        input
+                            .names
+                            .iter()
+                            .map(|name| vars.get(name).cloned().unwrap_or(Value::Null))
+                            .collect::<Vec<_>>()
+                    });
+                    let row_bytes = row_vals.iter().chain(row_vars.iter().flatten()).fold(
+                        0usize,
+                        |bytes, value| {
+                            let payload = match value {
+                                Value::Text(s) => s.len(),
+                                Value::Json(s) => s.len(),
+                                Value::Enum { label, .. } | Value::Set { label, .. } => label.len(),
+                                Value::Bytes(b) => b.len(),
+                                _ => 0,
+                            };
+                            bytes
+                                .saturating_add(std::mem::size_of::<Value>())
+                                .saturating_add(payload)
+                        },
+                    );
                     decoded_bytes = decoded_bytes
                         .checked_add(row_bytes)
                         .filter(|&b| b <= crate::load_data::MAX_LOAD_DATA_DECODED_BYTES)
@@ -11561,6 +11599,9 @@ impl Session {
                         })?;
 
                     materialized_rows.push(row_vals);
+                    if let (Some(input), Some(vars)) = (&mut load_variables, row_vars) {
+                        input.rows.push(vars);
+                    }
                     Ok(())
                 },
             )?;
@@ -11604,10 +11645,12 @@ impl Session {
             on_duplicate: Vec::new(),
         };
 
-        let outcome = match self.exec_insert_outcome(
+        let outcome = match self.exec_insert_outcome_inner(
             &synth_insert,
             &[],
             Some((col_count, materialized_rows)),
+            load_variables,
+            false,
         ) {
             Ok(o) => o,
             Err(err) => {
@@ -14211,6 +14254,11 @@ fn apply_sysvar_assignment(
 enum LoadDataSlot {
     ColSlot(usize),
     UserVar(String),
+}
+
+struct LoadTriggerVariables {
+    names: Vec<String>,
+    rows: Vec<Vec<Value>>,
 }
 
 #[derive(Debug)]
@@ -40745,7 +40793,7 @@ impl Session {
         let res = f(self);
         match res {
             Ok(val) => {
-                if started_implicit {
+                if started_implicit && self.autocommit {
                     self.commit_active_tx()?;
                 }
                 Ok(val)
@@ -40807,6 +40855,7 @@ impl Session {
         let prev_db = self.config.database.clone();
         let prev_strict = self.config.strict_mode;
         let prev_no_bs = self.config.no_backslash_escapes;
+        let prev_collation = self.config.collation_connection.clone();
         let prev_last_insert_id = self.last_insert_id;
         let prev_last_ok_insert_id = self.last_ok_insert_id;
         let prev_trigger_ctx = self.active_trigger_ctx.take();
@@ -40828,6 +40877,9 @@ impl Session {
                         self.config.current_host = def_host;
                     }
                     self.config.database = Some(target_db.to_owned());
+                    self.config
+                        .collation_connection
+                        .clone_from(&trig.collation_connection);
                     self.config.strict_mode = trig.sql_mode.contains("STRICT_TRANS_TABLES")
                         || trig.sql_mode.contains("STRICT_ALL_TABLES");
                     self.config.no_backslash_escapes =
@@ -40854,6 +40906,7 @@ impl Session {
         self.config.database = prev_db;
         self.config.strict_mode = prev_strict;
         self.config.no_backslash_escapes = prev_no_bs;
+        self.config.collation_connection = prev_collation;
         self.last_insert_id = prev_last_insert_id;
         self.last_ok_insert_id = prev_last_ok_insert_id;
         self.active_trigger_ctx = prev_trigger_ctx;
@@ -41143,6 +41196,91 @@ impl Session {
         Ok((row, omitted_no_default))
     }
 
+    fn lock_trigger_insert_candidate(
+        &mut self,
+        table_id: u32,
+        schema: &TableSchema,
+        candidate: &[Value],
+        pk: Option<&[u8]>,
+    ) -> Result<(), SqlError> {
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return Ok(());
+        };
+        let ActiveTxState::Concurrent(tx) =
+            &mut self.active_tx.as_mut().expect("trigger transaction").state
+        else {
+            unreachable!("shared trigger transaction");
+        };
+        let timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
+        let mut keys = Vec::new();
+        if let Some(pk) = pk {
+            keys.push(LockKey::PrimaryRow {
+                table_id,
+                key: pk.to_vec(),
+            });
+        }
+        for (pos, idx) in schema
+            .indexes
+            .iter()
+            .enumerate()
+            .filter(|(_, idx)| idx.unique)
+        {
+            let (key, is_null) =
+                encode_index_prefix_for_def(schema, idx, candidate).map_err(SqlError::from)?;
+            if !is_null {
+                keys.push(LockKey::UniqueKey {
+                    table_id,
+                    index_id: pos as u32,
+                    key,
+                });
+            }
+        }
+        keys.sort_unstable_by(lock_key_cmp);
+        for key in keys {
+            acquire_tx_lock_mode(
+                tx,
+                sc,
+                key,
+                LockMode::Exclusive,
+                timeout,
+                self.cancel_flag.as_deref(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn lock_trigger_conflicting_rows(
+        &mut self,
+        table_id: u32,
+        rows: &[KeyedRow],
+    ) -> Result<(), SqlError> {
+        let CatalogBackend::Shared(sc) = &self.catalog else {
+            return Ok(());
+        };
+        let ActiveTxState::Concurrent(tx) =
+            &mut self.active_tx.as_mut().expect("trigger transaction").state
+        else {
+            unreachable!("shared trigger transaction");
+        };
+        let timeout = Duration::from_millis(self.config.lock_wait_timeout_ms);
+        let mut keys: Vec<_> = rows.iter().map(|(key, _)| key).collect();
+        keys.sort_unstable();
+        for key in keys {
+            acquire_tx_lock_mode(
+                tx,
+                sc,
+                LockKey::PrimaryRow {
+                    table_id,
+                    key: key.clone(),
+                },
+                LockMode::Exclusive,
+                timeout,
+                self.cancel_flag.as_deref(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn probe_insert_conflicts_in_active_tx(
         &mut self,
         storage_key: &str,
@@ -41150,7 +41288,41 @@ impl Session {
         schema: &TableSchema,
         candidate_row: &[Value],
     ) -> Result<Vec<KeyedRow>, SqlError> {
-        let maybe_pk = encode_raw_pk(schema, candidate_row).map_err(SqlError::from)?;
+        let generate_pk = schema.auto_increment_index().is_some_and(|i| {
+            schema.pk_cols().contains(&i)
+                && (matches!(candidate_row[i], Value::Null)
+                    || (!self.config.no_auto_value_on_zero && candidate_row[i].as_u64() == Some(0)))
+        });
+        let maybe_pk = if generate_pk {
+            None
+        } else {
+            encode_raw_pk(schema, candidate_row).map_err(SqlError::from)?
+        };
+        self.lock_trigger_insert_candidate(table_id, schema, candidate_row, maybe_pk.as_deref())?;
+        let conflicts = self.read_trigger_insert_conflicts(
+            storage_key,
+            table_id,
+            schema,
+            candidate_row,
+            &maybe_pk,
+        )?;
+        if conflicts.is_empty() || !matches!(self.catalog, CatalogBackend::Shared(_)) {
+            return Ok(conflicts);
+        }
+        self.lock_trigger_conflicting_rows(table_id, &conflicts)?;
+        // Resolve again after any row-lock wait so UPDATE expressions and
+        // trigger OLD values observe the latest version.
+        self.read_trigger_insert_conflicts(storage_key, table_id, schema, candidate_row, &maybe_pk)
+    }
+
+    fn read_trigger_insert_conflicts(
+        &mut self,
+        storage_key: &str,
+        table_id: u32,
+        schema: &TableSchema,
+        candidate_row: &[Value],
+        maybe_pk: &Option<Vec<u8>>,
+    ) -> Result<Vec<KeyedRow>, SqlError> {
         let mut conflicts: Vec<KeyedRow> = Vec::new();
         let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
         match &mut self.catalog {
@@ -41161,7 +41333,7 @@ impl Session {
                     else {
                         unreachable!();
                     };
-                    if let Some(ref pk_bytes) = maybe_pk
+                    if let Some(pk_bytes) = maybe_pk
                         && let Some((ck, row)) = store
                             .get_keyed_row_by_pk_in_tx(Some(overlay), storage_key, pk_bytes)
                             .map_err(SqlError::from)?
@@ -41214,7 +41386,7 @@ impl Session {
                         unreachable!();
                     };
                     let table = tables.get(storage_key).expect("validated table");
-                    if let Some(ref pk_bytes) = maybe_pk
+                    if let Some(pk_bytes) = maybe_pk
                         && let Some((ck, row)) = table.get_keyed_by_pk(pk_bytes)
                         && seen_keys.insert(ck.clone())
                     {
@@ -41270,7 +41442,7 @@ impl Session {
                     &tx.write_buf,
                 )?;
                 let by_ck: HashMap<Vec<u8>, Vec<Value>> = all_rows.into_iter().collect();
-                if let Some(ref pk_bytes) = maybe_pk
+                if let Some(pk_bytes) = maybe_pk
                     && let Some(row) = by_ck.get(pk_bytes)
                     && seen_keys.insert(pk_bytes.clone())
                 {
@@ -42071,6 +42243,7 @@ impl Session {
             &synth,
             &[],
             Some((col_count, vec![non_gen_vals])),
+            None,
             true,
         );
         self.active_trigger_ctx = prev_ctx;
@@ -42110,6 +42283,7 @@ impl Session {
         stmt: &InsertStmt<'_>,
         params: &[Value],
         pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
+        load_variables: Option<LoadTriggerVariables>,
         resolved: ResolvedDmlTriggerTarget,
     ) -> Result<InsertOutcome, SqlError> {
         let mut owned_stmt: Option<InsertStmt<'static>> = None;
@@ -42175,6 +42349,17 @@ impl Session {
                         out
                     }
                     InsertSource::Query(query) => {
+                        if let Some(col) = target_indices
+                            .iter()
+                            .map(|&i| &schema.columns[i])
+                            .find(|c| c.is_generated())
+                        {
+                            return Err(SqlError::generated_col_value_not_allowed(
+                                &col.name,
+                                &schema.name,
+                                Some(eff_stmt.table.span()),
+                            ));
+                        }
                         let QueryOutput::Rows { columns, rows } =
                             sess.exec_query_body_for_trigger(query, params)?
                         else {
@@ -42216,7 +42401,18 @@ impl Session {
                 let mut first_auto_id: Option<u64> = None;
                 let mut ok_insert_id = 0u64;
                 let mut warnings = Vec::new();
-                for vals in raw_rows {
+                for (idx, vals) in raw_rows.into_iter().enumerate() {
+                    if let Some(input) = &load_variables {
+                        // LOAD DATA sets file variables before each row fires its triggers.
+                        let mut vars = sess.user_vars.borrow_mut();
+                        vars.extend(
+                            input
+                                .names
+                                .iter()
+                                .cloned()
+                                .zip(input.rows[idx].iter().cloned()),
+                        );
+                    }
                     let (mut new_row, mut omitted_no_default) =
                         sess.build_initial_trigger_insert_row(&schema, &target_indices, vals)?;
                     if !trigs.before_insert.is_empty() {

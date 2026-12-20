@@ -2218,3 +2218,250 @@ fn m1_r2_exact_case_rename_nonstrict_defaults_insert_ids_definer_and_multi_dml()
     );
     exec_ok(&mut s_holder, "ROLLBACK");
 }
+
+#[test]
+fn review_stress_trigger_atomicity_across_backends_and_reopen() {
+    const ROWS: i32 = 1024;
+    let verify = |s: &mut Session| {
+        assert_eq!(
+            query_scalar(s, "SELECT COUNT(*) FROM shipments"),
+            Value::BigInt(i64::from(ROWS))
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT COUNT(*) FROM dispatch"),
+            Value::BigInt(i64::from(ROWS))
+        );
+        let expected = (0..ROWS)
+            .map(|i| {
+                vec![
+                    Value::Int(i),
+                    Value::Int((i + 5) * 3),
+                    Value::Int(i),
+                    Value::Int((i + 5) * 3),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            query_rows(
+                s,
+                "SELECT s.id,s.computed,d.id,d.total FROM shipments s JOIN dispatch d ON s.id=d.id ORDER BY s.id"
+            ),
+            expected
+        );
+        assert_eq!(
+            query_scalar(
+                s,
+                "SELECT COUNT(*) FROM shipments WHERE MATCH(body) AGAINST('+quantum +shipment' IN BOOLEAN MODE)"
+            ),
+            Value::BigInt(i64::from(ROWS))
+        );
+        s.with_catalog_mut(|cat| cat.verify_integrity().map_err(rustsql::SqlError::from))
+            .unwrap();
+    };
+    for backend in ALL_BACKENDS {
+        let dir = TempDirGuard::new(&format!("review_trigger_bulk_{backend:?}"));
+        let mut s = match backend {
+            Backend::InMemory => Session::new(),
+            Backend::Persistent => Session::open(dir.path()).unwrap(),
+            Backend::ConcurrentInMemory => {
+                Session::with_shared_catalog(SessionConfig::default(), SharedCatalog::new())
+            }
+            Backend::ConcurrentPersistent => Session::with_shared_catalog(
+                SessionConfig::default(),
+                SharedCatalog::open(dir.path()).unwrap(),
+            ),
+        };
+        exec_ok(
+            &mut s,
+            "CREATE TABLE shipments (id INT PRIMARY KEY, n INT, body TEXT, computed INT AS (n*3) STORED, FULLTEXT KEY ft (body))",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE dispatch (id INT PRIMARY KEY, total INT)",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TRIGGER b BEFORE INSERT ON shipments FOR EACH ROW BEGIN SET NEW.n=NEW.n+5; SET NEW.body=CONCAT(NEW.body,' quantum'); END",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TRIGGER a AFTER INSERT ON shipments FOR EACH ROW BEGIN INSERT INTO dispatch VALUES (NEW.id, NEW.computed); IF NEW.n < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='shipment rejected'; END IF; END",
+        );
+        for start in (0..ROWS).step_by(32) {
+            let batch = (start..start + 32)
+                .map(|i| format!("({i},{i},'shipment route')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            exec_ok(
+                &mut s,
+                &format!("INSERT INTO shipments(id,n,body) VALUES {batch}"),
+            );
+        }
+        let bad = (ROWS..ROWS + 32)
+            .map(|i| {
+                format!(
+                    "({i},{},'shipment route')",
+                    if i == ROWS + 31 { -10 } else { i }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_err_code(
+            &mut s,
+            &format!("INSERT INTO shipments(id,n,body) VALUES {bad}"),
+            1644,
+        );
+        verify(&mut s);
+        s.flush().unwrap();
+        drop(s);
+        if matches!(backend, Backend::Persistent | Backend::ConcurrentPersistent) {
+            let mut reopened = Session::open(dir.path()).unwrap();
+            verify(&mut reopened);
+            assert_eq!(
+                query_scalar(
+                    &mut reopened,
+                    "SELECT COUNT(*) FROM information_schema.triggers WHERE event_object_table='shipments'"
+                ),
+                Value::BigInt(2)
+            );
+        }
+    }
+}
+
+#[test]
+fn review_first_trigger_write_respects_autocommit_off() {
+    let failures = std::cell::RefCell::new(Vec::new());
+    for_all_backends("review_autocommit", |s, backend| {
+        exec_ok(s, "CREATE TABLE src (id INT PRIMARY KEY)");
+        exec_ok(s, "CREATE TABLE audit (id INT PRIMARY KEY)");
+        exec_ok(
+            s,
+            "CREATE TRIGGER log_insert AFTER INSERT ON src FOR EACH ROW INSERT INTO audit VALUES (NEW.id)",
+        );
+        exec_ok(s, "SET autocommit=0");
+        exec_ok(s, "INSERT INTO src VALUES (1)");
+        exec_ok(s, "ROLLBACK");
+        exec_ok(s, "SET autocommit=1");
+        let rows = (
+            query_scalar(s, "SELECT COUNT(*) FROM src"),
+            query_scalar(s, "SELECT COUNT(*) FROM audit"),
+        );
+        if rows != (Value::BigInt(0), Value::BigInt(0)) {
+            failures.borrow_mut().push((backend, rows));
+        }
+    });
+    assert!(
+        failures.borrow().is_empty(),
+        "first trigger DML survived rollback: {:?}",
+        failures.borrow()
+    );
+}
+
+#[test]
+fn review_load_data_trigger_observes_each_records_user_variable() {
+    let dir = TempDirGuard::new("review_load_vars");
+    fs::write(dir.path().join("rows.csv"), "1,alpha\n2,beta\n3,gamma\n").unwrap();
+    let config = ServerConfig::new(0, "root", "pw", "default").with_secure_file_priv(dir.path());
+    let mut s = Session::new()
+        .with_runtime_config(RuntimeConfig::from_server_config(&config, None, None).unwrap());
+    exec_ok(
+        &mut s,
+        "CREATE TABLE docs (id INT PRIMARY KEY, payload VARCHAR(32))",
+    );
+    exec_ok(
+        &mut s,
+        "CREATE TRIGGER b BEFORE INSERT ON docs FOR EACH ROW SET NEW.payload = @row_payload",
+    );
+    exec_ok(
+        &mut s,
+        "LOAD DATA INFILE 'rows.csv' INTO TABLE docs FIELDS TERMINATED BY ',' (id,@row_payload)",
+    );
+    assert_eq!(
+        query_rows(&mut s, "SELECT payload FROM docs ORDER BY id"),
+        ["alpha", "beta", "gamma"]
+            .map(|v| vec![Value::Text(v.into())])
+            .to_vec()
+    );
+}
+
+#[test]
+fn review_stress_trigger_upsert_serializes_same_row() {
+    let dir = TempDirGuard::new("review_trigger_upsert");
+    let sc = SharedCatalog::open(dir.path()).unwrap();
+    let mut main = Session::with_shared_catalog(SessionConfig::default(), sc.clone());
+    exec_ok(&mut main, "CREATE TABLE hits (id INT PRIMARY KEY, n INT)");
+    exec_ok(&mut main, "INSERT INTO hits VALUES (1,0)");
+    let control = review_upsert_same_row(&sc, &mut main);
+    assert_eq!(control, Value::Int(600), "trigger-free control");
+    exec_ok(&mut main, "UPDATE hits SET n=0 WHERE id=1");
+    exec_ok(
+        &mut main,
+        "CREATE TRIGGER count_update AFTER UPDATE ON hits FOR EACH ROW SET @observed=NEW.n",
+    );
+    assert_eq!(
+        review_upsert_same_row(&sc, &mut main),
+        Value::Int(600),
+        "committed triggered upserts lost increments"
+    );
+}
+
+fn review_upsert_same_row(sc: &SharedCatalog, main: &mut Session) -> Value {
+    let go = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        let go = &go;
+        for _ in 0..6 {
+            let catalog = sc.clone();
+            scope.spawn(move || {
+                let mut worker = Session::with_shared_catalog(
+                    SessionConfig {
+                        lock_wait_timeout_ms: 2_000,
+                        ..SessionConfig::default()
+                    },
+                    catalog,
+                );
+                go.wait();
+                for _ in 0..100 {
+                    let mut success = false;
+                    for _ in 0..15 {
+                        match worker.execute_one(
+                            "INSERT INTO hits VALUES (1,1) ON DUPLICATE KEY UPDATE n=n+1",
+                        ) {
+                            Ok(_) => {
+                                success = true;
+                                break;
+                            }
+                            Err(e) if matches!(e.errno, 1205 | 1213) => std::thread::yield_now(),
+                            Err(e) => panic!("unexpected upsert error {e:?}"),
+                        }
+                    }
+                    assert!(success, "upsert exceeded retry budget");
+                }
+            });
+        }
+    });
+    query_scalar(main, "SELECT n FROM hits")
+}
+
+#[test]
+fn review_trigger_uses_saved_collation() {
+    let failures = std::cell::RefCell::new(Vec::new());
+    for_all_backends("review_trigger_collation", |s, backend| {
+        exec_ok(s, "CREATE TABLE samples (id INT PRIMARY KEY,n INT)");
+        exec_ok(s, "SET NAMES utf8mb4 COLLATE utf8mb4_bin");
+        exec_ok(
+            s,
+            "CREATE TRIGGER choose_value BEFORE INSERT ON samples FOR EACH ROW BEGIN IF 'A' = 'a' THEN SET NEW.n = 99; END IF; END",
+        );
+        exec_ok(s, "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+        exec_ok(s, "INSERT INTO samples VALUES (1,10)");
+        let n = query_scalar(s, "SELECT n FROM samples");
+        if n != Value::Int(10) {
+            failures.borrow_mut().push((backend, n));
+        }
+    });
+    assert!(
+        failures.borrow().is_empty(),
+        "trigger inherited caller collation: {:?}",
+        failures.borrow()
+    );
+}
