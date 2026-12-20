@@ -473,12 +473,26 @@ impl SqlError {
     }
 
     pub fn access_denied(user: &str, using_password: bool) -> Self {
+        Self::access_denied_for_host(user, "127.0.0.1", using_password)
+    }
+
+    pub fn access_denied_for_host(user: &str, host: &str, using_password: bool) -> Self {
         let pw_flag = if using_password { "YES" } else { "NO" };
         Self::new(
             ErrorCategory::Auth,
             1045,
             "28000",
-            format!("Access denied for user '{user}'@'127.0.0.1' (using password: {pw_flag})"),
+            format!("Access denied for user '{user}'@'{host}' (using password: {pw_flag})"),
+            None,
+        )
+    }
+
+    pub fn secure_transport_required() -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            3159,
+            "HY000",
+            "Connections using insecure transport are prohibited while --tls-require-client-cert is ON.",
             None,
         )
     }
@@ -572,6 +586,17 @@ impl SqlError {
             1227,
             "42000",
             "Access denied; you need (at least one of) the SUPER privilege(s) for this operation",
+            span,
+        )
+    }
+
+    /// MySQL 8.4 `1227 / 42000` — replication status inspection without `REPLICATION CLIENT` or `SUPER`.
+    pub fn replication_client_privilege_required(span: Option<Span>) -> Self {
+        Self::new(
+            ErrorCategory::Auth,
+            1227,
+            "42000",
+            "Access denied; you need (at least one of) the SUPER, REPLICATION CLIENT privilege(s) for this operation",
             span,
         )
     }
@@ -686,12 +711,36 @@ impl SqlError {
 
     // Stage 7: privilege / prepared statement / cancellation / account errors.
     pub fn command_denied(command: &str, user: &str, target: &str) -> Self {
+        Self::command_denied_for_host(command, user, "127.0.0.1", target)
+    }
+
+    pub fn command_denied_for_host(command: &str, user: &str, host: &str, target: &str) -> Self {
         let message = if target.is_empty() {
-            format!("{command} command denied to user '{user}'@'127.0.0.1'")
+            format!("{command} command denied to user '{user}'@'{host}'")
         } else {
-            format!("{command} command denied to user '{user}'@'127.0.0.1' for table '{target}'")
+            format!("{command} command denied to user '{user}'@'{host}' for table '{target}'")
         };
         Self::new(ErrorCategory::Auth, 1142, "42000", message, None)
+    }
+
+    pub fn table_locked_read_only(table: &str) -> Self {
+        Self::new(
+            ErrorCategory::LockTimeout,
+            1099,
+            "HY000",
+            format!("Table '{table}' was locked with a READ lock and can't be updated"),
+            None,
+        )
+    }
+
+    pub fn table_not_locked(table: &str) -> Self {
+        Self::new(
+            ErrorCategory::LockTimeout,
+            1100,
+            "HY000",
+            format!("Table '{table}' was not locked with LOCK TABLES"),
+            None,
+        )
     }
 
     pub fn unknown_stmt_handler(stmt_id: u32) -> Self {

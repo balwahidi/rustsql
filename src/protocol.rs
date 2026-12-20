@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,11 +9,11 @@ use rustls::{ServerConfig as RustlsServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::auth::{AccountStore, CancelRegistry};
+use crate::auth::{AccountStore, CancelRegistry, ClientCertInfo};
 use crate::binary_proto::{
     COM_RESET_CONNECTION, COM_STMT_CLOSE, COM_STMT_EXECUTE, COM_STMT_PREPARE, COM_STMT_RESET,
     DEFAULT_MAX_PREPARED_STMTS, PreparedStmtStore, decode_stmt_execute_full,
-    write_binary_resultset, write_stmt_prepare_response,
+    extract_peer_client_cert_info, write_binary_resultset, write_stmt_prepare_response,
 };
 use crate::catalog::SharedCatalog;
 use crate::collation::Collation;
@@ -1585,6 +1585,13 @@ impl ConnStream {
         }
     }
 
+    fn peer_client_cert_info(&self) -> Option<ClientCertInfo> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(tls) => extract_peer_client_cert_info(&tls.conn),
+        }
+    }
+
     fn shutdown_write_and_drain(&mut self) {
         let mut scratch = [0u8; 1024];
         match self {
@@ -1665,6 +1672,7 @@ fn flush_wire_buf(
 /// Context passed into `serve_connection` for one accepted TCP client.
 pub struct ConnectionContext {
     pub connection_id: u32,
+    pub peer_ip: IpAddr,
     pub peer_addr: String,
     pub server_port: u16,
     pub database: String,
@@ -1673,6 +1681,7 @@ pub struct ConnectionContext {
     pub catalog: SharedCatalog,
     pub telemetry: ServerTelemetry,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
+    pub require_secure_transport: bool,
     pub cancel_registry: CancelRegistry,
     pub max_execution_time_ms: Option<u64>,
     /// Block O: server-wide observability registry shared across all connections.
@@ -2470,6 +2479,37 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         }
     }
 
+    if ctx.require_secure_transport && !tls_active {
+        let err = SqlError::secure_transport_required();
+        let client_capabilities = if payload.len() >= 4 {
+            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+        } else {
+            0
+        };
+        ctx.telemetry.record_connection(ConnectionTelemetry {
+            connection_id: ctx.connection_id,
+            username: String::new(),
+            auth_plugin_sent: None,
+            database_requested: None,
+            offered_capabilities: offered_caps,
+            client_capabilities,
+            negotiated_capabilities: 0,
+            authenticated: false,
+            tls_active: false,
+            rejection_reason: Some(err.message.clone()),
+            startup_queries: Vec::new(),
+        });
+        send_terminal_err(
+            &mut conn,
+            last_seq.wrapping_add(1),
+            err.errno,
+            &err.sqlstate,
+            &err.message,
+            &ctx.observability,
+        );
+        return;
+    }
+
     // 3. Parse and validate capabilities.
     let resp = match parse_handshake_response_with_ssl(&payload, tls_active) {
         Ok(r) => r,
@@ -2575,11 +2615,23 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
     };
 
     // 5. Constant-time caching_sha2_password fast-auth verification via AccountStore (stage2 only).
-    let Some(authed_user) = ctx
-        .accounts
-        .authenticate(&resp.username, &nonce, &auth_response)
-    else {
-        let err = SqlError::access_denied(&resp.username, !auth_response.is_empty());
+    // Extract peer client cert info AFTER reading decrypted HandshakeResponse41 / AuthSwitchReply
+    // so TLS 1.3 post-handshake client certificate messages have completed.
+    let client_cert_info = conn.peer_client_cert_info();
+    let client_cert_verified = client_cert_info.is_some();
+    let Some(authed_user) = ctx.accounts.authenticate_connection(
+        &resp.username,
+        ctx.peer_ip,
+        &nonce,
+        &auth_response,
+        tls_active,
+        client_cert_info.as_ref(),
+    ) else {
+        let err = SqlError::access_denied_for_host(
+            &resp.username,
+            &ctx.peer_ip.to_string(),
+            !auth_response.is_empty(),
+        );
         ctx.observability.record_auth_failure();
         conn_metrics.mark_connect_err_recorded();
         ctx.telemetry.record_connection(ConnectionTelemetry {
@@ -2762,6 +2814,9 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         port: ctx.server_port,
         current_user: Some(authed_user.username),
         current_host: authed_user.host,
+        peer_host: ctx.peer_ip.to_string(),
+        tls_active,
+        client_cert_verified,
         max_execution_time_ms: (rt_snap.max_execution_time_ms > 0)
             .then_some(rt_snap.max_execution_time_ms),
         lock_wait_timeout_ms: rt_snap.innodb_lock_wait_timeout_secs.saturating_mul(1_000),

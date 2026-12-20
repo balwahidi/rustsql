@@ -15,6 +15,7 @@ use crate::storage::format::{
 };
 use crate::storage::lock_mgr::{
     ActiveLockSnapshot, LockManagerMetrics, LockWaitSnapshot, RowLockManager, SchemaLock,
+    TableLockManager,
 };
 use crate::storage::mvcc::{
     BeforeImage, MvccMetrics, MvccVersionStore, RowMutation, TxWriteBuffer,
@@ -3834,11 +3835,12 @@ pub struct ConcurrencyMetrics {
 
 /// Thread-safe handle to a shared `Catalog` (in-memory or persistent) across concurrent sessions.
 ///
-/// Obeys the strict Stage 6 + Block R2 global lock hierarchy:
-/// `L_backup (hot_backup_lock) -> L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> L2 (inner) -> L2.5 (mvcc) / L3 (wal::state) -> L4 (wal::io; BackupWalTap::inner is a leaf under L4)`.
+/// Obeys the strict Stage 6 + Block R2 + Block N2 global lock hierarchy:
+/// `L_backup (hot_backup_lock) -> L_table (table_lock_mgr) -> L0 (schema_lock) -> L1 (lock_mgr) -> L1.5 (checkpoint_gate) -> L2 (inner) -> L2.5 (mvcc) / L3 (wal::state) -> L4 (wal::io; BackupWalTap::inner is a leaf under L4)`.
 #[derive(Debug, Clone)]
 pub struct SharedCatalog {
     inner: Arc<Mutex<Catalog>>,
+    table_lock_mgr: Arc<TableLockManager>,
     schema_lock: Arc<SchemaLock>,
     checkpoint_gate: Arc<SchemaLock>,
     write_gate: Arc<WriteGate>,
@@ -3897,6 +3899,7 @@ impl SharedCatalog {
             };
         Self {
             inner: Arc::new(Mutex::new(catalog)),
+            table_lock_mgr: Arc::new(TableLockManager::new()),
             schema_lock: Arc::new(SchemaLock::new()),
             checkpoint_gate: Arc::new(SchemaLock::new()),
             write_gate,
@@ -4011,6 +4014,10 @@ impl SharedCatalog {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn table_lock_mgr(&self) -> &Arc<TableLockManager> {
+        &self.table_lock_mgr
     }
 
     pub fn schema_lock(&self) -> &Arc<SchemaLock> {
