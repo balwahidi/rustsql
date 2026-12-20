@@ -19251,7 +19251,7 @@ pub(crate) fn validate_index_key_parts(
     Ok((parts, col_indices))
 }
 
-fn validate_generated_col_ast(col: &ColumnDefAst<'_>) -> Result<(), SqlError> {
+pub(crate) fn validate_generated_col_ast(col: &ColumnDefAst<'_>) -> Result<(), SqlError> {
     let Some(ref g) = col.generated else {
         return Ok(());
     };
@@ -19312,7 +19312,7 @@ fn stored_gen_pk_depending_on_cols(
     None
 }
 
-fn validate_all_generated_columns(
+pub(crate) fn validate_all_generated_columns(
     schema: &TableSchema,
     span: Option<Span>,
 ) -> Result<(), SqlError> {
@@ -20220,7 +20220,7 @@ fn format_index_key_display(schema: &TableSchema, idx: &IndexDef, row: &[Value])
     }
 }
 
-fn validate_unique_backfill_rows(
+pub(crate) fn validate_unique_backfill_rows(
     schema: &TableSchema,
     index: &IndexDef,
     rows: &[Vec<Value>],
@@ -21389,12 +21389,8 @@ pub(crate) fn plan_modify_or_change_column(
     Ok((new_schema, new_rows, next_ai, rename_pair))
 }
 
-/// Validates that migrating `old_schema` -> `new_schema` with `new_rows` does not orphan any
-/// Validates in `O((N + M) log M)` that migrating `old_schema` -> `new_schema` with `new_rows`
-/// does not orphan any affected outgoing foreign keys on `new_schema` (newly added inline
-/// `REFERENCES`, or outgoing FKs referencing the modified column when its type changed) or any
-/// incoming child foreign keys referencing `old_schema` when the modified parent column's type
-/// changed (`Findings #3, #5, #6`).
+/// Check foreign keys that may change during a column rewrite, including
+/// recomputed generated keys.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_alter_modify_fk_integrity<F>(
     old_schema: &TableSchema,
@@ -21413,21 +21409,26 @@ where
     let Some((col_idx, old_col)) = old_schema.find_column(old_col_name) else {
         return Ok(());
     };
-    let type_changed = old_col.col_type != new_schema.columns[col_idx].col_type
-        || old_col.collation != new_schema.columns[col_idx].collation
-        || old_col.enum_values != new_schema.columns[col_idx].enum_values;
+    let new_col = &new_schema.columns[col_idx];
+    let conversion_changed = old_col.col_type != new_col.col_type
+        || old_col.collation != new_col.collation
+        || old_col.temporal_fsp != new_col.temporal_fsp
+        || old_col.enum_values != new_col.enum_values
+        || old_col.generated != new_col.generated;
+    // Check generated keys conservatively, including chains of dependent columns.
+    let affected = |i: usize| {
+        (i == col_idx && conversion_changed)
+            || old_schema.columns[i].is_generated()
+            || new_schema.columns[i].is_generated()
+    };
     let old_fk_count = old_schema.foreign_keys.len();
     let target_storage_key = encode_storage_table_key(target_db, &old_schema.name, eff_default);
 
     let mut row_cache: HashMap<String, Vec<Vec<Value>>> = HashMap::new();
 
-    // 1. Outgoing FKs on `new_schema`: only check newly added inline FKs or existing outgoing FKs
-    //    that involve the modified column when its type changed.
+    // Outgoing and self-referencing keys must hold on the rewritten rows.
     for (fk_idx, fk) in new_schema.foreign_keys.iter().enumerate() {
         let is_new_fk = fk_idx >= old_fk_count;
-        if !is_new_fk && !(type_changed && fk.columns.contains(&col_idx)) {
-            continue;
-        }
         let parent_db = fk.ref_db.as_deref().unwrap_or(target_db);
         let parent_match = find_table_in_all(all_tables, parent_db, &fk.ref_table, eff_default);
         let is_self = parent_match
@@ -21436,6 +21437,16 @@ where
                 parent_db.eq_ignore_ascii_case(target_db)
                     && fk.ref_table.eq_ignore_ascii_case(&new_schema.name)
             });
+        let child_changed = fk.columns.iter().copied().any(affected);
+        let self_parent_changed = is_self
+            && fk.ref_columns.iter().any(|name| {
+                new_schema
+                    .find_column(name)
+                    .is_some_and(|(i, _)| affected(i))
+            });
+        if !(is_new_fk || child_changed || self_parent_changed) {
+            continue;
+        }
         let (parent_key, parent_schema): (&str, &TableSchema) = if is_self {
             (target_storage_key.as_str(), new_schema)
         } else if let Some((pk, s)) = parent_match {
@@ -21491,11 +21502,7 @@ where
         }
     }
 
-    // 2. Incoming FKs from other tables referencing `(target_db, old_schema.name, old_col_name)`:
-    //    only needed when the modified column's type changed (otherwise stored values are unchanged).
-    if !type_changed {
-        return Ok(());
-    }
+    // Incoming keys must find their parents after the rewrite.
     for (other_key, other) in all_tables {
         if other_key == &target_storage_key {
             continue;
@@ -21515,7 +21522,7 @@ where
             if !fk
                 .ref_columns
                 .iter()
-                .any(|rc| rc.eq_ignore_ascii_case(old_col_name))
+                .any(|rc| old_schema.find_column(rc).is_some_and(|(i, _)| affected(i)))
             {
                 continue;
             }

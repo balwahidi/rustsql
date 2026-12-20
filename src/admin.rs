@@ -1944,7 +1944,12 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     }
                 }
                 let has_default = default_val.is_some() || col_def.default_current_timestamp;
-                if row_count > 0 && col_def.not_null && !has_default && !col_def.auto_increment {
+                if row_count > 0
+                    && col_def.not_null
+                    && !has_default
+                    && !col_def.auto_increment
+                    && !col_def.is_generated()
+                {
                     precheck_errors.push(format!(
                     "Cannot add NOT NULL column '{col_name}' without DEFAULT to non-empty table '{sim_table}' ({row_count} existing rows)"
                 ));
@@ -1976,6 +1981,42 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     backfill
                 ));
                 }
+                let mut generated_rows = None;
+                if col_def.is_generated() && precheck_errors.is_empty() {
+                    let mut prospective = sim_schema.clone();
+                    let position = prospective.columns.len();
+                    prospective.columns.push(col_def.clone());
+                    let rebuilt = (|| -> Result<Vec<Vec<Value>>, SqlError> {
+                        crate::session::validate_generated_col_ast(col_ast)?;
+                        crate::session::validate_all_generated_columns(
+                            &prospective,
+                            Some(col_ast.name.span),
+                        )?;
+                        let mut rows = sim_rows.clone();
+                        for row in &mut rows {
+                            row.push(Value::Null);
+                            crate::exec::compute_generated_columns(
+                                &prospective,
+                                row,
+                                config.strict_mode,
+                            )?;
+                        }
+                        if col_ast.unique {
+                            let index =
+                                IndexDef::plain(col_name.to_owned(), vec![position], true, 0);
+                            crate::session::validate_unique_backfill_rows(
+                                &prospective,
+                                &index,
+                                &rows,
+                            )?;
+                        }
+                        Ok(rows)
+                    })();
+                    match rebuilt {
+                        Ok(rows) => generated_rows = Some(rows),
+                        Err(err) => precheck_errors.push(err.message),
+                    }
+                }
                 let inline_fk_ast = col_ast.references.as_ref().map(|inline_ref| ForeignKeyAst {
                     name: None,
                     columns: vec![col_ast.name.clone()],
@@ -1986,6 +2027,15 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     span: inline_ref.span,
                 });
                 if let Some(ref fk_ast) = inline_fk_ast {
+                    let check_values: Vec<&Value> = if let Some(rows) = &generated_rows {
+                        rows.iter()
+                            .map(|row| &row[sim_schema.columns.len()])
+                            .collect()
+                    } else if row_count > 0 && !col_def.is_generated() {
+                        vec![&backfill]
+                    } else {
+                        Vec::new()
+                    };
                     preview_check_fk(
                         catalog,
                         &sim_all_tables,
@@ -1996,17 +2046,23 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                         &sim_schema,
                         Some(&col_def),
                         fk_ast,
-                        if row_count > 0 { Some(&backfill) } else { None },
+                        &check_values,
                         &mut precheck_errors,
                     )?;
                 }
 
-                let mut est_bytes = 0u64;
-                for row in &sim_rows {
-                    let mut r2 = row.clone();
-                    r2.push(backfill.clone());
-                    est_bytes = est_bytes.saturating_add(encode_row(&r2).len() as u64);
-                }
+                let est_bytes = if let Some(rows) = &generated_rows {
+                    rows.iter().map(|row| encode_row(row).len() as u64).sum()
+                } else {
+                    sim_rows
+                        .iter()
+                        .map(|row| {
+                            let mut expanded = row.clone();
+                            expanded.push(backfill.clone());
+                            encode_row(&expanded).len() as u64
+                        })
+                        .sum()
+                };
                 if precheck_errors.is_empty() {
                     let new_col_idx = sim_schema.columns.len();
                     sim_schema.columns.push(col_def.clone());
@@ -2051,7 +2107,9 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                             expr_sql: chk.expr_sql.as_ref().to_owned(),
                         });
                     }
-                    if col_def.auto_increment {
+                    if let Some(rows) = generated_rows {
+                        sim_rows = rows;
+                    } else if col_def.auto_increment {
                         for (idx, row) in sim_rows.iter_mut().enumerate() {
                             let seq = (idx as i64) + 1;
                             let v = match col_def.col_type {
@@ -2621,7 +2679,7 @@ pub fn preview_alter(catalog: &mut Catalog, sql: &str) -> Result<MigrationPrevie
                     &sim_schema,
                     None,
                     fk_ast,
-                    None,
+                    &[],
                     &mut precheck_errors,
                 )?;
                 if precheck_errors.is_empty()
@@ -3319,7 +3377,7 @@ fn preview_check_fk(
     schema: &TableSchema,
     new_col: Option<&ColumnDef>,
     fk_ast: &ForeignKeyAst<'_>,
-    backfill_check: Option<&Value>,
+    backfill_check: &[&Value],
     precheck_errors: &mut Vec<String>,
 ) -> Result<(), SqlError> {
     if let Some(ref ident) = fk_ast.name
@@ -3381,21 +3439,36 @@ fn preview_check_fk(
         }
         pcol_indices.push(pcol_idx);
     }
-    if let Some(bf) = backfill_check
-        && !matches!(bf, Value::Null)
-        && pcol_indices.len() == 1
-    {
+    if !backfill_check.is_empty() && pcol_indices.len() == 1 {
         let pcol_idx = pcol_indices[0];
         let parent_rows = if parent_key == sim_table_key {
             sim_rows.to_vec()
         } else {
             scan_catalog_table_rows(catalog, parent_key)?
         };
-        if !parent_rows.iter().any(|r| r[pcol_idx] == *bf) {
-            precheck_errors.push(format!(
-                "Backfill default value '{bf}' does not exist in parent '{}.{}'",
-                parent_schema.name, parent_schema.columns[pcol_idx].name
-            ));
+        let col = &parent_schema.columns[pcol_idx];
+        let keys = parent_rows
+            .iter()
+            .map(|row| {
+                let mut key = Vec::new();
+                crate::storage::format::encode_index_col(&mut key, col, &row[pcol_idx])?;
+                Ok(key)
+            })
+            .collect::<Result<std::collections::HashSet<_>, StorageError>>()?;
+        for &value in backfill_check {
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let mut key = Vec::new();
+            if crate::storage::format::encode_index_col(&mut key, col, value).is_err()
+                || !keys.contains(&key)
+            {
+                precheck_errors.push(format!(
+                    "Backfill value '{value}' does not exist in parent '{}.{}'",
+                    parent_schema.name, col.name
+                ));
+                break;
+            }
         }
     }
     Ok(())

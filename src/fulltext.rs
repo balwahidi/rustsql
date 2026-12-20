@@ -1097,20 +1097,22 @@ where
     let mut exp_counts: BTreeMap<String, u32> = BTreeMap::new();
     for (loc, _) in ranked.into_iter().take(QUERY_EXPANSION_TOP_DOCS) {
         cancel_check()?;
-        let row_opt = if let Some(ov) = overlay
-            && let Some(entry) = ov.delta.get(&loc)
-        {
-            entry.as_ref().map(|(r, _)| r.clone())
-        } else {
-            fetch_base_row(kv, &loc)?
+        let tokenized;
+        let doc = match overlay.and_then(|ov| ov.delta.get(&loc)) {
+            Some(Some((_, doc))) => doc,
+            Some(None) => continue,
+            None => {
+                let Some(row) = fetch_base_row(kv, &loc)? else {
+                    continue;
+                };
+                tokenized = tokenize_row_doc(idx, &row, loc.len());
+                &tokenized
+            }
         };
-        if let Some(row) = row_opt {
-            let doc = tokenize_row_doc(idx, &row, loc.len());
-            for (tok, tf) in doc.term_freqs {
-                if !base_terms.contains_key(&tok) {
-                    let slot = exp_counts.entry(tok).or_insert(0);
-                    *slot = slot.saturating_add(tf);
-                }
+        for (token, &freq) in &doc.term_freqs {
+            if !base_terms.contains_key(token) {
+                let slot = exp_counts.entry(token.clone()).or_insert(0);
+                *slot = slot.saturating_add(freq);
             }
         }
     }
@@ -1497,6 +1499,32 @@ mod tests {
         // Single-row BM25 score must be strictly > 0.
         let nl = eval_natural_language(&mut tree, None, "rustacean").unwrap();
         assert!(nl.get(&vec![2]).copied().unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn query_expansion_reuses_tokens_for_synthetic_mvcc_locators() {
+        let (_, idx) = sample_schema();
+        let mut tree: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let related = vec![Value::Int(1), Value::Text("nebula".to_owned()), Value::Null];
+        insert_doc(&mut tree, &idx, &[1], &related).unwrap();
+
+        let mut synthetic = vec![0xff; 1540];
+        synthetic[1] = 1;
+        let seed = vec![
+            Value::Int(2),
+            Value::Text("quantum nebula".to_owned()),
+            Value::Null,
+        ];
+        let overlay = FtMvccOverlay::from_raw_delta_with_loc_len(
+            &idx,
+            BTreeMap::from([(synthetic, Some(seed))]),
+            Some(8),
+        );
+        let results = eval_query_expansion(&mut tree, Some(&overlay), &idx, "quantum", |_, loc| {
+            Ok((loc == [1]).then(|| related.clone()))
+        })
+        .unwrap();
+        assert!(results.contains_key(&[1][..]));
     }
 
     #[test]
