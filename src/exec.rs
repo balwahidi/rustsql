@@ -19152,6 +19152,11 @@ fn plan_base_table(
     plan_base_table_at(bt, 0, where_expr, scope, needed_cols, ctx, params)
 }
 
+/// Character truncation can move a value out of its collation equivalence class.
+fn prefix_supports_lookup(prefix_len: Option<u32>, collation: Collation) -> bool {
+    prefix_len.is_none() || collation.is_binary()
+}
+
 fn plan_base_table_at(
     bt: &BoundTable,
     table_idx: usize,
@@ -19622,7 +19627,14 @@ fn plan_base_table_at(
                 }
             };
 
-        for part in &idx.key_parts {
+        let supports_lookup = |part: &IndexKeyPart| match part {
+            IndexKeyPart::Column {
+                col_idx,
+                prefix_len,
+            } => prefix_supports_lookup(*prefix_len, bt.schema.columns[*col_idx].collation),
+            IndexKeyPart::Expr { .. } => true,
+        };
+        for part in idx.key_parts.iter().take_while(|p| supports_lookup(p)) {
             let (constraint, col_type, coll, prefix_len) = lookup_part_constraint(part);
             match constraint {
                 Some(ColConstraint::Eq(val)) => {
@@ -19652,8 +19664,9 @@ fn plan_base_table_at(
         }
 
         // Check if the key part immediately following the equality prefix has a range/IN/LIKE predicate!
-        let next_col_range = if !stopped_on_prefix && eq_cols < idx.key_parts.len() {
-            let next_part = &idx.key_parts[eq_cols];
+        let next_col_range = if !stopped_on_prefix
+            && let Some(next_part) = idx.key_parts.get(eq_cols).filter(|p| supports_lookup(p))
+        {
             let (next_constraint, next_type, next_coll, next_prefix_len) =
                 lookup_part_constraint(next_part);
             let is_pfx = next_prefix_len.is_some();
@@ -19680,6 +19693,9 @@ fn plan_base_table_at(
                             });
                         }
                     }
+                    // Different SQL IN values can share the same encoded prefix.
+                    ranges.sort_unstable_by(|a, b| a.start.cmp(&b.start));
+                    ranges.dedup_by(|a, b| a.start == b.start);
                     if ranges.is_empty() {
                         None
                     } else {
@@ -20343,6 +20359,9 @@ fn plan_join_step<'a>(
                 else {
                     break;
                 };
+                if !prefix_supports_lookup(*prefix_len, bt.schema.columns[*col_idx].collation) {
+                    break;
+                }
                 if let Some((src, lbl, from_on)) = eq_sources.get(col_idx) {
                     key_sources.push(src.clone());
                     ref_labels.push(lbl.clone());
@@ -40100,7 +40119,13 @@ pub(crate) fn canonical_expr_key(expr: &Expr<'_>, table_name: &str) -> Option<St
                 out.push_str("col:");
                 out.push_str(&column.name.to_ascii_lowercase());
             }
-            ExprKind::UnaryPos(e) => return write_key(e, table_name, out),
+            ExprKind::UnaryPos(e) => {
+                out.push_str("pos(");
+                if !write_key(e, table_name, out) {
+                    return false;
+                }
+                out.push(')');
+            }
             ExprKind::UnaryNeg(e) => {
                 out.push_str("neg(");
                 if !write_key(e, table_name, out) {
@@ -41211,7 +41236,8 @@ pub(crate) fn eval_index_expr_value(
     let synth = ColumnDef {
         name: expr_sql.to_owned(),
         col_type: inferred_type,
-        temporal_fsp: 0,
+        // Evaluation already applied declared column or CAST precision.
+        temporal_fsp: 6,
         not_null: false,
         primary_key: false,
         auto_increment: false,

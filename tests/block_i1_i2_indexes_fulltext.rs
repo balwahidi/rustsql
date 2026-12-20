@@ -2661,3 +2661,254 @@ fn round2_audit_regressions() {
         );
     }
 }
+
+#[test]
+fn review_stress_generated_fulltext_mutation_and_reopen() {
+    let (dirs, sessions) = make_all_backends("review_postings");
+    fn check(s: &mut Session, label: &str) {
+        let expected = (0..2048)
+            .filter(|i| i % 5 == 1 || i % 5 == 3)
+            .map(|i| {
+                vec![
+                    Value::Int(i),
+                    Value::Int(if i % 5 == 1 { i * 3 + 21 } else { i * 3 }),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let actual = query_rows(
+            s,
+            "SELECT id,multiplied FROM docs WHERE MATCH(body) AGAINST('+quantum +catalog' IN BOOLEAN MODE) ORDER BY id",
+        );
+        assert_eq!(
+            actual, expected,
+            "search membership and generated value in {label}"
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT COUNT(*) FROM docs WHERE ABS(n)=28"),
+            Value::BigInt(2)
+        );
+        assert_eq!(
+            query_scalar(s, "SELECT COUNT(*) FROM docs WHERE code LIKE 'prefix000%'"),
+            Value::BigInt(8)
+        );
+        s.with_catalog_mut(|cat| cat.verify_integrity().map_err(rustsql::SqlError::from))
+            .unwrap();
+    }
+    for (label, mut s) in sessions {
+        exec_ok(
+            &mut s,
+            "CREATE TABLE docs (id INT PRIMARY KEY,n INT NOT NULL, code VARCHAR(30) COLLATE utf8mb4_bin, body TEXT, multiplied INT AS (n*3) STORED, KEY kn ((ABS(n))), KEY kc (code(10)), FULLTEXT KEY ft (body))",
+        );
+        for start in (0..2048).step_by(48) {
+            let batch = (start..(start + 48).min(2048))
+                .map(|i| {
+                    let body = if i % 5 == 0 || i % 5 == 3 {
+                        "quantum catalog stable"
+                    } else {
+                        "classic journal stable"
+                    };
+                    format!("({i},{i},'prefix{i:04}','{body}')")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            exec_ok(
+                &mut s,
+                &format!("INSERT INTO docs(id,n,code,body) VALUES {batch}"),
+            );
+        }
+        for i in 0..2048 {
+            match i % 5 {
+                0 => {
+                    exec_ok(&mut s, &format!("DELETE FROM docs WHERE id={i}"));
+                }
+                1 => {
+                    exec_ok(
+                        &mut s,
+                        &format!(
+                            "UPDATE docs SET n=n+7, body='quantum catalog replacement' WHERE id={i}"
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+        exec_ok(&mut s, "BEGIN");
+        exec_ok(
+            &mut s,
+            "UPDATE docs SET body='taxonomy transient' WHERE id BETWEEN 10 AND 70",
+        );
+        exec_ok(&mut s, "ROLLBACK");
+        check(&mut s, label);
+        s.flush().unwrap();
+    }
+    for dir in dirs {
+        let mut reopened = Session::open(dir.path()).unwrap();
+        check(&mut reopened, "reopened");
+    }
+}
+
+#[test]
+fn review_accent_insensitive_prefix_index_matches_full_scan() {
+    let (_dirs, sessions) = make_all_backends("review_prefix_parity");
+    let mut mismatches = Vec::new();
+    for (label, mut s) in sessions {
+        exec_ok(
+            &mut s,
+            "CREATE TABLE indexed (id INT PRIMARY KEY,s VARCHAR(24) COLLATE utf8mb4_0900_ai_ci, KEY ks(s(2)))",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE scanned (id INT PRIMARY KEY,s VARCHAR(24) COLLATE utf8mb4_0900_ai_ci)",
+        );
+        for name in ["indexed", "scanned"] {
+            exec_ok(
+                &mut s,
+                &format!("INSERT INTO {name} VALUES (1,'ab'),(2,'a\u{301}b')"),
+            );
+        }
+        let oracle = query_rows(&mut s, "SELECT id FROM scanned WHERE s='ab' ORDER BY id");
+        assert_eq!(oracle, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+        let indexed = query_rows(&mut s, "SELECT id FROM indexed WHERE s='ab' ORDER BY id");
+        if indexed != oracle {
+            mismatches.push((label, indexed, oracle));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "indexed vs scan mismatches: {mismatches:?}"
+    );
+}
+
+#[test]
+fn review_prefix_index_in_does_not_repeat_rows() {
+    let (_dirs, sessions) = make_all_backends("review_prefix_in");
+    let mut bad = Vec::new();
+    for (label, mut s) in sessions {
+        exec_ok(
+            &mut s,
+            "CREATE TABLE samples (id INT PRIMARY KEY,s VARCHAR(24) COLLATE utf8mb4_bin, KEY ks(s(2)))",
+        );
+        exec_ok(
+            &mut s,
+            "INSERT INTO samples VALUES (1,'alpha'),(2,'alpine'),(3,'also'),(4,'beta')",
+        );
+        let rows = query_rows(
+            &mut s,
+            "SELECT id FROM samples WHERE s IN ('alpha','alpine') ORDER BY id",
+        );
+        if rows != vec![vec![Value::Int(1)], vec![Value::Int(2)]] {
+            bad.push((label, rows));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "IN returned repeated or incorrect rows: {bad:?}"
+    );
+}
+#[test]
+fn review_generated_key_ddl_preserves_existing_references() {
+    let (_dirs, sessions) = make_all_backends("review_generated_fk");
+    let mut broken = Vec::new();
+    for (label, mut s) in sessions {
+        exec_ok(
+            &mut s,
+            "CREATE TABLE parents (id INT PRIMARY KEY,k INT AS (id+1) STORED, UNIQUE KEY uk(k))",
+        );
+        exec_ok(
+            &mut s,
+            "CREATE TABLE children (id INT PRIMARY KEY,k INT, FOREIGN KEY(k) REFERENCES parents(k))",
+        );
+        exec_ok(&mut s, "INSERT INTO parents(id) VALUES (1)");
+        exec_ok(&mut s, "INSERT INTO children VALUES (1,2)");
+        let ddl = s.execute_one("ALTER TABLE parents MODIFY COLUMN k INT AS (id+2) STORED");
+        let orphan = query_scalar(
+            &mut s,
+            "SELECT COUNT(*) FROM children c LEFT JOIN parents p ON c.k=p.k WHERE p.id IS NULL",
+        );
+        if orphan != Value::BigInt(0) {
+            broken.push((label, ddl.is_ok(), orphan));
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "ALTER left orphaned children: {broken:?}"
+    );
+}
+
+#[test]
+fn review_functional_index_preserves_time_fraction() {
+    let (_dirs, sessions) = make_all_backends("review_temporal_index");
+    let mut bad = Vec::new();
+    for (label, mut s) in sessions {
+        exec_ok(
+            &mut s,
+            "CREATE TABLE elapsed (id INT PRIMARY KEY, v VARCHAR(24), UNIQUE KEY u ((CAST(v AS TIME(6)))))",
+        );
+        exec_ok(&mut s, "INSERT INTO elapsed VALUES (1,'01:02:03.101001')");
+        match s.execute_one("INSERT INTO elapsed VALUES (2,'01:02:03.202002')") {
+            Ok(_) => {
+                let found = query_rows(
+                    &mut s,
+                    "SELECT id FROM elapsed WHERE CAST(v AS TIME(6))=CAST('01:02:03.202002' AS TIME(6))",
+                );
+                if found != vec![vec![Value::Int(2)]] {
+                    bad.push(format!("{label}: {found:?}"));
+                }
+            }
+            Err(e) => bad.push(format!("{label}: {}", e.errno)),
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "fractional functional key mismatch: {bad:?}"
+    );
+}
+
+#[test]
+fn migrate_preview_checks_actual_generated_backfill() {
+    let mut s = Session::new();
+    exec_ok(&mut s, "CREATE TABLE src (id INT PRIMARY KEY, n INT)");
+    exec_ok(&mut s, "INSERT INTO src VALUES (1, 4), (2, 4)");
+    let allowed = "ALTER TABLE src ADD COLUMN scaled INT AS (n * 2) STORED NOT NULL";
+    let duplicate = "ALTER TABLE src ADD COLUMN constant_value INT AS (n + 1) STORED UNIQUE";
+    let preview_ok = s
+        .with_catalog_mut(|c| rustsql::admin::preview_alter(c, allowed))
+        .unwrap();
+    assert!(preview_ok.safe_to_execute, "{preview_ok:?}");
+    assert_eq!(preview_ok.affected_rows, 2);
+    let preview_conflict = s
+        .with_catalog_mut(|c| rustsql::admin::preview_alter(c, duplicate))
+        .unwrap();
+    assert!(!preview_conflict.safe_to_execute, "{preview_conflict:?}");
+    assert_err_code(&mut s, duplicate, 1062);
+    exec_ok(&mut s, allowed);
+    assert_eq!(
+        query_rows(&mut s, "SELECT scaled FROM src ORDER BY id"),
+        vec![vec![Value::Int(8)]; 2]
+    );
+}
+
+#[test]
+fn functional_index_does_not_equate_enum_labels_and_ordinals() {
+    let (_dirs, sessions) = make_all_backends("enum_index_ordinal");
+    for (label, mut s) in sessions {
+        exec_ok(
+            &mut s,
+            "CREATE TABLE orders (id INT PRIMARY KEY, state ENUM('new','closed'), KEY label_idx ((CONCAT(state,''))))",
+        );
+        exec_ok(&mut s, "INSERT INTO orders VALUES (1,'new'), (2,'closed')");
+        assert_eq!(
+            query_rows(&mut s, "SELECT id FROM orders WHERE CONCAT(+state,'')='1'"),
+            vec![vec![Value::Int(1)]],
+            "{label}"
+        );
+        assert_eq!(
+            query_rows(
+                &mut s,
+                "SELECT id FROM orders WHERE CONCAT(state,'')='closed'"
+            ),
+            vec![vec![Value::Int(2)]],
+            "{label}"
+        );
+    }
+}
