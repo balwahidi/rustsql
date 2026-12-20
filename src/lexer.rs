@@ -277,6 +277,10 @@ impl<'a> Lexer<'a> {
         self.exec_comment_start.is_some()
     }
 
+    pub(crate) fn exec_comment_offset(&self) -> Option<usize> {
+        self.exec_comment_start.map(|span| span.start)
+    }
+
     pub fn no_backslash_escapes(&self) -> bool {
         self.no_backslash_escapes
     }

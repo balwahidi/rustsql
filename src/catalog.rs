@@ -758,9 +758,22 @@ impl TriggerDef {
         } else {
             ""
         };
+        let definer = if self
+            .sql_mode
+            .split(',')
+            .any(|mode| mode.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
+        {
+            let (user, host) = Self::parse_definer(&self.definer);
+            format!(
+                "'{}'@'{}'",
+                user.replace('\'', "''"),
+                host.replace('\'', "''")
+            )
+        } else {
+            self.definer.clone()
+        };
         format!(
-            "CREATE DEFINER={} TRIGGER {} {} {} ON {} FOR EACH ROW {}{body_sep}",
-            self.definer,
+            "CREATE DEFINER={definer} TRIGGER {} {} {} ON {} FOR EACH ROW {}{body_sep}",
             quote_ident(&self.name),
             self.timing.as_sql_str(),
             self.event.as_sql_str(),

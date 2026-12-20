@@ -2465,3 +2465,72 @@ fn review_trigger_uses_saved_collation() {
         failures.borrow()
     );
 }
+
+#[test]
+fn trigger_dump_preserves_creation_mode_and_collation() {
+    for_all_backends("trigger_dump_mode", |source, _| {
+        exec_ok(
+            source,
+            "CREATE TABLE mode_samples (id INT PRIMARY KEY, label VARCHAR(60))",
+        );
+        exec_ok(
+            source,
+            "SET SESSION sql_mode='STRICT_ALL_TABLES,NO_BACKSLASH_ESCAPES'",
+        );
+        exec_ok(source, "SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci");
+        exec_ok(
+            source,
+            r"CREATE TRIGGER save_literal BEFORE INSERT ON mode_samples FOR EACH ROW
+            BEGIN IF 'A' = 'a' THEN SET NEW.label = 'one\n\two\'; END IF; END",
+        );
+        let dump = source.with_catalog_mut(export_logical_sql).unwrap();
+        assert!(rustsql::check_import_sql(&dump).ok, "{dump}");
+        let mut restored = Session::new();
+        import_logical_sql(&mut restored, &dump).unwrap();
+        assert!(!restored.config().no_backslash_escapes);
+        assert_eq!(restored.config().collation_connection, "utf8mb4_bin");
+        exec_ok(
+            &mut restored,
+            "INSERT INTO mode_samples VALUES (1, 'different')",
+        );
+        assert_eq!(
+            query_scalar(&mut restored, "SELECT label FROM mode_samples"),
+            Value::Text(r"one\n\two\".to_owned())
+        );
+    });
+}
+
+#[test]
+fn trigger_body_with_executable_comments_survives_dump_and_reparse() {
+    for (id, statement) in [
+        (
+            1,
+            "CREATE TRIGGER at_end BEFORE INSERT ON commented FOR EACH ROW SET NEW.n = /*!50003 11 */",
+        ),
+        (
+            2,
+            "CREATE TRIGGER at_start BEFORE INSERT ON commented FOR EACH ROW /*!50003 SET NEW.n = */ 12",
+        ),
+        (
+            3,
+            "/*!50003 CREATE TRIGGER whole BEFORE INSERT ON commented FOR EACH ROW SET NEW.n = 13 */",
+        ),
+    ] {
+        let mut source = Session::new();
+        exec_ok(
+            &mut source,
+            "CREATE TABLE commented (id INT PRIMARY KEY, n INT)",
+        );
+        exec_ok(&mut source, statement);
+        let dump = source.with_catalog_mut(export_logical_sql).unwrap();
+        let mut restored = Session::new();
+        import_logical_sql(&mut restored, &dump).unwrap();
+        for session in [&mut source, &mut restored] {
+            exec_ok(session, &format!("INSERT INTO commented VALUES ({id},0)"));
+            assert_eq!(
+                query_scalar(session, "SELECT n FROM commented"),
+                Value::Int(id + 10)
+            );
+        }
+    }
+}

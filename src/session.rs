@@ -13938,6 +13938,57 @@ fn parse_long_query_time_us(val: &ResolvedSetVal, span: Span) -> Result<Option<u
     }
 }
 
+pub(crate) fn apply_session_sql_mode(
+    cfg: &mut SessionConfig,
+    mode: Option<&str>,
+    span: Span,
+) -> Result<(), SqlError> {
+    if let Some(mode) = mode {
+        let mut has_strict_all = false;
+        let mut no_backslash_escapes = false;
+        let mut no_auto_value_on_zero = false;
+        for raw in mode.split(',') {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if token.eq_ignore_ascii_case("STRICT_ALL_TABLES") {
+                has_strict_all = true;
+            } else if token.eq_ignore_ascii_case("NO_ENGINE_SUBSTITUTION") {
+                // Always active.
+            } else if token.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES") {
+                no_backslash_escapes = true;
+            } else if token.eq_ignore_ascii_case("NO_AUTO_VALUE_ON_ZERO") {
+                no_auto_value_on_zero = true;
+            } else {
+                return Err(SqlError::invalid_setting(
+                    "sql_mode",
+                    mode,
+                    &format!("unsupported sql_mode token '{token}'"),
+                    Some(span),
+                ));
+            }
+        }
+        if !has_strict_all {
+            return Err(SqlError::invalid_setting(
+                "sql_mode",
+                mode,
+                "STRICT_ALL_TABLES is required and cannot be disabled",
+                Some(span),
+            ));
+        }
+        cfg.strict_mode = true;
+        cfg.no_backslash_escapes = no_backslash_escapes;
+        cfg.no_auto_value_on_zero = no_auto_value_on_zero;
+        Ok(())
+    } else {
+        cfg.strict_mode = true;
+        cfg.no_backslash_escapes = false;
+        cfg.no_auto_value_on_zero = false;
+        Ok(())
+    }
+}
+
 fn apply_sysvar_assignment(
     cfg: &mut SessionConfig,
     autocommit: &mut bool,
@@ -13948,50 +13999,9 @@ fn apply_sysvar_assignment(
     let lower = var_name.to_ascii_lowercase();
     match lower.as_str() {
         "sql_mode" => match val {
-            ResolvedSetVal::Default => {
-                cfg.strict_mode = true;
-                cfg.no_backslash_escapes = false;
-                cfg.no_auto_value_on_zero = false;
-                Ok(())
-            }
+            ResolvedSetVal::Default => apply_session_sql_mode(cfg, None, span),
             ResolvedSetVal::Val(Value::Text(mode)) | ResolvedSetVal::Ident(mode) => {
-                let mut has_strict_all = false;
-                let mut no_backslash_escapes = false;
-                let mut no_auto_value_on_zero = false;
-                for raw in mode.split(',') {
-                    let token = raw.trim();
-                    if token.is_empty() {
-                        continue;
-                    }
-                    if token.eq_ignore_ascii_case("STRICT_ALL_TABLES") {
-                        has_strict_all = true;
-                    } else if token.eq_ignore_ascii_case("NO_ENGINE_SUBSTITUTION") {
-                        // Always active.
-                    } else if token.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES") {
-                        no_backslash_escapes = true;
-                    } else if token.eq_ignore_ascii_case("NO_AUTO_VALUE_ON_ZERO") {
-                        no_auto_value_on_zero = true;
-                    } else {
-                        return Err(SqlError::invalid_setting(
-                            "sql_mode",
-                            mode,
-                            &format!("unsupported sql_mode token '{token}'"),
-                            Some(span),
-                        ));
-                    }
-                }
-                if !has_strict_all {
-                    return Err(SqlError::invalid_setting(
-                        "sql_mode",
-                        mode,
-                        "STRICT_ALL_TABLES is required and cannot be disabled",
-                        Some(span),
-                    ));
-                }
-                cfg.strict_mode = true;
-                cfg.no_backslash_escapes = no_backslash_escapes;
-                cfg.no_auto_value_on_zero = no_auto_value_on_zero;
-                Ok(())
+                apply_session_sql_mode(cfg, Some(mode), span)
             }
             _ => Err(SqlError::invalid_setting(
                 "sql_mode",

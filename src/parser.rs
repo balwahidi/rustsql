@@ -132,6 +132,8 @@ struct Parser<'a> {
     current: Token<'a>,
     peeked: Option<Token<'a>>,
     last_token_end: usize,
+    current_exec_comment: Option<usize>,
+    last_token_exec_comment: Option<usize>,
     max_nesting: usize,
     depth: usize,
     next_placeholder: usize,
@@ -142,6 +144,8 @@ impl<'a> Parser<'a> {
         let mut lexer = Lexer::new(sql, config.no_backslash_escapes);
         let current = lexer.next_token()?;
         Ok(Self {
+            current_exec_comment: lexer.exec_comment_offset(),
+            last_token_exec_comment: None,
             lexer,
             current,
             peeked: None,
@@ -154,10 +158,12 @@ impl<'a> Parser<'a> {
 
     fn advance(&mut self) -> Result<Token<'a>, SqlError> {
         self.last_token_end = self.current.span.end;
+        self.last_token_exec_comment = self.current_exec_comment;
         let next = match self.peeked.take() {
             Some(tok) => tok,
             None => self.lexer.next_token()?,
         };
+        self.current_exec_comment = self.lexer.exec_comment_offset();
         Ok(std::mem::replace(&mut self.current, next))
     }
 
@@ -686,14 +692,14 @@ impl<'a> Parser<'a> {
             table,
             order,
             body,
-            body_sql: Cow::Borrowed(body_sql),
+            body_sql,
             span: start_span,
         })
     }
 
-    fn parse_trigger_body(&mut self) -> Result<(Vec<TriggerStmt<'a>>, &'a str), SqlError> {
+    fn parse_trigger_body(&mut self) -> Result<(Vec<TriggerStmt<'a>>, Cow<'a, str>), SqlError> {
         let body_start = self.current.span.start;
-        let started_in_exec_comment = self.lexer.in_exec_comment();
+        let opening_comment = self.current_exec_comment;
         let stmts = if self.is_kw("BEGIN") && !matches!(self.peek()?.kind, TokenKind::Semicolon) {
             self.advance()?;
             let mut body = Vec::new();
@@ -710,19 +716,39 @@ impl<'a> Parser<'a> {
         } else {
             vec![self.parse_trigger_stmt()?]
         };
-        let body_end = if started_in_exec_comment {
-            self.last_token_end
+        let body = self.lexer.source()[body_start..self.last_token_end].trim();
+        let closing_comment = self.last_token_exec_comment;
+        let body_sql = if opening_comment == closing_comment {
+            Cow::Borrowed(body)
         } else {
-            self.last_token_end.max(body_start)
+            // Keep clipped executable comments balanced when the body is parsed again.
+            let prefix = if opening_comment.is_some() {
+                "/*! "
+            } else {
+                ""
+            };
+            let suffix = if closing_comment.is_some() { " */" } else { "" };
+            Cow::Owned(format!("{prefix}{body}{suffix}"))
         };
-        let src = self.lexer.source();
-        let body_sql = src
-            .get(body_start..body_end)
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches(';')
-            .trim();
-        Ok((stmts, body_sql))
+        if !body_sql.contains("/*!") {
+            return Ok((stmts, body_sql));
+        }
+        // Store the executed token stream so a logical dump needs no version directives.
+        let mut lexer = Lexer::new(&body_sql, self.lexer.no_backslash_escapes());
+        let mut sql = String::new();
+        let mut prev_end = 0;
+        loop {
+            let token = lexer.next_token()?;
+            if matches!(token.kind, TokenKind::Eof) {
+                break;
+            }
+            if !sql.is_empty() && token.span.start != prev_end {
+                sql.push(' ');
+            }
+            sql.push_str(&body_sql[token.span.start..token.span.end]);
+            prev_end = token.span.end;
+        }
+        Ok((stmts, Cow::Owned(sql)))
     }
 
     fn parse_trigger_stmt(&mut self) -> Result<TriggerStmt<'a>, SqlError> {

@@ -10,7 +10,10 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use crate::ast::{AlterTableAction, ForeignKeyAst, QualifiedTable, Statement};
+use crate::ast::{
+    AlterTableAction, ExprKind, ForeignKeyAst, QualifiedTable, SetAssignmentTarget,
+    SetAssignmentValue, SetScope, SetStmt, Statement,
+};
 use crate::auth::AccountStore;
 use crate::catalog::{
     Catalog, CheckConstraintDef, ColumnDef, DEFAULT_DATABASE, ForeignKeyDef, IndexDef,
@@ -19,11 +22,12 @@ use crate::catalog::{
 };
 use crate::error::SqlError;
 use crate::exec::EvalCtx;
-use crate::lexer::split_statements;
+use crate::lexer::take_next_statement;
 use crate::parser::parse_statement;
 use crate::session::{
     Session, SessionConfig, allocate_auto_fk_name, allocate_auto_index_name,
-    evaluate_column_default, fk_column_types_compatible, fk_targets_table_in_schemas,
+    apply_session_sql_mode, evaluate_column_default, fk_column_types_compatible,
+    fk_targets_table_in_schemas,
 };
 use crate::storage::format::{
     PAGE_SIZE, StorageError, Superblock, encode_index_prefix, encode_row,
@@ -7375,6 +7379,22 @@ pub fn export_logical_sql(catalog: &mut Catalog) -> Result<String, SqlError> {
                 active_db = Some(tdb.to_owned());
             }
             out.push('\n');
+            let mode = if trig
+                .sql_mode
+                .split(',')
+                .any(|mode| mode.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
+            {
+                "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES"
+            } else {
+                "STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION"
+            };
+            let _ = writeln!(out, "SET SESSION sql_mode='{mode}';");
+            if let Some(collation) =
+                crate::collation::Collation::from_name(&trig.collation_connection)
+                    .filter(|c| c.charset_name() == "utf8mb4")
+            {
+                let _ = writeln!(out, "SET NAMES utf8mb4 COLLATE {};", collation.name());
+            }
             out.push_str(&trig.render_create_trigger_ddl());
             out.push_str(";\n");
         }
@@ -7396,11 +7416,14 @@ struct ScanTok {
     is_symbol: bool,
 }
 
-fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
+fn scan_sql_for_unsupported_clauses(
+    sql: &str,
+    mut line: usize,
+    no_backslash_escapes: bool,
+) -> Vec<UnsupportedClause> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut line = 1usize;
     let mut unsupported = Vec::new();
     let mut stmt_tokens: Vec<ScanTok> = Vec::new();
 
@@ -7419,14 +7442,14 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
             b if b.is_ascii_whitespace() => {
                 i += 1;
             }
-            b'\'' => {
+            quote @ (b'\'' | b'"') => {
                 i += 1;
                 while i < len {
                     let c = bytes[i];
                     if c == b'\n' {
                         line += 1;
                         i += 1;
-                    } else if c == b'\\' {
+                    } else if c == b'\\' && !no_backslash_escapes {
                         i += 1;
                         if i < len {
                             if bytes[i] == b'\n' {
@@ -7434,8 +7457,8 @@ fn scan_sql_for_unsupported_clauses(sql: &str) -> Vec<UnsupportedClause> {
                             }
                             i += 1;
                         }
-                    } else if c == b'\'' {
-                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                    } else if c == quote {
+                        if bytes.get(i + 1) == Some(&quote) {
                             i += 2;
                         } else {
                             i += 1;
@@ -7684,25 +7707,51 @@ fn analyze_statement_tokens(tokens: &[ScanTok], out: &mut Vec<UnsupportedClause>
 /// Pre-scans ALL SQL statements BEFORE executing anything, detecting unsupported mysqldump
 /// clauses with exact 1-based line numbers as well as any syntax errors.
 pub fn check_import_sql(sql: &str) -> ImportPrecheck {
-    let unsupported_clauses = scan_sql_for_unsupported_clauses(sql);
-    let statements = split_statements(sql, false);
-    let total_statements = statements.len();
+    check_import_sql_with_mode(sql, false)
+}
 
-    let parse_cfg = SessionConfig {
+fn check_import_sql_with_mode(sql: &str, no_backslash_escapes: bool) -> ImportPrecheck {
+    let mut parse_cfg = SessionConfig {
         max_sql_bytes: IMPORT_MAX_SQL_BYTES,
+        no_backslash_escapes,
         ..SessionConfig::default()
     };
-
+    let mut unsupported_clauses = Vec::new();
     let mut syntax_errors = Vec::new();
-    // Only parse-check statements if no unsupported clauses were already found on them,
-    // or still parse every statement that doesn't already carry an unsupported clause.
-    for (idx, stmt_sql) in statements.iter().enumerate() {
-        let stmt_unsupported = scan_sql_for_unsupported_clauses(stmt_sql);
-        if !stmt_unsupported.is_empty() {
+    let mut remaining = sql;
+    let mut first_line = 1;
+    let mut total_statements = 0;
+    while let Some((stmt_sql, rest)) =
+        take_next_statement(remaining, parse_cfg.no_backslash_escapes)
+    {
+        total_statements += 1;
+        let offset = stmt_sql.as_ptr().addr() - remaining.as_ptr().addr();
+        let line = first_line
+            + remaining.as_bytes()[..offset]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+        first_line += remaining.as_bytes()[..remaining.len() - rest.len()]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        remaining = rest;
+        let clauses =
+            scan_sql_for_unsupported_clauses(stmt_sql, line, parse_cfg.no_backslash_escapes);
+        if !clauses.is_empty() {
+            unsupported_clauses.extend(clauses);
             continue;
         }
-        if let Err(err) = parse_statement(stmt_sql, &parse_cfg) {
-            syntax_errors.push(format!("statement #{}: {}", idx + 1, err.message));
+        match parse_statement(stmt_sql, &parse_cfg) {
+            Ok(stmt) => {
+                if let Err(err) = advance_import_mode(&stmt, &mut parse_cfg) {
+                    syntax_errors.push(format!("statement #{total_statements}: {}", err.message));
+                    break;
+                }
+            }
+            Err(err) => {
+                syntax_errors.push(format!("statement #{total_statements}: {}", err.message));
+            }
         }
     }
 
@@ -7715,11 +7764,40 @@ pub fn check_import_sql(sql: &str) -> ImportPrecheck {
     }
 }
 
+fn advance_import_mode(stmt: &Statement<'_>, config: &mut SessionConfig) -> Result<(), SqlError> {
+    if let Statement::Set(SetStmt::Assignments(assignments)) = stmt {
+        for assignment in assignments {
+            if !matches!(
+                &assignment.target,
+                SetAssignmentTarget::SysVar { name, scope: SetScope::Session }
+                    if name.eq_ignore_ascii_case("sql_mode")
+            ) {
+                continue;
+            }
+            let mode = match &assignment.value {
+                SetAssignmentValue::Default => None,
+                SetAssignmentValue::Ident(s) => Some(s.as_ref()),
+                SetAssignmentValue::Expr(e) if let ExprKind::StrLit(s) = &e.kind => {
+                    Some(s.as_ref())
+                }
+                _ => {
+                    return Err(SqlError::unsupported(
+                        "SQL import requires a literal or DEFAULT for SET SESSION sql_mode",
+                        Some(assignment.span),
+                    ));
+                }
+            };
+            apply_session_sql_mode(config, mode, assignment.span)?;
+        }
+    }
+    Ok(())
+}
+
 /// Pre-scans and imports a logical SQL dump into `session`.
 ///
 /// Refuses to execute ANY statement if `check_import_sql` finds unsupported clauses or syntax errors.
 pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportReport, SqlError> {
-    let precheck = check_import_sql(sql);
+    let precheck = check_import_sql_with_mode(sql, session.config().no_backslash_escapes);
     if !precheck.ok {
         let mut details = Vec::new();
         for c in &precheck.unsupported_clauses {
@@ -7737,11 +7815,12 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
         ));
     }
 
-    let statements = split_statements(sql, session.config().no_backslash_escapes);
     let prev_max_bytes = session.config().max_sql_bytes;
     let prev_no_backslash_escapes = session.config().no_backslash_escapes;
     let prev_no_auto_value_on_zero = session.config().no_auto_value_on_zero;
     let prev_database = session.config().database.clone();
+    let prev_collation = session.config().collation_connection.clone();
+    let prev_character_set_results = session.config().character_set_results.clone();
     if prev_max_bytes < IMPORT_MAX_SQL_BYTES {
         session.config_mut().max_sql_bytes = IMPORT_MAX_SQL_BYTES;
     }
@@ -7754,7 +7833,11 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     };
 
     let exec_res: Result<(), SqlError> = (|| {
-        for stmt_sql in statements {
+        let mut remaining = sql;
+        while let Some((stmt_sql, rest)) =
+            take_next_statement(remaining, session.config().no_backslash_escapes)
+        {
+            remaining = rest;
             let parsed = parse_statement(stmt_sql, session.config())?;
             let out = session.execute_statement(&parsed, &[])?;
             report.statements_executed += 1;
@@ -7776,6 +7859,8 @@ pub fn import_logical_sql(session: &mut Session, sql: &str) -> Result<ImportRepo
     session.config_mut().max_sql_bytes = prev_max_bytes;
     session.config_mut().no_backslash_escapes = prev_no_backslash_escapes;
     session.config_mut().no_auto_value_on_zero = prev_no_auto_value_on_zero;
+    session.config_mut().collation_connection = prev_collation;
+    session.config_mut().character_set_results = prev_character_set_results;
     if let Some(ref prev_db) = prev_database
         && session.with_catalog(|c| c.has_database(prev_db))
     {
