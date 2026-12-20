@@ -482,12 +482,37 @@ fn validate_network_and_tls_config(config: &ServerConfig) -> io::Result<()> {
     Ok(())
 }
 
+fn load_server_tls(config: &ServerConfig) -> io::Result<Option<Arc<RustlsServerConfig>>> {
+    validate_network_and_tls_config(config)?;
+    if let Some(tls) = &config.tls_config {
+        if config.tls_cert.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Choose a prebuilt TLS configuration or TLS files",
+            ));
+        }
+        return Ok(Some(Arc::clone(tls)));
+    }
+    let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) else {
+        return Ok(None);
+    };
+    match &config.tls_ca {
+        Some(ca) => TlsServerConfig::from_pem_files_with_client_ca(
+            cert,
+            key,
+            ca,
+            config.tls_require_client_cert,
+        )
+        .map(Some),
+        None => TlsServerConfig::from_pem_files(cert, key).map(Some),
+    }
+}
+
 impl LoopbackServer {
     /// Binds a `LoopbackServer`, opening a persistent `SharedCatalog` when `config.data_dir` is
     /// set or an empty in-memory `SharedCatalog` otherwise.
     pub fn bind(config: ServerConfig) -> io::Result<Self> {
-        // Block N2: validate networking/mTLS guardrails BEFORE touching `data_dir` or `AccountStore`.
-        validate_network_and_tls_config(&config)?;
+        let tls_config = load_server_tls(&config)?;
         // Opening the store can persist a new archive binding. Reject invalid output roots first.
         let mut pre_archive = config.wal_archive_dir.clone();
         if pre_archive.is_none()
@@ -565,13 +590,20 @@ impl LoopbackServer {
             }
             None => SharedCatalog::new(),
         };
-        Self::bind_with_catalog(config, catalog)
+        Self::bind_configured(config, catalog, tls_config)
     }
 
     /// Binds a `LoopbackServer` sharing `catalog` across all connections.
-    pub fn bind_with_catalog(mut config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
-        // Block N2: validate networking/mTLS guardrails BEFORE touching `data_dir` or `AccountStore`.
-        validate_network_and_tls_config(&config)?;
+    pub fn bind_with_catalog(config: ServerConfig, catalog: SharedCatalog) -> io::Result<Self> {
+        let tls_config = load_server_tls(&config)?;
+        Self::bind_configured(config, catalog, tls_config)
+    }
+
+    fn bind_configured(
+        mut config: ServerConfig,
+        catalog: SharedCatalog,
+        tls_config: Option<Arc<RustlsServerConfig>>,
+    ) -> io::Result<Self> {
         // The attached store owns the auth/config files and defines import containment.
         if let Some(actual) = catalog.data_dir() {
             if let Some(requested) = &config.data_dir
@@ -682,28 +714,10 @@ impl LoopbackServer {
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?,
         };
 
-        let tls_config: Option<Arc<RustlsServerConfig>> = if let Some(cfg) = config.tls_config {
-            Some(cfg)
-        } else {
-            match (&config.tls_cert, &config.tls_key, &config.tls_ca) {
-                (Some(cert), Some(key), Some(ca)) => {
-                    Some(TlsServerConfig::from_pem_files_with_client_ca(
-                        cert,
-                        key,
-                        ca,
-                        config.tls_require_client_cert,
-                    )?)
-                }
-                (Some(cert), Some(key), None) => Some(TlsServerConfig::from_pem_files(cert, key)?),
-                (None, None, None) => None,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Both --tls-cert and --tls-key must be specified together",
-                    ));
-                }
-            }
-        };
+        if config.bind_address.is_ipv6() {
+            accounts.ensure_bootstrap_loopback(&config.user, &config.password, "::1")?;
+        }
+
         let tls_enabled = tls_config.is_some();
 
         let bind_addr = SocketAddr::new(config.bind_address, config.port);
@@ -800,7 +814,9 @@ impl LoopbackServer {
         let accept_accounts = accounts.clone();
         let accept_cancel = cancel_registry.clone();
         let accept_tls = tls_config;
-        let accept_tls_require_client_cert = config.tls_require_client_cert;
+        let require_secure_transport = config.tls_require_client_cert
+            || (!crate::auth::normalize_ip(config.bind_address).is_loopback()
+                && !config.allow_insecure_non_loopback);
         let accept_active = Arc::clone(&active_connections);
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_observability = observability.clone();
@@ -867,7 +883,7 @@ impl LoopbackServer {
                         catalog: accept_catalog.clone(),
                         telemetry: accept_telemetry.clone(),
                         tls_config: accept_tls.clone(),
-                        tls_require_client_cert: accept_tls_require_client_cert,
+                        require_secure_transport,
                         cancel_registry: accept_cancel.clone(),
                         max_execution_time_ms: {
                             let ms = accept_runtime_config.max_execution_time_ms();

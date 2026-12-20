@@ -1681,7 +1681,7 @@ pub struct ConnectionContext {
     pub catalog: SharedCatalog,
     pub telemetry: ServerTelemetry,
     pub tls_config: Option<Arc<RustlsServerConfig>>,
-    pub tls_require_client_cert: bool,
+    pub require_secure_transport: bool,
     pub cancel_registry: CancelRegistry,
     pub max_execution_time_ms: Option<u64>,
     /// Block O: server-wide observability registry shared across all connections.
@@ -2479,7 +2479,7 @@ pub fn serve_connection(stream: TcpStream, ctx: ConnectionContext) {
         }
     }
 
-    if ctx.tls_require_client_cert && !tls_active {
+    if ctx.require_secure_transport && !tls_active {
         let err = SqlError::secure_transport_required();
         let client_capabilities = if payload.len() >= 4 {
             u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])

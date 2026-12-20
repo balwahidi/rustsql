@@ -371,6 +371,17 @@ impl WireClient {
         local_infile: bool,
     ) -> Result<Self, String> {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        Self::connect_addr(addr, user, password, db, tls, local_infile)
+    }
+
+    fn connect_addr(
+        addr: SocketAddr,
+        user: &str,
+        password: &str,
+        db: &str,
+        tls: Option<Arc<ClientConfig>>,
+        local_infile: bool,
+    ) -> Result<Self, String> {
         let mut tcp = TcpStream::connect(addr).map_err(|e| e.to_string())?;
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
@@ -917,6 +928,17 @@ fn non_loopback_guardrails_fail_before_side_effects_and_wildcard_shutdown_works(
     assert!(LoopbackServer::bind(bad_pair).is_err());
     assert!(!data.exists());
 
+    let missing_cert = dir.path().join("missing.pem");
+    assert!(
+        LoopbackServer::bind(
+            ServerConfig::new(0, "root", "pw", "appdb")
+                .with_data_dir(&data)
+                .with_tls_files(&missing_cert, &srv_key)
+        )
+        .is_err()
+    );
+    assert!(!data.exists());
+
     // 4. Plaintext 0.0.0.0 succeeds with allow_insecure_non_loopback and shuts down promptly on Windows!
     let mut srv = LoopbackServer::bind(
         ServerConfig::new(0, "root", "pw", "appdb")
@@ -961,6 +983,28 @@ fn non_loopback_guardrails_fail_before_side_effects_and_wildcard_shutdown_works(
         line.contains("\"host\":\"0.0.0.0\""),
         "expected bound host in ready JSON: {line}"
     );
+}
+
+#[test]
+fn wildcard_sql_listener_requires_tls_by_default() {
+    let dir = TempDirGuard::new("wildcard_tls");
+    let (_, cert, key, _, _, _, _) = write_test_pki(dir.path());
+    let mut server = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "pw", "appdb")
+            .with_bind_address(Ipv4Addr::UNSPECIFIED.into())
+            .with_tls_files(cert, key),
+    )
+    .unwrap();
+    let port = server.port();
+    let err = WireClient::connect(port, "root", "pw", "appdb", None, false)
+        .err()
+        .expect("plaintext should be rejected");
+    assert!(err.to_string().contains("3159"), "{err}");
+    let tls = make_client_tls_cfg(TEST_CA_CERT_PEM, None);
+    let mut client = WireClient::connect(port, "root", "pw", "appdb", Some(tls), false).unwrap();
+    client.query_rows("SELECT 1");
+    client.quit();
+    server.shutdown();
 }
 
 #[test]
@@ -1771,4 +1815,168 @@ fn real_standby_mtls_streams_with_replication_slave_only() {
     pc.quit();
     stby.shutdown();
     prim.shutdown();
+}
+
+#[test]
+fn review_stress_mtls_table_lock_handoffs() {
+    let dir = TempDirGuard::new("review_mtls_handoffs");
+    let data = dir.path().join("data");
+    let (ca, srv_crt, srv_key, _, _, _, _) = write_test_pki(dir.path());
+    let mut server = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "pw", "appdb")
+            .with_data_dir(&data)
+            .with_tls_files(&srv_crt, &srv_key)
+            .with_tls_ca(&ca),
+    )
+    .unwrap();
+    let port = server.port();
+    let tls = make_client_tls_cfg(
+        TEST_CA_CERT_PEM,
+        Some((TEST_CLIENT1_CERT_PEM, TEST_CLIENT1_KEY_PEM)),
+    );
+    let mut main =
+        WireClient::connect(port, "root", "pw", "appdb", Some(tls.clone()), false).unwrap();
+    main.exec_ok("CREATE TABLE totals (id INT PRIMARY KEY, n INT NOT NULL)");
+    main.exec_ok("INSERT INTO totals VALUES (1,0)");
+    thread::scope(|scope| {
+        for _ in 0..6 {
+            let tls = tls.clone();
+            scope.spawn(move || {
+                let mut wire =
+                    WireClient::connect(port, "root", "pw", "appdb", Some(tls), false).unwrap();
+                wire.exec_ok("SET SESSION innodb_lock_wait_timeout=8");
+                for _ in 0..48 {
+                    wire.exec_ok("LOCK TABLES totals WRITE");
+                    wire.exec_ok("UPDATE totals SET n=n+1 WHERE id=1");
+                    wire.exec_ok("UNLOCK TABLES");
+                }
+                wire.quit();
+            });
+        }
+    });
+    assert_eq!(
+        main.query_rows("SELECT n FROM totals"),
+        vec![vec![Some("288".into())]]
+    );
+    main.quit();
+    server.shutdown();
+    drop(server);
+    let mut reopened = Session::open(data).unwrap();
+    reopened
+        .with_catalog_mut(|cat| cat.verify_integrity().map_err(rustsql::SqlError::from))
+        .unwrap();
+    match reopened.execute_one("SELECT n FROM totals").unwrap() {
+        rustsql::QueryOutput::Rows { rows, .. } => {
+            assert_eq!(rows, vec![vec![rustsql::Value::Int(288)]])
+        }
+        other => panic!("expected persisted totals, got {other:?}"),
+    }
+}
+
+#[test]
+fn review_pending_write_must_not_publish_under_peer_read_lock() {
+    let dir = TempDirGuard::new("review_commit_vs_read_lock");
+    let mut server =
+        LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "appdb").with_data_dir(dir.path()))
+            .unwrap();
+    let port = server.port();
+    let mut writer = WireClient::connect(port, "root", "pw", "appdb", None, false).unwrap();
+    let mut reader = WireClient::connect(port, "root", "pw", "appdb", None, false).unwrap();
+    writer.exec_ok("CREATE TABLE lock_probe (id INT PRIMARY KEY, n INT)");
+    writer.exec_ok("INSERT INTO lock_probe VALUES (1,0)");
+    reader.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    writer.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    writer.exec_ok("BEGIN");
+    writer.exec_ok("UPDATE lock_probe SET n=1 WHERE id=1");
+    let unexpectedly_granted = match reader.query("LOCK TABLES lock_probe READ") {
+        WireReply::Err { errno: 1205, .. } => false,
+        WireReply::Ok => true,
+        WireReply::Err { errno, msg } => panic!("unexpected lock error {errno}: {msg}"),
+        _ => panic!("unexpected lock response"),
+    };
+    let before = reader.query_rows("SELECT n FROM lock_probe");
+    let committed = matches!(writer.query("COMMIT"), WireReply::Ok);
+    let after = reader.query_rows("SELECT n FROM lock_probe");
+    if unexpectedly_granted {
+        reader.exec_ok("UNLOCK TABLES");
+    }
+    reader.quit();
+    writer.quit();
+    server.shutdown();
+    assert!(
+        !unexpectedly_granted || before == after,
+        "committed value changed while the peer held LOCK TABLES READ: before={before:?}, after={after:?}, committed={committed}"
+    );
+}
+
+#[test]
+fn review_fresh_ipv6_bootstrap_login() {
+    let dir = TempDirGuard::new("review_ipv6_bootstrap");
+    let addr = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    let mut server = LoopbackServer::bind(
+        ServerConfig::new(0, "root", "pw", "appdb")
+            .with_data_dir(dir.path())
+            .with_bind_address(addr),
+    )
+    .unwrap();
+    let wire = WireClient::connect_addr(
+        SocketAddr::new(addr, server.port()),
+        "root",
+        "pw",
+        "appdb",
+        None,
+        false,
+    );
+    server.shutdown();
+    if let Err(err) = wire {
+        panic!("IPv6 bootstrap login failed: {err}");
+    }
+}
+
+#[test]
+fn review_view_lock_blocks_replacement() {
+    let dir = TempDirGuard::new("review_view_lock");
+    let mut server =
+        LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "appdb").with_data_dir(dir.path()))
+            .unwrap();
+    let mut owner = WireClient::connect(server.port(), "root", "pw", "appdb", None, false).unwrap();
+    let mut ddl = WireClient::connect(server.port(), "root", "pw", "appdb", None, false).unwrap();
+    owner.exec_ok("CREATE TABLE view_data (id INT PRIMARY KEY)");
+    owner.exec_ok("INSERT INTO view_data VALUES (1)");
+    owner.exec_ok("CREATE VIEW locked_view AS SELECT id FROM view_data");
+    ddl.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    owner.exec_ok("LOCK TABLES locked_view READ");
+    let held = owner.query_rows("SELECT id FROM locked_view");
+    let replacement =
+        ddl.query("CREATE OR REPLACE VIEW locked_view AS SELECT id+1 AS id FROM view_data");
+    let after = owner.query_rows("SELECT id FROM locked_view");
+    owner.exec_ok("UNLOCK TABLES");
+    owner.quit();
+    ddl.quit();
+    server.shutdown();
+    assert!(
+        matches!(replacement, WireReply::Err { errno: 1205, .. }) && held == after,
+        "view definition changed under READ lock: before={held:?}, after={after:?}"
+    );
+}
+
+#[test]
+fn dropping_database_waits_for_locked_view_without_base_tables() {
+    let mut server = LoopbackServer::bind(ServerConfig::new(0, "root", "pw", "appdb")).unwrap();
+    let mut owner = WireClient::connect(server.port(), "root", "pw", "appdb", None, false).unwrap();
+    let mut ddl = WireClient::connect(server.port(), "root", "pw", "appdb", None, false).unwrap();
+    owner.exec_ok("CREATE DATABASE viewdb");
+    owner.exec_ok("CREATE VIEW viewdb.v AS SELECT 1 AS n");
+    owner.exec_ok("LOCK TABLES viewdb.v READ");
+    ddl.exec_ok("SET SESSION innodb_lock_wait_timeout=1");
+    assert!(matches!(
+        ddl.query("DROP DATABASE viewdb"),
+        WireReply::Err { errno: 1205, .. }
+    ));
+    assert_eq!(owner.query_rows("SELECT n FROM viewdb.v").len(), 1);
+    owner.exec_ok("UNLOCK TABLES");
+    ddl.exec_ok("DROP DATABASE viewdb");
+    owner.quit();
+    ddl.quit();
+    server.shutdown();
 }

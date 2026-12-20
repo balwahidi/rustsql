@@ -1236,9 +1236,24 @@ impl AccountStore {
         bootstrap_user: &str,
         bootstrap_password: &str,
     ) -> io::Result<()> {
+        self.ensure_bootstrap_loopback(bootstrap_user, bootstrap_password, DEFAULT_ACCOUNT_HOST)
+    }
+
+    pub(crate) fn ensure_bootstrap_loopback(
+        &self,
+        bootstrap_user: &str,
+        bootstrap_password: &str,
+        host: &str,
+    ) -> io::Result<()> {
+        if !matches!(host, DEFAULT_ACCOUNT_HOST | "::1") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bootstrap requires a loopback host",
+            ));
+        }
         let admin = Account::new(
             bootstrap_user,
-            DEFAULT_ACCOUNT_HOST,
+            host,
             bootstrap_password,
             Privilege::ALL_WITH_GRANT,
         )
@@ -1572,7 +1587,7 @@ impl AccountStore {
 
     /// Only the configured bootstrap account can delegate SUPER before it has been granted.
     pub(crate) fn is_bootstrap(&self, user: &str, host: &str) -> bool {
-        host == DEFAULT_ACCOUNT_HOST
+        matches!(host, DEFAULT_ACCOUNT_HOST | "::1")
             && self
                 .inner
                 .lock()
@@ -1593,7 +1608,8 @@ impl AccountStore {
                 host.unwrap_or(DEFAULT_ACCOUNT_HOST).to_owned(),
             )
         });
-        (guard.bootstrap_user.as_deref() == Some(username) && key.1 == DEFAULT_ACCOUNT_HOST)
+        (guard.bootstrap_user.as_deref() == Some(username)
+            && matches!(key.1.as_str(), DEFAULT_ACCOUNT_HOST | "::1"))
             || guard
                 .accounts
                 .get(&key)
