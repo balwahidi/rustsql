@@ -10897,7 +10897,7 @@ impl Session {
         params: &[Value],
         pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
     ) -> Result<InsertOutcome, SqlError> {
-        self.exec_insert_outcome_inner(stmt, params, pre_materialized, None, false)
+        self.exec_insert_outcome_inner(stmt, params, pre_materialized, false)
     }
 
     fn exec_insert_outcome_inner(
@@ -10905,7 +10905,6 @@ impl Session {
         stmt: &InsertStmt<'_>,
         params: &[Value],
         pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
-        load_variables: Option<LoadTriggerVariables>,
         skip_triggers: bool,
     ) -> Result<InsertOutcome, SqlError> {
         if !skip_triggers
@@ -10924,7 +10923,7 @@ impl Session {
                     stmt,
                     params,
                     pre_materialized,
-                    load_variables,
+                    None,
                     resolved,
                 );
             }
@@ -11349,31 +11348,36 @@ impl Session {
         plan: &ValidatedLoadDataPlan,
     ) -> Result<QueryOutput, SqlError> {
         type BuiltLoadRows = (u64, Vec<Vec<Value>>, Vec<WarningEntry>);
-        let mut load_variables = if plan
-            .target_slots
-            .iter()
-            .any(|slot| matches!(slot, LoadDataSlot::UserVar(_)))
-            && self
-                .resolve_dml_target_and_triggers(&stmt.table)?
-                .is_some_and(|target| {
-                    target.triggers.has_insert()
-                        || (plan.insert_mode == InsertMode::Replace && target.triggers.has_delete())
-                }) {
-            let names = plan
-                .target_slots
-                .iter()
-                .filter_map(|slot| match slot {
-                    LoadDataSlot::UserVar(name) => Some(name.clone()),
-                    LoadDataSlot::ColSlot(_) => None,
-                })
-                .collect();
-            Some(LoadTriggerVariables {
-                names,
+        let target = self.resolve_dml_target_and_triggers(&stmt.table)?;
+        if let Some(target) = &target {
+            self.check_trigger_table_not_active(
+                &target.db,
+                &target.schema.name,
+                Some(stmt.table.span()),
+            )?;
+        }
+        let target = target.filter(|target| {
+            target.triggers.has_insert()
+                || (plan.insert_mode == InsertMode::Replace && target.triggers.has_delete())
+        });
+        let now_utc_us = current_utc_datetime_us_precise();
+        let mut load_input = target
+            .as_ref()
+            .map(|_| LoadTriggerInput {
+                stmt,
+                plan,
+                now_utc_us,
+                names: plan
+                    .target_slots
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        LoadDataSlot::UserVar(name) => Some(name.clone()),
+                        LoadDataSlot::ColSlot(_) => None,
+                    })
+                    .collect(),
                 rows: Vec::new(),
             })
-        } else {
-            None
-        };
+            .filter(|input| !input.names.is_empty() || !plan.set_slots.is_empty());
         let prev_user_vars = self.user_vars.borrow().clone();
         let build_res: Result<BuiltLoadRows, SqlError> = (|| {
             let mut materialized_rows: Vec<Vec<Value>> = Vec::new();
@@ -11384,19 +11388,13 @@ impl Session {
             let mut ctx = self.make_eval_ctx();
             ctx.dml_target_db = Some(&plan.target_db);
             ctx.file_byte_vars = Some(&file_byte_vars);
-            let now_utc_us = ctx.now_utc_us;
+            ctx.now_utc_us = now_utc_us;
             let defaults_only = plan.set_slots.is_empty()
                 && plan
                     .target_slots
                     .iter()
                     .all(|s| matches!(s, LoadDataSlot::UserVar(_)));
             let cancel_flag = self.cancel_flag.clone();
-            // File columns precede SET-only and implicit columns in the plan.
-            let file_columns = plan
-                .target_slots
-                .iter()
-                .filter(|slot| matches!(slot, LoadDataSlot::ColSlot(_)))
-                .count();
             let total_records = crate::load_data::for_each_load_data_row(
                 bytes,
                 &plan.parse_opts,
@@ -11480,86 +11478,11 @@ impl Session {
                         }
                     }
 
-                    if !plan.set_slots.is_empty() {
-                        // SET expressions see the typed input row and earlier assignments in
-                        // schema order, even if the file lists its fields in a different order.
-                        let mut row: Vec<Value> = (0..plan.schema.columns.len())
-                            .map(|idx| {
-                                plan.schema
-                                    .column_default(idx)
-                                    .cloned()
-                                    .unwrap_or(Value::Null)
-                            })
-                            .collect();
-                        for (pos, &idx) in plan
-                            .insert_col_indices
-                            .iter()
-                            .enumerate()
-                            .skip(file_columns)
-                        {
-                            if plan.schema.columns[idx].default_current_timestamp {
-                                row[idx] = resolve_load_insert_default_value(
-                                    &plan.schema,
-                                    idx,
-                                    now_utc_us,
-                                )?;
-                                row_vals[pos] = row[idx].clone();
-                            }
-                        }
-                        for slot in &plan.target_slots {
-                            if let LoadDataSlot::ColSlot(pos) = slot {
-                                let idx = plan.insert_col_indices[*pos];
-                                row[idx] = load_expression_value(
-                                    &row_vals[*pos],
-                                    &plan.schema.columns[idx],
-                                    row_num,
-                                    self.config.strict_mode,
-                                )?;
-                            }
-                        }
-                        for (assign, &(col_idx, col_slot)) in
-                            stmt.set_assignments.iter().zip(&plan.set_slots)
-                        {
-                            let col = &plan.schema.columns[col_idx];
-                            if col.is_generated()
-                                && matches!(assign.value.kind, ExprKind::DefaultVal)
-                            {
-                                continue;
-                            }
-                            let value = if matches!(assign.value.kind, ExprKind::DefaultVal) {
-                                resolve_load_insert_default_value(
-                                    &plan.schema,
-                                    col_idx,
-                                    now_utc_us,
-                                )?
-                            } else {
-                                let result = eval_single_table_expr(
-                                    &assign.value,
-                                    Some(&plan.schema),
-                                    Some(&row),
-                                    ctx,
-                                    &[],
-                                    "field list",
-                                )?;
-                                let is_raw = matches!(result, EvalValue::RawStringBytes(_));
-                                let value = result.to_sql_value(assign.value.span)?;
-                                if is_raw {
-                                    load_field_for_column(value, col)?
-                                } else {
-                                    value
-                                }
-                            };
-                            row[col_idx] = load_expression_value(
-                                &value,
-                                col,
-                                row_num,
-                                self.config.strict_mode,
-                            )?;
-                            row_vals[col_slot] = value;
-                        }
+                    if load_input.is_none() {
+                        apply_load_assignments(stmt, plan, &mut row_vals, row_num, ctx)?;
                     }
 
-                    let row_vars = load_variables.as_ref().map(|input| {
+                    let row_vars = load_input.as_ref().map(|input| {
                         let vars = self.user_vars.borrow();
                         input
                             .names
@@ -11567,39 +11490,13 @@ impl Session {
                             .map(|name| vars.get(name).cloned().unwrap_or(Value::Null))
                             .collect::<Vec<_>>()
                     });
-                    let row_bytes = row_vals.iter().chain(row_vars.iter().flatten()).fold(
-                        0usize,
-                        |bytes, value| {
-                            let payload = match value {
-                                Value::Text(s) => s.len(),
-                                Value::Json(s) => s.len(),
-                                Value::Enum { label, .. } | Value::Set { label, .. } => label.len(),
-                                Value::Bytes(b) => b.len(),
-                                _ => 0,
-                            };
-                            bytes
-                                .saturating_add(std::mem::size_of::<Value>())
-                                .saturating_add(payload)
-                        },
-                    );
-                    decoded_bytes = decoded_bytes
-                        .checked_add(row_bytes)
-                        .filter(|&b| b <= crate::load_data::MAX_LOAD_DATA_DECODED_BYTES)
-                        .ok_or_else(|| {
-                            SqlError::new(
-                                ErrorCategory::LimitExceeded,
-                                1153,
-                                "42000",
-                                format!(
-                                    "LOAD DATA decoded payload exceeds maximum of {} bytes",
-                                    crate::load_data::MAX_LOAD_DATA_DECODED_BYTES
-                                ),
-                                None,
-                            )
-                        })?;
+                    add_load_payload_bytes(
+                        &mut decoded_bytes,
+                        row_vals.iter().chain(row_vars.iter().flatten()),
+                    )?;
 
                     materialized_rows.push(row_vals);
-                    if let (Some(input), Some(vars)) = (&mut load_variables, row_vars) {
+                    if let (Some(input), Some(vars)) = (&mut load_input, row_vars) {
                         input.rows.push(vars);
                     }
                     Ok(())
@@ -11645,13 +11542,13 @@ impl Session {
             on_duplicate: Vec::new(),
         };
 
-        let outcome = match self.exec_insert_outcome_inner(
-            &synth_insert,
-            &[],
-            Some((col_count, materialized_rows)),
-            load_variables,
-            false,
-        ) {
+        let materialized = Some((col_count, materialized_rows));
+        let outcome = if let Some(target) = target {
+            self.exec_insert_with_triggers(&synth_insert, &[], materialized, load_input, target)
+        } else {
+            self.exec_insert_outcome_inner(&synth_insert, &[], materialized, true)
+        };
+        let outcome = match outcome {
             Ok(o) => o,
             Err(err) => {
                 *self.user_vars.borrow_mut() = prev_user_vars;
@@ -14266,7 +14163,10 @@ enum LoadDataSlot {
     UserVar(String),
 }
 
-struct LoadTriggerVariables {
+struct LoadTriggerInput<'a, 'sql> {
+    stmt: &'a LoadDataStmt<'sql>,
+    plan: &'a ValidatedLoadDataPlan,
+    now_utc_us: i64,
     names: Vec<String>,
     rows: Vec<Vec<Value>>,
 }
@@ -14303,6 +14203,114 @@ fn load_field_for_column(value: Value, col: &ColumnDef) -> Result<Value, SqlErro
         }
         value => Ok(value),
     }
+}
+
+fn apply_load_assignments(
+    stmt: &LoadDataStmt<'_>,
+    plan: &ValidatedLoadDataPlan,
+    row_vals: &mut [Value],
+    row_num: usize,
+    ctx: EvalCtx<'_>,
+) -> Result<(), SqlError> {
+    if plan.set_slots.is_empty() {
+        return Ok(());
+    }
+    let now_utc_us = ctx.now_utc_us;
+    let file_columns = plan
+        .target_slots
+        .iter()
+        .filter(|slot| matches!(slot, LoadDataSlot::ColSlot(_)))
+        .count();
+    // SET expressions see the typed input row and earlier assignments in
+    // schema order, even if the file lists its fields in a different order.
+    let mut row: Vec<Value> = (0..plan.schema.columns.len())
+        .map(|idx| {
+            plan.schema
+                .column_default(idx)
+                .cloned()
+                .unwrap_or(Value::Null)
+        })
+        .collect();
+    for (pos, &idx) in plan
+        .insert_col_indices
+        .iter()
+        .enumerate()
+        .skip(file_columns)
+    {
+        if plan.schema.columns[idx].default_current_timestamp {
+            row[idx] = resolve_load_insert_default_value(&plan.schema, idx, now_utc_us)?;
+            row_vals[pos] = row[idx].clone();
+        }
+    }
+    for slot in &plan.target_slots {
+        if let LoadDataSlot::ColSlot(pos) = slot {
+            let idx = plan.insert_col_indices[*pos];
+            row[idx] = load_expression_value(
+                &row_vals[*pos],
+                &plan.schema.columns[idx],
+                row_num,
+                ctx.config.strict_mode,
+            )?;
+        }
+    }
+    for (assign, &(col_idx, col_slot)) in stmt.set_assignments.iter().zip(&plan.set_slots) {
+        let col = &plan.schema.columns[col_idx];
+        if col.is_generated() && matches!(assign.value.kind, ExprKind::DefaultVal) {
+            continue;
+        }
+        let value = if matches!(assign.value.kind, ExprKind::DefaultVal) {
+            resolve_load_insert_default_value(&plan.schema, col_idx, now_utc_us)?
+        } else {
+            let result = eval_single_table_expr(
+                &assign.value,
+                Some(&plan.schema),
+                Some(&row),
+                ctx,
+                &[],
+                "field list",
+            )?;
+            let is_raw = matches!(result, EvalValue::RawStringBytes(_));
+            let value = result.to_sql_value(assign.value.span)?;
+            if is_raw {
+                load_field_for_column(value, col)?
+            } else {
+                value
+            }
+        };
+        row[col_idx] = load_expression_value(&value, col, row_num, ctx.config.strict_mode)?;
+        row_vals[col_slot] = value;
+    }
+    Ok(())
+}
+
+fn add_load_payload_bytes<'a>(
+    total: &mut usize,
+    values: impl IntoIterator<Item = &'a Value>,
+) -> Result<(), SqlError> {
+    let bytes = values.into_iter().fold(*total, |bytes, value| {
+        let payload = match value {
+            Value::Text(s) => s.len(),
+            Value::Json(s) => s.len(),
+            Value::Enum { label, .. } | Value::Set { label, .. } => label.len(),
+            Value::Bytes(b) => b.len(),
+            _ => 0,
+        };
+        bytes
+            .saturating_add(std::mem::size_of::<Value>())
+            .saturating_add(payload)
+    });
+    const LIMIT: usize = crate::load_data::MAX_LOAD_DATA_DECODED_BYTES;
+    if bytes > LIMIT {
+        return Err(SqlError::new(
+            ErrorCategory::LimitExceeded,
+            1153,
+            "42000",
+            format!("LOAD DATA decoded payload exceeds maximum of {LIMIT} bytes"),
+            None,
+        ));
+    }
+    *total = bytes;
+    Ok(())
 }
 
 fn load_expression_value(
@@ -42260,7 +42268,6 @@ impl Session {
             &synth,
             &[],
             Some((col_count, vec![non_gen_vals])),
-            None,
             true,
         );
         self.active_trigger_ctx = prev_ctx;
@@ -42300,7 +42307,7 @@ impl Session {
         stmt: &InsertStmt<'_>,
         params: &[Value],
         pre_materialized: Option<(usize, Vec<Vec<Value>>)>,
-        load_variables: Option<LoadTriggerVariables>,
+        mut load_input: Option<LoadTriggerInput<'_, '_>>,
         resolved: ResolvedDmlTriggerTarget,
     ) -> Result<InsertOutcome, SqlError> {
         let mut owned_stmt: Option<InsertStmt<'static>> = None;
@@ -42418,17 +42425,29 @@ impl Session {
                 let mut first_auto_id: Option<u64> = None;
                 let mut ok_insert_id = 0u64;
                 let mut warnings = Vec::new();
-                for (idx, vals) in raw_rows.into_iter().enumerate() {
-                    if let Some(input) = &load_variables {
-                        // LOAD DATA sets file variables before each row fires its triggers.
-                        let mut vars = sess.user_vars.borrow_mut();
-                        vars.extend(
+                let mut prepared_bytes = 0;
+                for (idx, mut vals) in raw_rows.into_iter().enumerate() {
+                    if let Some(input) = &mut load_input {
+                        let row = std::mem::take(&mut input.rows[idx]);
+                        let file_byte_vars = RefCell::new(
                             input
                                 .names
                                 .iter()
-                                .cloned()
-                                .zip(input.rows[idx].iter().cloned()),
+                                .zip(&row)
+                                .filter(|(_, value)| matches!(value, Value::Bytes(_)))
+                                .map(|(name, _)| name.clone())
+                                .collect(),
                         );
+                        add_load_payload_bytes(&mut prepared_bytes, &row)?;
+                        sess.user_vars
+                            .borrow_mut()
+                            .extend(input.names.iter().cloned().zip(row));
+                        let mut ctx = sess.make_eval_ctx();
+                        ctx.now_utc_us = input.now_utc_us;
+                        ctx.dml_target_db = Some(&input.plan.target_db);
+                        ctx.file_byte_vars = Some(&file_byte_vars);
+                        apply_load_assignments(input.stmt, input.plan, &mut vals, idx + 1, ctx)?;
+                        add_load_payload_bytes(&mut prepared_bytes, &vals)?;
                     }
                     let (mut new_row, mut omitted_no_default) =
                         sess.build_initial_trigger_insert_row(&schema, &target_indices, vals)?;
