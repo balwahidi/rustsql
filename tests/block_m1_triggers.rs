@@ -2534,3 +2534,43 @@ fn trigger_body_with_executable_comments_survives_dump_and_reparse() {
         }
     }
 }
+
+#[test]
+fn load_data_set_observes_previous_row_trigger_and_keeps_rollback_atomic() {
+    let dir = TempDirGuard::new("load_set_order");
+    fs::write(dir.path().join("rows.csv"), "1\n2\n3\n").unwrap();
+    let config = ServerConfig::new(0, "root", "pw", "default").with_secure_file_priv(dir.path());
+    let mut s = Session::new()
+        .with_runtime_config(RuntimeConfig::from_server_config(&config, None, None).unwrap());
+    exec_ok(
+        &mut s,
+        "CREATE TABLE counted (id INT PRIMARY KEY, before_seen INT NOT NULL)",
+    );
+    exec_ok(&mut s, "SET @seen = 0");
+    exec_ok(
+        &mut s,
+        "CREATE TRIGGER count_row BEFORE INSERT ON counted FOR EACH ROW SET @seen = @seen + 1",
+    );
+    exec_ok(
+        &mut s,
+        "LOAD DATA INFILE 'rows.csv' INTO TABLE counted (id) SET before_seen = @seen",
+    );
+    assert_eq!(
+        query_rows(&mut s, "SELECT before_seen FROM counted ORDER BY id"),
+        vec![
+            vec![Value::Int(0)],
+            vec![Value::Int(1)],
+            vec![Value::Int(2)]
+        ],
+    );
+
+    exec_ok(&mut s, "TRUNCATE TABLE counted");
+    exec_ok(&mut s, "SET @seen = 0");
+    assert_err_code(
+        &mut s,
+        "LOAD DATA INFILE 'rows.csv' INTO TABLE counted (id) SET before_seen = CASE WHEN @seen=2 THEN NULL ELSE @seen END",
+        1048,
+    );
+    assert!(query_rows(&mut s, "SELECT id FROM counted").is_empty());
+    assert_eq!(query_scalar(&mut s, "SELECT @seen"), Value::BigInt(0));
+}
