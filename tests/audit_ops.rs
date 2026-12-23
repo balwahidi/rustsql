@@ -746,3 +746,47 @@ fn settings_of_dump_files_keep_strict_mode() {
     assert!(s.execute_one("SELECT * FROM v").is_ok());
     assert_eq!(s.execute_one("DROP TABLE v").unwrap_err().errno, 1347);
 }
+
+// ============================================================================
+// 3. Comments inside stored expressions and views
+// ============================================================================
+
+#[test]
+fn comments_in_checks_and_views_do_not_break_the_dump() {
+    let tmp = TempDir::new("comments");
+    let source = tmp.join("source");
+    {
+        let mut s = Session::open(&source).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, a INT CHECK (a > 0 -- positive\n), b INT, \
+             CONSTRAINT c2 CHECK (b <> 5 # not five\n AND b /* ) ; -- */ < 9 /* end */), \
+             CONSTRAINT c3 CHECK (b /*!80000 >= */ 1 AND CONCAT('-- not', '# a', '/*comment*/') <> ''))",
+            "INSERT INTO t VALUES (1, 1, 1)",
+            "CREATE VIEW v1 AS SELECT id FROM t -- the ids",
+            "CREATE VIEW v2 AS SELECT a FROM t # the values",
+            "CREATE VIEW v3 AS SELECT b FROM t WHERE b > 0 -- checked\nWITH CHECK OPTION",
+        ] {
+            run(&mut s, sql);
+        }
+    }
+    dump_and_import(
+        &tmp,
+        &source,
+        &[
+            "SELECT * FROM t",
+            "SELECT * FROM v1",
+            "SELECT * FROM v2",
+            "SELECT * FROM v3",
+            "SHOW CREATE TABLE t",
+        ],
+    );
+    let mut s = Session::open(tmp.join("imported")).unwrap();
+    for sql in [
+        "INSERT INTO t VALUES (2, 0, 1)",
+        "INSERT INTO t VALUES (2, 1, 5)",
+        "INSERT INTO t VALUES (2, 1, 9)",
+        "INSERT INTO t VALUES (2, 1, 0)",
+    ] {
+        assert_eq!(s.execute_one(sql).unwrap_err().errno, 3819, "{sql}");
+    }
+}

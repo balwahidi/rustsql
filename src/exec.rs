@@ -38246,8 +38246,18 @@ pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: b
     let Ok(tokens) = Lexer::new(expr_sql, no_backslash_escapes).tokenize() else {
         return expr_sql.to_owned();
     };
+    // Comments are dropped: a `--` or `#` comment would swallow whatever is printed after the
+    // expression. The last token is the end of the text, so the comments before it go too.
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut previous_end = 0;
     for tok in &tokens {
+        if expr_sql
+            .get(previous_end..tok.span.start)
+            .is_some_and(|gap| !gap.trim().is_empty())
+        {
+            replacements.push((previous_end, tok.span.start, " ".to_owned()));
+        }
+        previous_end = tok.span.end;
         if let TokenKind::StrLit(decoded) = &tok.kind {
             replacements.push((
                 tok.span.start,
@@ -38267,7 +38277,7 @@ pub fn canonicalize_check_constraint_sql(expr_sql: &str, no_backslash_escapes: b
         cursor = end;
     }
     out.push_str(&expr_sql[cursor..]);
-    out
+    out.trim().to_owned()
 }
 /// Freezes all `SELECT *` and `table.*` wildcards inside a view definition SQL string into
 /// explicit backtick-quoted column projections at `CREATE [OR REPLACE] VIEW` time (`SEC_0002`),

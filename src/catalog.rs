@@ -473,10 +473,11 @@ impl ViewDef {
             crate::ast::ViewCheckOption::Local => "WITH LOCAL CHECK OPTION",
             crate::ast::ViewCheckOption::Cascaded => "WITH CASCADED CHECK OPTION",
         };
-        let check_sep = if check_suffix.is_empty() {
-            ""
-        } else if sql_ends_with_line_comment(&self.definition_sql) {
+        // After a line comment, the `;` of a dump needs a new line as much as the suffix does.
+        let check_sep = if sql_ends_with_line_comment(&self.definition_sql) {
             "\n"
+        } else if check_suffix.is_empty() {
+            ""
         } else {
             " "
         };
@@ -854,10 +855,11 @@ impl TableSchema {
             ));
         }
         for chk in &self.check_constraints {
+            // Expressions stored before comments were dropped may still hold one.
             lines.push(format!(
                 "  CONSTRAINT {} CHECK ({})",
                 quote_ident(&chk.name),
-                chk.expr_sql
+                crate::exec::canonicalize_check_constraint_sql(&chk.expr_sql, false)
             ));
         }
         let auto_inc_tail = if self.auto_increment_index().is_some()
