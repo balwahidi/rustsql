@@ -27,12 +27,18 @@ use crate::storage::PersistentStoreConfig;
 /// Default hard cap on concurrent authenticated/handshaking connections.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
-/// Worker thread stack size (256 KiB in release, 1 MiB in debug) to keep idle-connection RSS
-/// minimal while providing ample headroom for recursive SQL parsing, planning, and storage calls.
-#[cfg(debug_assertions)]
-pub const CONNECTION_THREAD_STACK_BYTES: usize = 1024 * 1024;
-#[cfg(not(debug_assertions))]
-pub const CONNECTION_THREAD_STACK_BYTES: usize = 256 * 1024;
+/// Stack reserved for each connection thread. Parsing, binding and evaluation recurse along the
+/// syntax tree, up to `parser::MAX_EXPR_DEPTH` levels for a statement and as many again through
+/// views, at about 4 KiB a level (6 KiB for nested parentheses). Stacks are committed only as they
+/// are used, so an idle connection pays in address space, not memory.
+///
+/// Unoptimized builds reserve more for the same limits: they give every `match` arm's locals their
+/// own slot, so one level of nested function calls takes about 170 KiB.
+pub const CONNECTION_THREAD_STACK_BYTES: usize = if cfg!(debug_assertions) {
+    512 * 1024 * 1024
+} else {
+    32 * 1024 * 1024
+};
 
 /// Configuration for the Stage 2 loopback-only MySQL protocol listener.
 #[derive(Clone)]

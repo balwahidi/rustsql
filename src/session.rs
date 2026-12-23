@@ -52,7 +52,8 @@ use crate::exec::{
     validate_upsert_expr,
 };
 use crate::parser::{
-    parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
+    enter_view, parse_query_body_standalone, parse_statement, parse_statement_with_param_count,
+    parse_view_body, set_statement_height, statement_height,
 };
 pub use crate::perf_schema::SessionStatusCounters;
 use crate::spill::{
@@ -699,7 +700,8 @@ pub struct SessionConfig {
     pub no_auto_value_on_zero: bool,
     /// Maximum allowed SQL statement length in bytes (default: `4096`).
     pub max_sql_bytes: usize,
-    /// Maximum allowed expression nesting depth (default: `24`).
+    /// Maximum query blocks (subqueries, derived tables, CTEs, views) inside each other
+    /// (default: `63`, as in MySQL 8.4). Expression depth is `parser::MAX_EXPR_DEPTH`.
     pub max_nesting: usize,
     /// Configured database name for this session (validated by `USE` / `COM_INIT_DB`).
     pub database: Option<String>,
@@ -793,7 +795,7 @@ impl Default for SessionConfig {
             no_backslash_escapes: false,
             no_auto_value_on_zero: false,
             max_sql_bytes: 4096,
-            max_nesting: 24,
+            max_nesting: 63,
             database: Some(DEFAULT_DATABASE.to_owned()),
             connection_id: 0,
             port: 0,
@@ -1690,6 +1692,8 @@ struct PlanFingerprint {
 #[derive(Debug, Clone)]
 struct CachedPlanEntry {
     stmt: Arc<Statement<'static>>,
+    /// Height of `stmt`, which limits the views it reads.
+    height: usize,
     fingerprint: PlanFingerprint,
     template: CachedSelectTemplate,
 }
@@ -2756,6 +2760,7 @@ impl Session {
             self.active_string_wire_params.clear();
             self.active_string_wire_params
                 .extend_from_slice(string_wire_params);
+            set_statement_height(cached.height);
             let run_cached = |this: &mut Self| -> Result<QueryOutput, SqlError> {
                 this.last_warnings.clear();
                 this.check_cancelled_no_lock()?;
@@ -2810,6 +2815,7 @@ impl Session {
                 return Err(err);
             }
         };
+        let height = statement_height();
         let is_cacheable_select = !staged_ddl
             && params_cacheable
             && matches!(stmt, Statement::Select(_))
@@ -2871,6 +2877,7 @@ impl Session {
                     cache_key,
                     CachedPlanEntry {
                         stmt: owned_stmt,
+                        height,
                         fingerprint: fp,
                         template,
                     },
@@ -16769,9 +16776,10 @@ where
             database: Some(view_db.to_owned()),
             ..cfg.clone()
         };
-        let body = parse_query_body_standalone(&view_def.definition_sql, &view_cfg)
-            .ok()?
-            .into_owned();
+        let (body, height) = parse_view_body(&view_def.definition_sql, &view_cfg).ok()?;
+        // Held until this view and the views under it have been resolved.
+        let _level = enter_view(height, &view_cfg, None).ok()?;
+        let body = body.into_owned();
         let QueryBody::Select(sel) = body else {
             return None;
         };

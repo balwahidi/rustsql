@@ -29,7 +29,7 @@ const MAX_METRICS_CONCURRENCY: usize = 8;
 const METRICS_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Per-connection write timeout.
 const METRICS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bounded worker stack (1 MiB in debug, 256 KiB in release — matches `server.rs`).
+/// Bounded worker stack (1 MiB in debug, 256 KiB in release). These threads never parse SQL.
 #[cfg(debug_assertions)]
 const METRICS_THREAD_STACK_BYTES: usize = 1024 * 1024;
 #[cfg(not(debug_assertions))]

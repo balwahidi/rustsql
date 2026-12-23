@@ -10,7 +10,7 @@ use crate::error::{Span, SqlError};
 /// Maximum allowed regex pattern length in bytes.
 pub const MAX_REGEX_PATTERN_BYTES: usize = 8_192;
 /// Maximum allowed parenthesized group nesting depth.
-pub const MAX_REGEX_NESTING_DEPTH: usize = 64;
+pub const MAX_REGEX_NESTING_DEPTH: usize = 99;
 /// Maximum repetition bound in `{m}`, `{m,}`, `{m,n}`.
 pub const MAX_REGEX_QUANTIFIER: usize = 1_000;
 /// Maximum number of compiled NFA instructions.
@@ -438,9 +438,7 @@ impl<'a> RegexParser<'a> {
             })),
             '(' => {
                 if self.depth >= MAX_REGEX_NESTING_DEPTH {
-                    return Err(self.err(format!(
-                        "Regular expression nesting exceeds maximum depth of {MAX_REGEX_NESTING_DEPTH}"
-                    )));
+                    return Err(SqlError::regex_too_deep(MAX_REGEX_NESTING_DEPTH, self.span));
                 }
                 self.depth += 1;
                 // Support non-capturing group `(?:...)`.
