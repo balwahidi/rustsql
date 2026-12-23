@@ -49,6 +49,8 @@ pub struct ServerConfig {
     pub database: String,
     pub max_connections: usize,
     pub max_packet_bytes: usize,
+    /// Bound on the row history kept for open snapshots (`None` = the catalog's own).
+    pub max_undo_bytes: Option<usize>,
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
     pub data_dir: Option<PathBuf>,
@@ -98,6 +100,7 @@ impl fmt::Debug for ServerConfig {
             .field("database", &self.database)
             .field("max_connections", &self.max_connections)
             .field("max_packet_bytes", &self.max_packet_bytes)
+            .field("max_undo_bytes", &self.max_undo_bytes)
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("data_dir", &self.data_dir)
@@ -140,6 +143,7 @@ impl ServerConfig {
             database: database.into(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_packet_bytes: DEFAULT_MAX_PACKET_BYTES,
+            max_undo_bytes: None,
             read_timeout: None,
             write_timeout: Some(Duration::from_secs(30)),
             data_dir: None,
@@ -171,6 +175,11 @@ impl ServerConfig {
 
     pub fn with_max_packet_bytes(mut self, max_packet_bytes: usize) -> Self {
         self.max_packet_bytes = max_packet_bytes;
+        self
+    }
+
+    pub fn with_max_undo_bytes(mut self, max_undo_bytes: usize) -> Self {
+        self.max_undo_bytes = Some(max_undo_bytes);
         self
     }
 
@@ -471,6 +480,9 @@ impl LoopbackServer {
         // Block N1: validate `--secure-file-priv` and load `rustsql.auto.cnf` BEFORE touching
         // `AccountStore::open_or_init` so invalid startup configs fail cleanly without creating
         // side-effect files.
+        if let Some(bytes) = config.max_undo_bytes {
+            catalog.mvcc().set_max_undo_bytes(bytes);
+        }
         let runtime_config = crate::runtime_config::RuntimeConfig::from_server_config(
             &config,
             effective_wal_archive_dir.as_deref(),

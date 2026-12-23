@@ -482,3 +482,96 @@ fn prepared_statements_are_counted_by_max_prepared_stmt_count() {
     }
     b.prepare("SELECT 1").unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Undo space
+// ---------------------------------------------------------------------------
+
+#[test]
+fn versions_that_no_snapshot_can_see_are_dropped() {
+    let config = ServerConfig::new(0, "app", "secret", "appdb").with_max_undo_bytes(8 << 20);
+    let server = LoopbackServer::bind(config).unwrap();
+    let mut reader = Client::connect(server.port());
+    let mut writer = Client::connect(server.port());
+    assert_eq!(
+        writer.query("CREATE TABLE t (id INT PRIMARY KEY, v TEXT)"),
+        OK
+    );
+    for id in 0..20 {
+        let sql = format!("INSERT INTO t VALUES ({id}, '{}')", "a".repeat(60_000));
+        assert_eq!(writer.query(&sql), OK);
+    }
+    assert_eq!(reader.query("BEGIN"), OK);
+    assert_eq!(reader.query("SELECT COUNT(*) FROM t"), one(20));
+    // Each round replaces 1.2 MB. Keeping every version would need 96 MB.
+    for round in 0..80 {
+        let c = char::from(b'b' + (round % 20) as u8);
+        let sql = format!("UPDATE t SET v = '{}'", c.to_string().repeat(60_000));
+        assert_eq!(writer.query(&sql), OK, "round {round}");
+    }
+    assert_eq!(
+        reader.query("SELECT COUNT(*), MIN(LEFT(v, 1)), MAX(LEFT(v, 1)) FROM t"),
+        Ok(vec![vec!["20".into(), "a".into(), "a".into()]])
+    );
+    assert_eq!(reader.query("COMMIT"), OK);
+    assert_eq!(
+        reader.query("SELECT COUNT(*) FROM t WHERE LEFT(v, 1) = 'a'"),
+        one(0)
+    );
+}
+
+#[test]
+fn a_full_undo_space_fails_the_oldest_snapshot_and_not_the_writers() {
+    let config = ServerConfig::new(0, "app", "secret", "appdb").with_max_undo_bytes(256 * 1024);
+    let server = LoopbackServer::bind(config).unwrap();
+    let port = server.port();
+    let mut writer = Client::connect(port);
+    for table in ["t", "u"] {
+        let sql = format!("CREATE TABLE {table} (id INT PRIMARY KEY, v TEXT)");
+        assert_eq!(writer.query(&sql), OK);
+        for id in 0..10 {
+            let sql = format!(
+                "INSERT INTO {table} VALUES ({id}, '{}')",
+                "a".repeat(10_000)
+            );
+            assert_eq!(writer.query(&sql), OK);
+        }
+    }
+    let update = |c: &mut Client, table: &str, with: &str| {
+        let sql = format!("UPDATE {table} SET v = '{}'", with.repeat(10_000));
+        assert_eq!(c.query(&sql), OK);
+    };
+    let first_letters = |c: &mut Client, table: &str| {
+        c.query(&format!(
+            "SELECT MIN(LEFT(v, 1)), MAX(LEFT(v, 1)) FROM {table}"
+        ))
+    };
+    let all = |letter: &str| Ok(vec![vec![letter.to_owned(), letter.to_owned()]]);
+
+    let mut old = Client::connect(port);
+    assert_eq!(old.query("BEGIN"), OK);
+    assert_eq!(first_letters(&mut old, "t"), all("a"));
+    update(&mut writer, "t", "b");
+    let mut new = Client::connect(port);
+    assert_eq!(new.query("BEGIN"), OK);
+    assert_eq!(first_letters(&mut new, "t"), all("b"));
+    // About 100 KB of old rows each time: the third does not fit next to the other two.
+    update(&mut writer, "u", "b");
+    assert_eq!(first_letters(&mut old, "u"), all("a"));
+    update(&mut writer, "t", "c");
+
+    assert_eq!(first_letters(&mut old, "t"), Err(1412));
+    assert_eq!(first_letters(&mut old, "u"), Err(1412));
+    assert_eq!(first_letters(&mut new, "t"), all("b"));
+    assert_eq!(first_letters(&mut new, "u"), all("a"));
+    // The transaction that lost its snapshot can still write, but not read through it.
+    assert_eq!(
+        old.query("INSERT INTO u SELECT id + 50, v FROM t"),
+        Err(1412)
+    );
+    assert_eq!(old.query("INSERT INTO u VALUES (100, 'kept')"), OK);
+    assert_eq!(old.query("COMMIT"), OK);
+    assert_eq!(old.query("BEGIN"), OK);
+    assert_eq!(old.query("SELECT v FROM u WHERE id = 100"), one("kept"));
+    assert_eq!(first_letters(&mut old, "t"), all("c"));
+}

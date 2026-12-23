@@ -1515,8 +1515,17 @@ impl ConcurrentTx {
         self.schema_read_guard = None;
     }
 
+    /// Fails with `1412` once the history behind this transaction's snapshot was given up.
+    fn check_read_view(&self) -> Result<(), SqlError> {
+        match &self.read_view {
+            Some(rv) if rv.is_expired() => Err(SqlError::snapshot_expired()),
+            _ => Ok(()),
+        }
+    }
+
     /// Fails with `1412` if this transaction's snapshot is older than the definition of a table.
     fn check_snapshot_covers(&self, names: &[String]) -> Result<(), SqlError> {
+        self.check_read_view()?;
         match &self.read_view {
             Some(rv) if self.metadata_locks.changed_since(names, rv.snap_seq()) => {
                 Err(SqlError::table_definition_changed())
@@ -12634,10 +12643,6 @@ impl Session {
                             )
                             .map_err(SqlError::from)?;
                         }
-                        let approx_bytes = raw_pk.len() + old_row.len() * 32 + 64;
-                        sc.mvcc()
-                            .check_undo_budget(approx_bytes)
-                            .map_err(SqlError::from)?;
                         let mut overlay = store.begin_overlay().map_err(SqlError::from)?;
                         let before_image = BeforeImage {
                             table_id: meta.table_id,
@@ -12656,6 +12661,8 @@ impl Session {
                                 }],
                             )
                             .map_err(SqlError::from)?;
+                        sc.mvcc()
+                            .make_undo_room(std::slice::from_ref(&before_image));
                         let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
                         if let Some(ref t) = ticket {
                             sc.mvcc().stage_commit(t.commit_lsn, vec![before_image]);
@@ -13387,6 +13394,8 @@ struct StatementRead<'a> {
     view: SharedReadView<'a>,
     snapshot_guard: Option<ReadViewGuard>,
     snap_seq: Option<u64>,
+    /// Set if the history behind `snap_seq` was given up, also while the statement runs.
+    expired: Option<Arc<AtomicBool>>,
 }
 
 /// Opens the state that the next read statement of `tx` must see. `L0` must be held.
@@ -13401,6 +13410,7 @@ fn open_statement_read<'a>(
             view: sc.open_read_view(),
             snapshot_guard: None,
             snap_seq: None,
+            expired: None,
         };
     };
     let repeatable = isolation == IsolationLevel::RepeatableRead;
@@ -13414,13 +13424,16 @@ fn open_statement_read<'a>(
     let view = sc.open_read_view();
     let pinned = snapshot_guard
         .as_ref()
-        .or(tx.read_view.as_ref().filter(|_| repeatable))
-        .map(ReadViewGuard::snap_seq);
-    let snap_seq = pinned.filter(|&seq| has_own_writes || seq != view.visible_seq());
+        .or(tx.read_view.as_ref().filter(|_| repeatable));
+    let expired = pinned.map(ReadViewGuard::expiry_flag);
+    let snap_seq = pinned
+        .map(ReadViewGuard::snap_seq)
+        .filter(|&seq| has_own_writes || seq != view.visible_seq());
     StatementRead {
         view,
         snapshot_guard,
         snap_seq,
+        expired,
     }
 }
 
@@ -13435,19 +13448,30 @@ impl StatementRead<'_> {
         f: impl FnOnce(&mut QueryStore<'_>) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
         debug_assert!(self.snapshot_guard.is_none() || self.snap_seq.is_some());
+        let snapshot_used = self.snap_seq.is_some();
         let snapshot = self.snap_seq.map(|snap_seq| SnapshotReadCtx {
             mvcc: sc.mvcc(),
             snap_seq,
             write_buf,
         });
-        with_catalog_query_store(
+        let result = with_catalog_query_store(
             &mut self.view,
             snapshot,
             needs_info_schema,
             user_filter,
             eval_ctx,
             f,
-        )
+        );
+        // Checked afterwards: history given up during the statement makes its rows wrong.
+        if snapshot_used
+            && self
+                .expired
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(SqlError::snapshot_expired());
+        }
+        result
     }
 }
 
@@ -29110,9 +29134,6 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
         let _cp_read = sc.checkpoint_gate().read();
         let mut cat = sc.lock();
         if let Some(store) = cat.persistent_store_mut() {
-            sc.mvcc()
-                .check_undo_budget(tx.write_buf.approx_bytes)
-                .map_err(SqlError::from)?;
             if let Some(expected_epoch) = tx.base_staged_epoch
                 && store.staged_epoch() != expected_epoch
             {
@@ -29124,19 +29145,18 @@ fn commit_concurrent_tx(mut tx: ConcurrentTx, sc: &SharedCatalog) -> Result<(), 
             let before_images = store
                 .apply_logical_write_buffer_in_tx(&mut overlay, &tx.write_buf)
                 .map_err(SqlError::from)?;
+            sc.mvcc().make_undo_room(&before_images);
             let ticket = store.stage_commit(overlay).map_err(SqlError::from)?;
             if let Some(ref t) = ticket {
                 sc.mvcc().stage_commit(t.commit_lsn, before_images);
             }
             ticket
         } else {
-            sc.mvcc()
-                .check_undo_budget(tx.write_buf.approx_bytes)
-                .map_err(SqlError::from)?;
             let before_images = cat
                 .apply_logical_write_buffer_in_memory(&tx.write_buf)
                 .map_err(SqlError::from)?;
             if !before_images.is_empty() {
+                sc.mvcc().make_undo_room(&before_images);
                 sc.mvcc().commit_immediate(before_images);
             }
             None
@@ -30353,6 +30373,9 @@ fn exec_insert_concurrent(
                     } else {
                         Some(sc.mvcc().register_snapshot())
                     };
+                    if stmt_rv.is_none() {
+                        tx.check_read_view()?;
+                    }
                     let snap_seq = stmt_rv
                         .as_ref()
                         .or(tx.read_view.as_ref())

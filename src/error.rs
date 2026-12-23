@@ -715,14 +715,14 @@ impl SqlError {
         )
     }
 
-    pub fn undo_budget_exceeded(retained_bytes: usize, max_bytes: usize) -> Self {
+    /// The history a transaction's snapshot needs was given up to make room for writers. MySQL
+    /// reports `1412` when a consistent snapshot can no longer be read; the message says why.
+    pub fn snapshot_expired() -> Self {
         Self::new(
-            ErrorCategory::Storage,
-            1197,
+            ErrorCategory::Unsupported,
+            1412,
             "HY000",
-            format!(
-                "MVCC undo version store exceeded memory budget ({retained_bytes} bytes > {max_bytes} bytes); commit or roll back old transactions"
-            ),
+            "Snapshot too old: undo memory is full, so this read view was discarded; please retry transaction",
             None,
         )
     }

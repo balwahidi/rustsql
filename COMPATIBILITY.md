@@ -66,7 +66,7 @@ RustSQL implements **28** column data type variants (including `UNSIGNED`/`ZEROF
 - Max B+ tree key length: **`1,536` bytes** (`MAX_KEY_BYTES`).
 - Inline leaf value threshold: **`2,000` bytes** (`MAX_INLINE_VALUE_BYTES`); larger values spill into `PageType::Overflow` chains up to **`16 MiB`** (`MAX_VALUE_BYTES`).
 - Default max dirty pages per transaction: **`1,024` pages (`8 MiB`)** (`DEFAULT_MAX_TX_DIRTY_PAGES`; `1197 / HY000`).
-- Default max in-memory MVCC undo retention: **`64 MiB`** (`DEFAULT_MAX_UNDO_BYTES`; `1197 / HY000`).
+- Row history for open snapshots is kept in memory, up to **512 MiB** (`DEFAULT_MAX_UNDO_BYTES`, `serve --max-undo-bytes`). When it runs short, versions that no open snapshot can see are dropped, including those newer than the oldest snapshot. When it is full of versions in use the oldest snapshots are discarded: writers never fail, and the next consistent read of a discarded snapshot fails with `1412 / HY000` ("Snapshot too old"; MySQL keeps undo on disk and has no such limit). End the transaction and retry.
 - Default max row locks per transaction: **`100,000`** (`DEFAULT_MAX_LOCKS_PER_TX`; `1206 / HY000`).
 - Default recursive CTE iteration depth: **`1,000`** (`DEFAULT_CTE_MAX_RECURSION_DEPTH`, configurable via `SET SESSION cte_max_recursion_depth`; `3636 / HY000`).
 - JSON & regex safety bounds: `MAX_JSON_DEPTH = 100`, `MAX_PATH_EVAL_STEPS = 65,536`; linear-time NFA regex engine bounded by `MAX_REGEX_PATTERN_BYTES = 8,192`, `MAX_REGEX_NESTING_DEPTH = 99` (one group more is `3687 / HY000`), `MAX_REGEX_QUANTIFIER = 1,000`, `MAX_REGEX_STATES = 4,096`.
@@ -225,7 +225,7 @@ All error numbers and `SQLSTATE`s below are verified directly in `src/error.rs` 
 | `1170` | `42000` | `BLOB`/`TEXT` column used in key specification without a key length |
 | `1171` | `42000` | All parts of a `PRIMARY KEY` must be `NOT NULL` |
 | `1193` | `HY000` | `Unknown system variable` |
-| `1197` | `HY000` | Transaction dirty-page limit or MVCC undo memory budget exceeded |
+| `1197` | `HY000` | Transaction size limit exceeded |
 | `1205` | `HY000` | `Lock wait timeout exceeded` |
 | `1206` | `HY000` | `The total number of locks exceeds the lock table size` |
 | `1210` | `HY000` | Unbound `?` placeholder, invalid `LIMIT` argument, or invalid prepared-statement arguments |
